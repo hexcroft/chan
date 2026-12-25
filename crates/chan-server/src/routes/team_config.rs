@@ -38,7 +38,7 @@ use super::files::{
     document_writer, editors_closing, editors_frozen_response, make_folders, replace_held,
     session_path, FileRoot, HeldReplace, MutationWindowQuery, SessionWrite,
 };
-use crate::doc_sessions::DocWriter;
+use crate::doc_sessions::{Destination, DocWriter};
 use crate::error::{err, err_from, err_state, path_busy_response};
 use crate::extract::{Json, Query};
 use crate::routes::run_blocking;
@@ -1044,19 +1044,34 @@ impl FileWrites<'_> {
     /// holds unsaved text, a removed session is evicted, and a history
     /// whose file is gone is retired, none of which a refusal after it
     /// takes back. So a close of the editors under way is looked at before
-    /// it and is the refusal, with no session or history touched.
+    /// it and is the refusal, with no session or history touched. The proof
+    /// looks at the close again before each of those changes: a close that
+    /// begins once the proof is under way and is found by one of those looks
+    /// ends the proof there ([`Destination::Frozen`]) and is the same
+    /// refusal, with what the proof did before that look standing. One that
+    /// begins after the proof's last look, while it evicts a session or
+    /// retires a history, is not seen by the proof, which answers the name
+    /// free; the look of the job that puts the file finds it
+    /// ([`Self::publish`]), the same refusal with the eviction or the
+    /// retirement done.
     async fn prove_free(&self, rel: &str) -> Result<chan_workspace::Result<()>, FileRefusal> {
         #[cfg(test)]
         write_step::run(self.workspace.root(), rel, write_step::At::Prepare).await;
         if editors_closing(self.state) {
             return Err(FileRefusal::answer(editors_frozen_response("write")));
         }
-        let proved = self
+        #[cfg(test)]
+        write_step::run(self.workspace.root(), rel, write_step::At::Proof).await;
+        match self
             .state
             .doc_sessions
             .prepare_destination(rel, self.workspace, self.lease)
-            .await;
-        Ok(proved)
+            .await
+        {
+            Ok(Destination::Ready) => Ok(Ok(())),
+            Ok(Destination::Frozen) => Err(FileRefusal::answer(editors_frozen_response("write"))),
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     /// Put `rel`'s file on the disk by `put`, a call of the facade, as a job
@@ -1152,9 +1167,9 @@ impl FileWrites<'_> {
 /// A test's step at one point of a team config write: it acts as another
 /// program there (makes or removes a folder, raises a freeze), or holds the
 /// write there until the test lets it go. Keyed by the workspace's root, the
-/// team directory (a file's path at `At::Prepare` and `At::Publish`) and the
-/// point; a step runs once, in the next write of that directory to reach
-/// its point.
+/// team directory (a file's path at `At::Prepare`, `At::Proof` and
+/// `At::Publish`) and the point; a step runs once, in the next write of that
+/// directory to reach its point.
 #[cfg(test)]
 mod write_step {
     use std::collections::HashMap;
@@ -1176,6 +1191,8 @@ mod write_step {
         /// proof that one of the two files' names is free. Keyed by the
         /// file's path.
         Prepare,
+        /// After that look, before the proof. Keyed by the file's path.
+        Proof,
         /// In the job that puts one of the two files, before its look at
         /// the editors' freeze. Keyed by the file's path.
         Publish,
@@ -4594,13 +4611,19 @@ sleep 3"
     /// One file's answer to a close of the editors: 503 with `Retry-After`,
     /// in a sentence that names the file.
     fn frozen_file(rel: &str) -> Answer {
+        frozen_file_noting(rel, "")
+    }
+
+    /// [`frozen_file`], its sentence ending with `note`, the config that
+    /// landed before the file.
+    fn frozen_file_noting(rel: &str, note: &str) -> Answer {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Some("1".to_string()),
             json!({
                 "error": format!(
                     "cannot write {rel}: the workspace is closing or being reset, so the write \
-                     was not applied; retry once it is open"
+                     was not applied; retry once it is open{note}"
                 )
             }),
         )
@@ -5195,6 +5218,256 @@ sleep 3"
             (true, frozen_file("t/config.toml"), names(&[]), true, true),
             "(the close began as the last folder was made, the answer, what the team \
              directory holds, the session still the registry's, removed)"
+        );
+    }
+
+    /// The closes of the editors a test's steps began, kept until a step or
+    /// the test ends them.
+    type Closes = Arc<std::sync::Mutex<Vec<crate::collab_sessions::FreezeHold>>>;
+
+    /// How many closes `closes` holds, ending each.
+    fn end_closes(closes: &Closes) -> usize {
+        std::mem::take(&mut *closes.lock().unwrap()).len()
+    }
+
+    /// Begin a close of the editors, kept in `closes`, where a retirement
+    /// unlinks the stored history's record `record` (store-relative): inside
+    /// the proof that the name of a file whose live session's file is gone
+    /// is free, after the write's own look at the close. The proof meets the
+    /// close at its next look and ends there, its retirement standing. Until
+    /// the guard drops.
+    fn close_in_the_retirement(
+        state: &Arc<AppState>,
+        workspace: &Workspace,
+        record: &'static str,
+        closes: &Closes,
+    ) -> chan_workspace::sidecar_store::stages::Observing {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+        let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(closes));
+        stages::observe(move |at, named, reached| {
+            if at == store.as_path() && named == record && reached == Stage::Unlink {
+                closes.lock().unwrap().push(docs.freeze());
+            }
+            Ok(())
+        })
+    }
+
+    /// End every close in `closes` in the job that puts `rel`, before that
+    /// job's look at the close: a write that went on past the proof of a
+    /// free name would put the file.
+    fn end_closes_as_it_is_put(workspace: &Workspace, rel: &str, closes: &Closes) {
+        let closes = Arc::clone(closes);
+        write_step::set(workspace.root(), rel, write_step::At::Publish, move || {
+            end_closes(&closes);
+        });
+    }
+
+    /// A live session at `path`, attached over a stored history of `text`
+    /// at version 7, its file then removed by another program before the
+    /// watcher looked: live, clean and not removed. With the page and the
+    /// frames it has not heard yet, the session, and a reading of the
+    /// history from the store alone.
+    async fn gone_session_over_a_history(
+        state: &Arc<AppState>,
+        workspace: &Arc<Workspace>,
+        path: &'static str,
+        text: &str,
+    ) -> (
+        crate::doc_sessions::DocAttachHandle,
+        Frames,
+        Arc<crate::doc_sessions::DocSession>,
+        impl Fn() -> bool,
+    ) {
+        workspace.write_text(path, text).unwrap();
+        let stat = workspace.stat(path).unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(
+            workspace,
+            path,
+            text.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        let (page, frames) = attach_page(state, path).await;
+        let session = Arc::clone(page.session());
+        std::fs::remove_file(workspace.root().join(path)).unwrap();
+        let (workspace, text) = (Arc::clone(workspace), text.to_owned());
+        let stored =
+            move || crate::doc_sessions::cold_authority(&workspace, path, &text, &stat).is_some();
+        assert!(stored(), "fixture: the history is stored");
+        assert!(!session.is_removed(), "fixture: the session is not removed");
+        (page, frames, session, stored)
+    }
+
+    /// Whether a page heard its session's removal since the last look.
+    fn told_of_removal(frames: &mut Frames) -> bool {
+        drain(frames).iter().any(|frame| frame["type"] == "removed")
+    }
+
+    /// A close of the editors that begins inside the proof that a kept
+    /// `config.toml`'s name is free, after the write's own look at the
+    /// close, as the proof retires the history of the live session whose
+    /// file is gone, refuses the write naming the file, 503 with
+    /// `Retry-After`: no file is made, and the folders this write made go.
+    /// What the retirement did stands: the session is removed, its page told
+    /// and its history retired, and it is still the registry's.
+    #[tokio::test]
+    async fn a_close_begun_inside_the_proof_of_a_kept_configs_name_refuses_the_write() {
+        let (_cfg, root, state, workspace) = team_app();
+        let (_page, mut frames, session, stored) = gone_session_over_a_history(
+            &state,
+            &workspace,
+            "t/config.toml",
+            &toml_of(&sample_config()),
+        )
+        .await;
+        let closes = Closes::default();
+        let observing = close_in_the_retirement(
+            &state,
+            &workspace,
+            "lineage/d/t/f/config.toml/record",
+            &closes,
+        );
+        end_closes_as_it_is_put(&workspace, "t/config.toml", &closes);
+        let body = keeping(write_body("t", &edited_config()), true, false);
+        let answer = write_answer(&state, "", body).await;
+        drop(observing);
+        assert_eq!(
+            (
+                end_closes(&closes),
+                answer,
+                entries_in(&root.path().join("t")),
+                registered(&state, "t/config.toml", &session),
+                session.is_removed(),
+                told_of_removal(&mut frames),
+                stored(),
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                1,
+                frozen_file("t/config.toml"),
+                names(&[]),
+                true,
+                true,
+                true,
+                false,
+                0,
+                true,
+            ),
+            "(the closes begun at the record's unlink still held at the end, the answer, what \
+             the team directory holds, the session still the registry's, removed, its page \
+             told, its history stored, the gate's keys in use, its fences empty)"
+        );
+    }
+
+    /// The same close inside the proof of a kept `bootstrap.md`'s name, once
+    /// `config.toml` was written: the refusal names the bootstrap and the
+    /// config that landed, which stays with every folder.
+    #[tokio::test]
+    async fn a_close_begun_inside_the_proof_of_a_kept_bootstrap_refuses_it_naming_the_config() {
+        let (_cfg, root, state, workspace) = team_app();
+        let (_page, mut frames, session, stored) =
+            gone_session_over_a_history(&state, &workspace, "t/bootstrap.md", "# old\n").await;
+        let closes = Closes::default();
+        let observing = close_in_the_retirement(
+            &state,
+            &workspace,
+            "lineage/d/t/f/bootstrap.md/record",
+            &closes,
+        );
+        end_closes_as_it_is_put(&workspace, "t/bootstrap.md", &closes);
+        let body = keeping(write_body("t", &edited_config()), false, true);
+        let answer = write_answer(&state, "", body).await;
+        drop(observing);
+        assert_eq!(
+            (
+                end_closes(&closes),
+                answer,
+                entries_in(&root.path().join("t")),
+                workspace.read_text("t/config.toml").ok(),
+                registered(&state, "t/bootstrap.md", &session),
+                session.is_removed(),
+                told_of_removal(&mut frames),
+                stored(),
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                1,
+                frozen_file_noting("t/bootstrap.md", " (t/config.toml was written)"),
+                names(&["config.toml", "followups", "journals", "tasks"]),
+                Some(toml_of(&edited_config())),
+                true,
+                true,
+                true,
+                false,
+                0,
+                true,
+            ),
+            "(the closes begun at the record's unlink still held at the end, the answer, what \
+             the team directory holds, the config, the bootstrap's session still the \
+             registry's, removed, its page told, its history stored, the gate's keys in use, \
+             its fences empty)"
+        );
+    }
+
+    /// A close of the editors that begins after the write's own look at the
+    /// close and ahead of the proof that a replaced `config.toml`'s name is
+    /// free, over the history stored for it whose file is gone, is met by
+    /// the proof's first look and ends it there: the refusal names the file,
+    /// 503 with `Retry-After`, no file is made, the folders this write made
+    /// go, and the history is still stored with no session loaded.
+    #[tokio::test]
+    async fn a_close_met_by_the_proof_of_a_replaced_configs_name_refuses_the_write() {
+        let (_cfg, root, state, workspace) = team_app();
+        let old = toml_of(&sample_config());
+        workspace.write_text("t/config.toml", &old).unwrap();
+        let stat = workspace.stat("t/config.toml").unwrap();
+        let history = crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "t/config.toml",
+            old.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
+        let stored =
+            || crate::doc_sessions::cold_authority(&workspace, "t/config.toml", &old, &stat);
+        assert_eq!(
+            stored(),
+            Some((history.clone(), 7)),
+            "fixture: the history is stored"
+        );
+        let closes = Closes::default();
+        write_step::set(workspace.root(), "t/config.toml", write_step::At::Proof, {
+            let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(&closes));
+            move || closes.lock().unwrap().push(docs.freeze())
+        });
+        end_closes_as_it_is_put(&workspace, "t/config.toml", &closes);
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                end_closes(&closes),
+                answer,
+                entries_in(&root.path().join("t")),
+                stored(),
+                state.doc_sessions.get("t/config.toml").is_none(),
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                1,
+                frozen_file("t/config.toml"),
+                names(&[]),
+                Some((history, 7)),
+                true,
+                0,
+                true,
+            ),
+            "(the closes begun ahead of the proof still held at the end, the answer, what the \
+             team directory holds, the history stored for the path, no session, the gate's \
+             keys in use, its fences empty)"
         );
     }
 

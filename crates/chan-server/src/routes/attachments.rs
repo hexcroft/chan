@@ -22,6 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chan_workspace::{AtomicWriteKind, ChanError, Workspace};
 
+use crate::doc_sessions::Destination;
 use crate::error::{err, err_from, err_state};
 use crate::extract::{Multipart, Query};
 use crate::routes::files::{
@@ -250,15 +251,19 @@ pub async fn api_post_attachment(
                 attempt < LAST_ATTEMPT
                     && matches!(error, ChanError::PathAlreadyExists(at) if at == &rel)
             };
-            if let Err(error) = state
+            match state
                 .doc_sessions
                 .prepare_destination(&rel, &workspace, &paths.lease)
                 .await
             {
-                if retry(&error) {
-                    continue;
+                Ok(Destination::Ready) => {}
+                Ok(Destination::Frozen) => return editors_frozen_response("attachment"),
+                Err(error) => {
+                    if retry(&error) {
+                        continue;
+                    }
+                    return err_from(&error);
                 }
-                return err_from(&error);
             }
             let reservation = state.self_writes.reserve_from(&rel, window.window());
             let result = run_blocking("attachment write", {
@@ -269,6 +274,8 @@ pub async fn api_post_attachment(
                 let bytes = bytes.clone();
                 move || {
                     let _cover = cover;
+                    #[cfg(test)]
+                    tests::in_publish_job(workspace.root(), &rel);
                     if editors_closing(&state) {
                         return None;
                     }
@@ -346,6 +353,33 @@ mod tests {
         if let Some(pause) = pause {
             pause.ready.send(()).unwrap();
             pause.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+
+    type PublishSteps = HashMap<(PathBuf, String), Box<dyn FnOnce() + Send>>;
+
+    fn publish_steps() -> &'static Mutex<PublishSteps> {
+        static STEPS: OnceLock<Mutex<PublishSteps>> = OnceLock::new();
+        STEPS.get_or_init(Mutex::default)
+    }
+
+    /// Run `step` once, in the job of the next workspace attachment whose
+    /// name is `rel` under `root`, before that job's look at the editors'
+    /// freeze.
+    fn at_publish_job(root: &Path, rel: &str, step: impl FnOnce() + Send + 'static) {
+        publish_steps()
+            .lock()
+            .unwrap()
+            .insert((root.into(), rel.to_owned()), Box::new(step));
+    }
+
+    pub(super) fn in_publish_job(root: &Path, rel: &str) {
+        let step = publish_steps()
+            .lock()
+            .unwrap()
+            .remove(&(root.into(), rel.to_owned()));
+        if let Some(step) = step {
+            step();
         }
     }
 
@@ -550,6 +584,136 @@ mod tests {
         assert_eq!(body["path"], path);
         assert_eq!(workspace.read(path).unwrap(), b"same");
         assert_eq!(history(), None);
+    }
+
+    /// An attachment whose destination's preparation meets a close of the
+    /// editors that begins after the upload's own look at the close, as the
+    /// preparation retires the stored history of the live session whose
+    /// file is gone, answers frozen and writes nothing: 503 with
+    /// `Retry-After: 1` naming the attachment, no file at the name or at a
+    /// suffix, no note, and no further attempt. What the retirement did
+    /// stands, the session removed, its page told and its history retired,
+    /// and the session is still the registry's. An upload that went on past
+    /// its preparation would find the close ended in its publication's job,
+    /// and one that went on to its next suffix would find it ended as that
+    /// attempt begins; either would write.
+    #[tokio::test]
+    async fn an_attachment_whose_preparation_meets_a_freeze_answers_frozen_and_writes_nothing() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (_cfg, root, state) = attachment_state();
+        let workspace = state.try_workspace().unwrap();
+        let path = "note.md";
+        workspace.write_text(path, "same").unwrap();
+        let stat = workspace.stat(path).unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"same", stat.mtime_ns, 7);
+        let stored = || crate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, path, "w", None)
+            .await
+            .unwrap();
+        let mut frames = page.take_frames();
+        while frames.try_recv().is_ok() {}
+        std::fs::remove_file(root.path().join(path)).unwrap();
+        assert!(stored().is_some(), "fixture: the history is stored");
+        let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+        let closes = Arc::new(Mutex::new(Vec::new()));
+        // The next attempt's pause, armed once this attempt's close began:
+        // the attempt that meets it says so, and is let go once the close
+        // has ended.
+        let marker = (workspace.root().to_path_buf(), b'm');
+        let (ready, next_attempt) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = mpsc::channel();
+        let pause = Mutex::new(Some(Pause {
+            ready,
+            resume: resumed,
+        }));
+        let observing = stages::observe({
+            let (docs, closes, marker) = (
+                Arc::clone(&state.doc_sessions),
+                Arc::clone(&closes),
+                marker.clone(),
+            );
+            move |at, named, reached| {
+                if at == store.as_path()
+                    && named == "lineage/f/note.md/record"
+                    && reached == Stage::Unlink
+                {
+                    closes.lock().unwrap().push(docs.freeze());
+                    if let Some(pause) = pause.lock().unwrap().take() {
+                        pauses().lock().unwrap().insert(marker.clone(), pause);
+                    }
+                }
+                Ok(())
+            }
+        });
+        let tried_next = tokio::spawn({
+            let closes = Arc::clone(&closes);
+            async move {
+                let paused = next_attempt.await.is_ok();
+                if paused {
+                    closes.lock().unwrap().clear();
+                    resume.send(()).unwrap();
+                }
+                paused
+            }
+        });
+        at_publish_job(workspace.root(), path, {
+            let closes = Arc::clone(&closes);
+            move || closes.lock().unwrap().clear()
+        });
+        let (status, retry, body) = post_attachment(&state, "", path, b"mine").await;
+        drop(observing);
+        // An unmet pause is let go, which ends the wait for it.
+        pauses().lock().unwrap().remove(&marker);
+        let tried_next = tokio::time::timeout(Duration::from_secs(5), tried_next)
+            .await
+            .unwrap()
+            .unwrap();
+        let still_held = std::mem::take(&mut *closes.lock().unwrap()).len();
+        let registered = state
+            .doc_sessions
+            .get(path)
+            .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
+        let mut told = false;
+        while let Ok(frame) = frames.try_recv() {
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            told |= frame["type"] == "removed";
+        }
+        assert_eq!(
+            (
+                (still_held, tried_next),
+                (status, retry, body),
+                (
+                    workspace.exists(path),
+                    workspace.exists("note-1.md"),
+                    state.self_writes.should_suppress(path),
+                ),
+                (page.session().is_removed(), told, registered, stored()),
+                (
+                    state.gate.test_keys_in_use(),
+                    state.gate.fences().is_empty()
+                ),
+            ),
+            (
+                (1, false),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_string()),
+                    serde_json::json!({
+                        "error": "the workspace is closing or being reset, so the attachment \
+                                  was not applied; retry once it is open"
+                    }),
+                ),
+                (false, false, false),
+                (true, true, true, None),
+                (0, true),
+            ),
+            "((the closes begun at the record's unlink still held at the end, a next attempt \
+             made), (the status, its Retry-After, its body), (a file at the name, a file at the \
+             first suffix, the name noted), (the session removed, its page told, the session \
+             still registered, the history stored), (the gate's keys in use, its fences empty))"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

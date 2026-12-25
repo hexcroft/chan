@@ -5993,6 +5993,7 @@ async fn create_for_open(
     rel: String,
     window_id: &str,
 ) -> Result<OpenTarget, OpenError> {
+    use crate::doc_sessions::Destination;
     use chan_workspace::ChanError;
 
     let (paths, folders) = match crate::routes::admit_create(state, &workspace, &rel).await {
@@ -6017,7 +6018,8 @@ async fn create_for_open(
     {
         Err(ChanError::PathAlreadyExists(_)) => {}
         Err(error) => return Err(OpenError::create(&rel, error)),
-        Ok(()) => {
+        Ok(Destination::Frozen) => return Err(OpenError::frozen()),
+        Ok(Destination::Ready) => {
             let reservation = state.self_writes.reserve_from(&rel, Some(window_id));
             let created = crate::routes::run_blocking("open", {
                 let state = Arc::clone(state);
@@ -6741,6 +6743,106 @@ mod open_tests {
             frames.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
+    }
+
+    /// A create whose destination's preparation meets a close of the
+    /// editors that begins after the create's own look at the close, as the
+    /// preparation retires the stored history of the live session whose
+    /// file is gone, answers frozen and creates nothing: no file, no note,
+    /// no open command. What the retirement did stands, the session removed,
+    /// its page told and its history retired, and the session is still the
+    /// registry's. A create that went on past its preparation would find the
+    /// close ended in its publication's job, and would create the file.
+    #[tokio::test]
+    async fn open_creation_whose_preparation_meets_a_freeze_answers_frozen_and_creates_nothing() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (_cfg, root, state) = open_state();
+        let ctx = ready_open_context(&state);
+        let _guard = ctx.session_registry.join("w-open", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let workspace = state.try_workspace().unwrap();
+        let path = "n.md";
+        workspace.write_text(path, "same").unwrap();
+        let stat = workspace.stat(path).unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"same", stat.mtime_ns, 7);
+        let stored = || crate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, path, "w-page", None)
+            .await
+            .unwrap();
+        let mut page_frames = page.take_frames();
+        while page_frames.try_recv().is_ok() {}
+        std::fs::remove_file(root.path().join(path)).unwrap();
+        assert!(stored().is_some(), "fixture: the history is stored");
+        let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+        let closes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observing = stages::observe({
+            let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(&closes));
+            move |at, named, reached| {
+                if at == store.as_path()
+                    && named == "lineage/f/n.md/record"
+                    && reached == Stage::Unlink
+                {
+                    closes.lock().unwrap().push(docs.freeze());
+                }
+                Ok(())
+            }
+        });
+        at_open_path_create(workspace.root(), path, {
+            let closes = Arc::clone(&closes);
+            move || closes.lock().unwrap().clear()
+        });
+        let response = request_open(&ctx, root.path().join(path)).await;
+        drop(observing);
+        let still_held = std::mem::take(&mut *closes.lock().unwrap()).len();
+        let message = match response {
+            ControlResponse::Error { message } => Some(message),
+            _ => None,
+        };
+        let mut opened = 0;
+        while let Ok(frame) = frames.try_recv() {
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            opened += usize::from(frame["command"] == "open_file");
+        }
+        let registered = state
+            .doc_sessions
+            .get(path)
+            .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
+        let mut told = false;
+        while let Ok(frame) = page_frames.try_recv() {
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            told |= frame["type"] == "removed";
+        }
+        assert_eq!(
+            (
+                still_held,
+                message,
+                workspace.exists(path),
+                state.self_writes.should_suppress(path),
+                opened,
+                page.session().is_removed(),
+                told,
+                registered,
+                stored(),
+            ),
+            (
+                1,
+                Some(crate::error::WORKSPACE_BUSY.to_string()),
+                false,
+                false,
+                0,
+                true,
+                true,
+                true,
+                None,
+            ),
+            "(the closes begun at the record's unlink still held at the end, the error the \
+             socket reports, a file at the name, the name noted, the open commands sent, the \
+             session removed, its page told, the session still registered, the history stored)"
+        );
         assert_eq!(state.gate.test_keys_in_use(), 0);
         assert!(state.gate.fences().is_empty());
     }
