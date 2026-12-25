@@ -1,6 +1,6 @@
 # A link rewrite or an MCP write goes around a live session, and a conflict answer drops the other side
 
-Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. Three steps, each reviewed on its own: the path gate on the files routes, the MCP writer with the link rewrite and the conflict answer, and the read-only view. It follows the base rule of [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
+Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); part built (step 1 landed on main; steps 2 and 3 remain). Three steps, each reviewed on its own: the path gate on the files routes, the MCP writer with the link rewrite and the conflict answer, and the read-only view. It follows the base rule of [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
 
 ## What is there now
 
@@ -31,3 +31,12 @@ Every change to a workspace path's bytes or name goes through one gate in the se
 3. A link rewrite and an MCP write over unflushed text are logged changes that every page receives, not outside edits.
 4. Each answer of an outside-edit conflict leaves the other side in a draft, and fans no snapshot.
 5. Each rule has a test shown red with the rule removed.
+
+## Built
+
+- Step 1 landed on `main` at `cff7bcd89` and `64bf2dc17` (`crates/chan-server/src/path_gate.rs`, `bulk_transfer.rs`, `control_socket.rs`, `doc_sessions/*`, `scene_sessions/mod.rs`, `routes/{attachments,contacts,doc,drafts,files,metadata,mod,open,scene,storage,team_config,transfer}.rs`, `state.rs`, `crates/chan-workspace/src/{workspace,workspace_promotion,workspace_removal,workspace_removal_staged,rooted_fs,fs_ops,trash,drafts,draft_store,draft_files,no_replace*,paced_lock,file_identity,contacts/*}.rs`, `design.md`, `crates/chan-server/design.md`, `crates/chan-workspace/design.md`, and `web/packages/workspace-app/src/{demo/drafts*,components/FileEditorTab.replicaConflict.test.ts,state/docSyncReplica.conflict.test.ts}`).
+- Added the tenant-wide `PathGate` with exclusive tree locks and sorted per-path leases, bounded pre-publication deadline checks, unfinished staged-delete ancestor refusals (`409 delete_unfinished`), retained document and drawing destination refusals (`409 unwritten_edits`), staged draft promotion and removal lifecycles, obsolete xattr removal and readback checks, and isolated bulk-transfer lane streaming for classic text writes and uploads so stalled bodies hold no blocking-pool thread and release leases before streaming.
+- Verified with full integrated checks on Linux (`make shell-check`, `make workflow-check`, `make file-classes-check`, `make shortcuts-check`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo doc --locked --no-deps --workspace`, `11,641` passing Rust tests across 76 binaries under the socket sentinel, `cargo build --no-default-features`, `make web-check` with `20,963` passing web tests and clean production build, `make e2e-check`, `make browser-smoke-lib-test`, and `make check-windows-test-target`), native Windows 11 26H2 NTFS test execution (including all Windows-specific promotion, removal, draft, and file-route tests), behavioral probes, and mutation checks.
+- Remaining: step 2 (hosted MCP adapter as `$mcp`, split link rewrite as `$links`, and non-destructive document conflict drafts with no-snapshot resolution) and step 3 (read-only route facade, compile-fail visibility probes, and fail-closed source walk).
+
+Next: build.
