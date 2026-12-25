@@ -9465,7 +9465,7 @@ mod tests {
             "the draft holds the recovered drawing: {kept}"
         );
         assert!(
-            matches!(written, Some(Err(ChanError::StaleDraft { .. }))),
+            matches!(written, Some(Err(ChanError::BusyDraft { .. }))),
             "the write at the record's removal is refused: {written:?}"
         );
     }

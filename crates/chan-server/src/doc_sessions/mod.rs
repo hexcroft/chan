@@ -27452,7 +27452,7 @@ mod tests {
                 "(the pair, the draft) once the pair is gone"
             );
             assert!(
-                matches!(meanwhile, Err(ChanError::StaleDraft { .. })),
+                matches!(meanwhile, Err(ChanError::BusyDraft { .. })),
                 "the write before the pair's removal is refused: {meanwhile:?}"
             );
             let later = write_draft(&fx.workspace, "recovered-a.md", "edited").await;
@@ -27522,7 +27522,7 @@ mod tests {
             assert!(loader.await.unwrap_err().is_cancelled());
             let meanwhile = write_draft(&fx.workspace, "recovered-a.md", "edited").await;
             assert!(
-                matches!(meanwhile, Err(ChanError::StaleDraft { .. })),
+                matches!(meanwhile, Err(ChanError::BusyDraft { .. })),
                 "a write while the job holds the draft is refused: {meanwhile:?}"
             );
             hold.release();
