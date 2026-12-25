@@ -134,7 +134,8 @@ async function heldFolderMove(heard = true) {
   return {
     async answer(): Promise<void> {
       files = files.map((p) => (p.startsWith(`${FOLDER}/`) ? `${MOVED_TO}${p.slice(FOLDER.length)}` : p));
-      answerNow({ renamed: [[FOLDER, MOVED_TO]], conflicts: [], rewritten: [] });
+      // The server names the item it moved with no intent recorded, which a pumped tab follows as a rename.
+      answerNow({ renamed: [[FOLDER, MOVED_TO]], conflicts: [], rewritten: [], items: [{ from: { root: "workspace", path: FOLDER }, to: { root: "workspace", path: MOVED_TO }, intent_id: null }] });
       await moving;
       await settle();
     },

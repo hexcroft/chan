@@ -266,8 +266,10 @@ export interface MovedFrame {
   readonly done: boolean;
 }
 
-/// 128 random bits in lowercase hex.
-const INTENT_ID = /^[0-9a-f]{32}$/;
+/// A move's intent id: 128 random bits in lowercase hex.
+export function isIntentId(x: unknown): x is string {
+  return typeof x === "string" && /^[0-9a-f]{32}$/.test(x);
+}
 
 /// A canonical workspace-relative POSIX path: nonempty, with no leading or trailing `/` and no empty, `.` or `..` component.
 export function isCanonicalPath(x: unknown): x is string {
@@ -279,7 +281,7 @@ export function readMovedFrame(x: unknown): MovedFrame | null {
   if (!isRecord(x) || x.type !== "moved") return null;
   const { from, to, epoch, intent_id: intentId, done } = x;
   if (!isCanonicalPath(from) || !isCanonicalPath(to) || from === to) return null;
-  if (typeof epoch !== "string" || typeof intentId !== "string" || !INTENT_ID.test(intentId) || typeof done !== "boolean") return null;
+  if (typeof epoch !== "string" || !isIntentId(intentId) || typeof done !== "boolean") return null;
   return { from, to, epoch, intentId, done };
 }
 

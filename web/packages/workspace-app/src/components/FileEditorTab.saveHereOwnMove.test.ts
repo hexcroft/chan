@@ -140,7 +140,8 @@ function heldMove(from: string, to: string): HeldMove {
     moving: fileOps.moveTo(from, to),
     answer: () => {
       moveOnServer(from, to);
-      answerNow({ renamed: [[from, to]], conflicts: [], rewritten: [] });
+      // The server names the item it moved with no intent recorded, which a pumped tab follows as a rename.
+      answerNow({ renamed: [[from, to]], conflicts: [], rewritten: [], items: [{ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null }] });
     },
     fail,
     skip: fail,
@@ -162,7 +163,8 @@ function heldTransfer(sources: string[], destDir: string): HeldMove {
     answer: () => {
       const moved = sources.map((from) => ({ from, to: landing(from) }));
       for (const { from, to } of moved) moveOnServer(from, to);
-      answerNow({ moved, skipped: [], conflicts: [] });
+      // Each item moved with no intent recorded, which a pumped tab follows as a rename.
+      answerNow({ moved, skipped: [], conflicts: [], items: moved.map(({ from, to }) => ({ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null })) });
     },
     fail: () => failNow(new ApiError(500, "the disk is full")),
     // The server moved the entry beside the tab's folder and left that folder where it was.

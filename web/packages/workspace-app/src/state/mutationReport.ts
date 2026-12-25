@@ -14,6 +14,11 @@ export function uncertainOutcomeText(action: string, err: UncertainOutcomeError)
   return `${action} may have completed: no answer within ${err.timeoutMs / 1000} s`;
 }
 
+/// The sentence for a move named by `action` whose answer came but named what moved in a form the page could not check against its request: the server may have moved it, so the page says so, never that it failed.
+export function unreadMoveText(action: string): string {
+  return `${action} may have completed: its answer did not say what moved`;
+}
+
 /// When `err` is an uncertain outcome, run `refresh` at once and answer the sentence for `action`; otherwise null, and the caller says its own failure. `refresh` is null where the announcing frame is the only refresh: a session conflict's overwrite, whose bar the tab's pump or its drawing's session sets from its own `conflict` frame, the server's announcement of the overwrite, and a read would set that flag outside what they hold.
 export function reportUncertainOutcome(
   action: string,

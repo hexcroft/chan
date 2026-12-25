@@ -536,6 +536,18 @@ export type MoveResponse = {
   /// Source files where the rewrite was abandoned because the file
   /// changed between read and CAS-write. The on-disk rename stands.
   conflicts: string[];
+  /// The item the move moved: `[]` for a no-op (the same path, or a hard
+  /// link to it). Absent from a server that names no items. Read only
+  /// through `readMoveAnswer`, which checks it against the request.
+  items?: MoveItem[];
+};
+
+/// One top-level item a move moved: where it was, where it went, and the
+/// intent the server recorded for it, or null where it moved with none.
+export type MoveItem = {
+  from: { root: string; path: string };
+  to: { root: string; path: string };
+  intent_id: string | null;
 };
 
 /// FB clipboard + multi-drag multi-entry move/copy (POST /api/fs/transfer).
@@ -549,6 +561,10 @@ export type TransferResponse = {
   skipped: string[];
   /// Link-rewrite CAS conflicts accumulated across moved entries.
   conflicts: string[];
+  /// For a move, the items that moved, paired with `moved` in order; `[]`
+  /// for a copy. Absent from a server that names no items. Read only
+  /// through `readTransferAnswer`, which checks it against the request.
+  items?: MoveItem[];
 };
 
 export type DraftInspectResponse = {

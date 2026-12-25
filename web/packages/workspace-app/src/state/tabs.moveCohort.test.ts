@@ -289,7 +289,9 @@ describe("a load reading as the move is sent", () => {
     reads[0]!.answer("hello\n", answer("notes/a.md", "hello\n"));
     await settle();
     const installed = pumpBindingOf(readTab(id)!) !== null;
-    request.answer(renamed("notes/a.md", "notes/b.md"));
+    // The item moved with no intent recorded, which a pumped tab follows as a rename.
+    const item = { from: { root: "workspace", path: "notes/a.md" }, to: { root: "workspace", path: "notes/b.md" }, intent_id: null };
+    request.answer({ ...renamed("notes/a.md", "notes/b.md"), items: [item] } as MoveResponse);
     await done;
     await settle();
 

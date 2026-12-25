@@ -21,6 +21,7 @@ import {
   type ConflictDisk,
 } from "../api/client";
 import { ApiError, apiErrorCode, errorText, UncertainOutcomeError } from "../api/errors";
+import type { SourceEvidence } from "../api/moveEvidence";
 import {
   clientPathOf,
   displayPath,
@@ -13425,6 +13426,8 @@ interface OwnMoveEntry {
   hub: Mirror | undefined;
   /// The request has ended without mapping the tab.
   ended: boolean;
+  /// The answer said nothing moved for the tab's source (a no-op, a skip, or a refusal before any rename): its release asks nothing of the tab's file but what was put off while the move was out.
+  unmoved: boolean;
 }
 
 /// A move this page asked for, from its send (`issueOwnMove`) to its end (`endOwnMove`).
@@ -13451,14 +13454,53 @@ export function issueOwnMove(sources: readonly string[]): OwnMove {
   return move;
 }
 
-/// The answer of `move` maps its source `from` to `to`: each tab the move captured at or under `from` that still stands as captured moves to the same place under `to` (`rekeyEntry`), and a word that its file went, heard from the path it left while the move was out, ends in that turn (`clearMovedTabMissing`). No other tab moves or is cleared, one at `from` or `to` now included.
-export function answerOwnMove(move: OwnMove, from: string, to: string): void {
+/// The answer of `move` says `evidence` of its source `from`, and each tab the move captured at or under `from` that still stands as captured (`entryTab`) acts on it; no other tab does, one at `from` or at the destination now included. A tab no pump holds takes the mapping of an item that moved, whatever the server recorded of it (`mapEntry`). A pumped tab takes a mapping only where the item moved with no intent recorded (`legacy`), the one case its pump has nothing to follow; otherwise the answer is only a word for its pump to look up at the path it dialed (`moveHint`), provisional for an item with an intent and none where the answer cannot say, since an answer never proves where a document's history went. A tab left at its path is released at the move's end: one the answer said nothing moved for asks nothing then but what it put off (`releaseEntries`). A pump stopped because a move could not be verified takes nothing from any answer.
+export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvidence): void {
   for (const e of [...move.entries]) {
     if (e.source !== from) continue;
-    move.entries.delete(e);
-    heldEntries.delete(e);
-    if (rekeyEntry(e, mappedPath(e.path, from, to))) clearMovedTabMissing(e.tabId);
+    const t = entryTab(e);
+    if (t === null || stoppedUnverified(t)) {
+      move.entries.delete(e);
+      heldEntries.delete(e);
+      continue;
+    }
+    const pumped = pumpedLoad(t);
+    switch (evidence.kind) {
+      case "legacy":
+        mapEntry(move, e, mappedPath(e.path, from, evidence.to));
+        break;
+      case "durable":
+      case "older":
+        if (!pumped) mapEntry(move, e, mappedPath(e.path, from, evidence.to));
+        else hintEntry(e, t, evidence.kind === "durable" ? "provisional" : "none");
+        break;
+      case "unknown":
+        if (pumped) hintEntry(e, t, "none");
+        break;
+      case "unmoved":
+        e.unmoved = true;
+        break;
+    }
   }
+}
+
+/// The tab `e` captured moves where the answer of `move` took its item, and a word that its file went, heard from the path it left while the move was out, ends in that turn (`clearMovedTabMissing`).
+function mapEntry(move: OwnMove, e: OwnMoveEntry, to: string): void {
+  move.entries.delete(e);
+  heldEntries.delete(e);
+  if (rekeyEntry(e, to)) clearMovedTabMissing(e.tabId);
+}
+
+/// The pump of `t`, the tab `e` captured, hears the answer's word of its move and looks the document up at the path it dialed: a follow speaks for the tab from here, so a load the move cut short is its to take up, never a read at either path. The tab stays at its path and its entry is released at the move's end, when a pump that does not follow (one with no epoch to look up, which a word of nothing leaves as it was) is checked as any other.
+function hintEntry(e: OwnMoveEntry, t: FileTab, evidence: "provisional" | "none"): void {
+  takeCut(e);
+  pumpFor(t.id)?.moveHint(evidence);
+}
+
+/// Whether the pump of `t`'s life stopped because a move could not be verified: nothing proved where its document went, the text is only the tab's, and no later word, an answer of the page's own move included, takes the tab anywhere.
+function stoppedUnverified(t: FileTab): boolean {
+  const reading = untrack(() => replicaReadingOf(t));
+  return reading?.stop === "moved" && reading.unverified === true;
 }
 
 /// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. A word that a tab's file went, put off by path while that path was leaving (`ownMoveDefers`), is asked again for a tab no such move captured (`askPathHeldAgain`). Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`).
@@ -13502,7 +13544,7 @@ function captureEntries(sources: readonly string[]): Set<OwnMoveEntry> {
     entries.add({
       source, tabId: t.id, lifetime: t.tabLifetimeId, path: t.path, renames: renamesFollowed(t.id),
       loads: tabLoadVersions.get(t.id), reading: tabLoadControllers.has(t.id),
-      binding: pumpBindingOf(t), hub: untrack(() => hubFor(t.id)), ended: false,
+      binding: pumpBindingOf(t), hub: untrack(() => hubFor(t.id)), ended: false, unmoved: false,
     });
   }
   return entries;
@@ -13527,18 +13569,21 @@ function entryTab(e: OwnMoveEntry): FileTab | null {
   return t;
 }
 
-/// Releases each entry whose move has ended without mapping its tab, once no move this page asked for takes its path away (`leavesByOwnMove`), whether or not that move captured the tab: one sent before the tab opened takes the file away all the same. A tab that still stands as captured (`entryTab`) takes up what it put off while the path was leaving, once. A load the move cut short, on a tab that still holds no buffer of its own, is read again at the path the tab names, as a first open reads it: a file put back there is installed, and one not there reads as missing. The check of the file the other tabs take would find a file there and read nothing, leaving an empty editor. A tab that holds a buffer keeps it and has its file asked about: a pump checks its own, and a tab with no live session is asked about at the files route (`checkFileIsThere`), since a move with no answer may have taken its file.
+/// Releases each entry whose move has ended without mapping its tab, once no move this page asked for takes its path away (`leavesByOwnMove`), whether or not that move captured the tab: one sent before the tab opened takes the file away all the same. A tab that still stands as captured (`entryTab`) takes up what it put off while the path was leaving, once. A load the move cut short, on a tab that still holds no buffer of its own, is read again at the path the tab names, as a first open reads it: a file put back there is installed, and one not there reads as missing. The check of the file the other tabs take would find a file there and read nothing, leaving an empty editor. A tab that holds a buffer keeps it and has its file asked about: a pump checks its own, and a tab with no live session is asked about at the files route (`checkFileIsThere`), since a move with no answer may have taken its file. Where the answer said nothing moved for the tab, its file is where it was, and only a word put off while the move was out is asked again: a cut load, a check a word started (`ownMoveDefers`), or a pump's check waiting for the move's end.
 function releaseEntries(): void {
   for (const e of [...heldEntries]) {
     if (!e.ended || leavesByOwnMove(e.path)) continue;
     heldEntries.delete(e);
     const t = entryTab(e);
     if (t === null) continue;
-    if (takeCut(e) && !holdsOwnBuffer(t)) {
+    const cut = takeCut(e);
+    const putOff = takePutOff(e) || (pumpedLoad(t) && untrack(() => replicaReadingOf(t))?.checking === true);
+    if (cut && !holdsOwnBuffer(t)) {
       t.fileMissing = null;
       t.loading = true;
       void loadTabContent(t.id, t.path);
-    } else if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
+    } else if (e.unmoved && !cut && !putOff) continue;
+    else if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
     else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
   }
 }
@@ -13554,16 +13599,24 @@ function ownMoveDefers(tabId: string, path: string): boolean {
   return true;
 }
 
-/// Asks again about each tab whose file a word said went while a move this page asked for took its path away (`ownMoveDefers`), once no such move takes that path away, where the tab is of the same life and still at that path. A tab a move captured as it stands (`heldByOwnMove`) is left to its entry, which asks once it is released (`releaseEntries`). A pump checks its own file, and a tab with no live session is asked about at the files route (`checkFileIsThere`).
+/// Asks again about each tab whose file a word said went while a move this page asked for took its path away (`ownMoveDefers`), once no such move takes that path away, where the tab is of the same life and still at that path. A tab a move captured as it stands (`heldByOwnMove`) is left to its entry, which takes the word up once it is released (`releaseEntries`, `takePutOff`). A pump checks its own file, and a tab with no live session is asked about at the files route (`checkFileIsThere`).
 function askPathHeldAgain(): void {
   for (const [tabId, held] of [...pathHeldChecks]) {
-    if (leavesByOwnMove(held.path)) continue;
+    if (leavesByOwnMove(held.path) || heldByOwnMove(tabId)) continue;
     pathHeldChecks.delete(tabId);
     const t = liveFileTabById(tabId);
-    if (t === null || t.tabLifetimeId !== held.lifetime || t.path !== held.path || heldByOwnMove(tabId)) continue;
+    if (t === null || t.tabLifetimeId !== held.lifetime || t.path !== held.path) continue;
     if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
     else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
   }
+}
+
+/// Takes the word put off for the tab `e` captured (`ownMoveDefers`), once: true where one was heard at the path the entry holds, in the tab's life.
+function takePutOff(e: OwnMoveEntry): boolean {
+  const held = pathHeldChecks.get(e.tabId);
+  if (held === undefined || held.lifetime !== e.lifetime || held.path !== e.path) return false;
+  pathHeldChecks.delete(e.tabId);
+  return true;
 }
 
 /// Whether a move this page asked for that captured the tab of `tabId`, standing as captured (`entryTab`), still takes its path away: from the send until the answer maps the tab or the release of its entry, a word that its file is not at that path is the move's own. A tab opened, reloaded or replaced after the send is no such tab: what is said of its path is said of it.

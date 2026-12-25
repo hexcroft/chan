@@ -581,11 +581,11 @@ function boundSettled(b: Bound): boolean {
   return !b.lost && !leftBinding(b) && b.pump.settledNow();
 }
 
-/// A pump whose tab left its binding stops as the server stops one whose file moved: nothing it holds is sent again, and nothing reads saved.
+/// A pump whose tab left its binding stops as the server stops one whose file moved: nothing it holds is sent again, and nothing reads saved. A check of whether the file is gone that it was running or waiting to run asks nothing more, so none is under way: the path it would ask about is no longer the tab's.
 function readingOf(b: Bound): PumpReading {
   const reading = b.pump.reading();
   if (!b.lost && !leftBinding(b)) return reading;
-  return { ...reading, status: "offline", stop: reading.stop ?? "moved" };
+  return { ...reading, status: "offline", stop: reading.stop ?? "moved", checking: false };
 }
 
 /// Tells the readers of `id`'s pump reading, and the sync module, that it may have moved.
