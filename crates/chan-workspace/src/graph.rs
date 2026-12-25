@@ -19,7 +19,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -1061,30 +1061,58 @@ impl GraphView {
     pub fn forget_under(&self, prefix: &str) -> Result<()> {
         tracing::debug!(prefix, "graph::forget_under");
         let conn = self.writer.lock().unwrap();
+        Self::delete_under(&conn, prefix)
+    }
+
+    /// [`forget_under`](Self::forget_under) that waits for the writer only
+    /// until `deadline`, trying it every 10 ms: `Ok(false)` once the
+    /// deadline has passed with the writer still held elsewhere (a reindex,
+    /// say), with nothing deleted, so a caller that may give up never
+    /// queues behind a long write. `Ok(true)` once the same deletes have
+    /// committed. A poisoned writer is taken.
+    pub(crate) fn forget_under_until(&self, prefix: &str, deadline: Instant) -> Result<bool> {
+        tracing::debug!(prefix, "graph::forget_under_until");
+        let Some(conn) = crate::paced_lock::mutex_until(&self.writer, deadline) else {
+            return Ok(false);
+        };
+        Self::delete_under(&conn, prefix)?;
+        Ok(true)
+    }
+
+    /// Hold the writer until the guard is dropped, so a test can stand in
+    /// for a long write and watch a bounded wait give up.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn hold_writer_for_test(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The deletes of [`forget_under`](Self::forget_under), in one
+    /// transaction on the writer `conn` the caller holds.
+    ///
+    /// A path is under `prefix` when it equals it or begins with it and a
+    /// `/`, compared byte for byte. `LIKE` would fold ASCII case, so
+    /// forgetting `notes` would drop `Notes/b.md` on a filesystem that tells
+    /// the two apart. The subtree is instead the range from `prefix/` up to
+    /// `prefix0` (`0` follows `/`), which the columns' default `BINARY`
+    /// collation compares as bytes, and which the primary keys can serve.
+    fn delete_under(conn: &Connection, prefix: &str) -> Result<()> {
         let tx = conn.unchecked_transaction()?;
-        // LIKE-escape the prefix so a literal `_` or `%` in a path
-        // doesn't widen the match. Pair with `ESCAPE '\\'`.
-        let subtree_like = format!("{}/%", like_escape(prefix));
+        let (first, past) = (format!("{prefix}/"), format!("{prefix}0"));
         tx.execute(
-            "DELETE FROM edges WHERE src = ?1 \
-             OR src LIKE ?2 ESCAPE '\\'",
-            params![prefix, subtree_like],
+            "DELETE FROM edges WHERE src = ?1 OR (src >= ?2 AND src < ?3)",
+            params![prefix, first, past],
         )?;
-        tx.execute(
-            "DELETE FROM headings WHERE rel_path = ?1 \
-             OR rel_path LIKE ?2 ESCAPE '\\'",
-            params![prefix, subtree_like],
-        )?;
-        tx.execute(
-            "DELETE FROM nodes WHERE rel_path = ?1 \
-             OR rel_path LIKE ?2 ESCAPE '\\'",
-            params![prefix, subtree_like],
-        )?;
-        tx.execute(
-            "DELETE FROM text_files WHERE rel_path = ?1 \
-             OR rel_path LIKE ?2 ESCAPE '\\'",
-            params![prefix, subtree_like],
-        )?;
+        for table in ["headings", "nodes", "text_files"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE rel_path = ?1 \
+                     OR (rel_path >= ?2 AND rel_path < ?3)"
+                ),
+                params![prefix, first, past],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1789,6 +1817,79 @@ mod tests {
     fn count(g: &GraphView, sql: &str) -> i64 {
         let conn = g.reader().unwrap();
         conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// While another thread holds the writer (for 10 s at most, released once
+    /// the forget answers), a forget bounded by a 1 s deadline gives up at
+    /// the deadline, real wall clock, well before the holder would let go,
+    /// and deletes nothing; with the writer free the same forget drops the
+    /// subtree's rows, the four tables alike, and keeps the rest.
+    #[test]
+    fn forget_under_until_gives_up_at_its_deadline_while_the_writer_is_held() {
+        use std::time::{Duration, Instant};
+        let tmp = TempDir::new().unwrap();
+        let g = GraphView::open(&tmp.path().join("graph.sqlite")).unwrap();
+        g.writer
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO nodes(rel_path, kind, mtime, size) VALUES
+                    ('gone/a.md', 'file', 1, 1), ('gone/sub/b.md', 'file', 1, 1),
+                    ('kept.md', 'file', 1, 1);
+                INSERT INTO edges(src, dst, kind) VALUES
+                    ('gone/a.md', 'kept.md', 'link'), ('kept.md', 'gone/a.md', 'link');
+                INSERT INTO headings(rel_path, level, text, anchor, ord) VALUES
+                    ('gone/a.md', 1, 'A', 'a', 0), ('kept.md', 1, 'K', 'k', 0);
+                INSERT INTO text_files(rel_path, mtime, size) VALUES
+                    ('gone/c.txt', 1, 1), ('kept.txt', 1, 1);",
+            )
+            .unwrap();
+        let rows = |g: &GraphView| {
+            [
+                count(g, "SELECT COUNT(*) FROM nodes"),
+                count(g, "SELECT COUNT(*) FROM edges"),
+                count(g, "SELECT COUNT(*) FROM headings"),
+                count(g, "SELECT COUNT(*) FROM text_files"),
+            ]
+        };
+        let before = rows(&g);
+        assert_eq!(before, [3, 2, 2, 2]);
+
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let released = released;
+                let guard = g.hold_writer_for_test();
+                held_tx.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(10));
+                drop(guard);
+            });
+            held.recv().unwrap();
+            let start = Instant::now();
+            let forgot = g
+                .forget_under_until("gone", start + Duration::from_secs(1))
+                .unwrap();
+            let waited = start.elapsed();
+            drop(release);
+            assert!(!forgot, "forgot while the writer was held");
+            assert!(
+                waited >= Duration::from_secs(1) && waited < Duration::from_secs(5),
+                "gave up after {waited:?}"
+            );
+            assert_eq!(rows(&g), before, "deleted while the writer was held");
+        });
+
+        assert!(g
+            .forget_under_until("gone", Instant::now() + Duration::from_secs(1))
+            .unwrap());
+        assert_eq!(g.files().unwrap(), ["kept.md"]);
+        assert_eq!(rows(&g), [1, 1, 1, 1]);
+        assert_eq!(
+            g.backlinks("gone/a.md").unwrap().len(),
+            1,
+            "inbound edge kept"
+        );
     }
 
     #[test]

@@ -355,6 +355,7 @@ impl SelfWrites {
     /// POSIX form returned by Workspace's accessors; the dedupe queue
     /// lives in that same coordinate system since the watcher's
     /// `WatchEvent.path` is also workspace-relative.
+    #[cfg(test)]
     pub fn note(&self, rel: &str) {
         self.note_from(rel, None);
     }

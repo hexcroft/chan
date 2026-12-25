@@ -86,6 +86,10 @@ pub struct AppState {
     /// browser reload until explicit close, workspace close, shutdown,
     /// cap eviction, or idle prune.
     pub terminal_sessions: Arc<TerminalRegistry>,
+    /// The tenant's path gate, shared with both editor registries: every
+    /// registered path operation is admitted through it
+    /// ([`crate::path_gate`]).
+    pub gate: Arc<crate::path_gate::PathGate>,
     /// Live co-editing document sessions. The doc WebSocket route
     /// attaches editors here; the flusher and reconciler tasks keep
     /// the sessions and the disk in step. Survives `/api/storage/
@@ -97,6 +101,12 @@ pub struct AppState {
     /// keep the sessions and the disk in step. Same reset semantics as
     /// `doc_sessions`.
     pub scene_sessions: Arc<crate::scene_sessions::SceneRegistry>,
+    /// The folders streamed disk-path writes must make and those a move's
+    /// destination lacked, provisional until the write or the move has
+    /// ended, its take-back of them included ([`ProvisionalFolders`]): what
+    /// a caller asks before it acts on a folder one of them may still
+    /// remove.
+    pub(crate) provisional_folders: Arc<ProvisionalFolders>,
     /// Process-wide shutdown signal. Fires once SIGINT/SIGTERM or
     /// the idle-timeout watcher trip. Long-lived handlers (e.g.
     /// `/ws`) observe this to close their sockets promptly so axum's
@@ -281,6 +291,148 @@ pub struct WorkspaceCell {
 /// pool always finds a thread.
 pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
 
+/// What a mutation of a set of prefixes holds from its admission
+/// ([`AppState::admit_mutation`]): the keys of every path it may touch, the
+/// claim whose fences keep a new admission from adding a path under the
+/// prefixes, and the lease it hands to the session and history work it does
+/// on those paths. It holds them to its end, or until it turns into its
+/// fenced state ([`Self::into_fenced`]), which lets the keys and the lease
+/// go and keeps the claim. The claim goes first when it drops, then the
+/// keys and the tree.
+pub(crate) struct MutationPaths {
+    /// The paths whose keys the lease holds, sorted: the prefixes, the paths
+    /// held by their exact keys beside them, and every indexed history and
+    /// live document and drawing at or under the prefixes.
+    pub(crate) keys: Vec<String>,
+    _claim: crate::doc_sessions::Claim,
+    pub(crate) lease: crate::path_gate::Lease,
+}
+
+/// A mutation's paths in their fenced state ([`MutationPaths::into_fenced`]):
+/// the claim and the sealed keys, with no lease.
+pub(crate) type FencedPaths = crate::path_gate::Fenced<crate::doc_sessions::Claim>;
+
+/// The folders a streamed disk-path write must make, registered as
+/// provisional from before its stage job starts until the write has ended,
+/// its take-back of them included, and every folder a move's destination
+/// lacked, registered from before its seal's job is spawned until the move
+/// has ended (`routes::files::seal_move`): for each folder, how many live
+/// holds ([`ProvisionalHold`]) name it, and a count of the holds of a folder
+/// or more that were let go. While a hold names a folder, the write or the
+/// move that holds it may still remove that folder, if the write ends with
+/// its file not holding its body or the move renames nothing.
+///
+/// A caller that must not build on such a folder takes a mark
+/// ([`Self::mark`]) before its look at its folders, under its lease, and asks
+/// [`Self::settled_since`] after it, with the folders it found: true means no
+/// hold names any of them and none was let go between the two, so none of
+/// them was provisional at any time in between.
+///
+/// An entry is a folder's workspace-relative path exactly as
+/// [`chan_workspace::MissingFolders::missing`] holds it, which is the
+/// spelling the gate's keys and `session_path` use
+/// (`chan_workspace::fs_ops::rel_path_text`): `/` between components, no
+/// leading or trailing slash, no empty or `.` component. The root is never an
+/// entry. A caller of [`Self::settled_since`] spells its folders so.
+///
+/// The lock is a `std` one, held across no await and no file operation; a
+/// poisoned one is recovered, as the sessions' state locks are.
+#[derive(Default)]
+pub(crate) struct ProvisionalFolders(Mutex<(HashMap<String, usize>, u64)>);
+
+impl ProvisionalFolders {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (HashMap<String, usize>, u64)> {
+        // A poisoned lock is recovered: nothing done under the guard panics,
+        // so no change of the counts is left half made.
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Register `folders` as provisional until the returned hold drops: each
+    /// is counted up once. A hold of no folder registers nothing, and its
+    /// drop counts no release.
+    pub(crate) fn hold(self: &Arc<Self>, folders: &[String]) -> ProvisionalHold {
+        if !folders.is_empty() {
+            let mut held = self.lock();
+            for folder in folders {
+                *held.0.entry(folder.clone()).or_default() += 1;
+            }
+        }
+        ProvisionalHold {
+            registry: Arc::clone(self),
+            folders: folders.to_vec(),
+        }
+    }
+
+    /// How many holds of a folder or more were let go so far: the mark a
+    /// caller takes before its look, for [`Self::settled_since`].
+    pub(crate) fn mark(&self) -> u64 {
+        self.lock().1
+    }
+
+    /// Whether no hold was let go since `mark` and none names any of
+    /// `folders`, spelled as entries are. An empty list answers by the mark
+    /// alone: true while no hold was let go since it.
+    pub(crate) fn settled_since(&self, mark: u64, folders: &[String]) -> bool {
+        let held = self.lock();
+        held.1 == mark && folders.iter().all(|folder| !held.0.contains_key(folder))
+    }
+}
+
+/// A streamed write's registration of the folders it makes, or a move's of
+/// the folders its destination lacked, as provisional
+/// ([`ProvisionalFolders::hold`]): its drop counts each folder down, removes
+/// an entry that reaches zero, and counts one release.
+pub(crate) struct ProvisionalHold {
+    registry: Arc<ProvisionalFolders>,
+    folders: Vec<String>,
+}
+
+impl Drop for ProvisionalHold {
+    fn drop(&mut self) {
+        if self.folders.is_empty() {
+            return;
+        }
+        let mut held = self.registry.lock();
+        for folder in &self.folders {
+            if let Some(count) = held.0.get_mut(folder) {
+                *count -= 1;
+                if *count == 0 {
+                    held.0.remove(folder);
+                }
+            }
+        }
+        held.1 += 1;
+    }
+}
+
+impl MutationPaths {
+    /// The mutation turned into its fenced state
+    /// ([`Mutation::into_fenced`](crate::path_gate::Mutation::into_fenced)):
+    /// the claim's fences stay raised and the sealed keys are kept, and the
+    /// keys and the tree go once the lease's last share drops, so a caller
+    /// turns once every job it gave a share to has returned. Its owner
+    /// re-enters, with the tree shared
+    /// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)) or, for a
+    /// checked change of names, exclusive
+    /// ([`Fenced::reenter_exclusive`](crate::path_gate::Fenced::reenter_exclusive)).
+    /// A workspace copy, a move, a folder's delete and the delete of a file
+    /// on another device are the mutations that turn; a move and a folder's
+    /// delete re-enter exclusive for their renames, and every other re-entry
+    /// is shared. Meanwhile only the claimed
+    /// prefixes are refused: an exact key beside them (a copy's
+    /// destination folder, the root's key for a copy into the root) is free to
+    /// any admission, so what it guards is looked at again under the
+    /// re-entered lease, and a mutation of no prefix keeps nothing refused.
+    pub(crate) fn into_fenced(self) -> FencedPaths {
+        crate::path_gate::Mutation {
+            claim: self._claim,
+            keys: self.keys,
+            lease: self.lease,
+        }
+        .into_fenced()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateAccessError {
     #[error("workspace cell busy")]
@@ -339,6 +491,97 @@ impl AppState {
         } else {
             StateAccessError::Missing
         }
+    }
+
+    /// The sorted unique paths a mutation of `prefixes` must hold: the
+    /// prefixes themselves, the paths `exact` names beside them, and every
+    /// indexed history at or under the prefixes, as the document index names
+    /// them
+    /// ([`DocRegistry::indexed_paths`](crate::doc_sessions::DocRegistry::indexed_paths)),
+    /// and every live document and drawing at or under them. An index whose
+    /// inventory is incomplete is the error.
+    fn mutation_inventory(
+        &self,
+        prefixes: &[String],
+        exact: &[String],
+    ) -> Result<Vec<String>, chan_workspace::ChanError> {
+        let mut paths = self.doc_sessions.indexed_paths(prefixes)?;
+        for prefix in prefixes {
+            paths.extend(self.doc_sessions.paths_at_or_under(prefix));
+            paths.extend(self.scene_sessions.paths_at_or_under(prefix));
+        }
+        paths.extend_from_slice(exact);
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    /// Whether every path of the tenant's inventory at or under `prefixes`
+    /// now ([`Self::mutation_inventory`], with no exact path) is one of
+    /// `sealed`, sorted: a subset, never an equality. A move sweeps its
+    /// destinations once it is admitted, retiring histories and evicting
+    /// sessions, so its inventory may have lost paths since its seal; what
+    /// this refuses is a path that came. It takes the history index's lock
+    /// and each registry's map lock, each a `std` lock held across no await
+    /// and no file operation, and its work grows with the index's rows
+    /// times the prefixes. An inventory that fails is the error.
+    pub(crate) fn inventory_stands(
+        &self,
+        prefixes: &[String],
+        sealed: &[String],
+    ) -> Result<bool, chan_workspace::ChanError> {
+        let inventory = self.mutation_inventory(prefixes, &[])?;
+        Ok(inventory
+            .iter()
+            .all(|path| sealed.binary_search(path).is_ok()))
+    }
+
+    /// Admit `op` to a mutation of `prefixes`, the one entry of every route
+    /// that creates, deletes, moves or transfers paths: the gate's mutation
+    /// admission
+    /// ([`PathGate::admit_mutation`](crate::path_gate::PathGate::admit_mutation))
+    /// over this tenant's inventory ([`Self::mutation_inventory`]), the
+    /// prefixes claimed in the document index over the histories it names. A
+    /// standing claim lets go of everything and the gate tries again until
+    /// the admission's deadline, where it answers busy. An inventory that
+    /// changed under the keys is planned again once, and a second change
+    /// answers busy at once. An inventory that fails is the admission's
+    /// failure.
+    ///
+    /// `exact` names paths held by their exact keys alone beside the
+    /// prefixes, a create's folders, a copy's destination folder and the
+    /// folders a move's destination lacks: they join the inventory, so the
+    /// lease holds them in the gate's one order and each look again at the
+    /// inventory takes them, and they are neither claimed nor looked under,
+    /// so a create never fences the folder it creates in, a copy never fences
+    /// the folder it copies into, and the root's key
+    /// ([`ROOT_KEY`](crate::path_gate::ROOT_KEY)) never covers the tree.
+    /// `cutoff` ends the admission earlier than its own deadline, as the
+    /// gate's cutoff does.
+    pub(crate) async fn admit_mutation(
+        &self,
+        workspace: &Arc<Workspace>,
+        op: crate::path_gate::Op,
+        prefixes: &[String],
+        exact: &[String],
+        cutoff: Option<tokio::time::Instant>,
+    ) -> Result<MutationPaths, crate::path_gate::Refused<chan_workspace::ChanError>> {
+        let docs = &self.doc_sessions;
+        docs.ensure_inventory(workspace).await;
+        let inventory = || self.mutation_inventory(prefixes, exact);
+        let claim = |_: &[String]| {
+            let indexed = docs.indexed_paths(prefixes)?;
+            docs.try_claim(prefixes, &indexed)
+        };
+        let admitted = self
+            .gate
+            .admit_mutation(op, cutoff, inventory, claim)
+            .await?;
+        Ok(MutationPaths {
+            keys: admitted.keys,
+            _claim: admitted.claim,
+            lease: admitted.lease,
+        })
     }
 }
 
@@ -498,7 +741,10 @@ pub(crate) mod test_support {
         // channel: the receiver stays on `false` while the state, which
         // owns the sender, lives.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let path_locks = Arc::new(crate::path_locks::PathLocks::default());
+        // A test state serves at once, as a tenant serves once its records
+        // are loaded.
+        let gate = crate::path_gate::PathGate::new();
+        gate.enable();
         AppState {
             library,
             unserve: chan_library::UnserveScope::Unsupported,
@@ -521,12 +767,14 @@ pub(crate) mod test_support {
                 control_socket: chan_library::terminal_sessions::ControlSocketEnv::None,
                 terminal,
             })),
-            doc_sessions: Arc::new(crate::doc_sessions::DocRegistry::with_path_locks(
-                path_locks.clone(),
-            )),
-            scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::with_path_locks(
-                path_locks,
-            )),
+            doc_sessions: Arc::new(crate::doc_sessions::DocRegistry::with_gate(Arc::clone(
+                &gate,
+            ))),
+            scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::with_gate(Arc::clone(
+                &gate,
+            ))),
+            provisional_folders: Arc::default(),
+            gate,
             shutdown_rx,
             scope_registry: Arc::new(crate::bus::ScopeRegistry::new()),
             survey_bus: Arc::new(crate::survey::SurveyBus::new()),
@@ -708,6 +956,91 @@ pub(crate) mod test_support {
         assert!(
             shutdown.has_changed().is_err(),
             "the shutdown receiver sees the channel close with the last owner"
+        );
+    }
+
+    /// The provisional folders: a folder is settled for a mark only while no
+    /// hold names it and no hold of a folder was let go since the mark. A
+    /// hold of `t` and `t/tasks` leaves `t/tasks` unsettled and `u` settled; a
+    /// second hold of `t/tasks`, taken and let go, leaves it unsettled for a
+    /// mark taken after that, by the first hold; once the first is let go too,
+    /// it is unsettled for a mark taken before that release and settled for
+    /// one taken after; and a hold of no folder, taken and let go, moves no
+    /// mark.
+    #[test]
+    fn a_provisional_folder_is_settled_only_with_no_hold_and_no_release_since_a_mark() {
+        let folders = Arc::new(super::ProvisionalFolders::default());
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mark = folders.mark();
+        let first = folders.hold(&names(&["t", "t/tasks"]));
+        let first_held = (
+            folders.settled_since(mark, &names(&["t/tasks"])),
+            folders.settled_since(mark, &names(&["u"])),
+        );
+        let second = folders.hold(&names(&["t/tasks"]));
+        drop(second);
+        let after_second = folders.mark();
+        let second_let_go = folders.settled_since(after_second, &names(&["t/tasks"]));
+        drop(first);
+        let after_first = folders.mark();
+        let first_let_go = (
+            folders.settled_since(after_second, &names(&["t/tasks"])),
+            folders.settled_since(after_first, &names(&["t/tasks"])),
+        );
+        drop(folders.hold(&[]));
+        let none_let_go = (
+            folders.mark() == after_first,
+            folders.settled_since(after_first, &names(&["t", "t/tasks"])),
+        );
+        assert_eq!(
+            (first_held, second_let_go, first_let_go, none_let_go),
+            ((false, true), false, (false, true), (true, true)),
+            "((the first held: t/tasks settled, u settled), the second let go: t/tasks settled \
+             for a mark after it, (the first let go: t/tasks settled for a mark before it, for \
+             one after it), (a hold of no folder let go: the mark unmoved, t and t/tasks still \
+             settled))"
+        );
+    }
+
+    /// One hold of several folders names each of them: while a hold of `t`
+    /// and `t/tasks` lives, a fresh mark is not settled for `u` beside
+    /// `t/tasks`, in either order, nor for `t` alone, and is for `u` alone and
+    /// for no folder. An empty list answers by the mark alone: once the hold
+    /// is let go it is settled for the mark of then and not for a mark from
+    /// before that release.
+    #[test]
+    fn a_provisional_hold_of_several_folders_names_each_of_them() {
+        let folders = Arc::new(super::ProvisionalFolders::default());
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let held = folders.hold(&names(&["t", "t/tasks"]));
+        let mark = folders.mark();
+        let while_held = (
+            folders.settled_since(mark, &names(&["u", "t/tasks"])),
+            folders.settled_since(mark, &names(&["t/tasks", "u"])),
+            folders.settled_since(mark, &names(&["t"])),
+            folders.settled_since(mark, &names(&["u"])),
+            folders.settled_since(mark, &[]),
+        );
+        drop(held);
+        let let_go = (
+            folders.settled_since(folders.mark(), &[]),
+            folders.settled_since(mark, &[]),
+        );
+        assert_eq!(
+            (while_held, let_go),
+            ((false, false, false, true, true), (true, false)),
+            "((while the hold lives: u and t/tasks, t/tasks and u, t, u, no folder), (the hold \
+             let go: no folder for a mark of then, for the mark from before the release))"
         );
     }
 

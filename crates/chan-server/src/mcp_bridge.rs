@@ -557,7 +557,8 @@ mod tests {
             let retrying_until = tokio::time::Instant::now() + HANG_GUARD / 2;
             let mut retries = 0;
             let swapping = loop {
-                let mut swapping = tokio::spawn(app.clone().oneshot(request()));
+                let mut swapping =
+                    tokio::spawn(crate::path_gate::top_level(app.clone().oneshot(request())));
                 tokio::select! {
                     biased;
                     started = &mut flush_started => {

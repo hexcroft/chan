@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use chan_workspace::{Position, TeamConfig, Workspace};
 use portable_pty::PtySize;
@@ -20,7 +21,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::desktop_window_ops::{CloseOpPolicy, CloseOutcome, DesktopWindowOp};
 use crate::handover_bus::{HandoverBus, HandoverReply};
 use crate::session_presence::{HandoverError, ParticipantState, SessionRegistry};
-use crate::state::{StateAccessError, WorkspaceCell};
+use crate::state::{AppState, StateAccessError, WorkspaceCell};
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::terminal_sessions::{AttachHandle, CreateOptions, RestartOverrides};
 use crate::{
@@ -797,9 +798,9 @@ pub struct ControlSocketCtx {
     /// The tenant's `/ws` event broadcast, which window commands ride to the
     /// SPA window they target.
     pub events_tx: broadcast::Sender<String>,
-    /// The watcher's suppression set, so a write this socket makes is not
-    /// echoed back as an external change.
-    pub self_writes: Arc<crate::self_writes::SelfWrites>,
+    /// Installed after recovery. An idle connection must not keep the tenant
+    /// alive, and an existing file needs only the workspace cell to open.
+    pub app_state: Arc<OnceLock<std::sync::Weak<AppState>>>,
     pub terminal_registry: TerminalRegistryCell,
     pub survey_bus: Arc<crate::survey::SurveyBus>,
     pub window_bus: Arc<crate::window_bus::WindowBus>,
@@ -1040,7 +1041,17 @@ async fn serve_connection(conn: transport::Conn, ctx: ControlSocketCtx) {
     serve_connection_parts(read, write, ctx).await;
 }
 
-async fn serve_connection_parts<R, W>(read: R, mut write: W, ctx: ControlSocketCtx)
+/// Serve one request over `read` and `write`: a top-level operation of the
+/// path gate's checks ([`crate::path_gate::top_level`]).
+async fn serve_connection_parts<R, W>(read: R, write: W, ctx: ControlSocketCtx)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    crate::path_gate::top_level(serve_request(read, write, ctx)).await;
+}
+
+async fn serve_request<R, W>(read: R, mut write: W, ctx: ControlSocketCtx)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -1350,7 +1361,7 @@ where
         library_id,
         workspace_cell,
         events_tx,
-        self_writes,
+        app_state,
         terminal_registry,
         survey_bus,
         window_bus,
@@ -1392,16 +1403,23 @@ where
                 if let Err(message) = require_connected_window(session_registry, &window_id) {
                     return ControlResponse::Error { message };
                 }
-                return into_response(open_path_standalone(
-                    files,
-                    &window_id,
-                    &path,
-                    destination,
-                    focus,
-                    chan_library::MissingPath::Create,
-                    session_registry,
-                    events_tx,
-                ));
+                let files = Arc::clone(files);
+                let session_registry = Arc::clone(session_registry);
+                let events_tx = events_tx.clone();
+                let result = crate::routes::run_blocking("open", move || {
+                    open_path_standalone(
+                        &files,
+                        &window_id,
+                        &path,
+                        destination,
+                        focus,
+                        chan_library::MissingPath::Create,
+                        &session_registry,
+                        &events_tx,
+                    )
+                })
+                .await;
+                return into_response(result.unwrap_or_else(|_| Err("open task failed".into())));
             }
             let workspace = match workspace_from_cell(workspace_cell) {
                 Ok(workspace) => workspace,
@@ -1441,9 +1459,9 @@ where
             if let Err(message) = require_connected_window(session_registry, &window_id) {
                 return ControlResponse::Error { message };
             }
-            into_response(open_path(
+            let result = open_path(
                 &workspace,
-                self_writes,
+                || app_state.get()?.upgrade(),
                 &window_id,
                 &path,
                 destination,
@@ -1451,7 +1469,9 @@ where
                 chan_library::MissingPath::Create,
                 session_registry,
                 events_tx,
-            ))
+            )
+            .await;
+            into_response(result.map_err(|error| error.message))
         }
         ControlRequest::OpenGraphLink {
             window_id,
@@ -2349,8 +2369,9 @@ struct TeamRequest {
 /// config.toml text, stamps `created_at` when omitted, validates, then
 /// either emits the paste-and-run bootstrap script (`--script`) or writes
 /// `config.toml` + the regenerated `bootstrap.md` + the dir tree through
-/// the Workspace sandbox AND brings the team up server-side via the
-/// terminal registry (lead first). `load` reads + validates
+/// the Workspace sandbox, as one operation of the tenant's path gate
+/// (`routes::team_config::write_team`), AND brings the team up server-side
+/// via the terminal registry (lead first). `load` reads + validates
 /// `{dir}/config.toml`, then emits the script (`--script`) or a one-line
 /// summary. All the config logic lives in `routes::team_config` so the CLI
 /// path and the HTTP route share one source of truth (the bootstrap is
@@ -2361,7 +2382,7 @@ struct TeamRequest {
 async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlResponse {
     use crate::routes::team_config::{
         ensure_created_at, generate_bootstrap_script, read_team_config, team_grid_shape,
-        validate_team_config, write_team_config,
+        validate_team_config, write_team, TeamWrite,
     };
 
     let TeamRequest {
@@ -2448,11 +2469,32 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
                     }
                 }
             }
-            if let Err(message) =
-                write_team_config(&workspace, dir, &config, brief_content.as_deref())
-            {
-                return ControlResponse::Error { message };
-            }
+            // The write is admitted by the tenant's path gate, which only a
+            // live tenant has: unset before recovery or gone at a close,
+            // nothing is written.
+            let Some(state) = ctx.app_state.get().and_then(std::sync::Weak::upgrade) else {
+                return ControlResponse::Error {
+                    message: crate::error::WORKSPACE_BUSY.to_string(),
+                };
+            };
+            let write = TeamWrite {
+                dir: dir.to_owned(),
+                config: config.clone(),
+                brief: brief_content,
+                keep_config: false,
+                keep_bootstrap: false,
+            };
+            let written = write_team(state, Arc::clone(&workspace), write, window_id.clone()).await;
+            let written = match written {
+                Ok(written) => written,
+                Err(refusal) => {
+                    return ControlResponse::Error {
+                        message: refusal.into_message(),
+                    }
+                }
+            };
+            // The reply and the spawn name the directory as the write did.
+            let dir = written.as_str();
             // The config + bootstrap.md + tree are on disk. Without a
             // terminal registry (a server with terminals disabled) there is
             // nothing to spawn into, so report the write and stop.
@@ -5787,122 +5829,246 @@ fn term_list(registry: &TerminalRegistry, windows: &[WindowRecord]) -> Result<St
     serde_json::to_string(&payload).map_err(|e| format!("encode terminal list: {e}"))
 }
 
-// pub(crate): `routes::open` (POST /api/open, the command-launcher Open)
-// calls this directly so the HTTP path and `cs open` share ONE semantics
-// (dir -> browser, text/sniffed-text -> editor, missing -> create + open,
-// binary -> browser reveal) instead of a reimplementation. `missing` refuses
-// instead of creating a path the workspace cannot stat (the terminal link
-// menu's open), with the workspace's own reason.
+/// The control socket reports a sentence. HTTP also carries the file route's
+/// exact refusal, including its retry hint and error code.
+#[derive(Debug)]
+pub(crate) struct OpenError {
+    message: String,
+    response: Box<Response>,
+}
+
+impl OpenError {
+    fn with_response(message: impl Into<String>, response: Response) -> Self {
+        Self {
+            message: message.into(),
+            response: Box::new(response),
+        }
+    }
+
+    /// The socket reports the route's own sentence, so the gate's busy
+    /// answer, descriptor pressure and a failed look at the folders stay
+    /// apart. The body is the small JSON error a file route builds.
+    async fn admission(response: Response) -> Self {
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap_or_default();
+        let message = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|body| Some(body.get("error")?.as_str()?.to_owned()))
+            .unwrap_or_else(|| format!("cannot admit file creation: {}", parts.status));
+        let response = Response::from_parts(parts, axum::body::Body::from(bytes));
+        Self::with_response(message, response)
+    }
+
+    fn frozen() -> Self {
+        Self::with_response(
+            crate::error::WORKSPACE_BUSY,
+            crate::routes::editors_frozen_response("create"),
+        )
+    }
+
+    fn create(rel: &str, error: chan_workspace::ChanError) -> Self {
+        let message = format!("create {rel}: {error}");
+        match error {
+            // The launcher's Open refuses a binary name with a 400.
+            chan_workspace::ChanError::NotEditableText(_) => message.into(),
+            _ => Self::with_response(message, crate::error::err_from(&error)),
+        }
+    }
+}
+
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        let response = crate::error::err(axum::http::StatusCode::BAD_REQUEST, message.clone());
+        Self::with_response(message, response)
+    }
+}
+
+impl From<crate::routes::BlockingTaskFailed> for OpenError {
+    fn from(failed: crate::routes::BlockingTaskFailed) -> Self {
+        Self::with_response("open task failed", failed.into_response())
+    }
+}
+
+impl IntoResponse for OpenError {
+    fn into_response(self) -> Response {
+        *self.response
+    }
+}
+
+/// The same content sniff as the editor's read route, both at first look
+/// and when someone else has created the file we were about to create.
+fn existing_open_target(workspace: &Workspace, rel: &str) -> chan_workspace::Result<OpenTarget> {
+    if workspace.stat(rel)?.is_dir {
+        Ok(OpenTarget::Browser(rel.to_owned()))
+    } else if chan_workspace::fs_ops::is_editable_text(rel) || workspace.sniff_is_text(rel) {
+        Ok(OpenTarget::Editor(rel.to_owned()))
+    } else {
+        Ok(OpenTarget::Reveal {
+            dir: parent_rel(rel),
+            select: rel.to_owned(),
+        })
+    }
+}
+
+/// Shared by `POST /api/open` and `cs open`. Only a missing file that the
+/// caller wants created needs a live tenant and a path admission.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn open_path(
-    workspace: &Workspace,
-    self_writes: &crate::self_writes::SelfWrites,
+pub(crate) async fn open_path(
+    workspace: &Arc<Workspace>,
+    state: impl FnOnce() -> Option<Arc<AppState>>,
     window_id: &str,
     requested: &Path,
     destination: Option<TabDestination>,
     focus: bool,
     missing: chan_library::MissingPath,
-    session_registry: &SessionRegistry,
+    session_registry: &Arc<SessionRegistry>,
     events_tx: &broadcast::Sender<String>,
-) -> Result<String, String> {
-    let rel = abs_to_workspace_rel(workspace.root(), requested).map_err(|e| e.to_string())?;
-    if rel.is_empty() {
-        send_window_command_if_live(
-            session_registry,
-            window_id,
-            WindowCommand::OpenBrowser {
-                focus,
-                path: String::new(),
-                select: None,
-                enter: true,
-                destination,
-            },
-            events_tx,
-        )?;
-        return Ok("open request queued for /".into());
+) -> Result<String, OpenError> {
+    enum Plan {
+        Open(OpenTarget),
+        Create(String),
     }
-    let stat = match workspace.stat(&rel) {
-        Ok(stat) => Some(stat),
-        Err(error) if missing == chan_library::MissingPath::Refuse => {
-            return Err(format!("cannot open {rel}: {error}"));
-        }
-        Err(_) => None,
-    };
-    // What an entry at `rel` opens as.
-    let open_existing = |stat: &chan_workspace::FileStat| {
-        if stat.is_dir {
-            WindowCommand::OpenBrowser {
-                focus,
-                path: rel.clone(),
-                select: None,
-                enter: true,
-                destination: destination.clone(),
+    let plan = crate::routes::run_blocking("open", {
+        let workspace = Arc::clone(workspace);
+        let requested = requested.to_owned();
+        move || {
+            let rel =
+                abs_to_workspace_rel(workspace.root(), &requested).map_err(|e| e.to_string())?;
+            if rel.is_empty() {
+                return Ok(Plan::Open(OpenTarget::Root));
             }
-        } else if chan_workspace::fs_ops::is_editable_text(&rel) || workspace.sniff_is_text(&rel) {
-            // Content-aware text gate -- the same judgment the editor's read
-            // route applies (the extension fast-path OR an 8 KiB content
-            // sniff), so `cs open` and the editor never disagree about what is
-            // openable text. An extensionless / odd-suffix text file opens;
-            // a binary file (image, archive, ...) is revealed in the browser.
-            WindowCommand::OpenFile {
-                focus,
-                path: rel.clone(),
-                destination: destination.clone(),
-            }
-        } else {
-            WindowCommand::OpenBrowser {
-                focus,
-                path: parent_rel(&rel),
-                select: Some(rel.clone()),
-                enter: false,
-                destination: destination.clone(),
+            let rel = crate::routes::session_path(&rel).map_err(|e| e.to_string())?;
+            match existing_open_target(&workspace, &rel) {
+                Ok(target) => Ok(Plan::Open(target)),
+                Err(chan_workspace::ChanError::NotFound(_))
+                    if missing == chan_library::MissingPath::Create =>
+                {
+                    Ok(Plan::Create(rel))
+                }
+                Err(error) => Err(format!("cannot open {rel}: {error}")),
             }
         }
-    };
-    let command = if let Some(stat) = stat {
-        open_existing(&stat)
-    } else {
-        // Nonexistent path: create it empty and open it, for ANY name (not
-        // just `.md`). The create's own editable-text gate bounds what may
-        // be created -- a known-text name (.txt/.py/.log/...) succeeds, a
-        // binary-class name is refused there. The write is reserved before
-        // it lands so the watcher can forward its Created event with this
-        // window as the writer (see files.rs::api_write_file), and withdrawn
-        // when nothing was created.
-        let reservation = self_writes.reserve_from(&rel, Some(window_id));
-        #[cfg(all(test, unix))]
-        tests::open_path_before_create(&rel);
-        // The create is exclusive: an entry another program made since the
-        // stat is kept, never emptied, and opened as what it is.
-        match workspace.create_file(&rel, "") {
-            Ok(()) => WindowCommand::OpenFile {
-                focus,
-                path: rel.clone(),
-                destination: destination.clone(),
-            },
-            Err(chan_workspace::ChanError::PathAlreadyExists(_)) => {
-                self_writes.cancel(reservation);
-                let stat = workspace
-                    .stat(&rel)
-                    .map_err(|e| format!("cannot open {rel}: {e}"))?;
-                open_existing(&stat)
-            }
-            Err(error) => {
-                self_writes.cancel(reservation);
-                return Err(format!("create {rel}: {error}"));
-            }
+    })
+    .await??;
+    match plan {
+        Plan::Open(target) => queue_open(
+            target,
+            window_id,
+            destination,
+            focus,
+            session_registry,
+            events_tx,
+        )
+        .map_err(OpenError::from),
+        Plan::Create(rel) => {
+            let state = state().ok_or_else(|| crate::error::WORKSPACE_BUSY.to_owned())?;
+            let workspace = Arc::clone(workspace);
+            let window_id = window_id.to_owned();
+            let session_registry = Arc::clone(session_registry);
+            let events_tx = events_tx.clone();
+            // Once we start creating a file, a disconnect must not leave
+            // the command that opens it behind.
+            crate::routes::run_to_end("open", async move {
+                let target = create_for_open(&state, workspace, rel, &window_id).await?;
+                queue_open(
+                    target,
+                    &window_id,
+                    destination,
+                    focus,
+                    &session_registry,
+                    &events_tx,
+                )
+                .map_err(OpenError::from)
+            })
+            .await?
         }
-    };
-
-    send_window_command_if_live(session_registry, window_id, command, events_tx)?;
-    Ok(format!("open request queued for {rel}"))
+    }
 }
 
-/// Where `cs open PATH` lands on the standalone filesystem surface. Separated
-/// from the send so the decision tree is testable against a real directory
-/// without a live window.
+async fn create_for_open(
+    state: &Arc<AppState>,
+    workspace: Arc<Workspace>,
+    rel: String,
+    window_id: &str,
+) -> Result<OpenTarget, OpenError> {
+    use crate::doc_sessions::Destination;
+    use chan_workspace::ChanError;
+
+    let (paths, folders) = match crate::routes::admit_create(state, &workspace, &rel).await {
+        Ok(admitted) => admitted,
+        Err(response) => return Err(OpenError::admission(response).await),
+    };
+    if crate::routes::editors_closing(state) {
+        return Err(OpenError::frozen());
+    }
+    // Open resolved the parent. If it has gone away, leave its history
+    // alone and do not recreate it.
+    if !folders.missing.is_empty() {
+        return Err(OpenError::create(
+            &rel,
+            ChanError::NotFound(format!("not found: {}", parent_rel(&rel))),
+        ));
+    }
+    match state
+        .doc_sessions
+        .prepare_destination(&rel, &workspace, &paths.lease)
+        .await
+    {
+        Err(ChanError::PathAlreadyExists(_)) => {}
+        Err(error) => return Err(OpenError::create(&rel, error)),
+        Ok(Destination::Occupied) => {
+            return Err(OpenError::create(
+                &rel,
+                crate::doc_sessions::DocRegistry::removal_unsettled(),
+            ));
+        }
+        Ok(Destination::Frozen) => return Err(OpenError::frozen()),
+        Ok(Destination::Ready) => {
+            let reservation = state.self_writes.reserve_from(&rel, Some(window_id));
+            let created = crate::routes::run_blocking("open", {
+                let state = Arc::clone(state);
+                let workspace = Arc::clone(&workspace);
+                let rel = rel.clone();
+                let cover = paths.lease.share();
+                move || {
+                    let _cover = cover;
+                    #[cfg(test)]
+                    open_tests::open_path_before_create(workspace.root(), &rel);
+                    if crate::routes::editors_closing(&state) {
+                        return None;
+                    }
+                    Some(workspace.create_file_in_existing(&rel, ""))
+                }
+            })
+            .await;
+            if !matches!(created, Ok(Some(Ok(())))) {
+                state.self_writes.cancel(reservation);
+            }
+            match created? {
+                Some(Ok(())) => return Ok(OpenTarget::Editor(rel)),
+                Some(Err(ChanError::PathAlreadyExists(_))) => {}
+                Some(Err(error)) => return Err(OpenError::create(&rel, error)),
+                None => return Err(OpenError::frozen()),
+            }
+        }
+    }
+    // A competing create can win before preparation or at publication.
+    // Re-stat the winner as it is, never replace it or claim its event.
+    let cover = paths.lease.share();
+    let target = crate::routes::run_blocking("open", move || {
+        let _cover = cover;
+        existing_open_target(&workspace, &rel)
+            .map_err(|error| format!("cannot open {rel}: {error}"))
+    })
+    .await??;
+    Ok(target)
+}
+
+/// Where to open a path, relative to the root of the surface that resolved it.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum StandaloneOpenTarget {
+pub(crate) enum OpenTarget {
     /// The capability root: the browser, opened at `/`.
     Root,
     /// A directory: the browser, entered.
@@ -5929,7 +6095,7 @@ pub(crate) fn standalone_open_target(
     fs: &chan_workspace::MiniWorkspace,
     requested: &Path,
     missing: chan_library::MissingPath,
-) -> Result<StandaloneOpenTarget, String> {
+) -> Result<OpenTarget, String> {
     if !requested.is_absolute() {
         return Err("control path must be absolute".into());
     }
@@ -5967,14 +6133,14 @@ pub(crate) fn standalone_open_target(
         Some(name) => format!("{base}/{name}"),
     };
     if rel.is_empty() {
-        return Ok(StandaloneOpenTarget::Root);
+        return Ok(OpenTarget::Root);
     }
     match fs.stat(&rel) {
-        Ok(stat) if stat.is_dir => Ok(StandaloneOpenTarget::Browser(rel)),
+        Ok(stat) if stat.is_dir => Ok(OpenTarget::Browser(rel)),
         Ok(_) if chan_workspace::fs_ops::is_editable_text(&rel) || fs.sniff_is_text(&rel) => {
-            Ok(StandaloneOpenTarget::Editor(rel))
+            Ok(OpenTarget::Editor(rel))
         }
-        Ok(_) => Ok(StandaloneOpenTarget::Reveal {
+        Ok(_) => Ok(OpenTarget::Reveal {
             dir: parent_rel(&rel),
             select: rel,
         }),
@@ -5984,24 +6150,20 @@ pub(crate) fn standalone_open_target(
         Err(_) => {
             fs.create_file(&rel, "")
                 .map_err(|e| format!("create {rel}: {e}"))?;
-            Ok(StandaloneOpenTarget::Editor(rel))
+            Ok(OpenTarget::Editor(rel))
         }
     }
 }
 
-/// The window command an already-resolved [`StandaloneOpenTarget`] becomes,
-/// plus the path to name in the acknowledgement. Split from
-/// [`open_path_standalone`] because the escape route from a WORKSPACE window
-/// resolves and sends from a different place, and the two must never drift:
-/// an escaped `cs open` lands exactly as the same command typed inside a
-/// standalone window would.
-fn standalone_open_command(
-    target: StandaloneOpenTarget,
+/// The same command and acknowledgement for a resolved target, whether it
+/// came from a workspace, a standalone window or an open routed between them.
+fn open_command(
+    target: OpenTarget,
     destination: Option<TabDestination>,
     focus: bool,
 ) -> (WindowCommand, String) {
     match target {
-        StandaloneOpenTarget::Root => (
+        OpenTarget::Root => (
             WindowCommand::OpenBrowser {
                 focus,
                 path: String::new(),
@@ -6011,7 +6173,7 @@ fn standalone_open_command(
             },
             "/".to_string(),
         ),
-        StandaloneOpenTarget::Browser(rel) => (
+        OpenTarget::Browser(rel) => (
             WindowCommand::OpenBrowser {
                 focus,
                 path: rel.clone(),
@@ -6021,7 +6183,7 @@ fn standalone_open_command(
             },
             rel,
         ),
-        StandaloneOpenTarget::Editor(rel) => (
+        OpenTarget::Editor(rel) => (
             WindowCommand::OpenFile {
                 focus,
                 path: rel.clone(),
@@ -6029,7 +6191,7 @@ fn standalone_open_command(
             },
             rel,
         ),
-        StandaloneOpenTarget::Reveal { dir, select } => (
+        OpenTarget::Reveal { dir, select } => (
             WindowCommand::OpenBrowser {
                 focus,
                 path: dir,
@@ -6057,7 +6219,25 @@ pub(crate) fn open_path_standalone(
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
     let target = standalone_open_target(&files.fs, requested, missing)?;
-    let (command, summary) = standalone_open_command(target, destination, focus);
+    queue_open(
+        target,
+        window_id,
+        destination,
+        focus,
+        session_registry,
+        events_tx,
+    )
+}
+
+fn queue_open(
+    target: OpenTarget,
+    window_id: &str,
+    destination: Option<TabDestination>,
+    focus: bool,
+    session_registry: &SessionRegistry,
+    events_tx: &broadcast::Sender<String>,
+) -> Result<String, String> {
+    let (command, summary) = open_command(target, destination, focus);
     send_window_command_if_live(session_registry, window_id, command, events_tx)?;
     Ok(format!("open request queued for {summary}"))
 }
@@ -6219,7 +6399,7 @@ impl chan_library::StandaloneFiles for StandaloneFilesResolver {
         let target = standalone_open_target(&self.0.fs, requested, missing)?;
         // No destination: the caller's pane and side name geometry in the
         // window the command came FROM, which is not the window this lands in.
-        let (command, path) = standalone_open_command(target, None, focus);
+        let (command, path) = open_command(target, None, focus);
         Ok(chan_library::StandaloneOpenFrame {
             frame: serialize_window_command(window_id, command)?,
             path,
@@ -6277,7 +6457,10 @@ fn abs_to_workspace_rel(root: &Path, requested: &Path) -> Result<String, Workspa
     let root_canon = root.canonicalize().map_err(|e| {
         WorkspaceRelError::Unresolvable(format!("canonicalize workspace root: {e}"))
     })?;
-    let existing_or_parent = if requested.exists() {
+    // A file that appears while we resolve its parent must still be
+    // opened by its own name.
+    let exists = requested.exists();
+    let existing_or_parent = if exists {
         requested
     } else {
         requested
@@ -6291,7 +6474,7 @@ fn abs_to_workspace_rel(root: &Path, requested: &Path) -> Result<String, Workspa
         return Err(WorkspaceRelError::Escape);
     }
     let candidate =
-        if requested.exists() {
+        if exists {
             canon
         } else {
             canon.join(requested.file_name().ok_or_else(|| {
@@ -6330,6 +6513,439 @@ mod request_status_tests;
 
 #[cfg(all(test, unix))]
 pub(crate) use tests::{machine_path, standalone_host, standalone_windows, FakeHost};
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    type CreateHooks = std::collections::HashMap<(PathBuf, String), Box<dyn FnOnce() + Send>>;
+    static BEFORE_CREATE: std::sync::LazyLock<std::sync::Mutex<CreateHooks>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// The create runs on a pool thread. Each workspace has its own step.
+    pub(super) fn at_open_path_create(
+        root: &Path,
+        rel: &str,
+        step: impl FnOnce() + Send + 'static,
+    ) {
+        BEFORE_CREATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((root.to_owned(), rel.to_owned()), Box::new(step));
+    }
+
+    pub(super) fn open_path_before_create(root: &Path, rel: &str) {
+        let step = BEFORE_CREATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(root.to_owned(), rel.to_owned()));
+        if let Some(step) = step {
+            step();
+        }
+    }
+
+    pub(super) fn open_state() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
+        let cfg = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        let state = crate::state::test_support::workspace_app_state(
+            library,
+            root.path().to_path_buf(),
+            workspace,
+        );
+        (cfg, root, Arc::new(state))
+    }
+
+    fn open_context(state: &Arc<AppState>) -> ControlSocketCtx {
+        ControlSocketCtx {
+            library_id: None,
+            workspace_cell: state.workspace_cell.clone(),
+            events_tx: state.events_tx.clone(),
+            app_state: Arc::new(OnceLock::new()),
+            terminal_registry: Arc::new(OnceLock::new()),
+            survey_bus: state.survey_bus.clone(),
+            window_bus: state.window_bus.clone(),
+            session_registry: state.session_registry.clone(),
+            client_sessions: state.client_sessions.clone(),
+            handover_bus: state.handover_bus.clone(),
+            desktop: crate::desktop_window_ops::DesktopBridge::default(),
+            tenant: ControlTenant::Workspace,
+            unserve: UnserveScope::Unsupported,
+            standalone_files: None,
+            tunnel_max_live: crate::config::TunnelConfig::default().max_live(),
+        }
+    }
+
+    #[tokio::test]
+    async fn open_refuses_a_missing_parent_without_creating_folders() {
+        let (_cfg, root, state) = open_state();
+        let ctx = open_context(&state);
+        ctx.app_state.set(Arc::downgrade(&state)).unwrap();
+        let _guard = ctx.session_registry.join("w-open", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let request = ControlRequest::OpenPath {
+            window_id: "w-open".into(),
+            path: root.path().join("new/dir/x.md"),
+            destination: None,
+            focus: false,
+        };
+        let parent = root.path().join("new");
+        assert!(!parent.try_exists().unwrap());
+        let response = crate::path_gate::top_level(handle_request(request, &ctx)).await;
+        assert!(matches!(
+            response,
+            ControlResponse::Error { message } if message.starts_with("canonicalize path:")
+        ));
+        assert!(!parent.try_exists().unwrap());
+        assert!(matches!(
+            frames.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_needs_the_tenant_only_to_create_a_file() {
+        let (_cfg, root, state) = open_state();
+        let unset = open_context(&state);
+        let expired = open_context(&state);
+        expired.app_state.set(Arc::downgrade(&state)).unwrap();
+        let _guard = state.session_registry.join("w-open", true, None).guard;
+        let mut frames = state.events_tx.subscribe();
+        drop(state);
+        assert!(expired.app_state.get().unwrap().upgrade().is_none());
+
+        std::fs::write(root.path().join("existing.md"), "kept").unwrap();
+        let request = |name: &str| ControlRequest::OpenPath {
+            window_id: "w-open".into(),
+            path: root.path().join(name),
+            destination: None,
+            focus: false,
+        };
+        for ctx in [unset, expired] {
+            let opened =
+                crate::path_gate::top_level(handle_request(request("existing.md"), &ctx)).await;
+            assert!(matches!(opened, ControlResponse::Ok { .. }), "{opened:?}");
+            let frame: serde_json::Value =
+                serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+            assert_eq!(frame["path"], "existing.md");
+            assert_eq!(frame["command"], "open_file");
+
+            let refused =
+                crate::path_gate::top_level(handle_request(request("missing.md"), &ctx)).await;
+            assert!(
+                matches!(
+                    refused,
+                    ControlResponse::Error { ref message } if message == crate::error::WORKSPACE_BUSY
+                ),
+                "{refused:?}"
+            );
+            assert!(!root.path().join("missing.md").try_exists().unwrap());
+            assert!(matches!(
+                frames.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    fn ready_open_context(state: &Arc<AppState>) -> ControlSocketCtx {
+        let ctx = open_context(state);
+        ctx.app_state.set(Arc::downgrade(state)).unwrap();
+        ctx
+    }
+
+    async fn request_open(ctx: &ControlSocketCtx, path: PathBuf) -> ControlResponse {
+        let request = ControlRequest::OpenPath {
+            window_id: "w-open".into(),
+            path,
+            destination: None,
+            focus: false,
+        };
+        crate::path_gate::top_level(handle_request(request, ctx)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_creation_reports_path_busy_over_control_without_queuing() {
+        let (_cfg, root, state) = open_state();
+        let ctx = ready_open_context(&state);
+        let _guard = ctx.session_registry.join("w-open", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let path = "note.md";
+        let held = state.gate.test_hold_key(path).await;
+        let response = request_open(&ctx, root.path().join(path)).await;
+        drop(held);
+        let ControlResponse::Error { message } = response else {
+            panic!("expected a busy path, got {response:?}");
+        };
+        assert_eq!(message, crate::path_gate::Busy.to_string());
+        assert!(!root.path().join(path).exists());
+        assert!(!state.self_writes.should_suppress(path));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_creation_does_not_restore_a_parent_lost_after_reservation() {
+        let (_cfg, root, state) = open_state();
+        let ctx = ready_open_context(&state);
+        let _guard = ctx.session_registry.join("w-open", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("notes").unwrap();
+        let path = "notes/new.md";
+        at_open_path_create(workspace.root(), path, {
+            let parent = root.path().join("notes");
+            let writes = Arc::clone(&state.self_writes);
+            move || {
+                assert!(writes.should_suppress(path));
+                std::fs::remove_dir(parent).unwrap();
+            }
+        });
+        let response = request_open(&ctx, root.path().join(path)).await;
+        let ControlResponse::Error { message } = response else {
+            panic!("expected a missing parent, got {response:?}");
+        };
+        assert!(message.contains("not found: notes"), "{message}");
+        assert!(!root.path().join("notes").exists());
+        assert!(!state.self_writes.should_suppress(path));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_creation_withdraws_its_note_on_a_late_freeze() {
+        let (_cfg, root, state) = open_state();
+        let ctx = ready_open_context(&state);
+        let _guard = ctx.session_registry.join("w-open", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let workspace = state.try_workspace().unwrap();
+        let path = "new.md";
+        let (tx, frozen) = std::sync::mpsc::channel();
+        at_open_path_create(workspace.root(), path, {
+            let state = Arc::clone(&state);
+            move || {
+                assert!(state.self_writes.should_suppress(path));
+                tx.send(state.scene_sessions.freeze()).unwrap();
+            }
+        });
+        let response = request_open(&ctx, root.path().join(path)).await;
+        let _hold = frozen
+            .try_recv()
+            .expect("the blocking job reached the freeze");
+        let ControlResponse::Error { message } = response else {
+            panic!("expected a frozen editor, got {response:?}");
+        };
+        assert_eq!(message, crate::error::WORKSPACE_BUSY);
+        assert!(!workspace.exists(path));
+        assert!(!state.self_writes.should_suppress(path));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
+    }
+
+    /// A create whose destination's preparation meets a close of the
+    /// editors that begins after the create's own look at the close, as the
+    /// preparation retires the stored history of the live session whose
+    /// file is gone, answers frozen and creates nothing: no file, no note,
+    /// no open command. What the retirement did stands, the session removed,
+    /// its page told and its history retired, and the session is still the
+    /// registry's. A create that went on past its preparation would find the
+    /// close ended in its publication's job, and would create the file.
+    #[tokio::test]
+    async fn open_creation_whose_preparation_meets_a_freeze_answers_frozen_and_creates_nothing() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (_cfg, root, state) = open_state();
+        let ctx = ready_open_context(&state);
+        let _guard = ctx.session_registry.join("w-open", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let workspace = state.try_workspace().unwrap();
+        let path = "n.md";
+        workspace.write_text(path, "same").unwrap();
+        let stat = workspace.stat(path).unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"same", stat.mtime_ns, 7);
+        let stored = || crate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, path, "w-page", None)
+            .await
+            .unwrap();
+        let mut page_frames = page.take_frames();
+        while page_frames.try_recv().is_ok() {}
+        std::fs::remove_file(root.path().join(path)).unwrap();
+        assert!(stored().is_some(), "fixture: the history is stored");
+        let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+        let closes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observing = stages::observe({
+            let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(&closes));
+            move |at, named, reached| {
+                if at == store.as_path()
+                    && named == "lineage/f/n.md/record"
+                    && reached == Stage::Unlink
+                {
+                    closes.lock().unwrap().push(docs.freeze());
+                }
+                Ok(())
+            }
+        });
+        at_open_path_create(workspace.root(), path, {
+            let closes = Arc::clone(&closes);
+            move || closes.lock().unwrap().clear()
+        });
+        let response = request_open(&ctx, root.path().join(path)).await;
+        drop(observing);
+        let still_held = std::mem::take(&mut *closes.lock().unwrap()).len();
+        let message = match response {
+            ControlResponse::Error { message } => Some(message),
+            _ => None,
+        };
+        let mut opened = 0;
+        while let Ok(frame) = frames.try_recv() {
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            opened += usize::from(frame["command"] == "open_file");
+        }
+        let registered = state
+            .doc_sessions
+            .get(path)
+            .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
+        let mut told = false;
+        while let Ok(frame) = page_frames.try_recv() {
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            told |= frame["type"] == "removed";
+        }
+        assert_eq!(
+            (
+                still_held,
+                message,
+                workspace.exists(path),
+                state.self_writes.should_suppress(path),
+                opened,
+                page.session().is_removed(),
+                told,
+                registered,
+                stored(),
+            ),
+            (
+                1,
+                Some(crate::error::WORKSPACE_BUSY.to_string()),
+                false,
+                false,
+                0,
+                true,
+                true,
+                true,
+                None,
+            ),
+            "(the closes begun at the record's unlink still held at the end, the error the \
+             socket reports, a file at the name, the name noted, the open commands sent, the \
+             session removed, its page told, the session still registered, the history stored)"
+        );
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
+    }
+
+    #[test]
+    fn open_creation_publishes_off_runtime_for_the_control_window() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_cfg, root, state) = open_state();
+            let ctx = ready_open_context(&state);
+            let _guard = ctx.session_registry.join("w-open", true, None).guard;
+            let mut frames = ctx.events_tx.subscribe();
+            let workspace = state.try_workspace().unwrap();
+            let path = "note.md";
+            // The escape probe also uses the pool. Observe the create itself.
+            let (tx, published) = std::sync::mpsc::channel();
+            let _hook = chan_workspace::judged_publish_hooks::set(&workspace.root().join(path), {
+                let state = Arc::clone(&state);
+                move || {
+                    tx.send((
+                        std::thread::current().id(),
+                        state.gate.test_users(crate::path_gate::ROOT_KEY),
+                        state.gate.fences().covers(path),
+                        state.self_writes.origin(path),
+                    ))
+                    .unwrap();
+                }
+            });
+            let response = crate::state::test_support::assert_uses_blocking_pool(request_open(
+                &ctx,
+                root.path().join(path),
+            ))
+            .await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "{response:?}"
+            );
+            let (thread, parent, claimed, writer) = published.try_recv().unwrap();
+            assert_ne!(thread, std::thread::current().id());
+            assert_eq!((parent, claimed), (1, true));
+            assert_eq!(
+                writer,
+                crate::self_writes::SelfWriteOrigin::Window("w-open".into())
+            );
+            assert_eq!(workspace.read_text(path).unwrap(), "");
+            let frame: serde_json::Value =
+                serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+            assert_eq!(frame["command"], "open_file");
+            assert_eq!(frame["path"], path);
+            assert_eq!(frame["window_id"], "w-open");
+            assert_eq!(state.gate.test_keys_in_use(), 0);
+            assert!(state.gate.fences().is_empty());
+        });
+    }
+
+    #[tokio::test]
+    async fn open_creation_finishes_queuing_after_the_caller_disconnects() {
+        use std::time::Duration;
+
+        let (_cfg, root, state) = open_state();
+        let ctx = ready_open_context(&state);
+        let _guard = ctx.session_registry.join("w-open", true, None).guard;
+        let mut frames = ctx.events_tx.subscribe();
+        let workspace = state.try_workspace().unwrap();
+        let path = "note.md";
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        at_open_path_create(workspace.root(), path, move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        // Drop the request while the blocking create holds the lease.
+        tokio::select! {
+            response = request_open(&ctx, root.path().join(path)) => panic!("{response:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), ready) => result.unwrap().unwrap(),
+        }
+        assert!(state.gate.fences().covers(path));
+        assert!(!workspace.exists(path));
+        resume.send(()).unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["command"], "open_file");
+        assert_eq!(frame["path"], path);
+        assert_eq!(workspace.read_text(path).unwrap(), "");
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
+    }
+}
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -6583,15 +7199,16 @@ mod tests {
             (TeamOp::Load, true),
             (TeamOp::Load, false),
         ] {
-            let (_cfg, _root, cell) = bound_cell_with_shell_team("saved-team");
+            let (cfg, root, cell) = bound_cell_with_shell_team("saved-team");
             let (_terminal_root, registry) = empty_registry();
             let ctx = test_ctx(cell, ControlTenant::Workspace);
+            let _tenant = team_tenant(&cfg, &root, &ctx);
             ctx.terminal_registry
                 .set(Arc::new(registry))
                 .expect("terminal registry");
             let _guard = ctx.session_registry.join("w-focus", true, None).guard;
             let mut frames = ctx.events_tx.subscribe();
-            let response = handle_request(
+            let response = crate::path_gate::top_level(handle_request(
                 ControlRequest::TerminalTeam {
                     focus,
                     dir: if op == TeamOp::New {
@@ -6609,7 +7226,7 @@ mod tests {
                     tabs: true,
                 },
                 &ctx,
-            )
+            ))
             .await;
             assert!(
                 matches!(response, ControlResponse::Ok { .. }),
@@ -7852,7 +8469,7 @@ mod tests {
             library_id: None,
             workspace_cell,
             events_tx,
-            self_writes: Arc::new(crate::self_writes::SelfWrites::new()),
+            app_state: Arc::new(OnceLock::new()),
             terminal_registry: Arc::new(std::sync::OnceLock::new()),
             survey_bus: Arc::new(crate::survey::SurveyBus::new()),
             window_bus: Arc::new(crate::window_bus::WindowBus::new()),
@@ -9742,55 +10359,64 @@ mod tests {
         );
     }
 
-    #[test]
-    fn open_path_refusing_missing_creates_nothing() {
-        let cfg = private_tempdir().expect("config dir");
-        let root = private_tempdir().expect("workspace root");
-        let lib =
-            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
-        lib.register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
-
-        let err = open_path(
+    async fn open_for_test(
+        state: &Arc<AppState>,
+        path: &Path,
+        destination: Option<TabDestination>,
+        focus: bool,
+        missing: chan_library::MissingPath,
+    ) -> Result<String, String> {
+        let _guard = state.session_registry.join("window-a", true, None).guard;
+        let workspace = state.try_workspace().unwrap();
+        crate::path_gate::top_level(open_path(
             &workspace,
-            &self_writes,
+            || {
+                assert_eq!(missing, chan_library::MissingPath::Create);
+                Some(Arc::clone(state))
+            },
             "window-a",
+            path,
+            destination,
+            focus,
+            missing,
+            &state.session_registry,
+            &state.events_tx,
+        ))
+        .await
+        .map_err(|error| error.message)
+    }
+
+    #[tokio::test]
+    async fn open_path_refusing_missing_creates_nothing() {
+        let (_cfg, root, state) = open_tests::open_state();
+        let mut rx = state.events_tx.subscribe();
+
+        let err = open_for_test(
+            &state,
             &root.path().join("fresh.md"),
             None,
             false,
             chan_library::MissingPath::Refuse,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect_err("a missing path is refused");
 
         assert!(err.starts_with("cannot open fresh.md:"), "{err}");
-        assert!(!workspace.exists("fresh.md"), "nothing created");
+        assert!(
+            !state.try_workspace().unwrap().exists("fresh.md"),
+            "nothing created"
+        );
         assert!(rx.try_recv().is_err(), "no window command may queue");
     }
 
-    #[test]
-    fn open_path_creates_markdown_and_broadcasts_window_command() {
-        let cfg = private_tempdir().expect("config dir");
-        let root = private_tempdir().expect("workspace root");
+    #[tokio::test]
+    async fn open_path_creates_markdown_and_broadcasts_window_command() {
+        let (_cfg, root, state) = open_tests::open_state();
         std::fs::create_dir_all(root.path().join("notes")).expect("notes dir");
-        let lib =
-            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
-        lib.register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
+        let mut rx = state.events_tx.subscribe();
 
-        let message = open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        let message = open_for_test(
+            &state,
             &root.path().join("notes/new.md"),
             Some(TabDestination {
                 pane_id: Some("pane-2".into()),
@@ -9798,13 +10424,12 @@ mod tests {
             }),
             false,
             chan_library::MissingPath::Create,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect("open path");
 
         assert!(message.contains("notes/new.md"));
-        assert!(workspace.exists("notes/new.md"));
+        assert!(state.try_workspace().unwrap().exists("notes/new.md"));
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
             .expect("window command json");
         assert_eq!(frame["type"], "window_command");
@@ -9816,74 +10441,57 @@ mod tests {
         assert_eq!(frame["destination"]["side"], "b");
     }
 
-    #[test]
-    fn open_path_notes_the_window_it_opens_into() {
-        let cfg = private_tempdir().expect("config dir");
-        let root = private_tempdir().expect("workspace root");
+    #[tokio::test]
+    async fn open_path_notes_the_window_it_opens_into() {
+        let (_cfg, root, state) = open_tests::open_state();
         std::fs::create_dir_all(root.path().join("notes")).expect("notes dir");
-        let lib =
-            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
-        lib.register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, _rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
+        let _rx = state.events_tx.subscribe();
 
-        open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        open_for_test(
+            &state,
             &root.path().join("notes/new.md"),
             None,
             false,
             chan_library::MissingPath::Create,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect("open path");
         assert_eq!(
-            self_writes.origin("notes/new.md"),
+            state.self_writes.origin("notes/new.md"),
             crate::self_writes::SelfWriteOrigin::Window("window-a".into()),
             "the note did not carry the window it opened into"
         );
     }
 
-    #[test]
-    fn open_path_forwards_explicit_focus_to_the_file_frame() {
-        let (_cfg, root, workspace) = test_workspace();
+    #[tokio::test]
+    async fn open_path_forwards_explicit_focus_to_the_file_frame() {
+        let (_cfg, root, state) = open_tests::open_state();
         std::fs::write(root.path().join("note.md"), "hello").expect("note");
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
-        open_path(
-            &workspace,
-            &crate::self_writes::SelfWrites::new(),
-            "window-a",
+        let mut rx = state.events_tx.subscribe();
+        open_for_test(
+            &state,
             &root.path().join("note.md"),
             None,
             true,
             chan_library::MissingPath::Refuse,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect("open path");
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
         assert_eq!(frame["command"], "open_file");
         assert_eq!(frame["focus"], true);
     }
 
-    #[test]
-    fn open_path_keeps_focus_for_each_file_class() {
-        let (_cfg, root, workspace) = test_workspace();
+    #[tokio::test]
+    async fn open_path_keeps_focus_for_each_file_class() {
+        let (_cfg, root, state) = open_tests::open_state();
         let dir = root.path().join("notes");
         std::fs::create_dir(&dir).expect("dir");
         let text = root.path().join("note.md");
         std::fs::write(&text, "hello").expect("text");
         let image = root.path().join("photo.png");
         std::fs::write(&image, b"\x89PNG\r\n\x1a\n").expect("image");
-        let (tx, mut rx) = broadcast::channel(8);
-        let (sessions, _guard) = live_window("window-a");
-        let writes = crate::self_writes::SelfWrites::new();
+        let mut rx = state.events_tx.subscribe();
         for focus in [false, true] {
             let missing = root.path().join(format!("fresh-{focus}.md"));
             for (path, command) in [
@@ -9893,18 +10501,9 @@ mod tests {
                 (image.as_path(), "open_browser"),
                 (missing.as_path(), "open_file"),
             ] {
-                open_path(
-                    &workspace,
-                    &writes,
-                    "window-a",
-                    path,
-                    None,
-                    focus,
-                    chan_library::MissingPath::Create,
-                    &sessions,
-                    &tx,
-                )
-                .expect("open");
+                open_for_test(&state, path, None, focus, chan_library::MissingPath::Create)
+                    .await
+                    .expect("open");
                 let frame: Value =
                     serde_json::from_str(&rx.try_recv().expect("frame")).expect("json");
                 assert_eq!(frame["command"], command, "{}: {frame}", path.display());
@@ -9913,31 +10512,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn open_path_enters_existing_directory() {
-        let cfg = private_tempdir().expect("config dir");
-        let root = private_tempdir().expect("workspace root");
+    #[tokio::test]
+    async fn open_path_enters_existing_directory() {
+        let (_cfg, root, state) = open_tests::open_state();
         std::fs::create_dir_all(root.path().join("notes/sub")).expect("sub dir");
-        let lib =
-            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
-        lib.register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
+        let mut rx = state.events_tx.subscribe();
 
-        let message = open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        let message = open_for_test(
+            &state,
             &root.path().join("notes/sub"),
             None,
             false,
             chan_library::MissingPath::Create,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect("open path");
 
         assert!(message.contains("notes/sub"));
@@ -9954,31 +10542,20 @@ mod tests {
     /// An existing plaintext file with a non-`.md` extension opens in the
     /// editor because the content-aware gate admits text independently of its
     /// extension.
-    #[test]
-    fn open_path_opens_existing_text_file() {
-        let cfg = private_tempdir().expect("config dir");
-        let root = private_tempdir().expect("workspace root");
+    #[tokio::test]
+    async fn open_path_opens_existing_text_file() {
+        let (_cfg, root, state) = open_tests::open_state();
         std::fs::write(root.path().join("notes.txt"), b"plain text\n").expect("seed txt");
-        let lib =
-            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
-        lib.register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
+        let mut rx = state.events_tx.subscribe();
 
-        let message = open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        let message = open_for_test(
+            &state,
             &root.path().join("notes.txt"),
             None,
             false,
             chan_library::MissingPath::Create,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect("open path");
 
         assert!(message.contains("notes.txt"));
@@ -9990,31 +10567,20 @@ mod tests {
 
     /// An extensionless file whose CONTENT sniffs as text opens too: the gate
     /// peeks the bytes, it is not extension-only. Proves the content peek.
-    #[test]
-    fn open_path_opens_extensionless_text_by_content_sniff() {
-        let cfg = private_tempdir().expect("config dir");
-        let root = private_tempdir().expect("workspace root");
+    #[tokio::test]
+    async fn open_path_opens_extensionless_text_by_content_sniff() {
+        let (_cfg, root, state) = open_tests::open_state();
         std::fs::write(root.path().join("LICENSE"), b"All rights reserved.\n").expect("seed file");
-        let lib =
-            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
-        lib.register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
+        let mut rx = state.events_tx.subscribe();
 
-        let message = open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        let message = open_for_test(
+            &state,
             &root.path().join("LICENSE"),
             None,
             false,
             chan_library::MissingPath::Create,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect("open path");
 
         assert!(message.contains("LICENSE"));
@@ -10025,25 +10591,15 @@ mod tests {
     }
 
     /// An existing binary file is revealed in its parent directory.
-    #[test]
-    fn open_path_reveals_binary_file() {
-        let cfg = private_tempdir().expect("config dir");
-        let root = private_tempdir().expect("workspace root");
+    #[tokio::test]
+    async fn open_path_reveals_binary_file() {
+        let (_cfg, root, state) = open_tests::open_state();
         std::fs::create_dir_all(root.path().join("media")).expect("media dir");
         std::fs::write(root.path().join("media/data.bin"), [0u8, 1, 2, 3]).expect("seed binary");
-        let lib =
-            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
-        lib.register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
+        let mut rx = state.events_tx.subscribe();
 
-        let message = open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        let message = open_for_test(
+            &state,
             &root.path().join("media/data.bin"),
             Some(TabDestination {
                 pane_id: Some("pane-2".into()),
@@ -10051,9 +10607,8 @@ mod tests {
             }),
             false,
             chan_library::MissingPath::Create,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect("open path");
 
         assert!(message.contains("media/data.bin"));
@@ -10069,71 +10624,36 @@ mod tests {
 
     /// A nonexistent path (any plaintext name, not just `.md`) is created empty
     /// and opened in the editor.
-    #[test]
-    fn open_path_creates_nonexistent_plaintext() {
-        let cfg = private_tempdir().expect("config dir");
-        let root = private_tempdir().expect("workspace root");
+    #[tokio::test]
+    async fn open_path_creates_nonexistent_plaintext() {
+        let (_cfg, root, state) = open_tests::open_state();
         std::fs::create_dir_all(root.path().join("notes")).expect("notes dir");
-        let lib =
-            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
-        lib.register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
+        let mut rx = state.events_tx.subscribe();
 
-        let message = open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        let message = open_for_test(
+            &state,
             &root.path().join("notes/foo.log"),
             None,
             false,
             chan_library::MissingPath::Create,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect("open path");
 
         assert!(message.contains("notes/foo.log"));
-        assert!(workspace.exists("notes/foo.log"));
-        assert_eq!(workspace.read_text("notes/foo.log").expect("read"), "");
+        assert!(state.try_workspace().unwrap().exists("notes/foo.log"));
+        assert_eq!(
+            state
+                .try_workspace()
+                .unwrap()
+                .read_text("notes/foo.log")
+                .expect("read"),
+            ""
+        );
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
             .expect("window command json");
         assert_eq!(frame["command"], "open_file");
         assert_eq!(frame["path"], "notes/foo.log");
-    }
-
-    type OpenPathStep = Box<dyn FnOnce()>;
-
-    thread_local! {
-        static OPEN_PATH_BEFORE_CREATE: std::cell::RefCell<Option<(String, OpenPathStep)>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    /// Run `step` once, on this thread, in the next `open_path` that is
-    /// about to create `rel`: after its stat found nothing there and before
-    /// its create.
-    fn at_open_path_create(rel: &str, step: impl FnOnce() + 'static) {
-        OPEN_PATH_BEFORE_CREATE
-            .with(|slot| *slot.borrow_mut() = Some((rel.to_string(), Box::new(step))));
-    }
-
-    pub(super) fn open_path_before_create(rel: &str) {
-        let step = OPEN_PATH_BEFORE_CREATE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            match slot.take() {
-                Some((armed, step)) if armed == rel => Some(step),
-                other => {
-                    *slot = other;
-                    None
-                }
-            }
-        });
-        if let Some(step) = step {
-            step();
-        }
     }
 
     /// A missing path that another program makes between `open_path`'s
@@ -10141,22 +10661,20 @@ mod tests {
     /// file keeps its bytes and opens in the editor, and a directory is
     /// entered. The create's watcher note is withdrawn in each case, since
     /// the open wrote nothing.
-    #[test]
-    fn open_path_opens_an_entry_made_after_its_stat_as_what_it_is() {
+    #[tokio::test]
+    async fn open_path_opens_an_entry_made_after_its_stat_as_what_it_is() {
         let mut answers = Vec::new();
         let mut expected = Vec::new();
         for (rel, entry) in [("late.md", "text"), ("late-dir.md", "directory")] {
-            let (_cfg, root, workspace) = test_workspace();
-            let self_writes = crate::self_writes::SelfWrites::new();
-            let (tx, mut rx) = broadcast::channel(4);
-            let (session_registry, _guard) = live_window("window-a");
+            let (_cfg, root, state) = open_tests::open_state();
+            let mut rx = state.events_tx.subscribe();
             let path = root.path().join(rel);
-            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
-            at_open_path_create(rel, {
-                let fired = std::rc::Rc::clone(&fired);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            open_tests::at_open_path_create(state.try_workspace().unwrap().root(), rel, {
+                let fired = Arc::clone(&fired);
                 let path = path.clone();
                 move || {
-                    fired.set(true);
+                    fired.store(true, std::sync::atomic::Ordering::SeqCst);
                     match entry {
                         "text" => std::fs::write(&path, "# theirs\n").expect("text"),
                         _ => std::fs::create_dir(&path).expect("directory"),
@@ -10164,17 +10682,14 @@ mod tests {
                 }
             });
 
-            let opened = open_path(
-                &workspace,
-                &self_writes,
-                "window-a",
+            let opened = open_for_test(
+                &state,
                 &path,
                 None,
                 false,
                 chan_library::MissingPath::Create,
-                &session_registry,
-                &tx,
-            );
+            )
+            .await;
 
             let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
                 .expect("window command json");
@@ -10185,14 +10700,14 @@ mod tests {
             };
             answers.push((
                 rel,
-                fired.get(),
+                fired.load(std::sync::atomic::Ordering::SeqCst),
                 opened.is_ok(),
                 frame["command"].clone(),
                 frame["path"].clone(),
                 frame["select"].clone(),
                 frame["enter"].clone(),
                 kept,
-                self_writes.origin(rel),
+                state.self_writes.origin(rel),
             ));
             let (command, enter, kept) = match entry {
                 "text" => ("open_file", Value::Null, b"# theirs\n".to_vec()),
@@ -10223,8 +10738,8 @@ mod tests {
     /// its folder, as the existing-file arm reveals one. A binary name still
     /// free there is refused and nothing is made. The create's watcher note
     /// is withdrawn in each case.
-    #[test]
-    fn open_path_opens_a_non_text_entry_made_after_its_stat_and_refuses_a_free_binary_name() {
+    #[tokio::test]
+    async fn open_path_opens_a_non_text_entry_made_after_its_stat_and_refuses_a_free_binary_name() {
         let mut answers = Vec::new();
         let mut expected = Vec::new();
         for (rel, entry) in [
@@ -10232,17 +10747,15 @@ mod tests {
             ("late.png", "binary"),
             ("still.png", "nothing"),
         ] {
-            let (_cfg, root, workspace) = test_workspace();
-            let self_writes = crate::self_writes::SelfWrites::new();
-            let (tx, mut rx) = broadcast::channel(4);
-            let (session_registry, _guard) = live_window("window-a");
+            let (_cfg, root, state) = open_tests::open_state();
+            let mut rx = state.events_tx.subscribe();
             let path = root.path().join(rel);
-            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
-            at_open_path_create(rel, {
-                let fired = std::rc::Rc::clone(&fired);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            open_tests::at_open_path_create(state.try_workspace().unwrap().root(), rel, {
+                let fired = Arc::clone(&fired);
                 let path = path.clone();
                 move || {
-                    fired.set(true);
+                    fired.store(true, std::sync::atomic::Ordering::SeqCst);
                     match entry {
                         "directory" => std::fs::create_dir(&path).expect("directory"),
                         "binary" => std::fs::write(&path, [0u8, 1, 2, 3]).expect("binary"),
@@ -10251,17 +10764,14 @@ mod tests {
                 }
             });
 
-            let opened = open_path(
-                &workspace,
-                &self_writes,
-                "window-a",
+            let opened = open_for_test(
+                &state,
                 &path,
                 None,
                 false,
                 chan_library::MissingPath::Create,
-                &session_registry,
-                &tx,
-            );
+            )
+            .await;
 
             let frame: Value = rx
                 .try_recv()
@@ -10269,7 +10779,7 @@ mod tests {
                 .unwrap_or(Value::Null);
             answers.push((
                 rel,
-                fired.get(),
+                fired.load(std::sync::atomic::Ordering::SeqCst),
                 opened.map(drop).map_err(|error| {
                     error == format!("create {rel}: path is not editable text: {rel}")
                 }),
@@ -10281,7 +10791,7 @@ mod tests {
                     .ok()
                     .map(|meta| meta.is_dir()),
                 std::fs::read(&path).ok(),
-                self_writes.origin(rel),
+                state.self_writes.origin(rel),
             ));
             expected.push(match entry {
                 "directory" => (
@@ -10331,54 +10841,49 @@ mod tests {
 
     /// A create the editable-text gate refuses withdraws its watcher note,
     /// and `MissingPath::Refuse` never reaches the create.
-    #[test]
-    fn open_path_withdraws_the_note_of_a_create_that_failed() {
-        let (_cfg, root, workspace) = test_workspace();
-        let self_writes = crate::self_writes::SelfWrites::new();
-        let (tx, mut rx) = broadcast::channel(4);
-        let (session_registry, _guard) = live_window("window-a");
+    #[tokio::test]
+    async fn open_path_withdraws_the_note_of_a_create_that_failed() {
+        let (_cfg, root, state) = open_tests::open_state();
+        let mut rx = state.events_tx.subscribe();
 
-        let refused = open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        let refused = open_for_test(
+            &state,
             &root.path().join("missing.png"),
             None,
             false,
             chan_library::MissingPath::Create,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect_err("a binary-class name is not created");
         assert!(refused.starts_with("create missing.png:"), "{refused}");
         assert_eq!(
-            self_writes.origin("missing.png"),
+            state.self_writes.origin("missing.png"),
             crate::self_writes::SelfWriteOrigin::Unnoted
         );
 
-        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
-        at_open_path_create("fresh.md", {
-            let fired = std::rc::Rc::clone(&fired);
-            move || fired.set(true)
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        open_tests::at_open_path_create(state.try_workspace().unwrap().root(), "fresh.md", {
+            let fired = Arc::clone(&fired);
+            move || fired.store(true, std::sync::atomic::Ordering::SeqCst)
         });
-        open_path(
-            &workspace,
-            &self_writes,
-            "window-a",
+        open_for_test(
+            &state,
             &root.path().join("fresh.md"),
             None,
             false,
             chan_library::MissingPath::Refuse,
-            &session_registry,
-            &tx,
         )
+        .await
         .expect_err("a missing path is refused");
-        assert!(!fired.get(), "a refused open reached the create");
-        open_path_before_create("fresh.md");
-        assert!(fired.get());
+        assert!(
+            !fired.load(std::sync::atomic::Ordering::SeqCst),
+            "a refused open reached the create"
+        );
+        open_tests::open_path_before_create(state.try_workspace().unwrap().root(), "fresh.md");
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!root.path().join("fresh.md").exists());
         assert_eq!(
-            self_writes.origin("fresh.md"),
+            state.self_writes.origin("fresh.md"),
             crate::self_writes::SelfWriteOrigin::Unnoted
         );
         assert!(rx.try_recv().is_err(), "no window command may queue");
@@ -12970,7 +13475,7 @@ mod tests {
                 chan_library::MissingPath::Create
             )
             .expect("dir"),
-            StandaloneOpenTarget::Browser("home/user".into())
+            OpenTarget::Browser("home/user".into())
         );
         assert_eq!(
             standalone_open_target(
@@ -12979,7 +13484,7 @@ mod tests {
                 chan_library::MissingPath::Create
             )
             .expect("text"),
-            StandaloneOpenTarget::Editor("home/user/notes.md".into())
+            OpenTarget::Editor("home/user/notes.md".into())
         );
         assert_eq!(
             standalone_open_target(
@@ -12988,14 +13493,14 @@ mod tests {
                 chan_library::MissingPath::Create
             )
             .expect("binary"),
-            StandaloneOpenTarget::Reveal {
+            OpenTarget::Reveal {
                 dir: "home/user".into(),
                 select: "home/user/photo.png".into(),
             }
         );
         assert_eq!(
             standalone_open_target(&fs, root, chan_library::MissingPath::Create).expect("root"),
-            StandaloneOpenTarget::Root
+            OpenTarget::Root
         );
     }
 
@@ -13123,7 +13628,7 @@ mod tests {
         assert_eq!(
             standalone_open_target(&fs, &target, chan_library::MissingPath::Create)
                 .expect("create"),
-            StandaloneOpenTarget::Editor("home/user/fresh.md".into())
+            OpenTarget::Editor("home/user/fresh.md".into())
         );
         assert!(
             target.exists(),
@@ -13173,7 +13678,7 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(
             standalone_open_target(&fs, &link, chan_library::MissingPath::Create).expect("symlink"),
-            StandaloneOpenTarget::Editor("home/user/notes.md".into())
+            OpenTarget::Editor("home/user/notes.md".into())
         );
         let _ = link;
     }
@@ -16710,7 +17215,7 @@ position = { row = 0, col = 1 }
         tempfile::TempDir,
         Arc<RwLock<Option<WorkspaceCell>>>,
     ) {
-        use crate::routes::team_config::write_team_config;
+        use crate::routes::team_config::write_team_fixture;
         let (cfg, root, cell) = bound_empty_cell();
         let workspace = cell
             .try_read()
@@ -16720,8 +17225,219 @@ position = { row = 0, col = 1 }
             .workspace
             .clone();
         let config: TeamConfig = toml::from_str(SHELL_TEAM_TOML).expect("valid shell team");
-        write_team_config(&workspace, dir, &config, None).expect("write team");
+        write_team_fixture(&workspace, dir, &config, None).expect("write team");
         (cfg, root, cell)
+    }
+
+    /// A tenant over `ctx`'s workspace cell, installed as the control
+    /// socket's state the way a served tenant installs its own, for the
+    /// `handle_team` tests whose `new` writes the team: the tenant's path
+    /// gate admits that write. Its self-write notes outlive a slow run. The
+    /// caller keeps it for as long as the test wants a live tenant.
+    fn team_tenant(
+        cfg: &tempfile::TempDir,
+        root: &tempfile::TempDir,
+        ctx: &ControlSocketCtx,
+    ) -> Arc<AppState> {
+        let library =
+            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let state = Arc::new(AppState {
+            workspace_cell: Arc::clone(&ctx.workspace_cell),
+            self_writes: Arc::new(crate::self_writes::SelfWrites::with_window(
+                std::time::Duration::from_secs(600),
+            )),
+            ..crate::state::test_support::base_app_state(library, root.path().to_path_buf())
+        });
+        ctx.app_state
+            .set(Arc::downgrade(&state))
+            .expect("fresh state cell");
+        state
+    }
+
+    /// `cs terminal team new` for `dir` with SHELL_TEAM_TOML, on a server
+    /// with no terminal registry: the write alone.
+    fn new_shell_team(dir: &str, window_id: Option<&str>) -> TeamRequest {
+        TeamRequest {
+            focus: false,
+            dir: dir.to_string(),
+            op: TeamOp::New,
+            config_toml: Some(SHELL_TEAM_TOML.to_string()),
+            brief_content: None,
+            script: false,
+            window_id: window_id.map(str::to_string),
+            destination: None,
+            tabs: false,
+        }
+    }
+
+    /// The write needs the tenant, whose path gate admits it: before one is
+    /// installed, and once it is gone, `new` answers that the workspace is
+    /// busy and writes nothing.
+    #[tokio::test]
+    async fn handle_team_new_writes_nothing_without_a_live_tenant() {
+        for gone in [false, true] {
+            let (cfg, root, cell) = bound_empty_cell();
+            let ctx = test_ctx(cell, ControlTenant::Workspace);
+            if gone {
+                drop(team_tenant(&cfg, &root, &ctx));
+            }
+            assert_eq!(
+                ctx.app_state.get().map(|state| state.upgrade().is_some()),
+                gone.then_some(false),
+                "fixture: no tenant installed, or one that is gone"
+            );
+            let response =
+                crate::path_gate::top_level(handle_team(new_shell_team("agents", None), &ctx))
+                    .await;
+            assert!(
+                matches!(
+                    response,
+                    ControlResponse::Error { ref message }
+                        if message == crate::error::WORKSPACE_BUSY
+                ),
+                "tenant gone {gone}: {response:?}"
+            );
+            assert!(
+                !root.path().join("agents").exists(),
+                "tenant gone {gone}: nothing is written"
+            );
+        }
+    }
+
+    /// The two files `new` writes are noted as the requesting window's
+    /// writes, so their watcher events carry `$CHAN_WINDOW_ID`.
+    #[tokio::test]
+    async fn handle_team_new_notes_its_files_for_the_requesting_window() {
+        use crate::self_writes::SelfWriteOrigin;
+
+        let (cfg, root, cell) = bound_empty_cell();
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let state = team_tenant(&cfg, &root, &ctx);
+        let response = crate::path_gate::top_level(handle_team(
+            new_shell_team("agents", Some("win-team")),
+            &ctx,
+        ))
+        .await;
+        assert!(
+            matches!(response, ControlResponse::Ok { .. }),
+            "unexpected response: {response:?}"
+        );
+        let window = SelfWriteOrigin::Window("win-team".to_string());
+        assert_eq!(
+            (
+                state.self_writes.origin("agents/config.toml"),
+                state.self_writes.origin("agents/bootstrap.md"),
+            ),
+            (window.clone(), window),
+            "(config.toml's note, bootstrap.md's)"
+        );
+    }
+
+    /// A refused write is reported in the sentence the route answers, which
+    /// names the file and the config that landed before it.
+    #[tokio::test]
+    async fn handle_team_new_reports_a_refused_write_in_the_routes_sentence() {
+        let (cfg, root, cell) = bound_empty_cell();
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let workspace = workspace_from_cell(&ctx.workspace_cell).expect("bound cell");
+        workspace
+            .create_dir("agents/bootstrap.md")
+            .expect("a directory at bootstrap.md");
+        let refused = workspace
+            .write_text("agents/bootstrap.md", "text")
+            .expect_err("the facade refuses to write over a directory");
+        let response =
+            crate::path_gate::top_level(handle_team(new_shell_team("agents", None), &ctx)).await;
+        let ControlResponse::Error { message } = response else {
+            panic!("unexpected non-error response: {response:?}");
+        };
+        assert_eq!(
+            message,
+            format!("cannot write agents/bootstrap.md: {refused} (agents/config.toml was written)")
+        );
+        assert!(
+            root.path().join("agents/config.toml").is_file(),
+            "the config that landed stays"
+        );
+    }
+
+    /// A directory spelled `./agents/` is written and reported as `agents`,
+    /// the one spelling the write keys and names it by, which the spawn is
+    /// given too.
+    #[tokio::test]
+    async fn handle_team_new_reports_the_directory_in_the_spelling_it_wrote() {
+        let (cfg, root, cell) = bound_empty_cell();
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let response =
+            crate::path_gate::top_level(handle_team(new_shell_team("./agents/", None), &ctx)).await;
+        let ControlResponse::Ok { message } = response else {
+            panic!("unexpected non-ok response: {response:?}");
+        };
+        assert!(
+            message.contains(" written to agents ("),
+            "the reply names the directory as written: {message}"
+        );
+        assert!(
+            root.path().join("agents/config.toml").is_file(),
+            "the team is written at agents"
+        );
+    }
+
+    /// `new` makes the team's folders and writes its files on the blocking
+    /// pool: with the pool held the request does not end, and the team
+    /// directory's mkdir and the two files' writes each run off the
+    /// runtime's thread.
+    #[test]
+    fn handle_team_new_makes_and_writes_on_the_blocking_pool() {
+        use crate::collab_sessions::worked_on;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (cfg, root, cell) = bound_empty_cell();
+            let ctx = test_ctx(cell, ControlTenant::Workspace);
+            let _tenant = team_tenant(&cfg, &root, &ctx);
+            let workspace = workspace_from_cell(&ctx.workspace_cell).expect("bound cell");
+            let (tx, made) = std::sync::mpsc::channel();
+            let _hook = chan_workspace::judged_publish_hooks::set(
+                &workspace.root().join("pool-control"),
+                move || {
+                    let _ = tx.send(std::thread::current().id());
+                },
+            );
+            let config = worked_on::watch("pool-control/config.toml");
+            let bootstrap = worked_on::watch("pool-control/bootstrap.md");
+            let response =
+                crate::state::test_support::assert_uses_blocking_pool(crate::path_gate::top_level(
+                    handle_team(new_shell_team("pool-control", None), &ctx),
+                ))
+                .await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "unexpected response: {response:?}"
+            );
+            let here = std::thread::current().id();
+            let off_runtime = |seen: &std::sync::mpsc::Receiver<std::thread::ThreadId>| {
+                seen.try_iter()
+                    .map(|thread| thread != here)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                (
+                    off_runtime(&made),
+                    off_runtime(&config),
+                    off_runtime(&bootstrap)
+                ),
+                (vec![true], vec![true], vec![true]),
+                "whether each ran off the runtime's thread: the directory's mkdir, \
+                 config.toml's write, bootstrap.md's"
+            );
+        });
     }
 
     #[tokio::test]
@@ -16844,7 +17560,7 @@ position = { row = 0, col = 1 }
     #[tokio::test]
     async fn a_team_load_script_keeps_an_existing_bootstrap_and_writes_a_missing_one() {
         use crate::routes::team_config::{
-            generate_bootstrap_md, read_team_config, write_team_config,
+            generate_bootstrap_md, read_team_config, write_team_fixture,
         };
         let (_cfg, root, cell) = bound_empty_cell();
         let workspace = cell
@@ -16855,8 +17571,9 @@ position = { row = 0, col = 1 }
             .workspace
             .clone();
         let config: TeamConfig = toml::from_str(SHELL_TEAM_TOML).expect("valid shell team");
-        write_team_config(&workspace, "saved", &config, Some("Custom brief.")).expect("saved team");
-        write_team_config(&workspace, "fresh", &config, None).expect("fresh team");
+        write_team_fixture(&workspace, "saved", &config, Some("Custom brief."))
+            .expect("saved team");
+        write_team_fixture(&workspace, "fresh", &config, None).expect("fresh team");
         std::fs::remove_file(root.path().join("fresh").join("bootstrap.md"))
             .expect("drop the fresh team's bootstrap.md");
         let saved = root.path().join("saved").join("bootstrap.md");
@@ -17041,18 +17758,20 @@ position = { row = 0, col = 1 }
     async fn handle_team_new_grid_refuses_a_multi_pane_window_untouched() {
         // The single-pane precondition runs BEFORE the write and the spawn: a
         // refusal leaves no config.toml on disk and no PTY in the registry,
-        // and the message names every way out.
-        let (_cfg, root, cell) = bound_empty_cell();
+        // and the message names every way out. A live tenant is installed,
+        // so the write would have run had the check let it.
+        let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
         let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
             ctx.terminal_registry.set(registry.clone()).is_ok(),
             "fresh registry cell"
         );
-        let team = handle_team(
+        let team = crate::path_gate::top_level(handle_team(
             TeamRequest {
                 focus: false,
                 dir: "grid-team".to_string(),
@@ -17065,7 +17784,7 @@ position = { row = 0, col = 1 }
                 tabs: false,
             },
             &ctx,
-        );
+        ));
         let reply = answer_pane_query(&mut events_rx, &ctx.window_bus, "win-grid", 2);
         let (response, ()) = tokio::join!(team, reply);
         match response {
@@ -17092,17 +17811,18 @@ position = { row = 0, col = 1 }
         // One pane in the window: the precondition passes, the team comes up,
         // and the surfacing push carries each member's grid coordinate for
         // the SPA to carve by.
-        let (_cfg, root, cell) = bound_empty_cell();
+        let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
         let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
             ctx.terminal_registry.set(registry.clone()).is_ok(),
             "fresh registry cell"
         );
-        let team = handle_team(
+        let team = crate::path_gate::top_level(handle_team(
             TeamRequest {
                 focus: false,
                 dir: "grid-team".to_string(),
@@ -17115,7 +17835,7 @@ position = { row = 0, col = 1 }
                 tabs: false,
             },
             &ctx,
-        );
+        ));
         let reply = answer_pane_query(&mut events_rx, &ctx.window_bus, "win-grid", 1);
         let (response, ()) = tokio::join!(team, reply);
         match response {
@@ -17148,17 +17868,18 @@ position = { row = 0, col = 1 }
         // `--tabs` opts out of the grid: no pane_query round-trip (the spawn
         // would deadlock on one here, since nothing answers the bus) and the
         // push carries no positions, so the SPA takes its stacking path.
-        let (_cfg, _root, cell) = bound_empty_cell();
+        let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
         let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
             ctx.terminal_registry.set(registry.clone()).is_ok(),
             "fresh registry cell"
         );
-        let response = handle_team(
+        let response = crate::path_gate::top_level(handle_team(
             TeamRequest {
                 focus: false,
                 dir: "grid-team".to_string(),
@@ -17171,7 +17892,7 @@ position = { row = 0, col = 1 }
                 tabs: true,
             },
             &ctx,
-        )
+        ))
         .await;
         assert!(
             matches!(response, ControlResponse::Ok { .. }),
@@ -17193,17 +17914,18 @@ position = { row = 0, col = 1 }
         // `--pane` names the seed to carve, replacing the single-pane
         // precondition: no pane_query round-trip, and the push keeps both the
         // destination and the grid coordinates.
-        let (_cfg, _root, cell) = bound_empty_cell();
+        let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
         let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
             ctx.terminal_registry.set(registry.clone()).is_ok(),
             "fresh registry cell"
         );
-        let response = handle_team(
+        let response = crate::path_gate::top_level(handle_team(
             TeamRequest {
                 focus: false,
                 dir: "grid-team".to_string(),
@@ -17219,7 +17941,7 @@ position = { row = 0, col = 1 }
                 tabs: false,
             },
             &ctx,
-        )
+        ))
         .await;
         assert!(
             matches!(response, ControlResponse::Ok { .. }),
@@ -18287,8 +19009,8 @@ position = { row = 0, col = 1 }
 
     /// The frame `cs open --focus` sends for `target` from a standalone window with
     /// no `--pane` or `--side`: [`open_path_standalone`]'s command.
-    pub(crate) fn cs_open_frame(window_id: &str, target: StandaloneOpenTarget) -> String {
-        serialize_window_command(window_id, standalone_open_command(target, None, true).0).unwrap()
+    pub(crate) fn cs_open_frame(window_id: &str, target: OpenTarget) -> String {
+        serialize_window_command(window_id, open_command(target, None, true).0).unwrap()
     }
 
     fn path_opened(message: String) -> crate::handoff::Response {
@@ -18374,17 +19096,17 @@ position = { row = 0, col = 1 }
         assert_eq!(
             parked,
             [
-                cs_open_frame(&window, StandaloneOpenTarget::Browser(machine_path(&dir))),
-                cs_open_frame(&window, StandaloneOpenTarget::Editor(machine_path(&notes))),
+                cs_open_frame(&window, OpenTarget::Browser(machine_path(&dir))),
+                cs_open_frame(&window, OpenTarget::Editor(machine_path(&notes))),
                 cs_open_frame(
                     &window,
-                    StandaloneOpenTarget::Reveal {
+                    OpenTarget::Reveal {
                         dir: machine_path(files.path()),
                         select: machine_path(&image),
                     }
                 ),
-                cs_open_frame(&window, StandaloneOpenTarget::Editor(missing_rel)),
-                cs_open_frame(&window, StandaloneOpenTarget::Root),
+                cs_open_frame(&window, OpenTarget::Editor(missing_rel)),
+                cs_open_frame(&window, OpenTarget::Root),
             ]
         );
         for frame in parked {
@@ -18421,7 +19143,7 @@ position = { row = 0, col = 1 }
             host.test_take_parked_window_commands(&record.window_id),
             [cs_open_frame(
                 &record.window_id,
-                StandaloneOpenTarget::Editor(machine_path(&notes))
+                OpenTarget::Editor(machine_path(&notes))
             )]
         );
     }

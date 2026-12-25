@@ -46,8 +46,7 @@ use tokio::time::Instant;
 
 use crate::doc_sessions::changes::{ApplyError, ChangeSetJson};
 use crate::doc_sessions::{
-    forced_flush_frame, AttachError, AttachRequest, DocAttachHandle, Ended, OutItem, PushError,
-    RefusedPush, Resume,
+    AttachError, AttachRequest, DocAttachHandle, Ended, OutItem, PushError, RefusedPush, Resume,
 };
 use crate::error::{err, err_state};
 use crate::extract::{Json, Query};
@@ -691,8 +690,21 @@ where
 
 /// The socket of one document attachment, generic over its transport so a
 /// test can drive it. Within `answer_limit` of reading a push frame it
-/// hands that push's answer to the transport, or ends the connection.
+/// hands that push's answer to the transport, or ends the connection. The
+/// socket is a top-level operation of the path gate's checks.
 async fn doc_ws<S>(
+    socket: S,
+    state: Arc<AppState>,
+    workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
+    query: DocQuery,
+    answer_limit: Duration,
+) where
+    S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
+    crate::path_gate::top_level(doc_socket(socket, state, workspace, query, answer_limit)).await;
+}
+
+async fn doc_socket<S>(
     mut socket: S,
     state: Arc<AppState>,
     workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
@@ -744,9 +756,10 @@ async fn doc_ws<S>(
         Err(e) => {
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
-            // attach.
+            // attach, and a busy path's tells it to dial again.
             let reason = match e {
                 AttachError::RecordTooLarge => "doc-too-large",
+                AttachError::Busy => "path-busy",
                 _ => "attach-failed",
             };
             error_close(&mut socket, &e.to_string(), reason).await;
@@ -1105,7 +1118,12 @@ async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) 
     if let Some(refusal) = body.refusal() {
         return err(StatusCode::BAD_REQUEST, refusal.to_string());
     }
-    let exchange = tokio::spawn(sync_exchange(state, body, read));
+    let exchange = tokio::spawn(crate::path_gate::carry(sync_exchange(
+        state,
+        body,
+        read,
+        read + answer_limit,
+    )));
     match tokio::time::timeout_at(read + answer_limit, exchange).await {
         Ok(Ok(answer)) => answer,
         Ok(Err(failed)) => {
@@ -1126,7 +1144,12 @@ async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) 
 /// attachment ended, which tells the attachment nothing, neither `closed`
 /// nor an `error` ([`SYNC_CLOSED_AT_EXIT`]): the frames would stop short
 /// with nothing saying why.
-async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) -> Response {
+async fn sync_exchange(
+    state: Arc<AppState>,
+    mut body: SyncBody,
+    read: Instant,
+    answer_by: Instant,
+) -> Response {
     state
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
@@ -1138,13 +1161,14 @@ async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) 
     });
     // A permanent refusal comes before the workspace's absence, which
     // passes, as on the socket.
+    // The attach's admission to its path ends with the answer's budget.
     let request = match AttachRequest::wire(
         resume,
         Some(&body.client),
         body.base_sha256.as_deref(),
         body.snapshot.is_some(),
     ) {
-        Ok(request) => request,
+        Ok(request) => request.admitted_by(answer_by),
         Err(e) => {
             frames.push(error_frame(&e.to_string(), "attach-failed"));
             return frames_answer(&frames);
@@ -1164,12 +1188,16 @@ async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) 
         // a cause met once the attach settled the session's publication: the
         // publication still unresolved or owed, the registry's freeze taken
         // meanwhile, an intent standing in the repaired slot, or an owed
-        // look. No identity changed and nothing was registered. A freeze or a
-        // move's mark met at the attach's start, and a failed repair at
-        // arrival, are task failures, `attach-failed` below as on the socket.
+        // look. No identity changed and nothing was registered. A freeze met
+        // at the attach's start, and a failed repair at arrival, are task
+        // failures, `attach-failed` below as on the socket.
         Err(AttachError::Unsettled(sentence)) => {
             return err(StatusCode::SERVICE_UNAVAILABLE, sentence.to_string());
         }
+        // The path gate did not admit the attach before its budget ran out,
+        // or a move holds the session: nothing was attached, pushed or
+        // flushed.
+        Err(AttachError::Busy) => return crate::error::path_busy_response(),
         Err(e) => {
             let reason = match e {
                 AttachError::RecordTooLarge => "doc-too-large",
@@ -1268,7 +1296,14 @@ async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) 
     if let Some(workspace) = workspace.filter(|_| !over && !failed) {
         #[cfg(test)]
         wait_before_forced_flush(&state).await;
-        frames.push(forced_flush_frame(&session, &workspace, &state.self_writes).await);
+        // The attach's admission went with its answer: the flush is admitted
+        // to the path again, by the exchange's answer deadline.
+        frames.push(
+            state
+                .doc_sessions
+                .forced_flush(&session, &workspace, &state.self_writes, answer_by)
+                .await,
+        );
     }
     frames_answer(&frames)
 }
@@ -1518,6 +1553,152 @@ pub(crate) mod tests {
                 }
                 Seen::Wrote(other) => format!("{other:?}"),
             }
+        }
+
+        impl Route {
+            /// The socket of a page that dials `path` with no client, as an
+            /// upgrade runs it: its hello first.
+            fn upgraded(state: &Arc<AppState>, path: &str) -> Self {
+                Self::upgraded_naming(state, path, None)
+            }
+
+            /// [`Route::upgraded`], the page naming `client`, if any.
+            fn upgraded_naming(state: &Arc<AppState>, path: &str, client: Option<&str>) -> Self {
+                let (page, from_page) = mpsc::unbounded_channel();
+                let (told, seen) = mpsc::unbounded_channel();
+                let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(TAKES_ALL)));
+                let query = DocQuery {
+                    h: None,
+                    path: path.to_string(),
+                    w: "win-1".to_string(),
+                    client: client.map(str::to_string),
+                    base_sha256: None,
+                    snapshot: None,
+                    version: None,
+                    epoch: None,
+                    root: None,
+                    draft_id: None,
+                };
+                let workspace = state.try_workspace();
+                let ended = tokio::spawn(upgraded_ws(pipe, Arc::clone(state), workspace, query));
+                Self { page, seen, ended }
+            }
+
+            /// The text frames the socket wrote up to its close, then the
+            /// close's code and reason; `None` when no close came.
+            async fn written_until_close(&mut self) -> (Vec<String>, Option<(u16, String)>) {
+                let mut texts = Vec::new();
+                while let Ok(Some(seen)) = tokio::time::timeout(WAIT, self.seen.recv()).await {
+                    match seen {
+                        Seen::Wrote(Message::Text(text)) => texts.push(text.to_string()),
+                        Seen::Wrote(Message::Close(frame)) => {
+                            let close = frame.map(|frame| (frame.code, frame.reason.to_string()));
+                            return (texts, close);
+                        }
+                        _ => {}
+                    }
+                }
+                (texts, None)
+            }
+        }
+
+        /// A dial whose path the gate does not admit by the admission's
+        /// deadline hears its hello, a `path-busy` error and a 1008 close
+        /// naming it, never `attach-failed`; a redial once the path is free
+        /// attaches.
+        #[tokio::test(start_paused = true)]
+        async fn a_dial_of_a_held_path_hears_path_busy_and_a_redial_attaches() {
+            let (_cfg, _root, state) = note_state();
+            let held = crate::path_gate::top_level(state.gate.admit(
+                crate::path_gate::Op::Attach,
+                vec!["a.md".to_owned()],
+                None,
+            ))
+            .await
+            .expect("the test holds the path");
+            let start = tokio::time::Instant::now();
+            let mut socket = Route::upgraded(&state, "a.md");
+            let (texts, close) = socket.written_until_close().await;
+            assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
+            let frames: Vec<Value> = texts
+                .iter()
+                .map(|text| serde_json::from_str(text).expect("server frames are JSON"))
+                .collect();
+            assert_eq!(
+                frames,
+                [
+                    serde_json::json!({"type": "hello", "caps": ["durable-ack", "lineage"]}),
+                    serde_json::json!({"type": "error", "reason": "path-busy", "message": "path busy"}),
+                ]
+            );
+            assert_eq!(close, Some((1008, "path-busy".to_string())));
+            assert!(state.doc_sessions.get("a.md").is_none(), "nothing attached");
+
+            drop(held);
+            let mut redial = Route::upgraded(&state, "a.md");
+            assert_eq!(
+                (redial.next().await, redial.next().await),
+                ("hello".to_string(), "snapshot".to_string()),
+                "a redial attaches once the path is free"
+            );
+        }
+
+        /// A dial of a session a move holds, its mark set and its io lock let
+        /// go, hears its hello, a `path-busy` error and a 1008 close naming
+        /// it, with no wait for a deadline, whether it names a client or none;
+        /// once the move takes its mark back, a redial attaches. On a paused
+        /// clock.
+        #[tokio::test(start_paused = true)]
+        async fn a_dial_of_a_session_a_move_holds_hears_path_busy_and_a_redial_attaches() {
+            let (_cfg, _root, state) = note_state();
+            let workspace = state.try_workspace().unwrap();
+            let _page = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "win-0", None)
+                .await
+                .unwrap();
+            let (crate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
+                .doc_sessions
+                .test_write_for_move("a.md", &workspace, &state.self_writes)
+                .await
+            else {
+                panic!("the move's write marks the session");
+            };
+            drop(io);
+            let mut heard = Vec::new();
+            for client in [Some("c1"), None] {
+                let start = tokio::time::Instant::now();
+                let mut socket = Route::upgraded_naming(&state, "a.md", client);
+                let (texts, close) = socket.written_until_close().await;
+                let frames: Vec<Value> = texts
+                    .iter()
+                    .map(|text| serde_json::from_str(text).expect("server frames are JSON"))
+                    .collect();
+                heard.push((client, frames, close, start.elapsed()));
+            }
+            leaving.settle(false);
+            let mut redial = Route::upgraded(&state, "a.md");
+            let redialed = (redial.next().await, redial.next().await);
+            let busy = |client| {
+                (
+                    client,
+                    vec![
+                        serde_json::json!({"type": "hello", "caps": ["durable-ack", "lineage"]}),
+                        serde_json::json!({"type": "error", "reason": "path-busy", "message": "path busy"}),
+                    ],
+                    Some((1008, "path-busy".to_string())),
+                    Duration::ZERO,
+                )
+            };
+            assert_eq!(
+                (heard, redialed),
+                (
+                    vec![busy(Some("c1")), busy(None)],
+                    ("hello".to_string(), "snapshot".to_string())
+                ),
+                "(per dial (its client, its frames, its close, the paused clock at its close), \
+                 a redial once the mark is taken back)"
+            );
         }
 
         /// One document socket of the route on `a.md`, over a [`Pipe`].
@@ -4699,7 +4880,7 @@ pub(crate) mod tests {
     /// a dial that waits for a move counts beside the move.
     async fn path_lock_users_reach(state: &AppState, path: &str, count: usize) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.doc_sessions.path_locks().users(path) < count {
+        while state.gate.test_users(path) < count {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
@@ -4711,8 +4892,10 @@ pub(crate) mod tests {
     /// A page with no move of its own pushes while another page's move holds
     /// the file, between the move's write and its settle: the push is
     /// refused `moving`, a reason the page dials again on, and none of it is
-    /// taken. The page's dial waits for the move and meets the session as
-    /// the move left it. Where the rename failed (another file has the name),
+    /// taken. The page's dial meets the move's fence and is not answered
+    /// while the move waits at its gap; let go within the dial's deadline,
+    /// the move ends and the dial meets the session as the move left it.
+    /// Where the rename failed (another file has the name),
     /// that is the session at the path as it was, which takes the page's
     /// edit once; where it went through, a removed session, which refuses it
     /// `removed`, and the moved file lacks it.
@@ -4729,9 +4912,15 @@ pub(crate) mod tests {
             let push =
                 format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#);
 
-            let held = crate::routes::files::move_rename_hold::hold(workspace.root(), "a.md");
+            let (at, release) = crate::routes::files::move_gap_hold::hold(workspace.root(), "a.md");
             let moving = tokio::spawn(post_move(state.clone(), "a.md", "b.md"));
-            assert!(held.entered(), "fixture: the move reaches its seam");
+            assert!(
+                matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), at).await,
+                    Ok(Ok(()))
+                ),
+                "fixture: the move reaches its seam"
+            );
             // An occupied destination at preflight refuses the move before
             // the source is marked. Race the exclusive rename itself.
             if rename_fails {
@@ -4745,10 +4934,9 @@ pub(crate) mod tests {
             )
             .await;
             assert_eq!(next_texts(&mut redial, 1).await, [HELLO]);
-            let waited = path_lock_users_reach(&state, "a.md", 2).await;
             let answered_while_held =
                 text_within(&mut redial, std::time::Duration::from_millis(200)).await;
-            assert!(held.release_and_end(), "fixture: the move lets go");
+            assert!(release.send(()).is_ok(), "fixture: the move lets go");
             let moved = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
                 .await
                 .expect("the move is answered once its seam lets go")
@@ -4763,7 +4951,6 @@ pub(crate) mod tests {
                 rename_fails,
                 refusal,
                 refusal_close,
-                waited,
                 answered_while_held,
                 moved,
                 types(&opening)
@@ -4798,7 +4985,6 @@ pub(crate) mod tests {
                     true,
                     refusal.clone(),
                     moving_close.clone(),
-                    true,
                     None,
                     axum::http::StatusCode::CONFLICT,
                     opening(false),
@@ -4812,7 +4998,6 @@ pub(crate) mod tests {
                     false,
                     refusal,
                     moving_close,
-                    true,
                     None,
                     axum::http::StatusCode::OK,
                     opening(true),
@@ -4823,10 +5008,130 @@ pub(crate) mod tests {
                     Some("one note\n".to_string()),
                 ),
             ],
-            "(the rename fails, the answer to the push during the move, its close, the \
-             redial waited on the path's lock, a frame it heard while the move held, the \
-             move, the redial's opening, the answer to its push, its reason, its close, \
-             a.md and b.md after a flush)"
+            "(the rename fails, the answer to the push during the move, its close, a frame \
+             the redial heard while the move held, the move, the redial's opening, the answer \
+             to its push, its reason, its close, a.md and b.md after a flush)"
+        );
+    }
+
+    /// Both dials meet a move whose renames hold the tenant's tree
+    /// exclusive, on real sockets and the real clock. The move waits under
+    /// its exclusive lease, the destination's name taken in its gap by
+    /// another file: the page's push is refused `moving` at once, while a
+    /// redial of the moving file and a dial of another file each hear their
+    /// hello, then a `path-busy` error, then a 1008 close naming it, at the
+    /// admission's deadline. Let go, the move answers 409, and a redial of
+    /// each file attaches, the moving file's taking the page's push.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dials_while_a_moves_renames_hold_the_tree_hear_path_busy_and_attach_once_it_ends() {
+        let ten = std::time::Duration::from_secs(10);
+        let (_cfg, root, state) = note_state();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("other.md", "other\n").unwrap();
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        let push =
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#);
+        let (at_gap, gap) = crate::routes::files::move_gap_hold::hold(workspace.root(), "a.md");
+        let (at_exclusive, exclusive) =
+            crate::routes::files::move_exclusive_hold::hold(workspace.root(), "a.md");
+        let moving = tokio::spawn(post_move(state.clone(), "a.md", "b.md"));
+        assert!(
+            matches!(tokio::time::timeout(ten, at_gap).await, Ok(Ok(()))),
+            "fixture: the move reaches its gap"
+        );
+        workspace.write_text("b.md", "taken\n").unwrap();
+        assert!(gap.send(()).is_ok(), "fixture: the move waits at its gap");
+        assert!(
+            matches!(tokio::time::timeout(ten, at_exclusive).await, Ok(Ok(()))),
+            "fixture: the move reaches its exclusive lease"
+        );
+        let tree_exclusive = crate::path_gate::top_level(async {
+            state
+                .gate
+                .try_admit(crate::path_gate::Op::Flush, "c.md")
+                .is_none()
+        })
+        .await
+            && state.gate.test_users("a.md") == 1;
+        let pushed = std::time::Instant::now();
+        send_text(&mut page, push.clone()).await;
+        let (_, refusal, refusal_close) = answer_to_push(&mut page).await;
+        let refused_at_once = pushed.elapsed() < crate::path_gate::ADMISSION_WAIT;
+        let dialed = std::time::Instant::now();
+        let (redial, unrelated) = tokio::join!(
+            whole_exchange(address, "a.md"),
+            whole_exchange(address, "other.md")
+        );
+        let dials_waited = dialed.elapsed() >= crate::path_gate::ADMISSION_WAIT;
+        assert!(
+            exclusive.send(()).is_ok(),
+            "fixture: the move waits under its lease"
+        );
+        let moved = tokio::time::timeout(ten, moving)
+            .await
+            .expect("the move is answered once its seam lets go")
+            .unwrap();
+        let mut again = dial_query(
+            address,
+            &format!("path=a.md&w=win-1&version=0&epoch={epoch}"),
+        )
+        .await;
+        assert_eq!(next_texts(&mut again, 1).await, [HELLO]);
+        let _opening = frames_until_quiet(&mut again).await;
+        send_text(&mut again, push).await;
+        let (_, answer, _) = answer_to_push(&mut again).await;
+        let mut other = dial(address, "other.md").await;
+        let other_opening = (next_frame(&mut other).await, next_frame(&mut other).await);
+        server.abort();
+        let frames = |texts: Vec<String>| {
+            texts
+                .iter()
+                .map(|text| serde_json::from_str::<Value>(text).expect("server frames are JSON"))
+                .collect::<Vec<_>>()
+        };
+        let busy = (
+            vec![
+                serde_json::json!({"type": "hello", "caps": ["durable-ack", "lineage"]}),
+                serde_json::json!({"type": "error", "reason": "path-busy", "message": "path busy"}),
+            ],
+            Some((1008, "path-busy".to_string())),
+        );
+        assert_eq!(
+            (
+                tree_exclusive,
+                (refusal["reason"].clone(), refusal_close, refused_at_once),
+                (frames(redial.0), redial.1),
+                (frames(unrelated.0), unrelated.1),
+                dials_waited,
+                moved,
+                answer["type"].clone(),
+                (
+                    other_opening.0["type"].clone(),
+                    other_opening.1["type"].clone()
+                ),
+                std::fs::read_to_string(root.path().join("b.md")).ok(),
+            ),
+            (
+                true,
+                (
+                    serde_json::json!("moving"),
+                    Some((1008, "moving".to_string())),
+                    true
+                ),
+                busy.clone(),
+                busy,
+                true,
+                axum::http::StatusCode::CONFLICT,
+                serde_json::json!("push-ok"),
+                (serde_json::json!("hello"), serde_json::json!("snapshot")),
+                Some("taken\n".to_owned()),
+            ),
+            "(the tree exclusive at the move's lease, (the push's refusal, its close, at once), \
+             (the redial of a.md's frames, its close), (the dial of other.md's frames, its \
+             close), the dials waited the admission's deadline, the move, the answer to the \
+             page's push on a redial of a.md, the opening of a dial of other.md, b.md)"
         );
     }
 
@@ -5152,7 +5457,8 @@ pub(crate) mod tests {
             answer_limit: Duration,
         ) -> (StatusCode, Value) {
             let body: SyncBody = serde_json::from_value(body).expect("fixture: a sync body");
-            let response = doc_sync(Arc::clone(state), body, answer_limit).await;
+            let response =
+                crate::path_gate::top_level(doc_sync(Arc::clone(state), body, answer_limit)).await;
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
@@ -6040,10 +6346,12 @@ pub(crate) mod tests {
             );
         }
 
-        /// A socket of the same client that attaches while the sync's forced
+        /// A socket of the same client that dials while the sync's forced
         /// flush waits on the file meets no attachment of the sync: the sync
-        /// ended it before the flush. Neither is superseded: the sync's
-        /// answer ends with the flush, and the socket hears no error.
+        /// ended it before the flush. The flush holds the path, so the
+        /// socket's attach waits for its admission until the flush ends, and
+        /// then attaches. Neither is superseded: the sync's answer ends with
+        /// the flush, and the socket hears no error.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_socket_of_the_client_attached_while_the_forced_flush_waits_supersedes_nothing() {
             let (_cfg, root, state) = note_state();
@@ -6088,8 +6396,19 @@ pub(crate) mod tests {
                 .expect("the forced flush reaches its write")
                 .expect("the gate says so");
             let (address, server) = serve(Arc::clone(&state)).await;
-            let (mut socket, opening) = open_note_with(address, "client=c1").await;
+            let dialing = tokio::spawn(open_note_with(address, "client=c1"));
+            tokio::time::timeout(ATTACH_WINDOW, async {
+                while state.gate.test_users("a.md") < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the socket's attach waits for the flush's path");
             let _ = release.send(());
+            let (mut socket, opening) = tokio::time::timeout(ATTACH_WINDOW, dialing)
+                .await
+                .expect("the socket attaches once the flush ends")
+                .unwrap();
             let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
                 .await
                 .expect("the sync answers")

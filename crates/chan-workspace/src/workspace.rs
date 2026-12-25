@@ -27,8 +27,9 @@ use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
-    canonical_posix, describe_cap_file_kind, JudgedLook, Look, MoveRefused, PutBack, RootedFs,
-    StagedWrite,
+    canonical_posix, describe_cap_file_kind, CopyFolder, CopySource, FolderRemoval, JudgedLook,
+    Look, MadeFolder, MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack, RenameLook,
+    RootedFs, StagedCopy, StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -40,6 +41,25 @@ pub use crate::rooted_fs::RenameDestination;
 #[path = "workspace_listed_files.rs"]
 mod listed_files;
 pub use listed_files::ListedFiles;
+
+#[path = "workspace_promotion.rs"]
+mod promotion;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use promotion::promotion_hooks;
+pub use promotion::{
+    PromotionMode, PromotionPlan, PromotionRefusal, PromotionRetirement, PublishArm,
+    PublishedPromotion, SettledPromotion, StagedPromotion,
+};
+
+#[path = "workspace_removal.rs"]
+mod removal;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use removal::removal_hooks;
+pub(crate) use removal::replay_staged;
+pub use removal::{
+    ForgetRemoved, Forgot, RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued,
+    RemovalMode, RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, StagedRemoval,
+};
 
 /// Canonical editable-content threshold. It caps new `write_text` content,
 /// buffered editor opens, and incremental indexing; the server reports this
@@ -327,6 +347,236 @@ pub struct RenameOutcome {
     /// reconcile these later.
     pub conflicts: Vec<String>,
 }
+
+/// A rename [`Workspace::plan_rename`] planned with nothing changed, which
+/// [`Workspace::rename_planned`] issues later, on any thread: what the
+/// rename checked, what it found at both ends, what it moves if its rename
+/// answers true (one that answers false moves nothing), and the deletes
+/// under a folder source that had not finished. It holds no handle.
+#[derive(Clone, Debug)]
+pub struct RenamePlan {
+    look: RenameLook,
+    from: String,
+    to: String,
+    renamed: Vec<(String, String)>,
+    entries: usize,
+    unread: usize,
+    unsettled: Vec<String>,
+}
+
+impl RenamePlan {
+    /// The source's workspace-relative path, as the rename log spells it:
+    /// without a leading `./` or a trailing `/`.
+    pub fn from_path(&self) -> &str {
+        &self.from
+    }
+
+    /// The destination's workspace-relative path, spelled as
+    /// [`from_path`](Self::from_path) is.
+    pub fn to_path(&self) -> &str {
+        &self.to
+    }
+
+    /// What the plan found at the destination: nothing, or the source
+    /// itself.
+    pub fn destination_class(&self) -> RenameDestination {
+        self.look.destination()
+    }
+
+    /// Whether the source is a folder; it is a regular file otherwise.
+    pub fn is_folder(&self) -> bool {
+        self.look.is_folder()
+    }
+
+    /// Whether the two paths are the same path: no walk was made, and no
+    /// rename will be.
+    pub fn is_noop(&self) -> bool {
+        self.look.is_noop()
+    }
+
+    /// Every `(old_path, new_path)` pair a rename of this plan moves when
+    /// it answers true, as [`RenameOutcome::renamed`] answers them for the
+    /// same tree: a file's one pair; one pair per regular file under a
+    /// folder, sorted by old path; a folder's own pair where no file is
+    /// under it; none for a same-path plan. A plan onto another name of the
+    /// source itself that is not the same path (a hard link, a symlink
+    /// alias, a spelling that differs only in case on a filesystem that
+    /// folds it) holds its pairs too, but its rename can answer false, which
+    /// moves nothing, and the one-call rename then answers no pair.
+    pub fn renamed(&self) -> &[(String, String)] {
+        &self.renamed
+    }
+
+    /// The entries the walk of a folder kept, its folders and files and the
+    /// folder itself; 1 for a file, and 0 for a same-path plan.
+    pub fn entry_count(&self) -> usize {
+        self.entries
+    }
+
+    /// The entries the walk of a folder could not read. A plan with any is
+    /// incomplete: what is under them is missing from
+    /// [`renamed`](Self::renamed).
+    pub fn unread(&self) -> usize {
+        self.unread
+    }
+
+    /// The sources of the deletes under a folder source that had not
+    /// finished when the plan was made, sorted, each once. Each such delete
+    /// keeps what is left of its source under its hidden name in the folder
+    /// that holds that source, and only its intent says where, until the
+    /// replay at the workspace's next open settles it there: a rename of the
+    /// folder would take that hidden name where the replay does not look, so
+    /// a caller refuses a plan with any. A delete that is only reserved,
+    /// with nothing of its source moved, is not among them. Empty for a file
+    /// and for a same-path plan.
+    pub fn unsettled(&self) -> &[String] {
+        &self.unsettled
+    }
+
+    /// The pairs of [`renamed`](Self::renamed) that move a file: all of
+    /// them but the folder's own pair, which a plan of a folder holds where
+    /// its walk found no file pair (a folder with no file under it, or one
+    /// whose files could not be read).
+    fn moved_files(&self) -> impl Iterator<Item = (&String, &String)> + '_ {
+        self.renamed
+            .iter()
+            .filter(|(old, new)| !(self.is_folder() && *old == self.from && *new == self.to))
+            .map(|(old, new)| (old, new))
+    }
+}
+
+/// What the walk of a rename's source folder found: each file under it
+/// paired with its path under the destination, how many entries the walk
+/// kept, and how many it could not read.
+struct RenameTree {
+    pairs: HashMap<String, String>,
+    entries: usize,
+    unread: usize,
+}
+
+/// The link rewrite of renames [`Workspace::record_renames`] recorded: the
+/// rename log as it stood once they were recorded, and the files they moved.
+/// [`rewrite`](Self::rewrite) is its pure function. It holds no handle.
+#[derive(Clone, Debug)]
+pub struct RewritePlan {
+    /// Each old path the log holds, mapped to the path it has now.
+    effective: HashMap<String, String>,
+    /// `effective` with the stems of its `.md` pairs added.
+    augmented: HashMap<String, String>,
+    /// Each file the recorded renames moved, by its new path, mapped to its
+    /// old path.
+    moved: HashMap<String, String>,
+}
+
+impl RewritePlan {
+    /// The plan of `effective`, each old path mapped to its current path, for
+    /// the files `moved` moved (old path, new path).
+    fn new<'a>(
+        effective: HashMap<String, String>,
+        moved: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) -> Self {
+        // Wiki-link targets are stored in the graph extensionless
+        // (`[[old]]` -> dst "old"), per chan's wiki convention. The
+        // markdown rewriter resolves them the same way; `normalize_href`
+        // returns the bare stem. Augment the effective mapping with
+        // extensionless pairs so both backlinks lookups and the rewrite
+        // callback succeed for either form.
+        let mut augmented = effective.clone();
+        for (old, new) in &effective {
+            if let (Some(old_stem), Some(new_stem)) =
+                (old.strip_suffix(".md"), new.strip_suffix(".md"))
+            {
+                augmented.insert(old_stem.to_string(), new_stem.to_string());
+            }
+        }
+        // Reverse view of the moved files so a file that moved can recover
+        // its pre-rename directory for the rewriter's source-dir resolution.
+        // Files that did not move fall through and treat their current dir
+        // as the source dir on both sides.
+        let moved = moved
+            .into_iter()
+            .map(|(old, new)| (new.clone(), old.clone()))
+            .collect();
+        Self {
+            effective,
+            augmented,
+            moved,
+        }
+    }
+
+    /// The text `text` of the file whose current path is `path`, rewritten
+    /// as [`Workspace::rename_with_link_rewrite`] rewrites it, or `None`
+    /// where no link changes: each link whose target a recorded rename moved
+    /// is made to name the target's current path, and in a file the recorded
+    /// renames moved each link to a file that did not move is made relative
+    /// to the file's new folder. A rewritten link is relative (a
+    /// workspace-rooted one is made relative, a wiki link takes `./` or
+    /// `../`) and keeps its query and anchor. It reads and writes nothing and
+    /// takes no lock; a path no file has is answered by the text alone.
+    /// `path` is spelled as the rename log spells paths, as
+    /// [`RenamePlan::from_path`] is: a path spelled otherwise is read as a
+    /// file that did not move.
+    ///
+    /// It has two limits. A file the recorded renames moved is taken to hold
+    /// its text from before its rename, its relative links resolving from
+    /// its old folder: given the text `rewrite` answered, they resolve from
+    /// the old folder again, and the answer is another, wrong text, or none
+    /// where a link then leads out of the root. And a link that names a path
+    /// the log maps onward is rewritten whoever holds that name now: the log
+    /// cannot tell a link to the name's earlier holder from one to its
+    /// present holder (a name one rename left and a later rename took), on a
+    /// first visit as on a second; the one-call rename shares this, and a
+    /// reindex, which clears the log, ends it. So every file, moved or not,
+    /// is given to `rewrite` once per recorded plan.
+    pub fn rewrite(&self, path: &str, text: &str) -> Option<String> {
+        let old = self.moved.get(path).map_or(path, String::as_str);
+        let old_dir = parent_dir(old);
+        let new_dir = parent_dir(path);
+        markdown::links::rewrite_link_targets(text, |link| {
+            rewrite_href_for_move(link, &old_dir, &new_dir, &self.augmented)
+        })
+    }
+}
+
+/// The files a link rewrite visits ([`Workspace::rewrite_candidates`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteCandidates {
+    /// Each file's current path, once, sorted.
+    pub paths: Vec<String>,
+    /// Whether the graph answered every query asked of it: false where it
+    /// could not be opened or read, `paths` then holding what it answered
+    /// before.
+    pub complete: bool,
+}
+
+/// What [`Workspace::rewrite_candidate`] did with one file.
+#[derive(Debug)]
+pub enum RewriteStep {
+    /// The file held a link the plan rewrites and holds the new text now:
+    /// its stat after the write.
+    Rewritten(FileStat),
+    /// No link of the file changes; nothing was written.
+    Unchanged,
+    /// The path does not name a note the graph indexes (`.md`, `.txt`);
+    /// nothing was looked at.
+    NotIndexable,
+    /// The file's bytes are not UTF-8; nothing was written.
+    NotUtf8,
+    /// No regular file has the path: no entry, a folder on the way gone, or
+    /// a folder, a symlink or a special file at the name; nothing was made.
+    Missing,
+    /// The file is no longer the file that was read, or changed while it
+    /// was read: what has the name was kept, and nothing was written.
+    Changed,
+    /// The step failed, and nothing of the new text is at the name.
+    Failed(ChanError),
+    /// The step failed after the new text may have taken the name.
+    Unconfirmed(ChanError),
+}
+
+/// The most keys one graph query of [`Workspace::rewrite_candidates`] holds,
+/// so that each is one statement and one reader checkout.
+const REWRITE_KEYS_PER_QUERY: usize = 500;
 
 /// Result of `Workspace::copy`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -863,6 +1113,59 @@ pub mod cas_write_hooks {
     /// Run `hook` once in the next compare-and-swap write of the file at
     /// `path`, just before its rename.
     pub fn before_publish(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), Box::new(hook));
+        HookGuard(path.to_path_buf())
+    }
+
+    pub(crate) fn run(path: &Path) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// A test's step inside the create of an empty file into an existing folder
+/// ([`Workspace::create_file_in_existing`]), just after its exclusive create
+/// made the file and before the root's last check, so the test can move the
+/// root away in between.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by the file's path under the
+/// workspace's root ([`Workspace::root`]), runs once, in the next such
+/// create of that file, on the thread that makes the create, and the guard
+/// [`after_claim`] returns removes a hook no create ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod empty_create_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no create ran it.
+    pub struct HookGuard(PathBuf);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once in the next create of an empty file at `path` into
+    /// an existing folder, just after its exclusive create made the file.
+    pub fn after_claim(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
         HOOKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1611,6 +1914,11 @@ impl Workspace {
         let paths = ensure_workspace_metadata_dirs_in(chan_home, &entry.metadata_key)
             .map_err(|e| ChanError::io_with_context(e, "ensure workspace metadata dirs"))?;
         let lock = WorkspaceLock::acquire(&paths.lock, &fs.canonical_root())?;
+        // Finish or undo the deletes a previous process did not live
+        // through, before the hoist and the sweep below read the trash and
+        // before any watcher or index sees the tree. It logs what it cannot
+        // do and never fails the open.
+        let _ = trash::replay_intents(&paths.trash, &trash::staging_root(&paths.root), &fs);
         // Rescue draft discards an older release nested under a
         // `drafts/` bucket before the sweep below reads that bucket as
         // one meta-less junk entry and reclaims it wholesale. Must run
@@ -2437,6 +2745,109 @@ impl Workspace {
         self.fs.staged_folder_is_named(staged)
     }
 
+    /// Open a stage of the write [`stage_atomic_stream`](Self::stage_atomic_stream)
+    /// makes, which may replace a file, in the folder `rel` names, which
+    /// must already exist, and feed nothing yet.
+    ///
+    /// The gates, budget, UTF-8 policy and judgment of the target are
+    /// `stage_atomic_stream`'s, and the budget and policy are fixed here
+    /// for the feed. No folder is made anywhere: not the folders on the
+    /// way, and no probe temporary in the folder, whose own temporary, made
+    /// now, shows it takes one. A folder missing on the way is
+    /// [`ChanError::NotFound`] naming the folder `rel` names (`not found:
+    /// <folder>`), with nothing made; anything else on the way that is not
+    /// a folder is what [`missing_folders`](Self::missing_folders) answers
+    /// for it; a read-only folder is refused as the preflight refuses it.
+    ///
+    /// The answer holds the temporary, in the folder the path named when
+    /// the stage opened, and that folder's handle, and no byte of a body:
+    /// a caller may let its locks on the path go once it has it, and feed
+    /// it on another thread ([`feed_stage`](Self::feed_stage)). Its commit
+    /// publishes only while the path still names that folder.
+    pub fn open_stage_in_existing(&self, rel: &str, kind: AtomicWriteKind) -> Result<OpenStage> {
+        self.fs.open_stage_in_existing(rel, kind)
+    }
+
+    /// [`open_stage_in_existing`](Self::open_stage_in_existing) for the
+    /// write [`stage_create_stream`](Self::stage_create_stream) makes,
+    /// which must find no entry: any entry at `rel` is
+    /// [`ChanError::PathAlreadyExists`] before the folder is opened, the
+    /// editable-text gate is asked of a free name only, and the budget is a
+    /// new file's. Its commit is
+    /// [`commit_staged_create_new`](Self::commit_staged_create_new).
+    pub fn open_create_stage_in_existing(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+    ) -> Result<OpenStage> {
+        self.fs.open_create_stage_in_existing(rel, kind)
+    }
+
+    /// Stream the body from `feed` into the temporary of `open`, under the
+    /// budget and UTF-8 policy fixed when it opened, and answer the staged
+    /// write, as [`stage_atomic_stream`](Self::stage_atomic_stream) answers
+    /// it: [`staged_folder_is_named`](Self::staged_folder_is_named) and
+    /// every commit work on it as on any staged write. The root is checked
+    /// first. A feed that fails removes the temporary and is that failure.
+    pub fn feed_stage<F>(&self, open: OpenStage, feed: F) -> Result<StagedWrite>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.feed_stage(open, feed)
+    }
+
+    /// Sync the temporary of `staged` ahead of its commit, readied for a
+    /// commit that creates its file
+    /// ([`commit_staged_create_new`](Self::commit_staged_create_new),
+    /// [`commit_staged_create_only`](Self::commit_staged_create_only)):
+    /// nothing is taken from what is at the name.
+    ///
+    /// The stage remembers that it was synced and what was set on it. Its
+    /// commit captures the mode and attributes as that commit always does
+    /// and compares: the same as set ahead, or none either time, and it
+    /// neither sets nor syncs anything more; others captured, and it sets
+    /// them and syncs the temporary again before its publication, so the
+    /// file published was synced after its last change. A temporary that
+    /// was given a file's mode and attributes ahead publishes nothing where
+    /// its commit captures none (a create, or a replace whose name no
+    /// longer holds a regular file): the temporary is removed and the
+    /// answer is [`ChanError::WriteConflict`], as for a folder no longer
+    /// named. A sync that fails is the error and spends the stage, since a
+    /// second `fsync` after a failed one can answer success without the
+    /// data having reached the disk: every later ahead sync or commit of it
+    /// answers [`ChanError::Io`] saying an earlier sync of the temporary
+    /// failed, syncs nothing and publishes nothing, a commit removing the
+    /// temporary, and dropping it removes the temporary too. Every sync of
+    /// a staged temporary, ahead or at its commit, meets `durability_hooks`
+    /// first.
+    pub fn sync_staged_create(&self, staged: &mut StagedWrite) -> Result<()> {
+        self.fs.sync_staged(staged, fs_ops::Ahead::Create)
+    }
+
+    /// [`sync_staged_create`](Self::sync_staged_create), readied for a
+    /// commit that replaces the regular file at the name
+    /// ([`commit_staged`](Self::commit_staged)): its mode and extended
+    /// attributes are captured as that commit captures them, through the
+    /// folder the temporary was made in, nothing where no regular file has
+    /// the name, and set on the temporary before it is synced.
+    pub fn sync_staged_replace(&self, staged: &mut StagedWrite) -> Result<()> {
+        self.fs.sync_staged(staged, fs_ops::Ahead::Replace)
+    }
+
+    /// [`sync_staged_create`](Self::sync_staged_create), readied for a
+    /// commit that replaces the file `judgment` judged
+    /// ([`commit_staged_judged`](Self::commit_staged_judged)): that file's
+    /// mode and extended attributes are captured as that commit captures
+    /// them, through the folder the temporary was made in, and set on the
+    /// temporary before it is synced.
+    pub fn sync_staged_judged(
+        &self,
+        staged: &mut StagedWrite,
+        judgment: &crate::FileJudgment,
+    ) -> Result<()> {
+        self.fs.sync_staged(staged, fs_ops::Ahead::Judged(judgment))
+    }
+
     /// The body `staged` holds, as text: read from its start through the
     /// temporary's own handle, never by the path, and at most `limit` bytes.
     /// A body over `limit` is [`ChanError::WriteTooLarge`], as a text write
@@ -2739,6 +3150,31 @@ impl Workspace {
         self.fs.write_text(rel, content)
     }
 
+    /// [`write_text`](Self::write_text) for a caller that must know, when
+    /// the write fails, whether the file may hold its text. A failure
+    /// carries the error `write_text` answers for the same run and a
+    /// [`Published`] status:
+    ///
+    /// - [`Published::No`]: nothing of this write can be at the name. The
+    ///   gates and the preflight, the temporary's creation, body and sync,
+    ///   and the looks at the root and the folder just before the
+    ///   publication all fail before the publication call.
+    /// - [`Published::Unknown`]: the name may hold this write's text. Every
+    ///   failure of the publication call, a rename over whatever has the
+    ///   name that never refuses it as taken, and every failure after it:
+    ///   the folder's sync, the root's check, the final stat.
+    ///
+    /// A success syncs the file's folder and nothing above it, as
+    /// `write_text` does, so a caller that made the folders above syncs
+    /// them itself.
+    pub fn write_text_reported(
+        &self,
+        rel: &str,
+        content: &str,
+    ) -> std::result::Result<(), WriteFailure> {
+        self.fs.write_text_reported(rel, content)
+    }
+
     /// Create `rel` as a new text file with `content`. Editable-text gate
     /// applies. Refuses with `PathAlreadyExists` when anything has the name
     /// by the time the file takes it, including an entry that appeared after
@@ -2748,6 +3184,55 @@ impl Workspace {
     /// destination, so no reader sees a part of it.
     pub fn create_file(&self, rel: &str, content: &str) -> Result<()> {
         self.fs.create_text_new(rel, content)
+    }
+
+    /// [`create_file`](Self::create_file) into the folder `rel` names,
+    /// which must already exist, with no folder made: the same look at the
+    /// name and editable-text gate, publish step, root look, exclusive
+    /// create of an empty file and create-new publication of content, and
+    /// the same answers, all in that folder, opened once. Each claims its
+    /// name only while the path still names that folder, an empty file as
+    /// content's publication does: where it names another folder or none,
+    /// nothing is made and the answer is the write conflict. A folder
+    /// missing on the way is [`ChanError::NotFound`] naming the folder
+    /// `rel` names (`not found: <folder>`), with nothing made.
+    pub fn create_file_in_existing(&self, rel: &str, content: &str) -> Result<()> {
+        self.fs.create_text_in_existing(rel, content)
+    }
+
+    /// [`create_file_in_existing`](Self::create_file_in_existing) for a
+    /// caller that must know, when the create fails, whether the name may
+    /// hold anything of it. A failure carries the error
+    /// `create_file_in_existing` answers for the same run and a
+    /// [`Published`] status:
+    ///
+    /// - [`Published::No`]: nothing of this create can be at the name. The
+    ///   look at the name and the editable-text gate, the folder's open, the
+    ///   publish step, content's temporary, body and sync, and the looks at
+    ///   the root and the folder just before the name is claimed (their
+    ///   `WriteConflict` where the path names another folder or none) all
+    ///   fail before the claim; and a claim that finds the name taken, by
+    ///   the exclusive create of an empty file or by content's publication,
+    ///   is refused with nothing exposed (`PathAlreadyExists`, which always
+    ///   carries `No`).
+    /// - [`Published::Unknown`]: the name may hold this create's file. Every
+    ///   other failure of the claim, among them an empty file's exclusive
+    ///   create refused otherwise, since an open that creates can fail
+    ///   after it made the entry, and a copy into place whose destination
+    ///   another writer took before the copy was proved (`WriteConflict`);
+    ///   and every failure after it: content's folder sync, the root's
+    ///   check.
+    ///
+    /// A `WriteConflict` alone therefore says nothing about publication;
+    /// the status does. A success with content syncs the file's folder and
+    /// nothing above it, as `create_file_in_existing` does; an empty file
+    /// is made by its exclusive create alone, with no folder synced.
+    pub fn create_file_in_existing_reported(
+        &self,
+        rel: &str,
+        content: &str,
+    ) -> std::result::Result<(), WriteFailure> {
+        self.fs.create_text_in_existing_reported(rel, content)
     }
 
     /// Optimistic-concurrency write: succeeds only when the file's
@@ -3066,6 +3551,77 @@ impl Workspace {
     /// its name for instance, is that error, never `PathAlreadyExists`.
     pub fn create_dir_new(&self, rel: &str) -> Result<()> {
         self.fs.create_dir_new(rel)
+    }
+
+    /// The folders above `rel` that a create there would need, by a look
+    /// through the workspace's root that makes nothing: the deepest folder
+    /// above `rel` that exists ([`MissingFolders::existing`], `""` for the
+    /// root, which always does) and those between it and `rel` that are
+    /// missing, shallowest first. `rel`'s own last component is not looked
+    /// at. Each is workspace-relative, its components joined by `/`.
+    ///
+    /// A folder exists where it resolves to a directory as the facade's own
+    /// writes resolve it: a directory, or a symlink inside the root to one.
+    /// A name a look that follows no link does not find is missing, and so
+    /// is every folder below it. Anything else on the way (a file, a
+    /// symlink that leads nowhere or out of the root, a special file) is an
+    /// error, never a missing folder: the error
+    /// [`stage_atomic_stream`](Self::stage_atomic_stream) answers for that
+    /// path, on Unix `Not a directory` for a file, a special file or a link
+    /// to a file, `File exists` for a link that leads nowhere, and
+    /// [`ChanError::SymlinkEscape`] for a link out of the root. The answer
+    /// is one look at one moment: ordering it with the calls that make or
+    /// remove those folders is the caller's, under its own lock.
+    pub fn missing_folders(&self, rel: &str) -> Result<MissingFolders> {
+        self.fs.missing_folders(rel)
+    }
+
+    /// Make the folder `rel` in the folder above it, which must already
+    /// exist, by one exclusive `mkdir` through that folder's handle, and
+    /// answer it as the caller's ([`MadeFolder::Made`]) only where that
+    /// `mkdir` made it. Nothing else is made: no folder above it
+    /// (a missing one is [`ChanError::NotFound`] naming it, `not found:
+    /// <folder>`, and the caller makes the shallower folder first) and no
+    /// temporary in it.
+    ///
+    /// The [`OwnedFolder`] holds the path and the folder's identity, read
+    /// through the same handle right after the `mkdir`. A name the `mkdir`
+    /// finds taken confers nothing: a directory there, or a symlink inside
+    /// the root to one, is [`MadeFolder::AlreadyADirectory`]; any other
+    /// entry, a symlink out of the root included, is
+    /// [`ChanError::PathAlreadyExists`] naming `rel`, as
+    /// [`create_dir_new`](Self::create_dir_new) answers a taken leaf.
+    ///
+    /// Before the `mkdir`, as before `create_dir_new` makes its leaf, the
+    /// publish step runs and the root path must still name the root the
+    /// call resolved; then, as before a staged write's publication, the
+    /// path must still name the folder above as the handle the `mkdir` goes
+    /// through. Where either does not, nothing is made anywhere and the
+    /// answer is the root's loss, or the write conflict where the root is
+    /// not lost. What stays open is the step between those looks and the
+    /// `mkdir`, as for a publication. No folder is synced, the new one and
+    /// the one above it included.
+    ///
+    /// The identity is read after the `mkdir`, so a program that replaces
+    /// the fresh empty folder in between has its folder recorded as the
+    /// caller's; [`remove_owned_folder`](Self::remove_owned_folder) only
+    /// ever removes an empty directory with that identity.
+    pub fn make_folder(&self, rel: &str) -> Result<MadeFolder> {
+        self.fs.make_folder(rel)
+    }
+
+    /// Take back a folder [`make_folder`](Self::make_folder) made: remove
+    /// it by one nonrecursive `rmdir` through the handle of the folder
+    /// above it, only while its path names there a directory with the
+    /// identity `owned` holds and that directory is empty. Anything else is
+    /// kept untouched, and [`FolderRemoval::Kept`] says why: nothing has
+    /// the path any more, another entry has the name, the folder holds an
+    /// entry, or the root's check, the look or the removal failed. Nothing
+    /// is ever removed recursively. Removing a chain of owned folders
+    /// deepest first, and stopping at the first one kept
+    /// ([`FolderRemoval::is_removed`]), is the caller's.
+    pub fn remove_owned_folder(&self, owned: &OwnedFolder) -> FolderRemoval {
+        self.fs.remove_owned_folder(owned)
     }
 
     /// Soft-delete a file or directory: move it into the per-workspace
@@ -3399,10 +3955,14 @@ impl Workspace {
         }
     }
 
-    /// Persistent identity of a draft in this workspace generation.
+    /// Persistent identity of a draft in this workspace generation. From
+    /// then on this Workspace's draft lifecycles take the name to hold the
+    /// ID read ([`Self::try_begin_draft_lifecycle`]).
     pub fn draft_id(&self, name: &str) -> Result<String> {
         self.ensure_root_available()?;
-        self.draft_store()?.draft_id(name)
+        let id = self.draft_store()?.draft_id(name)?;
+        self.draft_operations.observe_id(name, &id);
+        Ok(id)
     }
 
     /// Draft-only capability facade, tied to this Workspace's lifetime.
@@ -3422,6 +3982,12 @@ impl Workspace {
     }
 
     /// Pin a named draft and this Workspace for one read or mutation.
+    ///
+    /// A draft whose lifecycle is closing and can still reopen (a promotion,
+    /// a discard, a recovery's keep) is [`ChanError::BusyDraft`]: the same
+    /// request can be retried. A retired lifetime, a missing or replaced
+    /// marker, or a name held by another lifetime is
+    /// [`ChanError::StaleDraft`]: the draft has to be fetched again.
     pub fn pin_draft(self: &std::sync::Arc<Self>, name: &str, id: &str) -> Result<crate::DraftPin> {
         let actual = match self.draft_id(name) {
             Ok(actual) => actual,
@@ -3436,6 +4002,12 @@ impl Workspace {
 
     /// Exclude new writers and drain existing ones before a lifecycle move.
     /// The server settles live authority while it owns the returned guard.
+    ///
+    /// Pins get five seconds to end; past that the draft reopens and the
+    /// answer is [`ChanError::BusyDraft`], as it is at once while another
+    /// lifecycle of the same lifetime is closing. A retired lifetime, a
+    /// missing or replaced marker, or a name held by another lifetime is
+    /// [`ChanError::StaleDraft`].
     pub fn begin_draft_lifecycle(
         self: &std::sync::Arc<Self>,
         name: &str,
@@ -3452,6 +4024,40 @@ impl Workspace {
         self.draft_operations.begin(self.clone(), name, id)
     }
 
+    /// [`begin_draft_lifecycle`](Self::begin_draft_lifecycle) for a step
+    /// that holds other locks, so it can neither wait nor touch a file: it
+    /// answers from this Workspace's memory alone. The marker is the
+    /// caller's to look at, before ([`draft_id`](Self::draft_id) or
+    /// [`plan_promotion`](Self::plan_promotion)) and again where the draft
+    /// is published or removed.
+    ///
+    /// `Ok(None)` while a pin is live or another lifecycle of this lifetime
+    /// is closing, with nothing changed, so the caller can let its locks go
+    /// and try again. [`ChanError::StaleDraft`] when chan retired this
+    /// lifetime (a discard, a promotion, a retired lifecycle), whatever
+    /// drafts took the name since, or when the name's gate holds another
+    /// lifetime that is not retired: pinned, closing or idle. Otherwise the
+    /// draft takes no new pin until the returned guard is retired or
+    /// dropped.
+    ///
+    /// The gate a name holds is the lifetime this Workspace last saw in its
+    /// marker, through `draft_id`, `plan_promotion`, a create, a proven
+    /// keep or a pin. Where the name has no gate, or its gate is retired, a
+    /// lifetime it never saw is taken as asked: that is the caller's look
+    /// at the marker to prove. A caller that skips the look and asks for an
+    /// ID the draft no longer has holds the name closing, so the live
+    /// draft's pins are stale until that caller's publication finds the
+    /// marker changed and its guard is dropped. A lifetime removed outside
+    /// chan is never retired here, so once its successor is retired a try
+    /// for it can take the lifecycle again in the same way.
+    pub fn try_begin_draft_lifecycle(
+        self: &std::sync::Arc<Self>,
+        name: &str,
+        id: &str,
+    ) -> Result<Option<crate::DraftLifecycle>> {
+        self.draft_operations.try_begin(self.clone(), name, id)
+    }
+
     /// Create the draft `name` whole in the sidecar, its primary file
     /// `primary_leaf` seeded with `content`, and return its lifetime ID. The
     /// draft is built outside the drafts directory and published by one
@@ -3464,7 +4070,9 @@ impl Workspace {
             .draft_store()?
             .create_draft(name, primary_leaf, content)?;
         self.ensure_root_available()?;
-        Ok(id.expect("a workspace draft store writes a lifetime marker"))
+        let id = id.expect("a workspace draft store writes a lifetime marker");
+        self.draft_operations.observe_id(name, &id);
+        Ok(id)
     }
 
     /// Keep `content`, the text of a document whose file is gone, as the
@@ -3493,8 +4101,14 @@ impl Workspace {
         content: &str,
     ) -> Result<crate::RecoveredDraft> {
         self.ensure_root_available()?;
-        self.draft_store()?
-            .keep_recovered(name, primary_leaf, content)
+        let kept = self
+            .draft_store()?
+            .keep_recovered(name, primary_leaf, content)?;
+        // An unproven draft may no longer be what has the name.
+        if let crate::RecoveredDraft::Proven { id } = &kept {
+            self.draft_operations.observe_id(name, id);
+        }
+        Ok(kept)
     }
 
     /// Create an empty draft directory with its lifetime marker in the
@@ -3505,6 +4119,10 @@ impl Workspace {
         self.ensure_root_available()?;
         let created = self.draft_store()?.create_draft_dir(name)?;
         self.ensure_root_available()?;
+        // The store answers no lifetime ID, so the marker it wrote is read.
+        if let Ok(id) = self.draft_store()?.draft_id(name) {
+            self.draft_operations.observe_id(name, &id);
+        }
         Ok(created)
     }
 
@@ -3533,15 +4151,28 @@ impl Workspace {
         self.draft_store()?.inspect(name)
     }
 
-    /// Move a draft to its dedicated flat sidecar trash.
+    /// Move a draft to its dedicated flat sidecar trash. The lifetime its
+    /// marker held just before is retired in this Workspace: a discard that
+    /// succeeded removed whatever had the name, and a lifetime ID never
+    /// comes back, so a try for it is stale from then on.
     pub fn discard_draft(&self, name: &str) -> Result<()> {
-        self.draft_store()?.discard(name)
+        let store = self.draft_store()?;
+        let discarded = store.draft_id(name).ok();
+        store.discard(name)?;
+        if let Some(id) = discarded {
+            self.draft_operations.observe_absent(name, &id);
+        }
+        Ok(())
     }
 
     /// Discard a broken sidecar draft without a client-held lifetime ID.
     /// The store checks the marker again under its mutation lock, so a
-    /// healthy draft cannot be removed through this recovery path.
+    /// healthy draft cannot be removed through this recovery path. Each
+    /// call closes the name under a lifetime of its own, which it retires,
+    /// so a later broken draft at the name is discarded as this one was.
     pub fn discard_broken_draft(self: &std::sync::Arc<Self>, name: &str) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static BROKEN_DISCARDS: AtomicU64 = AtomicU64::new(0);
         match self.draft_id(name) {
             Err(ChanError::DraftBroken { .. }) => {}
             Ok(_) | Err(ChanError::NotFound(_)) => {
@@ -3549,9 +4180,11 @@ impl Workspace {
             }
             Err(error) => return Err(error),
         }
-        let mut lifecycle = self
-            .draft_operations
-            .begin(self.clone(), name, "<broken>")?;
+        let token = format!(
+            "<broken-{}>",
+            BROKEN_DISCARDS.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut lifecycle = self.draft_operations.begin(self.clone(), name, &token)?;
         lifecycle.workspace().draft_store()?.discard_broken(name)?;
         lifecycle.retire();
         Ok(())
@@ -3560,59 +4193,60 @@ impl Workspace {
     /// Promote a draft into the workspace root with no-clobber semantics.
     /// The caller chooses a file path. A lone primary becomes that file;
     /// a draft with companions moves into a directory named after the
-    /// chosen file's stem, preserving its internal relative links. The
-    /// target's parent is opened from the workspace's root handle, so a
-    /// link that leaves the root is refused as every workspace operation
-    /// refuses one, and the promotion works only through that handle; it is
-    /// opened from the root handle again before the draft is retired. Each
-    /// opening first looks that the root path still names that handle, so
-    /// a root moved or replaced meanwhile keeps the draft and takes back
-    /// what was placed. A promotion that fails answers the root's loss
-    /// first, as a write does; with the root in place, a root path that
-    /// names another directory than the handle is the write conflict.
+    /// chosen file's stem, preserving its internal relative links.
+    ///
+    /// This is the calls of a promotion in order on the caller's thread:
+    /// [`plan_promotion`](Self::plan_promotion) for the lifetime the draft
+    /// has now, [`stage_promotion`](Self::stage_promotion),
+    /// [`publish_promotion`](Self::publish_promotion) with the fallback
+    /// allowed ([`PublishArm::AllowFallback`]),
+    /// [`settle_promotion`](Self::settle_promotion) and
+    /// [`retire_promoted_draft`](Self::retire_promoted_draft). The draft
+    /// store's serial is held while the draft is scanned and while it is
+    /// retired, and not while its bytes are copied, so nothing here keeps
+    /// another promotion, a discard or a writer of the same draft out in
+    /// between: that is the caller's draft lifecycle
+    /// ([`begin_draft_lifecycle`](Self::begin_draft_lifecycle)), held
+    /// across this call. Without it the calls still refuse what they find
+    /// changed (a draft written while it was copied, a marker that holds
+    /// another lifetime at the publication or at the retirement), and two
+    /// promotions of one draft can both publish. The target's parent is
+    /// opened from the workspace's root handle, so a link that leaves the
+    /// root is refused as every workspace operation refuses one, and the
+    /// promotion works only through that handle; the parent's path is
+    /// opened from the root handle again before anything is placed and
+    /// before the draft is retired. Each opening first looks that the root
+    /// path still names that handle, so a root moved or replaced meanwhile
+    /// keeps the draft and takes back what was placed. A promotion that
+    /// fails answers the root's loss first, as a write does; with the root
+    /// in place, a root path that names another directory than the handle
+    /// is the write conflict.
+    ///
+    /// A draft that changed after it was copied is kept, live, rather than
+    /// retired ([`PromotionRetirement::KeptChanged`]), and the answer is
+    /// still the report of the target, which holds the copy published.
     pub fn promote_draft(
         &self,
         name: &str,
         target_rel: &str,
     ) -> Result<drafts::DraftPromoteReport> {
-        let (chosen_rel, _) = self.resolve_write_target(target_rel)?;
-        let inspection = self.draft_store()?.inspect(name)?;
-        let effective_rel = if inspection.has_attachments {
-            if !fs_ops::is_editable_text(&chosen_rel) {
-                return Err(ChanError::NotEditableText(chosen_rel));
+        let plan = self.plan_promotion_of(name, None, target_rel)?;
+        let staged = self.stage_promotion(plan, &|| false)?;
+        let published = match self.publish_promotion(staged, PublishArm::AllowFallback) {
+            Ok(published) => published,
+            // The stage is removed here, as its guard drops.
+            Err(PromotionRefusal::Failed { error, staged: _ }) => return Err(error),
+            Err(PromotionRefusal::NeedsShared(staged)) => {
+                return Err(ChanError::NoReplaceUnsupported {
+                    path: self.root().join(staged.plan().target_path()),
+                })
             }
-            if !matches!(
-                self.classify_workspace_path(&chosen_rel)?,
-                WorkspacePath::Missing
-            ) {
-                return Err(ChanError::PathAlreadyExists(chosen_rel));
-            }
-            let chosen = std::path::Path::new(&chosen_rel);
-            let stem = chosen
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty())
-                .ok_or(ChanError::PathEmpty)?;
-            let parent = chosen.parent().ok_or(ChanError::PathEmpty)?;
-            fs_ops::rel_path_text(&parent.join(stem))
-        } else {
-            chosen_rel
         };
-        let (effective_rel, effective_abs) = self.resolve_write_target(&effective_rel)?;
-        let (root, rel_path) = self.fs.resolve_io(&effective_rel)?;
-        let root_path = self.root().to_path_buf();
-        drafts::PromotionTarget::resolve(effective_abs, &rel_path, move |rel| {
-            RootedFs::ensure_path_names_root(&root_path, &root)?;
-            root.open_dir(rel)
-        })
-        .and_then(|target| {
-            self.draft_store()?
-                .promote_to(name, &target, &effective_rel)
-        })
-        .map_err(|error| match self.ensure_root_available() {
-            Err(lost) => lost,
-            Ok(()) => error,
-        })
+        let settled = self.settle_promotion(published)?;
+        match self.retire_promoted_draft(settled)? {
+            PromotionRetirement::Retired(report)
+            | PromotionRetirement::KeptChanged { report, .. } => Ok(report),
+        }
     }
 
     /// Pick the smallest unused `untitled-N` name under the drafts
@@ -3663,13 +4297,17 @@ impl Workspace {
     /// separate index. Path collisions are handled per `opts`:
     /// either skipped or overwritten.
     ///
-    /// A note that is absent when it is looked for is created through
-    /// `create_file`, so a file that takes its name before the create is
-    /// kept and the contact is skipped; an existing note is overwritten
-    /// through `write_text`. Both apply the path sandbox, the
-    /// editable-text gate and the atomic-rename rules per file.
-    /// One bad contact does not abort the batch; per-file errors
-    /// land in the returned `ImportSummary` as `Failed`.
+    /// The import is [`plan_contacts_import`](Self::plan_contacts_import),
+    /// then [`create_dir`](Self::create_dir) of the plan's folder, which
+    /// makes its missing ancestors too, then
+    /// [`apply_contact`](Self::apply_contact) of each note in input order.
+    /// A folder name the sandbox refuses, or a folder that cannot be made,
+    /// is the import's error, before any note is written. Result paths are
+    /// spelled as the plan spells them, so a folder given as `./Contacts`
+    /// or `a//b` answers `Contacts/...` or `a/b/...`. One bad contact does
+    /// not abort the batch; per-file errors land in the returned
+    /// `ImportSummary` as `Failed`, among them every note left once another
+    /// program removes the folder the import made.
     pub fn import_contacts(
         &self,
         dir: &str,
@@ -3680,11 +4318,12 @@ impl Workspace {
     }
 
     /// `import_contacts` plus a `ProgressCallback`. Fires one
-    /// `ProgressStage::Import` event per contact processed (wrote /
-    /// overwrote / skipped / failed), with `current` / `total`
-    /// counting through the input vec. The CLI's `chan workspace contacts
-    /// import` uses this to show live status; the no-arg version is
-    /// fine for scripted callers that just want the summary.
+    /// `ProgressStage::Import` event per contact once the folder is made,
+    /// just before that contact's note is looked at and written, so the
+    /// event carries no outcome: `current` counts from 0 through the input
+    /// vec, `total` is its length, and the label is the contact's display
+    /// name, or its note's path where the name is empty. No event follows
+    /// the last contact.
     pub fn import_contacts_with(
         &self,
         dir: &str,
@@ -3693,6 +4332,56 @@ impl Workspace {
         progress: &dyn crate::progress::ProgressCallback,
     ) -> Result<crate::contacts::ImportSummary> {
         crate::contacts::import::run(self, dir, contacts, opts, progress)
+    }
+
+    /// Work out an import of `contacts` into `dir` with nothing made and
+    /// nothing held, for a caller that applies each note on its own
+    /// ([`apply_contact`](Self::apply_contact)) under its own admission.
+    ///
+    /// The folder is validated as any workspace path is and spelled as
+    /// [`fs_ops::rel_path_text`] spells it, `""` for the root (an empty or
+    /// all-`/` `dir`); a name the sandbox refuses is the error, and nothing
+    /// else is. Each note, in input order, has its path from the slug
+    /// allocator: the contact's own name whatever has it, or for a second
+    /// contact of one name a `" (N)"` suffix that nothing had in the batch
+    /// or on disk when the plan looked. Its body is rendered with one
+    /// `imported_at` for the whole plan.
+    /// [`PlannedContact::replaces`](crate::contacts::PlannedContact::replaces) says
+    /// whether something had the contact's own name when the plan looked
+    /// and the import may overwrite. The looks are `stat`s: an entry of
+    /// any kind has a name, and a link is not followed.
+    pub fn plan_contacts_import(
+        &self,
+        dir: &str,
+        contacts: Vec<crate::contacts::Contact>,
+        opts: crate::contacts::ImportOpts,
+    ) -> Result<crate::contacts::ContactsPlan> {
+        crate::contacts::import::plan(self, dir, contacts, opts)
+    }
+
+    /// Apply note `index` of `plan`: one look at its name and one write,
+    /// reporting no progress. A create makes no folder.
+    ///
+    /// - A contact's own name that something has now: `Skipped` with
+    ///   reason `"exists"` when the plan's import may not overwrite;
+    ///   otherwise [`write_text`](Self::write_text) over it, `Overwrote`.
+    ///   A replacement writes through `write_text`, which makes the folders
+    ///   above its path, so a folder another program removes between the
+    ///   look and the write is made again for it.
+    /// - Any other note (a free name, or a suffix, whatever has it now):
+    ///   [`create_file_in_existing`](Self::create_file_in_existing),
+    ///   `Wrote`. An entry that has the name by the create is kept and the
+    ///   note is `Skipped` with reason `"exists"`; a folder missing by then
+    ///   is that note's `Failed`, with nothing made.
+    /// - Any other error of the write is `Failed`, naming the contact by
+    ///   its display name. An `index` past the plan's notes is `Failed`
+    ///   with an empty name.
+    pub fn apply_contact(
+        &self,
+        plan: &crate::contacts::ContactsPlan,
+        index: usize,
+    ) -> crate::contacts::ImportOutcome {
+        crate::contacts::import::apply(self, plan, index)
     }
 
     /// Rename one path inside the sandbox, rewriting no links (see
@@ -3705,6 +4394,347 @@ impl Workspace {
     /// name for the source. An unrelated entry refuses the rename.
     pub fn preflight_rename(&self, from: &str, to: &str) -> Result<RenameDestination> {
         self.fs.preflight_rename(from, to)
+    }
+
+    /// Plan the rename of `from` to `to` ([`RenamePlan`]), changing nothing
+    /// on disk or in the rename log, for
+    /// [`rename_planned`](Self::rename_planned) to issue later. In this
+    /// order:
+    ///
+    /// - the checks of [`preflight_rename`](Self::preflight_rename),
+    ///   requiring the class `expected` names (`None` requires none), their
+    ///   answers standing: a destination inside the source is
+    ///   `DestinationInsideSource`, a missing source `NotFound`, a source
+    ///   that is neither a regular file nor a folder `SpecialFile`, a
+    ///   destination that holds anything but the source
+    ///   `PathAlreadyExists(to)`, another class the write conflict with no
+    ///   time;
+    /// - unless the two paths are the same path or a folder is renamed onto
+    ///   another spelling of itself, where [`rename`](Self::rename) runs no
+    ///   write preflight, that preflight's two read-only refusals, taken as
+    ///   looks and in its order: a read-only file at the destination's name
+    ///   (`path is read-only: <path>`), then the read-only folder that holds
+    ///   it (`destination directory is read-only: <folder>`), both `Io`;
+    /// - the source, recorded as [`copy_source`](Self::copy_source) records
+    ///   one;
+    /// - the folder that holds the destination's name, which must exist: a
+    ///   missing one is `NotFound` naming it (`not found: <folder>`), and
+    ///   nothing is made; its identity is recorded;
+    /// - unless the two paths are the same path, the walk of a folder source
+    ///   that [`rename_with_link_rewrite`](Self::rename_with_link_rewrite)
+    ///   takes before it renames: the same entries and spelling, bounded at
+    ///   [`fs_ops::LIST_TREE_LIMIT`] entries (`ListingTooLarge`), with
+    ///   `cancelled` asked with each walked entry (`Cancelled` on a yes), and
+    ///   each entry it cannot read counted ([`RenamePlan::unread`]);
+    /// - unless the two paths are the same path, for a folder source, one
+    ///   listing of the trash for the deletes in the folder or under it that
+    ///   have not finished ([`RenamePlan::unsettled`]), with `cancelled`
+    ///   asked before each trash entry (`Cancelled` on a yes), a trash that
+    ///   cannot be listed being the error.
+    ///
+    /// No folder and no probe temporary is made, no handle is held once it
+    /// returns, and no mutex of this crate is taken. Neither step takes or
+    /// checks a path lock: keeping the plan true until its rename is the
+    /// caller's.
+    pub fn plan_rename(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<RenameDestination>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RenamePlan> {
+        self.plan_rename_with_limit(from, to, expected, cancelled, fs_ops::LIST_TREE_LIMIT)
+    }
+
+    fn plan_rename_with_limit(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<RenameDestination>,
+        cancelled: &dyn Fn() -> bool,
+        limit: usize,
+    ) -> Result<RenamePlan> {
+        let look = self.fs.plan_rename(from, to, expected)?;
+        let from_canon = canonical_posix(from);
+        let to_canon = canonical_posix(to);
+        let (renamed, entries, unread, unsettled) = if look.is_noop() {
+            (Vec::new(), 0, 0, Vec::new())
+        } else if look.is_folder() {
+            let from_rel = self.rel(&from_canon)?;
+            let tree =
+                self.walk_rename_tree(&from_canon, &to_canon, &from_rel, limit, cancelled)?;
+            let mut renamed: Vec<(String, String)> = tree.pairs.into_iter().collect();
+            renamed.sort();
+            if renamed.is_empty() {
+                renamed.push((from_canon.clone(), to_canon.clone()));
+            }
+            let unsettled =
+                trash::unfinished_under(&self.paths.trash, &self.fs, &from_canon, cancelled)?;
+            (renamed, tree.entries, tree.unread, unsettled)
+        } else {
+            (
+                vec![(from_canon.clone(), to_canon.clone())],
+                1,
+                0,
+                Vec::new(),
+            )
+        };
+        Ok(RenamePlan {
+            look,
+            from: from_canon,
+            to: to_canon,
+            renamed,
+            entries,
+            unread,
+            unsettled,
+        })
+    }
+
+    /// Issue the rename `plan` planned, answering true when the entry was
+    /// renamed and false for a verified no-op, as the checked rename of
+    /// [`rename`](Self::rename) answers. In this order:
+    ///
+    /// - the checks of [`preflight_rename`](Self::preflight_rename),
+    ///   requiring the class the plan found, their answers standing: a source
+    ///   gone is `NotFound`, a destination taken `PathAlreadyExists(to)`,
+    ///   another class [`ChanError::WriteConflict`] with no time;
+    /// - the same path is false;
+    /// - the source must still be what the plan recorded (a file the same and
+    ///   unwritten, a folder the same), else the write conflict with no time;
+    /// - the folder that holds the destination's name must be the folder the
+    ///   plan recorded: a missing one is `NotFound` naming it, another one
+    ///   the same write conflict;
+    /// - the rename, committed as `rename` commits it, so a destination
+    ///   taken meanwhile is kept and the answer is `PathAlreadyExists(to)`.
+    ///
+    /// No write preflight runs: what the plan looked at (a read-only folder,
+    /// a read-only file at a name that is the source's) is not looked at
+    /// again, so a mode changed since the plan leaves the system's answer to
+    /// the rename to stand. It reads no file, walks nothing, syncs nothing
+    /// and leaves the rename log as it was. On a filesystem with the native
+    /// no-replace rename it also makes no folder and no temporary and takes
+    /// no mutex of this crate: its one write is the rename, and a refused one
+    /// has made nothing. Where the rename falls back, a file moves through a
+    /// private name and a folder under the process-wide fallback lock.
+    /// Recording what moved is the caller's, from [`RenamePlan::renamed`],
+    /// where the rename answered true.
+    pub fn rename_planned(&self, plan: &RenamePlan) -> Result<bool> {
+        self.fs.rename_planned(&plan.look)
+    }
+
+    /// Record renames that happened, and answer their link rewrite
+    /// ([`RewritePlan`]). `renamed` holds the plans whose
+    /// [`rename_planned`](Self::rename_planned) answered true, in the order
+    /// they were renamed, each taken as given.
+    ///
+    /// Under one hold of the rename log's mutex, every pair of each plan's
+    /// [`RenamePlan::renamed`] is redirected into the log in that order (an
+    /// old path whose new path a later pair moves maps to the later one's),
+    /// the log is persisted once, its file synced, a failure logged and not
+    /// answered, and the answer is made from the log as it then stands. With
+    /// no pair nothing is written. A poisoned mutex is taken as it is.
+    ///
+    /// This is all a rename records: the index, the graph, the sidecar stores
+    /// and the drafts are told nothing, and no file of the workspace is read.
+    /// Its cost grows with the log's size times the pairs and ends in the log
+    /// file's sync. No plan's source may be at or under another's, which
+    /// nothing here checks: a plan of a folder holds the files that were
+    /// under it when it was planned, so a file an earlier plan moved out of
+    /// it would still be among its pairs.
+    pub fn record_renames(&self, renamed: &[&RenamePlan]) -> RewritePlan {
+        let mut log = self
+            .rename_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut recorded = false;
+        for plan in renamed {
+            for (old, new) in plan.renamed() {
+                redirect(&mut log, old, new);
+                recorded = true;
+            }
+        }
+        if recorded {
+            if let Err(e) = persist_rename_log(&self.paths.graph_dir, &log) {
+                tracing::warn!(
+                    ?e,
+                    "failed to persist rename_log after recorded renames; \
+                     cross-process chain will rely on reindex to recover",
+                );
+            }
+        }
+        RewritePlan::new(
+            log.clone(),
+            renamed.iter().flat_map(|plan| plan.moved_files()),
+        )
+    }
+
+    /// The files a link rewrite of `plan` visits ([`RewriteCandidates`]):
+    /// those the graph knows to link to an old path the plan maps, or to its
+    /// `.md` stem, each taken from the path the last index gave it to its
+    /// current path through the plan's map; the files the plan's renames
+    /// moved; and every path of `live` (current paths, which the graph may
+    /// lack), spelled as the rename log spells paths, without a leading `./`
+    /// or a trailing `/`. Only the paths of the notes the graph indexes
+    /// (`.md`, `.txt`) are kept, each once, sorted.
+    ///
+    /// The graph is asked in batches of at most 500 keys, one statement and
+    /// one reader checkout each, and `cancelled` is asked before each batch,
+    /// a yes being [`ChanError::Cancelled`]. A graph that cannot be opened or
+    /// read ends the asking at the first batch that fails (a reader checkout
+    /// can wait 2 s), and the answer is not complete: it holds what the
+    /// earlier batches found, the moved files and `live`. No file of the
+    /// workspace is touched.
+    pub fn rewrite_candidates(
+        &self,
+        plan: &RewritePlan,
+        live: &[String],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RewriteCandidates> {
+        let mut keys: Vec<String> = plan.augmented.keys().cloned().collect();
+        keys.sort();
+        let mut paths = std::collections::BTreeSet::new();
+        let mut complete = true;
+        for batch in keys.chunks(REWRITE_KEYS_PER_QUERY) {
+            if cancelled() {
+                return Err(ChanError::Cancelled);
+            }
+            let edges = self
+                .graph()
+                .and_then(|graph| graph.edges_to(batch, &[crate::graph::EdgeKind::Link]));
+            match edges {
+                Ok(edges) => {
+                    for edge in edges {
+                        let current = plan.effective.get(&edge.src).cloned().unwrap_or(edge.src);
+                        paths.insert(current);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        "graph unreadable; rewrite candidates are incomplete"
+                    );
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        paths.extend(plan.moved.keys().cloned());
+        paths.extend(live.iter().map(|path| canonical_posix(path)));
+        paths.retain(|path| fs_ops::is_indexable_text(path));
+        Ok(RewriteCandidates {
+            paths: paths.into_iter().collect(),
+            complete,
+        })
+    }
+
+    /// Rewrite the links of one file, `path`, by `plan`
+    /// ([`RewritePlan::rewrite`]), as it is on the disk now, and answer what
+    /// was done ([`RewriteStep`]). In this order:
+    ///
+    /// - a path that is not a note the graph indexes is `NotIndexable`, with
+    ///   nothing looked at;
+    /// - the file is judged as [`judge_file`](Self::judge_file) judges one,
+    ///   the root checked first: no entry, a folder on the way gone, or a
+    ///   folder, a symlink or a special file at the name is `Missing`; any
+    ///   other failure (the root's, a file where a folder of the path was)
+    ///   is `Failed`;
+    /// - its bytes are read as [`judged_look`](Self::judged_look) reads them,
+    ///   at most [`RECOVERY_RECORD_LIMIT`]: a name that no longer holds the
+    ///   judged file unwritten, or a file that changed while it was read, is
+    ///   `Changed`; a file over the bound and any other failure `Failed`;
+    /// - bytes that are not UTF-8 are `NotUtf8`;
+    /// - a text the plan leaves as it is is `Unchanged`, with nothing written;
+    /// - a stage is opened in the file's folder as
+    ///   [`open_stage_in_existing`](Self::open_stage_in_existing) opens one,
+    ///   no folder made, and fed nothing ([`feed_stage`](Self::feed_stage)):
+    ///   a folder missing by then is `Missing`, any other refusal `Failed` (a
+    ///   read-only file is `path is read-only: <path>`);
+    /// - the new text is written into the stage's temporary and published
+    ///   over the judged file as
+    ///   [`publish_staged_text_judged`](Self::publish_staged_text_judged)
+    ///   publishes one (its gates, a text over the write budget refused; the
+    ///   file's mode and attributes kept, the temporary synced, the replace
+    ///   made only while the root and the folder are still named and the path
+    ///   still names the judged file, unwritten), except that the file's
+    ///   folder is synced after and no directory above it. Success is
+    ///   `Rewritten` with the file's stat; a publication that published
+    ///   nothing is `Changed` for the write conflict and `Failed` for any
+    ///   other error; one after which the name may hold the new text is
+    ///   `Unconfirmed`.
+    ///
+    /// `path` is spelled as the rename log spells paths, as
+    /// [`RenamePlan::from_path`] is: a path spelled otherwise is read as a
+    /// file that did not move. No folder is made and no temporary is left,
+    /// whatever the answer. It takes and checks no path lock, holds nothing
+    /// once it returns and keeps nothing between calls: a file that is open
+    /// elsewhere is written as any other, and keeping it still from its read
+    /// to its replace is the caller's.
+    ///
+    /// It remembers no visit, and the two limits of
+    /// [`RewritePlan::rewrite`] are its own. A file the recorded renames
+    /// moved, visited again, has its rewritten text read as its text from
+    /// before its rename: its relative links resolve from its old folder
+    /// again, and it is given another, wrong text, or none where a link then
+    /// leads out of the root. And a link that names a path the log maps
+    /// onward is rewritten whoever holds that name now: the log cannot tell a
+    /// link to the name's earlier holder from one to its present holder, on a
+    /// first visit as on a second; the one-call rename shares this, and a
+    /// reindex, which clears the log, ends it. So every candidate, moved or
+    /// not, is visited once per recorded plan, which is the caller's to hold.
+    pub fn rewrite_candidate(&self, plan: &RewritePlan, path: &str) -> RewriteStep {
+        use crate::rooted_fs::{Judged, JudgedRead};
+
+        if !fs_ops::is_indexable_text(path) {
+            return RewriteStep::NotIndexable;
+        }
+        let judgment = match self.fs.judge_name(path) {
+            Ok((_, Judged::File(judgment))) => judgment,
+            Ok((_, Judged::Absent(_) | Judged::Folder | Judged::Special(_))) => {
+                return RewriteStep::Missing;
+            }
+            Err(error) => return RewriteStep::Failed(error),
+        };
+        let bytes = match self.fs.judged_read(path, &judgment) {
+            Ok(JudgedRead::Live { bytes, .. }) => bytes,
+            Ok(JudgedRead::Moved) => return RewriteStep::Changed,
+            Err(error) => return RewriteStep::Failed(error),
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return RewriteStep::NotUtf8;
+        };
+        let Some(rewritten) = plan.rewrite(path, &text) else {
+            return RewriteStep::Unchanged;
+        };
+        let open = match self.fs.open_stage_in_existing(path, AtomicWriteKind::Text) {
+            Ok(open) => open,
+            Err(ChanError::NotFound(_)) => return RewriteStep::Missing,
+            Err(error) => return RewriteStep::Failed(error),
+        };
+        // The publication writes the text into the temporary itself.
+        let staged = match self.fs.feed_stage(open, |_| Ok(())) {
+            Ok(staged) => staged,
+            Err(error) => return RewriteStep::Failed(error),
+        };
+        match self.fs.publish_staged_text_judged_as(
+            staged,
+            judgment,
+            &rewritten,
+            fs_ops::Durability::Folder,
+        ) {
+            Ok(stat) => RewriteStep::Rewritten(stat),
+            Err(WriteFailure {
+                error: ChanError::WriteConflict { .. },
+                published: Published::No,
+            }) => RewriteStep::Changed,
+            Err(WriteFailure {
+                error,
+                published: Published::No,
+            }) => RewriteStep::Failed(error),
+            Err(WriteFailure {
+                error,
+                published: Published::Unknown,
+            }) => RewriteStep::Unconfirmed(error),
+        }
     }
 
     /// Copy a regular file or a directory subtree from `from` to `to`,
@@ -3736,6 +4766,112 @@ impl Workspace {
     /// graph can react. Sorted for stable diffs.
     pub fn copy(&self, from: &str, to: &str) -> Result<CopyOutcome> {
         self.fs.copy(from, to)
+    }
+
+    /// What a staged copy of `from` will read ([`CopySource`]), by a look
+    /// that reads no byte and follows no final link: a regular file with its
+    /// identity and the marks a write moves (length, modification time,
+    /// change time), or a folder by its identity. The answer holds no
+    /// handle. A symlink or a special file is `SpecialFile`, as
+    /// [`copy`](Self::copy) refuses it, and a missing source `NotFound`.
+    pub fn copy_source(&self, from: &str) -> Result<CopySource> {
+        self.fs.copy_source(from)
+    }
+
+    /// Open the folder `dir` names (`""` for the root) once, to stage copies
+    /// into ([`CopyFolder`]): every copy [`stage_copy`](Self::stage_copy)
+    /// stages through it shares its one handle, so a batch of copies into
+    /// one folder holds one descriptor of it, closed when the `CopyFolder`
+    /// and every staged copy made through it are gone. The root is checked
+    /// first. The folder is resolved as [`copy`](Self::copy) resolves a
+    /// destination's folder, a symlink inside the root to a directory
+    /// followed; it must exist: a folder missing on the way, the folder
+    /// itself included, is `NotFound` naming it (`not found: <folder>`),
+    /// with nothing made, and anything else on the way that is not a folder
+    /// is the error [`missing_folders`](Self::missing_folders) answers for
+    /// it. On Windows the handle does not share delete, so the folder cannot
+    /// be renamed or removed while it is held.
+    pub fn copy_folder(&self, dir: &str) -> Result<CopyFolder> {
+        self.fs.copy_folder(dir)
+    }
+
+    /// Copy what `source` recorded to `to`, a workspace-rooted path that
+    /// must be free, in a private stage made in `folder`, and seal the
+    /// stage, publishing nothing:
+    /// [`publish_staged_copy`](Self::publish_staged_copy) does that later,
+    /// on any thread.
+    ///
+    /// `folder` must be the folder that holds `to`'s name, else the copy is
+    /// `PathEscape` before anything is read or made. The checks then come
+    /// in [`copy`](Self::copy)'s order: a destination
+    /// inside the source is `DestinationInsideSource`, and a source gone by
+    /// then `NotFound`, as `copy` answers both; the source must still be
+    /// what `source` recorded (a file the same and unwritten, read from the
+    /// handle its bytes come through; a folder the same), else the copy
+    /// changed; an entry at `to` is `PathAlreadyExists(to)`; a folder's
+    /// tree is preflighted as `copy` preflights it (a symlink or special
+    /// file in it is `SpecialFile`, a name that is not UTF-8 an `Io`
+    /// error). The root is checked, and the stage is a hidden directory made
+    /// through `folder`'s shared handle by one exclusive `mkdir`
+    /// (`.<leaf>.chan-copy-<suffix>`, the name `copy` stages under); no
+    /// folder is opened again, and nothing else is made outside the stage.
+    /// A folder removed since [`copy_folder`](Self::copy_folder) opened it
+    /// is what that `mkdir` answers: on Linux `NotFound`; on Windows the
+    /// held handle refuses the removal.
+    ///
+    /// Bytes go as `copy` sends them, through the bounded reader into an
+    /// atomic temporary inside the stage, under the transfer budget
+    /// (`WriteTooLarge`) and the UTF-8 rule of an editable-text name
+    /// (`NonUtf8EditableText` naming the final path). `cancelled` is asked
+    /// before each file and with each chunk; a yes ends the copy as
+    /// [`ChanError::Cancelled`]. Each source file's identity and marks are
+    /// read from its open handle before its first byte and compared once
+    /// its read ends, however it ends (a write that shortens the file ends
+    /// the read early and is a change too); each staged file is read back
+    /// whole and compared with the SHA-256 taken as it streamed, another
+    /// being an `Io` error naming the file; every folder made in the stage
+    /// is synced, an empty one too.
+    /// The seal is the stage's manifest (every folder and file in it with
+    /// its identity) and the source's as read (every file with the marks it
+    /// was read at, every folder by its identity).
+    ///
+    /// A copy whose source changed is [`ChanError::WriteConflict`] with no
+    /// time. Every failure removes the stage before it answers, a removal
+    /// that fails folded into the error.
+    pub fn stage_copy(
+        &self,
+        source: &CopySource,
+        folder: &CopyFolder,
+        to: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StagedCopy> {
+        self.fs.stage_copy(source, folder, to, cancelled)
+    }
+
+    /// Publish a copy [`stage_copy`](Self::stage_copy) staged, without
+    /// replacing anything, and answer the paths it created, as
+    /// [`copy`](Self::copy) does. In this order: the root is checked; the
+    /// folder the stage was made in must still be the folder the
+    /// destination's path names, else the copy is
+    /// [`ChanError::WriteConflict`] and nothing is published or made; the
+    /// stage, read again, must equal its sealed manifest, and the source,
+    /// read again, the manifest it was read with (a file added, removed,
+    /// replaced or written under a copied folder counts), else the same
+    /// write conflict; then the stage takes the destination's name by a
+    /// rename that refuses an existing entry, a name taken meanwhile being
+    /// kept and the copy `PathAlreadyExists`, and a file the fallback copy
+    /// arm created and lost before it was proved the write conflict naming
+    /// the time of what has the name now; then the folder that holds the
+    /// name is synced, for a file and a tree alike, and the root checked
+    /// again. No check reads a byte: each reads the stage's and the
+    /// source's entries by their identity.
+    ///
+    /// Everything goes through the folder's shared handle the staged copy
+    /// holds. A publication that fails has removed the stage, through that
+    /// handle, before it answers; one that succeeds leaves nothing of the
+    /// stage.
+    pub fn publish_staged_copy(&self, staged: StagedCopy) -> Result<CopyOutcome> {
+        self.fs.publish_staged_copy(staged)
     }
 
     /// Resolve a non-colliding destination path for pasting `name` into
@@ -3893,21 +5029,10 @@ impl Workspace {
         for (old, new) in &mapping {
             redirect(&mut effective, old, new);
         }
-
-        // Wiki-link targets are stored in the graph extensionless
-        // (`[[old]]` -> dst "old"), per chan's wiki convention. The
-        // markdown rewriter resolves them the same way; `normalize_href`
-        // returns the bare stem. Augment the effective mapping with
-        // extensionless pairs so both backlinks lookups and the rewrite
-        // callback succeed for either form.
-        let mut augmented = effective.clone();
-        for (old, new) in &effective {
-            if let (Some(old_stem), Some(new_stem)) =
-                (old.strip_suffix(".md"), new.strip_suffix(".md"))
-            {
-                augmented.insert(old_stem.to_string(), new_stem.to_string());
-            }
-        }
+        // The plan adds the wiki stems to the effective mapping and keeps
+        // the reverse view of this rename's mapping; each source's new text
+        // is its `rewrite`.
+        let plan = RewritePlan::new(effective, &mapping);
 
         // Collect source files that need a rewrite pass. Two sources of
         // candidates:
@@ -3921,10 +5046,10 @@ impl Workspace {
         //      did not move.
         let mut sources_current: HashSet<String> = HashSet::new();
         if let Ok(graph) = self.graph() {
-            for old in augmented.keys() {
+            for old in plan.augmented.keys() {
                 if let Ok(edges) = graph.backlinks(old) {
                     for e in edges {
-                        let current = effective.get(&e.src).cloned().unwrap_or(e.src);
+                        let current = plan.effective.get(&e.src).cloned().unwrap_or(e.src);
                         sources_current.insert(current);
                     }
                 }
@@ -3933,16 +5058,6 @@ impl Workspace {
         for new in mapping.values() {
             sources_current.insert(new.clone());
         }
-
-        // Reverse view of this rename's mapping so a source that moved
-        // in this op can recover its pre-rename directory for the
-        // rewriter's source-dir resolution. Sources that did NOT move
-        // in this op fall through to the `unwrap_or` and treat their
-        // current dir as the source dir on both sides.
-        let inverse_this: HashMap<String, String> = mapping
-            .iter()
-            .map(|(k, v)| (v.clone(), k.clone()))
-            .collect();
 
         let mut rewritten = Vec::new();
         let mut conflicts = Vec::new();
@@ -3967,16 +5082,7 @@ impl Workspace {
                 Ok(pair) => pair,
                 Err(_) => continue,
             };
-            let src_old_for_dir = inverse_this
-                .get(&src_current)
-                .cloned()
-                .unwrap_or_else(|| src_current.clone());
-            let src_old_dir = parent_dir(&src_old_for_dir);
-            let src_new_dir = parent_dir(&src_current);
-            let new_content = markdown::links::rewrite_link_targets(&content, |link| {
-                rewrite_href_for_move(link, &src_old_dir, &src_new_dir, &augmented)
-            });
-            if let Some(new_md) = new_content {
+            if let Some(new_md) = plan.rewrite(&src_current, &content) {
                 match self.write_text_if_unchanged(&src_current, stat.mtime_ns, None, &new_md) {
                     Ok(()) => rewritten.push(src_current),
                     Err(_) => conflicts.push(src_current),
@@ -4059,21 +5165,42 @@ impl Workspace {
         if !meta.is_dir() {
             return Ok(HashMap::new());
         }
+        // The one-call rename has no cutoff: its walk runs to the end.
+        Ok(self
+            .walk_rename_tree(from, to, &from_rel, limit, &|| false)?
+            .pairs)
+    }
+
+    /// The walk of the source folder `from`, at `from_rel`, of a rename to
+    /// `to`: every regular file under it, keyed by its path as the walk
+    /// spells it, paired with its path under `to`; how many entries the walk
+    /// kept, the folder itself included; and how many it could not read
+    /// ([`fs_ops::list_tree_prefix_counted`], bounded at `limit` and asking
+    /// `cancelled` with each walked entry).
+    fn walk_rename_tree(
+        &self,
+        from: &str,
+        to: &str,
+        from_rel: &std::path::Path,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RenameTree> {
         // Subtree entries stay workspace-relative, including source paths
         // reached through an in-root symlink component.
-        let entries = fs_ops::list_tree_prefix_with_limit(
+        let walked = fs_ops::list_tree_prefix_counted(
             self.root(),
-            &self.root().join(&from_rel),
+            &self.root().join(from_rel),
             limit,
-            None,
+            cancelled,
         )?;
         let prefix = if from.is_empty() {
             String::new()
         } else {
             format!("{from}/")
         };
-        let mut out = HashMap::new();
-        for e in entries {
+        let entries = walked.entries.len();
+        let mut pairs = HashMap::new();
+        for e in walked.entries {
             if e.is_dir {
                 continue;
             }
@@ -4088,9 +5215,13 @@ impl Workspace {
             } else {
                 format!("{to}/{suffix}")
             };
-            out.insert(e.path, new_path);
+            pairs.insert(e.path, new_path);
         }
-        Ok(out)
+        Ok(RenameTree {
+            pairs,
+            entries,
+            unread: walked.unread,
+        })
     }
 
     // ---- search ----
@@ -6273,7 +7404,11 @@ fn parse_for_graph(
 /// We accept that minor risk in exchange for predictable UX across
 /// platforms. ASCII-only fold (no Unicode) matches the rest of the
 /// crate's case-folding policy.
-fn path_under(path: &str, prefix: &str) -> bool {
+///
+/// The trash's look for unfinished deletes under a folder
+/// (`trash::unfinished_under`) matches folders by it too, so a folder
+/// spelled in another case holds back what its own spelling would.
+pub(crate) fn path_under(path: &str, prefix: &str) -> bool {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
         return true;
@@ -6894,6 +8029,22 @@ mod rebuild_skip_tests;
 mod listing_cap_tests;
 
 #[cfg(test)]
+#[path = "workspace_promotion_tests.rs"]
+mod promotion_tests;
+
+#[cfg(test)]
+#[path = "workspace_removal_tests.rs"]
+mod removal_tests;
+
+#[cfg(test)]
+#[path = "workspace_removal_regression_tests.rs"]
+mod removal_regression_tests;
+
+#[cfg(test)]
+#[path = "draft_lifecycle_regression_tests.rs"]
+mod draft_lifecycle_regression_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::library::Library;
@@ -6907,6 +8058,63 @@ mod tests {
         lib.register_workspace(workspace_dir.path()).unwrap();
         let workspace = lib.open_workspace(workspace_dir.path()).unwrap();
         (cfg, workspace_dir, workspace)
+    }
+
+    /// A folder being moved to the trash, under the trash's hidden name with
+    /// a file in it, and a file under that name are absent from the
+    /// workspace listing and from a copy of the folder holding them, whose
+    /// preflight does not read them as sources (on Unix, a link inside the
+    /// hidden folder is not refused); names beside the prefix are listed
+    /// and copied.
+    #[test]
+    fn the_trash_hidden_name_is_left_out_of_listing_and_copy() {
+        let (_cfg, root, workspace) = fixture();
+        let root = root.path();
+        std::fs::create_dir_all(root.join("notes/.chan-trash-del-1")).unwrap();
+        std::fs::write(root.join("notes/.chan-trash-del-1/inner.md"), "moving").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("inner.md", root.join("notes/.chan-trash-del-1/link.md"))
+            .unwrap();
+        std::fs::write(root.join("notes/.chan-trash-del-2"), "moving").unwrap();
+        std::fs::write(root.join("notes/.chan-trash-delx"), "user").unwrap();
+        std::fs::write(root.join("notes/chan-trash-del-1"), "user").unwrap();
+        std::fs::write(root.join(".chan-trash-del-3"), "moving").unwrap();
+
+        let mut listed: Vec<String> = workspace
+            .list("notes")
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        listed.sort();
+        assert_eq!(listed, [".chan-trash-delx", "chan-trash-del-1"]);
+        assert!(
+            !workspace
+                .list("")
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name.starts_with(".chan-trash-del-")),
+            "the root listing shows the hidden name"
+        );
+
+        let copied = workspace.copy("notes", "copied").unwrap();
+
+        let mut created = copied.created;
+        created.sort();
+        assert_eq!(
+            created,
+            ["copied/.chan-trash-delx", "copied/chan-trash-del-1"]
+        );
+        let mut on_disk: Vec<String> = std::fs::read_dir(root.join("copied"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        on_disk.sort();
+        assert_eq!(on_disk, [".chan-trash-delx", "chan-trash-del-1"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes/.chan-trash-del-1/inner.md")).unwrap(),
+            "moving"
+        );
     }
 
     /// The editor's recovery store proves its root up to the chan home when
@@ -11198,7 +12406,7 @@ mod tests {
         loop {
             if matches!(
                 workspace.pin_draft("untitled", &old_id),
-                Err(ChanError::StaleDraft { .. })
+                Err(ChanError::BusyDraft { .. })
             ) {
                 break;
             }
@@ -11640,10 +12848,11 @@ mod tests {
 
     /// `notes/` is renamed and a symbolic link to a directory outside the
     /// root takes its name after the facade resolved the target and before
-    /// the promotion stages anything. The promotion works in the directory
-    /// the facade resolved, so nothing reaches the outside directory at any
-    /// point, and the facade's last resolution of the parent leaves the
-    /// root: the promotion is refused and the draft is kept.
+    /// the promotion stages anything. The promotion stages in the directory
+    /// the facade resolved, so nothing reaches the outside directory, and
+    /// the facade's resolution of the parent before anything is placed
+    /// leaves the root: the promotion is refused with no publication tried,
+    /// and the draft is kept.
     #[cfg(unix)]
     #[test]
     fn draft_promotion_writes_nothing_outside_the_root_when_an_ancestor_becomes_an_outbound_link_before_staging(
@@ -11656,6 +12865,8 @@ mod tests {
         let outside = TempDir::new().unwrap();
         std::fs::create_dir(outside.path().join("sub")).unwrap();
         let draft = draft_with_companion(&workspace);
+        // Drops the hooks no publication reached when the test ends.
+        let _hooks = crate::no_replace::hooks::force(crate::no_replace::hooks::Arm::Native);
         let swapped = Rc::new(Cell::new(false));
         drafts::steps::at(drafts::steps::Step::Resolved, {
             let (notes, old) = (root.path().join("notes"), root.path().join("notes-old"));
@@ -11683,8 +12894,8 @@ mod tests {
         assert!(swapped.get(), "the other writer never acted");
         let seen = seen.borrow();
         assert!(
-            seen.len() == 2 && seen.iter().all(|names| names == &["sub"]),
-            "the outside directory held {seen:?}"
+            seen.is_empty(),
+            "a publication was tried with the parent replaced, the outside directory holding {seen:?}"
         );
         assert_eq!(names_below(outside.path()), ["sub"]);
         assert!(draft.abs.is_dir(), "the draft was retired");
@@ -12176,6 +13387,2054 @@ mod tests {
             "{result:?}"
         );
         assert!(workspace.rename_log.lock().unwrap().is_empty());
+    }
+
+    /// A cancel that never answers yes.
+    fn never_cancelled() -> bool {
+        false
+    }
+
+    /// Everything under `dir`, by its `/`-joined path below it: a file with
+    /// its bytes, a symlink with its target, a folder as `None`.
+    fn tree_below(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+        fn walk(
+            dir: &Path,
+            below: &str,
+            into: &mut std::collections::BTreeMap<String, Option<Vec<u8>>>,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = if below.is_empty() {
+                    name
+                } else {
+                    format!("{below}/{name}")
+                };
+                let file_type = entry.file_type().unwrap();
+                if file_type.is_dir() {
+                    into.insert(rel.clone(), None);
+                    walk(&entry.path(), &rel, into);
+                } else if file_type.is_symlink() {
+                    let target = std::fs::read_link(entry.path()).unwrap();
+                    into.insert(rel, Some(target.into_os_string().into_encoded_bytes()));
+                } else {
+                    into.insert(rel, Some(std::fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut found = std::collections::BTreeMap::new();
+        walk(dir, "", &mut found);
+        found
+    }
+
+    /// The rename log in memory, and its persisted body (`None` where it
+    /// has none).
+    fn rename_log_state(workspace: &Workspace) -> (HashMap<String, String>, Option<Vec<u8>>) {
+        let memory = workspace.rename_log.lock().unwrap().clone();
+        let disk = match std::fs::read(workspace.paths.graph_dir.join(RENAME_LOG_FILE)) {
+            Ok(body) => Some(body),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("rename log unreadable: {error}"),
+        };
+        (memory, disk)
+    }
+
+    /// Give `workspace` a rename log with one pair in it, in memory and on
+    /// disk, by a one-call rename of a file of its own.
+    fn seed_rename_log(workspace: &Workspace) {
+        workspace.write_text("seed-old.md", "seed\n").unwrap();
+        workspace
+            .rename_with_link_rewrite("seed-old.md", "seed-new.md")
+            .unwrap();
+        let (memory, disk) = rename_log_state(workspace);
+        assert!(!memory.is_empty() && disk.is_some());
+    }
+
+    /// Make each of `folders` and write each of `files` under `root`.
+    fn plant(root: &Path, folders: &[&str], files: &[(&str, &[u8])]) {
+        for folder in folders {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for (path, bytes) in files {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), bytes).unwrap();
+        }
+    }
+
+    /// Whether `result` is the write conflict with no time of a plan whose
+    /// source or destination folder is no longer what it recorded.
+    fn plan_changed<T>(result: &Result<T>) -> bool {
+        matches!(
+            result,
+            Err(ChanError::WriteConflict {
+                current_mtime_ns: None
+            })
+        )
+    }
+
+    /// A plan of a file, of a folder tree, of the same tree spelled with a
+    /// leading `./` and a trailing `/`, and of an empty folder records the
+    /// pairs the one-call rename of the same tree answers, the spellings the
+    /// rename log keeps, the entries its walk kept and none unread, and
+    /// changes nothing: the tree's names and bytes, the rename log in memory
+    /// and on disk. On Unix a symlink in the tree is neither an entry nor a
+    /// pair, in the plan and in the one-call rename alike.
+    #[test]
+    fn a_rename_plan_records_what_the_one_call_rename_moves_and_changes_nothing() {
+        let folders: &[&str] = &["dest", "empty", "src/sub/empty", "src/.git/objects"];
+        let files: &[(&str, &[u8])] = &[
+            ("note.md", b"# note\n"),
+            ("src/a.md", b"# a\n"),
+            ("src/b.bin", b"\x00\x01"),
+            ("src/sub/c.md", b"# c\n"),
+            ("src/sub/deeper/d.txt", b"d\n"),
+            ("src/.git/config", b"[core]\n"),
+            ("src/.git/objects/x", b"x"),
+            ("src/.chan-write-stale", b"half"),
+        ];
+        assert!(crate::fs_ops::is_atomic_write_temp_name(
+            ".chan-write-stale"
+        ));
+        // The walk keeps the folder, its four files and its three folders,
+        // and leaves out the control folder, the write temporary and, on
+        // Unix, the symlink.
+        for (from, to, entries, spelled) in [
+            ("note.md", "dest/note.md", 1, ("note.md", "dest/note.md")),
+            ("src", "dest/src", 8, ("src", "dest/src")),
+            ("./src/", "dest/src/", 8, ("src", "dest/src")),
+            ("empty", "dest/empty", 1, ("empty", "dest/empty")),
+        ] {
+            let (_cfg, root, workspace) = fixture();
+            let (_twin_cfg, twin_root, twin) = fixture();
+            for root in [root.path(), twin_root.path()] {
+                plant(root, folders, files);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("a.md", root.join("src/link.md")).unwrap();
+            }
+            seed_rename_log(&workspace);
+            let tree = tree_below(root.path());
+            let log = rename_log_state(&workspace);
+
+            let plan = workspace
+                .plan_rename(from, to, Some(RenameDestination::Absent), &never_cancelled)
+                .unwrap();
+
+            assert_eq!(tree_below(root.path()), tree, "{from}");
+            assert_eq!(rename_log_state(&workspace), log, "{from}");
+            let outcome = twin.rename_with_link_rewrite(from, to).unwrap();
+            assert_eq!(plan.renamed(), outcome.renamed.as_slice(), "{from}");
+            assert!(
+                !plan
+                    .renamed()
+                    .iter()
+                    .any(|(old, _)| old.ends_with("link.md")),
+                "{from}: {:?}",
+                plan.renamed()
+            );
+            assert_eq!(plan.entry_count(), entries, "{from}");
+            assert_eq!(plan.unread(), 0, "{from}");
+            assert_eq!((plan.from_path(), plan.to_path()), spelled);
+            assert_eq!(plan.destination_class(), RenameDestination::Absent);
+            assert_eq!(plan.is_folder(), from != "note.md", "{from}");
+            assert!(!plan.is_noop());
+        }
+    }
+
+    /// A refused plan answers as the preflight answers, and changes nothing.
+    #[test]
+    fn a_refused_rename_plan_answers_as_the_preflight_and_changes_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("a/file.md", b"# a\n"), ("other.md", b"other\n")],
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("other.md", root.path().join("link.md")).unwrap();
+        seed_rename_log(&workspace);
+        let tree = tree_below(root.path());
+        let log = rename_log_state(&workspace);
+        let plan = |from, to, expected| workspace.plan_rename(from, to, expected, &never_cancelled);
+
+        let inside = plan("a", "a/x/y", None);
+        assert!(
+            matches!(&inside, Err(ChanError::DestinationInsideSource(path)) if path == "a/x/y"),
+            "{inside:?}"
+        );
+        let occupied = plan("a/file.md", "other.md", None);
+        assert!(
+            matches!(&occupied, Err(ChanError::PathAlreadyExists(path)) if path == "other.md"),
+            "{occupied:?}"
+        );
+        let class = plan(
+            "a/file.md",
+            "free.md",
+            Some(RenameDestination::Source { directory: false }),
+        );
+        assert!(plan_changed(&class), "{class:?}");
+        let missing = plan("nope.md", "free.md", None);
+        assert!(
+            matches!(missing, Err(ChanError::NotFound(_))),
+            "{missing:?}"
+        );
+        #[cfg(unix)]
+        {
+            let special = plan("link.md", "free.md", None);
+            assert!(
+                matches!(special, Err(ChanError::SpecialFile { .. })),
+                "{special:?}"
+            );
+        }
+
+        assert_eq!(tree_below(root.path()), tree);
+        assert_eq!(rename_log_state(&workspace), log);
+    }
+
+    /// A plan whose destination folder is missing, by one level or by two,
+    /// is `NotFound` naming that folder, and makes no folder on the way.
+    #[test]
+    fn a_rename_plan_into_a_missing_folder_is_not_found_and_makes_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# a\n")]);
+        let tree = tree_below(root.path());
+        for (to, folder) in [("one/a.md", "one"), ("one/two/a.md", "one/two")] {
+            let plan = workspace.plan_rename("a.md", to, None, &never_cancelled);
+            assert!(
+                matches!(&plan, Err(ChanError::NotFound(message)) if *message == format!("not found: {folder}")),
+                "{to}: {plan:?}"
+            );
+        }
+        assert!(!root.path().join("one").exists());
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// The plan's walk is bounded by the source's own entries (a larger
+    /// sibling tree does not count), a source one entry over the bound is
+    /// `ListingTooLarge` naming it, a cancel that says yes is `Cancelled`
+    /// through the public entry, and neither changes anything.
+    #[test]
+    fn a_rename_plan_is_bounded_by_its_source_and_cancelled_and_changes_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        let limit = 4;
+        let mut files: Vec<(String, &[u8])> = Vec::new();
+        for n in 0..limit - 1 {
+            files.push((format!("small/{n}.md"), b"small\n"));
+        }
+        for n in 0..limit {
+            files.push((format!("over/{n}.md"), b"over\n"));
+        }
+        for n in 0..4 * limit {
+            files.push((format!("big/{n}.md"), b"big\n"));
+        }
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        plant(root.path(), &[], &files);
+        let tree = tree_below(root.path());
+
+        let small = workspace
+            .plan_rename_with_limit("small", "moved", None, &never_cancelled, limit)
+            .unwrap();
+        assert_eq!(small.entry_count(), limit);
+        let over = workspace.plan_rename_with_limit("over", "moved", None, &never_cancelled, limit);
+        assert!(
+            matches!(over, Err(ChanError::ListingTooLarge { limit: 4, .. })),
+            "{over:?}"
+        );
+        let asked = std::cell::Cell::new(0);
+        let cancelled = workspace.plan_rename("small", "moved", None, &|| {
+            asked.set(asked.get() + 1);
+            true
+        });
+        assert!(
+            matches!(cancelled, Err(ChanError::Cancelled)),
+            "{cancelled:?}"
+        );
+        assert_eq!(asked.get(), 1);
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// With every entry of one subfolder failing, as a walk error or as
+    /// metadata that cannot be read, the plan counts each of them unread and
+    /// holds every other pair and none of theirs; with no fault it counts
+    /// none. What it cannot read is kept out of its bound: under a walk
+    /// error a bound of the entries it can read plans; an entry whose
+    /// metadata fails meets the bound before its metadata is read, so under
+    /// that fault the largest bound every walked entry would pass if unread
+    /// entries counted (one under them all) plans.
+    #[test]
+    fn a_rename_plan_counts_the_entries_its_walk_cannot_read() {
+        use crate::list_entry_faults::{fail, Fault};
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("src/a.md", b"a"),
+                ("src/keep/b.md", b"b"),
+                ("src/bad/c.md", b"c"),
+                ("src/bad/d.md", b"d"),
+                ("src/bad/e.md", b"e"),
+            ],
+        );
+        let pair = |name: &str| (format!("src/{name}"), format!("moved/{name}"));
+        let plan = || {
+            workspace
+                .plan_rename("src", "moved", None, &never_cancelled)
+                .unwrap()
+        };
+
+        let whole = plan();
+        assert_eq!(whole.unread(), 0);
+        assert_eq!(
+            whole.renamed(),
+            ["a.md", "bad/c.md", "bad/d.md", "bad/e.md", "keep/b.md"].map(pair)
+        );
+        // Five entries read (the folder, a.md, keep, keep/b.md, bad) and
+        // three that are not.
+        for (fault, bound) in [(Fault::Entry, 5), (Fault::Type, 7)] {
+            let _fault = fail(&workspace.root().join("src/bad"), fault);
+            let partial = plan();
+            assert_eq!(partial.unread(), 3, "{fault:?}");
+            assert_eq!(
+                partial.renamed(),
+                ["a.md", "keep/b.md"].map(pair),
+                "{fault:?}"
+            );
+            let bounded =
+                workspace.plan_rename_with_limit("src", "moved", None, &never_cancelled, bound);
+            assert!(
+                matches!(&bounded, Ok(plan) if plan.unread() == 3 && plan.entry_count() == 5),
+                "{fault:?}: {bounded:?}"
+            );
+        }
+    }
+
+    /// A subfolder the process cannot list leaves the plan's walk one error,
+    /// which the plan counts unread; it holds no pair under that subfolder
+    /// and every other pair.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_counts_a_subfolder_its_walk_cannot_list() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("src/a.md", b"a"),
+                ("src/keep/b.md", b"b"),
+                ("src/locked/c.md", b"c"),
+                ("src/locked/d.md", b"d"),
+            ],
+        );
+        let locked = root.path().join("src/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = ModeGuard(locked.clone(), 0o755);
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("SKIPPED: this process lists a 0o000 directory");
+            return;
+        }
+
+        let plan = workspace.plan_rename("src", "moved", None, &never_cancelled);
+        drop(guard);
+
+        eprintln!("plan={plan:?}");
+        let plan = plan.unwrap();
+        assert_eq!(plan.unread(), 1);
+        assert_eq!(plan.entry_count(), 5);
+        assert_eq!(
+            plan.renamed(),
+            ["a.md", "keep/b.md"].map(|name| (format!("src/{name}"), format!("moved/{name}")))
+        );
+    }
+
+    /// One plan of a folder builds one walk, from the source; a same-path
+    /// plan builds none, is a no-op and moves nothing.
+    #[test]
+    fn one_rename_plan_builds_one_walk_from_its_source_and_a_same_path_plan_none() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("src/a.md", b"a"), ("src/sub/b.md", b"b")],
+        );
+        await_recovery_ready(&workspace);
+        let walks = || listing_limit_test_hooks::walks_built(&workspace);
+
+        let before = walks();
+        workspace
+            .plan_rename("src", "moved", None, &never_cancelled)
+            .unwrap();
+        let mut expected = before.clone();
+        *expected.entry("src".to_string()).or_default() += 1;
+        assert_eq!(walks(), expected);
+
+        let before = walks();
+        let same = workspace
+            .plan_rename("src", "./src/", None, &never_cancelled)
+            .unwrap();
+        assert_eq!(walks(), before);
+        assert!(same.is_noop());
+        assert!(same.renamed().is_empty());
+        assert_eq!(same.entry_count(), 0);
+        assert_eq!(same.unread(), 0);
+        assert_eq!(
+            same.destination_class(),
+            RenameDestination::Source { directory: true }
+        );
+    }
+
+    /// A planned file and a planned folder are renamed: the source name is
+    /// gone, the destination holds the same bytes (on Unix the same inode),
+    /// and the rename log and the walks built are what they were.
+    #[test]
+    fn a_planned_rename_moves_the_entry_and_leaves_the_rename_log_and_the_walks_alone() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dest"],
+            &[
+                ("a.md", b"# a\n"),
+                ("tree/b.md", b"# b\n"),
+                ("tree/sub/c.bin", b"c"),
+            ],
+        );
+        seed_rename_log(&workspace);
+        await_recovery_ready(&workspace);
+        let contents = |path: &Path| {
+            if path.is_dir() {
+                (None, tree_below(path))
+            } else {
+                (Some(std::fs::read(path).unwrap()), Default::default())
+            }
+        };
+        for (from, to) in [("a.md", "dest/a.md"), ("tree", "dest/tree")] {
+            let before = contents(&root.path().join(from));
+            #[cfg(unix)]
+            let inode = {
+                use std::os::unix::fs::MetadataExt as _;
+                std::fs::symlink_metadata(root.path().join(from))
+                    .unwrap()
+                    .ino()
+            };
+            let plan = workspace
+                .plan_rename(from, to, Some(RenameDestination::Absent), &never_cancelled)
+                .unwrap();
+            let log = rename_log_state(&workspace);
+            let walks = listing_limit_test_hooks::walks_built(&workspace);
+
+            let renamed = workspace.rename_planned(&plan);
+
+            assert!(matches!(renamed, Ok(true)), "{from}: {renamed:?}");
+            assert!(!root.path().join(from).exists(), "{from}");
+            assert_eq!(contents(&root.path().join(to)), before, "{from}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let moved = std::fs::symlink_metadata(root.path().join(to)).unwrap();
+                assert_eq!(moved.ino(), inode, "{from}");
+            }
+            assert_eq!(rename_log_state(&workspace), log, "{from}");
+            assert_eq!(listing_limit_test_hooks::walks_built(&workspace), walks);
+        }
+    }
+
+    /// A destination folder removed after the plan is `NotFound` naming it,
+    /// and the planned rename makes it no more than it moves the source.
+    #[test]
+    fn a_planned_rename_into_a_folder_removed_after_the_plan_is_not_found_and_makes_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["dest"], &[("a.md", b"# a\n")]);
+        let plan = workspace
+            .plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+            .unwrap();
+        std::fs::remove_dir(root.path().join("dest")).unwrap();
+
+        let renamed = workspace.rename_planned(&plan);
+
+        assert!(
+            matches!(&renamed, Err(ChanError::NotFound(message)) if message == "not found: dest"),
+            "{renamed:?}"
+        );
+        assert_eq!(std::fs::read(root.path().join("a.md")).unwrap(), b"# a\n");
+        assert!(!root.path().join("dest").exists());
+    }
+
+    /// A destination folder replaced after the plan (renamed aside, another
+    /// made at its path) is the write conflict with no time; the source
+    /// stays and neither folder gets an entry.
+    #[test]
+    fn a_planned_rename_into_a_folder_replaced_after_the_plan_is_a_conflict() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["dest"], &[("a.md", b"# a\n")]);
+        let plan = workspace
+            .plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+            .unwrap();
+        std::fs::rename(root.path().join("dest"), root.path().join("aside")).unwrap();
+        std::fs::create_dir(root.path().join("dest")).unwrap();
+
+        let renamed = workspace.rename_planned(&plan);
+
+        assert!(plan_changed(&renamed), "{renamed:?}");
+        assert_eq!(std::fs::read(root.path().join("a.md")).unwrap(), b"# a\n");
+        assert!(tree_below(&root.path().join("dest")).is_empty());
+        assert!(tree_below(&root.path().join("aside")).is_empty());
+    }
+
+    /// A source that changed after the plan is the write conflict with no
+    /// time, both names as they were: a file written to another length; a
+    /// file written at its length with its modification time set back; a
+    /// file replaced by another renamed over it; a folder renamed aside with
+    /// another made at its path; a file removed with a folder made at its
+    /// path.
+    #[test]
+    fn a_planned_rename_of_a_source_changed_after_the_plan_is_a_conflict() {
+        let (_cfg, root, workspace) = fixture();
+        let at = |rel: &str| root.path().join(rel);
+        let cases: [(&str, &str, &dyn Fn()); 5] = [
+            ("written.md", "w.md", &|| {
+                std::fs::write(at("written.md"), "longer than it was\n").unwrap()
+            }),
+            ("touched.md", "t.md", &|| {
+                std::fs::write(at("touched.md"), "# y\n").unwrap();
+                let file = std::fs::File::options()
+                    .write(true)
+                    .open(at("touched.md"))
+                    .unwrap();
+                let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+                file.set_modified(old).unwrap();
+            }),
+            ("replaced.md", "r.md", &|| {
+                std::fs::write(at("beside.md"), "# x\n").unwrap();
+                std::fs::rename(at("beside.md"), at("replaced.md")).unwrap();
+            }),
+            ("folder", "f", &|| {
+                std::fs::rename(at("folder"), at("folder-aside")).unwrap();
+                std::fs::create_dir(at("folder")).unwrap();
+            }),
+            ("gone.md", "g.md", &|| {
+                std::fs::remove_file(at("gone.md")).unwrap();
+                std::fs::create_dir(at("gone.md")).unwrap();
+            }),
+        ];
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("written.md", b"# x\n"),
+                ("touched.md", b"# x\n"),
+                ("replaced.md", b"# x\n"),
+                ("folder/a.md", b"# x\n"),
+                ("gone.md", b"# x\n"),
+            ],
+        );
+        for (from, to, change) in cases {
+            let plan = workspace
+                .plan_rename(from, to, None, &never_cancelled)
+                .unwrap();
+            change();
+            let tree = tree_below(root.path());
+
+            let renamed = workspace.rename_planned(&plan);
+
+            assert!(plan_changed(&renamed), "{from}: {renamed:?}");
+            assert_eq!(tree_below(root.path()), tree, "{from}");
+            assert!(!at(to).exists(), "{from}");
+        }
+    }
+
+    /// A destination that changed after the plan moves nothing: a file made
+    /// at a free destination is kept and the planned rename is
+    /// `PathAlreadyExists(to)`; on Unix, a plan onto a hard link of the
+    /// source requires that class at the rename, so the link removed after
+    /// the plan is the write conflict with no time and nothing is at the
+    /// destination. The source stays in place.
+    #[test]
+    fn a_planned_rename_onto_a_destination_changed_after_the_plan_moves_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"mine")]);
+        let plan = workspace
+            .plan_rename("a.md", "b.md", None, &never_cancelled)
+            .unwrap();
+        std::fs::write(root.path().join("b.md"), "theirs").unwrap();
+
+        let renamed = workspace.rename_planned(&plan);
+
+        assert!(
+            matches!(&renamed, Err(ChanError::PathAlreadyExists(path)) if path == "b.md"),
+            "{renamed:?}"
+        );
+        assert_eq!(std::fs::read(root.path().join("b.md")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(root.path().join("a.md")).unwrap(), b"mine");
+
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(root.path().join("a.md"), root.path().join("c.md")).unwrap();
+            let plan = workspace
+                .plan_rename("a.md", "c.md", None, &never_cancelled)
+                .unwrap();
+            assert_eq!(
+                plan.destination_class(),
+                RenameDestination::Source { directory: false }
+            );
+            std::fs::remove_file(root.path().join("c.md")).unwrap();
+
+            let renamed = workspace.rename_planned(&plan);
+
+            assert!(plan_changed(&renamed), "{renamed:?}");
+            assert_eq!(std::fs::read(root.path().join("a.md")).unwrap(), b"mine");
+            assert!(!root.path().join("c.md").exists());
+        }
+    }
+
+    /// A same-path plan answers false and changes nothing, before its
+    /// source is compared, so a file written since its plan answers false
+    /// too; on Unix a plan onto a hard link of the source holds the pair of
+    /// the two names and answers false with both names one inode; a plan to
+    /// a spelling that differs only in case renames, the folder listing the
+    /// new spelling and the bytes kept.
+    #[test]
+    fn planned_renames_onto_the_source_itself_or_another_case_answer_as_the_rename() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("same.md", b"same"), ("Note.md", b"note")],
+        );
+        let plan = |from, to| {
+            workspace
+                .plan_rename(from, to, None, &never_cancelled)
+                .unwrap()
+        };
+
+        let tree = tree_below(root.path());
+        let same = workspace.rename_planned(&plan("same.md", "same.md"));
+        assert!(matches!(same, Ok(false)), "{same:?}");
+        assert_eq!(tree_below(root.path()), tree);
+
+        let unwritten = plan("same.md", "same.md");
+        std::fs::write(root.path().join("same.md"), "same, written\n").unwrap();
+        let written = workspace.rename_planned(&unwritten);
+        assert!(matches!(written, Ok(false)), "{written:?}");
+        assert_eq!(
+            std::fs::read(root.path().join("same.md")).unwrap(),
+            b"same, written\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::hard_link(root.path().join("same.md"), root.path().join("link.md")).unwrap();
+            let link_plan = plan("same.md", "link.md");
+            assert_eq!(
+                link_plan.renamed(),
+                [("same.md".to_string(), "link.md".to_string())]
+            );
+            let linked = workspace.rename_planned(&link_plan);
+            assert!(matches!(linked, Ok(false)), "{linked:?}");
+            let ino = |rel: &str| std::fs::metadata(root.path().join(rel)).unwrap().ino();
+            assert_eq!(ino("same.md"), ino("link.md"));
+        }
+
+        let case = workspace.rename_planned(&plan("Note.md", "note.md"));
+        assert!(matches!(case, Ok(true)), "{case:?}");
+        let names: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "note.md")
+                && !names.iter().any(|name| name == "Note.md"),
+            "{names:?}"
+        );
+        assert_eq!(std::fs::read(root.path().join("note.md")).unwrap(), b"note");
+    }
+
+    /// A plan is an owned value a thread can send and share, and a plan made
+    /// on one thread is renamed on another.
+    #[test]
+    fn a_rename_plan_made_on_one_thread_renames_on_another() {
+        fn sendable<T: Send + Sync + 'static>() {}
+        sendable::<RenamePlan>();
+
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["dest"], &[("a.md", b"# a\n")]);
+        let plan = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || workspace.plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let renamed = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || workspace.rename_planned(&plan)
+        })
+        .join()
+        .unwrap();
+
+        assert!(matches!(renamed, Ok(true)), "{renamed:?}");
+        assert_eq!(
+            std::fs::read(root.path().join("dest/a.md")).unwrap(),
+            b"# a\n"
+        );
+    }
+
+    /// A plan into a folder that exists and is read-only, of a file and of
+    /// a folder, is refused with the text the one-call rename answers for
+    /// the same two paths, and nothing is made or changed in either
+    /// workspace; a destination whose folder is missing under a read-only
+    /// folder is `NotFound` naming the missing folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_refuses_a_read_only_destination_folder_as_the_rename_does() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        let (_twin_cfg, twin_root, twin) = fixture();
+        let mut guards = Vec::new();
+        for root in [root.path(), twin_root.path()] {
+            plant(
+                root,
+                &["ro"],
+                &[("a.md", b"# a\n"), ("tree/b.md", b"# b\n")],
+            );
+            std::fs::set_permissions(root.join("ro"), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            guards.push(ModeGuard(root.join("ro"), 0o755));
+        }
+        seed_rename_log(&workspace);
+        seed_rename_log(&twin);
+        let trees = (tree_below(root.path()), tree_below(twin_root.path()));
+        let logs = (rename_log_state(&workspace), rename_log_state(&twin));
+
+        let mut answers = Vec::new();
+        for (from, to) in [("a.md", "ro/a.md"), ("tree", "ro/tree")] {
+            let plan = workspace.plan_rename(from, to, None, &never_cancelled);
+            let renamed = twin.rename(from, to);
+            answers.push((from, plan.map(|_| ()), renamed));
+        }
+        let missing = workspace.plan_rename("a.md", "ro/missing/a.md", None, &never_cancelled);
+        let after = (tree_below(root.path()), tree_below(twin_root.path()));
+        drop(guards);
+
+        for (from, plan, renamed) in answers {
+            eprintln!("{from}: plan={plan:?}; rename={renamed:?}");
+            let text = "destination directory is read-only: ro";
+            assert!(
+                matches!(&plan, Err(ChanError::Io(message)) if message == text),
+                "{from}: {plan:?}"
+            );
+            assert_eq!(format!("{plan:?}"), format!("{renamed:?}"), "{from}");
+        }
+        assert!(
+            matches!(&missing, Err(ChanError::NotFound(message)) if message == "not found: ro/missing"),
+            "{missing:?}"
+        );
+        assert_eq!(after, trees);
+        assert_eq!(
+            (rename_log_state(&workspace), rename_log_state(&twin)),
+            logs
+        );
+    }
+
+    /// A plan of a read-only file onto a hard link of itself is refused
+    /// with the text the one-call rename answers, both names still one
+    /// inode with their bytes and their mode. Inside a read-only folder the
+    /// name's refusal comes first, as in the one-call rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_refuses_a_read_only_file_at_a_hard_link_as_the_rename_does() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let (_cfg, root, workspace) = fixture();
+        let (_twin_cfg, twin_root, twin) = fixture();
+        let mut guards = Vec::new();
+        for root in [root.path(), twin_root.path()] {
+            plant(root, &[], &[("a.md", b"# a\n"), ("ro/a.md", b"# a\n")]);
+            for (file, link) in [("a.md", "b.md"), ("ro/a.md", "ro/b.md")] {
+                std::fs::set_permissions(root.join(file), std::fs::Permissions::from_mode(0o444))
+                    .unwrap();
+                std::fs::hard_link(root.join(file), root.join(link)).unwrap();
+            }
+            std::fs::set_permissions(root.join("ro"), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            guards.push(ModeGuard(root.join("ro"), 0o755));
+        }
+
+        let plan = workspace.plan_rename("a.md", "b.md", None, &never_cancelled);
+        let renamed = twin.rename("a.md", "b.md");
+        let inside = workspace.plan_rename("ro/a.md", "ro/b.md", None, &never_cancelled);
+        let inside_renamed = twin.rename("ro/a.md", "ro/b.md");
+        drop(guards);
+
+        eprintln!("plan={plan:?}; rename={renamed:?}");
+        eprintln!("inside: plan={inside:?}; rename={inside_renamed:?}");
+        assert!(
+            matches!(&inside, Err(ChanError::Io(message)) if message == "path is read-only: ro/b.md"),
+            "{inside:?}"
+        );
+        assert_eq!(
+            format!("{:?}", inside.map(|_| ())),
+            format!("{inside_renamed:?}")
+        );
+        assert!(
+            matches!(&plan, Err(ChanError::Io(message)) if message == "path is read-only: b.md"),
+            "{plan:?}"
+        );
+        assert_eq!(format!("{:?}", plan.map(|_| ())), format!("{renamed:?}"));
+        for root in [root.path(), twin_root.path()] {
+            let (a, b) = (
+                std::fs::metadata(root.join("a.md")).unwrap(),
+                std::fs::metadata(root.join("b.md")).unwrap(),
+            );
+            assert_eq!(a.ino(), b.ino());
+            assert_eq!(a.permissions().mode() & 0o777, 0o444);
+            assert_eq!(std::fs::read(root.join("b.md")).unwrap(), b"# a\n");
+        }
+    }
+
+    /// Where the one-call rename runs no write preflight, the plan takes
+    /// neither read-only look: a read-only file in a read-only folder
+    /// planned onto its own path, and a folder planned onto itself through
+    /// a symlink to its read-only parent, are planned and renamed as no-ops,
+    /// as the one-call rename of the same two paths is.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_takes_no_read_only_look_where_the_rename_runs_no_write_preflight() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        let (_twin_cfg, twin_root, twin) = fixture();
+        let mut guards = Vec::new();
+        for root in [root.path(), twin_root.path()] {
+            plant(
+                root,
+                &[],
+                &[("ro/a.md", b"# a\n"), ("a/sub/b.md", b"# b\n")],
+            );
+            std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+            std::fs::set_permissions(root.join("ro/a.md"), std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+            for folder in ["ro", "a"] {
+                std::fs::set_permissions(root.join(folder), std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                guards.push(ModeGuard(root.join(folder), 0o755));
+            }
+        }
+        let tree = tree_below(root.path());
+
+        let same = workspace.plan_rename("ro/a.md", "ro/a.md", None, &never_cancelled);
+        let same_renamed = same
+            .as_ref()
+            .ok()
+            .map(|plan| workspace.rename_planned(plan));
+        let same_twin = twin.rename("ro/a.md", "ro/a.md");
+        let alias = workspace.plan_rename("a/sub", "link/sub", None, &never_cancelled);
+        let alias_renamed = alias
+            .as_ref()
+            .ok()
+            .map(|plan| workspace.rename_planned(plan));
+        let alias_twin = twin.rename("a/sub", "link/sub");
+        let after = (tree_below(root.path()), tree_below(twin_root.path()));
+        drop(guards);
+
+        eprintln!("same: plan={same:?}; renamed={same_renamed:?}; twin={same_twin:?}");
+        eprintln!("alias: plan={alias:?}; renamed={alias_renamed:?}; twin={alias_twin:?}");
+        let same = same.unwrap();
+        assert!(same.is_noop());
+        assert!(matches!(same_renamed, Some(Ok(false))), "{same_renamed:?}");
+        assert!(same_twin.is_ok(), "{same_twin:?}");
+        let alias = alias.unwrap();
+        assert_eq!(
+            alias.destination_class(),
+            RenameDestination::Source { directory: true }
+        );
+        assert!(
+            matches!(alias_renamed, Some(Ok(false))),
+            "{alias_renamed:?}"
+        );
+        assert!(alias_twin.is_ok(), "{alias_twin:?}");
+        assert_eq!(after, (tree.clone(), tree));
+    }
+
+    /// The plan makes no probe in the destination's folder: the folder's
+    /// modification time, set back, is where it was set after the plan,
+    /// while the write preflight of the same destination moves it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_makes_no_probe_in_the_destination_folder() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["dest"], &[("a.md", b"# a\n")]);
+        let folder = std::fs::File::open(root.path().join("dest")).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        folder.set_modified(old).unwrap();
+        let modified = || folder.metadata().unwrap().modified().unwrap();
+
+        workspace
+            .plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+            .unwrap();
+        assert_eq!(modified(), old);
+
+        workspace.fs.ensure_writable("dest/a.md").unwrap();
+        assert_ne!(modified(), old);
+    }
+
+    /// The planned rename looks at no mode again. A plan onto a hard link
+    /// of the source, the file made read-only after it, is a no-op with both
+    /// names one inode. A plan into a writable folder made read-only after
+    /// it answers what the system answers to the rename: where the mode
+    /// stops this process, the permission error of the rename, with the
+    /// source in place and nothing in the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_planned_rename_after_a_mode_change_answers_what_the_rename_meets() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dest", "probe"],
+            &[("a.md", b"# a\n"), ("src/x.md", b"# x\n")],
+        );
+        std::fs::hard_link(root.path().join("a.md"), root.path().join("b.md")).unwrap();
+        let linked = workspace
+            .plan_rename("a.md", "b.md", None, &never_cancelled)
+            .unwrap();
+        std::fs::set_permissions(
+            root.path().join("a.md"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        let renamed = workspace.rename_planned(&linked);
+        assert!(matches!(renamed, Ok(false)), "{renamed:?}");
+        let ino = |rel: &str| std::fs::metadata(root.path().join(rel)).unwrap().ino();
+        assert_eq!(ino("a.md"), ino("b.md"));
+
+        let plan = workspace
+            .plan_rename("src/x.md", "dest/x.md", None, &never_cancelled)
+            .unwrap();
+        let mut guards = Vec::new();
+        for folder in ["dest", "probe"] {
+            std::fs::set_permissions(
+                root.path().join(folder),
+                std::fs::Permissions::from_mode(0o555),
+            )
+            .unwrap();
+            guards.push(ModeGuard(root.path().join(folder), 0o755));
+        }
+        if std::fs::write(root.path().join("probe/write.md"), "x").is_ok() {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        let renamed = workspace.rename_planned(&plan);
+        let dest = tree_below(&root.path().join("dest"));
+        drop(guards);
+
+        eprintln!("renamed={renamed:?}");
+        assert!(
+            matches!(&renamed, Err(ChanError::Io(message))
+                if message == "Permission denied (os error 13)"),
+            "{renamed:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("src/x.md")).unwrap(),
+            b"# x\n"
+        );
+        assert!(dest.is_empty(), "{dest:?}");
+    }
+
+    /// The rename of `from` to `to` planned, renamed and recorded, the rename
+    /// answering true: the plan, and the link rewrite the record answers.
+    fn record_rename(workspace: &Workspace, from: &str, to: &str) -> (RenamePlan, RewritePlan) {
+        let plan = workspace
+            .plan_rename(from, to, None, &never_cancelled)
+            .unwrap();
+        assert!(workspace.rename_planned(&plan).unwrap(), "{from} -> {to}");
+        let rewrite = workspace.record_renames(&[&plan]);
+        (plan, rewrite)
+    }
+
+    /// The rename log in memory, and its persisted body parsed (`None` where
+    /// it has none).
+    fn rename_log_maps(
+        workspace: &Workspace,
+    ) -> (HashMap<String, String>, Option<HashMap<String, String>>) {
+        let (memory, disk) = rename_log_state(workspace);
+        let disk = disk.map(|body| serde_json::from_slice(&body).unwrap());
+        (memory, disk)
+    }
+
+    /// A rewrite plan and its candidates are owned values a thread can send
+    /// and share, and a step's answer one it can send: a plan recorded on one
+    /// thread lists and rewrites its candidates on another.
+    #[test]
+    fn a_rewrite_plan_recorded_on_one_thread_rewrites_on_another() {
+        fn sendable<T: Send + Sync + 'static>() {}
+        fn sendable_alone<T: Send + 'static>() {}
+        sendable::<RewritePlan>();
+        sendable::<RewriteCandidates>();
+        sendable_alone::<RewriteStep>();
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("old.md", b"# Old\n"), ("src.md", b"see [o](./old.md)\n")],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let steps = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || {
+                let live = ["src.md".to_string()];
+                let candidates = workspace
+                    .rewrite_candidates(&plan, &live, &never_cancelled)
+                    .unwrap();
+                candidates
+                    .paths
+                    .into_iter()
+                    .map(|path| {
+                        let step = workspace.rewrite_candidate(&plan, &path);
+                        (path, step)
+                    })
+                    .collect::<Vec<_>>()
+            }
+        })
+        .join()
+        .unwrap();
+
+        assert!(
+            matches!(
+                steps.as_slice(),
+                [(moved, RewriteStep::Unchanged), (linker, RewriteStep::Rewritten(_))]
+                    if moved == "new.md" && linker == "src.md"
+            ),
+            "{steps:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("src.md")).unwrap(),
+            b"see [o](./new.md)\n"
+        );
+    }
+
+    /// The record of renamed plans puts each of their pairs in the rename
+    /// log, in memory and in its file, and a workspace opened again reads
+    /// them; a second recorded rename of a file onward leaves its first name
+    /// mapped to its last; a record of no plan writes nothing.
+    #[test]
+    fn recording_renames_logs_their_pairs_in_memory_and_on_disk() {
+        let cfg = TempDir::new().unwrap();
+        let workspace_dir = TempDir::new().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(workspace_dir.path()).unwrap();
+        let workspace = lib.open_workspace(workspace_dir.path()).unwrap();
+        let root = workspace_dir.path();
+        plant(
+            root,
+            &["dest"],
+            &[
+                ("a.md", b"# a\n"),
+                ("src/x.md", b"# x\n"),
+                ("src/sub/y.txt", b"y\n"),
+            ],
+        );
+
+        let (file, _) = record_rename(&workspace, "a.md", "dest/a.md");
+        let (folder, _) = record_rename(&workspace, "src", "dest/src");
+        let pairs: HashMap<String, String> = file
+            .renamed()
+            .iter()
+            .chain(folder.renamed())
+            .cloned()
+            .collect();
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+        assert_eq!(
+            rename_log_maps(&workspace),
+            (pairs.clone(), Some(pairs.clone()))
+        );
+
+        drop(workspace);
+        let workspace = lib.open_workspace(root).unwrap();
+        assert_eq!(
+            rename_log_maps(&workspace),
+            (pairs.clone(), Some(pairs.clone()))
+        );
+
+        record_rename(&workspace, "dest/a.md", "b.md");
+        let mut onward = pairs;
+        onward.insert("a.md".into(), "b.md".into());
+        onward.insert("dest/a.md".into(), "b.md".into());
+        assert_eq!(rename_log_maps(&workspace), (onward.clone(), Some(onward)));
+
+        let log_file = workspace.paths.graph_dir.join(RENAME_LOG_FILE);
+        std::fs::write(&log_file, b"{\"kept\":\"as written\"}").unwrap();
+        workspace.record_renames(&[]);
+        assert_eq!(
+            std::fs::read(&log_file).unwrap(),
+            b"{\"kept\":\"as written\"}"
+        );
+    }
+
+    /// An empty folder named like a note, renamed and recorded, is logged by
+    /// its one pair, and the candidates of its rewrite do not list it.
+    #[test]
+    fn a_recorded_empty_folder_named_like_a_note_is_logged_and_no_candidate() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["n.md", "dest"], &[]);
+        let (plan, rewrite) = record_rename(&workspace, "n.md", "dest/n.md");
+
+        let pair = ("n.md".to_string(), "dest/n.md".to_string());
+        assert_eq!(plan.renamed().to_vec(), vec![pair.clone()]);
+        let logged = HashMap::from([pair]);
+        assert_eq!(rename_log_maps(&workspace), (logged.clone(), Some(logged)));
+        let candidates = workspace
+            .rewrite_candidates(&rewrite, &[], &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            candidates,
+            RewriteCandidates {
+                paths: Vec::new(),
+                complete: true
+            }
+        );
+    }
+
+    /// The rewrite of a recorded rename gives a text that links to the moved
+    /// file by a markdown link, an anchor, a wiki stem or a workspace-rooted
+    /// link the strings the one-call rename's tests pin, the moved file's own
+    /// relative link to a file that did not move resolved from its old
+    /// folder; a path no file has answers by the text alone, and a text with
+    /// no link the rename moved answers `None`. Nothing is written.
+    #[test]
+    fn a_rewrite_plan_rewrites_links_as_the_one_call_rename_does() {
+        for (from, to, path, text, rewritten) in [
+            (
+                "old.md",
+                "new.md",
+                "src.md",
+                "see [target](./old.md) for context\n",
+                "see [target](./new.md) for context\n",
+            ),
+            (
+                "old.md",
+                "new.md",
+                "src.md",
+                "see [target](./old.md#section-2) for context\n",
+                "see [target](./new.md#section-2) for context\n",
+            ),
+            (
+                "old.md",
+                "archive/old.md",
+                "src.md",
+                "see [[old]] for context\n",
+                "see [[./archive/old]] for context\n",
+            ),
+            (
+                "old.md",
+                "deep/new.md",
+                "notes/src.md",
+                "see [target](/old.md) for context\n",
+                "see [target](../deep/new.md) for context\n",
+            ),
+            (
+                "old.md",
+                "deep/new.md",
+                "nowhere/ghost.md",
+                "see [t](../old.md)\n",
+                "see [t](../deep/new.md)\n",
+            ),
+            (
+                "A",
+                "deep/B",
+                "deep/B/x.md",
+                "see [s](../shared/note.md)\n",
+                "see [s](../../shared/note.md)\n",
+            ),
+        ] {
+            let (_cfg, root, workspace) = fixture();
+            plant(
+                root.path(),
+                &["archive", "deep"],
+                &[
+                    ("old.md", b"# Old\n"),
+                    ("A/x.md", b"see [s](../shared/note.md)\n"),
+                    ("shared/note.md", b"# Shared\n"),
+                ],
+            );
+            let (_, plan) = record_rename(&workspace, from, to);
+            let tree = tree_below(root.path());
+
+            assert_eq!(
+                plan.rewrite(path, text).as_deref(),
+                Some(rewritten),
+                "{from} -> {to}: {path}"
+            );
+            assert_eq!(
+                plan.rewrite(
+                    "elsewhere.md",
+                    "see [x](./other.md), [[other]] and [s](shared/note.md)\n"
+                ),
+                None,
+                "{from} -> {to}"
+            );
+            assert_eq!(tree_below(root.path()), tree, "{from} -> {to}");
+        }
+    }
+
+    /// After a reindex, the candidates of a recorded folder rename are the
+    /// note that links into it by a markdown link, the note that links by a
+    /// wiki stem, the moved note and each indexable path of `live` (one given
+    /// twice, one the graph finds too), each once and sorted; the moved image
+    /// and a `live` path that is not a note are not listed. A `live` path
+    /// spelled with a leading `./` beside its plain spelling, and a moved
+    /// note's path so spelled, are each listed once, plainly spelled.
+    #[test]
+    fn the_candidates_of_a_recorded_folder_rename_are_its_linkers_moved_notes_and_live_paths() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("A/x.md", b"# X\n"),
+                ("A/cat.png", b"\x89PNG\r\n\x1a\n"),
+                ("md.md", b"see [x](A/x.md)\n"),
+                ("wiki.md", b"see [[A/x]]\n"),
+                ("other.md", b"# Other\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        let (_, plan) = record_rename(&workspace, "A", "B");
+
+        let expected = RewriteCandidates {
+            paths: ["B/x.md", "live.md", "md.md", "wiki.md"]
+                .map(String::from)
+                .to_vec(),
+            complete: true,
+        };
+        let live = ["live.md", "live.md", "md.md", "photo.png"].map(String::from);
+        let candidates = workspace
+            .rewrite_candidates(&plan, &live, &never_cancelled)
+            .unwrap();
+        assert_eq!(candidates, expected);
+
+        let spelled = ["./live.md", "live.md", "./B/x.md"].map(String::from);
+        let candidates = workspace
+            .rewrite_candidates(&plan, &spelled, &never_cancelled)
+            .unwrap();
+        assert_eq!(candidates, expected);
+    }
+
+    /// A note an earlier recorded rename moved, linking to the file a later
+    /// one moves, is a candidate at its current path.
+    #[test]
+    fn a_note_an_earlier_recorded_rename_moved_is_a_candidate_at_its_current_path() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["archive"],
+            &[
+                ("notes/beta.md", b"# Beta\n"),
+                ("friends/alice.md", b"ref [beta](../notes/beta.md)\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        record_rename(&workspace, "friends/alice.md", "archive/alice-2.md");
+        let (_, plan) = record_rename(&workspace, "notes/beta.md", "archive/beta.md");
+
+        let candidates = workspace
+            .rewrite_candidates(&plan, &[], &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            candidates,
+            RewriteCandidates {
+                paths: vec!["archive/alice-2.md".into(), "archive/beta.md".into()],
+                complete: true
+            }
+        );
+    }
+
+    /// A cancel that answers yes ends the candidates as `Cancelled`, and a
+    /// graph that cannot be read (its `edges` table dropped through a second
+    /// connection) leaves them incomplete, the moved file and the `live`
+    /// path still listed.
+    #[test]
+    fn a_cancel_ends_the_candidates_and_an_unreadable_graph_leaves_them_incomplete() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dest"],
+            &[("a.md", b"# A\n"), ("src.md", b"see [a](a.md)\n")],
+        );
+        workspace.reindex(None).unwrap();
+        let (_, plan) = record_rename(&workspace, "a.md", "dest/a.md");
+        let live = ["live.md".to_string()];
+
+        let cancelled = workspace.rewrite_candidates(&plan, &live, &|| true);
+        assert!(
+            matches!(cancelled, Err(ChanError::Cancelled)),
+            "{cancelled:?}"
+        );
+        let readable = workspace
+            .rewrite_candidates(&plan, &live, &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            readable,
+            RewriteCandidates {
+                paths: ["dest/a.md", "live.md", "src.md"]
+                    .map(String::from)
+                    .to_vec(),
+                complete: true
+            }
+        );
+
+        let graph = rusqlite::Connection::open(&workspace.paths.graph_db).unwrap();
+        graph.execute("DROP TABLE edges", []).unwrap();
+        drop(graph);
+        let unreadable = workspace
+            .rewrite_candidates(&plan, &live, &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            unreadable,
+            RewriteCandidates {
+                paths: vec!["dest/a.md".into(), "live.md".into()],
+                complete: false
+            }
+        );
+    }
+
+    /// A note that did not move, holding a link a recorded rename moved, is
+    /// rewritten to the one-call rename's text, keeps its mode on Unix and
+    /// answers the stat the workspace then gives; visited again it is
+    /// unchanged, its bytes and modification time as the first visit left
+    /// them.
+    #[test]
+    fn a_candidate_with_a_moved_link_is_rewritten_and_then_unchanged() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("src.md", b"see [target](./old.md) for context\n"),
+            ],
+        );
+        let file = root.path().join("src.md");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+
+        let first = workspace.rewrite_candidate(&plan, "src.md");
+        let RewriteStep::Rewritten(stat) = &first else {
+            panic!("{first:?}")
+        };
+        assert_eq!(*stat, workspace.stat("src.md").unwrap());
+        let text = std::fs::read(&file).unwrap();
+        assert_eq!(text, b"see [target](./new.md) for context\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let again = workspace.rewrite_candidate(&plan, "src.md");
+        assert!(matches!(again, RewriteStep::Unchanged), "{again:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), text);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    /// A path that is not a note is not indexable though no file has it, and
+    /// a note whose bytes are not UTF-8 is refused as such, though it holds a
+    /// link the rename moved; nothing changes.
+    #[test]
+    fn a_candidate_not_indexable_or_not_utf8_is_refused_untouched() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("bad.md", b"see [target](./old.md) \xff\xfe\n"),
+            ],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let tree = tree_below(root.path());
+
+        let image = workspace.rewrite_candidate(&plan, "ghost.png");
+        assert!(matches!(image, RewriteStep::NotIndexable), "{image:?}");
+        let not_text = workspace.rewrite_candidate(&plan, "bad.md");
+        assert!(matches!(not_text, RewriteStep::NotUtf8), "{not_text:?}");
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// No regular file at the path is `Missing`, with nothing made: no entry,
+    /// a folder on the way gone (it is not made), a folder at the name and,
+    /// on Unix, a symlink at the name to a note holding a moved link. On Unix
+    /// a path through a file where a folder was is `Failed` with the system's
+    /// not-a-directory error, with nothing made.
+    #[test]
+    fn a_candidate_with_no_regular_file_at_its_name_is_missing_and_nothing_is_made() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dir.md"],
+            &[
+                ("old.md", b"# Old\n"),
+                ("target.md", b"see [o](./old.md)\n"),
+                ("f", b"file"),
+            ],
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("target.md", root.path().join("link.md")).unwrap();
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let tree = tree_below(root.path());
+
+        let mut paths = vec!["absent.md", "gone/x.md", "dir.md"];
+        if cfg!(unix) {
+            paths.push("link.md");
+        }
+        for path in paths {
+            let step = workspace.rewrite_candidate(&plan, path);
+            assert!(matches!(step, RewriteStep::Missing), "{path}: {step:?}");
+        }
+        #[cfg(unix)]
+        {
+            let through_a_file = workspace.rewrite_candidate(&plan, "f/x.md");
+            assert!(
+                matches!(&through_a_file, RewriteStep::Failed(ChanError::Io(message))
+                    if message == "Not a directory (os error 20)"),
+                "{through_a_file:?}"
+            );
+        }
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// On Unix, a note whose folder is renamed away while it is read is
+    /// `Missing`: no folder is made at its old path, and the note in the
+    /// moved folder keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_whose_folder_is_renamed_away_while_it_is_read_is_missing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("old.md", b"# Old\n"), ("a/x.md", b"see [o](../old.md)\n")],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let (from, to) = (root.path().join("a"), root.path().join("b"));
+        let _hook = crate::look_hooks::before_second_stat(&workspace.root().join("a/x.md"), {
+            move || std::fs::rename(&from, &to)
+        });
+
+        let step = workspace.rewrite_candidate(&plan, "a/x.md");
+        assert!(matches!(step, RewriteStep::Missing), "{step:?}");
+        assert!(!root.path().join("a").exists());
+        assert_eq!(
+            tree_below(&root.path().join("b")),
+            std::collections::BTreeMap::from([(
+                "x.md".to_string(),
+                Some(b"see [o](../old.md)\n".to_vec())
+            )])
+        );
+    }
+
+    /// A note another program writes at the publish point, or writes to
+    /// another length while it is read, is `Changed`: the other program's
+    /// bytes are kept and no temporary is left in its folder.
+    #[test]
+    fn a_candidate_another_program_writes_during_its_rewrite_is_changed() {
+        let changed = |theirs: &'static str, at_publish: bool| {
+            let (_cfg, root, workspace) = fixture();
+            plant(
+                root.path(),
+                &[],
+                &[
+                    ("old.md", b"# Old\n"),
+                    ("notes/src.md", b"see [o](../old.md)\n"),
+                ],
+            );
+            let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+            let file = root.path().join("notes/src.md");
+            let key = workspace.root().join("notes/src.md");
+            let _publish_hook = at_publish.then(|| {
+                let file = file.clone();
+                crate::judged_publish_hooks::set(&key, move || {
+                    std::fs::write(&file, theirs).unwrap();
+                })
+            });
+            let _look_hook = (!at_publish).then(|| {
+                let file = file.clone();
+                crate::look_hooks::before_second_stat(&key, move || std::fs::write(&file, theirs))
+            });
+
+            let step = workspace.rewrite_candidate(&plan, "notes/src.md");
+            assert!(
+                matches!(step, RewriteStep::Changed),
+                "at the publish point {at_publish}: {step:?}"
+            );
+            assert_eq!(
+                tree_below(&root.path().join("notes")),
+                std::collections::BTreeMap::from([(
+                    "src.md".to_string(),
+                    Some(theirs.as_bytes().to_vec())
+                )]),
+                "at the publish point {at_publish}"
+            );
+        };
+        changed("theirs\n", true);
+        changed("theirs, longer\n", false);
+    }
+
+    /// A sparse note one byte over the bound a judged read reads, holding
+    /// nothing but zeros, is refused by its length before a byte is read and
+    /// is `Failed`, and so, on Unix, is a read-only note at the root holding
+    /// a moved link, which the stage refuses; each keeps its bytes.
+    #[test]
+    fn a_candidate_its_read_or_its_stage_refuses_is_failed_with_its_bytes_kept() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("old.md", b"# Old\n")]);
+        let big = root.path().join("big.md");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(RECOVERY_RECORD_LIMIT + 1)
+            .unwrap();
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let marks = |meta: std::fs::Metadata| (meta.len(), meta.modified().unwrap());
+        let before = marks(std::fs::metadata(&big).unwrap());
+
+        let sparse = workspace.rewrite_candidate(&plan, "big.md");
+        let refusal = format!(
+            "big.md holds {} bytes, over the {RECOVERY_RECORD_LIMIT} a judged look reads",
+            RECOVERY_RECORD_LIMIT + 1
+        );
+        assert!(
+            matches!(&sparse, RewriteStep::Failed(ChanError::Io(message)) if *message == refusal),
+            "{sparse:?}"
+        );
+        assert_eq!(marks(std::fs::metadata(&big).unwrap()), before);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let read_only = root.path().join("ro.md");
+            std::fs::write(&read_only, b"see [o](./old.md)\n").unwrap();
+            std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let step = workspace.rewrite_candidate(&plan, "ro.md");
+            assert!(
+                matches!(&step, RewriteStep::Failed(ChanError::Io(message))
+                    if message == "path is read-only: ro.md"),
+                "{step:?}"
+            );
+            assert_eq!(std::fs::read(&read_only).unwrap(), b"see [o](./old.md)\n");
+        }
+    }
+
+    /// On Unix, a note whose folder sync fails after its rename is
+    /// `Unconfirmed`, and holds the new text.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_whose_folder_sync_fails_after_its_rename_is_unconfirmed() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("notes/src.md", b"see [o](../old.md)\n"),
+            ],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let _fault =
+            crate::fs_ops::published_dir_sync_faults::fail_next(&root.path().join("notes"))
+                .unwrap();
+
+        let step = workspace.rewrite_candidate(&plan, "notes/src.md");
+        assert!(matches!(step, RewriteStep::Unconfirmed(_)), "{step:?}");
+        assert_eq!(
+            std::fs::read(root.path().join("notes/src.md")).unwrap(),
+            b"see [o](../new.md)\n"
+        );
+    }
+
+    /// On Unix, a note rewritten two folders down syncs its temporary just
+    /// before the rename that names it and its own folder just after, and no
+    /// directory above that folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_rewritten_two_folders_down_syncs_its_folder_and_nothing_above() {
+        use crate::fs_ops::durability_hooks::{self, Op};
+        use std::sync::Mutex;
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("a/b/src.md", b"see [o](../../old.md)\n"),
+            ],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let on = std::thread::current().id();
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let observing = durability_hooks::observe({
+            let ops = Arc::clone(&ops);
+            move |op| {
+                if std::thread::current().id() == on {
+                    ops.lock().unwrap().push(op.clone());
+                }
+                Ok(())
+            }
+        });
+
+        let step = workspace.rewrite_candidate(&plan, "a/b/src.md");
+        drop(observing);
+        assert!(matches!(step, RewriteStep::Rewritten(_)), "{step:?}");
+        let ops = ops.lock().unwrap().clone();
+        let node = |path: &Path| durability_hooks::node(path).unwrap();
+        let folder = root.path().join("a/b");
+        let at = ops
+            .iter()
+            .position(|op| matches!(op, Op::Publish { .. }))
+            .unwrap_or_else(|| panic!("no publication call among {ops:?}"));
+        assert_eq!(
+            ops[..at].last(),
+            Some(&Op::SyncFile(node(&folder.join("src.md")))),
+            "{ops:?}"
+        );
+        assert_eq!(
+            ops[at..].to_vec(),
+            vec![
+                Op::Publish {
+                    dir: node(&folder),
+                    leaf: "src.md".into()
+                },
+                Op::SyncDir(node(&folder)),
+            ]
+        );
+        for above in [root.path().join("a"), root.path().to_path_buf()] {
+            assert!(!ops.contains(&Op::SyncDir(node(&above))), "{ops:?}");
+        }
+    }
+
+    /// The steps in sequence (the plan, the rename, the record, the
+    /// candidates, each candidate) leave the names, bytes and rename log the
+    /// one-call rename leaves on a twin workspace, and rewrite the notes it
+    /// answers as rewritten, for the fixtures of its tests with their
+    /// destination folders made first in both twins. A recorded rename whose
+    /// candidates were never visited is finished by the next recorded
+    /// rename's pass for the notes that link to it, while a note it moved
+    /// keeps the relative link it had.
+    #[test]
+    fn the_steps_in_sequence_leave_what_the_one_call_rename_leaves() {
+        type Files = &'static [(&'static str, &'static [u8])];
+        type Renames = &'static [(&'static str, &'static str)];
+        let fixtures: &[(&str, &[&str], Files, Renames)] = &[
+            (
+                "an inbound markdown link",
+                &[],
+                &[
+                    ("src.md", b"see [target](./old.md) for context\n"),
+                    ("old.md", b"# Old\n"),
+                ],
+                &[("old.md", "new.md")],
+            ),
+            (
+                "an anchor",
+                &[],
+                &[
+                    ("src.md", b"see [target](./old.md#section-2) for context\n"),
+                    ("old.md", b"# Old\n\n## Section 2\n"),
+                ],
+                &[("old.md", "new.md")],
+            ),
+            (
+                "a wiki link",
+                &["archive"],
+                &[
+                    ("src.md", b"see [[old]] for context\n"),
+                    ("old.md", b"# Old\n"),
+                ],
+                &[("old.md", "archive/old.md")],
+            ),
+            (
+                "an image",
+                &["img"],
+                &[
+                    ("images/cat.png", b"\x89PNG\r\n\x1a\n"),
+                    ("src.md", b"![cat](images/cat.png) ok\n"),
+                ],
+                &[("images/cat.png", "img/cat.png")],
+            ),
+            (
+                "a folder with inbound links",
+                &[],
+                &[
+                    ("A/x.md", b"# X\n"),
+                    ("A/y.md", b"# Y\n"),
+                    ("src.md", b"links: [x](A/x.md) and [y](A/y.md) end\n"),
+                ],
+                &[("A", "B")],
+            ),
+            (
+                "a self-referential link in a moved folder",
+                &[],
+                &[
+                    ("A/x.md", b"see [sib](./sib.md)\n"),
+                    ("A/sib.md", b"# Sib\n"),
+                ],
+                &[("A", "B")],
+            ),
+            (
+                "a moved note's link out of its folder",
+                &["deep"],
+                &[
+                    ("A/x.md", b"see [s](../shared/note.md)\n"),
+                    ("shared/note.md", b"# Shared\n"),
+                ],
+                &[("A", "deep/B")],
+            ),
+            (
+                "a chain of renames of one file",
+                &[],
+                &[("src.md", b"see [a](./a.md) end\n"), ("a.md", b"# A\n")],
+                &[("a.md", "b.md"), ("b.md", "c.md")],
+            ),
+            (
+                "a source moved by an earlier rename",
+                &["archive"],
+                &[
+                    ("notes/beta.md", b"# Beta\n"),
+                    ("friends/alice.md", b"ref [beta](../notes/beta.md)\n"),
+                ],
+                &[
+                    ("friends/alice.md", "archive/alice-2.md"),
+                    ("notes/beta.md", "archive/beta.md"),
+                ],
+            ),
+        ];
+        for (name, folders, files, renames) in fixtures {
+            let (_cfg, root, workspace) = fixture();
+            let (_twin_cfg, twin_root, twin) = fixture();
+            for (root, workspace) in [(root.path(), &workspace), (twin_root.path(), &twin)] {
+                plant(root, folders, files);
+                workspace.reindex(None).unwrap();
+            }
+            for (from, to) in renames.iter() {
+                let (_, plan) = record_rename(&workspace, from, to);
+                let candidates = workspace
+                    .rewrite_candidates(&plan, &[], &never_cancelled)
+                    .unwrap();
+                assert!(candidates.complete, "{name}");
+                let mut rewritten = Vec::new();
+                for path in candidates.paths {
+                    match workspace.rewrite_candidate(&plan, &path) {
+                        RewriteStep::Rewritten(_) => rewritten.push(path),
+                        RewriteStep::Unchanged => {}
+                        other => panic!("{name}: {path}: {other:?}"),
+                    }
+                }
+                let outcome = twin.rename_with_link_rewrite(from, to).unwrap();
+                assert_eq!(rewritten, outcome.rewritten, "{name}: {from} -> {to}");
+                assert!(outcome.conflicts.is_empty(), "{name}: {outcome:?}");
+            }
+            assert_eq!(
+                tree_below(root.path()),
+                tree_below(twin_root.path()),
+                "{name}"
+            );
+            assert_eq!(
+                rename_log_maps(&workspace),
+                rename_log_maps(&twin),
+                "{name}"
+            );
+        }
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["deep"],
+            &[
+                ("a.md", b"see [s](shared.md)\n"),
+                ("src.md", b"see [a](./a.md) end\n"),
+                ("shared.md", b"# Shared\n"),
+                ("other.md", b"# Other\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        record_rename(&workspace, "a.md", "deep/a.md");
+        let (_, plan) = record_rename(&workspace, "other.md", "other-2.md");
+        let candidates = workspace
+            .rewrite_candidates(&plan, &[], &never_cancelled)
+            .unwrap();
+        assert_eq!(candidates.paths, ["other-2.md", "src.md"]);
+        let steps: Vec<RewriteStep> = candidates
+            .paths
+            .iter()
+            .map(|path| workspace.rewrite_candidate(&plan, path))
+            .collect();
+        assert!(
+            matches!(
+                steps.as_slice(),
+                [RewriteStep::Unchanged, RewriteStep::Rewritten(_)]
+            ),
+            "{steps:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("src.md")).unwrap(),
+            b"see [a](./deep/a.md) end\n"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("deep/a.md")).unwrap(),
+            b"see [s](shared.md)\n"
+        );
+    }
+
+    /// Several plans recorded in one call, a file and a folder planned first
+    /// and both renamed: every pair of both is in the rename log, in memory
+    /// and in its file; the candidates are the notes both moved; and the
+    /// rewrite resolves a moved note of each plan from its own old folder.
+    #[test]
+    fn plans_recorded_in_one_call_log_every_pair_and_rewrite_each_note_from_its_own_folder() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dest"],
+            &[
+                ("a.md", b"see [n](note.md)\n"),
+                ("note.md", b"# Note\n"),
+                ("src/x.md", b"see [n](../note.md)\n"),
+                ("src/sub/y.md", b"see [n](../../note.md)\n"),
+            ],
+        );
+        let file = workspace
+            .plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+            .unwrap();
+        let folder = workspace
+            .plan_rename("src", "dest/src", None, &never_cancelled)
+            .unwrap();
+        assert!(workspace.rename_planned(&file).unwrap());
+        assert!(workspace.rename_planned(&folder).unwrap());
+        let plan = workspace.record_renames(&[&file, &folder]);
+
+        let pairs: HashMap<String, String> = file
+            .renamed()
+            .iter()
+            .chain(folder.renamed())
+            .cloned()
+            .collect();
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+        assert_eq!(rename_log_maps(&workspace), (pairs.clone(), Some(pairs)));
+        let candidates = workspace
+            .rewrite_candidates(&plan, &[], &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            candidates,
+            RewriteCandidates {
+                paths: ["dest/a.md", "dest/src/sub/y.md", "dest/src/x.md"]
+                    .map(String::from)
+                    .to_vec(),
+                complete: true
+            }
+        );
+        for (path, text, rewritten) in [
+            ("dest/a.md", "see [n](note.md)\n", "see [n](../note.md)\n"),
+            (
+                "dest/src/x.md",
+                "see [n](../note.md)\n",
+                "see [n](../../note.md)\n",
+            ),
+            (
+                "dest/src/sub/y.md",
+                "see [n](../../note.md)\n",
+                "see [n](../../../note.md)\n",
+            ),
+        ] {
+            assert_eq!(
+                plan.rewrite(path, text).as_deref(),
+                Some(rewritten),
+                "{path}"
+            );
+        }
+    }
+
+    /// A note of exactly the text write budget, holding a link the rewrite
+    /// lengthens, is `Failed` with the budget's refusal, which the
+    /// publication's gates make before anything is published: its bytes are
+    /// kept and no temporary is left in its folder.
+    #[test]
+    fn a_candidate_whose_new_text_passes_its_write_budget_is_failed_untouched() {
+        let (_cfg, root, workspace) = fixture();
+        let head = "see [o](../old.md)\n\n";
+        let size = usize::try_from(TEXT_WRITE_LIMIT).unwrap();
+        let body = format!("{head}{}\n", "x".repeat(size - head.len() - 1));
+        assert_eq!(body.len(), size);
+        plant(
+            root.path(),
+            &[],
+            &[("old.md", b"# Old\n"), ("notes/big.md", body.as_bytes())],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "a-much-longer-name.md");
+
+        let step = workspace.rewrite_candidate(&plan, "notes/big.md");
+        assert!(
+            matches!(&step, RewriteStep::Failed(ChanError::WriteTooLarge { .. })),
+            "{step:?}"
+        );
+        assert!(
+            tree_below(&root.path().join("notes"))
+                == std::collections::BTreeMap::from([(
+                    "big.md".to_string(),
+                    Some(body.into_bytes())
+                )]),
+            "the note changed or a temporary is left beside it"
+        );
+    }
+
+    /// The candidates of a plan with more keys than one graph query holds
+    /// ask `cancelled` before each query: twice for a little over 500 keys,
+    /// and a yes at the second asking ends them as `Cancelled`; a graph that
+    /// cannot be read ends the asking at its first query, the answer not
+    /// complete.
+    #[test]
+    fn the_candidates_of_more_keys_than_one_query_holds_are_asked_in_batches() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# A\n")]);
+        workspace
+            .rename_log
+            .lock()
+            .unwrap()
+            .extend((0..251).map(|i| (format!("old-{i}.md"), format!("new-{i}.md"))));
+        // 252 `.md` pairs once this rename is recorded, each with its stem:
+        // 504 keys, two queries.
+        let (_, plan) = record_rename(&workspace, "a.md", "b.md");
+        let asked = std::cell::Cell::new(0);
+        let counting = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+
+        let candidates = workspace.rewrite_candidates(&plan, &[], &counting).unwrap();
+        assert_eq!((asked.get(), candidates.complete), (2, true));
+
+        asked.set(0);
+        let cancelled = workspace.rewrite_candidates(&plan, &[], &|| {
+            asked.set(asked.get() + 1);
+            asked.get() == 2
+        });
+        assert!(
+            matches!(cancelled, Err(ChanError::Cancelled)),
+            "{cancelled:?}"
+        );
+        assert_eq!(asked.get(), 2);
+
+        let graph = rusqlite::Connection::open(&workspace.paths.graph_db).unwrap();
+        graph.execute("DROP TABLE edges", []).unwrap();
+        drop(graph);
+        asked.set(0);
+        let unreadable = workspace.rewrite_candidates(&plan, &[], &counting).unwrap();
+        assert_eq!((asked.get(), unreadable.complete), (1, false));
+    }
+
+    /// On Unix, nothing is staged before the step knows it will write: a
+    /// read-only note (by its mode bits, whoever asks) with no link the
+    /// rename moved is `Unchanged`, and a read-only note whose bytes are not
+    /// UTF-8 is `NotUtf8`, where a stage would have refused each as
+    /// read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_candidate_with_nothing_to_write_is_answered_before_any_stage() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("plain.md", b"see [x](./other.md)\n"),
+                ("bad.md", b"see [o](./old.md) \xff\n"),
+            ],
+        );
+        for name in ["plain.md", "bad.md"] {
+            std::fs::set_permissions(
+                root.path().join(name),
+                std::fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+        }
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let tree = tree_below(root.path());
+
+        let plain = workspace.rewrite_candidate(&plan, "plain.md");
+        assert!(matches!(plain, RewriteStep::Unchanged), "{plain:?}");
+        let bad = workspace.rewrite_candidate(&plan, "bad.md");
+        assert!(matches!(bad, RewriteStep::NotUtf8), "{bad:?}");
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// The record when its log cannot be locked cleanly or written: after a
+    /// thread panicked while it held the rename log's mutex, a record does
+    /// not panic, and the log, read past the poison, holds its pair; with
+    /// `rename_log.json` made a folder, so that the persist fails, a record
+    /// answers its plan and the log in memory holds its pair.
+    #[test]
+    fn a_record_survives_a_poisoned_log_and_a_failed_persist() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let pair = HashMap::from([("a.md".to_string(), "b.md".to_string())]);
+
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# A\n")]);
+        let poisoner = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || {
+                let _held = workspace.rename_log.lock().unwrap();
+                panic!("a panic while the rename log is held");
+            }
+        });
+        assert!(poisoner.join().is_err());
+        assert!(workspace.rename_log.is_poisoned());
+        let recorded = catch_unwind(AssertUnwindSafe(|| {
+            record_rename(&workspace, "a.md", "b.md")
+        }));
+        assert!(recorded.is_ok(), "the record panicked on a poisoned log");
+        let log = workspace
+            .rename_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(log, pair);
+
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# A\n")]);
+        let log_file = workspace.paths.graph_dir.join(RENAME_LOG_FILE);
+        std::fs::create_dir_all(&log_file).unwrap();
+        let recorded = catch_unwind(AssertUnwindSafe(|| {
+            record_rename(&workspace, "a.md", "b.md")
+        }));
+        let Ok((_, plan)) = recorded else {
+            panic!("the record panicked on a failed persist")
+        };
+        assert!(log_file.is_dir());
+        assert_eq!(
+            plan.rewrite("src.md", "see [a](./a.md)\n").as_deref(),
+            Some("see [a](./b.md)\n")
+        );
+        assert_eq!(*workspace.rename_log.lock().unwrap(), pair);
     }
 
     #[test]
@@ -14783,6 +18042,93 @@ mod create_new_facade_tests {
             .unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine\n");
     }
+
+    /// A create that makes its own folders, through the facade: the look
+    /// names the missing folders, each is made and owned, a stage opens in
+    /// the deepest and is fed on another thread, synced ahead and
+    /// committed, in each form; a one-shot create lands beside it; the
+    /// owned folders are taken back deepest first, stopping at the first
+    /// one kept.
+    #[test]
+    fn a_create_that_makes_its_own_folders_runs_through_the_facade() {
+        const TEXT: AtomicWriteKind = AtomicWriteKind::Text;
+        let (_cfg, root, workspace) = workspace();
+        let folders = workspace.missing_folders("a/b/c.md").unwrap();
+        assert_eq!(
+            (folders.existing.as_str(), folders.missing.as_slice()),
+            ("", ["a".to_string(), "a/b".to_string()].as_slice())
+        );
+        let owned: Vec<OwnedFolder> = folders
+            .missing
+            .iter()
+            .map(|rel| match workspace.make_folder(rel) {
+                Ok(MadeFolder::Made(owned)) => owned,
+                other => panic!("{rel}: {other:?}"),
+            })
+            .collect();
+        assert!(matches!(
+            workspace.make_folder("a"),
+            Ok(MadeFolder::AlreadyADirectory)
+        ));
+
+        let open = workspace
+            .open_create_stage_in_existing("a/b/c.md", TEXT)
+            .unwrap();
+        let mut staged = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || workspace.feed_stage(open, |sink| sink.write_chunk(b"mine"))
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        workspace.sync_staged_create(&mut staged).unwrap();
+        workspace.commit_staged_create_new(staged).unwrap();
+        workspace.create_file_in_existing("a/b/d.md", "").unwrap();
+        assert!(matches!(
+            workspace.create_file_in_existing("x/d.md", ""),
+            Err(ChanError::NotFound(_))
+        ));
+        let judgment = workspace.judge_file("a/b/c.md").unwrap();
+        let open = workspace.open_stage_in_existing("a/b/c.md", TEXT).unwrap();
+        let mut staged = workspace
+            .feed_stage(open, |sink| sink.write_chunk(b"judged"))
+            .unwrap();
+        workspace
+            .sync_staged_judged(&mut staged, &judgment)
+            .unwrap();
+        workspace.commit_staged_judged(staged, judgment).unwrap();
+        let open = workspace.open_stage_in_existing("a/b/d.md", TEXT).unwrap();
+        let mut staged = workspace
+            .feed_stage(open, |sink| sink.write_chunk(b"replaced"))
+            .unwrap();
+        workspace.sync_staged_replace(&mut staged).unwrap();
+        workspace.commit_staged(staged).unwrap();
+        let read = |rel: &str| std::fs::read_to_string(root.path().join(rel)).unwrap();
+        assert_eq!(
+            (read("a/b/c.md"), read("a/b/d.md")),
+            ("judged".into(), "replaced".into())
+        );
+
+        let take_back = || {
+            let mut answers = Vec::new();
+            for folder in owned.iter().rev() {
+                let removed = workspace.remove_owned_folder(folder).is_removed();
+                answers.push((folder.path().to_string(), removed));
+                if !removed {
+                    break;
+                }
+            }
+            answers
+        };
+        assert_eq!(take_back(), [("a/b".to_string(), false)]);
+        std::fs::remove_file(root.path().join("a/b/c.md")).unwrap();
+        std::fs::remove_file(root.path().join("a/b/d.md")).unwrap();
+        assert_eq!(
+            take_back(),
+            [("a/b".to_string(), true), ("a".to_string(), true)]
+        );
+        assert!(std::fs::symlink_metadata(root.path().join("a")).is_err());
+    }
 }
 
 /// The conditional text write's reported create, and the fixtures the
@@ -14902,7 +18248,7 @@ mod reported_write_tests {
 
         /// The operations from the first publication call on, that call
         /// included.
-        fn after_publication(&self) -> Vec<Op> {
+        pub(super) fn after_publication(&self) -> Vec<Op> {
             from_publication(self.ops())
         }
     }
@@ -14915,7 +18261,7 @@ mod reported_write_tests {
         ops[at..].to_vec()
     }
 
-    fn published(dir: &Path, leaf: &str) -> Op {
+    pub(super) fn published(dir: &Path, leaf: &str) -> Op {
         Op::Publish {
             dir: node(dir),
             leaf: leaf.into(),
@@ -15366,6 +18712,573 @@ mod reported_write_tests {
     }
 }
 
+/// The plain text write and the create into an existing folder that report
+/// whether they published, where neither needs Unix.
+#[cfg(test)]
+mod reported_text_create_tests {
+    use super::reported_create_tests::{entries, workspace};
+    use super::*;
+
+    /// A create of content into an existing folder whose name another
+    /// program takes after every look and just before the publication call
+    /// is refused by that call as a taken name with nothing exposed, on the
+    /// no-replace rename and, where there is one, on the hard link, and the
+    /// other program's file is kept.
+    #[test]
+    fn a_reported_create_in_an_existing_folder_refused_as_taken_published_nothing() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        let arms: &[Arm] = if cfg!(unix) {
+            &[Arm::Native, Arm::Link]
+        } else {
+            &[Arm::Native]
+        };
+        for &arm in arms {
+            let (_cfg, root, workspace) = workspace();
+            let dir = root.path().join("dir");
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("a.md");
+            let _forced = hooks::force(arm);
+            let took = Arc::new(AtomicBool::new(false));
+            hooks::at(Point::Publish, {
+                let (file, took) = (file.clone(), Arc::clone(&took));
+                move || {
+                    std::fs::write(&file, "theirs")?;
+                    took.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            let linked = Arc::new(AtomicBool::new(false));
+            if arm == Arm::Link {
+                let linked = Arc::clone(&linked);
+                hooks::at(Point::Link, move || {
+                    linked.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+            }
+            let failed = workspace
+                .create_file_in_existing_reported("dir/a.md", "mine")
+                .unwrap_err();
+            assert!(
+                took.load(Ordering::SeqCst),
+                "{arm:?}: the other file was not put"
+            );
+            assert_eq!(
+                linked.load(Ordering::SeqCst),
+                arm == Arm::Link,
+                "{arm:?}: the link arm ran or did not"
+            );
+            assert_eq!(
+                (
+                    format!("{:?}", failed.error),
+                    failed.published,
+                    std::fs::read_to_string(&file).unwrap(),
+                    entries(&dir),
+                ),
+                (
+                    "PathAlreadyExists(\"dir/a.md\")".to_string(),
+                    Published::No,
+                    "theirs".to_string(),
+                    vec!["a.md".to_string()]
+                ),
+                "{arm:?}"
+            );
+        }
+    }
+
+    /// An empty create into an existing folder whose name is taken before
+    /// its look, or at its publish step just before its exclusive create,
+    /// is refused as a taken name with nothing exposed, and the other
+    /// program's files are kept.
+    #[test]
+    fn a_reported_empty_create_in_an_existing_folder_refused_as_taken_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        let dir = root.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("early.md"), "theirs").unwrap();
+        let took = Arc::new(AtomicBool::new(false));
+        let _hook = crate::judged_publish_hooks::set(&workspace.root().join("dir/late.md"), {
+            let (late, took) = (dir.join("late.md"), Arc::clone(&took));
+            move || {
+                std::fs::write(late, "theirs").expect("put the other file");
+                took.store(true, Ordering::SeqCst);
+            }
+        });
+        let answers: Vec<(String, Published)> = ["dir/early.md", "dir/late.md"]
+            .into_iter()
+            .map(|rel| {
+                let failed = workspace
+                    .create_file_in_existing_reported(rel, "")
+                    .unwrap_err();
+                (format!("{:?}", failed.error), failed.published)
+            })
+            .collect();
+        assert!(took.load(Ordering::SeqCst), "the late file was not put");
+        assert_eq!(
+            answers,
+            [
+                (
+                    "PathAlreadyExists(\"dir/early.md\")".to_string(),
+                    Published::No
+                ),
+                (
+                    "PathAlreadyExists(\"dir/late.md\")".to_string(),
+                    Published::No
+                ),
+            ]
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(dir.join("early.md")).unwrap(),
+                std::fs::read_to_string(dir.join("late.md")).unwrap(),
+                entries(&dir),
+            ),
+            (
+                "theirs".to_string(),
+                "theirs".to_string(),
+                vec!["early.md".to_string(), "late.md".to_string()]
+            )
+        );
+    }
+
+    /// A create into a missing folder, empty or with content, is not found,
+    /// naming the folder, and published nothing.
+    #[test]
+    fn a_reported_create_in_a_missing_folder_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        let answers: Vec<(&str, String, Published)> = ["", "mine"]
+            .into_iter()
+            .map(|content| {
+                let failed = workspace
+                    .create_file_in_existing_reported("gone/sub/a.md", content)
+                    .unwrap_err();
+                (content, format!("{:?}", failed.error), failed.published)
+            })
+            .collect();
+        let missing = "NotFound(\"not found: gone/sub\")".to_string();
+        assert_eq!(
+            answers,
+            [
+                ("", missing.clone(), Published::No),
+                ("mine", missing, Published::No),
+            ]
+        );
+        assert_eq!(entries(root.path()), Vec::<String>::new());
+    }
+}
+
+/// The plain text write and the create into an existing folder that report
+/// whether they published, read at the durability seam and with the root
+/// moved under them.
+#[cfg(all(test, unix))]
+mod reported_text_write_tests {
+    use super::reported_create_tests::{entries, workspace};
+    use super::reported_write_tests::{node, published, watch};
+    use super::*;
+    use crate::fs_ops::durability_hooks::Op;
+    use crate::fs_ops::published_dir_sync_faults;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    /// Another program renames the workspace's root `root` to `moved` and,
+    /// with `replace`, makes a new directory at its path.
+    fn move_root(root: &Path, moved: &Path, replace: bool) -> std::io::Result<()> {
+        std::fs::rename(root, moved)?;
+        if replace {
+            std::fs::create_dir(root)?;
+        }
+        Ok(())
+    }
+
+    /// The names directly under `dir`, or `None` where nothing is at `dir`.
+    fn names_at(dir: &Path) -> Option<Vec<String>> {
+        dir.exists().then(|| entries(dir))
+    }
+
+    /// Whether this process ignores permission bits, as root does.
+    fn is_root() -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// Whether `error` is the loss of the root at `root`.
+    fn root_missing(error: &ChanError, root: &Path) -> bool {
+        matches!(error, ChanError::WorkspaceRootMissing(path) if path == root)
+    }
+
+    /// A plain text write whose folder sync fails after its rename may have
+    /// published, and did: the name holds the new text.
+    #[test]
+    fn a_reported_text_write_failing_at_the_sync_after_its_rename_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "before").unwrap();
+        let _fault = published_dir_sync_faults::fail_next(root.path()).unwrap();
+        let failed = workspace.write_text_reported("a.md", "after").unwrap_err();
+        assert!(
+            matches!(
+                &failed.error,
+                ChanError::Io(message) if message.contains("injected directory sync failure")
+            ),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(root.path().join("a.md")).unwrap()
+            ),
+            (Published::Unknown, "after".to_string())
+        );
+    }
+
+    /// A plain text write that fails at its temporary, by an injected
+    /// failure of the temporary's sync or by a body over the text budget,
+    /// published nothing: the file is as it was and no publication call was
+    /// made.
+    #[test]
+    fn a_reported_text_write_failing_at_its_temporary_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "before").unwrap();
+        let seen = watch(|op| match op {
+            Op::SyncFile(_) => Err(std::io::Error::other("injected temporary sync failure")),
+            _ => Ok(()),
+        });
+        let failed = workspace.write_text_reported("a.md", "after").unwrap_err();
+        let ops = seen.ops();
+        drop(seen);
+        assert!(
+            matches!(
+                &failed.error,
+                ChanError::Io(message) if message.contains("injected temporary sync failure")
+            ),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(failed.published, Published::No);
+        assert!(
+            matches!(ops.first(), Some(Op::SyncFile(_))),
+            "the injected failure did not fire: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::Publish { .. })),
+            "{ops:?}"
+        );
+
+        let too_long = "x".repeat(TEXT_WRITE_LIMIT as usize + 1);
+        let failed = workspace
+            .write_text_reported("new.md", &too_long)
+            .unwrap_err();
+        assert!(
+            matches!(failed.error, ChanError::WriteTooLarge { .. }),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(failed.published, Published::No);
+        assert_eq!(
+            (
+                std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+                entries(root.path()),
+            ),
+            ("before".to_string(), vec!["a.md".to_string()])
+        );
+    }
+
+    /// A plain text write whose root another program replaces once the
+    /// file took its name, at the sync of its folder, answers the root's
+    /// loss and may have published: the moved root holds the new text and
+    /// the new directory at the root's path holds nothing.
+    #[test]
+    fn a_reported_text_write_whose_root_is_replaced_after_its_rename_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        let root_path = workspace.root().to_path_buf();
+        workspace.write_text("a.md", "before").unwrap();
+        let aside = tempfile::TempDir::new().unwrap();
+        let moved = aside.path().join("moved");
+        let (folder, publication) = (node(&root_path), published(&root_path, "a.md"));
+        let swapped = Arc::new(AtomicBool::new(false));
+        let seen = watch({
+            let (root, moved) = (root_path.clone(), moved.clone());
+            let swapped = Arc::clone(&swapped);
+            move |op| {
+                if *op == Op::SyncDir(folder) && !swapped.swap(true, Ordering::SeqCst) {
+                    move_root(&root, &moved, true)?;
+                }
+                Ok(())
+            }
+        });
+        let failed = workspace.write_text_reported("a.md", "after").unwrap_err();
+        let ops = seen.after_publication();
+        drop(seen);
+        assert!(swapped.load(Ordering::SeqCst), "the root was not replaced");
+        assert!(
+            root_missing(&failed.error, &root_path),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                ops,
+                std::fs::read_to_string(moved.join("a.md")).unwrap(),
+                entries(root.path()),
+            ),
+            (
+                Published::Unknown,
+                vec![publication, Op::SyncDir(folder)],
+                "after".to_string(),
+                Vec::<String>::new()
+            )
+        );
+    }
+
+    /// A create of content into an existing folder whose folder sync fails
+    /// after its rename may have published, and did: the name holds the
+    /// file.
+    #[test]
+    fn a_reported_create_in_an_existing_folder_failing_at_the_sync_after_its_rename_may_have_published(
+    ) {
+        let (_cfg, root, workspace) = workspace();
+        let dir = root.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let _fault = published_dir_sync_faults::fail_next(&dir).unwrap();
+        let failed = workspace
+            .create_file_in_existing_reported("dir/a.md", "mine")
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failed.error,
+                ChanError::Io(message) if message.contains("injected directory sync failure")
+            ),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(dir.join("a.md")).unwrap()
+            ),
+            (Published::Unknown, "mine".to_string())
+        );
+    }
+
+    /// A create of content into an existing folder whose root another
+    /// program moves away once the file took its name, at the sync of its
+    /// folder, answers the root's loss and may have published: the moved
+    /// root holds the file.
+    #[test]
+    fn a_reported_create_in_an_existing_folder_whose_root_moves_after_its_rename_may_have_published(
+    ) {
+        let (_cfg, _root, workspace) = workspace();
+        let root_path = workspace.root().to_path_buf();
+        let dir = root_path.join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let aside = tempfile::TempDir::new().unwrap();
+        let moved = aside.path().join("moved");
+        let (folder, publication) = (node(&dir), published(&dir, "a.md"));
+        let swapped = Arc::new(AtomicBool::new(false));
+        let seen = watch({
+            let (root, moved) = (root_path.clone(), moved.clone());
+            let swapped = Arc::clone(&swapped);
+            move |op| {
+                if *op == Op::SyncDir(folder) && !swapped.swap(true, Ordering::SeqCst) {
+                    move_root(&root, &moved, false)?;
+                }
+                Ok(())
+            }
+        });
+        let failed = workspace
+            .create_file_in_existing_reported("dir/a.md", "mine")
+            .unwrap_err();
+        let ops = seen.after_publication();
+        drop(seen);
+        assert!(swapped.load(Ordering::SeqCst), "the root was not moved");
+        assert!(
+            root_missing(&failed.error, &root_path),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                ops,
+                std::fs::read_to_string(moved.join("dir/a.md")).unwrap(),
+                names_at(&root_path),
+            ),
+            (
+                Published::Unknown,
+                vec![publication, Op::SyncDir(folder)],
+                "mine".to_string(),
+                None
+            )
+        );
+    }
+
+    /// An empty create into an existing folder whose root another program
+    /// moves away just after the exclusive create made the file answers the
+    /// root's loss and may have published: the moved root holds the empty
+    /// file.
+    #[test]
+    fn a_reported_empty_create_in_an_existing_folder_whose_root_moves_after_its_claim_may_have_published(
+    ) {
+        let (_cfg, _root, workspace) = workspace();
+        let root_path = workspace.root().to_path_buf();
+        std::fs::create_dir(root_path.join("dir")).unwrap();
+        let aside = tempfile::TempDir::new().unwrap();
+        let moved = aside.path().join("moved");
+        let swapped = Arc::new(AtomicBool::new(false));
+        let _hook = empty_create_hooks::after_claim(&root_path.join("dir/a.md"), {
+            let (root, moved) = (root_path.clone(), moved.clone());
+            let swapped = Arc::clone(&swapped);
+            move || {
+                move_root(&root, &moved, false).expect("move the root away");
+                swapped.store(true, Ordering::SeqCst);
+            }
+        });
+        let failed = workspace
+            .create_file_in_existing_reported("dir/a.md", "")
+            .unwrap_err();
+        assert!(swapped.load(Ordering::SeqCst), "the root was not moved");
+        assert!(
+            root_missing(&failed.error, &root_path),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(moved.join("dir/a.md")).unwrap(),
+                names_at(&root_path),
+            ),
+            (Published::Unknown, String::new(), None)
+        );
+    }
+
+    /// An empty create into an existing folder this process cannot write in
+    /// is refused by its exclusive create, the claim of the name itself, so
+    /// it may have published: the answer is the refused create's error, and
+    /// here the folder holds nothing.
+    #[test]
+    fn a_reported_empty_create_refused_by_its_exclusive_create_may_have_published() {
+        if is_root() {
+            eprintln!("SKIPPED: the effective uid is 0, which writes in a read-only folder");
+            return;
+        }
+        let (_cfg, root, workspace) = workspace();
+        let dir = root.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = super::look_tests::ModeGuard(dir.clone(), 0o755);
+        let failed = workspace
+            .create_file_in_existing_reported("dir/a.md", "")
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failed.error,
+                ChanError::Io(message) if message.contains("Permission denied")
+            ),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (failed.published, entries(&dir)),
+            (Published::Unknown, Vec::<String>::new())
+        );
+    }
+
+    /// A create into an existing folder, empty or with content, whose root
+    /// another program moves away at the publish step, or replaces with a
+    /// new directory at its path, answers the root's loss and published
+    /// nothing: neither the moved root nor the new directory holds anything
+    /// of it.
+    #[test]
+    fn a_reported_create_in_an_existing_folder_whose_root_moves_at_its_publish_step_published_nothing(
+    ) {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        let mut errors = Vec::new();
+        for content in ["", "mine"] {
+            for replace in [false, true] {
+                let (_cfg, _root, workspace) = workspace();
+                let root_path: PathBuf = workspace.root().to_path_buf();
+                std::fs::create_dir(root_path.join("dir")).unwrap();
+                let aside = tempfile::TempDir::new().unwrap();
+                let moved = aside.path().join("moved");
+                let swapped = Arc::new(AtomicBool::new(false));
+                let _hook = crate::judged_publish_hooks::set(&root_path.join("dir/a.md"), {
+                    let (root, moved) = (root_path.clone(), moved.clone());
+                    let swapped = Arc::clone(&swapped);
+                    move || {
+                        move_root(&root, &moved, replace).expect("move the root");
+                        swapped.store(true, Ordering::SeqCst);
+                    }
+                });
+                let failed = workspace
+                    .create_file_in_existing_reported("dir/a.md", content)
+                    .unwrap_err();
+                answers.push((
+                    content,
+                    replace,
+                    swapped.load(Ordering::SeqCst),
+                    root_missing(&failed.error, &root_path),
+                    failed.published,
+                    entries(&moved.join("dir")),
+                    names_at(&root_path),
+                ));
+                errors.push(format!("{:?}", failed.error));
+                expected.push((
+                    content,
+                    replace,
+                    true,
+                    true,
+                    Published::No,
+                    Vec::<String>::new(),
+                    replace.then(Vec::<String>::new),
+                ));
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "(the content, a new directory put at the root's path, the step ran, the root's loss \
+             answered, the status, the moved folder, the root's path) {errors:?}"
+        );
+    }
+
+    /// The plain text write and the create of content into an existing
+    /// folder each sync, after the publication call, the file's folder
+    /// alone.
+    #[test]
+    fn a_reported_text_write_and_create_sync_their_folder_alone() {
+        let (_cfg, root, workspace) = workspace();
+        let b = root.path().join("a/b");
+        std::fs::create_dir_all(&b).unwrap();
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_reported("a/b/c.md", "written")
+            .unwrap();
+        let written = seen.after_publication();
+        drop(seen);
+        let seen = watch(|_| Ok(()));
+        workspace
+            .create_file_in_existing_reported("a/b/d.md", "created")
+            .unwrap();
+        let created = seen.after_publication();
+        drop(seen);
+        assert_eq!(
+            (written, created),
+            (
+                vec![published(&b, "c.md"), Op::SyncDir(node(&b))],
+                vec![published(&b, "d.md"), Op::SyncDir(node(&b))]
+            )
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(b.join("c.md")).unwrap(),
+                std::fs::read_to_string(b.join("d.md")).unwrap()
+            ),
+            ("written".to_string(), "created".to_string())
+        );
+    }
+}
+
 /// The look and its sync of what it read. The look's reads run on every
 /// platform; what needs Unix (file modes, links, FIFOs, an errno, and the
 /// sync, read at the durability seam) runs there alone.
@@ -15386,7 +19299,7 @@ mod look_tests {
 
     /// Puts a directory's mode back when it drops.
     #[cfg(unix)]
-    struct ModeGuard(PathBuf, u32);
+    pub(super) struct ModeGuard(pub(super) PathBuf, pub(super) u32);
 
     #[cfg(unix)]
     impl Drop for ModeGuard {

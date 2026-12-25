@@ -61,9 +61,155 @@ impl FileId {
         self.node == other.node && self.len == other.len && self.modified == other.modified
     }
 
-    #[cfg_attr(not(unix), allow(dead_code, reason = "the copy arm is Unix-only"))]
     pub(crate) fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// The file's length as the look read it.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the file's modification time is earlier than `time`. A time
+    /// the platform's look cannot place is never earlier.
+    pub(crate) fn modified_before(&self, time: std::time::SystemTime) -> bool {
+        self.modified_time().is_some_and(|modified| modified < time)
+    }
+
+    /// The modification time as a point in time, where the look gives one.
+    fn modified_time(&self) -> Option<std::time::SystemTime> {
+        use std::time::{Duration, UNIX_EPOCH};
+        let since_epoch = self.modified_nanos()?;
+        let nanos = Duration::from_nanos(u64::try_from(since_epoch.unsigned_abs()).ok()?);
+        if since_epoch >= 0 {
+            UNIX_EPOCH.checked_add(nanos)
+        } else {
+            UNIX_EPOCH.checked_sub(nanos)
+        }
+    }
+
+    /// The modification time in nanoseconds from the Unix epoch.
+    fn modified_nanos(&self) -> Option<i128> {
+        #[cfg(unix)]
+        {
+            Some(i128::from(self.modified.0) * 1_000_000_000 + i128::from(self.modified.1))
+        }
+        // `FILETIME` counts 100 ns ticks from 1601-01-01, 11 644 473 600 s
+        // before the Unix epoch.
+        #[cfg(windows)]
+        {
+            Some((i128::from(self.modified.0) - 116_444_736_000_000_000) * 100)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+}
+
+impl NodeId {
+    /// Whether `other` lives on the same device (Unix) or volume (Windows)
+    /// as this entry. Necessary for a rename between the two and not
+    /// sufficient: two mounts of one filesystem share a device, and a rename
+    /// from one to the other is still refused as crossing devices, which only
+    /// a rename itself finds out.
+    pub(crate) fn same_device(&self, other: &NodeId) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev
+        }
+        #[cfg(windows)]
+        {
+            self.volume == other.volume
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
+    }
+}
+
+/// A [`NodeId`] as a record on disk keeps it: device and inode on Unix,
+/// volume serial number and file index on Windows. It names an entry only
+/// on the machine, and the filesystem, that wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NodeStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume: u32,
+    #[cfg(windows)]
+    index: u64,
+}
+
+/// A [`FileId`] as a record on disk keeps it: the [`NodeStamp`] of the file,
+/// its length, and its modification and change times as the pairs the look
+/// read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileStamp {
+    #[serde(flatten)]
+    node: NodeStamp,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<NodeId> for NodeStamp {
+    fn from(node: NodeId) -> Self {
+        #[cfg(not(any(unix, windows)))]
+        let _ = node;
+        Self {
+            #[cfg(unix)]
+            dev: node.dev,
+            #[cfg(unix)]
+            ino: node.ino,
+            #[cfg(windows)]
+            volume: node.volume,
+            #[cfg(windows)]
+            index: node.index,
+        }
+    }
+}
+
+impl From<NodeStamp> for NodeId {
+    fn from(stamp: NodeStamp) -> Self {
+        #[cfg(not(any(unix, windows)))]
+        let _ = stamp;
+        Self {
+            #[cfg(unix)]
+            dev: stamp.dev,
+            #[cfg(unix)]
+            ino: stamp.ino,
+            #[cfg(windows)]
+            volume: stamp.volume,
+            #[cfg(windows)]
+            index: stamp.index,
+        }
+    }
+}
+
+impl From<FileId> for FileStamp {
+    fn from(file: FileId) -> Self {
+        Self {
+            node: file.node.into(),
+            len: file.len,
+            modified: file.modified,
+            changed: file.changed,
+        }
+    }
+}
+
+impl From<FileStamp> for FileId {
+    fn from(stamp: FileStamp) -> Self {
+        Self {
+            node: stamp.node.into(),
+            len: stamp.len,
+            modified: stamp.modified,
+            changed: stamp.changed,
+        }
     }
 }
 
@@ -291,6 +437,25 @@ pub(crate) fn file_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<FileId>> 
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (parent, leaf);
+        Err(unsupported())
+    }
+}
+
+/// The regular file the open handle `file` is, with its marks, read from the
+/// handle itself (`fstat` on Unix): the file the handle reads whatever holds
+/// its name now. `Ok(None)` is a handle of anything else.
+pub(crate) fn file_of_handle(file: &std::fs::File) -> io::Result<Option<FileId>> {
+    #[cfg(unix)]
+    {
+        Ok(FileId::from_std_metadata(&file.metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        windows::file_of(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
         Err(unsupported())
     }
 }

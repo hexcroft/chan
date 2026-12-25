@@ -2,11 +2,14 @@
 //!
 //! Checking that a destination is free and then calling rename(2) loses to a
 //! writer that creates the destination in between, because rename replaces an
-//! existing file or empty directory. Every arm here but one ends in a call
+//! existing file or empty directory. Every arm here but two ends in a call
 //! the OS itself refuses when the destination exists, so a lost race surfaces
-//! as `ErrorKind::AlreadyExists` and the other writer's entry is kept. The one
-//! is the fallback's directory move, a check and a plain rename under a lock,
-//! with the limits described below.
+//! as `ErrorKind::AlreadyExists` and the other writer's entry is kept. The two
+//! are the fallback's directory move, a check and a plain rename under a
+//! lock, with the limits described below, and the fallback of
+//! [`move_owned`], the same check and rename for a destination no other
+//! writer makes, which [`move_to_visible`] also takes for an entry the
+//! filesystem has no hard link to refuse by.
 //!
 //! Two jobs are kept apart, because what is safe for one loses data in the
 //! other:
@@ -20,7 +23,9 @@
 //!
 //! [`publish_inode`] is the narrow third: an entry held under a private name
 //! that programs may still have open, so it keeps its inode and is never
-//! copied.
+//! copied. [`move_to_visible`] is its counterpart for a name the caller owns
+//! and records: the entry is linked to its visible name before it loses the
+//! owned one, so it is never under a name nothing records.
 //!
 //! # The native arm
 //!
@@ -73,6 +78,11 @@
 //!   swaps for a symlink to a directory may be followed on a platform that
 //!   resolves `name/` through the link. The lock spans every root because a
 //!   `Workspace` and a `MiniWorkspace` can cover the same directory.
+//! - Moving into a name only the caller owns ([`move_owned`]), a file or a
+//!   directory: the same check and plain rename under the same lock. No
+//!   other writer makes such a name, and nothing is taken to a private name
+//!   on the way, so a crash leaves the entry at one of the two names the
+//!   caller recorded.
 //!
 //! # Case-only renames
 //!
@@ -89,7 +99,7 @@ use std::path::{Path, PathBuf};
 use cap_std::fs::Dir;
 
 use crate::file_identity;
-use crate::file_identity::NodeId;
+use crate::file_identity::{FileId, NodeId};
 
 /// Run the test hook registered at a point of an operation, if any. Expands
 /// to `Ok(())` outside tests.
@@ -110,7 +120,7 @@ macro_rules! hook {
 mod fallback;
 mod install;
 
-pub(crate) use install::Placed;
+pub(crate) use install::{scan, Manifest, Placed};
 
 /// An entry this process made under a reserved name no other writer knows: a
 /// temporary file from an exclusive create, or a stage directory from an
@@ -122,6 +132,10 @@ pub(crate) struct PrivateStage<'a> {
     /// The file the stage's maker holds, when it still had the handle: a
     /// stage name that is no longer that file is refused.
     made: Option<NodeId>,
+    /// The file as its maker last read it, every mark included, when the
+    /// maker sealed the stage ahead of its publication: a stage file changed
+    /// in any mark since is refused.
+    sealed: Option<FileId>,
     known_file: bool,
 }
 
@@ -131,6 +145,7 @@ impl<'a> PrivateStage<'a> {
         Self {
             rel,
             made: None,
+            sealed: None,
             known_file: false,
         }
     }
@@ -141,8 +156,19 @@ impl<'a> PrivateStage<'a> {
         Ok(Self {
             rel,
             made: Some(file_identity::node_of(file)?),
+            sealed: None,
             known_file: true,
         })
+    }
+
+    /// The stage file at `rel` that its maker sealed as `file`.
+    fn sealed_as(rel: &'a Path, file: FileId) -> Self {
+        Self {
+            rel,
+            made: Some(file.node()),
+            sealed: Some(file),
+            known_file: true,
+        }
     }
 }
 
@@ -174,6 +200,8 @@ enum FileArms {
     All,
     /// The native call and the hard link, which show the whole file at once.
     Whole,
+    /// The native call alone: one rename, or nothing.
+    Native,
 }
 
 /// [`publish`], answering what it exposed so that a caller publishing several
@@ -255,7 +283,9 @@ fn publish_file(
     };
     let staged =
         file_identity::file_at(ends.from_dir, ends.from_leaf)?.ok_or_else(not_the_stage)?;
-    if stage.made.is_some_and(|made| made != staged.node()) {
+    if stage.made.is_some_and(|made| made != staged.node())
+        || stage.sealed.is_some_and(|sealed| sealed != staged)
+    {
         return Err(not_the_stage());
     }
     hook!(Publish)?;
@@ -264,6 +294,9 @@ fn publish_file(
     match native_arm(ends) {
         Native::Done(result) => result?,
         Native::Unsupported => {
+            if arms == FileArms::Native {
+                return Err(no_native_arm(ends.to_leaf));
+            }
             #[cfg(unix)]
             {
                 if arms == FileArms::Whole {
@@ -330,6 +363,110 @@ fn publish_dir(
     }
 }
 
+/// A private stage as its maker read it once, ahead of its publication: a
+/// file with every mark it had, or a directory with everything below it
+/// ([`scan`]). A publication from a seal reads the stage no further than its
+/// own top, so a directory published by the native call costs the same
+/// whatever it holds, and what it placed is still checked entry by entry
+/// against the seal when its receipt is settled.
+#[derive(Debug)]
+pub(crate) enum Seal {
+    File(FileId),
+    Dir(Manifest),
+}
+
+/// Seal the private stage `leaf` of `parent`, a regular file or a directory
+/// of regular files and directories.
+pub(crate) fn seal(parent: &Dir, leaf: &OsStr) -> io::Result<Seal> {
+    match file_identity::file_at(parent, leaf)? {
+        Some(file) => Ok(Seal::File(file)),
+        None => install::scan(parent, leaf).map(Seal::Dir),
+    }
+}
+
+/// What [`publish_sealed`] did.
+#[derive(Debug)]
+pub(crate) enum SealedPublication {
+    /// The stage has its name, and this is what was exposed.
+    Placed(Placed),
+    /// The platform or the filesystem has no no-replace rename, and the
+    /// publication was asked for nothing else: nothing was made at the
+    /// destination, the stage is as it was, and its seal comes back.
+    NoNativeArm(Seal),
+}
+
+/// [`publish_tracked_into`] for a stage sealed ahead of the publication:
+/// `stage` is relative to `stage_dir`, `to` and the receipt to `to_base`,
+/// and `seal` is what [`seal`] read of the stage. A sealed file that changed
+/// in any mark since is refused before anything is exposed. With
+/// `native_only` the publication is the native call or nothing
+/// ([`SealedPublication::NoNativeArm`]), so it never grows with the stage;
+/// without it a missing native call takes the fallback, as
+/// [`publish_tracked_into`] does. On an error the seal is gone with it: a
+/// stage whose publication failed may have lost entries and is only good for
+/// its owner to remove.
+pub(crate) fn publish_sealed(
+    stage_dir: &Dir,
+    stage: &Path,
+    seal: Seal,
+    to_base: &Dir,
+    to: &Path,
+    native_only: bool,
+) -> io::Result<SealedPublication> {
+    let (from_parent, from_leaf) = split(stage_dir, stage)?;
+    let (to_parent, to_leaf) = split(to_base, to)?;
+    let ends = Ends {
+        from_dir: from_parent.as_ref().unwrap_or(stage_dir),
+        from_leaf,
+        to_dir: to_parent.as_ref().unwrap_or(to_base),
+        to_leaf,
+    };
+    match seal {
+        Seal::File(file) => {
+            let arms = if native_only {
+                FileArms::Native
+            } else {
+                FileArms::All
+            };
+            match publish_file(&ends, &PrivateStage::sealed_as(stage, file), to, true, arms) {
+                Ok(placed) => Ok(SealedPublication::Placed(placed)),
+                Err(error) if has_no_native_arm(&error) => {
+                    Ok(SealedPublication::NoNativeArm(Seal::File(file)))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Seal::Dir(manifest) => {
+            hook!(Publish)?;
+            match native_arm(&ends) {
+                Native::Done(result) => {
+                    result?;
+                    Ok(SealedPublication::Placed(manifest.placed_whole(
+                        ends.to_dir,
+                        ends.to_leaf,
+                        to,
+                    )))
+                }
+                Native::Unsupported if native_only => {
+                    Ok(SealedPublication::NoNativeArm(Seal::Dir(manifest)))
+                }
+                Native::Unsupported => {
+                    #[cfg(unix)]
+                    {
+                        install::install(stage_dir, &ends, stage, &manifest, to_base, to)
+                            .map(SealedPublication::Placed)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = manifest;
+                        Err(no_arm())
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Give the entry under the private name `hidden` the name `to`, keeping its
 /// inode: the native arm, or a link and an unlink. It is never copied, since
 /// a program holding the entry open keeps writing that inode. A taken `to` is
@@ -381,6 +518,26 @@ pub(crate) enum Refusal {
     Special,
 }
 
+impl Refusal {
+    /// The refusal as one `io::Error`: the error itself, else
+    /// `ErrorKind::Unsupported` for a filesystem with neither arm, or
+    /// `ErrorKind::InvalidInput` for a source that is not a regular file or a
+    /// directory.
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::Io(error) => error,
+            Self::Unsupported => io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this filesystem has neither a no-replace rename nor hard links",
+            ),
+            Self::Special => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the source is not a regular file or a directory",
+            ),
+        }
+    }
+}
+
 /// A move that did not complete.
 #[derive(Debug)]
 pub(crate) struct MoveError {
@@ -405,12 +562,28 @@ impl MoveError {
 /// `to` that exists. The entry itself is moved: a file another program has
 /// open keeps being that program's file under the new name.
 pub(crate) fn move_entry(dir: &Dir, from: &Path, to: &Path) -> Result<(), MoveError> {
-    let (from_parent, from_leaf) = split(dir, from).map_err(MoveError::untouched)?;
-    let (to_parent, to_leaf) = split(dir, to).map_err(MoveError::untouched)?;
+    move_between(dir, from, dir, to)
+}
+
+/// [`move_entry`] between two directory handles: the live entry `from`,
+/// relative to `from_dir`, renamed to `to`, relative to `to_dir`, refusing a
+/// `to` that exists, by the same arms. Both handles must be on one
+/// filesystem: otherwise the native call, and the fallback's link probe for
+/// a file or its rename for a directory, answer `ErrorKind::CrossesDevices`
+/// with the source untouched. A file the fallback left under a private name
+/// is named in [`MoveError::detached`] relative to `from_dir`.
+pub(crate) fn move_between(
+    from_dir: &Dir,
+    from: &Path,
+    to_dir: &Dir,
+    to: &Path,
+) -> Result<(), MoveError> {
+    let (from_parent, from_leaf) = split(from_dir, from).map_err(MoveError::untouched)?;
+    let (to_parent, to_leaf) = split(to_dir, to).map_err(MoveError::untouched)?;
     let ends = Ends {
-        from_dir: from_parent.as_ref().unwrap_or(dir),
+        from_dir: from_parent.as_ref().unwrap_or(from_dir),
         from_leaf,
-        to_dir: to_parent.as_ref().unwrap_or(dir),
+        to_dir: to_parent.as_ref().unwrap_or(to_dir),
         to_leaf,
     };
     match native_arm(&ends) {
@@ -423,6 +596,97 @@ pub(crate) fn move_entry(dir: &Dir, from: &Path, to: &Path) -> Result<(), MoveEr
             #[cfg(not(unix))]
             {
                 Err(MoveError::untouched(no_arm()))
+            }
+        }
+    }
+}
+
+/// Rename the entry `from`, relative to `from_dir`, to `to`, relative to
+/// `to_dir`, where `to` is a name only the caller owns: one no other writer
+/// knows or makes, as a trash entry's `payload` or `probe` or a removal's
+/// own hidden name beside its source. The native call refuses an existing
+/// `to` as [`move_between`]'s does. Without it, this is a look that finds
+/// `to` absent and a plain rename, under the lock the fallback's directory
+/// moves hold, so two such moves in this process never both find it free;
+/// unlike [`move_between`]'s fallback for a file, no arm takes the entry to
+/// a private name on the way, so an interrupted move leaves it at `from` or
+/// at `to`, where whoever owns `to` knows to look. The entry moved is
+/// whatever has `from`'s name at the rename, of any kind: the caller judges
+/// what arrived. Both handles must be on one filesystem: otherwise the
+/// answer is `ErrorKind::CrossesDevices` with the entry untouched.
+pub(crate) fn move_owned(from_dir: &Dir, from: &Path, to_dir: &Dir, to: &Path) -> io::Result<()> {
+    let (from_parent, from_leaf) = split(from_dir, from)?;
+    let (to_parent, to_leaf) = split(to_dir, to)?;
+    let ends = Ends {
+        from_dir: from_parent.as_ref().unwrap_or(from_dir),
+        from_leaf,
+        to_dir: to_parent.as_ref().unwrap_or(to_dir),
+        to_leaf,
+    };
+    match native_arm(&ends) {
+        Native::Done(result) => result,
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                fallback::move_owned(&ends)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(no_arm())
+            }
+        }
+    }
+}
+
+/// Give the entry `from`, relative to `from_dir`, the visible name `to`,
+/// relative to `to_dir`, where `from` is a name only the caller owns (a
+/// removal's hidden name, the private name it takes an entry aside to, a
+/// trash entry's `payload`) and `to` is a name any program can take. An
+/// existing `to` is refused with `ErrorKind::AlreadyExists` and the entry
+/// left at `from`. The native call does it in one rename. Without it:
+///
+/// - a file, or any other entry that is not a directory, is linked to `to`,
+///   which refuses an existing name as one call, and then `from` is
+///   removed. It passes under no private name, so a process that dies
+///   between the two leaves it under both names, and whoever owns `from`
+///   finds it there again and removes that name
+///   (`rooted_fs::move_to_free_name` does);
+/// - where the filesystem has no hard links, or none for a symlink, a FIFO
+///   or a socket, the entry goes by a look that finds `to` free and a plain
+///   rename, under the lock the fallback's directory moves hold. An entry
+///   another program makes at `to` between the two is replaced where
+///   `rename(2)` replaces one; nothing better is left on such a filesystem,
+///   and refusing the move would keep the entry hidden at every later try;
+/// - a link refused for any other reason is the answer, and the entry stays
+///   at `from`: the caller keeps what makes the next open try again;
+/// - a directory goes as [`move_between`] moves one, by its look and its
+///   rename under that lock.
+///
+/// Both handles must be on one filesystem.
+pub(crate) fn move_to_visible(
+    from_dir: &Dir,
+    from: &Path,
+    to_dir: &Dir,
+    to: &Path,
+) -> io::Result<()> {
+    let (from_parent, from_leaf) = split(from_dir, from)?;
+    let (to_parent, to_leaf) = split(to_dir, to)?;
+    let ends = Ends {
+        from_dir: from_parent.as_ref().unwrap_or(from_dir),
+        from_leaf,
+        to_dir: to_parent.as_ref().unwrap_or(to_dir),
+        to_leaf,
+    };
+    match native_arm(&ends) {
+        Native::Done(result) => result,
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                fallback::move_to_visible(&ends)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(no_arm())
             }
         }
     }
@@ -601,6 +865,37 @@ pub(crate) fn has_no_whole_arm(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<NoWholeArm>())
 }
 
+/// The error payload of [`no_native_arm`].
+#[derive(Debug)]
+struct NoNativeArm(PathBuf);
+
+impl std::fmt::Display for NoNativeArm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this platform or filesystem has no no-replace rename, so {} was not published by \
+             one; nothing was made at the name",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for NoNativeArm {}
+
+/// The error for a file a native-only publication could not place at
+/// `leaf`: the native call is unavailable, and nothing was made at the
+/// name. Its kind is `ErrorKind::Unsupported`.
+fn no_native_arm(leaf: &OsStr) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, NoNativeArm(PathBuf::from(leaf)))
+}
+
+/// Whether `error` is a [`no_native_arm`] one.
+fn has_no_native_arm(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NoNativeArm>())
+}
+
 /// The child a directory publication found taken, when it was not the
 /// destination itself: `error` is then `ErrorKind::AlreadyExists` for a name
 /// inside the directory being installed.
@@ -649,7 +944,7 @@ fn native_arm(ends: &Ends<'_>) -> Native {
         return Native::Unsupported;
     }
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
-    if copy_arm_faults::active() {
+    if copy_arm_faults::active() || native_off::active() {
         return Native::Unsupported;
     }
     let native = native(ends);
@@ -894,6 +1189,40 @@ pub mod copy_arm_faults {
     }
 }
 
+/// A test's stand-in for a filesystem without the native call, for tests
+/// outside this crate, which cannot reach the per-thread `hooks`: while the
+/// guard [`scope`] answers lives, every operation on its thread takes the
+/// fallback. Per thread, so it reaches only the operation that opened it.
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`, on Unix, the only family with a fallback to take.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+pub(crate) mod native_off {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OFF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Ends the scope when it drops.
+    pub(crate) struct Scope(());
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            OFF.with(|off| off.set(false));
+        }
+    }
+
+    #[must_use = "the native call is off until the guard drops"]
+    pub(crate) fn scope() -> Scope {
+        OFF.with(|off| off.set(true));
+        Scope(())
+    }
+
+    pub(super) fn active() -> bool {
+        OFF.with(Cell::get)
+    }
+}
+
 /// Test-only controls, all per thread, so parallel tests cannot see each
 /// other's settings: which arm runs, and closures that run at named points
 /// inside an operation, where another writer's interference is staged.
@@ -953,6 +1282,9 @@ pub(crate) mod hooks {
         MoveDetached,
         /// A directory move, between its check and its rename.
         DirWindow,
+        /// A move to a visible name, with the entry linked there and its
+        /// own name not yet removed.
+        MoveLinked,
         /// A directory install, before each file is placed.
         InstallFile,
         /// A file just given its name by a rename or a link, before the look

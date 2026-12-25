@@ -127,12 +127,14 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
 /// panicked, or a stopping runtime cancelled it. A request dropped meanwhile
 /// (a closed connection, the page's own deadline, a tunnel substream that
 /// ended) drops only its wait for the answer, so an operation that takes the
-/// workspace out of the tenant's cell always ends with one in it.
+/// workspace out of the tenant's cell always ends with one in it. The task
+/// owns its part of the caller's path gate operation
+/// ([`crate::path_gate::carry_if_scoped`]).
 pub(crate) async fn run_to_end<T: Send + 'static>(
     label: &'static str,
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<T, BlockingTaskFailed> {
-    tokio::spawn(work)
+    tokio::spawn(crate::path_gate::carry_if_scoped(work))
         .await
         .map_err(|error| BlockingTaskFailed { label, error })
 }
@@ -150,6 +152,13 @@ pub(crate) async fn blocking_response(
 
 /// What a value is dropped by when its drop asks the filesystem or joins a
 /// thread that may: the blocking pool, wherever the owner lets it go.
+///
+/// A job of the pool is handed the value, through
+/// [`into_pool_job`](Self::into_pool_job), never the holder. A holder
+/// dropped on a thread of the pool hands its value to another job and
+/// returns before the value is gone. And a holder owned by a job the pool
+/// refuses is dropped under the pool's own lock, where its drop asks that
+/// same pool for a thread and waits for the lock its own thread holds.
 pub(crate) struct DropOnPool<T: Send + 'static>(Option<T>);
 
 impl<T: Send + 'static> DropOnPool<T> {
@@ -161,6 +170,78 @@ impl<T: Send + 'static> DropOnPool<T> {
     pub(crate) fn into_inner(mut self) -> T {
         self.0.take().expect("a value is taken out once")
     }
+
+    /// Run `job` with the value on the blocking pool and answer what it
+    /// returned, `label` naming the task where it did not return. The value
+    /// and `job` wait in one slot that this call and the pool's task share,
+    /// and the task owns its share and nothing else: a task the pool
+    /// refuses drops nothing of the caller's under the pool's lock.
+    ///
+    /// - `Ok`: the job ran and returned. The value was the job's, consumed
+    ///   or dropped on its pool thread before its answer, and so was what
+    ///   the job captured.
+    /// - `Err` with a holder ([`PoolJobFailed::held`]): the pool never ran
+    ///   the job. A runtime that had begun its shutdown refused it at the
+    ///   spawn, or queued it and dropped it at the shutdown; either way the
+    ///   pool dropped its share of the slot and nothing else. Once the task
+    ///   has answered, the calling thread takes the value back, in a holder
+    ///   it answers for its caller to let go or put somewhere, and drops
+    ///   `job` with what it captured.
+    /// - `Err` with none: the job took the value and panicked. The value and
+    ///   what the job captured went with its unwind, on the pool thread,
+    ///   before the answer.
+    ///
+    /// A caller that drops its wait lets its share of the slot go, and a
+    /// job the pool runs still runs. Where the pool drops the job from its
+    /// queue at the shutdown and the caller's wait is dropped too, in either
+    /// order, whichever of the two lets its share go last drops the value
+    /// and the job, bare, on its own thread and under no lock.
+    pub(crate) async fn into_pool_job<R, F>(
+        self,
+        label: &'static str,
+        job: F,
+    ) -> Result<R, PoolJobFailed<T>>
+    where
+        R: Send + 'static,
+        F: FnOnce(T) -> R + Send + 'static,
+    {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((self.into_inner(), job))));
+        let handed = std::sync::Arc::clone(&slot);
+        let answer = run_blocking(label, move || {
+            let taken = handed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            let (value, job) =
+                taken.expect("the slot holds the value and the job until the job runs");
+            job(value)
+        })
+        .await;
+        answer.map_err(|failed| {
+            let left = slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            let held = left.map(|(value, job)| {
+                let held = Self::new(value);
+                drop(job);
+                held
+            });
+            PoolJobFailed { failed, held }
+        })
+    }
+}
+
+/// A job handed a held value ([`DropOnPool::into_pool_job`]) that did not
+/// return: how its task failed, and the value where the pool never ran the
+/// job.
+pub(crate) struct PoolJobFailed<T: Send + 'static> {
+    /// The failed task, labelled as [`run_blocking`] labels it.
+    pub(crate) failed: BlockingTaskFailed,
+    /// The value, back in a holder and not yet let go, where the pool never
+    /// ran the job; none where the job took it and panicked, its unwind
+    /// having dropped it on the pool thread.
+    pub(crate) held: Option<DropOnPool<T>>,
 }
 
 impl<T: Send + 'static> std::ops::Deref for DropOnPool<T> {
@@ -223,7 +304,9 @@ pub(crate) use extensions::loggable_uri;
 pub use extensions::{
     api_extensions, extension_response_policy, proxy_extension, proxy_extension_root,
 };
-pub(crate) use files::upload_leaf_filename;
+pub(crate) use files::{
+    admit_create, editors_closing, editors_frozen_response, session_path, upload_leaf_filename,
+};
 pub use files::{
     api_create_file, api_delete_file, api_fs_transfer, api_list_files, api_move, api_read_file,
     api_resolve_session_conflict, api_upload_file, api_write_file,
@@ -509,7 +592,7 @@ mod tests {
     }
 
     /// True when `text` is how a cancelled task's `JoinError` displays.
-    fn is_cancelled_task(text: &str) -> bool {
+    pub(super) fn is_cancelled_task(text: &str) -> bool {
         text.strip_prefix("task ")
             .and_then(|rest| rest.strip_suffix(" was cancelled"))
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
@@ -634,6 +717,72 @@ mod tests {
         }
     }
 
+    /// Bounds a wait for a step a test holds, or for an answer: a green run
+    /// ends it at once, and one that deadlocks never does.
+    pub(super) const HOLD_BOUND: Duration = Duration::from_secs(30);
+
+    /// Bounds a blocking spawn that must return.
+    pub(super) const BLOCKING_SPAWN_BOUND: Duration = Duration::from_secs(5);
+
+    /// Drive `future` to its end with `handle` on a thread of its own, as a
+    /// worker of that runtime polls a task when the runtime's shutdown
+    /// begins. The future is not a task of the runtime, so the shutdown does
+    /// not drop it, and it is polled for as long as it touches no timer and
+    /// no IO of that runtime. The thread sends what the future answered; a
+    /// test joins it only once it has.
+    pub(super) fn driven_on_a_thread<F>(
+        handle: &tokio::runtime::Handle,
+        future: F,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<F::Output>,
+    )
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (answered, answer) = std::sync::mpsc::channel();
+        let handle = handle.clone();
+        let driving = std::thread::spawn(move || {
+            let _ = answered.send(handle.block_on(future));
+        });
+        (driving, answer)
+    }
+
+    /// Whether a blocking spawn on `handle`, from a thread of its own,
+    /// returns within [`BLOCKING_SPAWN_BOUND`]. A spawn that waits leaves
+    /// its thread behind, unjoined.
+    pub(super) fn a_blocking_spawn_returns(handle: &tokio::runtime::Handle) -> bool {
+        let (spawned, spawning) = std::sync::mpsc::channel();
+        let other = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                drop(handle.spawn_blocking(|| ()));
+                let _ = spawned.send(());
+            })
+        };
+        let returned = spawning.recv_timeout(BLOCKING_SPAWN_BOUND).is_ok();
+        if returned {
+            other.join().unwrap();
+        }
+        returned
+    }
+
+    /// Whether `ready` holds within `bound`, looked at by a thread that
+    /// drives no runtime, which yields between looks.
+    pub(super) fn holds_within(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            if ready() {
+                return true;
+            }
+            if start.elapsed() >= bound {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    }
+
     /// A runtime whose blocking pool has begun its shutdown refuses a task
     /// inside the spawn, and drops the task's closure there while it holds
     /// the pool's own lock, which every blocking spawn of that runtime takes.
@@ -706,6 +855,222 @@ mod tests {
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(value))).is_ok(),
             "the drop of a value let go to the pool unwound when the pool could not start a thread"
+        );
+    }
+
+    /// A handle of a runtime of one worker whose blocking pool has begun its
+    /// shutdown.
+    fn stopped_runtime() -> tokio::runtime::Handle {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        handle
+    }
+
+    /// A value in a holder whose drop says which thread it runs on and
+    /// waits for `release`.
+    fn held_value(
+        entered: std::sync::mpsc::Sender<std::thread::ThreadId>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> DropOnPool<HeldDrop> {
+        DropOnPool::new(HeldDrop {
+            entered,
+            release: std::sync::Mutex::new(release),
+        })
+    }
+
+    /// A job the blocking pool of a stopping runtime refuses hands its value
+    /// back: the helper answers the failure with the value in a holder and
+    /// the job not run, and the value is not dropped inside the refusal but
+    /// by the thread that lets that holder go, once it has the answer, while
+    /// another blocking spawn returns.
+    #[test]
+    fn a_job_a_stopping_runtime_refuses_hands_its_value_back() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (entered, entry) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let value = held_value(entered, released);
+        let ran = Arc::new(AtomicBool::new(false));
+        let handle = stopped_runtime();
+        let (sent, answer) = std::sync::mpsc::channel();
+        let (driving, ended) = driven_on_a_thread(&handle, {
+            let ran = Arc::clone(&ran);
+            async move {
+                let answered = value
+                    .into_pool_job("probe", {
+                        let ran = Arc::clone(&ran);
+                        move |value| {
+                            ran.store(true, Ordering::SeqCst);
+                            drop(value);
+                        }
+                    })
+                    .await;
+                let seen = answered.as_ref().err().map(|failed| {
+                    (
+                        failed.held.is_some(),
+                        is_cancelled_task(&failed.failed.error.to_string()),
+                    )
+                });
+                let _ = sent.send((seen, ran.load(Ordering::SeqCst)));
+                drop(answered);
+            }
+        });
+        let dropped_on = entry.recv_timeout(HOLD_BOUND).ok();
+        let sent_first = answer.try_recv().ok();
+        let free = dropped_on.is_some() && a_blocking_spawn_returns(&handle);
+        let _ = release.send(());
+        let ended = if dropped_on.is_some() {
+            ended.recv_timeout(HOLD_BOUND).is_ok()
+        } else {
+            ended.try_recv().is_ok()
+        };
+        let driving_id = driving.thread().id();
+        if ended {
+            driving.join().unwrap();
+        }
+        assert!(dropped_on.is_some(), "the value's drop never began");
+        let Some((seen, job_ran)) = sent_first else {
+            panic!("the value's drop began before the helper's answer was sent");
+        };
+        assert_eq!(
+            seen,
+            Some((true, true)),
+            "(the failure carries the value in a holder, the task was cancelled), none where the \
+             helper answered the job's value"
+        );
+        assert!(!job_ran, "the job ran");
+        assert_eq!(
+            dropped_on,
+            Some(driving_id),
+            "the value was not dropped by the thread that let its holder go"
+        );
+        assert!(
+            free,
+            "a blocking spawn waited {BLOCKING_SPAWN_BOUND:?} behind the drop of a value whose \
+             job its stopping runtime had refused"
+        );
+    }
+
+    /// A job the blocking pool of a stopping runtime refuses is not dropped
+    /// inside the refusal: what it captured is let go by the thread that
+    /// called the helper, while another blocking spawn returns, and the
+    /// helper then answers the failure with the value in a holder.
+    #[test]
+    fn a_job_a_stopping_runtime_refuses_is_dropped_off_its_pools_lock() {
+        let (entered, entry) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let captured = HeldDrop {
+            entered,
+            release: std::sync::Mutex::new(released),
+        };
+        let handle = stopped_runtime();
+        let (driving, answer) = driven_on_a_thread(&handle, async move {
+            let answered = DropOnPool::new(String::from("staged"))
+                .into_pool_job("probe", move |value| {
+                    drop(captured);
+                    value.len()
+                })
+                .await;
+            answered.err().map(|failed| failed.held.is_some())
+        });
+        let dropped_on = entry.recv_timeout(HOLD_BOUND).ok();
+        let free = dropped_on.is_some() && a_blocking_spawn_returns(&handle);
+        let _ = release.send(());
+        let answered = if dropped_on.is_some() {
+            answer.recv_timeout(HOLD_BOUND).ok()
+        } else {
+            answer.try_recv().ok()
+        };
+        let driving_id = driving.thread().id();
+        if answered.is_some() {
+            driving.join().unwrap();
+        }
+        assert!(dropped_on.is_some(), "the job's capture was never dropped");
+        assert_eq!(
+            dropped_on,
+            Some(driving_id),
+            "the job's capture was not dropped by the thread that called the helper"
+        );
+        assert!(
+            free,
+            "a blocking spawn waited {BLOCKING_SPAWN_BOUND:?} behind the drop of a job its \
+             stopping runtime had refused"
+        );
+        assert_eq!(
+            answered,
+            Some(Some(true)),
+            "(the helper answered, a failure, carrying the value in a holder)"
+        );
+    }
+
+    /// A job the blocking pool runs has the value. One that returns: the
+    /// helper answers what it returned, and the value was dropped on the
+    /// pool by then. One that panics once it has the value: the helper
+    /// answers a failure with no holder, which answers as a panicked task's
+    /// labelled 500, and the value went with the unwind on the pool by then.
+    #[tokio::test]
+    async fn a_job_the_pool_runs_lets_its_value_go_on_the_pool_before_its_answer() {
+        let here = std::thread::current().id();
+        let released = || {
+            let (release, released) = std::sync::mpsc::channel();
+            release.send(()).unwrap();
+            released
+        };
+
+        let (entered, entry) = std::sync::mpsc::channel();
+        let returned = held_value(entered, released())
+            .into_pool_job("probe", |value| {
+                drop(value);
+                7
+            })
+            .await;
+        let returned_drop = entry.try_recv().ok();
+
+        let (entered, entry) = std::sync::mpsc::channel();
+        let panicked: Result<(), PoolJobFailed<HeldDrop>> = held_value(entered, released())
+            .into_pool_job("probe", |value| {
+                let _held = value;
+                panic!("the job unwinds with its value");
+            })
+            .await;
+        let panicked_drop = entry.try_recv().ok();
+        let (held, response) = match panicked {
+            Ok(()) => (None, None),
+            Err(failed) => (
+                Some(failed.held.is_some()),
+                Some(response_parts(failed.failed.into_response()).await),
+            ),
+        };
+
+        assert_eq!(
+            (
+                returned.ok(),
+                returned_drop.is_some_and(|thread| thread != here)
+            ),
+            (Some(7), true),
+            "(the job's answer, its value dropped off the test's thread by then)"
+        );
+        assert_eq!(
+            (held, panicked_drop.is_some_and(|thread| thread != here)),
+            (Some(false), true),
+            "(a failure carrying a holder, the value dropped off the test's thread by then) for a \
+             job that panicked"
+        );
+        let (status, content_type, body) = response.expect("the panicked job answered a failure");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (status, content_type.as_str()),
+            (StatusCode::INTERNAL_SERVER_ERROR, "application/json"),
+            "{body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("probe task panicked: ")),
+            "{body}"
         );
     }
 }

@@ -20,7 +20,7 @@
 //!
 //! A `load --script` script writes `config.toml` and `bootstrap.md` only where each is missing, preserving existing files byte for byte. A `new --script` script writes both from the supplied config and brief. The dialog keeps an existing config when its loaded form is unchanged; edited Loads save the modeled config. Every dialog Load keeps an existing bootstrap.
 //!
-//! Route file I/O goes through `Workspace::{read_text,write_text,create_bytes,create_dir}`, so the team config lives inside the same sandbox and atomic-write contract as notes content. `config.toml` and the generated `.md` both pass the editable-text gate. The team's `.md` docs are indexed and graphed like other workspace content. Generated scripts write files directly through the shell.
+//! Route file I/O goes through the `Workspace` facade, so the team config lives inside the same sandbox and atomic-write contract as notes content. A write, from the route or from `cs terminal team new`, is one operation of the tenant's path gate ([`write_team`]): it claims the two files, holds the folders it makes by their keys, and replaces a file's text through the document session that holds it. A file the write puts on the disk itself, through the facade, has its self-write note taken in the requesting window's name, so the watcher's create or rename event for it carries that window, while a modify event under the note, and every event under a note that names no window, is dropped as the write's own echo. A file written through its session is noted by the session's flush, which names no window, so its events are dropped for every window. `config.toml` and the generated `.md` both pass the editable-text gate. The team's `.md` docs are indexed and graphed like other workspace content. Generated scripts write files directly through the shell.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -29,11 +29,19 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chan_workspace::paths::strip_verbatim_prefix;
-use chan_workspace::{ChanError, Member, TeamConfig};
+use chan_workspace::{
+    ChanError, FolderKept, FolderRemoval, Member, OwnedFolder, Published, TeamConfig, Workspace,
+    WorkspacePath, WriteFailure,
+};
 use serde::Deserialize;
 
-use crate::error::{err, err_state};
-use crate::extract::Json;
+use super::files::{
+    document_writer, editors_closing, editors_frozen_response, make_folders, replace_held,
+    replace_held_validated, session_path, FileRoot, HeldReplace, MutationWindowQuery, SessionWrite,
+};
+use crate::doc_sessions::{Destination, DocWriter, MergedCheck};
+use crate::error::{err, err_from, err_state, path_busy_response};
+use crate::extract::{Json, Query};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -53,6 +61,9 @@ pub struct ReadTeamConfigPayload {
 /// a regenerate would drop.
 /// `keep_config` leaves an existing `config.toml` byte for byte when the
 /// dialog's loaded form is unchanged. Missing files are still created.
+/// `root` and `draft_id` are the identity tags a file route's body may
+/// carry. The write is a workspace mutation, so a body that names a draft
+/// or the filesystem with them is refused.
 #[derive(Deserialize)]
 pub struct WriteTeamConfigPayload {
     pub dir: String,
@@ -63,6 +74,19 @@ pub struct WriteTeamConfigPayload {
     pub keep_bootstrap: bool,
     #[serde(default)]
     pub keep_config: bool,
+    #[serde(default)]
+    root: Option<FileRoot>,
+    #[serde(default)]
+    draft_id: Option<String>,
+}
+
+impl WriteTeamConfigPayload {
+    /// Whether the body's tags name a draft or the filesystem, judged as
+    /// the file routes judge a workspace mutation's tags: any `draft_id`,
+    /// or a `root` that is not the workspace.
+    fn refuses_workspace_identity(&self) -> bool {
+        self.root.is_some_and(|root| root != FileRoot::Workspace) || self.draft_id.is_some()
+    }
 }
 
 /// Up-front guard so a bad `dir` produces a clean 400 message instead
@@ -215,42 +239,48 @@ pub async fn api_team_config_read(
     }
 }
 
-/// `POST /api/team-config/write` - validate, create the `{dir}/` tree,
-/// then write `config.toml` + the regenerated `bootstrap.md` (or, with
-/// `keep_bootstrap`, only a missing one) through the Workspace sandbox.
-/// `keep_config` also preserves an existing config.toml.
-/// 200 `{}` on success; 400 on bad dir / failed validation / write failure.
+/// `POST /api/team-config/write` - validate, then write the `{dir}/` tree,
+/// `config.toml` and the regenerated `bootstrap.md` (or, with
+/// `keep_bootstrap`, only a missing one) under one admission of the tenant's
+/// path gate ([`write_team`]). `keep_config` also preserves an existing
+/// config.toml. An optional `?w=` names the requesting window in the
+/// self-write note of each file the write puts on the disk through the
+/// facade: the watcher's create or rename event for that file carries the
+/// window, and a modify event under the note is dropped. With no `?w=` the
+/// note names no window and every event under it is dropped, as is every
+/// event of a file written through its session, which the session's flush
+/// notes with no window. A draft or filesystem identity, in the query or in
+/// the body, is refused as the file routes refuse one, before anything is
+/// looked at.
+/// 200 `{}` on success; 400 on bad dir / failed validation / a facade
+/// failure; the gate's, a session's or the freeze's own status otherwise.
 pub async fn api_team_config_write(
     State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
     Json(payload): Json<WriteTeamConfigPayload>,
 ) -> Response {
+    if window.refuses_workspace_identity() || payload.refuses_workspace_identity() {
+        return err(StatusCode::BAD_REQUEST, WORKSPACE_IDENTITY_ONLY.into());
+    }
     let dir = match require_relative_dir(&payload.dir) {
         Ok(d) => d,
         Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
     };
-    let config = payload.config;
-    let brief = payload.brief_content;
-    let keep_bootstrap = payload.keep_bootstrap;
-    let keep_config = payload.keep_config;
     let workspace = match state.try_workspace() {
         Ok(workspace) => workspace,
         Err(error) => return err_state(&error),
     };
-    let result = run_blocking("write team config", move || {
-        write_team_files(
-            &workspace,
-            &dir,
-            &config,
-            brief.as_deref(),
-            keep_bootstrap,
-            keep_config,
-        )
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => Json(serde_json::json!({})).into_response(),
-        Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, msg),
-        Err(failed) => failed.into_response(),
+    let write = TeamWrite {
+        dir,
+        config: payload.config,
+        brief: payload.brief_content,
+        keep_config: payload.keep_config,
+        keep_bootstrap: payload.keep_bootstrap,
+    };
+    let window = window.window().map(str::to_owned);
+    match write_team(state, workspace, write, window).await {
+        Ok(_) => Json(serde_json::json!({})).into_response(),
+        Err(refusal) => refusal.into_response(),
     }
 }
 
@@ -302,83 +332,1057 @@ fn restate_saved_tab_names(config: &mut TeamConfig, rel: &str) {
     }
 }
 
-pub(crate) fn write_team_config(
-    workspace: &chan_workspace::Workspace,
-    dir: &str,
-    config: &TeamConfig,
-    brief: Option<&str>,
-) -> Result<(), String> {
-    write_team_files(workspace, dir, config, brief, false, false)
+/// The file routes' answer to a draft or filesystem identity on a workspace
+/// mutation, which this route answers too.
+const WORKSPACE_IDENTITY_ONLY: &str =
+    "draft and filesystem identities cannot be used through this workspace mutation";
+
+/// What the write's task and its jobs are named where one does not return,
+/// and what its frozen answer says was not applied.
+const TEAM_WRITE: &str = "team config write";
+
+/// The folders a team directory holds beside its two files.
+const SUBFOLDERS: [&str; 3] = ["tasks", "journals", "followups"];
+
+/// One team config write, checked by its caller: the trimmed relative
+/// directory ([`require_relative_dir`]), the config, the brief folded into
+/// `bootstrap.md`, and for each of the two files whether an existing one is
+/// kept as it is.
+pub(crate) struct TeamWrite {
+    pub(crate) dir: String,
+    pub(crate) config: TeamConfig,
+    pub(crate) brief: Option<String>,
+    pub(crate) keep_config: bool,
+    pub(crate) keep_bootstrap: bool,
 }
 
-/// `write_team_config`, except that `keep_bootstrap` leaves an existing
-/// `{dir}/bootstrap.md` as it is and generates one only where none exists.
-/// `keep_config` independently does the same for `{dir}/config.toml`.
-fn write_team_files(
-    workspace: &chan_workspace::Workspace,
+/// Why a team config write refused: the HTTP answer, and the sentence the
+/// control socket reports, which is that answer's `error`.
+#[derive(Debug)]
+pub(crate) struct TeamRefusal {
+    message: String,
+    response: Box<Response>,
+}
+
+impl TeamRefusal {
+    /// 400 with `message`: the directory's, the validation's and the
+    /// facade's refusals.
+    fn bad_request(message: String) -> Self {
+        let response = err(StatusCode::BAD_REQUEST, message.clone());
+        Self {
+            message,
+            response: Box::new(response),
+        }
+    }
+
+    /// An answer for the whole write, as the gate, the freeze or a failed
+    /// task built it, in its own words.
+    async fn whole(response: Response) -> Self {
+        let (parts, bytes, body) = json_answer(response).await;
+        let message = said(&body, parts.status);
+        let response = Response::from_parts(parts, axum::body::Body::from(bytes));
+        Self {
+            message,
+            response: Box::new(response),
+        }
+    }
+
+    /// An answer for one file, as a session, the gate or the facade's error
+    /// mapping built it: its status, code, other fields and headers are
+    /// kept, and its `error` names the file, and `written`, the config that
+    /// landed before it.
+    async fn of_file(response: Response, rel: &str, written: Option<&str>) -> Self {
+        let (mut parts, _, mut body) = json_answer(response).await;
+        let message = format!(
+            "cannot write {rel}: {}{}",
+            said(&body, parts.status),
+            written_note(written)
+        );
+        body.insert("error".into(), message.clone().into());
+        // The body's length changed with its sentence.
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        let body = serde_json::Value::Object(body).to_string();
+        let response = Response::from_parts(parts, axum::body::Body::from(body));
+        Self {
+            message,
+            response: Box::new(response),
+        }
+    }
+
+    /// The sentence a control request answers.
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl IntoResponse for TeamRefusal {
+    fn into_response(self) -> Response {
+        *self.response
+    }
+}
+
+/// An answer's parts, its body as sent, and that body's JSON object, empty
+/// where the body is not one.
+async fn json_answer(
+    response: Response,
+) -> (
+    axum::http::response::Parts,
+    axum::body::Bytes,
+    serde_json::Map<String, serde_json::Value>,
+) {
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let body = match serde_json::from_slice(&bytes) {
+        Ok(serde_json::Value::Object(body)) => body,
+        _ => serde_json::Map::new(),
+    };
+    (parts, bytes, body)
+}
+
+/// The sentence of an answer's body, or its status where the body has none.
+fn said(body: &serde_json::Map<String, serde_json::Value>, status: StatusCode) -> String {
+    body.get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| status.to_string())
+}
+
+/// What a refusal of `bootstrap.md` adds once `config.toml` landed: the
+/// write stops there with the config in place, and the caller is told so.
+fn written_note(written: Option<&str>) -> String {
+    written
+        .map(|rel| format!(" ({rel} was written)"))
+        .unwrap_or_default()
+}
+
+/// The folders a team config write needs, from one look
+/// ([`team_folders`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TeamFolders {
+    /// The deepest folder that exists at or above the team directory: the
+    /// directory itself once it exists, `""` for the root.
+    existing: String,
+    /// The folders the write makes, shallowest first: those missing above
+    /// the team directory, the directory, then each missing subfolder.
+    missing: Vec<String>,
+}
+
+impl TeamFolders {
+    /// The exact keys the write holds beside its claims on the two files:
+    /// `existing`'s, the root's where that is the root, and each folder it
+    /// makes. A subfolder that exists is left unkeyed: a create under it
+    /// takes turns on that key, and would wait on it for as long as a
+    /// replacement through a session runs here.
+    fn exact_keys(&self) -> Vec<String> {
+        let parent = match self.existing.as_str() {
+            "" => crate::path_gate::ROOT_KEY,
+            existing => existing,
+        };
+        let mut keys = vec![parent.to_owned()];
+        keys.extend(self.missing.iter().cloned());
+        keys
+    }
+
+    /// Every folder that exists, below the root, that a team at `dir` is
+    /// built on: each folder from the top down to `existing`, and each
+    /// subfolder that is there. Spelled as the gate's keys are, `/` between
+    /// components and no leading or trailing slash, which is how
+    /// [`crate::state::ProvisionalFolders`] holds a streamed write's
+    /// folders; the root is never one.
+    fn existing_folders(&self, dir: &str) -> Vec<String> {
+        let mut folders = Vec::new();
+        if !self.existing.is_empty() {
+            let mut above = String::new();
+            for name in self.existing.split('/') {
+                if !above.is_empty() {
+                    above.push('/');
+                }
+                above.push_str(name);
+                folders.push(above.clone());
+            }
+        }
+        for sub in SUBFOLDERS {
+            let folder = format!("{dir}/{sub}");
+            if !self.missing.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+}
+
+/// A folder the write cannot have, and why, boxed: a `ChanError` beside its
+/// folder is too large to return by value on some targets.
+type FolderError = Box<(String, ChanError)>;
+
+/// Look at the folders a team at `dir` needs, making nothing: the folders
+/// above `dir/config.toml`, then each subfolder through a name inside it,
+/// since the look reads only the folders above its path. Anything on the
+/// way that is not a folder is the error, naming the folder it stands in
+/// for.
+fn team_folders(workspace: &Workspace, dir: &str) -> Result<TeamFolders, FolderError> {
+    let above = workspace
+        .missing_folders(&format!("{dir}/config.toml"))
+        .map_err(|error| Box::new((dir.to_owned(), error)))?;
+    let mut missing = above.missing;
+    for sub in SUBFOLDERS {
+        let folder = format!("{dir}/{sub}");
+        let looked = match workspace.missing_folders(&format!("{folder}/entry")) {
+            Ok(looked) => looked,
+            Err(error) => return Err(Box::new((folder, error))),
+        };
+        if looked.missing.last() == Some(&folder) {
+            missing.push(folder);
+        }
+    }
+    Ok(TeamFolders {
+        existing: above.existing,
+        missing,
+    })
+}
+
+/// What has one of the two files' names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileKind {
+    Absent,
+    Regular,
+    /// A folder, a symlink or a special file.
+    Other,
+}
+
+fn file_kind(workspace: &Workspace, rel: &str) -> chan_workspace::Result<FileKind> {
+    Ok(match workspace.classify_workspace_path(rel)? {
+        WorkspacePath::Missing => FileKind::Absent,
+        WorkspacePath::Regular(_) => FileKind::Regular,
+        WorkspacePath::Directory(_) | WorkspacePath::Special(_) => FileKind::Other,
+    })
+}
+
+/// 400 `cannot create {folder}: {error}`, for a folder the look or its
+/// mkdir refused.
+fn folder_refusal((folder, error): &(String, ChanError)) -> TeamRefusal {
+    TeamRefusal::bad_request(format!("cannot create {folder}: {error}"))
+}
+
+/// Take back the folders a refused write made (`made`, shallowest first),
+/// deepest first, each by the facade's owned removal
+/// ([`Workspace::remove_owned_folder`]), which removes only the empty
+/// folder its own mkdir made and never one that holds an entry. The folders
+/// are a tree, the subfolders side by side in the team directory, so a
+/// folder that is kept ends the take-back of the folders above it alone,
+/// and only where something is still at its name: it holds an entry,
+/// another entry has the name, or its removal failed. Every other folder is
+/// tried, the ones above a folder another program already removed
+/// included. A kept folder is logged with why, at warn where its look or
+/// its removal failed and at debug otherwise.
+fn take_back_team_folders(workspace: &Workspace, made: &[OwnedFolder]) {
+    let mut held: Vec<&str> = Vec::new();
+    for owned in made.iter().rev() {
+        let folder = owned.path();
+        if held
+            .iter()
+            .any(|kept| crate::path_gate::under(kept, folder))
+        {
+            continue;
+        }
+        let FolderRemoval::Kept(why) = workspace.remove_owned_folder(owned) else {
+            continue;
+        };
+        match &why {
+            FolderKept::Failed(error) => tracing::warn!(
+                path = folder,
+                %error,
+                "a refused team config write kept a folder it made: its removal failed"
+            ),
+            why => tracing::debug!(
+                path = folder,
+                reason = ?why,
+                "a refused team config write kept a folder it made"
+            ),
+        }
+        // A folder that is gone leaves nothing in the folder above it.
+        if !matches!(why, FolderKept::Gone) {
+            held.push(folder);
+        }
+    }
+}
+
+/// One of the two files a team config write writes.
+struct TeamFile {
+    rel: String,
+    text: String,
+    /// Keep a regular file that has the name, and create one only where
+    /// nothing does.
+    keep: bool,
+    /// For `config.toml`, the config `text` serializes, which a session's
+    /// merge of a replaced text must parse as ([`merged_config_check`]).
+    config: Option<TeamConfig>,
+}
+
+/// A check of the text a session merges a replaced `config.toml` into
+/// ([`replace_held_validated`]): true only where that text parses as
+/// `expected`, the validated config the write was asked for and generated
+/// `bootstrap.md` from, field for field. Whatever the parse reads the same
+/// passes: a comment, a layout, another order of the keys, a key
+/// `TeamConfig` does not name (the parse ignores unknown keys), and a key
+/// left out whose default is the value asked for. A merge that drops,
+/// changes or breaks a field is refused as stale. It reads no file, takes
+/// no lock and waits for nothing, and its time is bounded by the length of
+/// the text.
+fn merged_config_check(expected: TeamConfig) -> Box<MergedCheck> {
+    Box::new(move |merged: &str| {
+        toml::from_str::<TeamConfig>(merged).is_ok_and(|parsed| parsed == expected)
+    })
+}
+
+/// Why one of the two files was not written.
+enum Unwritten {
+    /// The answer of what refused it: a session, the gate, the freeze, or
+    /// the facade's error as the file routes answer it. Its sentence is
+    /// rebuilt to name the file.
+    Answer(Box<Response>),
+    /// The facade refused the write or the create: 400 naming the file.
+    Facade(ChanError),
+    /// The facade's write or create failed once its file may have taken the
+    /// name ([`Published::Unknown`]): 400 naming the file and saying so.
+    MaybeWritten(ChanError),
+    /// A kept file's name holds something that is not a regular file.
+    NotRegular,
+}
+
+/// A file's refusal, and whether its write may have applied all the same.
+struct FileRefusal {
+    why: Unwritten,
+    /// A session that holds the text with its file not known to, a facade
+    /// write that may have put the file, or a task that did not return: the
+    /// write counts as landed, so no folder is taken back from under it.
+    may_have_applied: bool,
+}
+
+impl FileRefusal {
+    /// A refusal that applied nothing.
+    fn unapplied(why: Unwritten) -> Self {
+        Self {
+            why,
+            may_have_applied: false,
+        }
+    }
+
+    fn answer(response: Response) -> Self {
+        Self::unapplied(Unwritten::Answer(Box::new(response)))
+    }
+
+    /// The facade's failure to put a file: one that left nothing of it at
+    /// the name ([`Published::No`]) applied nothing, and one after which the
+    /// name may hold it ([`Published::Unknown`]) counts as landed and says
+    /// so.
+    fn facade(failure: WriteFailure) -> Self {
+        match failure.published {
+            Published::No => Self::unapplied(Unwritten::Facade(failure.error)),
+            Published::Unknown => Self {
+                why: Unwritten::MaybeWritten(failure.error),
+                may_have_applied: true,
+            },
+        }
+    }
+}
+
+/// What holds the name of a replaced file that no session took the text
+/// for ([`HeldReplace`]).
+enum Holder {
+    /// No session and no history.
+    Nothing,
+    /// A removed session or a history, at a name the look found no file
+    /// at.
+    Unsettled,
+}
+
+/// Write a team's directory tree, `config.toml` and `bootstrap.md` as one
+/// operation of the tenant's path gate, the one entry of the route and of
+/// `cs terminal team new`. `window` is the requesting window, which the
+/// self-write note of each file put on the disk here names
+/// ([`FileWrites::publish`]); a file written through its session is noted by
+/// the session, with no window. A written team answers its directory in the
+/// one spelling the write keys, writes and names it by.
+///
+/// The work runs to its end as a task of its own: a caller dropped
+/// meanwhile, a closed request or control socket, drops only its wait, never
+/// half a batch. A task that did not return answers 500.
+pub(crate) async fn write_team(
+    state: Arc<AppState>,
+    workspace: Arc<Workspace>,
+    write: TeamWrite,
+    window: Option<String>,
+) -> Result<String, TeamRefusal> {
+    let batch = write_team_batch(state, workspace, write, window);
+    match crate::routes::run_to_end(TEAM_WRITE, batch).await {
+        Ok(ended) => ended,
+        Err(failed) => Err(TeamRefusal::whole(failed.into_response()).await),
+    }
+}
+
+/// [`write_team`]'s work, on a task of the runtime: every look at the disk,
+/// mkdir, write and take-back is a job of the blocking pool that holds a
+/// share of the lease, and the gate and the sessions are awaited from here.
+///
+/// Before the admission, with nothing held: the config is validated and the
+/// two texts made, the folders are looked at ([`team_folders`]), and each
+/// file that is replaced has its document looked up
+/// ([`document_writer`]), which loads a stored history and keeps its
+/// session pinned to the end. A claim would refuse that load, so it comes
+/// first, and it admits its own path, so it holds nothing by the time the
+/// write is admitted.
+///
+/// The admission claims the two files and holds beside them, by their exact
+/// keys, the folders the write makes and the one it makes them in
+/// ([`TeamFolders::exact_keys`]). Under it the folders are looked at again:
+/// a different answer lets everything go and plans again from it, once, and
+/// a second answers 503 `path_busy`; the admission after a changed plan
+/// ends at the first one's deadline. A look that matches is still refused,
+/// 503 `path_busy` with nothing made, where a folder it found that the team
+/// is built on ([`TeamFolders::existing_folders`]) is one a streamed write
+/// made and may still take back, or where any such write let its folders go
+/// since just before the look ([`crate::state::ProvisionalFolders`]): an
+/// existing subfolder is not keyed, so the team is never built on a folder
+/// that may yet go.
+///
+/// Then, unless a close of the editors is under way, the missing folders
+/// are made, each by one exclusive mkdir, and `config.toml` and then
+/// `bootstrap.md` are written ([`FileWrites::write`]). The first refusal
+/// ends the write. One that comes before either file landed takes back the
+/// folders this write made ([`take_back_team_folders`]); once `config.toml`
+/// landed it stays, with every folder, and a refusal of `bootstrap.md` says
+/// so.
+async fn write_team_batch(
+    state: Arc<AppState>,
+    workspace: Arc<Workspace>,
+    write: TeamWrite,
+    window: Option<String>,
+) -> Result<String, TeamRefusal> {
+    let TeamWrite {
+        dir: named,
+        config,
+        brief,
+        keep_config,
+        keep_bootstrap,
+    } = write;
+    validate_team_config(&config).map_err(TeamRefusal::bad_request)?;
+    let toml_text = toml::to_string_pretty(&config).map_err(|error| {
+        TeamRefusal::bad_request(format!("cannot serialize team config: {error}"))
+    })?;
+    // The keys, the facade's calls, the notes and every path the bootstrap
+    // and the answers name take the one spelling the gate keys on.
+    let dir = session_path(&named)
+        .map_err(|error| TeamRefusal::bad_request(format!("cannot create {named}: {error}")))?;
+    let config_file = TeamFile {
+        rel: format!("{dir}/config.toml"),
+        text: toml_text,
+        keep: keep_config,
+        config: Some(config.clone()),
+    };
+    let bootstrap_file = TeamFile {
+        rel: format!("{dir}/bootstrap.md"),
+        text: generate_bootstrap_md(&dir, &config, brief.as_deref()),
+        keep: keep_bootstrap,
+        config: None,
+    };
+
+    let looked = run_blocking(TEAM_WRITE, {
+        let (workspace, dir) = (Arc::clone(&workspace), dir.clone());
+        move || team_folders(&workspace, &dir)
+    })
+    .await;
+    let mut folders = match looked {
+        Ok(Ok(folders)) => folders,
+        Ok(Err(refused)) => return Err(folder_refusal(&refused)),
+        Err(failed) => return Err(TeamRefusal::whole(failed.into_response()).await),
+    };
+
+    let mut config_doc = None;
+    let mut bootstrap_doc = None;
+    for (file, doc) in [
+        (&config_file, &mut config_doc),
+        (&bootstrap_file, &mut bootstrap_doc),
+    ] {
+        if !file.keep {
+            *doc = match document_writer(&state, &workspace, &file.rel, true).await {
+                Ok(loaded) => loaded,
+                Err(refused) => return Err(TeamRefusal::of_file(refused, &file.rel, None).await),
+            };
+        }
+    }
+
+    let claims = [config_file.rel.clone(), bootstrap_file.rel.clone()];
+    // Once the plan changed: the first admission's deadline, which the
+    // next shares.
+    let mut cutoff = None;
+    let mut replanned = false;
+    let (paths, config_kind, bootstrap_kind) = loop {
+        #[cfg(test)]
+        write_step::run(workspace.root(), &dir, write_step::At::Plan).await;
+        let start = tokio::time::Instant::now();
+        let admitted = state
+            .admit_mutation(
+                &workspace,
+                crate::path_gate::Op::Create,
+                &claims,
+                &folders.exact_keys(),
+                cutoff,
+            )
+            .await;
+        let paths = match admitted {
+            Ok(paths) => paths,
+            Err(crate::path_gate::Refused::Busy) => {
+                return Err(TeamRefusal::whole(path_busy_response()).await)
+            }
+            Err(crate::path_gate::Refused::Failed(error)) => {
+                return Err(TeamRefusal::whole(err_from(&error)).await)
+            }
+        };
+        // Taken before the look: a hold of a streamed write's folders let go
+        // from here on may have taken back a folder the look finds.
+        let provisional = state.provisional_folders.mark();
+        let looked = run_blocking(TEAM_WRITE, {
+            let (workspace, dir, cover) =
+                (Arc::clone(&workspace), dir.clone(), paths.lease.share());
+            let (config_rel, bootstrap_rel) = (config_file.rel.clone(), bootstrap_file.rel.clone());
+            move || {
+                let _cover = cover;
+                let looked = team_folders(&workspace, &dir).map(|folders| {
+                    (
+                        folders,
+                        file_kind(&workspace, &config_rel),
+                        file_kind(&workspace, &bootstrap_rel),
+                    )
+                });
+                #[cfg(test)]
+                write_step::run_now(workspace.root(), &dir, write_step::At::Looked);
+                looked
+            }
+        })
+        .await;
+        let (again, config_kind, bootstrap_kind) = match looked {
+            Ok(Ok(looked)) => looked,
+            Ok(Err(refused)) => return Err(folder_refusal(&refused)),
+            Err(failed) => return Err(TeamRefusal::whole(failed.into_response()).await),
+        };
+        if again == folders {
+            let built_on = again.existing_folders(&dir);
+            if !state
+                .provisional_folders
+                .settled_since(provisional, &built_on)
+            {
+                return Err(TeamRefusal::whole(path_busy_response()).await);
+            }
+            break (paths, config_kind, bootstrap_kind);
+        }
+        drop(paths);
+        if replanned {
+            return Err(TeamRefusal::whole(path_busy_response()).await);
+        }
+        replanned = true;
+        cutoff.get_or_insert(start + crate::path_gate::ADMISSION_WAIT);
+        folders = again;
+    };
+
+    #[cfg(test)]
+    write_step::run(workspace.root(), &dir, write_step::At::Admitted).await;
+    if editors_closing(&state) {
+        return Err(TeamRefusal::whole(editors_frozen_response(TEAM_WRITE)).await);
+    }
+    let made = run_blocking(TEAM_WRITE, {
+        let (state, workspace, cover) = (
+            Arc::clone(&state),
+            Arc::clone(&workspace),
+            paths.lease.share(),
+        );
+        let missing = folders.missing;
+        #[cfg(test)]
+        let dir = dir.clone();
+        move || {
+            let _cover = cover;
+            #[cfg(test)]
+            write_step::run_now(workspace.root(), &dir, write_step::At::Folders);
+            if editors_closing(&state) {
+                return None;
+            }
+            let mut made = Vec::new();
+            for folder in &missing {
+                let one = std::slice::from_ref(folder);
+                if let Err(error) = make_folders(&workspace, one, &mut made) {
+                    take_back_team_folders(&workspace, &made);
+                    return Some(Err(Box::new((folder.clone(), error))));
+                }
+            }
+            Some(Ok(made))
+        }
+    })
+    .await;
+    let made = match made {
+        Ok(Some(Ok(made))) => made,
+        Ok(Some(Err(refused))) => return Err(folder_refusal(&refused)),
+        Ok(None) => return Err(TeamRefusal::whole(editors_frozen_response(TEAM_WRITE)).await),
+        Err(failed) => return Err(TeamRefusal::whole(failed.into_response()).await),
+    };
+
+    let writes = FileWrites {
+        state: &state,
+        workspace: &workspace,
+        lease: &paths.lease,
+        window: window.as_deref(),
+    };
+    let config_landed = match writes
+        .write(&config_file, &config_kind, &mut config_doc)
+        .await
+    {
+        Ok(landed) => landed,
+        Err(refusal) => return Err(writes.refuse(&config_file, refusal, None, made).await),
+    };
+    if let Err(refusal) = writes
+        .write(&bootstrap_file, &bootstrap_kind, &mut bootstrap_doc)
+        .await
+    {
+        let written = config_landed.then_some(config_file.rel.as_str());
+        return Err(writes.refuse(&bootstrap_file, refusal, written, made).await);
+    }
+    Ok(dir)
+}
+
+/// The two files' writes of one team config write, under its admission.
+struct FileWrites<'a> {
+    state: &'a Arc<AppState>,
+    workspace: &'a Arc<Workspace>,
+    lease: &'a crate::path_gate::Lease,
+    window: Option<&'a str>,
+}
+
+impl FileWrites<'_> {
+    /// Write `file` and say whether it landed: `false` for a kept file.
+    /// `looked` is what the look under the lease found at its name, which a
+    /// replacement goes by; a kept file's name is looked at when its turn
+    /// comes.
+    async fn write(
+        &self,
+        file: &TeamFile,
+        looked: &chan_workspace::Result<FileKind>,
+        doc: &mut Option<DocWriter>,
+    ) -> Result<bool, FileRefusal> {
+        if file.keep {
+            self.create_or_keep(file).await
+        } else {
+            self.replace(file, looked, doc).await.map(|()| true)
+        }
+    }
+
+    /// Replace `file`'s text. Its session is asked first, whatever the look
+    /// saw ([`replace_held`]): a session can hold unsaved text at a name
+    /// with no file, a page's new document or one whose file another
+    /// program removed, and a write that went by the look alone would
+    /// create the file over it. `config.toml`'s session is asked with a
+    /// check of the text it merges the write into
+    /// ([`replace_held_validated`], [`merged_config_check`]), whose refusal
+    /// is the session's 409 `write_conflict`, with nothing applied.
+    ///
+    /// A live session takes the text and notes its own write; any other end
+    /// of it is the refusal. A path nothing holds is written here, after
+    /// its name is proved free where the look found none. A path whose
+    /// removed session or gone history is unsettled is settled by that same
+    /// proof where the look found no file, once the lookup's pin on the
+    /// session is let go, and is refused where a file is there, at the look
+    /// or by the time of the proof ([`Self::prepare`]): a retry's lookup
+    /// loads a stored history, and a removed session over a present file is
+    /// the reaper's to settle.
+    async fn replace(
+        &self,
+        file: &TeamFile,
+        looked: &chan_workspace::Result<FileKind>,
+        doc: &mut Option<DocWriter>,
+    ) -> Result<(), FileRefusal> {
+        let rel = file.rel.as_str();
+        let replaced = match &file.config {
+            Some(config) => {
+                let check = merged_config_check(config.clone());
+                replace_held_validated(
+                    self.state,
+                    self.workspace,
+                    self.lease,
+                    rel,
+                    &file.text,
+                    check,
+                )
+                .await
+            }
+            None => replace_held(self.state, self.workspace, self.lease, rel, &file.text).await,
+        };
+        let holder = match replaced {
+            HeldReplace::NoSession => Holder::Nothing,
+            HeldReplace::Unsettled if matches!(looked, Ok(FileKind::Absent)) => {
+                drop(doc.take());
+                Holder::Unsettled
+            }
+            ended => {
+                let may_have_applied = matches!(
+                    ended,
+                    HeldReplace::Session(SessionWrite::Unflushed { .. } | SessionWrite::Unrecorded)
+                        | HeldReplace::Failed(_)
+                );
+                return match ended.refusal() {
+                    None => Ok(()),
+                    Some(response) => Err(FileRefusal {
+                        why: Unwritten::Answer(Box::new(response)),
+                        may_have_applied,
+                    }),
+                };
+            }
+        };
+        match looked {
+            Ok(FileKind::Absent) => self.prepare(rel, holder).await?,
+            Ok(FileKind::Regular | FileKind::Other) => {}
+            Err(error) => return Err(FileRefusal::answer(err_from(error))),
+        }
+        let (name, text) = (file.rel.clone(), file.text.clone());
+        self.publish(rel, move |workspace| {
+            workspace.write_text_reported(&name, &text)
+        })
+        .await?
+        .map_err(FileRefusal::facade)
+    }
+
+    /// Create `file` where nothing has its name and keep a regular file
+    /// that has it, with no session asked: a kept file's session is never
+    /// written through or evicted. The name is looked at here, at the
+    /// file's turn, since another program may have changed what has it
+    /// while the folders were made and the file before it written. The
+    /// create is exclusive and makes no folder, so a file another program
+    /// puts at the name before it lands is kept too. Anything else at the
+    /// name is refused, since keeping it would leave the team without the
+    /// file.
+    async fn create_or_keep(&self, file: &TeamFile) -> Result<bool, FileRefusal> {
+        let rel = file.rel.as_str();
+        match self.look(rel).await? {
+            FileKind::Regular => return Ok(false),
+            FileKind::Other => return Err(FileRefusal::unapplied(Unwritten::NotRegular)),
+            FileKind::Absent => {}
+        }
+        match self.prove_free(rel).await? {
+            Ok(()) => {
+                let (name, text) = (file.rel.clone(), file.text.clone());
+                let created = self
+                    .publish(rel, move |workspace| {
+                        workspace.create_file_in_existing_reported(&name, &text)
+                    })
+                    .await?;
+                match created {
+                    Ok(()) => return Ok(true),
+                    // A taken name exposed nothing: the late file is looked
+                    // at below.
+                    Err(WriteFailure {
+                        error: ChanError::PathAlreadyExists(_),
+                        ..
+                    }) => {}
+                    Err(failure) => return Err(FileRefusal::facade(failure)),
+                }
+            }
+            Err(ChanError::PathAlreadyExists(_)) => {}
+            Err(error) => return Err(FileRefusal::answer(err_from(&error))),
+        }
+        // Something took the name since the look: it is kept as it is,
+        // never replaced.
+        match self.look(rel).await? {
+            FileKind::Regular => Ok(false),
+            FileKind::Absent | FileKind::Other => {
+                Err(FileRefusal::unapplied(Unwritten::NotRegular))
+            }
+        }
+    }
+
+    /// What has `rel`'s name now, by a look under the lease. A look that
+    /// failed is the refusal, as the file routes answer its error, and so
+    /// is a job that did not return.
+    async fn look(&self, rel: &str) -> Result<FileKind, FileRefusal> {
+        let looked = run_blocking(TEAM_WRITE, {
+            let (workspace, rel, cover) = (
+                Arc::clone(self.workspace),
+                rel.to_owned(),
+                self.lease.share(),
+            );
+            move || {
+                let _cover = cover;
+                file_kind(&workspace, &rel)
+            }
+        })
+        .await;
+        match looked {
+            Ok(Ok(kind)) => Ok(kind),
+            Ok(Err(error)) => Err(FileRefusal::answer(err_from(&error))),
+            Err(failed) => Err(FileRefusal::answer(failed.into_response())),
+        }
+    }
+
+    /// Prove the name of a replaced file free where the look found no file
+    /// there ([`Self::prove_free`]), `holder` being what holds it. A file
+    /// found there after all is an ungated program's, and the proof stops
+    /// at it with nothing evicted or retired. Where nothing held the name,
+    /// nothing can attach to the file while the claim is held, so the write
+    /// goes on over it. Where the name is unsettled, a write over the file
+    /// would leave the removed session registered, or the history stored,
+    /// beside text neither has seen: the refusal is 503 `path_busy`, as for
+    /// an unsettled name the look found a file at.
+    async fn prepare(&self, rel: &str, holder: Holder) -> Result<(), FileRefusal> {
+        match self.prove_free(rel).await? {
+            Ok(()) => Ok(()),
+            Err(ChanError::PathAlreadyExists(_)) => match holder {
+                Holder::Nothing => Ok(()),
+                Holder::Unsettled => Err(FileRefusal::answer(path_busy_response())),
+            },
+            Err(error) => Err(FileRefusal::answer(err_from(&error))),
+        }
+    }
+
+    /// Prove `rel`'s name free for a file about to be put there
+    /// ([`crate::doc_sessions::DocRegistry::prepare_destination`]), and
+    /// answer what the proof said: `PathAlreadyExists` where a file has the
+    /// name, with nothing else done. Under the proof a live session whose
+    /// file is gone is turned removed and evicted, or conflicted where it
+    /// holds unsaved text, a removed session is evicted, and a history
+    /// whose file is gone is retired, none of which a refusal after it
+    /// takes back. So a close of the editors under way is looked at before
+    /// it and is the refusal, with no session or history touched. The proof
+    /// looks at the close again before each of those changes: a close that
+    /// begins once the proof is under way and is found by one of those looks
+    /// ends the proof there ([`Destination::Frozen`]) and is the same
+    /// refusal, with what the proof did before that look standing. One that
+    /// begins after the proof's last look, while it evicts a session or
+    /// retires a history, is not seen by the proof, which answers the name
+    /// free; the look of the job that puts the file finds it
+    /// ([`Self::publish`]), the same refusal with the eviction or the
+    /// retirement done.
+    async fn prove_free(&self, rel: &str) -> Result<chan_workspace::Result<()>, FileRefusal> {
+        #[cfg(test)]
+        write_step::run(self.workspace.root(), rel, write_step::At::Prepare).await;
+        // The proof reads only the documents' close, so this look is what
+        // sees a close of the drawings or the tenant's stop before any
+        // session or history is changed.
+        if editors_closing(self.state) {
+            return Err(FileRefusal::answer(editors_frozen_response("write")));
+        }
+        #[cfg(test)]
+        write_step::run(self.workspace.root(), rel, write_step::At::Proof).await;
+        match self
+            .state
+            .doc_sessions
+            .prepare_destination(rel, self.workspace, self.lease)
+            .await
+        {
+            Ok(Destination::Ready) => Ok(Ok(())),
+            Ok(Destination::Occupied) => {
+                Ok(Err(crate::doc_sessions::DocRegistry::removal_unsettled()))
+            }
+            Ok(Destination::Frozen) => Err(FileRefusal::answer(editors_frozen_response("write"))),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// Put `rel`'s file on the disk by `put`, a call of the facade that says
+    /// on failure whether the file may have taken the name, as a job of the
+    /// blocking pool that holds a share of the lease, and answer what the
+    /// facade said. The requesting window's self-write note is
+    /// taken before the job, so the watcher's echo finds it, and withdrawn
+    /// unless the job returned Ok: left in place it would hide another
+    /// program's change to the path. A close of the editors under way by
+    /// the time the job runs is the refusal, with nothing put.
+    async fn publish(
+        &self,
+        rel: &str,
+        put: impl FnOnce(&Workspace) -> Result<(), WriteFailure> + Send + 'static,
+    ) -> Result<Result<(), WriteFailure>, FileRefusal> {
+        let reservation = self.state.self_writes.reserve_from(rel, self.window);
+        let job = {
+            let (state, workspace, cover) = (
+                Arc::clone(self.state),
+                Arc::clone(self.workspace),
+                self.lease.share(),
+            );
+            #[cfg(test)]
+            let rel = rel.to_owned();
+            move || {
+                let _cover = cover;
+                #[cfg(test)]
+                crate::collab_sessions::worked_on::note(&rel);
+                #[cfg(test)]
+                write_step::run_now(workspace.root(), &rel, write_step::At::Publish);
+                if editors_closing(&state) {
+                    return None;
+                }
+                Some(put(workspace.as_ref()))
+            }
+        };
+        let put = run_blocking(TEAM_WRITE, job).await;
+        if !matches!(put, Ok(Some(Ok(())))) {
+            self.state.self_writes.cancel(reservation);
+        }
+        match put {
+            Ok(Some(put)) => Ok(put),
+            Ok(None) => Err(FileRefusal::answer(editors_frozen_response("write"))),
+            // A job that did not return says nothing of how far it got.
+            Err(failed) => Err(FileRefusal {
+                why: Unwritten::Answer(Box::new(failed.into_response())),
+                may_have_applied: true,
+            }),
+        }
+    }
+
+    /// The write's answer to `file`'s refusal, which ends it. `written` is
+    /// the config that landed before it. Where neither file landed, the
+    /// folders this write made (`made`, shallowest first) are taken back,
+    /// only those and only while empty.
+    async fn refuse(
+        &self,
+        file: &TeamFile,
+        refusal: FileRefusal,
+        written: Option<&str>,
+        made: Vec<OwnedFolder>,
+    ) -> TeamRefusal {
+        if written.is_none() && !refusal.may_have_applied && !made.is_empty() {
+            let taken_back = run_blocking(TEAM_WRITE, {
+                let (workspace, cover) = (Arc::clone(self.workspace), self.lease.share());
+                move || {
+                    let _cover = cover;
+                    take_back_team_folders(&workspace, &made);
+                }
+            })
+            .await;
+            if taken_back.is_err() {
+                tracing::warn!(
+                    path = %file.rel,
+                    "a refused team config write kept its folders: the take-back did not return"
+                );
+            }
+        }
+        let rel = file.rel.as_str();
+        match refusal.why {
+            Unwritten::Answer(response) => TeamRefusal::of_file(*response, rel, written).await,
+            Unwritten::Facade(error) => TeamRefusal::bad_request(format!(
+                "cannot write {rel}: {error}{}",
+                written_note(written)
+            )),
+            Unwritten::MaybeWritten(error) => TeamRefusal::bad_request(format!(
+                "cannot write {rel}: {error} (file may have been written){}",
+                written_note(written)
+            )),
+            Unwritten::NotRegular => TeamRefusal::bad_request(format!(
+                "cannot preserve {rel}: path is not a regular file{}",
+                written_note(written)
+            )),
+        }
+    }
+}
+
+/// A test's step at one point of a team config write: it acts as another
+/// program there (makes or removes a folder, raises a freeze), or holds the
+/// write there until the test lets it go. Keyed by the workspace's root, the
+/// team directory (a file's path at `At::Prepare`, `At::Proof` and
+/// `At::Publish`) and the point; a step runs once, in the next write of that
+/// directory to reach its point.
+#[cfg(test)]
+mod write_step {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    /// A point of the write.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) enum At {
+        /// Before each admission, after the look that planned it.
+        Plan,
+        /// In the job that looks at the folders again under an admission,
+        /// once it has looked.
+        Looked,
+        /// Admitted, the folders looked at again and found as planned,
+        /// before the look at the editors' freeze.
+        Admitted,
+        /// In the job that makes the folders, before its look at the
+        /// editors' freeze.
+        Folders,
+        /// Before the look at the editors' freeze that comes ahead of the
+        /// proof that one of the two files' names is free. Keyed by the
+        /// file's path.
+        Prepare,
+        /// After that look, before the proof. Keyed by the file's path.
+        Proof,
+        /// In the job that puts one of the two files, before its look at
+        /// the editors' freeze. Keyed by the file's path.
+        Publish,
+    }
+
+    type Step = Box<dyn FnOnce() + Send>;
+    type Steps = HashMap<(PathBuf, String, At), Step>;
+
+    static STEPS: LazyLock<Mutex<Steps>> = LazyLock::new(Default::default);
+
+    pub(super) fn set(root: &Path, dir: &str, at: At, step: impl FnOnce() + Send + 'static) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((root.to_owned(), dir.to_owned(), at), Box::new(step));
+    }
+
+    fn take(root: &Path, dir: &str, at: At) -> Option<Step> {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(root.to_owned(), dir.to_owned(), at))
+    }
+
+    /// Run the step on the calling thread, a job of the blocking pool's.
+    pub(super) fn run_now(root: &Path, dir: &str, at: At) {
+        if let Some(step) = take(root, dir, at) {
+            step();
+        }
+    }
+
+    /// Run the step on the blocking pool: it may wait for its test, which
+    /// the runtime runs.
+    pub(super) async fn run(root: &Path, dir: &str, at: At) {
+        if let Some(step) = take(root, dir, at) {
+            tokio::task::spawn_blocking(step)
+                .await
+                .expect("a team config write's step returns");
+        }
+    }
+}
+
+/// A team on disk for a test that reads one or starts from one: the tree,
+/// `config.toml` and `bootstrap.md`, written straight through the facade
+/// with no admission, no session asked and no self-write note. A fixture,
+/// not a write path: a served tenant writes a team through [`write_team`].
+#[cfg(test)]
+pub(crate) fn write_team_fixture(
+    workspace: &Workspace,
     dir: &str,
     config: &TeamConfig,
     brief: Option<&str>,
-    keep_bootstrap: bool,
-    keep_config: bool,
 ) -> Result<(), String> {
     validate_team_config(config)?;
     let toml_text =
         toml::to_string_pretty(config).map_err(|e| format!("cannot serialize team config: {e}"))?;
-
-    // create_dir is create_dir_all, so creating the leaf subdirs also
-    // materializes the `{dir}` parent. We still create `{dir}` first
-    // for clarity and to fail early with a clean message on a bad path.
-    for sub in [
-        dir.to_string(),
-        format!("{dir}/tasks"),
-        format!("{dir}/journals"),
-        format!("{dir}/followups"),
-    ] {
+    for sub in
+        std::iter::once(dir.to_string()).chain(SUBFOLDERS.iter().map(|sub| format!("{dir}/{sub}")))
+    {
         workspace
             .create_dir(&sub)
             .map_err(|e| format!("cannot create {sub}: {e}"))?;
     }
-
     let config_rel = format!("{dir}/config.toml");
-    if keep_config {
-        create_or_keep(workspace, &config_rel, &toml_text)?;
-    } else {
-        workspace
-            .write_text(&config_rel, &toml_text)
-            .map_err(|e| format!("cannot write {config_rel}: {e}"))?;
-    }
-
+    workspace
+        .write_text(&config_rel, &toml_text)
+        .map_err(|e| format!("cannot write {config_rel}: {e}"))?;
     let bootstrap_rel = format!("{dir}/bootstrap.md");
-    let bootstrap = generate_bootstrap_md(dir, config, brief);
-    if keep_bootstrap {
-        create_or_keep(workspace, &bootstrap_rel, &bootstrap)?;
-    } else {
-        workspace
-            .write_text(&bootstrap_rel, &bootstrap)
-            .map_err(|e| format!("cannot write {bootstrap_rel}: {e}"))?;
-    }
-
-    Ok(())
-}
-
-/// Write `text` at `rel` only where nothing has the name, and keep a regular
-/// file that has it: the create is exclusive, so a file that appears at
-/// `rel` at any point before it lands is kept rather than overwritten.
-/// Anything else at the name (a directory, a symlink, a special file) is
-/// refused, since keeping it would leave the team without the file.
-fn create_or_keep(
-    workspace: &chan_workspace::Workspace,
-    rel: &str,
-    text: &str,
-) -> Result<(), String> {
-    match workspace.create_bytes(rel, text.as_bytes()) {
-        Err(ChanError::PathAlreadyExists(_)) if workspace.exists(rel) => Ok(()),
-        Err(ChanError::PathAlreadyExists(_)) => {
-            Err(format!("cannot preserve {rel}: path is not a regular file"))
-        }
-        result => result.map_err(|e| format!("cannot write {rel}: {e}")),
-    }
+    workspace
+        .write_text(&bootstrap_rel, &generate_bootstrap_md(dir, config, brief))
+        .map_err(|e| format!("cannot write {bootstrap_rel}: {e}"))
 }
 
 /// Generate the team-wide `bootstrap.md` process doc from `config`.
@@ -1021,8 +2025,11 @@ fn render_poke_chords(config: &TeamConfig) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use chan_workspace::teams::Member;
+    use serde_json::{json, Value};
 
     fn sample_config() -> TeamConfig {
         TeamConfig {
@@ -1075,7 +2082,7 @@ mod tests {
         let (_cfg, _root, workspace) = test_workspace();
         let config = sample_config();
 
-        write_team_config(&workspace, "new-team-1", &config, None).unwrap();
+        write_team_fixture(&workspace, "new-team-1", &config, None).unwrap();
         let read = read_team_config(&workspace, "new-team-1").unwrap();
 
         assert_eq!(read, config, "read config must equal written config");
@@ -1129,10 +2136,11 @@ mod tests {
         assert!(!looks_absolute("/"));
     }
 
-    #[test]
-    fn write_creates_config_bootstrap_and_subdirs() {
-        let (_cfg, _root, workspace) = test_workspace();
-        write_team_config(&workspace, "teams/alpha", &sample_config(), None).unwrap();
+    #[tokio::test]
+    async fn write_creates_config_bootstrap_and_subdirs() {
+        let (_cfg, _root, state, workspace) = team_app();
+        let answer = write_answer(&state, "", write_body("teams/alpha", &sample_config())).await;
+        assert_eq!(answer, (StatusCode::OK, None, json!({})));
 
         assert!(workspace.exists("teams/alpha/config.toml"));
         assert!(workspace.exists("teams/alpha/bootstrap.md"));
@@ -1144,7 +2152,7 @@ mod tests {
     #[test]
     fn bootstrap_contains_team_host_lead_and_poke_chord() {
         let (_cfg, _root, workspace) = test_workspace();
-        write_team_config(&workspace, "new-team-1", &sample_config(), None).unwrap();
+        write_team_fixture(&workspace, "new-team-1", &sample_config(), None).unwrap();
         let bootstrap = workspace.read_text("new-team-1/bootstrap.md").unwrap();
 
         assert!(bootstrap.contains("alpha"), "team name present");
@@ -1285,16 +2293,13 @@ mod tests {
         assert!(!blank.contains("## Brief"), "blank brief emits nothing");
     }
 
-    #[test]
-    fn write_team_config_persists_the_brief_into_bootstrap() {
-        let (_cfg, _root, workspace) = test_workspace();
-        write_team_config(
-            &workspace,
-            "new-team-1",
-            &sample_config(),
-            Some("Custom round instructions."),
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn write_route_persists_the_brief_into_bootstrap() {
+        let (_cfg, _root, state, workspace) = team_app();
+        let mut body = write_body("new-team-1", &sample_config());
+        body["brief_content"] = json!("Custom round instructions.");
+        let answer = write_answer(&state, "", body).await;
+        assert_eq!(answer, (StatusCode::OK, None, json!({})));
         let bootstrap = workspace.read_text("new-team-1/bootstrap.md").unwrap();
         assert!(bootstrap.contains("## Brief"), "brief section written");
         assert!(
@@ -1468,21 +2473,26 @@ mod tests {
 
     // The read's tolerance is for configs already on disk: saving one still
     // refuses the key, so the next save writes the handle.
-    #[test]
-    fn a_tab_name_that_does_not_restate_the_handle_is_still_refused_on_write() {
-        let (_cfg, _root, workspace) = test_workspace();
+    #[tokio::test]
+    async fn a_tab_name_that_does_not_restate_the_handle_is_still_refused_on_write() {
+        let (_cfg, root, state, _workspace) = team_app();
         let mut config = sample_config();
         config.members[0]
             .env
             .insert("CHAN_TAB_NAME".into(), "Custom".into());
-        let err = write_team_config(&workspace, "new-team-1", &config, None)
-            .expect_err("a typed CHAN_TAB_NAME is refused on write");
+        let (status, _, body) = write_answer(&state, "", write_body("new-team-1", &config)).await;
+        let err = body["error"].as_str().unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "a typed CHAN_TAB_NAME is refused on write: {body}"
+        );
         assert!(
             err.contains("CHAN_TAB_NAME") && err.contains("@@Lead"),
             "got: {err}"
         );
         assert!(
-            workspace.read_text("new-team-1/config.toml").is_err(),
+            !root.path().join("new-team-1").exists(),
             "nothing is written"
         );
     }
@@ -1534,7 +2544,7 @@ mod tests {
     #[test]
     fn bootstrap_roster_shows_agent_and_per_agent_poke_chords() {
         let (_cfg, _root, workspace) = test_workspace();
-        write_team_config(&workspace, "new-team-1", &sample_config(), None).unwrap();
+        write_team_fixture(&workspace, "new-team-1", &sample_config(), None).unwrap();
         let bootstrap = workspace.read_text("new-team-1/bootstrap.md").unwrap();
 
         // Roster carries the agent column + each member's agent value.
@@ -2183,7 +3193,7 @@ sleep 3"
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
-        write_team_config(&workspace, "saved", &sample_config(), None).unwrap();
+        write_team_fixture(&workspace, "saved", &sample_config(), None).unwrap();
         let generated = workspace.read_text("saved/config.toml").unwrap();
         let (header, members) = generated.split_once("[[members]]").unwrap();
         let reordered = header.lines().rev().collect::<Vec<_>>().join("\n");
@@ -2322,7 +3332,7 @@ sleep 3"
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
-        write_team_config(&workspace, "saved", &sample_config(), Some("Custom brief.")).unwrap();
+        write_team_fixture(&workspace, "saved", &sample_config(), Some("Custom brief.")).unwrap();
         let kept = workspace.read_text("saved/bootstrap.md").unwrap();
         let state = Arc::new(AppState {
             token: Some("secret".to_string()),
@@ -2364,7 +3374,8 @@ sleep 3"
     /// With `keep_bootstrap`, a file that appears at `bootstrap.md`
     /// after the create's own look and before its publication is kept and
     /// the write succeeds; a directory there, made before the request or at
-    /// that same point, is the refusal to preserve it, and stays.
+    /// that same point, is the refusal to preserve it, which names the
+    /// config written before it, and stays.
     #[tokio::test]
     async fn write_route_keep_bootstrap_keeps_a_late_file_and_refuses_a_directory() {
         let cfg = tempfile::TempDir::new().unwrap();
@@ -2428,7 +3439,8 @@ sleep 3"
                 kept,
             ));
             let refused = Some(format!(
-                "cannot preserve {dir}/bootstrap.md: path is not a regular file"
+                "cannot preserve {dir}/bootstrap.md: path is not a regular file \
+                 ({dir}/config.toml was written)"
             ));
             expected.push(match entry {
                 Some("file") => (dir, true, StatusCode::OK, None, "# theirs\n".to_string()),
@@ -2449,6 +3461,3287 @@ sleep 3"
             read_team_config(&workspace, "late-file").unwrap(),
             sample_config(),
             "the config beside a kept bootstrap.md is written"
+        );
+    }
+
+    // ---- a write under one admission of the path gate ---------------------
+
+    /// How long a test waits for a step of a write before it fails.
+    const BOUND: Duration = Duration::from_secs(10);
+
+    /// The batch's answer to a close of the editors under way.
+    const FROZEN: &str = "the workspace is closing or being reset, so the team config write was \
+                          not applied; retry once it is open";
+
+    /// A served tenant over an empty workspace, with the bearer token the
+    /// requests below carry. Its self-write notes outlive a slow run, so a
+    /// test reads a note or its absence, never its expiry.
+    fn team_app() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<AppState>,
+        Arc<chan_workspace::Workspace>,
+    ) {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        let state = Arc::new(AppState {
+            token: Some("secret".to_string()),
+            self_writes: Arc::new(crate::self_writes::SelfWrites::with_window(
+                Duration::from_secs(600),
+            )),
+            ..crate::state::test_support::workspace_app_state(
+                lib,
+                root.path().to_path_buf(),
+                workspace.clone(),
+            )
+        });
+        (cfg, root, state, workspace)
+    }
+
+    /// One request's status, `Retry-After` and JSON body.
+    type Answer = (StatusCode, Option<String>, Value);
+
+    /// One request through the tenant's router.
+    async fn answered(state: &Arc<AppState>, method: &str, uri: &str, body: String) -> Answer {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+
+        let content_type = if method == "POST" {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        let response = crate::router(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            retry,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// POST `/api/team-config/write` with `query` (`""` or `?w=..`).
+    async fn write_answer(state: &Arc<AppState>, query: &str, body: Value) -> Answer {
+        let uri = format!("/api/team-config/write{query}");
+        answered(state, "POST", &uri, body.to_string()).await
+    }
+
+    fn write_body(dir: &str, config: &TeamConfig) -> Value {
+        json!({ "dir": dir, "config": config })
+    }
+
+    /// The answer of a write that wrote.
+    fn written() -> Answer {
+        (StatusCode::OK, None, json!({}))
+    }
+
+    /// `sample_config` with one field changed, so its text differs.
+    fn edited_config() -> TeamConfig {
+        let mut config = sample_config();
+        config.tab_group = "edited".into();
+        config
+    }
+
+    fn toml_of(config: &TeamConfig) -> String {
+        toml::to_string_pretty(config).unwrap()
+    }
+
+    /// The names a directory holds, sorted, or `None` where it is missing.
+    fn entries_in(dir: &Path) -> Option<Vec<String>> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .ok()?
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        Some(names)
+    }
+
+    fn names(names: &[&str]) -> Option<Vec<String>> {
+        Some(names.iter().map(|name| name.to_string()).collect())
+    }
+
+    /// Everything a written team directory holds.
+    fn whole_team() -> Option<Vec<String>> {
+        names(&[
+            "bootstrap.md",
+            "config.toml",
+            "followups",
+            "journals",
+            "tasks",
+        ])
+    }
+
+    type Frames = tokio::sync::mpsc::UnboundedReceiver<String>;
+
+    /// The frames a page heard since the last look.
+    fn drain(frames: &mut Frames) -> Vec<Value> {
+        let mut heard = Vec::new();
+        while let Ok(raw) = frames.try_recv() {
+            heard.push(serde_json::from_str(&raw).unwrap());
+        }
+        heard
+    }
+
+    /// How many `$http` updates a page heard since the last look.
+    fn http_updates(frames: &mut Frames) -> usize {
+        drain(frames)
+            .iter()
+            .filter(|frame| {
+                frame["type"] == "updates" && frame["updates"][0]["clientID"] == "$http"
+            })
+            .count()
+    }
+
+    /// A page's first attach to `path`, its snapshot already read.
+    async fn attach_page(
+        state: &Arc<AppState>,
+        path: &str,
+    ) -> (crate::doc_sessions::DocAttachHandle, Frames) {
+        let workspace = state.try_workspace().unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, path, "w-page", None)
+            .await
+            .expect("attach");
+        let mut frames = page.take_frames();
+        assert!(
+            !drain(&mut frames).is_empty(),
+            "fixture: the page's snapshot"
+        );
+        (page, frames)
+    }
+
+    /// Wait for `done`, failing where it does not come within [`BOUND`].
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + BOUND;
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A write held at its admitted point: the step says it is there, then
+    /// waits to be let go.
+    struct HeldWrite {
+        entered: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    fn hold_once_admitted(workspace: &chan_workspace::Workspace, dir: &str) -> HeldWrite {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        write_step::set(workspace.root(), dir, write_step::At::Admitted, move || {
+            let _ = entered_tx.send(());
+            let _ = released.recv_timeout(BOUND);
+        });
+        HeldWrite { entered, release }
+    }
+
+    /// A live session at `config.toml` takes the new text as a write of its
+    /// own: one `$http` step of its history, flushed, so the file and the
+    /// session agree.
+    #[tokio::test]
+    async fn a_live_session_takes_the_new_config_as_its_own_write() {
+        let (_cfg, _root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let (page, mut frames) = attach_page(&state, "t/config.toml").await;
+        let text = toml_of(&edited_config());
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").unwrap(),
+                view.content,
+                view.authority_version,
+                http_updates(&mut frames),
+            ),
+            (written(), text.clone(), text, 1, 1),
+            "(the answer, the file, the session's text, its version, the $http updates the \
+             page heard)"
+        );
+    }
+
+    /// A session in conflict at `config.toml` refuses the write as it
+    /// refuses a classic one, the sentence naming the file. The write stops
+    /// there: no `bootstrap.md`, the folders it made taken back, the folder
+    /// that was there kept, and the session and the file as they were.
+    #[tokio::test]
+    async fn a_conflicted_config_session_refuses_the_write_and_the_folders_it_made_go() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("t").unwrap();
+        workspace.write_text("t/config.toml", "base\n").unwrap();
+        let (page, mut frames) = attach_page(&state, "t/config.toml").await;
+        let session = Arc::clone(page.session());
+        session.apply_replace("c-1", "local\n").unwrap();
+        workspace.write_text("t/config.toml", "disk\n").unwrap();
+        let stat = workspace.stat("t/config.toml").unwrap();
+        session.test_force_conflict("disk\n".into(), &stat);
+        drain(&mut frames);
+        let before = session.http_read_view();
+        let (classic, retry, mut refusal) =
+            answered(&state, "PUT", "/api/fs/t/config.toml", "local\n".into()).await;
+        assert_eq!(
+            (classic, refusal["code"].clone()),
+            (StatusCode::CONFLICT, json!("write_conflict")),
+            "fixture: the classic write's refusal"
+        );
+        refusal["error"] = json!(format!(
+            "cannot write t/config.toml: {}",
+            refusal["error"].as_str().unwrap()
+        ));
+
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        let after = session.http_read_view();
+        assert_eq!(
+            (
+                answer,
+                entries_in(&root.path().join("t")),
+                workspace.read_text("t/config.toml").unwrap(),
+                (after.content, after.authority_version),
+                http_updates(&mut frames),
+            ),
+            (
+                (StatusCode::CONFLICT, retry, refusal),
+                names(&["config.toml"]),
+                "disk\n".to_string(),
+                (before.content, before.authority_version),
+                0,
+            ),
+            "(the answer, what the team directory holds, the file, the session's text and \
+             version, the $http updates the page heard)"
+        );
+    }
+
+    /// A history stored for `config.toml` with no live session is loaded
+    /// before the write is admitted, and its session takes the text at the
+    /// history's next version.
+    #[tokio::test]
+    async fn a_stored_config_history_is_loaded_and_takes_the_write() {
+        let (_cfg, _root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let old = workspace.read_text("t/config.toml").unwrap();
+        let stat = workspace.stat("t/config.toml").unwrap();
+        let history = crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "t/config.toml",
+            old.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        let text = toml_of(&edited_config());
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        let session = state.doc_sessions.get("t/config.toml").map(|session| {
+            let view = session.http_read_view();
+            (view.content, view.authority_version, view.epoch)
+        });
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").unwrap(),
+                session
+            ),
+            (written(), text.clone(), Some((text, 8, Some(history)))),
+            "(the answer, the file, the loaded session's text, version and history)"
+        );
+    }
+
+    /// A history stored for a `config.toml` whose file is gone is retired
+    /// under the write's admission, and the file is created as a new one.
+    #[tokio::test]
+    async fn a_history_whose_config_is_gone_is_retired_and_the_file_created() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let old = workspace.read_text("t/config.toml").unwrap();
+        let stat = workspace.stat("t/config.toml").unwrap();
+        let history = crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "t/config.toml",
+            old.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
+        // Read from the store alone, so it reads the same with the file gone.
+        let stored =
+            || crate::doc_sessions::cold_authority(&workspace, "t/config.toml", &old, &stat);
+        assert_eq!(
+            stored(),
+            Some((history, 7)),
+            "fixture: the history is stored"
+        );
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").ok(),
+                stored(),
+                state.doc_sessions.get("t/config.toml").is_none(),
+            ),
+            (written(), Some(toml_of(&edited_config())), None, true),
+            "(the answer, the file, the history stored for the path, no session)"
+        );
+    }
+
+    /// The batch's answer to a close of the editors: 503 with `Retry-After`.
+    fn frozen() -> Answer {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1".to_string()),
+            json!({ "error": FROZEN }),
+        )
+    }
+
+    /// A close of the editors under way refuses the write, 503 with
+    /// `Retry-After`, and nothing is made.
+    #[tokio::test]
+    async fn a_close_of_the_editors_refuses_the_write_with_nothing_made() {
+        let (_cfg, root, state, _workspace) = team_app();
+        let _frozen = state.doc_sessions.freeze();
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        assert_eq!(
+            (answer, entries_in(&root.path().join("t"))),
+            (frozen(), None),
+            "(the answer, the team directory)"
+        );
+    }
+
+    /// A close that begins once the write is admitted is seen before the
+    /// job that makes the folders is started.
+    #[tokio::test]
+    async fn a_close_begun_once_the_write_is_admitted_refuses_it_before_its_folders_job() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_cfg, root, state, workspace) = team_app();
+        let (tx, began) = std::sync::mpsc::channel();
+        write_step::set(workspace.root(), "t", write_step::At::Admitted, {
+            let state = Arc::clone(&state);
+            move || tx.send(state.doc_sessions.freeze()).unwrap()
+        });
+        let started = Arc::new(AtomicBool::new(false));
+        write_step::set(workspace.root(), "t", write_step::At::Folders, {
+            let started = Arc::clone(&started);
+            move || started.store(true, Ordering::SeqCst)
+        });
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        let hold = began.try_recv();
+        assert_eq!(
+            (
+                hold.is_ok(),
+                answer,
+                started.load(Ordering::SeqCst),
+                entries_in(&root.path().join("t")),
+            ),
+            (true, frozen(), false, None),
+            "(the close began at the step, the answer, the folders job started, the team \
+             directory)"
+        );
+    }
+
+    /// A close that begins as the job that makes the folders starts is seen
+    /// by that job before its first mkdir: the batch's own refusal, with
+    /// nothing made.
+    #[tokio::test]
+    async fn a_close_begun_as_the_folders_job_starts_makes_no_folder() {
+        let (_cfg, root, state, workspace) = team_app();
+        let (tx, began) = std::sync::mpsc::channel();
+        write_step::set(workspace.root(), "t", write_step::At::Folders, {
+            let state = Arc::clone(&state);
+            move || tx.send(state.doc_sessions.freeze()).unwrap()
+        });
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        let hold = began.try_recv();
+        assert_eq!(
+            (hold.is_ok(), answer, entries_in(&root.path().join("t"))),
+            (true, frozen(), None),
+            "(the close began at the step, the answer, the team directory)"
+        );
+    }
+
+    /// A config refused before it lands, here by a close of the editors that
+    /// begins as the job that puts it starts, takes back every folder this
+    /// write made: the subfolders, the team directory and the folder made
+    /// above it. The folder that was there stays.
+    #[tokio::test]
+    async fn a_config_refused_before_it_lands_takes_back_the_team_directory_it_made() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("teams").unwrap();
+        let (tx, began) = std::sync::mpsc::channel();
+        write_step::set(
+            workspace.root(),
+            "teams/a/b/config.toml",
+            write_step::At::Publish,
+            {
+                let state = Arc::clone(&state);
+                move || tx.send(state.doc_sessions.freeze()).unwrap()
+            },
+        );
+        let answer = write_answer(&state, "", write_body("teams/a/b", &sample_config())).await;
+        let hold = began.try_recv();
+        let refused = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1".to_string()),
+            json!({
+                "error": "cannot write teams/a/b/config.toml: the workspace is closing or \
+                          being reset, so the write was not applied; retry once it is open"
+            }),
+        );
+        assert_eq!(
+            (hold.is_ok(), answer, entries_in(&root.path().join("teams"))),
+            (true, refused, names(&[])),
+            "(the close began at the step, the answer, what the folder that was there holds)"
+        );
+    }
+
+    /// A `bootstrap.md` whose session took the text and could not flush it
+    /// is refused as the classic write is, 503 `write_unflushed` with no
+    /// `Retry-After`, in a sentence that names the file and the config that
+    /// landed before it. The config and the folders this write made stay,
+    /// and the session holds the bootstrap's text.
+    #[tokio::test]
+    async fn an_unflushed_bootstrap_is_refused_naming_the_config_that_landed() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("t").unwrap();
+        workspace
+            .write_text("t/config.toml", &toml_of(&sample_config()))
+            .unwrap();
+        workspace
+            .write_text("t/bootstrap.md", "# theirs\n")
+            .unwrap();
+        let (page, _frames) = attach_page(&state, "t/bootstrap.md").await;
+        let epoch = page.session().epoch();
+        page.session().test_fail_after_preflight();
+        let edited = edited_config();
+        let (status, retry, body) = write_answer(&state, "", write_body("t", &edited)).await;
+        assert_eq!(
+            (
+                (status, retry),
+                body["error"].clone(),
+                (
+                    body["code"].clone(),
+                    body["authority_version"].clone(),
+                    body["authority_epoch"].clone()
+                ),
+                workspace.read_text("t/config.toml").unwrap(),
+                entries_in(&root.path().join("t")),
+                root.path().join("t/bootstrap.md").is_dir(),
+                page.session().http_read_view().content,
+            ),
+            (
+                (StatusCode::SERVICE_UNAVAILABLE, None),
+                json!(
+                    "cannot write t/bootstrap.md: doc session accepted the write but the disk \
+                     flush failed; retry (t/config.toml was written)"
+                ),
+                (json!("write_unflushed"), json!(1), json!(epoch)),
+                toml_of(&edited),
+                whole_team(),
+                true,
+                generate_bootstrap_md("t", &edited, None),
+            ),
+            "(status and Retry-After, the sentence, (code, version, history), the config, what \
+             the team directory holds, a folder where the seam put one, the session's text)"
+        );
+    }
+
+    /// With `keep_config`, a regular `config.toml` is kept with no session
+    /// asked: its live session, its text and the file are as they were.
+    #[tokio::test]
+    async fn a_kept_config_leaves_its_live_session_as_it_was() {
+        let (_cfg, _root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let kept = format!(
+            "# local notes\n{}",
+            workspace.read_text("t/config.toml").unwrap()
+        );
+        workspace.write_text("t/config.toml", &kept).unwrap();
+        let (page, mut frames) = attach_page(&state, "t/config.toml").await;
+        let session = Arc::clone(page.session());
+        let version = session.http_read_view().authority_version;
+        let mut body = write_body("t", &edited_config());
+        body["keep_config"] = json!(true);
+        body["keep_bootstrap"] = json!(true);
+        let answer = write_answer(&state, "", body).await;
+        let after = session.http_read_view();
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").unwrap(),
+                (after.content, after.authority_version),
+                drain(&mut frames).len(),
+                state
+                    .doc_sessions
+                    .get("t/config.toml")
+                    .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+                session.is_removed(),
+            ),
+            (written(), kept.clone(), (kept, version), 0, true, false),
+            "(the answer, the file, the session's text and version, the frames the page \
+             heard, the registry's session at the path, removed)"
+        );
+    }
+
+    /// Each file the write puts on the disk is noted as the requesting
+    /// window's write, `?w=` naming it, or as a windowless one, and a file
+    /// whose write failed is left with no note.
+    #[tokio::test]
+    async fn the_files_written_are_noted_for_the_requesting_window() {
+        use crate::self_writes::SelfWriteOrigin;
+
+        let (_cfg, _root, state, workspace) = team_app();
+        let origins = |dir: &str| {
+            (
+                state.self_writes.origin(&format!("{dir}/config.toml")),
+                state.self_writes.origin(&format!("{dir}/bootstrap.md")),
+            )
+        };
+        let window = |id: &str| SelfWriteOrigin::Window(id.to_string());
+
+        let named = write_answer(
+            &state,
+            "?w=w-1&root=workspace",
+            write_body("named", &sample_config()),
+        )
+        .await;
+        let plain = write_answer(&state, "", write_body("plain", &sample_config())).await;
+        let mut keeping = write_body("kept", &sample_config());
+        keeping["keep_config"] = json!(true);
+        keeping["keep_bootstrap"] = json!(true);
+        let kept = write_answer(&state, "?w=w-2", keeping).await;
+        workspace.create_dir("failed/bootstrap.md").unwrap();
+        let (failed, _, _) =
+            write_answer(&state, "?w=w-3", write_body("failed", &sample_config())).await;
+        assert_eq!(
+            (
+                (named, origins("named")),
+                (plain, origins("plain")),
+                (kept, origins("kept")),
+                (failed, origins("failed")),
+            ),
+            (
+                (written(), (window("w-1"), window("w-1"))),
+                (
+                    written(),
+                    (SelfWriteOrigin::Windowless, SelfWriteOrigin::Windowless)
+                ),
+                (written(), (window("w-2"), window("w-2"))),
+                (
+                    StatusCode::BAD_REQUEST,
+                    (window("w-3"), SelfWriteOrigin::Unnoted)
+                ),
+            ),
+            "each write's answer and the notes of its (config.toml, bootstrap.md): named by \
+             ?w=, with no window, created under the keep flags, and with a bootstrap.md that \
+             cannot be written"
+        );
+    }
+
+    /// A draft or filesystem identity on the write is refused as the create
+    /// route refuses one, and nothing is made.
+    #[tokio::test]
+    async fn a_draft_or_filesystem_identity_is_refused_as_the_create_route_refuses_it() {
+        let (_cfg, root, state, _workspace) = team_app();
+        for tag in ["root=filesystem", "root=draft", "draft_id=d-1"] {
+            let create = answered(
+                &state,
+                "POST",
+                &format!("/api/fs?{tag}"),
+                json!({ "path": "n.md", "is_dir": false }).to_string(),
+            )
+            .await;
+            let write = write_answer(
+                &state,
+                &format!("?{tag}"),
+                write_body("t", &sample_config()),
+            )
+            .await;
+            assert_eq!(
+                (create.0, &write),
+                (StatusCode::BAD_REQUEST, &create),
+                "{tag}: (the create route's status, the write's answer beside the create's)"
+            );
+        }
+        assert_eq!(
+            (
+                entries_in(&root.path().join("t")),
+                root.path().join("n.md").exists()
+            ),
+            (None, false),
+            "nothing is made"
+        );
+    }
+
+    /// A file where one of the team's folders belongs refuses the write at
+    /// its first look, before anything is admitted or made.
+    #[tokio::test]
+    async fn a_file_where_a_subfolder_belongs_refuses_the_write_with_nothing_made() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("t/tasks").unwrap();
+        std::fs::write(root.path().join("t/journals"), "not a folder").unwrap();
+        let (status, _, body) = write_answer(&state, "", write_body("t", &sample_config())).await;
+        let error = body["error"].as_str().unwrap_or_default().to_string();
+        assert_eq!(
+            (
+                status,
+                error.starts_with("cannot create t/journals: "),
+                entries_in(&root.path().join("t")),
+            ),
+            (StatusCode::BAD_REQUEST, true, names(&["journals", "tasks"])),
+            "{error}: (the status, the sentence names the folder, what the team directory \
+             holds)"
+        );
+    }
+
+    /// A file that takes a subfolder's name after the look under the lease
+    /// fails that folder's exclusive mkdir, and the folders this write
+    /// already made are taken back while they are empty: `tasks` goes, and
+    /// the team directory stays because the other program's file is in it.
+    #[tokio::test]
+    async fn a_file_put_at_a_subfolder_as_it_is_made_takes_back_the_folders_made_before_it() {
+        let (_cfg, root, state, workspace) = team_app();
+        let taken = chan_workspace::ChanError::PathAlreadyExists("t/journals".into());
+        let _hook =
+            chan_workspace::judged_publish_hooks::set(&workspace.root().join("t/journals"), {
+                let path = root.path().join("t/journals");
+                move || std::fs::write(&path, "theirs").unwrap()
+            });
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        assert_eq!(
+            (answer, entries_in(&root.path().join("t"))),
+            (
+                (
+                    StatusCode::BAD_REQUEST,
+                    None,
+                    json!({ "error": format!("cannot create t/journals: {taken}") })
+                ),
+                names(&["journals"])
+            ),
+            "(the answer, what the team directory holds)"
+        );
+    }
+
+    /// A directory at `bootstrap.md` refuses that file's write once
+    /// `config.toml` has landed: the sentence names both, and the config and
+    /// the folders this write made stay.
+    #[tokio::test]
+    async fn a_directory_at_bootstrap_is_refused_naming_the_config_that_landed() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("t/bootstrap.md").unwrap();
+        let refused = workspace
+            .write_text("t/bootstrap.md", "text")
+            .expect_err("fixture: the facade refuses to write over a directory");
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").ok(),
+                entries_in(&root.path().join("t")),
+                root.path().join("t/bootstrap.md").is_dir(),
+            ),
+            (
+                (
+                    StatusCode::BAD_REQUEST,
+                    None,
+                    json!({
+                        "error": format!(
+                            "cannot write t/bootstrap.md: {refused} (t/config.toml was written)"
+                        )
+                    })
+                ),
+                Some(toml_of(&sample_config())),
+                whole_team(),
+                true,
+            ),
+            "(the answer, the config, what the team directory holds, bootstrap.md still a \
+             directory)"
+        );
+    }
+
+    /// While a write is held under its admission, its two files are
+    /// claimed and the subfolders that were already there are not held: a
+    /// create under one is admitted, and a write of `config.toml` is busy.
+    #[tokio::test]
+    async fn a_held_write_claims_its_two_files_and_leaves_existing_subfolders_to_others() {
+        let (_cfg, _root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let held = hold_once_admitted(&workspace, "t");
+        let mut write = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { write_answer(&state, "", write_body("t", &edited_config())).await }
+        });
+        tokio::select! {
+            answer = &mut write => panic!("the write answered before it was held: {answer:?}"),
+            reached = tokio::time::timeout(BOUND, held.entered) => {
+                reached.expect("the write reaches its admitted point").unwrap()
+            }
+        }
+        let create = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            json!({ "path": "t/tasks/t.md", "is_dir": false, "content": "task" }).to_string(),
+        )
+        .await;
+        let (put, retry, body) =
+            answered(&state, "PUT", "/api/fs/t/config.toml", "other".into()).await;
+        let still_held = held.release.send(()).is_ok();
+        let answer = tokio::time::timeout(BOUND, write)
+            .await
+            .expect("the write answers once let go")
+            .unwrap();
+        assert_eq!(
+            (
+                still_held,
+                create.0,
+                (put, retry, body["code"].clone()),
+                answer,
+                workspace.read_text("t/config.toml").unwrap(),
+            ),
+            (
+                true,
+                StatusCode::CREATED,
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_string()),
+                    json!("path_busy")
+                ),
+                written(),
+                toml_of(&edited_config()),
+            ),
+            "(the write was held throughout, a create under tasks/, a write of config.toml, \
+             the team write's answer, the config)"
+        );
+    }
+
+    /// The route's looks, mkdirs and writes run on the blocking pool: with
+    /// the pool held the request does not end, and the team directory's
+    /// mkdir and the two files' writes each run off the runtime's thread.
+    #[test]
+    fn the_write_route_makes_and_writes_on_the_blocking_pool() {
+        use crate::collab_sessions::worked_on;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_cfg, _root, state, workspace) = team_app();
+            let (tx, made) = std::sync::mpsc::channel();
+            let _hook = chan_workspace::judged_publish_hooks::set(
+                &workspace.root().join("pool-route"),
+                move || {
+                    let _ = tx.send(std::thread::current().id());
+                },
+            );
+            let config = worked_on::watch("pool-route/config.toml");
+            let bootstrap = worked_on::watch("pool-route/bootstrap.md");
+            let answer = crate::state::test_support::assert_uses_blocking_pool(write_answer(
+                &state,
+                "",
+                write_body("pool-route", &sample_config()),
+            ))
+            .await;
+            let here = std::thread::current().id();
+            let off_runtime = |seen: &std::sync::mpsc::Receiver<std::thread::ThreadId>| {
+                seen.try_iter()
+                    .map(|thread| thread != here)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                (
+                    answer,
+                    off_runtime(&made),
+                    off_runtime(&config),
+                    off_runtime(&bootstrap)
+                ),
+                (written(), vec![true], vec![true], vec![true]),
+                "(the answer, then whether each ran off the runtime's thread: the directory's                  mkdir, config.toml's write, bootstrap.md's)"
+            );
+        });
+    }
+
+    /// A folder that changes between the write's first look and its
+    /// admission is seen by the look under the lease, and the write plans
+    /// again from it: a subfolder removed meanwhile is made.
+    #[tokio::test]
+    async fn a_folder_removed_before_the_admission_is_planned_again_and_made() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let removed = Arc::new(AtomicBool::new(false));
+        write_step::set(workspace.root(), "t", write_step::At::Plan, {
+            let (removed, journals) = (Arc::clone(&removed), root.path().join("t/journals"));
+            move || {
+                std::fs::remove_dir(journals).unwrap();
+                removed.store(true, Ordering::SeqCst);
+            }
+        });
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                removed.load(Ordering::SeqCst),
+                answer,
+                entries_in(&root.path().join("t")),
+                root.path().join("t/journals").is_dir(),
+                workspace.read_text("t/config.toml").unwrap(),
+            ),
+            (
+                true,
+                written(),
+                whole_team(),
+                true,
+                toml_of(&edited_config())
+            ),
+            "(the step ran, the answer, what the team directory holds, journals a folder, \
+             the config)"
+        );
+    }
+
+    /// A second change of the folders, under the second plan, ends the
+    /// write: 503 `path_busy` with `Retry-After`, nothing made or written,
+    /// and nothing held.
+    #[tokio::test]
+    async fn a_second_folder_change_answers_busy_with_nothing_made() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let config = workspace.read_text("t/config.toml").unwrap();
+        write_step::set(workspace.root(), "t", write_step::At::Plan, {
+            let (ws_root, team) = (workspace.root().to_path_buf(), root.path().join("t"));
+            move || {
+                std::fs::remove_dir(team.join("journals")).unwrap();
+                write_step::set(&ws_root, "t", write_step::At::Plan, move || {
+                    std::fs::remove_dir(team.join("followups")).unwrap();
+                });
+            }
+        });
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                answer,
+                entries_in(&root.path().join("t")),
+                workspace.read_text("t/config.toml").unwrap(),
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_string()),
+                    json!({ "error": "path busy", "code": "path_busy" })
+                ),
+                names(&["bootstrap.md", "config.toml", "tasks"]),
+                config,
+                0,
+                true,
+            ),
+            "(the answer, what the team directory holds, the config, the gate's keys in use, \
+             no fence raised)"
+        );
+    }
+
+    /// A team directory is written, noted and named in the one spelling the
+    /// gate keys on, however the request spelled it; a spelling that names
+    /// no directory inside the workspace is refused with nothing made.
+    #[tokio::test]
+    async fn a_team_directory_is_written_and_named_in_one_spelling() {
+        let (_cfg, root, state, workspace) = team_app();
+        for (named, dir) in [("teams/a/", "teams/a"), ("./teams/b", "teams/b")] {
+            let answer = write_answer(&state, "", write_body(named, &sample_config())).await;
+            assert_eq!(
+                (
+                    answer,
+                    workspace.read_text(&format!("{dir}/bootstrap.md")).ok(),
+                    state
+                        .self_writes
+                        .origin(&format!("{dir}/config.toml"))
+                        .is_noted(),
+                    entries_in(&root.path().join(dir)),
+                ),
+                (
+                    written(),
+                    Some(generate_bootstrap_md(dir, &sample_config(), None)),
+                    true,
+                    whole_team(),
+                ),
+                "{named}: (the answer, the bootstrap, which names the directory, a note under \
+                 the config's one spelling, what the directory holds)"
+            );
+        }
+        let before = entries_in(root.path());
+        for (named, refused) in [
+            (".", chan_workspace::ChanError::PathEmpty),
+            ("a/../b", chan_workspace::ChanError::PathEscape),
+        ] {
+            let answer = write_answer(&state, "", write_body(named, &sample_config())).await;
+            assert_eq!(
+                (answer, entries_in(root.path())),
+                (
+                    (
+                        StatusCode::BAD_REQUEST,
+                        None,
+                        json!({ "error": format!("cannot create {named}: {refused}") })
+                    ),
+                    before.clone()
+                ),
+                "{named}: (the answer, what the workspace's root holds)"
+            );
+        }
+    }
+
+    /// A request dropped while its write is under way drops only its wait:
+    /// the write keeps its claims, and once let go it ends with the team
+    /// written and nothing held.
+    #[tokio::test]
+    async fn a_request_dropped_mid_write_still_ends_with_the_team_written() {
+        let (_cfg, root, state, workspace) = team_app();
+        let held = hold_once_admitted(&workspace, "t");
+        let mut request = Box::pin(write_answer(&state, "", write_body("t", &sample_config())));
+        tokio::select! {
+            answer = &mut request => panic!("the write answered before it was held: {answer:?}"),
+            reached = tokio::time::timeout(BOUND, held.entered) => {
+                reached.expect("the write reaches its admitted point").unwrap()
+            }
+        }
+        drop(request);
+        assert_eq!(
+            (
+                state.gate.fences().covers("t/config.toml"),
+                entries_in(&root.path().join("t"))
+            ),
+            (true, None),
+            "held: (config.toml claimed, the team directory)"
+        );
+        held.release.send(()).unwrap();
+        until("the write ends with nothing held", || {
+            workspace.exists("t/bootstrap.md") && state.gate.test_keys_in_use() == 0
+        })
+        .await;
+        assert_eq!(
+            (
+                workspace.read_text("t/config.toml").ok(),
+                workspace.read_text("t/bootstrap.md").ok(),
+                entries_in(&root.path().join("t")),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                Some(toml_of(&sample_config())),
+                Some(generate_bootstrap_md("t", &sample_config(), None)),
+                whole_team(),
+                true
+            ),
+            "(the config, the bootstrap, what the team directory holds, no fence raised)"
+        );
+    }
+
+    /// A live session at a `config.toml` with no file at its name, as a
+    /// page's new document has none, is asked before anything proves the
+    /// name free: it takes the text and its flush creates the file.
+    #[tokio::test]
+    async fn a_session_with_no_file_at_its_name_takes_the_write_and_the_file_is_created() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        // A file timed before 1970 gives its session no file time, so the
+        // session judges a write by its own look at the path.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.path().join("t/config.toml"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH - Duration::from_secs(86_400))
+            .unwrap();
+        let (page, mut frames) = attach_page(&state, "t/config.toml").await;
+        let session = Arc::clone(page.session());
+        assert_eq!(session.token(), None, "fixture: no file time");
+        std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
+        let text = toml_of(&edited_config());
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        let view = session.http_read_view();
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").ok(),
+                (view.content, view.authority_version),
+                http_updates(&mut frames),
+                state
+                    .doc_sessions
+                    .get("t/config.toml")
+                    .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+                session.is_removed(),
+            ),
+            (written(), Some(text.clone()), (text, 1), 1, true, false),
+            "(the answer, the file, the session's text and version, the $http updates the \
+             page heard, the registry's session at the path, removed)"
+        );
+    }
+
+    /// A write's status, `Retry-After`, code and sentence.
+    type Refused = (StatusCode, Option<String>, Value, Value);
+
+    /// A `config.toml` and its session: the file's text, the session's text
+    /// and version, whether it holds a conflict, whether it is removed, and
+    /// whether it is still the registry's session at the path.
+    type Held = (Option<String>, String, u64, bool, bool, bool);
+
+    /// What a write, the watcher's look at the removal and a second write
+    /// each leave at a `config.toml` whose live session holds a file time
+    /// and whose file another program removed, `typed` saying whether a
+    /// page pushed a line into the session first. With them, the team's
+    /// `bootstrap.md` at the end.
+    async fn write_over_an_externally_removed_config(
+        typed: bool,
+    ) -> ((Refused, Held), Held, (Refused, Held), String) {
+        use crate::doc_sessions::changes::UpdateJson;
+        use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
+
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let old = workspace.read_text("t/config.toml").unwrap();
+        let (page, _frames) = attach_page(&state, "t/config.toml").await;
+        let session = Arc::clone(page.session());
+        if typed {
+            let update = UpdateJson {
+                client_id: "c-1".into(),
+                changes: serde_json::from_value(json!([[0, "# typed", ""], old.len()])).unwrap(),
+            };
+            let pushed = page.push(Ok(&workspace), 0, None, vec![update]).await;
+            assert!(pushed.is_ok(), "fixture: the page's push");
+        }
+        std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
+        let held = || -> Held {
+            let view = session.http_read_view();
+            (
+                workspace.read_text("t/config.toml").ok(),
+                view.content,
+                view.authority_version,
+                view.disk_conflicted,
+                session.is_removed(),
+                state
+                    .doc_sessions
+                    .get("t/config.toml")
+                    .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+            )
+        };
+        let write = || async {
+            let (status, retry, body) =
+                write_answer(&state, "", write_body("t", &edited_config())).await;
+            (status, retry, body["code"].clone(), body["error"].clone())
+        };
+        let first = (write().await, held());
+        state
+            .doc_sessions
+            .reconcile_event(
+                &workspace,
+                WatchEvent::file(
+                    WatchKind::Removed,
+                    "t/config.toml",
+                    WorkspaceGeneration::default(),
+                ),
+            )
+            .await;
+        // Past the time an observed removal must stand before it settles.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        let watched = held();
+        let retry = (write().await, held());
+        let bootstrap = workspace.read_text("t/bootstrap.md").unwrap();
+        (first, watched, retry, bootstrap)
+    }
+
+    /// A live session that holds a file time, whose file another program
+    /// removed, takes the write and cannot flush it: 503 `write_unflushed`
+    /// naming the file, the text in the session, merged with a line a page
+    /// pushed there, and no file made. The session is not removed. The
+    /// watcher's look at the removal turns it conflicted, since it holds
+    /// text no file does, and a retry is then that conflict's 409 until a
+    /// page resolves it. The session's text is never discarded, and the
+    /// write stops at the config both times.
+    #[tokio::test]
+    async fn a_write_over_a_config_removed_outside_keeps_what_its_session_holds() {
+        for typed in [false, true] {
+            let new = toml_of(&edited_config());
+            let (text, version) = if typed {
+                (format!("# typed\n{new}"), 2)
+            } else {
+                (new, 1)
+            };
+            let held = |conflicted: bool| -> Held {
+                (None, text.clone(), version, conflicted, false, true)
+            };
+            let unflushed: Refused = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                json!("write_unflushed"),
+                json!(
+                    "cannot write t/config.toml: doc session accepted the write but the disk \
+                     flush failed; retry"
+                ),
+            );
+            let conflict: Refused = (
+                StatusCode::CONFLICT,
+                None,
+                json!("write_conflict"),
+                json!("cannot write t/config.toml: file changed on disk since it was read"),
+            );
+            assert_eq!(
+                write_over_an_externally_removed_config(typed).await,
+                (
+                    (unflushed, held(false)),
+                    held(true),
+                    (conflict, held(true)),
+                    generate_bootstrap_md("t", &sample_config(), None),
+                ),
+                "a page's line pushed first {typed}: (the write and what it left, what the \
+                 watcher's look left, the retry and what it left, the bootstrap), each left as \
+                 (the file, the session's text, its version, conflicted, removed, registered)"
+            );
+        }
+    }
+
+    /// A session whose file is gone and that the watcher's look turned
+    /// removed, with `page` attached to it.
+    async fn removed_session(
+        state: &Arc<AppState>,
+        root: &Path,
+        path: &str,
+    ) -> (
+        crate::doc_sessions::DocAttachHandle,
+        Arc<crate::doc_sessions::DocSession>,
+    ) {
+        use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
+
+        let workspace = state.try_workspace().unwrap();
+        let (page, _frames) = attach_page(state, path).await;
+        let session = Arc::clone(page.session());
+        std::fs::remove_file(root.join(path)).unwrap();
+        state
+            .doc_sessions
+            .reconcile_event(
+                &workspace,
+                WatchEvent::file(WatchKind::Removed, path, WorkspaceGeneration::default()),
+            )
+            .await;
+        session.test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert!(session.is_removed(), "fixture: the session is removed");
+        (page, session)
+    }
+
+    /// A removed session at a `config.toml` with no file is evicted under
+    /// the write's admission, and the file is created as a new one.
+    #[tokio::test]
+    async fn a_removed_session_at_an_absent_config_is_evicted_and_the_file_created() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let (_page, session) = removed_session(&state, root.path(), "t/config.toml").await;
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").ok(),
+                state.doc_sessions.get("t/config.toml").is_none(),
+                session.is_removed(),
+            ),
+            (written(), Some(toml_of(&edited_config())), true, true),
+            "(the answer, the file, no session at the path, the old session still removed)"
+        );
+    }
+
+    /// A removed session at a `config.toml` whose file is back is the
+    /// reaper's to settle: the write is refused, 503 `path_busy` naming the
+    /// file, and neither the file nor the session is touched.
+    #[tokio::test]
+    async fn a_removed_session_over_a_config_that_is_back_refuses_the_write_as_busy() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let bootstrap = workspace.read_text("t/bootstrap.md").unwrap();
+        let (_page, session) = removed_session(&state, root.path(), "t/config.toml").await;
+        std::fs::write(root.path().join("t/config.toml"), "theirs = true\n").unwrap();
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").unwrap(),
+                workspace.read_text("t/bootstrap.md").unwrap(),
+                session.is_removed(),
+                state
+                    .doc_sessions
+                    .get("t/config.toml")
+                    .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+            ),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_string()),
+                    json!({
+                        "error": "cannot write t/config.toml: path busy",
+                        "code": "path_busy"
+                    })
+                ),
+                "theirs = true\n".to_string(),
+                bootstrap,
+                true,
+                true,
+            ),
+            "(the answer, the config, the bootstrap, the session removed, still the \
+             registry's)"
+        );
+    }
+
+    // ---- what another program does while a write is under way -------------
+
+    /// A step that begins a close of the editors, and the end a test reads
+    /// whether it ran from: the hold stays in the channel, so the close
+    /// lasts until the test drops that end.
+    fn close_begins(
+        state: &Arc<AppState>,
+    ) -> (
+        impl FnOnce() + Send + 'static,
+        std::sync::mpsc::Receiver<crate::collab_sessions::FreezeHold>,
+    ) {
+        let (tx, began) = std::sync::mpsc::channel();
+        let state = Arc::clone(state);
+        (move || tx.send(state.doc_sessions.freeze()).unwrap(), began)
+    }
+
+    /// [`close_begins`], for a close of the drawings' editors alone: the
+    /// documents' editors are not frozen by it.
+    fn drawings_close_begins(
+        state: &Arc<AppState>,
+    ) -> (
+        impl FnOnce() + Send + 'static,
+        std::sync::mpsc::Receiver<crate::collab_sessions::FreezeHold>,
+    ) {
+        let (tx, began) = std::sync::mpsc::channel();
+        let state = Arc::clone(state);
+        (
+            move || tx.send(state.scene_sessions.freeze()).unwrap(),
+            began,
+        )
+    }
+
+    /// One file's answer to a close of the editors: 503 with `Retry-After`,
+    /// in a sentence that names the file.
+    fn frozen_file(rel: &str) -> Answer {
+        frozen_file_noting(rel, "")
+    }
+
+    /// [`frozen_file`], its sentence ending with `note`, the config that
+    /// landed before the file.
+    fn frozen_file_noting(rel: &str, note: &str) -> Answer {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1".to_string()),
+            json!({
+                "error": format!(
+                    "cannot write {rel}: the workspace is closing or being reset, so the write \
+                     was not applied; retry once it is open{note}"
+                )
+            }),
+        )
+    }
+
+    /// One file's answer where its name is busy: 503 `path_busy` with
+    /// `Retry-After`, in a sentence that names the file and ends with
+    /// `note`, the config that landed before it or nothing.
+    fn busy_file(rel: &str, note: &str) -> Answer {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1".to_string()),
+            json!({
+                "error": format!("cannot write {rel}: path busy{note}"),
+                "code": "path_busy"
+            }),
+        )
+    }
+
+    /// The answer to a kept file whose name holds something that is not a
+    /// regular file, ending with `note`.
+    fn not_preserved(rel: &str, note: &str) -> Answer {
+        (
+            StatusCode::BAD_REQUEST,
+            None,
+            json!({
+                "error": format!("cannot preserve {rel}: path is not a regular file{note}")
+            }),
+        )
+    }
+
+    /// Whether `session` is still the registry's session at `path`.
+    fn registered(
+        state: &Arc<AppState>,
+        path: &str,
+        session: &Arc<crate::doc_sessions::DocSession>,
+    ) -> bool {
+        state
+            .doc_sessions
+            .get(path)
+            .is_some_and(|live| Arc::ptr_eq(&live, session))
+    }
+
+    /// `body` with its two keep flags set.
+    fn keeping(mut body: Value, config: bool, bootstrap: bool) -> Value {
+        body["keep_config"] = json!(config);
+        body["keep_bootstrap"] = json!(bootstrap);
+        body
+    }
+
+    /// A kept `bootstrap.md` is judged when its turn comes: one that was a
+    /// regular file at the write's look, and that another program removed
+    /// while `config.toml` was written, is created.
+    #[tokio::test]
+    async fn a_kept_bootstrap_removed_while_the_config_is_written_is_created() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace
+            .write_text("t/bootstrap.md", "# theirs\n")
+            .unwrap();
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Publish,
+            {
+                let bootstrap = root.path().join("t/bootstrap.md");
+                move || std::fs::remove_file(bootstrap).unwrap()
+            },
+        );
+        let body = keeping(write_body("t", &sample_config()), false, true);
+        let answer = write_answer(&state, "", body).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/bootstrap.md").ok(),
+                workspace.read_text("t/config.toml").ok(),
+            ),
+            (
+                written(),
+                Some(generate_bootstrap_md("t", &sample_config(), None)),
+                Some(toml_of(&sample_config())),
+            ),
+            "(the answer, the bootstrap, the config)"
+        );
+    }
+
+    /// A kept `bootstrap.md` that was a regular file at the write's look,
+    /// and that another program replaced with a directory while
+    /// `config.toml` was written, is refused when its turn comes, in a
+    /// sentence that names the config written before it. The config and
+    /// the folders stay.
+    #[tokio::test]
+    async fn a_kept_bootstrap_turned_into_a_directory_while_the_config_is_written_is_refused() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace
+            .write_text("t/bootstrap.md", "# theirs\n")
+            .unwrap();
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Publish,
+            {
+                let bootstrap = root.path().join("t/bootstrap.md");
+                move || {
+                    std::fs::remove_file(&bootstrap).unwrap();
+                    std::fs::create_dir(&bootstrap).unwrap();
+                }
+            },
+        );
+        let body = keeping(write_body("t", &sample_config()), false, true);
+        let answer = write_answer(&state, "", body).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").ok(),
+                entries_in(&root.path().join("t")),
+                root.path().join("t/bootstrap.md").is_dir(),
+            ),
+            (
+                not_preserved("t/bootstrap.md", " (t/config.toml was written)"),
+                Some(toml_of(&sample_config())),
+                whole_team(),
+                true,
+            ),
+            "(the answer, the config, what the team directory holds, bootstrap.md a directory)"
+        );
+    }
+
+    /// A kept `config.toml` that was a regular file at the write's look,
+    /// and that another program removed once the write was admitted, is
+    /// created when its turn comes.
+    #[tokio::test]
+    async fn a_kept_config_removed_since_the_look_is_created() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        write_step::set(workspace.root(), "t", write_step::At::Admitted, {
+            let config = root.path().join("t/config.toml");
+            move || std::fs::remove_file(config).unwrap()
+        });
+        let body = keeping(write_body("t", &edited_config()), true, true);
+        let answer = write_answer(&state, "", body).await;
+        assert_eq!(
+            (answer, workspace.read_text("t/config.toml").ok()),
+            (written(), Some(toml_of(&edited_config()))),
+            "(the answer, the config)"
+        );
+    }
+
+    /// A regular file another program puts at a kept `bootstrap.md` while
+    /// `config.toml` is written, after the write's look found the name
+    /// free, is kept as it is and takes no note.
+    #[tokio::test]
+    async fn a_file_put_at_a_kept_bootstrap_while_the_config_is_written_is_kept() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Publish,
+            {
+                let bootstrap = root.path().join("t/bootstrap.md");
+                move || std::fs::write(bootstrap, "# theirs\n").unwrap()
+            },
+        );
+        let body = keeping(write_body("t", &sample_config()), false, true);
+        let answer = write_answer(&state, "?w=w-1", body).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/bootstrap.md").ok(),
+                state.self_writes.origin("t/bootstrap.md"),
+                workspace.read_text("t/config.toml").ok(),
+            ),
+            (
+                written(),
+                Some("# theirs\n".to_string()),
+                crate::self_writes::SelfWriteOrigin::Unnoted,
+                Some(toml_of(&sample_config())),
+            ),
+            "(the answer, the bootstrap, its note, the config)"
+        );
+    }
+
+    /// A symlink another program puts at a kept `bootstrap.md` once the
+    /// write is admitted is refused, and neither it nor the file it names
+    /// is written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_put_at_a_kept_bootstrap_is_refused_with_its_target_as_it_was() {
+        let (_cfg, root, state, workspace) = team_app();
+        let kept = toml_of(&sample_config());
+        workspace.write_text("t/config.toml", &kept).unwrap();
+        workspace.write_text("peer.md", "# theirs\n").unwrap();
+        write_step::set(workspace.root(), "t", write_step::At::Admitted, {
+            let link = root.path().join("t/bootstrap.md");
+            move || std::os::unix::fs::symlink("../peer.md", link).unwrap()
+        });
+        let body = keeping(write_body("t", &edited_config()), true, true);
+        let answer = write_answer(&state, "?w=w-1", body).await;
+        assert_eq!(
+            (
+                answer,
+                root.path().join("t/bootstrap.md").is_symlink(),
+                workspace.read_text("peer.md").ok(),
+                state.self_writes.origin("t/bootstrap.md"),
+                workspace.read_text("t/config.toml").ok(),
+            ),
+            (
+                not_preserved("t/bootstrap.md", ""),
+                true,
+                Some("# theirs\n".to_string()),
+                crate::self_writes::SelfWriteOrigin::Unnoted,
+                Some(kept),
+            ),
+            "(the answer, bootstrap.md a symlink, the file it names, its note, the kept config)"
+        );
+    }
+
+    /// A kept `bootstrap.md` refused beside a kept `config.toml` names no
+    /// config as written, since this write wrote none: with a directory at
+    /// its name before the request, and with one put there once the write
+    /// is admitted. Nothing landed, so the folders this write made go.
+    #[tokio::test]
+    async fn a_refused_kept_bootstrap_beside_a_kept_config_names_no_config_as_written() {
+        let (_cfg, root, state, workspace) = team_app();
+        let kept = toml_of(&sample_config());
+        for (dir, late) in [("early", false), ("late", true)] {
+            workspace
+                .write_text(&format!("{dir}/config.toml"), &kept)
+                .unwrap();
+            let bootstrap = root.path().join(dir).join("bootstrap.md");
+            if late {
+                write_step::set(workspace.root(), dir, write_step::At::Admitted, {
+                    let bootstrap = bootstrap.clone();
+                    move || std::fs::create_dir(bootstrap).unwrap()
+                });
+            } else {
+                std::fs::create_dir(&bootstrap).unwrap();
+            }
+            let body = keeping(write_body(dir, &edited_config()), true, true);
+            let answer = write_answer(&state, "", body).await;
+            assert_eq!(
+                (
+                    answer,
+                    workspace.read_text(&format!("{dir}/config.toml")).ok(),
+                    entries_in(&root.path().join(dir)),
+                    bootstrap.is_dir(),
+                ),
+                (
+                    not_preserved(&format!("{dir}/bootstrap.md"), ""),
+                    Some(kept.clone()),
+                    names(&["bootstrap.md", "config.toml"]),
+                    true,
+                ),
+                "{dir}: (the answer, the kept config, what the team directory holds, \
+                 bootstrap.md a directory)"
+            );
+        }
+    }
+
+    /// A refused write takes back each empty folder it made, the ones
+    /// beside a folder it keeps included: with another program's file in
+    /// `followups`, that folder and the team directory above it stay, and
+    /// `tasks` and `journals` go.
+    #[tokio::test]
+    async fn a_refused_write_takes_back_the_empty_folders_beside_one_that_holds_a_file() {
+        let (_cfg, root, state, workspace) = team_app();
+        let (close, began) = close_begins(&state);
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Publish,
+            {
+                let theirs = root.path().join("t/followups/ext.md");
+                move || {
+                    std::fs::write(theirs, "theirs").unwrap();
+                    close();
+                }
+            },
+        );
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        let hold = began.try_recv();
+        assert_eq!(
+            (
+                hold.is_ok(),
+                answer,
+                entries_in(&root.path().join("t")),
+                std::fs::read_to_string(root.path().join("t/followups/ext.md")).ok(),
+            ),
+            (
+                true,
+                frozen_file("t/config.toml"),
+                names(&["followups"]),
+                Some("theirs".to_string()),
+            ),
+            "(the close began at the step, the answer, what the team directory holds, the \
+             other program's file)"
+        );
+    }
+
+    /// A mkdir that fails takes back each empty folder made before it, the
+    /// ones beside a folder it keeps included: with another program's file
+    /// in `journals` and one at `followups`, whose mkdir it fails, both and
+    /// the team directory stay, and `tasks` goes.
+    #[tokio::test]
+    async fn a_failed_mkdir_takes_back_the_empty_folders_beside_one_that_holds_a_file() {
+        let (_cfg, root, state, workspace) = team_app();
+        let taken = chan_workspace::ChanError::PathAlreadyExists("t/followups".into());
+        let _hook =
+            chan_workspace::judged_publish_hooks::set(&workspace.root().join("t/followups"), {
+                let team = root.path().join("t");
+                move || {
+                    std::fs::write(team.join("followups"), "theirs").unwrap();
+                    std::fs::write(team.join("journals/ext.md"), "theirs").unwrap();
+                }
+            });
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        assert_eq!(
+            (
+                answer,
+                entries_in(&root.path().join("t")),
+                entries_in(&root.path().join("t/journals")),
+                std::fs::read_to_string(root.path().join("t/followups")).ok(),
+            ),
+            (
+                (
+                    StatusCode::BAD_REQUEST,
+                    None,
+                    json!({ "error": format!("cannot create t/followups: {taken}") })
+                ),
+                names(&["followups", "journals"]),
+                names(&["ext.md"]),
+                Some("theirs".to_string()),
+            ),
+            "(the answer, what the team directory holds, what journals holds, the file at \
+             followups)"
+        );
+    }
+
+    /// A folder this write made that another program removed holds nothing
+    /// in place: a refused write still takes back the folders beside it and
+    /// the team directory above it.
+    #[tokio::test]
+    async fn a_refused_write_takes_back_the_folders_around_one_that_is_gone() {
+        let (_cfg, root, state, workspace) = team_app();
+        let (close, began) = close_begins(&state);
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Publish,
+            {
+                let followups = root.path().join("t/followups");
+                move || {
+                    std::fs::remove_dir(followups).unwrap();
+                    close();
+                }
+            },
+        );
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        let hold = began.try_recv();
+        assert_eq!(
+            (hold.is_ok(), answer, entries_in(&root.path().join("t"))),
+            (true, frozen_file("t/config.toml"), None),
+            "(the close began at the step, the answer, the team directory)"
+        );
+    }
+
+    /// A file that comes back to a `config.toml` whose removed session is
+    /// unsettled, after the write's look found the name free, is not
+    /// written over: 503 `path_busy` naming the file, with the file and the
+    /// session as they were and the folders this write made taken back.
+    #[tokio::test]
+    async fn a_config_back_at_a_removed_sessions_name_since_the_look_refuses_the_write_as_busy() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace
+            .write_text("t/config.toml", &toml_of(&sample_config()))
+            .unwrap();
+        let (_page, session) = removed_session(&state, root.path(), "t/config.toml").await;
+        write_step::set(workspace.root(), "t", write_step::At::Admitted, {
+            let config = root.path().join("t/config.toml");
+            move || std::fs::write(config, "theirs = true\n").unwrap()
+        });
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").ok(),
+                entries_in(&root.path().join("t")),
+                session.is_removed(),
+                registered(&state, "t/config.toml", &session),
+            ),
+            (
+                busy_file("t/config.toml", ""),
+                Some("theirs = true\n".to_string()),
+                names(&["config.toml"]),
+                true,
+                true,
+            ),
+            "(the answer, the config, what the team directory holds, the session removed, \
+             still the registry's)"
+        );
+    }
+
+    /// A file that comes back to a `bootstrap.md` whose removed session is
+    /// unsettled, while `config.toml` is written, is not written over: 503
+    /// `path_busy` naming the file and the config that landed, with the
+    /// file and the session as they were.
+    #[tokio::test]
+    async fn a_bootstrap_back_at_a_removed_sessions_name_is_refused_as_busy_naming_the_config() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let (_page, session) = removed_session(&state, root.path(), "t/bootstrap.md").await;
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Publish,
+            {
+                let bootstrap = root.path().join("t/bootstrap.md");
+                move || std::fs::write(bootstrap, "# theirs\n").unwrap()
+            },
+        );
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/bootstrap.md").ok(),
+                workspace.read_text("t/config.toml").ok(),
+                session.is_removed(),
+                registered(&state, "t/bootstrap.md", &session),
+            ),
+            (
+                busy_file("t/bootstrap.md", " (t/config.toml was written)"),
+                Some("# theirs\n".to_string()),
+                Some(toml_of(&edited_config())),
+                true,
+                true,
+            ),
+            "(the answer, the bootstrap, the config, the session removed, still the \
+             registry's)"
+        );
+    }
+
+    /// A file that comes back to a `bootstrap.md` with a stored history and
+    /// no session, while `config.toml` is written, is not written over: 503
+    /// `path_busy` naming the file and the config that landed, with the
+    /// file as it was, the history still stored and no session loaded.
+    #[tokio::test]
+    async fn a_bootstrap_back_at_a_stored_historys_name_is_refused_as_busy_its_history_kept() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let old = workspace.read_text("t/bootstrap.md").unwrap();
+        let stat = workspace.stat("t/bootstrap.md").unwrap();
+        let history = crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "t/bootstrap.md",
+            old.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        std::fs::remove_file(root.path().join("t/bootstrap.md")).unwrap();
+        // Read from the store alone, so it reads the same whatever the file
+        // holds.
+        let stored =
+            || crate::doc_sessions::cold_authority(&workspace, "t/bootstrap.md", &old, &stat);
+        assert_eq!(
+            stored(),
+            Some((history.clone(), 7)),
+            "fixture: the history is stored"
+        );
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Publish,
+            {
+                let bootstrap = root.path().join("t/bootstrap.md");
+                move || std::fs::write(bootstrap, "# theirs\n").unwrap()
+            },
+        );
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/bootstrap.md").ok(),
+                workspace.read_text("t/config.toml").ok(),
+                stored(),
+                state.doc_sessions.get("t/bootstrap.md").is_none(),
+            ),
+            (
+                busy_file("t/bootstrap.md", " (t/config.toml was written)"),
+                Some("# theirs\n".to_string()),
+                Some(toml_of(&edited_config())),
+                Some((history, 7)),
+                true,
+            ),
+            "(the answer, the bootstrap, the config, the history stored for the path, no \
+             session)"
+        );
+    }
+
+    /// A close of the editors that begins while the folders are made is
+    /// seen before the name of a kept `config.toml` that is gone is proved
+    /// free: the live session at that name is neither turned removed nor
+    /// evicted, no file is made, and the folders this write made go.
+    #[tokio::test]
+    async fn a_close_begun_as_the_folders_are_made_leaves_a_gone_kept_configs_session_live() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace
+            .write_text("t/config.toml", &toml_of(&sample_config()))
+            .unwrap();
+        let (page, _frames) = attach_page(&state, "t/config.toml").await;
+        let session = Arc::clone(page.session());
+        std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
+        let (close, began) = close_begins(&state);
+        let _hook =
+            chan_workspace::judged_publish_hooks::set(&workspace.root().join("t/followups"), close);
+        let body = keeping(write_body("t", &edited_config()), true, false);
+        let answer = write_answer(&state, "", body).await;
+        let hold = began.try_recv();
+        assert_eq!(
+            (
+                hold.is_ok(),
+                answer,
+                entries_in(&root.path().join("t")),
+                registered(&state, "t/config.toml", &session),
+                session.is_removed(),
+            ),
+            (true, frozen_file("t/config.toml"), names(&[]), true, false),
+            "(the close began as the last folder was made, the answer, what the team \
+             directory holds, the session still the registry's, removed)"
+        );
+    }
+
+    /// A close of the drawings' editors alone that begins ahead of the
+    /// proof that the name of a kept `config.toml` that is gone is free is
+    /// seen before that proof, which reads only the documents' close: the
+    /// live session at that name is neither turned removed nor evicted, no
+    /// file is made, and the folders this write made go.
+    #[tokio::test]
+    async fn a_drawings_close_begun_ahead_of_the_proof_leaves_a_gone_kept_configs_session_live() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace
+            .write_text("t/config.toml", &toml_of(&sample_config()))
+            .unwrap();
+        let (page, _frames) = attach_page(&state, "t/config.toml").await;
+        let session = Arc::clone(page.session());
+        std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
+        let (close, began) = drawings_close_begins(&state);
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Prepare,
+            close,
+        );
+        let body = keeping(write_body("t", &edited_config()), true, false);
+        let answer = write_answer(&state, "", body).await;
+        let hold = began.try_recv();
+        assert_eq!(
+            (
+                hold.is_ok(),
+                state.doc_sessions.freezes().held(),
+                answer,
+                entries_in(&root.path().join("t")),
+                registered(&state, "t/config.toml", &session),
+                session.is_removed(),
+            ),
+            (
+                true,
+                false,
+                frozen_file("t/config.toml"),
+                names(&[]),
+                true,
+                false
+            ),
+            "(the drawings' close began at the step, the documents' editors frozen, the \
+             answer, what the team directory holds, the session still the registry's, removed)"
+        );
+    }
+
+    /// What a write that replaces a `config.toml` no file has, over the
+    /// removed session at its name, answers and leaves when a close of the
+    /// editors begins under it: at the step ahead of the proof that the
+    /// name is free (`at_the_proof`), or as the last folder is made. With
+    /// the answer: whether the close began there, what the team directory
+    /// holds, and whether the session is still the registry's and removed.
+    async fn replace_over_a_removed_session_as_a_close_begins(
+        at_the_proof: bool,
+    ) -> (bool, Answer, Option<Vec<String>>, bool, bool) {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace
+            .write_text("t/config.toml", &toml_of(&sample_config()))
+            .unwrap();
+        let (_page, session) = removed_session(&state, root.path(), "t/config.toml").await;
+        let (close, began) = close_begins(&state);
+        let _hook = if at_the_proof {
+            write_step::set(
+                workspace.root(),
+                "t/config.toml",
+                write_step::At::Prepare,
+                close,
+            );
+            None
+        } else {
+            Some(chan_workspace::judged_publish_hooks::set(
+                &workspace.root().join("t/followups"),
+                close,
+            ))
+        };
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        let hold = began.try_recv();
+        (
+            hold.is_ok(),
+            answer,
+            entries_in(&root.path().join("t")),
+            registered(&state, "t/config.toml", &session),
+            session.is_removed(),
+        )
+    }
+
+    /// A close of the editors that begins once a replaced `config.toml`'s
+    /// removed session was found unsettled, ahead of the proof that its
+    /// name is free, is seen before that proof: the session is not evicted,
+    /// no file is made, and the folders this write made go.
+    #[tokio::test]
+    async fn a_close_begun_ahead_of_the_proof_of_a_free_name_leaves_a_removed_session() {
+        assert_eq!(
+            replace_over_a_removed_session_as_a_close_begins(true).await,
+            (true, frozen_file("t/config.toml"), names(&[]), true, true),
+            "(the close began at the step, the answer, what the team directory holds, the \
+             session still the registry's, removed)"
+        );
+    }
+
+    /// A close of the drawings' editors alone that begins once a replaced
+    /// `config.toml`'s removed session was found unsettled, ahead of the
+    /// proof that its name is free, is seen before that proof, which reads
+    /// only the documents' close: the session is not evicted, no file is
+    /// made, and the folders this write made go.
+    #[tokio::test]
+    async fn a_drawings_close_begun_ahead_of_the_proof_of_a_free_name_leaves_a_removed_session() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace
+            .write_text("t/config.toml", &toml_of(&sample_config()))
+            .unwrap();
+        let (_page, session) = removed_session(&state, root.path(), "t/config.toml").await;
+        let (close, began) = drawings_close_begins(&state);
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Prepare,
+            close,
+        );
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        let hold = began.try_recv();
+        assert_eq!(
+            (
+                hold.is_ok(),
+                state.doc_sessions.freezes().held(),
+                answer,
+                entries_in(&root.path().join("t")),
+                registered(&state, "t/config.toml", &session),
+                session.is_removed(),
+            ),
+            (
+                true,
+                false,
+                frozen_file("t/config.toml"),
+                names(&[]),
+                true,
+                true
+            ),
+            "(the drawings' close began at the step, the documents' editors frozen, the \
+             answer, what the team directory holds, the session still the registry's, removed)"
+        );
+    }
+
+    /// A close of the editors that begins while the folders are made is
+    /// seen by the replacement of `config.toml` before its removed session
+    /// is asked for: the same refusal, with the session as it was.
+    #[tokio::test]
+    async fn a_close_begun_as_the_folders_are_made_leaves_a_removed_session() {
+        assert_eq!(
+            replace_over_a_removed_session_as_a_close_begins(false).await,
+            (true, frozen_file("t/config.toml"), names(&[]), true, true),
+            "(the close began as the last folder was made, the answer, what the team \
+             directory holds, the session still the registry's, removed)"
+        );
+    }
+
+    /// The closes of the editors a test's steps began, kept until a step or
+    /// the test ends them.
+    type Closes = Arc<std::sync::Mutex<Vec<crate::collab_sessions::FreezeHold>>>;
+
+    /// How many closes `closes` holds, ending each.
+    fn end_closes(closes: &Closes) -> usize {
+        std::mem::take(&mut *closes.lock().unwrap()).len()
+    }
+
+    /// Begin a close of the editors, kept in `closes`, where a retirement
+    /// unlinks the stored history's record `record` (store-relative): inside
+    /// the proof that the name of a file whose live session's file is gone
+    /// is free, after the write's own look at the close. The proof meets the
+    /// close at its next look and ends there, its retirement standing. Until
+    /// the guard drops.
+    fn close_in_the_retirement(
+        state: &Arc<AppState>,
+        workspace: &Workspace,
+        record: &'static str,
+        closes: &Closes,
+    ) -> chan_workspace::sidecar_store::stages::Observing {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+        let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(closes));
+        stages::observe(move |at, named, reached| {
+            if at == store.as_path() && named == record && reached == Stage::Unlink {
+                closes.lock().unwrap().push(docs.freeze());
+            }
+            Ok(())
+        })
+    }
+
+    /// End every close in `closes` in the job that puts `rel`, before that
+    /// job's look at the close: a write that went on past the proof of a
+    /// free name would put the file.
+    fn end_closes_as_it_is_put(workspace: &Workspace, rel: &str, closes: &Closes) {
+        let closes = Arc::clone(closes);
+        write_step::set(workspace.root(), rel, write_step::At::Publish, move || {
+            end_closes(&closes);
+        });
+    }
+
+    /// A live session at `path`, attached over a stored history of `text`
+    /// at version 7, its file then removed by another program before the
+    /// watcher looked: live, clean and not removed. With the page and the
+    /// frames it has not heard yet, the session, and a reading of the
+    /// history from the store alone.
+    async fn gone_session_over_a_history(
+        state: &Arc<AppState>,
+        workspace: &Arc<Workspace>,
+        path: &'static str,
+        text: &str,
+    ) -> (
+        crate::doc_sessions::DocAttachHandle,
+        Frames,
+        Arc<crate::doc_sessions::DocSession>,
+        impl Fn() -> bool,
+    ) {
+        workspace.write_text(path, text).unwrap();
+        let stat = workspace.stat(path).unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(
+            workspace,
+            path,
+            text.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        let (page, frames) = attach_page(state, path).await;
+        let session = Arc::clone(page.session());
+        std::fs::remove_file(workspace.root().join(path)).unwrap();
+        let (workspace, text) = (Arc::clone(workspace), text.to_owned());
+        let stored =
+            move || crate::doc_sessions::cold_authority(&workspace, path, &text, &stat).is_some();
+        assert!(stored(), "fixture: the history is stored");
+        assert!(!session.is_removed(), "fixture: the session is not removed");
+        (page, frames, session, stored)
+    }
+
+    /// Whether a page heard its session's removal since the last look.
+    fn told_of_removal(frames: &mut Frames) -> bool {
+        drain(frames).iter().any(|frame| frame["type"] == "removed")
+    }
+
+    /// A close of the editors that begins inside the proof that a kept
+    /// `config.toml`'s name is free, after the write's own look at the
+    /// close, as the proof retires the history of the live session whose
+    /// file is gone, refuses the write naming the file, 503 with
+    /// `Retry-After`: no file is made, and the folders this write made go.
+    /// What the retirement did stands: the session is removed, its page told
+    /// and its history retired, and it is still the registry's.
+    #[tokio::test]
+    async fn a_close_begun_inside_the_proof_of_a_kept_configs_name_refuses_the_write() {
+        let (_cfg, root, state, workspace) = team_app();
+        let (_page, mut frames, session, stored) = gone_session_over_a_history(
+            &state,
+            &workspace,
+            "t/config.toml",
+            &toml_of(&sample_config()),
+        )
+        .await;
+        let closes = Closes::default();
+        let observing = close_in_the_retirement(
+            &state,
+            &workspace,
+            "lineage/d/t/f/config.toml/record",
+            &closes,
+        );
+        end_closes_as_it_is_put(&workspace, "t/config.toml", &closes);
+        let body = keeping(write_body("t", &edited_config()), true, false);
+        let answer = write_answer(&state, "", body).await;
+        drop(observing);
+        assert_eq!(
+            (
+                end_closes(&closes),
+                answer,
+                entries_in(&root.path().join("t")),
+                registered(&state, "t/config.toml", &session),
+                session.is_removed(),
+                told_of_removal(&mut frames),
+                stored(),
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                1,
+                frozen_file("t/config.toml"),
+                names(&[]),
+                true,
+                true,
+                true,
+                false,
+                0,
+                true,
+            ),
+            "(the closes begun at the record's unlink still held at the end, the answer, what \
+             the team directory holds, the session still the registry's, removed, its page \
+             told, its history stored, the gate's keys in use, its fences empty)"
+        );
+    }
+
+    /// The same close inside the proof of a kept `bootstrap.md`'s name, once
+    /// `config.toml` was written: the refusal names the bootstrap and the
+    /// config that landed, which stays with every folder.
+    #[tokio::test]
+    async fn a_close_begun_inside_the_proof_of_a_kept_bootstrap_refuses_it_naming_the_config() {
+        let (_cfg, root, state, workspace) = team_app();
+        let (_page, mut frames, session, stored) =
+            gone_session_over_a_history(&state, &workspace, "t/bootstrap.md", "# old\n").await;
+        let closes = Closes::default();
+        let observing = close_in_the_retirement(
+            &state,
+            &workspace,
+            "lineage/d/t/f/bootstrap.md/record",
+            &closes,
+        );
+        end_closes_as_it_is_put(&workspace, "t/bootstrap.md", &closes);
+        let body = keeping(write_body("t", &edited_config()), false, true);
+        let answer = write_answer(&state, "", body).await;
+        drop(observing);
+        assert_eq!(
+            (
+                end_closes(&closes),
+                answer,
+                entries_in(&root.path().join("t")),
+                workspace.read_text("t/config.toml").ok(),
+                registered(&state, "t/bootstrap.md", &session),
+                session.is_removed(),
+                told_of_removal(&mut frames),
+                stored(),
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                1,
+                frozen_file_noting("t/bootstrap.md", " (t/config.toml was written)"),
+                names(&["config.toml", "followups", "journals", "tasks"]),
+                Some(toml_of(&edited_config())),
+                true,
+                true,
+                true,
+                false,
+                0,
+                true,
+            ),
+            "(the closes begun at the record's unlink still held at the end, the answer, what \
+             the team directory holds, the config, the bootstrap's session still the \
+             registry's, removed, its page told, its history stored, the gate's keys in use, \
+             its fences empty)"
+        );
+    }
+
+    /// A close of the editors that begins after the write's own look at the
+    /// close and ahead of the proof that a replaced `config.toml`'s name is
+    /// free, over the history stored for it whose file is gone, is met by
+    /// the proof's first look and ends it there: the refusal names the file,
+    /// 503 with `Retry-After`, no file is made, the folders this write made
+    /// go, and the history is still stored with no session loaded.
+    #[tokio::test]
+    async fn a_close_met_by_the_proof_of_a_replaced_configs_name_refuses_the_write() {
+        let (_cfg, root, state, workspace) = team_app();
+        let old = toml_of(&sample_config());
+        workspace.write_text("t/config.toml", &old).unwrap();
+        let stat = workspace.stat("t/config.toml").unwrap();
+        let history = crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "t/config.toml",
+            old.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
+        let stored =
+            || crate::doc_sessions::cold_authority(&workspace, "t/config.toml", &old, &stat);
+        assert_eq!(
+            stored(),
+            Some((history.clone(), 7)),
+            "fixture: the history is stored"
+        );
+        let closes = Closes::default();
+        write_step::set(workspace.root(), "t/config.toml", write_step::At::Proof, {
+            let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(&closes));
+            move || closes.lock().unwrap().push(docs.freeze())
+        });
+        end_closes_as_it_is_put(&workspace, "t/config.toml", &closes);
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        assert_eq!(
+            (
+                end_closes(&closes),
+                answer,
+                entries_in(&root.path().join("t")),
+                stored(),
+                state.doc_sessions.get("t/config.toml").is_none(),
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                1,
+                frozen_file("t/config.toml"),
+                names(&[]),
+                Some((history, 7)),
+                true,
+                0,
+                true,
+            ),
+            "(the closes begun ahead of the proof still held at the end, the answer, what the \
+             team directory holds, the history stored for the path, no session, the gate's \
+             keys in use, its fences empty)"
+        );
+    }
+
+    /// A file another program puts at a replaced `config.toml` that
+    /// nothing holds, no session and no history, after the write's look
+    /// found the name free and ahead of the proof that it is, is an ungated
+    /// program's: the write goes on over it.
+    #[tokio::test]
+    async fn a_file_put_at_a_replaced_config_nothing_holds_is_written_over() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Prepare,
+            {
+                let config = root.path().join("t/config.toml");
+                move || std::fs::write(config, "theirs = true\n").unwrap()
+            },
+        );
+        let was_there = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        write_step::set(
+            workspace.root(),
+            "t/config.toml",
+            write_step::At::Publish,
+            {
+                let (was_there, config) =
+                    (Arc::clone(&was_there), root.path().join("t/config.toml"));
+                move || {
+                    let theirs = std::fs::read_to_string(config).ok();
+                    let theirs = theirs.as_deref() == Some("theirs = true\n");
+                    was_there.store(theirs, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        );
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        assert_eq!(
+            (
+                was_there.load(std::sync::atomic::Ordering::SeqCst),
+                answer,
+                workspace.read_text("t/config.toml").ok(),
+                entries_in(&root.path().join("t")),
+            ),
+            (
+                true,
+                written(),
+                Some(toml_of(&sample_config())),
+                whole_team(),
+            ),
+            "(the other program's file was there as the config was put, the answer, the \
+             config, what the team directory holds)"
+        );
+    }
+
+    /// A directory another program puts at a kept `bootstrap.md` after its
+    /// turn's look found the name free, ahead of the proof that it is, is
+    /// met by that proof and looked at again: the refusal to preserve it,
+    /// which names no config beside a kept one, and the directory stays.
+    #[tokio::test]
+    async fn a_directory_put_at_a_kept_bootstrap_ahead_of_the_proof_is_refused() {
+        let (_cfg, root, state, workspace) = team_app();
+        let kept = toml_of(&sample_config());
+        workspace.write_text("t/config.toml", &kept).unwrap();
+        write_step::set(
+            workspace.root(),
+            "t/bootstrap.md",
+            write_step::At::Prepare,
+            {
+                let bootstrap = root.path().join("t/bootstrap.md");
+                move || std::fs::create_dir(bootstrap).unwrap()
+            },
+        );
+        let body = keeping(write_body("t", &edited_config()), true, true);
+        let answer = write_answer(&state, "", body).await;
+        assert_eq!(
+            (
+                answer,
+                root.path().join("t/bootstrap.md").is_dir(),
+                entries_in(&root.path().join("t/bootstrap.md")),
+                workspace.read_text("t/config.toml").ok(),
+                entries_in(&root.path().join("t")),
+            ),
+            (
+                not_preserved("t/bootstrap.md", ""),
+                true,
+                names(&[]),
+                Some(kept),
+                names(&["bootstrap.md", "config.toml"]),
+            ),
+            "(the answer, bootstrap.md a directory, what it holds, the kept config, what the \
+             team directory holds)"
+        );
+    }
+
+    /// A draft or filesystem identity in the write's body is refused as the
+    /// create route refuses one in its body, and nothing is made.
+    #[tokio::test]
+    async fn a_draft_or_filesystem_identity_in_the_body_is_refused_as_a_create_refuses_it() {
+        let (_cfg, root, state, _workspace) = team_app();
+        for (tag, value) in [
+            ("root", "filesystem"),
+            ("root", "draft"),
+            ("draft_id", "d-1"),
+        ] {
+            let mut create = json!({ "path": "n.md", "is_dir": false });
+            create[tag] = json!(value);
+            let create = answered(&state, "POST", "/api/fs", create.to_string()).await;
+            let mut body = write_body("t", &sample_config());
+            body[tag] = json!(value);
+            let write = write_answer(&state, "", body).await;
+            assert_eq!(
+                (create.0, &write),
+                (StatusCode::BAD_REQUEST, &create),
+                "{tag}={value}: (the create route's status, the write's answer beside the \
+                 create's)"
+            );
+        }
+        assert_eq!(
+            (
+                entries_in(&root.path().join("t")),
+                root.path().join("n.md").exists()
+            ),
+            (None, false),
+            "nothing is made"
+        );
+    }
+
+    /// A body that names the workspace as its root is a workspace
+    /// mutation's, and the team is written.
+    #[tokio::test]
+    async fn a_workspace_identity_in_the_body_writes_the_team() {
+        let (_cfg, root, state, _workspace) = team_app();
+        let mut body = write_body("t", &sample_config());
+        body["root"] = json!("workspace");
+        let answer = write_answer(&state, "", body).await;
+        assert_eq!(
+            (answer, entries_in(&root.path().join("t"))),
+            (written(), whole_team()),
+            "(the answer, what the team directory holds)"
+        );
+    }
+
+    // ---- an equal config over a file another program changed -------------
+
+    /// `body` with `brief` folded into its bootstrap, as a New sends one.
+    fn briefed(mut body: Value, brief: &str) -> Value {
+        body["brief_content"] = json!(brief);
+        body
+    }
+
+    /// What a refusal says, field by field: its status, its `Retry-After`,
+    /// its sentence, its code and the version and history it names, where
+    /// it names them.
+    fn refusal_fields(answer: &Answer) -> (StatusCode, Option<String>, Value, Value, Value, Value) {
+        let (status, retry, body) = answer;
+        (
+            *status,
+            retry.clone(),
+            body["error"].clone(),
+            body["code"].clone(),
+            body["authority_version"].clone(),
+            body["authority_epoch"].clone(),
+        )
+    }
+
+    /// The refusal of a replaced file whose session took an equal text and
+    /// could not prove its file holds it, in [`refusal_fields`]: 503
+    /// `write_unflushed` with no `Retry-After`, naming the file, at the
+    /// session's version and history.
+    fn unflushed_file(
+        rel: &str,
+        version: u64,
+        epoch: &str,
+    ) -> (StatusCode, Option<String>, Value, Value, Value, Value) {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+            json!(format!(
+                "cannot write {rel}: doc session accepted the write but the disk flush failed; \
+                 retry"
+            )),
+            json!("write_unflushed"),
+            json!(version),
+            json!(epoch),
+        )
+    }
+
+    /// A config equal to the text a clean live session holds, sent with a
+    /// new brief, over a `config.toml` another program removed before the
+    /// watcher looked, is refused: the session cannot prove its file holds
+    /// the text, so `config.toml` did not land, `bootstrap.md` is not
+    /// written and the session is as it was. The refusal leaves the
+    /// session owing a fold, so the flusher's tick observes the file's
+    /// absence and, once it has held, takes the session as removed; the
+    /// same write then creates the config and writes the new bootstrap.
+    #[tokio::test]
+    async fn an_equal_config_over_a_file_removed_unseen_is_refused_until_its_removal_is_taken() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let old_bootstrap = workspace.read_text("t/bootstrap.md").unwrap();
+        let (page, _frames) = attach_page(&state, "t/config.toml").await;
+        let session = Arc::clone(page.session());
+        let epoch = session.epoch();
+        std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
+        let body = briefed(write_body("t", &sample_config()), "A new brief.");
+        let refused = write_answer(&state, "", body.clone()).await;
+        let view = session.http_read_view();
+        let at_refusal = (
+            refusal_fields(&refused),
+            workspace.read_text("t/config.toml").ok(),
+            workspace.read_text("t/bootstrap.md").unwrap() == old_bootstrap,
+            (view.content, view.authority_version),
+            registered(&state, "t/config.toml", &session),
+            session.is_removed(),
+        );
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        session.test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        let removed = session.is_removed();
+        let retried = write_answer(&state, "", body).await;
+        assert_eq!(
+            (
+                at_refusal,
+                removed,
+                retried,
+                workspace.read_text("t/config.toml").ok(),
+                workspace.read_text("t/bootstrap.md").unwrap(),
+            ),
+            (
+                (
+                    unflushed_file("t/config.toml", 0, &epoch),
+                    None,
+                    true,
+                    (toml_of(&sample_config()), 0),
+                    true,
+                    false,
+                ),
+                true,
+                written(),
+                Some(toml_of(&sample_config())),
+                generate_bootstrap_md("t", &sample_config(), Some("A new brief.")),
+            ),
+            "((the refusal, the config, the bootstrap as it was, the session's text and \
+             version, the session still the registry's, removed), the session removed by the \
+             tick's second reconcile, the same write's answer, the config, the bootstrap)"
+        );
+    }
+
+    /// The same equal config over a `config.toml` another program rewrote
+    /// with another text before the watcher looked is refused the same way,
+    /// the other program's file kept. The refusal keeps what it read for the
+    /// flusher's tick, which takes the other text into the session; the
+    /// same write then replaces it and writes the new bootstrap.
+    #[tokio::test]
+    async fn an_equal_config_over_a_file_rewritten_unseen_is_refused_until_the_tick_folds_it() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let old_bootstrap = workspace.read_text("t/bootstrap.md").unwrap();
+        let (page, _frames) = attach_page(&state, "t/config.toml").await;
+        let session = Arc::clone(page.session());
+        let epoch = session.epoch();
+        let theirs = toml_of(&edited_config());
+        std::fs::write(root.path().join("t/config.toml"), &theirs).unwrap();
+        let body = briefed(write_body("t", &sample_config()), "A new brief.");
+        let refused = write_answer(&state, "", body.clone()).await;
+        let view = session.http_read_view();
+        let at_refusal = (
+            refusal_fields(&refused),
+            workspace.read_text("t/config.toml").unwrap() == theirs,
+            workspace.read_text("t/bootstrap.md").unwrap() == old_bootstrap,
+            (view.content, view.authority_version),
+        );
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        let folded = session.http_read_view().content == theirs;
+        let retried = write_answer(&state, "", body).await;
+        assert_eq!(
+            (
+                at_refusal,
+                folded,
+                retried,
+                workspace.read_text("t/config.toml").ok(),
+                workspace.read_text("t/bootstrap.md").unwrap(),
+            ),
+            (
+                (
+                    unflushed_file("t/config.toml", 0, &epoch),
+                    true,
+                    true,
+                    (toml_of(&sample_config()), 0),
+                ),
+                true,
+                written(),
+                Some(toml_of(&sample_config())),
+                generate_bootstrap_md("t", &sample_config(), Some("A new brief.")),
+            ),
+            "((the refusal, the other program's config kept, the bootstrap as it was, the \
+             session's text and version), the session holding the other text after the tick, \
+             the same write's answer, the config, the bootstrap)"
+        );
+    }
+
+    /// An equal config over a clean live session whose file holds its text
+    /// is proved by the read and lands: the new bootstrap is written, and
+    /// the config and the session are as they were.
+    #[tokio::test]
+    async fn an_equal_config_over_its_file_as_it_is_writes_the_new_bootstrap() {
+        let (_cfg, _root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let (page, _frames) = attach_page(&state, "t/config.toml").await;
+        let body = briefed(write_body("t", &sample_config()), "A new brief.");
+        let answer = write_answer(&state, "", body).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").unwrap(),
+                (view.content, view.authority_version),
+                workspace.read_text("t/bootstrap.md").unwrap(),
+            ),
+            (
+                written(),
+                toml_of(&sample_config()),
+                (toml_of(&sample_config()), 0),
+                generate_bootstrap_md("t", &sample_config(), Some("A new brief.")),
+            ),
+            "(the answer, the config, the session's text and version, the bootstrap)"
+        );
+    }
+
+    // ---- a config merged with a page's edits -------------------------------
+
+    /// One push of `changes` from the page, a change set over its version
+    /// 0, which makes the history the session holds a stored one.
+    async fn page_pushes(
+        page: &crate::doc_sessions::DocAttachHandle,
+        workspace: &Arc<Workspace>,
+        changes: Value,
+    ) {
+        let update = crate::doc_sessions::changes::UpdateJson {
+            client_id: "c-page".into(),
+            changes: serde_json::from_value(changes).unwrap(),
+        };
+        page.push(Ok(workspace), 0, None, vec![update])
+            .await
+            .expect("fixture: the page's push");
+    }
+
+    /// A team directory holding only a `config.toml` of `sample_config`,
+    /// with a page attached to it whose push of `changes` the session holds
+    /// unwritten. With the page and the config's text.
+    async fn config_a_page_edited(
+        state: &Arc<AppState>,
+        workspace: &Arc<Workspace>,
+        changes: impl FnOnce(&str) -> Value,
+    ) -> (crate::doc_sessions::DocAttachHandle, String) {
+        let old = toml_of(&sample_config());
+        workspace.write_text("t/config.toml", &old).unwrap();
+        let (page, _frames) = attach_page(state, "t/config.toml").await;
+        page_pushes(&page, workspace, changes(&old)).await;
+        (page, old)
+    }
+
+    /// The stale refusal of a replaced `config.toml` whose merge its check
+    /// refused, in [`refusal_fields`]: 409 `write_conflict` with no
+    /// `Retry-After`, naming the file. Its version and history are the
+    /// session's, which [`stale_versions`] reads.
+    fn stale_config() -> (StatusCode, Option<String>, Value, Value) {
+        (
+            StatusCode::CONFLICT,
+            None,
+            json!("cannot write t/config.toml: file changed on disk since it was read"),
+            json!("write_conflict"),
+        )
+    }
+
+    /// The first four of [`refusal_fields`], and whether the version and
+    /// history the body names are the session's.
+    fn stale_reading(
+        answer: &Answer,
+        session: &crate::doc_sessions::DocSession,
+    ) -> ((StatusCode, Option<String>, Value, Value), bool) {
+        let (status, retry, error, code, _, _) = refusal_fields(answer);
+        let names_the_session = answer.2["current_authority_version"]
+            == json!(session.http_read_view().authority_version)
+            && answer.2["current_authority_epoch"] == json!(session.epoch());
+        ((status, retry, error, code), names_the_session)
+    }
+
+    /// A page's edit that comments out the required `team_name`, merged
+    /// into a write that changes `tab_group`, would save a config the team's
+    /// own reader refuses: the check of the merged text refuses it, 409
+    /// `write_conflict` naming the file. Nothing is applied: the session
+    /// keeps the page's text and version, the file is as it was, no
+    /// `bootstrap.md` is written, and the folders this write made go.
+    #[tokio::test]
+    async fn a_merged_config_a_page_broke_is_refused_with_the_folders_taken_back() {
+        let (_cfg, root, state, workspace) = team_app();
+        let (page, old) = config_a_page_edited(&state, &workspace, |old| {
+            assert!(old.starts_with("team_name = "), "fixture: team_name first");
+            json!([[0, "# "], old.len()])
+        })
+        .await;
+        let before = page.session().http_read_view();
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        let after = page.session().http_read_view();
+        assert_eq!(
+            (
+                stale_reading(&answer, page.session()),
+                entries_in(&root.path().join("t")),
+                workspace.read_text("t/config.toml").unwrap() == old,
+                (after.content, after.authority_version),
+            ),
+            (
+                (stale_config(), true),
+                names(&["config.toml"]),
+                true,
+                (format!("# {old}"), before.authority_version),
+            ),
+            "(the refusal and whether it names the session's version, what the team directory \
+             holds, the file as it was, the session's text and version)"
+        );
+    }
+
+    /// A page's edit of any field the request did not change, merged into a
+    /// write that changes `tab_group`, would save a config other than the one
+    /// the bootstrap is generated from: refused the same way, with nothing
+    /// applied, for the team's name and for a member's command. Each arm on
+    /// a tenant of its own, every arm's reading compared at once.
+    #[tokio::test]
+    async fn a_merged_config_with_a_field_a_page_changed_is_refused() {
+        let mut readings = Vec::new();
+        let mut expected = Vec::new();
+        for (field, after, insert) in [
+            ("team_name", "team_name = \"", "peer-"),
+            ("a member's command", "command = \"codex", " --peer"),
+        ] {
+            let (_cfg, root, state, workspace) = team_app();
+            let (page, old) = config_a_page_edited(&state, &workspace, |old| {
+                let at = old.find(after).expect("fixture: the field") + after.len();
+                json!([at, [0, insert], old.len() - at])
+            })
+            .await;
+            let edited = page.session().http_read_view().content;
+            let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+            readings.push((
+                field,
+                stale_reading(&answer, page.session()),
+                entries_in(&root.path().join("t")),
+                workspace.read_text("t/config.toml").unwrap() == old,
+                page.session().http_read_view().content == edited,
+            ));
+            expected.push((
+                field,
+                (stale_config(), true),
+                names(&["config.toml"]),
+                true,
+                true,
+            ));
+        }
+        assert_eq!(
+            readings, expected,
+            "per arm: (the field the page changed, the refusal and whether it names the \
+             session's version, what the team directory holds, the file as it was, the \
+             session's text as the page left it)"
+        );
+    }
+
+    /// A page's comment, merged into a write that changes `tab_group`,
+    /// leaves the config the write was asked for: the write lands with the
+    /// comment kept beside its text, and the bootstrap is generated from
+    /// that config.
+    #[tokio::test]
+    async fn a_comment_a_page_added_is_kept_in_the_written_config() {
+        let (_cfg, root, state, workspace) = team_app();
+        let comment = "# kept by the page\n";
+        let (page, _old) = config_a_page_edited(&state, &workspace, |old| {
+            json!([[0, comment.trim_end(), ""], old.len()])
+        })
+        .await;
+        let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
+        let saved = format!("{comment}{}", toml_of(&edited_config()));
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/config.toml").unwrap(),
+                read_team_config(&workspace, "t"),
+                page.session().http_read_view().content,
+                workspace.read_text("t/bootstrap.md").unwrap(),
+                entries_in(&root.path().join("t")),
+            ),
+            (
+                written(),
+                saved.clone(),
+                Ok(edited_config()),
+                saved,
+                generate_bootstrap_md("t", &edited_config(), None),
+                whole_team(),
+            ),
+            "(the answer, the config, the config as the team reads it, the session's text, the \
+             bootstrap, what the team directory holds)"
+        );
+    }
+
+    /// The check is `config.toml`'s alone: a page's edit of `bootstrap.md`
+    /// over its stored history is merged into the regenerated bootstrap as
+    /// a classic write's would be, and the write lands with both.
+    #[tokio::test]
+    async fn a_page_edit_of_the_bootstrap_is_merged_with_no_check() {
+        let (_cfg, _root, state, workspace) = team_app();
+        write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
+        let note = "A note the page added.";
+        let (page, _frames) = attach_page(&state, "t/bootstrap.md").await;
+        let old = workspace.read_text("t/bootstrap.md").unwrap();
+        page_pushes(&page, &workspace, json!([[0, note, ""], old.len()])).await;
+        let body = briefed(write_body("t", &sample_config()), "A new brief.");
+        let answer = write_answer(&state, "", body).await;
+        let merged = format!(
+            "{note}\n{}",
+            generate_bootstrap_md("t", &sample_config(), Some("A new brief."))
+        );
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("t/bootstrap.md").unwrap(),
+                page.session().http_read_view().content,
+            ),
+            (written(), merged.clone(), merged),
+            "(the answer, the bootstrap, the session's text)"
+        );
+    }
+
+    /// The check is asked also of a config equal to the text the write
+    /// merges from: over a stored history whose page changed nothing, the
+    /// merged text is the write's own and the write lands; over a page that
+    /// commented out `team_name`, the merged text is the page's and the
+    /// write is refused, with nothing applied. Each arm on a tenant of its
+    /// own, every arm's reading compared at once.
+    #[tokio::test]
+    async fn an_unchanged_config_lands_over_its_history_unless_a_page_broke_it() {
+        let mut readings = Vec::new();
+
+        let (_cfg, _root, state, workspace) = team_app();
+        let old = toml_of(&sample_config());
+        workspace.write_text("t/config.toml", &old).unwrap();
+        let stat = workspace.stat("t/config.toml").unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "t/config.toml",
+            old.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        let (_page, _frames) = attach_page(&state, "t/config.toml").await;
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        readings.push((
+            "the page changed nothing",
+            answer.0,
+            workspace.read_text("t/config.toml").unwrap() == old,
+            workspace.exists("t/bootstrap.md"),
+        ));
+
+        let (_cfg, _root, state, workspace) = team_app();
+        let (_page, old) =
+            config_a_page_edited(&state, &workspace, |old| json!([[0, "# "], old.len()])).await;
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        readings.push((
+            "the page commented out team_name",
+            answer.0,
+            workspace.read_text("t/config.toml").unwrap() == old,
+            workspace.exists("t/bootstrap.md"),
+        ));
+
+        assert_eq!(
+            readings,
+            vec![
+                ("the page changed nothing", StatusCode::OK, true, true),
+                (
+                    "the page commented out team_name",
+                    StatusCode::CONFLICT,
+                    true,
+                    false
+                ),
+            ],
+            "per arm: (the page's edit, the write's status, the config as it was, a bootstrap \
+             written)"
+        );
+    }
+
+    // ---- folders a streamed write may still take back ----------------------
+
+    /// The answer of a write the gate or a streamed write's folder holds
+    /// off: 503 `path_busy` with `Retry-After`, in the gate's own words.
+    fn busy() -> Answer {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1".to_string()),
+            json!({ "error": "path busy", "code": "path_busy" }),
+        )
+    }
+
+    type Chunks = tokio::sync::mpsc::UnboundedSender<Result<axum::body::Bytes, std::io::Error>>;
+
+    /// A PUT of `uri` through the tenant's router whose body streams: its
+    /// first chunk is sent, and the rest waits on the sender, which ends the
+    /// body when dropped and cuts it with an error. The request runs on a
+    /// task of its own, which answers its status.
+    fn put_streaming(
+        state: &Arc<AppState>,
+        uri: &str,
+    ) -> (Chunks, tokio::task::JoinHandle<StatusCode>) {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+
+        let (chunks, arriving) = tokio::sync::mpsc::unbounded_channel();
+        chunks
+            .send(Ok(axum::body::Bytes::from_static(b"first chunk")))
+            .unwrap();
+        let stream = futures::stream::unfold(arriving, |mut arriving| async move {
+            arriving.recv().await.map(|chunk| (chunk, arriving))
+        });
+        let request = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let router = crate::router(Arc::clone(state));
+        let put = tokio::spawn(async move { router.oneshot(request).await.unwrap().status() });
+        (chunks, put)
+    }
+
+    /// Whether `folder` holds a streamed write's stage with bytes in it. The
+    /// size is read from the file, not its directory entry: Windows updates
+    /// an entry's size lazily while the writer holds the file open.
+    fn stages_a_body(folder: &Path) -> bool {
+        std::fs::read_dir(folder).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                chan_workspace::fs_ops::is_atomic_write_temp_name(
+                    &entry.file_name().to_string_lossy(),
+                ) && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.len() > 0)
+            })
+        })
+    }
+
+    /// The status of a streamed PUT once it has answered, within [`BOUND`].
+    async fn put_answered(put: tokio::task::JoinHandle<StatusCode>) -> StatusCode {
+        tokio::time::timeout(BOUND, put)
+            .await
+            .expect("the streamed write answers")
+            .unwrap()
+    }
+
+    /// The folders a team at a directory is built on are every folder that
+    /// is there below the root, from the top down to the directory or the
+    /// deepest one above it, and each subfolder that is there, spelled as
+    /// the gate's keys are: no root, no leading or trailing slash.
+    #[test]
+    fn the_folders_a_team_is_built_on_are_every_existing_one_spelled_as_keys() {
+        let (_cfg, _root, workspace) = test_workspace();
+        for folder in [
+            "teams",
+            "teams/a",
+            "t",
+            "t/tasks",
+            "full",
+            "full/team",
+            "full/team/tasks",
+            "full/team/journals",
+            "full/team/followups",
+        ] {
+            workspace.create_dir(folder).unwrap();
+        }
+        let readings: Vec<_> = ["new", "t", "teams/a/b", "full/team"]
+            .into_iter()
+            .map(|dir| {
+                (
+                    dir,
+                    team_folders(&workspace, dir).unwrap().existing_folders(dir),
+                )
+            })
+            .collect();
+        let expected = vec![
+            ("new", vec![]),
+            ("t", vec!["t".to_string(), "t/tasks".to_string()]),
+            (
+                "teams/a/b",
+                vec!["teams".to_string(), "teams/a".to_string()],
+            ),
+            (
+                "full/team",
+                [
+                    "full",
+                    "full/team",
+                    "full/team/tasks",
+                    "full/team/journals",
+                    "full/team/followups",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+        ];
+        assert_eq!(
+            readings, expected,
+            "per team directory: the folders it is built on"
+        );
+    }
+
+    /// A team subfolder that a streamed write made and is still streaming
+    /// into, and so may still take back, refuses the write, 503 `path_busy`,
+    /// before anything is made: the write is never answered over a team
+    /// whose `tasks` goes once the stream is cut. Once the cut write has
+    /// taken its folder back, the same write builds the whole team.
+    #[tokio::test]
+    async fn a_subfolder_a_streamed_write_still_holds_refuses_the_write_before_anything_is_made() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("t").unwrap();
+        let team = root.path().join("t");
+        let (chunks, put) = put_streaming(&state, "/api/fs/t/tasks/x.md");
+        until("the streamed write's stage holding its first chunk", || {
+            stages_a_body(&team.join("tasks"))
+        })
+        .await;
+        let refused = write_answer(&state, "", write_body("t", &sample_config())).await;
+        let at_refusal = entries_in(&team);
+        chunks
+            .send(Err(std::io::Error::other("the upload was cut")))
+            .unwrap();
+        let cut = put_answered(put).await;
+        let after_the_cut = entries_in(&team);
+        let retried = write_answer(&state, "", write_body("t", &sample_config())).await;
+        assert_eq!(
+            (
+                refused,
+                at_refusal,
+                cut.is_success(),
+                after_the_cut,
+                retried,
+                entries_in(&team),
+            ),
+            (
+                busy(),
+                names(&["tasks"]),
+                false,
+                names(&[]),
+                written(),
+                whole_team(),
+            ),
+            "(the answer while the stream holds tasks, what the team directory holds then, the \
+             cut write's success, what the team directory holds after the cut, the same write's \
+             answer, what the team directory holds then)"
+        );
+    }
+
+    /// A folder above the team directory that a streamed write made and may
+    /// still take back refuses the write the same way, with nothing made:
+    /// the folder the team directory is made in, and one above that,
+    /// another program having made the folder between them. Each arm on a
+    /// tenant of its own, every arm's reading compared at once.
+    #[tokio::test]
+    async fn a_folder_above_the_team_a_streamed_write_still_holds_refuses_the_write() {
+        let mut readings = Vec::new();
+        let mut expected = Vec::new();
+        for (arm, streamed, folder) in [
+            ("the folder the team is made in", "teams/a/x.md", "teams/a"),
+            ("a folder above that", "teams/x.md", "teams"),
+        ] {
+            let (_cfg, root, state, workspace) = team_app();
+            if streamed == "teams/a/x.md" {
+                workspace.create_dir("teams").unwrap();
+            }
+            let (chunks, put) = put_streaming(&state, &format!("/api/fs/{streamed}"));
+            let held = root.path().join(folder);
+            until("the streamed write's stage holding its first chunk", || {
+                stages_a_body(&held)
+            })
+            .await;
+            if folder == "teams" {
+                std::fs::create_dir(root.path().join("teams/a")).unwrap();
+            }
+            let answer = write_answer(&state, "", write_body("teams/a/b", &sample_config())).await;
+            readings.push((arm, answer, root.path().join("teams/a/b").exists()));
+            expected.push((arm, busy(), false));
+            drop(chunks);
+            put_answered(put).await;
+        }
+        assert_eq!(
+            readings, expected,
+            "per arm: (the folder the stream holds, the write's answer, the team directory made)"
+        );
+    }
+
+    /// A streamed write that lets its hold of a team subfolder go while the
+    /// write looks at its folders, after the mark the write took before the
+    /// look, refuses the write the same way, with nothing made: the look
+    /// found the folder, which the cut write took back by the time the look
+    /// ended.
+    #[tokio::test]
+    async fn a_streamed_write_that_lets_its_folder_go_during_the_look_refuses_the_write() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("t").unwrap();
+        let team = root.path().join("t");
+        let (chunks, put) = put_streaming(&state, "/api/fs/t/tasks/x.md");
+        until("the streamed write's stage holding its first chunk", || {
+            stages_a_body(&team.join("tasks"))
+        })
+        .await;
+        let (looked_tx, looked) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        write_step::set(workspace.root(), "t", write_step::At::Looked, move || {
+            let _ = looked_tx.send(());
+            let _ = released.recv_timeout(BOUND);
+        });
+        let write = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { write_answer(&state, "", write_body("t", &sample_config())).await }
+        });
+        tokio::time::timeout(BOUND, looked)
+            .await
+            .expect("the write looks at its folders under its admission")
+            .unwrap();
+        chunks
+            .send(Err(std::io::Error::other("the upload was cut")))
+            .unwrap();
+        let cut = put_answered(put).await;
+        let tasks_after_the_cut = team.join("tasks").exists();
+        release.send(()).unwrap();
+        let answer = tokio::time::timeout(BOUND, write)
+            .await
+            .expect("the write answers once let go")
+            .unwrap();
+        assert_eq!(
+            (
+                cut.is_success(),
+                tasks_after_the_cut,
+                answer,
+                entries_in(&team)
+            ),
+            (false, false, busy(), names(&[])),
+            "(the cut write's success, tasks there after the cut, the write's answer, what the \
+             team directory holds)"
+        );
+    }
+
+    /// A streamed write into a team subfolder that is there makes no folder
+    /// and holds none: the write builds the team while the stream is still
+    /// arriving, and the streamed file lands after it.
+    #[tokio::test]
+    async fn a_streamed_write_into_a_subfolder_that_is_there_leaves_the_write_free() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("t").unwrap();
+        workspace.create_dir("t/tasks").unwrap();
+        let team = root.path().join("t");
+        let (chunks, put) = put_streaming(&state, "/api/fs/t/tasks/x.md");
+        until("the streamed write's stage holding its first chunk", || {
+            stages_a_body(&team.join("tasks"))
+        })
+        .await;
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        drop(chunks);
+        let streamed = put_answered(put).await;
+        assert_eq!(
+            (
+                answer,
+                entries_in(&team),
+                streamed.is_success(),
+                workspace.read_text("t/tasks/x.md").ok(),
+            ),
+            (
+                written(),
+                whole_team(),
+                true,
+                Some("first chunk".to_string())
+            ),
+            "(the write's answer while the stream arrives, what the team directory holds, the \
+             streamed write's success, its file)"
+        );
+    }
+
+    // ---- a facade write that may have published ---------------------------
+
+    /// The guards of the folder sync faults a test's steps armed, kept until
+    /// the test ends.
+    #[cfg(unix)]
+    type SyncFaults =
+        Arc<std::sync::Mutex<Vec<chan_workspace::fs_ops::published_dir_sync_faults::FaultGuard>>>;
+
+    /// Fail the sync of the team directory `t` that follows the publication
+    /// of `rel`, armed in the job that puts `rel`, once the directory is
+    /// there: the facade put the file and cannot say it is durable.
+    #[cfg(unix)]
+    fn fail_the_folder_sync_after(workspace: &Workspace, root: &Path, rel: &str) -> SyncFaults {
+        let faults = SyncFaults::default();
+        let (folder, armed) = (root.join("t"), Arc::clone(&faults));
+        write_step::set(workspace.root(), rel, write_step::At::Publish, move || {
+            let fault =
+                chan_workspace::fs_ops::published_dir_sync_faults::fail_next(&folder).unwrap();
+            armed.lock().unwrap().push(fault);
+        });
+        faults
+    }
+
+    /// The facade's error inside a refusal of `rel` whose sentence is
+    /// `cannot write {rel}: {error}{tail}`, or `None` where it is another.
+    fn facade_error(answer: &Answer, rel: &str, tail: &str) -> Option<String> {
+        answer.2["error"]
+            .as_str()?
+            .strip_prefix(&format!("cannot write {rel}: "))?
+            .strip_suffix(tail)
+            .map(str::to_owned)
+    }
+
+    /// What [`a_config_whose_folder_sync_failed`] reads.
+    #[cfg(unix)]
+    type AfterAFailedSync = (
+        StatusCode,
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<Vec<String>>,
+        crate::self_writes::SelfWriteOrigin,
+    );
+
+    /// What a write whose `config.toml` the facade put, and whose folder's
+    /// sync then failed, answers and leaves, replaced or (`keep`) created
+    /// where none was: the status, the `Retry-After`, whether the sentence
+    /// names the file, the sync's failure and that the file may have been
+    /// written, the config, what the team directory holds, and the note the
+    /// requesting window's reservation left.
+    #[cfg(unix)]
+    async fn a_config_whose_folder_sync_failed(keep: bool) -> AfterAFailedSync {
+        let (_cfg, root, state, workspace) = team_app();
+        let _faults = fail_the_folder_sync_after(&workspace, root.path(), "t/config.toml");
+        let body = keeping(write_body("t", &sample_config()), keep, false);
+        let answer = write_answer(&state, "?w=w-team", body).await;
+        (
+            answer.0,
+            answer.1.clone(),
+            facade_error(&answer, "t/config.toml", " (file may have been written)")
+                .is_some_and(|error| error.contains("injected directory sync failure")),
+            workspace.read_text("t/config.toml").ok(),
+            entries_in(&root.path().join("t")),
+            state.self_writes.origin("t/config.toml"),
+        )
+    }
+
+    /// The answer and the leavings [`a_config_whose_folder_sync_failed`]
+    /// expects: 400 saying the file may have been written, the config in
+    /// place with the team directory and every subfolder this write made,
+    /// no `bootstrap.md`, and the reservation withdrawn.
+    #[cfg(unix)]
+    fn kept_after_a_failed_sync() -> AfterAFailedSync {
+        (
+            StatusCode::BAD_REQUEST,
+            None,
+            true,
+            Some(toml_of(&sample_config())),
+            names(&["config.toml", "followups", "journals", "tasks"]),
+            crate::self_writes::SelfWriteOrigin::Unnoted,
+        )
+    }
+
+    /// A replaced `config.toml` the facade put, whose folder's sync then
+    /// failed, may be on the disk: the write stops there, 400 saying so,
+    /// and takes back none of the folders it made.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_config_whose_folder_sync_failed_keeps_every_folder() {
+        assert_eq!(
+            a_config_whose_folder_sync_failed(false).await,
+            kept_after_a_failed_sync(),
+            "(status, Retry-After, the sentence names the sync and the file may be written, the \
+             config, what the team directory holds, the reservation's note)"
+        );
+    }
+
+    /// The same for a kept `config.toml` the write created where none was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_created_config_whose_folder_sync_failed_keeps_every_folder() {
+        assert_eq!(
+            a_config_whose_folder_sync_failed(true).await,
+            kept_after_a_failed_sync(),
+            "(status, Retry-After, the sentence names the sync and the file may be written, the \
+             config, what the team directory holds, the reservation's note)"
+        );
+    }
+
+    /// A `bootstrap.md` the facade put once `config.toml` landed, whose
+    /// folder's sync then failed, is refused saying it may have been written
+    /// and naming the config that was: both files and every folder stay.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bootstrap_whose_folder_sync_failed_names_both_files_and_keeps_them() {
+        let (_cfg, root, state, workspace) = team_app();
+        let _faults = fail_the_folder_sync_after(&workspace, root.path(), "t/bootstrap.md");
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        assert_eq!(
+            (
+                (answer.0, answer.1.clone()),
+                facade_error(
+                    &answer,
+                    "t/bootstrap.md",
+                    " (file may have been written) (t/config.toml was written)"
+                )
+                .is_some_and(|error| error.contains("injected directory sync failure")),
+                workspace.read_text("t/config.toml").ok(),
+                workspace.read_text("t/bootstrap.md").ok(),
+                entries_in(&root.path().join("t")),
+            ),
+            (
+                (StatusCode::BAD_REQUEST, None),
+                true,
+                Some(toml_of(&sample_config())),
+                Some(generate_bootstrap_md("t", &sample_config(), None)),
+                whole_team(),
+            ),
+            "((status, Retry-After), the sentence names the sync, that the file may be written \
+             and the config, the config, the bootstrap, what the team directory holds)"
+        );
+    }
+
+    /// A `config.toml` the facade refused before it published anything, a
+    /// folder at its name, applied nothing: 400 naming the file with no
+    /// word of a file that may have been written, and the folders this
+    /// write made go.
+    #[tokio::test]
+    async fn a_config_the_facade_refused_before_publishing_takes_back_the_folders() {
+        let (_cfg, root, state, workspace) = team_app();
+        workspace.create_dir("t").unwrap();
+        workspace.create_dir("t/config.toml").unwrap();
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        let error = facade_error(&answer, "t/config.toml", "");
+        assert_eq!(
+            (
+                (answer.0, answer.1.clone()),
+                error.is_some(),
+                error.is_some_and(|error| error.contains("may have been written")),
+                entries_in(&root.path().join("t")),
+                root.path().join("t/config.toml").is_dir(),
+            ),
+            (
+                (StatusCode::BAD_REQUEST, None),
+                true,
+                false,
+                names(&["config.toml"]),
+                true,
+            ),
+            "((status, Retry-After), the sentence names the file, it says the file may have been \
+             written, what the team directory holds, the folder at the config's name)"
         );
     }
 }

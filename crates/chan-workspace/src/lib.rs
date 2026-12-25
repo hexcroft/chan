@@ -49,6 +49,7 @@ pub mod markdown;
 pub mod metadata_archive;
 pub mod mini_workspace;
 mod no_replace;
+mod paced_lock;
 pub mod paths;
 pub mod progress;
 pub mod registry;
@@ -77,8 +78,8 @@ pub use chan_report::{
 };
 
 pub use contacts::{
-    Contact, EmailAddress, ImportCounts, ImportOpts, ImportOutcome, ImportSummary, Organization,
-    PhoneNumber, ProviderKind,
+    Contact, ContactsPlan, EmailAddress, ImportCounts, ImportOpts, ImportOutcome, ImportSummary,
+    Organization, PhoneNumber, PlannedContact, ProviderKind,
 };
 pub use dashboard::{DashboardConfig, ScreensaverTheme};
 pub use draft_files::{DraftFiles, DraftLifecycle, DraftPin};
@@ -128,21 +129,38 @@ pub use rooted_fs::loaded_text_sha256;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use rooted_fs::look_hooks;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use rooted_fs::staged_copy_hooks;
 pub use rooted_fs::StagedWrite;
 pub use rooted_fs::{ColdTextRead, JudgedLook, LargeTextReader, Look, LookedFile};
+pub use rooted_fs::{CopyFolder, CopySource, StagedCopy};
+pub use rooted_fs::{
+    FolderKept, FolderRemoval, MadeFolder, MissingFolders, OpenStage, OwnedFolder,
+};
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
 pub use trash::{TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 pub use vcs::{detect_parent_vcs, detect_workspace_vcs, is_vcs_control_path, VcsKind, VcsParent};
 pub use watch::{WatchCallback, WatchEvent, WatchHandle, WatchHealth, WatchHealthState, WatchKind};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use workspace::promotion_hooks;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use workspace::removal_hooks;
 pub use workspace::ReconcileReport;
 pub use workspace::{
     semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, CopyOutcome,
-    DirEntry, EmptyRemoval, FileStat, ForgetSubtreeOutcome, ListedFiles, Published, RecoveryAction,
-    RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus, RenameOutcome, ResolvedLink,
-    SearchOpts, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath,
-    WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE,
-    TEXT_WRITE_LIMIT,
+    DirEntry, EmptyRemoval, FileStat, ForgetRemoved, ForgetSubtreeOutcome, Forgot, ListedFiles,
+    PromotionMode, PromotionPlan, PromotionRefusal, PromotionRetirement, PublishArm, Published,
+    PublishedPromotion, RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass,
+    RecoveryStatus, RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued, RemovalMode,
+    RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, RenameOutcome, RenamePlan,
+    ResolvedLink, RewriteCandidates, RewritePlan, RewriteStep, SearchOpts, SettledPromotion,
+    StagedPromotion, StagedRemoval, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration,
+    WorkspacePath, WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE,
+    TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,

@@ -643,6 +643,48 @@ pub(super) fn detach(
 
 static FALLBACK_LOCK: Mutex<()> = Mutex::new(());
 
+/// [`super::move_owned`] without the native call: a look that finds the
+/// destination absent and a plain rename, under the lock [`move_dir`] holds.
+/// No other writer makes an owned name, so the window between the two is
+/// left to this process's own moves, which the lock serializes.
+pub(super) fn move_owned(ends: &Ends<'_>) -> io::Result<()> {
+    let _serial = FALLBACK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    match ends.to_dir.symlink_metadata(ends.to_leaf) {
+        Ok(_) => return Err(exists(ends.to_leaf)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    rustix::fs::renameat(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf)
+        .map_err(io::Error::from)
+}
+
+/// [`super::move_to_visible`] without the native call. A directory moves as
+/// [`move_dir`] moves one. Anything else is linked to the destination, the
+/// one call that refuses an existing name, and then loses its own name;
+/// where the filesystem has no hard links, or none for that kind of entry,
+/// it goes by [`move_owned`]'s look and plain rename instead, which is all
+/// such a filesystem leaves: refusing it would keep the entry under a name
+/// nothing shows, at every later try. Any other refusal of the link is the
+/// answer, with the entry where it is.
+pub(super) fn move_to_visible(ends: &Ends<'_>) -> io::Result<()> {
+    let source = ends.from_dir.symlink_metadata(ends.from_leaf)?.file_type();
+    if source.is_dir() {
+        return move_dir(ends);
+    }
+    if let Err(error) = link(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf) {
+        if eperm_over_taken(&error, ends.to_dir, ends.to_leaf) {
+            return Err(exists(ends.to_leaf));
+        }
+        // `EPERM` is counted for every entry here: none is a directory.
+        if link_unsupported(&PLATFORM, error.raw_os_error(), true) {
+            return move_owned(ends);
+        }
+        return Err(error);
+    }
+    hook!(MoveLinked)?;
+    ends.from_dir.remove_file(ends.from_leaf)
+}
+
 /// A directory cannot be linked, so its move without the native call is a
 /// check and a plain rename under one process-wide lock: two moves in this
 /// process cannot both see the destination free. The source is named with a

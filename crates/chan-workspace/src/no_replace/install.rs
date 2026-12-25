@@ -65,7 +65,11 @@ impl std::error::Error for TakenChild {}
 /// The files and directories of a private stage, read before any of it is
 /// exposed. Paths are relative to the stage; the stage itself is the empty
 /// path and comes first, and every directory comes before what it holds.
-pub(super) struct Manifest {
+/// Two reads of one stage that nothing changed in between are equal: the
+/// directories are sorted and the files listed in the order of one walk
+/// over names sorted in each directory.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Manifest {
     dirs: Vec<(PathBuf, NodeId)>,
     files: Vec<(PathBuf, FileId)>,
 }
@@ -73,7 +77,7 @@ pub(super) struct Manifest {
 /// Read the stage directory `leaf` of `parent`. A stage holds regular files
 /// and directories; anything else in it is refused here, before anything is
 /// exposed, because the install could not place it without replacing.
-pub(super) fn scan(parent: &Dir, leaf: &OsStr) -> io::Result<Manifest> {
+pub(crate) fn scan(parent: &Dir, leaf: &OsStr) -> io::Result<Manifest> {
     let not_a_stage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,

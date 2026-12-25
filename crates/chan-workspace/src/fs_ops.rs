@@ -988,7 +988,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let preserved = capture_metadata(path);
     let mut tmp = tempfile::Builder::new()
         .prefix(atomic_write_temp::PREFIX)
-        .rand_bytes(16)
+        .rand_bytes(ATOMIC_WRITE_RANDOM)
         .tempfile_in(dir)?;
     use std::io::Write;
     tmp.write_all(bytes)?;
@@ -997,6 +997,24 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     apply_metadata(path, preserved);
     sync_dir(dir)?;
     Ok(())
+}
+
+/// How many random characters follow the reserved prefix in the name of an
+/// [`atomic_write`] temporary.
+const ATOMIC_WRITE_RANDOM: usize = 16;
+
+/// Whether `name` has the exact shape of the temporary [`atomic_write`]
+/// makes, and leaves behind when the process dies inside the write: the
+/// reserved prefix `.chan-write-` and then sixteen ASCII letters or digits,
+/// nothing after. Narrower than the reserved namespace, which is the prefix
+/// alone, and disjoint from the names `RootedFs`'s writer and the no-replace
+/// fallback give their temporaries, which hold a `-` after the prefix.
+pub(crate) fn is_atomic_write_leftover(name: &str) -> bool {
+    name.strip_prefix(atomic_write_temp::PREFIX)
+        .is_some_and(|random| {
+            random.len() == ATOMIC_WRITE_RANDOM
+                && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
 }
 
 /// Close `tmp`, clear Windows' temporary attribute, and rename it over `target`
@@ -1020,12 +1038,14 @@ pub fn persist_tempfile(tmp: tempfile::NamedTempFile, target: &Path) -> std::io:
 /// existing file. None when the target doesn't exist or when stat
 /// fails (we silently start fresh in those cases).
 #[cfg(unix)]
+#[derive(Clone, PartialEq)]
 struct PreservedMeta {
     mode: u32,
     xattrs: Vec<(std::ffi::OsString, Vec<u8>)>,
 }
 
 #[cfg(not(unix))]
+#[derive(Clone, PartialEq)]
 struct PreservedMeta;
 
 #[cfg(unix)]
@@ -1189,8 +1209,9 @@ pub(crate) fn sync_file(_path: &Path) -> Result<()> {
 /// Recursively fsync every regular file under `root`, then fsync
 /// `root` itself. Used after a recursive copy (trash move / restore
 /// across filesystems) so the whole subtree is durable before we
-/// commit a "this is moved" marker. Symlinks/special files inside
-/// the tree are skipped; chan-workspace never creates them.
+/// commit a "this is moved" marker. Symlinks and special files inside
+/// the tree are skipped: a symlink a restore made again holds nothing
+/// of its own to sync, and its name is synced with its folder.
 ///
 /// Best-effort: per-entry walkdir or fsync errors are logged at
 /// warn and the walk continues. The caller already wrote the
@@ -1355,12 +1376,16 @@ pub fn resolve_safe_strict_canon(
     Ok(joined)
 }
 
-/// Whether a component belongs to the reserved atomic-write namespace.
-/// Reserved files and directory subtrees are hidden from directory
-/// listings, recursive listing walks, indexing and watch events, including
-/// leftovers from an interrupted writer.
+/// Whether a component belongs to chan's reserved namespace: a name that
+/// begins with the atomic writer's prefix, `.chan-write-` (its temporaries
+/// and stage directories), or with `.chan-trash-del-`, the hidden name a
+/// folder or file takes for the moment it is being moved to the trash. The
+/// prefix alone decides, case-sensitively. Reserved files and directory
+/// subtrees are hidden from directory listings, recursive listing walks,
+/// indexing, watch events and copies, including leftovers from an
+/// interrupted writer or move.
 pub fn is_atomic_write_temp_name(name: &str) -> bool {
-    name.starts_with(atomic_write_temp::PREFIX)
+    name.starts_with(atomic_write_temp::PREFIX) || name.starts_with(crate::trash::TOMBSTONE_PREFIX)
 }
 
 /// Validate a request rel-path for use with the cap-std sandboxed
@@ -1978,6 +2003,16 @@ pub mod durability_hooks {
         meet(Op::SyncFile(node_of(&file.metadata()?)))
     }
 
+    /// [`sync_file`] for a `std` handle.
+    pub(crate) fn sync_std_file(file: &std::fs::File) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        meet(Op::SyncFile(Node {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }))
+    }
+
     /// Meet the publication call that names `leaf` in `dir`.
     pub(crate) fn publish(dir: &cap_std::fs::Dir, leaf: &std::ffi::OsStr) -> io::Result<()> {
         meet(Op::Publish {
@@ -2094,6 +2129,14 @@ pub(crate) fn sync_dir_observed(dir: &cap_std::fs::Dir) -> Result<()> {
     durability_hooks::sync_dir(dir)
         .map_err(|error| ChanError::io_with_context(error, "fsync dir"))?;
     sync_dir_handle(dir)
+}
+
+/// Sync the open file `file`, data and metadata, meeting the durability seam
+/// first.
+pub(crate) fn sync_file_observed(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::sync_std_file(file)?;
+    file.sync_all()
 }
 
 /// How far a publication proves the place of the file it named.
@@ -2334,7 +2377,7 @@ pub(crate) fn climb_still_meets(
 /// The folder `rel`'s path names under `dir` now, when it is `made_in`, the
 /// folder a temporary was made in. A folder on the way that is gone, or is
 /// a file now, names none.
-fn named_folder(
+pub(crate) fn named_folder(
     dir: &cap_std::fs::Dir,
     rel: &Path,
     made_in: &cap_std::fs::Dir,
@@ -2554,12 +2597,7 @@ where
         .as_ref()
         .expect("atomic stream temp is present until commit");
     apply_metadata_in(tmp.as_file(), rel, preserved);
-    #[cfg(all(unix, any(test, feature = "test-hooks")))]
-    durability_hooks::sync_file(tmp.as_file())
-        .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
+    sync_temp(tmp.as_file()).map_err(WriteFailure::none)?;
     let tmp = sink.take_temp();
     let ending = Ending::Publish(publication);
     if publish_in_named_folder(tmp, dir, folder, rel, leaf, ending, durability, point)? {
@@ -2568,6 +2606,14 @@ where
     Err(WriteFailure::none(ChanError::WriteConflict {
         current_mtime_ns: current_file_mtime_ns(dir, rel),
     }))
+}
+
+/// Sync a write's temporary, meeting the durability seam first.
+fn sync_temp(file: &cap_std::fs::File) -> Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::sync_file(file).map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
+    file.sync_all()
+        .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))
 }
 
 /// Give a disposable cache its name by the same replacing rename as the
@@ -2587,6 +2633,51 @@ pub(crate) fn publish_cache(
 /// the write) on another thread. Dropping it unpublished removes the
 /// temporary.
 pub(crate) struct StagedStream {
+    tmp: AtomicWriteTemp<Box<cap_std::fs::Dir>>,
+    rel: PathBuf,
+    leaf: std::ffi::OsString,
+    /// The mode and extended attributes an ahead sync last gave the
+    /// temporary, which it carries from then on
+    /// ([`StagedStream::sync_ahead`]): the record by which a later ahead
+    /// sync or the commit removes from it each of those attributes the file
+    /// no longer has.
+    applied: Option<PreservedMeta>,
+    /// Whether the temporary was synced ahead and not written since.
+    synced: bool,
+    /// Whether an ahead sync failed, by its sync of the temporary or by an
+    /// attribute it could not show removed, which spends the stage
+    /// ([`spent_stage`]).
+    spent: bool,
+}
+
+/// The answer to every later sync or commit of a staged write a sync of
+/// whose temporary failed: a second `fsync` after a failed one can answer
+/// success without the data having reached the disk, since the kernel may
+/// have dropped the dirty pages and reported the error once, so such a
+/// temporary is never synced again or published. An ahead sync that could
+/// not show an attribute removed spends its stage the same way, since its
+/// temporary carries an attribute the file no longer has.
+fn spent_stage() -> ChanError {
+    ChanError::io_with_context(
+        std::io::Error::other("an earlier sync of the staged temporary failed"),
+        "fsync tmp",
+    )
+}
+
+/// Which commit an ahead sync readies a staged temporary for
+/// ([`StagedStream::sync_ahead`]).
+pub(crate) enum Ahead<'a> {
+    /// One that creates its file: nothing is taken from what is at the name.
+    Create,
+    /// One that replaces the regular file at the name.
+    Replace,
+    /// One that replaces the file this judgment judged.
+    Judged(&'a FileJudgment),
+}
+
+/// A staged write's temporary, made in the folder its path names and not
+/// yet fed ([`open_stage_in`]). Dropping it removes the temporary.
+pub(crate) struct OpenStream {
     tmp: AtomicWriteTemp<Box<cap_std::fs::Dir>>,
     rel: PathBuf,
     leaf: std::ffi::OsString,
@@ -2612,24 +2703,62 @@ where
                 .map_err(|e| map_cap_err(e, rel))?;
         }
     }
-    // The temporary owns its parent's handle, so publication renames it in
-    // the directory it was made in, and only while the path still names
-    // that directory ([`StagedStream::commit_in`]).
     let parent = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(p) => dir.open_dir(p).map_err(|e| map_cap_err(e, rel))?,
         None => dir.try_clone().map_err(|e| map_cap_err(e, rel))?,
     };
+    open_stage_in(parent, rel, destination)?.feed(kind, limit, validate_utf8, feed)
+}
+
+/// Make the temporary of a staged write of `rel` in `folder`, a handle of
+/// the folder `rel` names that the caller opened: no folder is made or
+/// opened by the path, and nothing is fed. The temporary owns `folder`'s
+/// handle from then on, so publication renames it in the directory it was
+/// made in, and only while the path still names that directory
+/// ([`StagedStream::commit_in`]).
+pub(crate) fn open_stage_in(
+    folder: cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+) -> Result<OpenStream> {
     let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?.to_os_string();
     let tmp =
-        AtomicWriteTemp::new(Box::new(parent), destination).map_err(|e| map_cap_err(e, rel))?;
-    let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
-    feed(&mut sink)?;
-    sink.finish()?;
-    Ok(StagedStream {
-        tmp: sink.take_temp(),
+        AtomicWriteTemp::new(Box::new(folder), destination).map_err(|e| map_cap_err(e, rel))?;
+    Ok(OpenStream {
+        tmp,
         rel: rel.to_path_buf(),
         leaf,
     })
+}
+
+impl OpenStream {
+    /// Stream `feed` into the temporary through a sink that holds the body
+    /// to `limit` and, with `validate_utf8`, to UTF-8, as
+    /// [`stream_and_publish_in`] streams a body, and stop short of
+    /// publishing it. A feed that fails removes the temporary.
+    pub(crate) fn feed<F>(
+        self,
+        kind: AtomicWriteKind,
+        limit: u64,
+        validate_utf8: bool,
+        feed: F,
+    ) -> Result<StagedStream>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        let Self { tmp, rel, leaf } = self;
+        let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
+        feed(&mut sink)?;
+        sink.finish()?;
+        Ok(StagedStream {
+            tmp: sink.take_temp(),
+            rel,
+            leaf,
+            applied: None,
+            synced: false,
+            spent: false,
+        })
+    }
 }
 
 impl StagedStream {
@@ -2754,6 +2883,30 @@ impl StagedStream {
     /// is emptied and `body` written from its start before its mode and
     /// attributes are set and it is synced, so the name takes `body` in
     /// place of what was staged.
+    ///
+    /// A temporary synced ahead ([`sync_ahead`](Self::sync_ahead)) and not
+    /// written since is compared with what is captured here: the same mode
+    /// and attributes as it was given, or none given and none captured, and
+    /// it is neither set nor synced again. Otherwise (others captured,
+    /// changed on the replaced file since or found where none were given,
+    /// or a body written here), each attribute it was given ahead that is
+    /// not captured here is removed from it and read back to show it gone,
+    /// then the mode and the attributes captured here are set and the
+    /// temporary is synced again, so what takes the name carries the file's
+    /// attributes as they are at the commit and none it lost since, and was
+    /// synced after its last change. The capture is taken as read: one that
+    /// found no attributes removes every attribute given ahead. Setting is
+    /// best effort, as for every replace: an attribute whose set fails keeps
+    /// the value it was given ahead. An attribute that cannot be shown gone
+    /// publishes nothing: the temporary is removed and the answer is that
+    /// error, [`Published::No`]. A temporary given a file's mode and
+    /// attributes ahead publishes nothing where nothing is captured here (a
+    /// create, or a replace whose name no longer holds a regular file),
+    /// since it carries the mode of a file that is not being replaced: it
+    /// is removed and the answer is `Ok(false)`, as for a folder no longer
+    /// named. A stage a sync of whose temporary failed is spent: its commit,
+    /// with a body or not, syncs nothing, meets no publish point, removes
+    /// the temporary and answers [`spent_stage`], [`Published::No`].
     fn commit_reported(
         self,
         dir: &cap_std::fs::Dir,
@@ -2762,14 +2915,25 @@ impl StagedStream {
         durability: Durability,
         point: &PublishPoint<'_>,
     ) -> std::result::Result<bool, WriteFailure> {
+        if self.spent {
+            return Err(WriteFailure::none(spent_stage()));
+        }
         // This early look keeps the metadata from being read in a folder
         // the path does not name; the look that decides is the one after
         // the fsync, in `publish_in_named_folder`.
         let Some(named) = self.named_folder_in(dir).map_err(WriteFailure::none)? else {
             return Ok(false);
         };
-        let Self { mut tmp, rel, leaf } = self;
+        let Self {
+            mut tmp,
+            rel,
+            leaf,
+            applied,
+            mut synced,
+            spent: _,
+        } = self;
         if let Some(body) = body {
+            synced = false;
             replace_content(tmp.as_file_mut(), body)
                 .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "write tmp")))?;
         }
@@ -2778,10 +2942,16 @@ impl StagedStream {
         } else {
             None
         };
-        apply_metadata_in(tmp.as_file(), &rel, preserved);
-        tmp.as_file()
-            .sync_all()
-            .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
+        if applied.is_some() && preserved.is_none() {
+            drop(tmp);
+            return Ok(false);
+        }
+        if !synced || applied != preserved {
+            remove_lost_xattrs_in(tmp.as_file(), applied.as_ref(), preserved.as_ref())
+                .map_err(WriteFailure::none)?;
+            apply_metadata_in(tmp.as_file(), &rel, preserved);
+            sync_temp(tmp.as_file()).map_err(WriteFailure::none)?;
+        }
         let parent = tmp
             .parent()
             .try_clone()
@@ -2791,6 +2961,51 @@ impl StagedStream {
 }
 
 impl StagedStream {
+    /// Sync the temporary ahead of its commit, through its own handle,
+    /// meeting the durability seam first, readied for the commit `ahead`
+    /// names. For a create nothing is taken from what is at the name. For a
+    /// replace, the mode and extended attributes are captured as that
+    /// commit captures them, through the folder the temporary was made in,
+    /// which is the folder the commit requires the path to name: from the
+    /// regular file at the name (none where none is), or from the judged
+    /// file. What is captured is set on the temporary before the sync, and
+    /// the temporary carries it from then on. Where an earlier ahead sync
+    /// gave the temporary attributes, each of them not captured now is
+    /// removed first and read back to show it gone, as the commit does
+    /// ([`commit_reported`](Self::commit_reported)); one that cannot be
+    /// shown gone is the error and spends the stage. The stage remembers
+    /// what it was given and, once the sync returned success, that it is
+    /// synced. A sync that fails is the error and spends the stage: every
+    /// later ahead sync or commit of it answers [`spent_stage`] and syncs
+    /// and publishes nothing, and dropping it removes the temporary.
+    pub(crate) fn sync_ahead(&mut self, ahead: Ahead<'_>) -> Result<()> {
+        if self.spent {
+            return Err(spent_stage());
+        }
+        let leaf = Path::new(&self.leaf);
+        let captured = match ahead {
+            Ahead::Create => None,
+            Ahead::Replace => capture_metadata_in(self.tmp.parent(), leaf, None),
+            Ahead::Judged(judgment) => capture_metadata_in(self.tmp.parent(), leaf, Some(judgment)),
+        };
+        if captured.is_some() {
+            let removed =
+                remove_lost_xattrs_in(self.tmp.as_file(), self.applied.as_ref(), captured.as_ref());
+            if let Err(error) = removed {
+                self.spent = true;
+                return Err(error);
+            }
+            apply_metadata_in(self.tmp.as_file(), &self.rel, captured.clone());
+            self.applied = captured;
+        }
+        if let Err(error) = sync_temp(self.tmp.as_file()) {
+            self.spent = true;
+            return Err(error);
+        }
+        self.synced = true;
+        Ok(())
+    }
+
     /// Whether the folder the temporary was made in is the folder the
     /// target's path names under `dir` now. It only looks: a folder missing
     /// at the path is not made, and answers false.
@@ -2997,6 +3212,38 @@ mod capture_window {
     }
 }
 
+/// Test-only refusal in `remove_xattrs_via_fd`: the next removal of the
+/// named attribute on the thread that set it is skipped and answers
+/// `EPERM`, as a filesystem that keeps the attribute would, so a test can
+/// leave on a temporary an attribute its removal cannot show gone. The test
+/// that sets it runs where the test filesystem takes user attributes.
+#[cfg(all(test, unix))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) mod xattr_removal_refusal {
+    use std::cell::RefCell;
+    use std::ffi::{OsStr, OsString};
+
+    thread_local! {
+        static REFUSED: RefCell<Option<OsString>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(name: &str) {
+        REFUSED.with(|slot| *slot.borrow_mut() = Some(name.into()));
+    }
+
+    /// Whether the removal of `name` is refused, which spends the refusal.
+    pub(super) fn refuses(name: &OsStr) -> bool {
+        REFUSED.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let refused = slot.as_deref() == Some(name);
+            if refused {
+                *slot = None;
+            }
+            refused
+        })
+    }
+}
+
 #[cfg(unix)]
 fn apply_metadata_in(file: &cap_std::fs::File, rel: &Path, preserved: Option<PreservedMeta>) {
     use std::os::unix::fs::PermissionsExt;
@@ -3010,6 +3257,50 @@ fn apply_metadata_in(file: &cap_std::fs::File, rel: &Path, preserved: Option<Pre
 
 #[cfg(not(unix))]
 fn apply_metadata_in(_file: &cap_std::fs::File, _rel: &Path, _preserved: Option<PreservedMeta>) {}
+
+/// Remove from a staged temporary, through its handle `file`, each extended
+/// attribute `given` lists that `captured` does not: one an earlier step
+/// copied from the replaced file that the file no longer has. A changed
+/// attribute is in both and is left for [`apply_metadata_in`] to set, never
+/// removed first. Nothing is removed where either is `None`. Each removal is
+/// shown by a read back ([`remove_xattrs_via_fd`]), and one that cannot be
+/// shown is the error. Callers remove before they set the mode, which may
+/// take the owner's write permission and with it the right to remove a user
+/// attribute, and before they sync the temporary.
+#[cfg(unix)]
+fn remove_lost_xattrs_in(
+    file: &cap_std::fs::File,
+    given: Option<&PreservedMeta>,
+    captured: Option<&PreservedMeta>,
+) -> Result<()> {
+    let (Some(given), Some(captured)) = (given, captured) else {
+        return Ok(());
+    };
+    let lost: Vec<&std::ffi::OsStr> = given
+        .xattrs
+        .iter()
+        .map(|(name, _)| name.as_os_str())
+        .filter(|name| {
+            !captured
+                .xattrs
+                .iter()
+                .any(|(kept, _)| kept.as_os_str() == *name)
+        })
+        .collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    remove_xattrs_via_fd(file, &lost)
+}
+
+#[cfg(not(unix))]
+fn remove_lost_xattrs_in(
+    _file: &cap_std::fs::File,
+    _given: Option<&PreservedMeta>,
+    _captured: Option<&PreservedMeta>,
+) -> Result<()> {
+    Ok(())
+}
 
 #[cfg(any(
     target_os = "linux",
@@ -3063,6 +3354,48 @@ fn write_xattrs_via_fd(
     }
 }
 
+/// Remove each attribute `names` lists from `file`, reading each back
+/// through the same handle: one the read finds absent is gone, whatever the
+/// removal answered, as a removal of an attribute that is not there answers
+/// that it is missing. One the read still finds, or whose read fails, is
+/// the error, carrying the removal's own error where it failed, and the
+/// names after it are left.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd"
+))]
+fn remove_xattrs_via_fd(file: &cap_std::fs::File, names: &[&std::ffi::OsStr]) -> Result<()> {
+    use xattr::FileExt;
+    let file = file
+        .try_clone()
+        .map_err(|e| ChanError::io_with_context(e, "clone tmp"))?
+        .into_std();
+    for name in names {
+        #[cfg(test)]
+        let removed = if xattr_removal_refusal::refuses(name) {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        } else {
+            file.remove_xattr(name)
+        };
+        #[cfg(not(test))]
+        let removed = file.remove_xattr(name);
+        let error = match file.get_xattr(name) {
+            Ok(None) => continue,
+            Ok(Some(_)) => removed
+                .err()
+                .unwrap_or_else(|| std::io::Error::other("still set after its removal")),
+            Err(read) => read,
+        };
+        return Err(ChanError::io_with_context(
+            error,
+            format!("remove tmp xattr {}", name.to_string_lossy()),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(all(
     unix,
     not(any(
@@ -3074,6 +3407,19 @@ fn write_xattrs_via_fd(
 ))]
 fn read_xattrs_via_fd(_file: &std::fs::File, _rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     Vec::new()
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))
+))]
+fn remove_xattrs_via_fd(_file: &cap_std::fs::File, _names: &[&std::ffi::OsStr]) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(all(
@@ -3297,6 +3643,97 @@ pub(crate) fn list_tree_prefix_with_limit(
     list_tree_inner(root, subtree_abs, 0, None, limit, cancel)
 }
 
+/// What [`list_tree_prefix_counted`] kept of a subtree, and how many of
+/// the entries it walked it could not read.
+#[derive(Debug, Default)]
+pub(crate) struct CountedTree {
+    pub(crate) entries: Vec<TreeEntry>,
+    pub(crate) unread: usize,
+}
+
+/// [`list_tree_prefix_with_limit`]'s walk of the subtree at `subtree_abs`,
+/// with its start (the subtree's own entry first), filter, path spelling
+/// and bound, a missing subtree being empty. `cancelled` is asked with each
+/// walked entry, a yes being [`ChanError::Cancelled`]. An entry the walk
+/// cannot read (a walk error, an entry whose metadata fails) is skipped as
+/// there and counted in [`CountedTree::unread`], so the caller can tell a
+/// complete listing from one that left something out.
+pub(crate) fn list_tree_prefix_counted(
+    root: &Path,
+    subtree_abs: &Path,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CountedTree> {
+    if !subtree_abs.exists() {
+        return Ok(CountedTree::default());
+    }
+    let walked = subtree_walk(subtree_abs, 0, None)
+        .map(|walked| walked_entry(walked.map_err(std::io::Error::from)));
+    collect_tree(root, walked, limit, cancelled, &walked_metadata)
+}
+
+/// A walked item of [`list_tree_prefix_counted`]: the item itself, except
+/// that, compiled for tests and `test-hooks`, an entry of a folder whose
+/// entries a test fails as entries (`walk_fault`) is a walk error.
+fn walked_entry(walked: std::io::Result<DirEntry>) -> std::io::Result<DirEntry> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if matches!(&walked, Ok(entry)
+        if walk_fault(entry) == Some(crate::rooted_fs::list_entry_faults::Fault::Entry))
+    {
+        return Err(std::io::Error::other("injected walk entry failure"));
+    }
+    walked
+}
+
+/// The metadata of an entry of [`list_tree_prefix_counted`], as the walk
+/// reads it ([`entry_metadata`]), except that, compiled for tests and
+/// `test-hooks`, an entry of a folder whose entries a test fails by their
+/// type (`walk_fault`) has metadata that cannot be read.
+fn walked_metadata(entry: &DirEntry) -> std::io::Result<Metadata> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if walk_fault(entry) == Some(crate::rooted_fs::list_entry_faults::Fault::Type) {
+        return Err(std::io::Error::other("injected walk metadata failure"));
+    }
+    entry_metadata(entry)
+}
+
+/// The test fault, if any, of the folder that holds `entry`
+/// ([`crate::rooted_fs::list_entry_faults`]).
+#[cfg(any(test, feature = "test-hooks"))]
+fn walk_fault(entry: &DirEntry) -> Option<crate::rooted_fs::list_entry_faults::Fault> {
+    entry
+        .path()
+        .parent()
+        .and_then(crate::rooted_fs::list_entry_faults::failing)
+}
+
+/// The walker of a subtree listing from `walk_from`, counted where it is
+/// built (`listing_limit_test_hooks::walks_built`): no link followed, no
+/// other filesystem entered, the entries [`listing_walk_keeps`] drops not
+/// entered, and only folders and regular files yielded, beside the walk's
+/// errors.
+fn subtree_walk(
+    walk_from: &Path,
+    min_depth: usize,
+    filter: Option<WalkFilter>,
+) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::workspace::listing_limit_test_hooks::record_walk_built(walk_from);
+    WalkDir::new(walk_from)
+        .min_depth(min_depth)
+        .follow_links(false)
+        .same_file_system(true)
+        .into_iter()
+        .filter_entry(move |e| listing_walk_keeps(e, filter.as_ref()))
+        .filter(|walked| match walked {
+            Ok(e) => {
+                let ft = e.file_type();
+                ft.is_dir() || ft.is_file()
+            }
+            Err(_) => true,
+        })
+}
+
 /// Subtree listing governed by one generated scope policy.
 pub fn list_tree_prefix_scoped(
     root: &Path,
@@ -3359,14 +3796,45 @@ fn tree_entries<'a>(
     limit: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<TreeEntry>> {
-    let mut out = Vec::new();
-    for entry in iter {
-        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+    let cancelled = || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+    collect_tree(root, iter.map(Ok), limit, &cancelled, &entry_metadata).map(|tree| tree.entries)
+}
+
+/// The metadata of a walked entry, as the walk reads it.
+fn entry_metadata(entry: &DirEntry) -> std::io::Result<Metadata> {
+    entry.metadata().map_err(std::io::Error::from)
+}
+
+/// [`tree_entries`] over a walk that can yield errors, with `cancelled`
+/// asked with each walked entry and the entry's metadata read by
+/// `metadata`: a walk error, and an entry whose metadata fails, are
+/// skipped, not kept toward `limit`, and counted in
+/// [`CountedTree::unread`]. The bound is checked before the metadata is
+/// read, so an entry that arrives once `limit` entries are kept is refused
+/// whether or not its metadata would have failed.
+fn collect_tree(
+    root: &Path,
+    walked: impl Iterator<Item = std::io::Result<DirEntry>>,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+    metadata: &dyn Fn(&DirEntry) -> std::io::Result<Metadata>,
+) -> Result<CountedTree> {
+    let mut tree = CountedTree::default();
+    for entry in walked {
+        if cancelled() {
             return Err(ChanError::Cancelled);
         }
-        if out.len() >= limit {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!("walkdir error: {error}");
+                tree.unread += 1;
+                continue;
+            }
+        };
+        if tree.entries.len() >= limit {
             return Err(ChanError::ListingTooLarge {
-                observed: out.len(),
+                observed: tree.entries.len(),
                 limit,
             });
         }
@@ -3375,10 +3843,11 @@ fn tree_entries<'a>(
             .strip_prefix(root)
             .map_err(|_| ChanError::PathEscape)?;
         let path_str = rel_path_text(rel);
-        let meta = match entry.metadata() {
+        let meta = match metadata(&entry) {
             Ok(metadata) => metadata,
             Err(error) => {
                 tracing::warn!(?path_str, ?error, "metadata failed; skipping");
+                tree.unread += 1;
                 continue;
             }
         };
@@ -3387,14 +3856,14 @@ fn tree_entries<'a>(
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs() as i64);
-        out.push(TreeEntry {
+        tree.entries.push(TreeEntry {
             path: path_str,
             is_dir: meta.is_dir(),
             mtime,
             size: if meta.is_dir() { 0 } else { meta.len() },
         });
     }
-    Ok(out)
+    Ok(tree)
 }
 
 fn list_tree_inner(
@@ -3419,25 +3888,13 @@ fn list_tree_inner(
         // itself is included for callers that want to see it. When a
         // `WalkFilter` is supplied it also prunes the blocklisted dir
         // basenames at any depth, matching `walk_workspace_filtered`.
-        let filter = filter.cloned();
-        #[cfg(any(test, feature = "test-hooks"))]
-        crate::workspace::listing_limit_test_hooks::record_walk_built(walk_from);
-        let walker = WalkDir::new(walk_from)
-            .min_depth(min_depth)
-            .follow_links(false)
-            .same_file_system(true)
-            .into_iter()
-            .filter_entry(move |e| listing_walk_keeps(e, filter.as_ref()))
-            .filter_map(|res| match res {
+        let walker =
+            subtree_walk(walk_from, min_depth, filter.cloned()).filter_map(|res| match res {
                 Ok(e) => Some(e),
                 Err(e) => {
                     tracing::warn!("walkdir error: {e}");
                     None
                 }
-            })
-            .filter(|e| {
-                let ft = e.file_type();
-                ft.is_dir() || ft.is_file()
             });
         Box::new(walker)
     };
@@ -4323,6 +4780,147 @@ mod tests {
             .unwrap();
         drop(stage);
         assert!(paths(list_tree(root.path()).unwrap()).contains(&"sub/deep/upload.bin".to_string()));
+    }
+
+    /// The trash's hidden name is in the reserved namespace by its prefix
+    /// alone, case-sensitively; a name beside it stays ordinary.
+    #[test]
+    fn reserved_namespace_holds_the_trash_hidden_name() {
+        for name in [
+            ".chan-trash-del-",
+            ".chan-trash-del-1766534400000000000",
+            ".chan-trash-del-1766534400000000000-1",
+        ] {
+            assert!(is_atomic_write_temp_name(name), "reserved {name}");
+        }
+        for name in [
+            ".chan-trash-delx",
+            ".chan-trash-del",
+            "chan-trash-del-1",
+            ".CHAN-TRASH-DEL-1",
+            "a.chan-trash-del-1",
+            ".chan-trash-",
+        ] {
+            assert!(!is_atomic_write_temp_name(name), "ordinary {name}");
+        }
+    }
+
+    /// A folder with the trash's hidden name, everything in it, and a file
+    /// with that name are left out of every recursive listing walk at any
+    /// depth; a subtree walk asked for the folder answers empty. Names
+    /// beside the prefix stay listed.
+    #[test]
+    fn recursive_listing_walks_omit_the_trash_hidden_name() {
+        let root = TempDir::new().unwrap();
+        for name in [
+            ".chan-trash-del-1/inner.md",
+            "sub/.chan-trash-del-2/deeper/x.md",
+            "sub/deep/.chan-trash-del-3",
+            "sub/deep/a.md",
+            ".chan-trash-delx/y.md",
+            "chan-trash-del-1",
+        ] {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "user").unwrap();
+        }
+        let filter = WalkFilter::new([] as [&str; 0]);
+        let policy = IndexScopePolicy::new(
+            root.path().to_path_buf(),
+            crate::WorkspaceGeneration::INITIAL,
+            WalkFilter::new([] as [&str; 0]),
+        )
+        .unwrap();
+        let rel = |entry: DirEntry| rel_path_text(entry.path().strip_prefix(root.path()).unwrap());
+        let paths = |tree: Vec<TreeEntry>| -> Vec<String> {
+            tree.into_iter().map(|entry| entry.path).collect()
+        };
+        for (walk, listed) in [
+            ("list_tree", paths(list_tree(root.path()).unwrap())),
+            (
+                "list_tree_filtered",
+                paths(list_tree_filtered(root.path(), &filter).unwrap()),
+            ),
+            (
+                "list_tree_prefix",
+                paths(list_tree_prefix(root.path(), &root.path().join("sub")).unwrap()),
+            ),
+            (
+                "walk_workspace",
+                walk_workspace(root.path()).map(rel).collect(),
+            ),
+            (
+                "walk_workspace_scoped",
+                walk_workspace_scoped(root.path(), &policy)
+                    .map(rel)
+                    .collect(),
+            ),
+        ] {
+            assert!(
+                !listed.iter().any(|path| path
+                    .split('/')
+                    .any(|part| part.starts_with(".chan-trash-del-"))),
+                "{walk} lists the hidden name: {listed:?}"
+            );
+            assert!(
+                listed.iter().any(|path| path == "sub/deep/a.md"),
+                "{walk}: {listed:?}"
+            );
+            if walk != "list_tree_prefix" {
+                for name in [".chan-trash-delx/y.md", "chan-trash-del-1"] {
+                    assert!(listed.iter().any(|path| path == name), "{walk}: {listed:?}");
+                }
+            }
+        }
+        for name in [".chan-trash-del-1", "sub/.chan-trash-del-2"] {
+            assert_eq!(
+                paths(list_tree_prefix(root.path(), &root.path().join(name)).unwrap()),
+                Vec::<String>::new(),
+                "{name}"
+            );
+        }
+    }
+
+    /// The index scope excludes the trash's hidden name, as a folder, as a
+    /// file and below a folder, by hard exclusion that no ignore-file
+    /// negation reopens; names beside the prefix stay in scope.
+    #[test]
+    fn the_trash_hidden_name_is_hard_excluded_from_the_index_scope() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(
+            root.path().join(".gitignore"),
+            "!.chan-trash-del-*/\n!.chan-trash-del-*\n!*.md\n",
+        )
+        .unwrap();
+        let policy = IndexScopePolicy::new(
+            root.path().to_path_buf(),
+            crate::WorkspaceGeneration::INITIAL,
+            WalkFilter::new([] as [&str; 0]),
+        )
+        .unwrap();
+        for (name, is_dir) in [
+            (".chan-trash-del-1", true),
+            (".chan-trash-del-1/keep.md", false),
+            ("nested/.chan-trash-del-2/keep.md", false),
+            ("nested/.chan-trash-del-3", false),
+        ] {
+            assert_eq!(
+                policy.decision(name, is_dir),
+                IndexScopeDecision::Exclude(IndexScopeExclusion::Hard),
+                "{name}"
+            );
+        }
+        for (name, is_dir) in [
+            (".chan-trash-delx", true),
+            (".chan-trash-delx/keep.md", false),
+            ("chan-trash-del-1/keep.md", false),
+        ] {
+            assert_eq!(
+                policy.decision(name, is_dir),
+                IndexScopeDecision::Include,
+                "{name}"
+            );
+        }
     }
 
     #[test]
