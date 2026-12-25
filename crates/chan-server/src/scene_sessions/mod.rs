@@ -272,17 +272,20 @@ struct SceneState {
     /// from) disk. A reconcile read matching the ring is our own bytes
     /// under a re-stamped mtime, never an external edit.
     disk_echo: DiskEchoRing,
-    /// What a move of the file holds of the session ([`MoveState`]), from the
-    /// move's preparation of the session to its settle: its flag, then, from
-    /// the move's write, its mark, which keeps the state the move's removed
-    /// mark replaced for the settle to put back where the rename failed, as a
-    /// document session's `move_state` does. A push meanwhile is refused
-    /// `moving`, not `removed`. Only the token that set the hold takes it back
-    /// ([`Leaving`]).
+    /// What a move or a delete of the file holds of the session
+    /// ([`MoveState`]). A move holds it from its preparation of the session
+    /// to its settle: its flag, then, from the move's write, its mark, which
+    /// keeps the state the move's removed mark replaced for the settle to put
+    /// back where the rename failed, as a document session's `move_state`
+    /// does. A delete holds it by the same flag alone, from its hold of the
+    /// session ([`SceneRegistry::hold_delete`]) to its settle or its drop. A
+    /// push meanwhile is refused `moving`, not `removed`. Only the token that
+    /// set the hold takes it back ([`Leaving`]).
     move_state: Option<MoveState>,
-    /// The owner given to the last move's hold of the session: each
-    /// preparation gives the next ([`SceneRegistry::prepare_for_move`]), so no
-    /// two tokens of one session own its hold.
+    /// The owner given to the last hold of the session, a move's or a
+    /// delete's: each preparation gives the next
+    /// ([`SceneRegistry::prepare_for_move`]), so no two tokens of one session
+    /// own its hold.
     last_move_owner: u64,
     /// The bytes an overwrite's look found in the file, which its forced
     /// flush expects there in place of the baseline's, as the document
@@ -290,14 +293,15 @@ struct SceneState {
     overwrite_over: Option<String>,
 }
 
-/// What a move of a drawing's file holds of its session
-/// ([`SceneState::move_state`]): set by the move's preparation and its write,
-/// and taken back by the token that set it ([`Leaving`]), whose `owner` it
-/// names.
+/// What a move or a delete of a drawing's file holds of its session
+/// ([`SceneState::move_state`]): set by a move's preparation and its write,
+/// or by a delete's hold of the session, and taken back by the token that
+/// set it ([`Leaving`]), whose `owner` it names.
 #[derive(Debug)]
 enum MoveState {
-    /// The move prepared the session ([`SceneRegistry::prepare_for_move`]): a
-    /// push is refused `moving`, and nothing else of the session differs.
+    /// A move prepared the session ([`SceneRegistry::prepare_for_move`]), or
+    /// a delete holds it ([`SceneRegistry::hold_delete`]): a push is refused
+    /// `moving`, and nothing else of the session differs.
     Flagged { owner: u64 },
     /// The move wrote the session and holds it as removed
     /// ([`SceneRegistry::write_for_move`]); `left` is the state its mark
@@ -340,8 +344,8 @@ pub enum AttachError {
     #[error("scene session read task failed: {0}")]
     Task(String),
     /// The path gate did not admit the attach in time ([`Busy`]), or the
-    /// attach met a session a move holds, by its flag or its mark: the socket
-    /// hears `path-busy` and dials again.
+    /// attach met a session a move holds, by its flag or its mark, or a
+    /// delete holds by its flag: the socket hears `path-busy` and dials again.
     #[error("path busy")]
     Busy,
     /// The drawing's recovery record would not fit its budget.
@@ -469,8 +473,9 @@ pub enum PushError {
     #[error("the file is gone; the edit was not applied, and none is until the file is back")]
     Removed,
     /// A move of the file holds the session, from the move's preparation of
-    /// the session to its settle, and it takes no edit then (see the document
-    /// registry's).
+    /// the session to its settle, or a delete of it does, from its hold of
+    /// the session to its settle or its drop, and it takes no edit then (see
+    /// the document registry's).
     #[error("the file is being moved; the edit was not applied and is sent again later")]
     Moving,
 }
@@ -598,8 +603,8 @@ impl SceneState {
         self.session_state.mark_dirty(self.version);
     }
 
-    /// Whether a move holds the session, by its flag or by its mark
-    /// ([`MoveState`]).
+    /// Whether a move holds the session, by its flag or by its mark, or a
+    /// delete by its flag ([`MoveState`]).
     fn held_by_move(&self) -> bool {
         self.move_state.is_some()
     }
@@ -2135,8 +2140,8 @@ impl SceneSession {
         matches!(self.lock_state().session_state, SessionState::Removed)
     }
 
-    /// Whether a move holds this session ([`MoveState`]), read under the
-    /// state lock: a reconcile then leaves it as it is, its fold owed
+    /// Whether a move or a delete holds this session ([`MoveState`]), read
+    /// under the state lock: a reconcile then leaves it as it is, its fold owed
     /// (`fold_owed`) for the flusher's tick once the hold has ended, as a
     /// document session's reconcile leaves one.
     fn owes_fold_while_held(&self) -> bool {
@@ -2309,11 +2314,11 @@ impl SceneAttachHandle {
     /// route should answer an `error` frame and drop this attachment;
     /// the authority scene is untouched (the push is all-or-nothing). A
     /// session in the removed state takes none ([`PushError::Removed`]), nor
-    /// does one a move holds, from the move's preparation of the session on
-    /// ([`PushError::Moving`]): the move sets its flag under the state lock
-    /// this push holds to its end, so a push that took the lock first is in
-    /// the scene the move writes, and one that takes it after the flag is
-    /// refused.
+    /// does one a move or a delete holds, from its flag on
+    /// ([`PushError::Moving`]): either sets its flag under the state lock this
+    /// push holds to its end, so a push that took the lock first is in the
+    /// scene the move writes or the delete settles, and one that takes it
+    /// after the flag is refused.
     pub fn push(
         &self,
         elements: Vec<serde_json::Value>,
@@ -2327,9 +2332,9 @@ impl SceneAttachHandle {
         if self.registry.freezes.held() {
             return Err(PushError::Resetting);
         }
-        // A move holds the session: the canvas dials again, as a document's
-        // page does. A session removed before the move flagged it is held
-        // all the same.
+        // A move or a delete holds the session: the canvas dials again, as a
+        // document's page does. A session removed before the flag was set is
+        // held all the same.
         if st.held_by_move() {
             return Err(PushError::Moving);
         }
@@ -2574,11 +2579,11 @@ impl SceneRegistry {
         loop {
             // Every attach is admitted to its path, a live session's as a
             // first one's, as a document's is, and registers on a live
-            // session only under the lease; a session a move holds answers
-            // busy first, and a removed one is attached to once the disk has
-            // been looked at. A first attach holds the admission from before
-            // the disk read through the insert (see the doc_sessions module
-            // doc). The read itself runs outside every other lock (it
+            // session only under the lease; a session a move or a delete holds
+            // answers busy first, and a removed one is attached to once the
+            // disk has been looked at. A first attach holds the admission from
+            // before the disk read through the insert (see the doc_sessions
+            // module doc). The read itself runs outside every other lock (it
             // enforces the text gate and valid UTF-8; the scene cap is
             // checked here since a session must never hold a scene its flush
             // could not represent).
@@ -2587,13 +2592,14 @@ impl SceneRegistry {
                 .admit(Op::Attach, vec![path.to_owned()], None)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
-            // A move holds the session: the canvas dials again and meets the
-            // session the move leaves, with nothing folded in, loaded or
-            // registered. From here to its registration the attach holds the
-            // path's key, under which alone a move's hold is set, so no later
-            // look of the attach meets one. A hold outlives the move's keys,
-            // and from the move's seal to its settle the move's fence refuses
-            // a second attach at its admission.
+            // A move or a delete holds the session: the canvas dials again and
+            // meets the session the hold leaves, with nothing folded in, loaded
+            // or registered. From here to its registration the attach holds the
+            // path's key, under which alone a hold is set, so no later look of
+            // the attach meets one. A delete holds the key to its settle; a
+            // move's hold outlives the move's keys, and from the move's seal to
+            // its settle the move's fence refuses a second attach at its
+            // admission.
             if self
                 .get(path)
                 .is_some_and(|session| session.lock_state().held_by_move())
@@ -2841,8 +2847,9 @@ impl SceneRegistry {
     /// whose path is busy keeps what it owes for the next tick, in its state:
     /// its scene's change (`dirty_since`) or the flush asked for
     /// (`flush_now`), and the record write owed (`recovery_pending`). A
-    /// session a move holds ([`MoveState`]) is passed over once admitted and
-    /// keeps what it owes the same way, for a tick once the hold has ended.
+    /// session a move or a delete holds ([`MoveState`]) is passed over once
+    /// admitted and keeps what it owes the same way, for a tick once the hold
+    /// has ended.
     pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
         path_gate::entry(self.flush_due(workspace, self_writes)).await;
     }
@@ -2866,8 +2873,8 @@ impl SceneRegistry {
             let Some(cover) = self.gate.try_admit(Op::Flush, &session.path) else {
                 continue;
             };
-            // A move holds the session: what it owes stays in its state for a
-            // tick once the hold has ended.
+            // A move or a delete holds the session: what it owes stays in its
+            // state for a tick once the hold has ended.
             if session.lock_state().held_by_move() {
                 continue;
             }
@@ -2894,7 +2901,7 @@ impl SceneRegistry {
     /// pass. Under the map lock the session must still be the map's at its
     /// path, and under its state lock it is judged as before: detached past
     /// the grace, clean, with a record that says its state, and held by no
-    /// move ([`MoveState`]), whose hold leaves it open.
+    /// move or delete ([`MoveState`]), whose hold leaves it open.
     pub fn reap_pass(&self) {
         path_gate::entry_now(|| self.reap_detached());
     }
@@ -3280,9 +3287,10 @@ impl SceneRegistry {
     /// A canvas's push runs under the same state lock to its end, so the
     /// preparation waits for nothing: what a push that took the lock first
     /// changed is in the session the move writes, and one that takes it after
-    /// the flag is refused at its look. A session another move holds is
-    /// [`Refused::Busy`], its hold left as it is. Nothing but the token
-    /// outlives the answer.
+    /// the flag is refused at its look. A session another move or a delete
+    /// holds is [`Refused::Busy`], its hold left as it is. Nothing but the
+    /// token outlives the answer. A delete's hold of the session sets this
+    /// same flag ([`Self::hold_delete`]).
     ///
     /// Under `held`, the move's lease, which must cover `path`
     /// ([`Self::covering`]): one that does not is [`Refused::Failed`], before
@@ -3311,6 +3319,33 @@ impl SceneRegistry {
             session: Arc::clone(&session),
             owner,
         }))
+    }
+
+    /// Hold the live drawing at each path of `paths`, in the order given, for
+    /// a delete of its file ([`DeleteHold`]): its flag, set as a move's
+    /// preparation sets it ([`Self::prepare_for_move`]), so that a canvas's
+    /// push is refused `moving` from here on, then its io lock under a share
+    /// of `held`, so that no write or reconcile of it runs until the delete
+    /// settles it or lets it go. A path with no live session takes nothing.
+    ///
+    /// A session another token holds is [`Refused::Busy`], and a path `held`
+    /// does not cover is [`Refused::Failed`]: either ends the hold, every flag
+    /// it set taken back and every io lock it took let go.
+    pub(crate) async fn hold_delete(
+        &self,
+        paths: &[String],
+        held: &Lease,
+    ) -> Result<DeleteHold, Refused<ChanError>> {
+        let mut hold = DeleteHold { held: Vec::new() };
+        for path in paths {
+            let Some(leaving) = self.prepare_for_move(path, held)? else {
+                continue;
+            };
+            let cover = self.covering(held, path).map_err(Refused::Failed)?;
+            let io = leaving.session.lock_io(cover).await;
+            hold.held.push((leaving, io));
+        }
+        Ok(hold)
     }
 
     /// Write the session `leaving` prepared for a move of its file, under the
@@ -3523,8 +3558,8 @@ impl SceneRegistry {
     /// work, made as `wait` says, as the document registry's reconcile is
     /// admitted: one not admitted keeps its fold owed (`fold_owed`).
     ///
-    /// A session a move holds ([`MoveState`]) is not reconciled once
-    /// admitted, a removed one whose file is back included: its fold stays
+    /// A session a move or a delete holds ([`MoveState`]) is not reconciled
+    /// once admitted, a removed one whose file is back included: its fold stays
     /// owed the same way, for a tick once the hold has ended. The move's own
     /// write reconciles a session it flagged where its flush meets a changed
     /// file, through [`flush_session_locked`], which this look does not stand
@@ -3736,7 +3771,9 @@ pub(crate) struct MoveIo {
 /// The token holds no lock and no share of a lease: a marked session's io
 /// lock is the write's [`MoveIo`], and either may go first. Its settle and
 /// its drop take the state lock alone and send on unbounded channels, so
-/// either may run on any thread, a runtime's or not.
+/// either may run on any thread, a runtime's or not. A delete's hold of a
+/// drawing is such a token too, its flag never turned into a mark, beside
+/// the drawing's io lock ([`DeleteHold`]).
 ///
 /// Dropped unsettled (a move refused, a move's job that never ran, or
 /// panicked), it takes its hold back: the session is as it was, and the
@@ -3797,6 +3834,85 @@ impl Drop for Leaving {
     fn drop(&mut self) {
         let mut st = self.session.lock_state();
         self.take_back(&mut st);
+    }
+}
+
+/// A delete's hold on the live drawings at or under its path
+/// ([`SceneRegistry::hold_delete`]): each one's flag, as a move's preparation
+/// sets it, and its io lock under a share of the delete's lease, in the order
+/// they were taken. Flagged, a session refuses a canvas's push `moving`, and
+/// the flusher's tick, the reaper and a reconcile leave it as they leave one
+/// a move holds.
+///
+/// Dropped unsettled (a delete refused, or one that left the file at its
+/// path), it takes every flag back and lets every io lock go: each session is
+/// as it was, and its canvases are told nothing. A delete whose file left its
+/// path settles it ([`Self::retire_removed`]).
+pub(crate) struct DeleteHold {
+    held: Vec<(Leaving, IoGuard)>,
+}
+
+impl DeleteHold {
+    /// Settle each held drawing, in order, once its file has left its path,
+    /// as a watcher's proven removal settles one
+    /// ([`SceneSession::mark_removed`]). Under its state lock, a session that
+    /// holds a scene its file lacks enters the conflict over the removal and
+    /// keeps its scene, one already removed stays so and its canvases hear
+    /// nothing again, and any other is removed and its canvases hear
+    /// `removed`; its flag goes in that same hold of the lock, after the
+    /// state, so no push is taken between the two. Then its record is written
+    /// or removed for the state it was left in, under its io lock's own share
+    /// of the delete's lease and with no state lock held, and then its io lock
+    /// goes.
+    ///
+    /// Every session is settled whatever failed before it. A conflict whose
+    /// record did not land is logged and is the answer's error; a removal of
+    /// a record that failed is logged and left to the flusher's tick, which
+    /// tries it again.
+    pub(crate) async fn retire_removed(self, workspace: &Arc<Workspace>) -> Result<(), ChanError> {
+        let mut result = Ok(());
+        for (leaving, io) in self.held {
+            let session = Arc::clone(&leaving.session);
+            let conflicted = {
+                let mut st = session.lock_state();
+                let lacks = st.session_state.is_dirty();
+                if lacks {
+                    SceneSession::enter_conflict_locked(
+                        &mut st,
+                        content_hash(REMOVED_DISK_MARKER),
+                        None,
+                    );
+                } else if !matches!(st.session_state, SessionState::Removed) {
+                    SceneSession::removed_locked(&mut st);
+                }
+                leaving.take_back(&mut st);
+                lacks
+            };
+            drop(leaving);
+            if let Err(error) = session
+                .persist_record_under(workspace, Some(io.cover()))
+                .await
+            {
+                if conflicted {
+                    tracing::warn!(
+                        path = %session.path,
+                        %error,
+                        "the drawing's removal conflict is not recorded"
+                    );
+                    result = Err(ChanError::Io(
+                        "drawing removal conflict is not recorded".into(),
+                    ));
+                } else {
+                    tracing::warn!(
+                        path = %session.path,
+                        %error,
+                        "the removed drawing's record is left for the flusher's tick"
+                    );
+                }
+            }
+            drop(io);
+        }
+        result
     }
 }
 
@@ -9741,14 +9857,14 @@ mod tests {
         const PATH: &str = "b.excalidraw";
 
         /// `work`, within ten seconds of the real clock.
-        async fn bounded<T>(work: impl std::future::Future<Output = T>) -> T {
+        pub(super) async fn bounded<T>(work: impl std::future::Future<Output = T>) -> T {
             tokio::time::timeout(Duration::from_secs(10), work)
                 .await
                 .expect("the work ends within ten seconds")
         }
 
         /// The frame types `rx` holds now, in order.
-        fn kinds(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        pub(super) fn kinds(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
             drain(rx)
                 .iter()
                 .map(|frame| frame["type"].as_str().unwrap_or("").to_string())
@@ -9768,7 +9884,7 @@ mod tests {
         }
 
         /// What `canvas`'s push of an element `id` answers, as its Debug form.
-        fn push(canvas: &SceneAttachHandle, id: &str) -> String {
+        pub(super) fn push(canvas: &SceneAttachHandle, id: &str) -> String {
             format!("{:?}", canvas.push(vec![elem(id, 1, 1, "a1")], None, None))
         }
 
@@ -9789,7 +9905,7 @@ mod tests {
 
         /// `session`'s scene in its file form, its version and the name of its
         /// state.
-        fn image_of(session: &SceneSession) -> (String, u64, &'static str) {
+        pub(super) fn image_of(session: &SceneSession) -> (String, u64, &'static str) {
             let (scene, version) = {
                 let st = session.lock_state();
                 (st.scene.serialize_file(), st.version)
@@ -9810,7 +9926,7 @@ mod tests {
         }
 
         /// A move's hold on `session`, as its Debug form.
-        fn hold_of(session: &SceneSession) -> String {
+        pub(super) fn hold_of(session: &SceneSession) -> String {
             format!("{:?}", session.lock_state().move_state)
         }
 
@@ -10767,6 +10883,196 @@ mod tests {
                 "(written through a move, the state before, the write's answer, (the scene \
                  holds its element, the other program's, the state) after it, (the file holds \
                  the drawing's element, the other program's))"
+            );
+        }
+    }
+
+    /// A delete's hold on drawings ([`SceneRegistry::hold_delete`]): the flag
+    /// it shares with a move's preparation, the io lock beside it, and its
+    /// settle once the file has gone ([`DeleteHold::retire_removed`]).
+    mod delete_hold {
+        use super::move_hold::{bounded, hold_of, image_of, kinds, push};
+        use super::*;
+
+        /// A delete of `paths` of the test's own, admitted as the seams admit
+        /// theirs.
+        async fn own_delete(fx: &Fixture, paths: &[&str]) -> Lease {
+            path_gate::top_level(fx.registry.gate.admit(Op::Delete, owned(paths), None))
+                .await
+                .expect("the test's delete is admitted")
+        }
+
+        /// `paths` as a hold takes them.
+        fn owned(paths: &[&str]) -> Vec<String> {
+            paths.iter().map(|path| path.to_string()).collect()
+        }
+
+        /// Whether `session` holds the conflict over its file's removal.
+        fn in_removal_conflict(session: &SceneSession) -> bool {
+            matches!(
+                &session.lock_state().session_state,
+                SessionState::Conflicted(conflict)
+                    if conflict.disk_version == content_hash(REMOVED_DISK_MARKER)
+                        && conflict.disk_mtime_ns.is_none()
+            )
+        }
+
+        /// A delete's settle of the drawings it holds goes by what each holds
+        /// that its file lacks: a clean drawing is removed, its canvas told
+        /// `removed` once and its record gone; one with an element its file
+        /// lacks enters the conflict over the removal and keeps the element,
+        /// its record stored and its canvas told nothing; one already removed
+        /// stays so and its canvas hears nothing. While held, each refuses a
+        /// push `moving`; once settled, each one's flag is gone and its io
+        /// lock free, and the settle answers no error.
+        #[tokio::test]
+        async fn a_delete_hold_settles_each_drawing_by_what_its_file_lacks() {
+            let paths = ["a.excalidraw", "b.excalidraw", "c.excalidraw"];
+            let seed = body(json!([]));
+            let fx = fixture(&paths.map(|path| (path, seed.as_str())));
+            let (clean, mut clean_frames) = attach(&fx, paths[0], "w1").await;
+            let (drawn, mut drawn_frames) = attach(&fx, paths[1], "w2").await;
+            let (gone, mut gone_frames) = attach(&fx, paths[2], "w3").await;
+            assert_eq!(
+                push(&drawn, "drawn"),
+                "Ok(())",
+                "fixture: a confirmed element"
+            );
+            gone.session().mark_removed();
+            for frames in [&mut clean_frames, &mut drawn_frames, &mut gone_frames] {
+                drain(frames);
+            }
+            let lease = own_delete(&fx, &paths).await;
+            let hold = bounded(fx.registry.hold_delete(&owned(&paths), &lease))
+                .await
+                .expect("the hold is not refused");
+            let held = [&clean, &drawn, &gone].map(|canvas| push(canvas, "late"));
+            let settled = format!("{:?}", bounded(hold.retire_removed(&fx.workspace)).await);
+            let mut after = Vec::new();
+            for ((canvas, frames), path) in [
+                (&clean, &mut clean_frames),
+                (&drawn, &mut drawn_frames),
+                (&gone, &mut gone_frames),
+            ]
+            .into_iter()
+            .zip(paths)
+            {
+                let session = canvas.session();
+                after.push((
+                    image_of(session).2,
+                    in_removal_conflict(session),
+                    record_on_disk(&fx, path, "drawn"),
+                    kinds(frames),
+                    hold_of(session),
+                    session.test_io_lock().try_lock().is_ok(),
+                ));
+            }
+            let left = |state, conflict, record: &str, heard: &[&str]| {
+                (
+                    state,
+                    conflict,
+                    record.to_string(),
+                    heard
+                        .iter()
+                        .map(|kind| kind.to_string())
+                        .collect::<Vec<_>>(),
+                    "None".to_string(),
+                    true,
+                )
+            };
+            assert_eq!(
+                (held, settled, after),
+                (
+                    [
+                        "Err(Moving)".to_string(),
+                        "Err(Moving)".to_string(),
+                        "Err(Moving)".to_string()
+                    ],
+                    "Ok(())".to_string(),
+                    vec![
+                        left("removed", false, "missing", &["removed"]),
+                        left("conflicted", true, "conflicted drawn", &[]),
+                        left("removed", false, "missing", &[]),
+                    ]
+                ),
+                "(a push while held per drawing, the settle's answer, per drawing (its state, in \
+                 the conflict over the removal, its record, its canvas's frames, its hold, its io \
+                 lock free) once settled)"
+            );
+        }
+
+        /// A delete's hold dropped unsettled leaves a drawing as it was: a
+        /// push meanwhile is refused `moving` and changes nothing, and once the
+        /// hold is dropped its scene, version and state are those it had, its
+        /// canvas is told nothing, its io lock is free and its next push is
+        /// taken. A hold that meets a drawing another token holds is refused
+        /// busy, and one whose lease does not cover a path is refused failed:
+        /// either takes back the flag it set on the drawing before, and the
+        /// other token's flag stands.
+        #[tokio::test]
+        async fn a_dropped_or_refused_delete_hold_leaves_each_drawing_as_it_was() {
+            let paths = ["a.excalidraw", "b.excalidraw"];
+            let seed = body(json!([]));
+            let fx = fixture(&paths.map(|path| (path, seed.as_str())));
+            let (first, mut frames) = attach(&fx, paths[0], "w1").await;
+            let (second, _second_frames) = attach(&fx, paths[1], "w2").await;
+            assert_eq!(
+                push(&first, "drawn"),
+                "Ok(())",
+                "fixture: a confirmed element"
+            );
+            drain(&mut frames);
+            let before = image_of(first.session());
+            let lease = own_delete(&fx, &paths).await;
+            let hold = bounded(fx.registry.hold_delete(&owned(&paths), &lease))
+                .await
+                .expect("the hold is not refused");
+            let held = (push(&first, "late"), image_of(first.session()));
+            drop(hold);
+            let dropped = (
+                hold_of(first.session()),
+                image_of(first.session()),
+                kinds(&mut frames),
+                first.session().test_io_lock().try_lock().is_ok(),
+            );
+            let next = push(&first, "next");
+
+            let other = fx
+                .registry
+                .prepare_for_move(paths[1], &lease)
+                .expect("the preparation is not refused")
+                .expect("a live drawing is at the path");
+            let flag = hold_of(second.session());
+            let busy = matches!(
+                bounded(fx.registry.hold_delete(&owned(&paths), &lease)).await,
+                Err(Refused::Busy)
+            );
+            let busy = (
+                busy,
+                hold_of(first.session()),
+                hold_of(second.session()) == flag,
+            );
+            drop(other);
+            drop(lease);
+            let narrow = own_delete(&fx, &paths[..1]).await;
+            let failed = matches!(
+                bounded(fx.registry.hold_delete(&owned(&paths), &narrow)).await,
+                Err(Refused::Failed(_))
+            );
+            let failed = (failed, hold_of(first.session()), hold_of(second.session()));
+            assert_eq!(
+                (held, dropped, next, busy, failed),
+                (
+                    ("Err(Moving)".to_string(), before.clone()),
+                    ("None".to_string(), before, Vec::<String>::new(), true),
+                    "Ok(())".to_string(),
+                    (true, "None".to_string(), true),
+                    (true, "None".to_string(), "None".to_string())
+                ),
+                "((a push while held, the drawing), (its hold, the drawing, its canvas's frames, \
+                 its io lock free) once dropped, its next push, (a hold meeting another token's \
+                 flag refused busy, the first drawing's hold, the other flag standing), (a hold \
+                 under a lease that misses a path refused failed, the holds))"
             );
         }
     }

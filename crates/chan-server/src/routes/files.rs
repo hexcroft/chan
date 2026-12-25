@@ -3625,6 +3625,42 @@ pub(super) mod move_renamed_step {
     }
 }
 
+/// Runs a test's step at the end of a delete's look ([`look_before_delete`]),
+/// on the blocking pool with nothing of the gate held, once the look reserved
+/// the removal of a file and before the delete's admission: for a change of
+/// the path between the look and the removal's plan. No delete waits here
+/// for the test.
+#[cfg(test)]
+pub(super) mod delete_looked_step {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` in the next delete of `rel` under `root`, once its look
+    /// reserved the removal of a file.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
 /// Holds a move's link rewrite at a note, on the route's task once its look
 /// at the move's cutoff let the note on and before the note's admission
 /// ([`rewrite_note`]), so a test can act while the rewrite waits there
@@ -3848,6 +3884,13 @@ pub(super) mod commit_handover_hold {
 /// one, bounded by its own admission wait, the write's stage or the copy's
 /// stages kept between them.
 const DISK_WRITE_ADMISSIONS: usize = 3;
+
+/// How long a file's delete, once its checked removal has answered, waits
+/// for the graph's and the search index's locks to forget the removed path
+/// ([`forget_deleted`]), from that instant: a store whose lock is still held
+/// then keeps its rows for the next reindex, and the delete answers as it
+/// would have.
+const DELETE_FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long after its request was received a move, `POST /api/move` or a
 /// transfer's move, waits for the path gate and for its link rewrite: its
@@ -12869,9 +12912,9 @@ pub async fn api_delete_file(
                 .into(),
         );
     }
-    // chan-workspace's Workspace::remove moves a regular file, or a directory
-    // with everything under it, to the workspace's trash, where it can be
-    // restored, and refuses symlinks and other special files.
+    // A delete moves a regular file, or a folder with everything under it,
+    // to the workspace's trash, where it can be restored, and refuses links
+    // and other special files.
     let workspace = match state.try_workspace() {
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
@@ -12885,109 +12928,530 @@ pub async fn api_delete_file(
         .into_response()
 }
 
-/// Keep the exact locks and the subtree claim from the live text check
-/// through retirement, even if the client drops its response.
+/// Delete `path` to the workspace's trash, run to its end even if the client
+/// drops its response, in these steps:
+///
+/// 1. Without `if_empty`, the look ([`look_before_delete`]), before the
+///    admission and with nothing held: a folder makes a folder's delete,
+///    which reserves nothing; anything else reserves the removal of a file
+///    ([`Workspace::reserve_removal`](chan_workspace::Workspace::reserve_removal))
+///    or is answered there. A delete with `if_empty`, the close's discard of
+///    an empty file, makes no look and reserves nothing.
+/// 2. One admission for the whole delete, with no cutoff ([`admit_mutation`],
+///    `Op::Delete`): the tree shared; the keys of the path, of every indexed
+///    history and live document and drawing at or under it and, for a file's
+///    delete, of the hidden name its removal reserved; and the claim on those
+///    prefixes, which fences that name. Busy is 503 `path_busy`.
+/// 3. Under that lease, over the keys at or under the path and never the
+///    hidden name's ([`hold_for_delete`]): the editors' freeze, the cold
+///    sources, with `if_empty` the write of an emptied document, the
+///    documents' hold (every io lock in key order, then every record slot),
+///    the drawings' hold (each one's flag, then its io lock), then the
+///    `if_empty` and recovery checks.
+/// 4. The watcher's note, then the removal's job ([`remove_for_delete`]),
+///    which holds nothing of the gate or of a session: this task keeps the
+///    lease and the holds to the settle.
+/// 5. Where the file left its path (removed, or kept beside its name or in
+///    the trash by a refused removal), the settle: the documents
+///    ([`crate::doc_sessions::DeleteHold::retire_removed`]), then the
+///    drawings ([`crate::scene_sessions::DeleteHold::retire_removed`]), each
+///    settled whatever failed before it. Any other end lets every hold go
+///    unsettled, each session as it was.
+///
+/// A refusal at any step lets go of what that step and those before it took
+/// and, for a file's delete, gives the reservation back on the blocking pool
+/// before the answer ([`DeleteKind::refuse`]). What the admission took stays
+/// to the answer and goes last, the claim first.
 async fn delete_file(
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     query: DeleteFileQuery,
 ) -> Response {
+    let if_empty = query_flag(&query.if_empty);
+    let kind = if if_empty {
+        DeleteKind::Discard
+    } else {
+        match look_before_delete(&workspace, &path).await {
+            Ok(kind) => kind,
+            Err(refusal) => return refusal,
+        }
+    };
     let paths = match admit_mutation(
         &state,
         &workspace,
         crate::path_gate::Op::Delete,
-        std::slice::from_ref(&path),
+        &kind.prefixes(&path),
         &[],
         None,
     )
     .await
     {
         Ok(paths) => paths,
-        Err(refusal) => return refusal,
+        Err(refusal) => return kind.refuse(&workspace, refusal).await,
     };
-    if editors_closing(&state) {
-        return editors_frozen_response("delete");
+    // The delete's session and history work takes the keys at or under the
+    // path, never the hidden name's.
+    let keys: Vec<String> = paths
+        .keys
+        .iter()
+        .filter(|key| crate::collab_sessions::at_or_under(key, &path))
+        .cloned()
+        .collect();
+    let (docs, drawings) =
+        match hold_for_delete(&state, &workspace, &path, &keys, &paths.lease, if_empty).await {
+            Ok(held) => held,
+            Err(refusal) => return kind.refuse(&workspace, refusal).await,
+        };
+    // Withdraw the watcher's note before a file found filled goes back,
+    // so its return reads as any other program's create.
+    let note = state.self_writes.reserve_from(&path, query.window());
+    let removed = run_blocking("delete file", {
+        let state = Arc::clone(&state);
+        let workspace = Arc::clone(&workspace);
+        let path = path.clone();
+        move || remove_for_delete(&state, &workspace, &path, kind, note)
+    })
+    .await;
+    let outcome = match removed {
+        Ok(outcome) => outcome,
+        Err(failed) => {
+            state.self_writes.cancel(note);
+            return failed.into_response();
+        }
+    };
+    if !matches!(outcome, DeleteOutcome::Removed) {
+        state.self_writes.cancel(note);
     }
-    if let Err(error) = state
-        .doc_sessions
-        .check_cold_sources(&workspace, &paths.keys)
-        .await
-    {
-        return err_from(&error);
+    let settled = if outcome.left_its_path() {
+        let documents = docs.retire_removed(&workspace).await;
+        let drawings = drawings.retire_removed(&workspace).await;
+        documents.and(drawings)
+    } else {
+        drop((docs, drawings));
+        Ok(())
+    };
+    match outcome {
+        DeleteOutcome::Removed => match settled {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => err_from(&error),
+        },
+        DeleteOutcome::Displaced { error, kept } => {
+            if let Err(settled) = settled {
+                tracing::warn!(
+                    path = %path,
+                    %settled,
+                    "delete: the sessions of a file its refused removal displaced did not settle"
+                );
+            }
+            delete_displaced_response(&path, &error, kept.as_deref())
+        }
+        DeleteOutcome::Frozen => editors_frozen_response("delete"),
+        DeleteOutcome::Kept(beside) => file_not_empty_response(beside),
+        DeleteOutcome::Failed(error) => err_from(&error),
+        DeleteOutcome::InPlace(error) => delete_in_place_response(&path, &error),
     }
-    let if_empty = query_flag(&query.if_empty);
+}
+
+/// What a delete removes, as its look found its path ([`look_before_delete`]).
+enum DeleteKind {
+    /// A delete with `if_empty`, the close's discard of an empty file
+    /// ([`Workspace::remove_if_empty`](chan_workspace::Workspace::remove_if_empty)):
+    /// no look and nothing reserved.
+    Discard,
+    /// A folder at the look: the trash's own move of it ([`remove_whole`]),
+    /// with nothing reserved.
+    Folder,
+    /// Anything else at the look, whose removal the look reserved: the
+    /// checked removal of a file ([`remove_checked`]).
+    File(chan_workspace::RemovalReservation),
+}
+
+impl DeleteKind {
+    /// The prefixes a delete of `path` is admitted to: the path and, for a
+    /// file's delete, the hidden name its removal reserved, so the lease
+    /// holds that name's key and the claim fences it.
+    fn prefixes(&self, path: &str) -> Vec<String> {
+        let mut prefixes = vec![path.to_owned()];
+        if let Self::File(reservation) = self {
+            prefixes.push(reservation.tombstone_path().to_owned());
+        }
+        prefixes
+    }
+
+    /// Answer `refusal`, found on the route's task before the removal's job,
+    /// once a file's reservation is given back on the blocking pool.
+    async fn refuse(
+        self,
+        workspace: &Arc<chan_workspace::Workspace>,
+        refusal: Response,
+    ) -> Response {
+        if let Self::File(reservation) = self {
+            let workspace = Arc::clone(workspace);
+            let discarded = run_blocking("delete discard", move || {
+                discard_removal(&workspace, reservation)
+            })
+            .await;
+            if discarded.is_err() {
+                tracing::warn!(
+                    "delete: the job that gives a refused delete's reservation back did not \
+                     return; the workspace's next open removes its trash entry"
+                );
+            }
+        }
+        refusal
+    }
+}
+
+/// What a delete's removal's job did ([`remove_for_delete`]).
+enum DeleteOutcome {
+    /// The path left for the trash: the checked removal, the trash's own move
+    /// or the discard of an empty file.
+    Removed,
+    /// A close of the editors was under way: nothing was removed.
+    Frozen,
+    /// The discard found the file holding text and kept it, at its name or at
+    /// the name beside it given.
+    Kept(Option<String>),
+    /// The trash's own move or the discard refused.
+    Failed(chan_workspace::ChanError),
+    /// The checked removal, or its plan, refused with nothing moved from the
+    /// path.
+    InPlace(chan_workspace::ChanError),
+    /// The checked removal refused once the file had left its path: what was
+    /// there is kept at `kept`, beside the name another entry took, or, with
+    /// none, in the trash for the workspace's next open.
+    Displaced {
+        error: chan_workspace::ChanError,
+        kept: Option<String>,
+    },
+}
+
+impl DeleteOutcome {
+    /// Whether the file left its path, so its sessions settle as after a
+    /// removal.
+    fn left_its_path(&self) -> bool {
+        matches!(self, Self::Removed | Self::Displaced { .. })
+    }
+}
+
+/// A delete's look at its path, before its admission and with nothing held,
+/// in one job of the blocking pool ([`delete_file`]): a folder there makes a
+/// folder's delete, which reserves nothing; anything else, a file, a link,
+/// nothing or a look that failed, goes on in the same job to reserve the
+/// removal of a file
+/// ([`Workspace::reserve_removal`](chan_workspace::Workspace::reserve_removal)),
+/// whose answer decides. Its refusals hold, wait for and leave in the trash
+/// nothing: a missing path is 404 and a link or a special file 415, through
+/// [`err_from`]; a path in the reserved namespace (a writer's temporary or a
+/// removal's hidden name) is 409 with the code `protected_path` and the path,
+/// as the standalone routes answer it; any other error answers through
+/// [`err_from`].
+async fn look_before_delete(
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+) -> Result<DeleteKind, Response> {
+    let looked = run_blocking("delete look", {
+        let workspace = Arc::clone(workspace);
+        let path = path.to_owned();
+        move || -> chan_workspace::Result<DeleteKind> {
+            if workspace.stat(&path).is_ok_and(|stat| stat.is_dir) {
+                return Ok(DeleteKind::Folder);
+            }
+            let reservation = workspace.reserve_removal(&path)?;
+            #[cfg(test)]
+            delete_looked_step::run(workspace.root(), &path);
+            Ok(DeleteKind::File(reservation))
+        }
+    })
+    .await;
+    match looked {
+        Ok(Ok(kind)) => Ok(kind),
+        Ok(Err(error)) => Err(match &error {
+            chan_workspace::ChanError::ProtectedPath(protected) => err_code(
+                StatusCode::CONFLICT,
+                error.to_string(),
+                "protected_path",
+                serde_json::json!({ "path": protected }),
+            ),
+            _ => err_from(&error),
+        }),
+        Err(failed) => Err(failed.into_response()),
+    }
+}
+
+/// The steps of a delete between its admission and its removal's job
+/// ([`delete_file`]), under its lease `held`, over `keys`, the keys at or
+/// under `path`: the editors' freeze (503 with `Retry-After`), the cold
+/// sources, with `if_empty` the write of an emptied document, the documents'
+/// hold (every io lock in key order, then every record slot), the drawings'
+/// hold (each one's flag, then its io lock; another token's hold is 503
+/// `path_busy`), then the `if_empty` check (409 `file_not_empty`) and the
+/// recovery check. Answers both holds, or the refusal with what it took let
+/// go.
+async fn hold_for_delete(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    keys: &[String],
+    held: &crate::path_gate::Lease,
+    if_empty: bool,
+) -> Result<
+    (
+        crate::doc_sessions::DeleteHold,
+        crate::scene_sessions::DeleteHold,
+    ),
+    Response,
+> {
+    if editors_closing(state) {
+        return Err(editors_frozen_response("delete"));
+    }
+    if let Err(error) = state.doc_sessions.check_cold_sources(workspace, keys).await {
+        return Err(err_from(&error));
+    }
     // A page that emptied its session just before closing may still be
     // waiting on the flusher. Finish that write before taking the slots.
     if if_empty {
         if let Some(session) = state
             .doc_sessions
-            .get(&path)
+            .get(path)
             .filter(|session| !session.is_removed() && session.http_read_view().content.is_empty())
         {
             // Under the delete's own lease, which covers the path.
-            let cover = match state.doc_sessions.covering(&paths.lease, &path) {
-                Ok(cover) => cover,
-                Err(error) => return err_from(&error),
-            };
-            flush_session_under(&session, &workspace, &state.self_writes, cover).await;
+            let cover = state
+                .doc_sessions
+                .covering(held, path)
+                .map_err(|error| err_from(&error))?;
+            flush_session_under(&session, workspace, &state.self_writes, cover).await;
         }
     }
-    let held = match state
+    let documents = state
         .doc_sessions
-        .hold_delete(&paths.keys, &paths.lease)
+        .hold_delete(keys, held)
         .await
-    {
-        Ok(held) => held,
-        Err(error) => return err_from(&error),
+        .map_err(|error| err_from(&error))?;
+    let drawings = match state.scene_sessions.hold_delete(keys, held).await {
+        Ok(drawings) => drawings,
+        Err(crate::path_gate::Refused::Busy) => return Err(crate::error::path_busy_response()),
+        Err(crate::path_gate::Refused::Failed(error)) => return Err(err_from(&error)),
     };
-    if if_empty && (!held.can_discard() || session_holds_text(&state, &path)) {
-        return file_not_empty_response(None);
+    if if_empty && (!documents.can_discard() || session_holds_text(state, path)) {
+        return Err(file_not_empty_response(None));
     }
-    if !held.can_remove() {
-        return err_from(&chan_workspace::ChanError::Io(
+    if !documents.can_remove() {
+        return Err(err_from(&chan_workspace::ChanError::Io(
             "document recovery is unsettled".into(),
-        ));
+        )));
     }
-    // Withdraw the watcher's note before a file found filled goes back,
-    // so its return reads as any other program's create.
-    let reservation = state.self_writes.reserve_from(&path, query.window());
-    let removed = run_blocking("delete file", {
-        let state = Arc::clone(&state);
-        let workspace = Arc::clone(&workspace);
-        move || {
-            if editors_closing(&state) {
-                return Ok(None);
-            }
-            #[cfg(test)]
-            crate::collab_sessions::worked_on::note(&path);
-            if if_empty {
-                workspace
-                    .remove_if_empty(&path, || state.self_writes.cancel(reservation))
-                    .map(Some)
-            } else {
-                workspace
-                    .remove(&path)
-                    .map(|_| Some(chan_workspace::EmptyRemoval::Removed))
+    Ok((documents, drawings))
+}
+
+/// A delete's removal's job, on the blocking pool ([`delete_file`]). It owns
+/// no share of the lease and none of the holds, which the route's task keeps
+/// to the settle, and owns a file's reservation, which it gives back where
+/// it does not issue the removal. It looks at the editors' freeze first,
+/// then removes as the delete's kind says: the discard of an empty file
+/// ([`Workspace::remove_if_empty`](chan_workspace::Workspace::remove_if_empty)),
+/// the trash's own move of a folder ([`remove_whole`]) or the checked removal
+/// of a file ([`remove_checked`]).
+fn remove_for_delete(
+    state: &AppState,
+    workspace: &chan_workspace::Workspace,
+    path: &str,
+    kind: DeleteKind,
+    note: crate::self_writes::SelfWriteReservation,
+) -> DeleteOutcome {
+    if editors_closing(state) {
+        if let DeleteKind::File(reservation) = kind {
+            discard_removal(workspace, reservation);
+        }
+        return DeleteOutcome::Frozen;
+    }
+    #[cfg(test)]
+    crate::collab_sessions::worked_on::note(path);
+    match kind {
+        DeleteKind::Discard => {
+            use chan_workspace::EmptyRemoval;
+            match workspace.remove_if_empty(path, || state.self_writes.cancel(note)) {
+                Ok(EmptyRemoval::Removed) => DeleteOutcome::Removed,
+                Ok(EmptyRemoval::Kept) => DeleteOutcome::Kept(None),
+                Ok(EmptyRemoval::KeptBeside(beside)) => DeleteOutcome::Kept(Some(beside)),
+                Err(error) => DeleteOutcome::Failed(error),
             }
         }
-    })
-    .await;
-    use chan_workspace::EmptyRemoval;
-    if !matches!(removed, Ok(Ok(Some(EmptyRemoval::Removed)))) {
-        state.self_writes.cancel(reservation);
+        DeleteKind::Folder => remove_whole(workspace, path),
+        DeleteKind::File(reservation) => remove_checked(workspace, path, reservation),
     }
-    match removed {
-        Ok(Ok(Some(EmptyRemoval::Removed))) => match held.retire_removed(&workspace).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(error) => err_from(&error),
+}
+
+/// The checked removal of the file a delete's look reserved, in its
+/// removal's job: the plan
+/// ([`Workspace::plan_removal`](chan_workspace::Workspace::plan_removal)),
+/// then one of four ends. A plan refused gives the reservation back, the file
+/// in place. A folder the plan finds at the name, put there since the look,
+/// gives it back and is a change of the path, one answer for every change of
+/// kind: the delete is not started again as a folder's. A file on another
+/// device than the trash gives it back and takes the trash's own move
+/// ([`remove_whole`]). Any other is removed by one rename into its trash
+/// entry, judged there by the file's identity
+/// ([`Workspace::remove_planned`](chan_workspace::Workspace::remove_planned)),
+/// and its path is then forgotten within a bound ([`forget_deleted`]); a
+/// refusal of that removal says where the file is, and is turned here into
+/// the delete's own outcome.
+///
+/// It plans here, after every hold of the delete, so no write of chan's own
+/// lands between the plan and the removal: such a write puts a new file at
+/// the name, which the checked removal reads as another program's change.
+fn remove_checked(
+    workspace: &chan_workspace::Workspace,
+    path: &str,
+    mut reservation: chan_workspace::RemovalReservation,
+) -> DeleteOutcome {
+    use chan_workspace::{RemovalContent, RemovalFailure, RemovalMode};
+    let plan = match workspace.plan_removal(&mut reservation, &|| false) {
+        Ok(plan) => plan,
+        Err(error) => {
+            discard_removal(workspace, reservation);
+            return DeleteOutcome::InPlace(error);
+        }
+    };
+    if plan.is_folder() {
+        discard_removal(workspace, reservation);
+        return DeleteOutcome::InPlace(chan_workspace::ChanError::WriteConflict {
+            current_mtime_ns: None,
+        });
+    }
+    if reservation.mode() == RemovalMode::CrossDevice {
+        discard_removal(workspace, reservation);
+        return remove_whole(workspace, path);
+    }
+    match workspace.remove_planned(&plan, reservation) {
+        Ok(_) => {
+            forget_deleted(workspace, path);
+            DeleteOutcome::Removed
+        }
+        Err(RemovalFailure { error, content }) => match content {
+            RemovalContent::InPlace => DeleteOutcome::InPlace(error),
+            RemovalContent::MovedTo(kept) => DeleteOutcome::Displaced {
+                error,
+                kept: Some(kept),
+            },
+            RemovalContent::InTrashForReplay | RemovalContent::AtTombstone => {
+                tracing::error!(
+                    path = %path,
+                    %error,
+                    "delete: a refused removal could not put the file back; it is kept in the \
+                     trash for the workspace's next open"
+                );
+                DeleteOutcome::Displaced { error, kept: None }
+            }
         },
-        Ok(Ok(None)) => editors_frozen_response("delete"),
-        Ok(Ok(Some(EmptyRemoval::Kept))) => file_not_empty_response(None),
-        Ok(Ok(Some(EmptyRemoval::KeptBeside(beside)))) => file_not_empty_response(Some(beside)),
-        Ok(Err(error)) => err_from(&error),
-        Err(failed) => failed.into_response(),
     }
+}
+
+/// The trash's own move of `path`
+/// ([`Workspace::remove`](chan_workspace::Workspace::remove)): a folder's
+/// delete, and a file's on another device than the trash.
+fn remove_whole(workspace: &chan_workspace::Workspace, path: &str) -> DeleteOutcome {
+    match workspace.remove(path) {
+        Ok(()) => DeleteOutcome::Removed,
+        Err(error) => DeleteOutcome::Failed(error),
+    }
+}
+
+/// Drop a checked removal's path from the graph and the search index
+/// ([`Workspace::forget_removed`](chan_workspace::Workspace::forget_removed)),
+/// waiting for their locks until [`DELETE_FORGET_WAIT`] has passed. What it
+/// did changes nothing of the delete's answer: a store still busy then, or
+/// one that failed, keeps its rows for the next reindex, which is logged.
+fn forget_deleted(workspace: &chan_workspace::Workspace, path: &str) {
+    use chan_workspace::Forgot;
+    let forgot = workspace.forget_removed(path, std::time::Instant::now() + DELETE_FORGET_WAIT);
+    if [forgot.graph, forgot.index]
+        .iter()
+        .any(|store| matches!(store, Forgot::Busy | Forgot::Failed))
+    {
+        tracing::debug!(
+            path = %path,
+            graph = ?forgot.graph,
+            index = ?forgot.index,
+            "delete: a store keeps the removed path's rows for the next reindex"
+        );
+    }
+}
+
+/// Give `reservation` back
+/// ([`Workspace::discard_removal`](chan_workspace::Workspace::discard_removal)).
+/// A discard that fails is logged and changes no answer: the workspace's next
+/// open removes the entry. Blocking.
+fn discard_removal(
+    workspace: &chan_workspace::Workspace,
+    reservation: chan_workspace::RemovalReservation,
+) {
+    let source = reservation.source_path().to_owned();
+    if let Err(error) = workspace.discard_removal(reservation) {
+        tracing::warn!(
+            path = %source,
+            %error,
+            "delete: a refused delete's trash entry is left for the workspace's next open"
+        );
+    }
+}
+
+/// The refusal of a file's delete whose checked removal, or its plan, moved
+/// nothing from `path`. A write conflict, the entry at the path no longer the
+/// file the delete looked at (a folder put there included), is 409 with the
+/// code `path_changed` and the path in `paths`, with no `Retry-After`, as a
+/// move's changed item is answered and not as a write's conflict; any other
+/// error answers through [`err_from`].
+fn delete_in_place_response(path: &str, error: &chan_workspace::ChanError) -> Response {
+    if !matches!(error, chan_workspace::ChanError::WriteConflict { .. }) {
+        return err_from(error);
+    }
+    err_code(
+        StatusCode::CONFLICT,
+        format!("nothing was deleted: {path} changed on disk after the delete was prepared"),
+        "path_changed",
+        serde_json::json!({ "paths": [path] }),
+    )
+}
+
+/// The refusal of a file's delete whose checked removal refused once the
+/// file had left `path`: what was there is kept at `kept`, beside the name
+/// another entry took meanwhile, or, with none, in the trash, which lists it
+/// once the workspace is opened again. The words say what was not deleted,
+/// why and where it is. A write conflict is 409 with the code `path_changed`,
+/// the path in `paths` and `kept_as` where it is kept; any other error has
+/// the status [`err_from`] gives it.
+fn delete_displaced_response(
+    path: &str,
+    error: &chan_workspace::ChanError,
+    kept: Option<&str>,
+) -> Response {
+    let changed = matches!(error, chan_workspace::ChanError::WriteConflict { .. });
+    let why = if changed {
+        "it changed on disk after the delete was prepared".to_string()
+    } else {
+        error.to_string()
+    };
+    let words = match kept {
+        Some(kept) => format!(
+            "{path} was not deleted ({why}); what was there is kept as {kept}, since another \
+             entry took its name"
+        ),
+        None => format!(
+            "{path} was not deleted ({why}); what was there could not be put back and is kept in \
+             the trash, where it is listed once the workspace is opened again"
+        ),
+    };
+    if !changed {
+        return err(err_from(error).status(), words);
+    }
+    let mut details = serde_json::json!({ "paths": [path] });
+    if let Some(kept) = kept {
+        details["kept_as"] = kept.into();
+    }
+    err_code(StatusCode::CONFLICT, words, "path_changed", details)
 }
 
 fn session_holds_text(state: &AppState, path: &str) -> bool {
@@ -24687,6 +25151,694 @@ mod text_safety_tests {
         assert!(!status.is_success());
         assert!(!workspace.try_exists("notes/dirty.md").unwrap());
         assert_eq!(dirty.session().authority_view().0, "helloY");
+    }
+
+    /// The names in the workspace's trash folder, sorted; none where the
+    /// folder is missing.
+    fn trash_entries(workspace: &chan_workspace::Workspace) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&workspace.paths().trash)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// A file's delete waits for the graph's and the search index's locks
+    /// only so long: with both stores' writers held elsewhere it answers 204
+    /// within ten seconds, the file gone and in the trash once, its entry
+    /// final, with no intent and no marker left in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_delete_answers_while_the_index_writers_are_held() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let hold = chan_workspace::removal_hooks::hold_index_locks(&workspace);
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            http(&state, "DELETE", "/api/fs/a.md", ""),
+        )
+        .await;
+        drop(hold);
+        let (status, body) = answered
+            .expect("the delete answered within ten seconds while the index writers were held");
+        let listed: Vec<String> = workspace
+            .trash_list()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.original_path)
+            .collect();
+        let entries: Vec<(bool, bool)> = trash_entries(&workspace)
+            .iter()
+            .map(|id| {
+                let entry = workspace.paths().trash.join(id);
+                (
+                    entry.join("delete-intent.json").exists(),
+                    entry.join("recover-me.txt").exists(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            (status, root.path().join("a.md").exists(), listed, entries),
+            (
+                StatusCode::NO_CONTENT,
+                false,
+                vec!["a.md".to_string()],
+                vec![(false, false)]
+            ),
+            "(the answer, the file still there, the trash's listing, per entry (an intent, a \
+             marker)): {body}"
+        );
+    }
+
+    /// A file's delete drops its path from the search index: once the
+    /// workspace was indexed, a word the deleted note alone held has no hit,
+    /// and a word of another note keeps its own.
+    #[tokio::test]
+    async fn a_file_delete_leaves_no_search_hit_for_its_note() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace
+            .write_text("gone.md", "# Gone\nglimmerwick\n")
+            .unwrap();
+        workspace
+            .write_text("kept.md", "# Kept\nthistledown\n")
+            .unwrap();
+        workspace.reindex(None).unwrap();
+        let hits = |word: &str| -> Vec<String> {
+            let opts = chan_workspace::SearchOpts {
+                mode: chan_workspace::SearchMode::Bm25,
+                limit: 10,
+                scope: None,
+            };
+            workspace
+                .search(word, &opts)
+                .unwrap()
+                .hits
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect()
+        };
+        let before = hits("glimmerwick");
+        let (status, body) = http(&state, "DELETE", "/api/fs/gone.md", "").await;
+        assert_eq!(
+            (before, status, hits("glimmerwick"), hits("thistledown")),
+            (
+                vec!["gone.md".to_string()],
+                StatusCode::NO_CONTENT,
+                Vec::<String>::new(),
+                vec!["kept.md".to_string()]
+            ),
+            "(the deleted note's word's hits before, the answer, its hits after, the other \
+             note's word's hits): {body}"
+        );
+    }
+
+    /// A folder put at a file's name after the delete's plan looked at it
+    /// refuses the delete with nothing moved: after the plan's device probe
+    /// (a document's file) or after the removal's checks (a drawing's file).
+    /// Each answers 409 `path_changed` naming the path, the folder and its
+    /// note are in place, the trash holds no entry and nothing of the gate is
+    /// held. Neither session is removed: the drawing takes a push afterwards
+    /// and its io lock is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_put_at_a_files_name_after_its_plan_refuses_the_delete() {
+        use chan_workspace::removal_hooks::{at, Step};
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "text\n").unwrap();
+        workspace.write_text("b.excalidraw", BOARD).unwrap();
+        let (page, _page_frames, _) = attach_page(&state, "a.md", "w1").await;
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "w2")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+        let folder_at = |name: &str| {
+            let at = root.path().join(name);
+            move || {
+                std::fs::remove_file(&at).unwrap();
+                std::fs::create_dir(&at).unwrap();
+                std::fs::write(at.join("note.md"), "inside\n").unwrap();
+            }
+        };
+        let _probed = at(
+            &workspace.root().join("a.md"),
+            Step::Probed,
+            folder_at("a.md"),
+        );
+        let _checked = at(
+            &workspace.root().join("b.excalidraw"),
+            Step::Checked,
+            folder_at("b.excalidraw"),
+        );
+        let mut answers = Vec::new();
+        for name in ["a.md", "b.excalidraw"] {
+            let (status, body) = http(&state, "DELETE", &format!("/api/fs/{name}"), "").await;
+            answers.push((
+                name,
+                status,
+                body,
+                std::fs::read_to_string(root.path().join(name).join("note.md")).ok(),
+                trash_entries(&workspace),
+                held_by_gate(&state),
+            ));
+        }
+        let refused = |name: &'static str| {
+            (
+                name,
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!(
+                        "nothing was deleted: {name} changed on disk after the delete was prepared"
+                    ),
+                    "code": "path_changed",
+                    "paths": [name],
+                }),
+                Some("inside\n".to_string()),
+                Vec::<String>::new(),
+                (0, true, true),
+            )
+        };
+        let drawing = (
+            format!("{:?}", canvas.push(vec![element("after", 1)], None, None)),
+            canvas.session().test_io_lock().try_lock().is_ok(),
+        );
+        assert_eq!(
+            (
+                answers,
+                page.session().is_removed(),
+                canvas.session().is_removed(),
+                drawing
+            ),
+            (
+                vec![refused("a.md"), refused("b.excalidraw")],
+                false,
+                false,
+                ("Ok(())".to_string(), true)
+            ),
+            "(per path (the path, the answer, its body, the note in the folder at the path, the \
+             trash's entries, (the gate's keys in use, its tree free, no fence)), the document \
+             removed, the drawing removed, (the drawing's push afterwards, its io lock free))"
+        );
+    }
+
+    /// A file another program put at the name while the delete's removal had
+    /// the entry it took aside keeps the name: the removal took a file renamed
+    /// over the name after its checks, found it is not the planned file, and
+    /// a third file had taken the name meanwhile, so what it took is kept
+    /// beside the name. The answer is 409 `path_changed` naming where; the
+    /// name holds the third file and `kept_as` the second; the trash holds no
+    /// entry; the live document at the name is settled as removed, its page
+    /// told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_replaced_under_its_removal_is_kept_beside_its_name() {
+        use chan_workspace::removal_hooks::{at, Step};
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "first\n").unwrap();
+        let (page, mut frames, _) = attach_page(&state, "a.md", "w1").await;
+        let name = root.path().join("a.md");
+        let _replaced = at(&workspace.root().join("a.md"), Step::Checked, {
+            let (name, beside) = (name.clone(), root.path().join("a.md.second"));
+            move || {
+                std::fs::write(&beside, "second\n").unwrap();
+                std::fs::rename(&beside, &name).unwrap();
+            }
+        });
+        let _taken = at(&workspace.root().join("a.md"), Step::PayloadPlaced, {
+            let name = name.clone();
+            move || std::fs::write(&name, "third\n").unwrap()
+        });
+        let (status, body) = http(&state, "DELETE", "/api/fs/a.md", "").await;
+        let kept = body["kept_as"].as_str().unwrap_or_default().to_string();
+        let heard_removed = drain(&mut frames)
+            .iter()
+            .any(|frame| frame["type"] == "removed");
+        let expected = json!({
+            "error": format!(
+                "a.md was not deleted (it changed on disk after the delete was prepared); what \
+                 was there is kept as {kept}, since another entry took its name"
+            ),
+            "code": "path_changed",
+            "paths": ["a.md"],
+            "kept_as": kept.clone(),
+        });
+        assert_eq!(
+            (
+                status,
+                body,
+                std::fs::read_to_string(&name).ok(),
+                std::fs::read_to_string(root.path().join(&kept)).ok(),
+                trash_entries(&workspace),
+                page.session().is_removed(),
+                heard_removed
+            ),
+            (
+                StatusCode::CONFLICT,
+                expected,
+                Some("third\n".to_string()),
+                Some("second\n".to_string()),
+                Vec::<String>::new(),
+                true,
+                true
+            ),
+            "(the answer, its body, the file at the name, the file kept beside it, the trash's \
+             entries, the document removed, its page heard `removed`)"
+        );
+    }
+
+    /// A folder the delete's plan finds where its look found a file, put
+    /// there between the two, refuses the delete with nothing moved: 409
+    /// `path_changed` naming the path, the folder and its note in place, no
+    /// trash entry, nothing of the gate held, and no step of a folder's
+    /// removal reached, so the delete is not started again as a folder's. A
+    /// path that is a folder at the look is a folder's delete, which plans
+    /// nothing: 204, with no step of a plan reached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_the_plan_finds_where_the_look_found_a_file_refuses_the_delete() {
+        use chan_workspace::removal_hooks::{at, Step};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "text\n").unwrap();
+        workspace.write_text("dir/n.md", "inside\n").unwrap();
+        super::delete_looked_step::set(
+            workspace.root(),
+            "a.md",
+            Box::new({
+                let at = root.path().join("a.md");
+                move || {
+                    std::fs::remove_file(&at).unwrap();
+                    std::fs::create_dir(&at).unwrap();
+                    std::fs::write(at.join("note.md"), "inside\n").unwrap();
+                }
+            }),
+        );
+        let reached = |path: &str, step: Step| {
+            let flag = Arc::new(AtomicBool::new(false));
+            let guard = at(&workspace.root().join(path), step, {
+                let flag = Arc::clone(&flag);
+                move || flag.store(true, Ordering::SeqCst)
+            });
+            (flag, guard)
+        };
+        let (tombstoned, _tombstoned) = reached("a.md", Step::Tombstoned);
+        let (probed, _probed) = reached("dir", Step::Probed);
+        let (status, body) = http(&state, "DELETE", "/api/fs/a.md", "").await;
+        let refused = (
+            status,
+            body,
+            std::fs::read_to_string(root.path().join("a.md/note.md")).ok(),
+            trash_entries(&workspace),
+            held_by_gate(&state),
+            tombstoned.load(Ordering::SeqCst),
+        );
+        let (folder_status, folder_body) = http(&state, "DELETE", "/api/fs/dir", "").await;
+        assert_eq!(
+            (
+                refused,
+                (
+                    folder_status,
+                    root.path().join("dir").exists(),
+                    probed.load(Ordering::SeqCst)
+                )
+            ),
+            (
+                (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "nothing was deleted: a.md changed on disk after the delete was \
+                                  prepared",
+                        "code": "path_changed",
+                        "paths": ["a.md"],
+                    }),
+                    Some("inside\n".to_string()),
+                    Vec::<String>::new(),
+                    (0, true, true),
+                    false
+                ),
+                (StatusCode::NO_CONTENT, false, false)
+            ),
+            "((the answer, its body, the note in the folder at the name, the trash's entries, \
+             (the gate's keys in use, its tree free, no fence), a folder's removal step reached), \
+             (a folder's delete's answer, the folder still there, a plan's step reached)): \
+             {folder_body}"
+        );
+    }
+
+    /// A delete answers what its look finds ahead of its admission, so a
+    /// standing claim over the folder delays none of these answers: a missing
+    /// name is 404 naming the path, a link 415 and a name in the reserved
+    /// namespace 409 `protected_path` naming it. No time passes, the gate
+    /// makes no attempt and the trash holds no entry.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_answers_its_looks_refusals_ahead_of_its_admission() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("notes/a.md", "one\n").unwrap();
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        let prefixes = ["notes".to_owned()];
+        let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+        let _claim = state
+            .doc_sessions
+            .try_claim(&prefixes, &planned)
+            .unwrap()
+            .expect("the test claims the folder");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            root.path().join("notes/a.md"),
+            root.path().join("notes/link.md"),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        let _ = &root;
+        let link = cfg!(unix).then_some((
+            "notes/link.md",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Value::Null,
+            Value::Null,
+            true,
+        ));
+        let expected: Vec<_> = [
+            (
+                "notes/missing.md",
+                StatusCode::NOT_FOUND,
+                Value::Null,
+                Value::Null,
+                true,
+            ),
+            (
+                "notes/.chan-write-held",
+                StatusCode::CONFLICT,
+                json!("protected_path"),
+                json!("notes/.chan-write-held"),
+                true,
+            ),
+        ]
+        .into_iter()
+        .chain(link)
+        .collect();
+        let names: Vec<&str> = expected.iter().map(|answer| answer.0).collect();
+        let (start, before) = (tokio::time::Instant::now(), state.gate.test_attempts());
+        let mut answers = Vec::new();
+        for name in names {
+            let (status, _, body) =
+                super::doc_divert_tests::answered(&state, "DELETE", &format!("/api/fs/{name}"), "")
+                    .await;
+            answers.push((
+                name,
+                status,
+                body["code"].clone(),
+                body["path"].clone(),
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(name)),
+            ));
+        }
+        assert_eq!(
+            (
+                answers,
+                start.elapsed(),
+                state.gate.test_attempts() - before,
+                trash_entries(&workspace)
+            ),
+            (expected, std::time::Duration::ZERO, 0, Vec::<String>::new()),
+            "(per path (the path, the answer, its code, its path, its words name the path), the \
+             time passed, the gate's attempts, the trash's entries)"
+        );
+    }
+
+    /// A file's delete refused after its look reserved the file's removal
+    /// gives the reservation back before it answers: refused at its admission
+    /// under a standing claim (503 `path_busy`), and by the editors' freeze
+    /// once admitted (503 with `Retry-After`). Each leaves the file in place,
+    /// the trash with no entry and no key in use.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_file_delete_gives_its_reservation_back() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("notes/a.md", "one\n").unwrap();
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        let prefixes = ["notes".to_owned()];
+        let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+        let claim = state
+            .doc_sessions
+            .try_claim(&prefixes, &planned)
+            .unwrap()
+            .expect("the test claims the folder");
+        let left = || {
+            (
+                root.path().join("notes/a.md").exists(),
+                trash_entries(&workspace),
+                state.gate.test_keys_in_use(),
+            )
+        };
+        let busy =
+            super::doc_divert_tests::answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
+        let busy_left = left();
+        drop(claim);
+        let frozen = state.doc_sessions.freeze();
+        let (status, retry, _) =
+            super::doc_divert_tests::answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
+        let frozen_left = left();
+        drop(frozen);
+        assert_eq!(
+            (busy, busy_left, (status, retry), frozen_left),
+            (
+                super::doc_divert_tests::path_busy(),
+                (true, Vec::<String>::new(), 0),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("1".to_string())),
+                (true, Vec::<String>::new(), 0)
+            ),
+            "(the answer under the claim, (the file there, the trash's entries, the keys in use) \
+             then, (the answer while frozen, its Retry-After), what that one left)"
+        );
+    }
+
+    /// A file whose folder is on another device than the trash is removed by
+    /// the trash's own move once the plan found it so: 204, the file gone and
+    /// listed once in the trash, from where it restores, and no entry keeps
+    /// an intent.
+    #[tokio::test]
+    async fn a_file_on_another_device_is_removed_by_the_trash_move() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "kept\n").unwrap();
+        let forced = chan_workspace::removal_hooks::force_cross_device(&workspace);
+        let (status, body) = http(&state, "DELETE", "/api/fs/a.md", "").await;
+        drop(forced);
+        let gone = !root.path().join("a.md").exists();
+        let trashed = workspace.trash_list().unwrap();
+        let listed: Vec<String> = trashed
+            .iter()
+            .map(|entry| entry.original_path.clone())
+            .collect();
+        let intents: Vec<String> = trash_entries(&workspace)
+            .into_iter()
+            .filter(|id| {
+                workspace
+                    .paths()
+                    .trash
+                    .join(id)
+                    .join("delete-intent.json")
+                    .exists()
+            })
+            .collect();
+        let restored = trashed
+            .first()
+            .map(|entry| workspace.trash_restore(&entry.id).is_ok());
+        assert_eq!(
+            (
+                status,
+                gone,
+                listed,
+                intents,
+                restored,
+                std::fs::read_to_string(root.path().join("a.md")).ok()
+            ),
+            (
+                StatusCode::NO_CONTENT,
+                true,
+                vec!["a.md".to_string()],
+                Vec::<String>::new(),
+                Some(true),
+                Some("kept\n".to_string())
+            ),
+            "(the answer, the file gone, the trash's listing, the entries with an intent, the \
+             restore, the file restored): {body}"
+        );
+    }
+
+    /// A delete settles every live drawing its file took: a folder's delete
+    /// removes a clean drawing under it, its canvas told `removed`, and holds
+    /// one with an element its file lacks in the conflict over the removal,
+    /// the element kept and its canvas told nothing; a file's delete of a
+    /// clean drawing, through the checked removal, leaves it removed and
+    /// tells its canvas so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_settles_the_live_drawings_it_takes() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let canvas = |path: &'static str| {
+            let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
+            async move {
+                workspace.write_text(path, BOARD).unwrap();
+                let mut canvas = state
+                    .scene_sessions
+                    .attach(&workspace, path, path)
+                    .await
+                    .unwrap();
+                let frames = canvas.take_frames();
+                (canvas, frames)
+            }
+        };
+        let (clean, mut clean_frames) = canvas("board/clean.excalidraw").await;
+        let (drawn, mut drawn_frames) = canvas("board/drawn.excalidraw").await;
+        let (file, mut file_frames) = canvas("c.excalidraw").await;
+        drawn.push(vec![element("drawn", 1)], None, None).unwrap();
+        let confirmed = drain(&mut drawn_frames)
+            .iter()
+            .any(|frame| frame["type"] == "push-ok");
+        let removals = |frames: &mut UnboundedReceiver<String>| {
+            drain(frames)
+                .iter()
+                .filter(|frame| frame["type"] == "removed")
+                .count()
+        };
+        let (folder_status, folder_body) = http(&state, "DELETE", "/api/fs/board", "").await;
+        let folder = (
+            folder_status,
+            clean.session().is_removed(),
+            removals(&mut clean_frames),
+            drawn.session().http_write_view().conflict_mtime_ns,
+            drawn.session().authority_view().0.contains("\"drawn\""),
+            removals(&mut drawn_frames),
+        );
+        let (file_status, file_body) = http(&state, "DELETE", "/api/fs/c.excalidraw", "").await;
+        let one_file = (
+            file_status,
+            file.session().is_removed(),
+            removals(&mut file_frames),
+        );
+        assert_eq!(
+            (confirmed, folder, one_file),
+            (
+                true,
+                (StatusCode::NO_CONTENT, true, 1, Some(None), true, 0),
+                (StatusCode::NO_CONTENT, true, 1)
+            ),
+            "(fixture: the element confirmed, (the folder's answer, the clean drawing removed, \
+             its canvas's removals, the drawn one's conflict time, it holds its element, its \
+             canvas's removals), (the file's answer, its drawing removed, its canvas's \
+             removals)): {folder_body} {file_body}"
+        );
+    }
+
+    /// A canvas that draws through a delete of its file is refused `moving`
+    /// until the delete settles the drawing, then `removed`: here a file's
+    /// delete held after its removal's checks, whose lease then holds two
+    /// keys, the path's and the hidden name's its removal reserved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_canvas_drawing_through_a_files_delete_is_refused_moving_then_removed() {
+        use chan_workspace::removal_hooks::{at, Step};
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("c.excalidraw", BOARD).unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "c.excalidraw", "w1")
+            .await
+            .unwrap();
+        let _frames = canvas.take_frames();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let _checked = at(
+            &workspace.root().join("c.excalidraw"),
+            Step::Checked,
+            move || {
+                let _ = entered_tx.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+            },
+        );
+        let deleting = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { http(&state, "DELETE", "/api/fs/c.excalidraw", "").await }
+        });
+        let reached = tokio::task::block_in_place(|| {
+            entered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        });
+        let held = (
+            format!("{:?}", canvas.push(vec![element("held", 1)], None, None)),
+            state.gate.test_keys_in_use(),
+        );
+        let _ = release.send(());
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
+            .await
+            .expect("the delete answered once let go")
+            .unwrap();
+        let after = format!("{:?}", canvas.push(vec![element("after", 1)], None, None));
+        assert_eq!(
+            (reached, held, status, after),
+            (
+                true,
+                ("Err(Moving)".to_string(), 2),
+                StatusCode::NO_CONTENT,
+                "Err(Removed)".to_string()
+            ),
+            "(the removal's checks reached, (a push there, the keys in use), the answer once let \
+             go, a push then): {body}"
+        );
+    }
+
+    /// A canvas that draws through a delete of the folder its drawing is in
+    /// is refused `moving` while the delete retires a history under the
+    /// folder, and `removed` once the delete has settled the drawing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_canvas_drawing_through_a_folders_delete_is_refused_moving_then_removed() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let _source = cold_history(&workspace, "notes/a.md");
+        state.doc_sessions.load_recoveries(&workspace).await;
+        workspace.write_text("notes/d.excalidraw", BOARD).unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "notes/d.excalidraw", "w1")
+            .await
+            .unwrap();
+        let _frames = canvas.take_frames();
+        let held = StoreHold::new(&state, Stage::Unlink, "lineage/d/notes/f/a.md/record");
+        let deleting = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { http(&state, "DELETE", "/api/fs/notes", "").await }
+        });
+        let reached = held.entered();
+        let during = format!("{:?}", canvas.push(vec![element("held", 1)], None, None));
+        held.release();
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
+            .await
+            .expect("the delete answered once let go")
+            .unwrap();
+        let after = format!("{:?}", canvas.push(vec![element("after", 1)], None, None));
+        assert_eq!(
+            (reached, during, status, after),
+            (
+                true,
+                "Err(Moving)".to_string(),
+                StatusCode::NO_CONTENT,
+                "Err(Removed)".to_string()
+            ),
+            "(the history's retirement reached, a push there, the answer once let go, a push \
+             then): {body}"
+        );
     }
 
     #[tokio::test]
