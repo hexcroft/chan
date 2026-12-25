@@ -2636,12 +2636,16 @@ pub(crate) struct StagedStream {
     tmp: AtomicWriteTemp<Box<cap_std::fs::Dir>>,
     rel: PathBuf,
     leaf: std::ffi::OsString,
-    /// The mode and extended attributes an ahead sync set on the temporary,
-    /// which it carries from then on ([`StagedStream::sync_ahead`]).
+    /// The mode and extended attributes an ahead sync last gave the
+    /// temporary, which it carries from then on
+    /// ([`StagedStream::sync_ahead`]): the record by which a later ahead
+    /// sync or the commit removes from it each of those attributes the file
+    /// no longer has.
     applied: Option<PreservedMeta>,
     /// Whether the temporary was synced ahead and not written since.
     synced: bool,
-    /// Whether a sync of the temporary failed, which spends the stage
+    /// Whether an ahead sync failed, by its sync of the temporary or by an
+    /// attribute it could not show removed, which spends the stage
     /// ([`spent_stage`]).
     spent: bool,
 }
@@ -2650,7 +2654,9 @@ pub(crate) struct StagedStream {
 /// whose temporary failed: a second `fsync` after a failed one can answer
 /// success without the data having reached the disk, since the kernel may
 /// have dropped the dirty pages and reported the error once, so such a
-/// temporary is never synced again or published.
+/// temporary is never synced again or published. An ahead sync that could
+/// not show an attribute removed spends its stage the same way, since its
+/// temporary carries an attribute the file no longer has.
 fn spent_stage() -> ChanError {
     ChanError::io_with_context(
         std::io::Error::other("an earlier sync of the staged temporary failed"),
@@ -2881,10 +2887,19 @@ impl StagedStream {
     /// A temporary synced ahead ([`sync_ahead`](Self::sync_ahead)) and not
     /// written since is compared with what is captured here: the same mode
     /// and attributes as it was given, or none given and none captured, and
-    /// it is neither set nor synced again; others captured (changed on the
-    /// replaced file since, or found where none were given), and they are
-    /// set and the temporary is synced again, so what takes the name was
-    /// synced after its last change. A temporary given a file's mode and
+    /// it is neither set nor synced again. Otherwise (others captured,
+    /// changed on the replaced file since or found where none were given,
+    /// or a body written here), each attribute it was given ahead that is
+    /// not captured here is removed from it and read back to show it gone,
+    /// then the mode and the attributes captured here are set and the
+    /// temporary is synced again, so what takes the name carries the file's
+    /// attributes as they are at the commit and none it lost since, and was
+    /// synced after its last change. The capture is taken as read: one that
+    /// found no attributes removes every attribute given ahead. Setting is
+    /// best effort, as for every replace: an attribute whose set fails keeps
+    /// the value it was given ahead. An attribute that cannot be shown gone
+    /// publishes nothing: the temporary is removed and the answer is that
+    /// error, [`Published::No`]. A temporary given a file's mode and
     /// attributes ahead publishes nothing where nothing is captured here (a
     /// create, or a replace whose name no longer holds a regular file),
     /// since it carries the mode of a file that is not being replaced: it
@@ -2932,6 +2947,8 @@ impl StagedStream {
             return Ok(false);
         }
         if !synced || applied != preserved {
+            remove_lost_xattrs_in(tmp.as_file(), applied.as_ref(), preserved.as_ref())
+                .map_err(WriteFailure::none)?;
             apply_metadata_in(tmp.as_file(), &rel, preserved);
             sync_temp(tmp.as_file()).map_err(WriteFailure::none)?;
         }
@@ -2952,11 +2969,15 @@ impl StagedStream {
     /// which is the folder the commit requires the path to name: from the
     /// regular file at the name (none where none is), or from the judged
     /// file. What is captured is set on the temporary before the sync, and
-    /// the temporary carries it from then on. The stage remembers it and,
-    /// once the sync returned success, that it is synced. A sync that fails
-    /// is the error and spends the stage: every later ahead sync or commit
-    /// of it answers [`spent_stage`] and syncs and publishes nothing, and
-    /// dropping it removes the temporary.
+    /// the temporary carries it from then on. Where an earlier ahead sync
+    /// gave the temporary attributes, each of them not captured now is
+    /// removed first and read back to show it gone, as the commit does
+    /// ([`commit_reported`](Self::commit_reported)); one that cannot be
+    /// shown gone is the error and spends the stage. The stage remembers
+    /// what it was given and, once the sync returned success, that it is
+    /// synced. A sync that fails is the error and spends the stage: every
+    /// later ahead sync or commit of it answers [`spent_stage`] and syncs
+    /// and publishes nothing, and dropping it removes the temporary.
     pub(crate) fn sync_ahead(&mut self, ahead: Ahead<'_>) -> Result<()> {
         if self.spent {
             return Err(spent_stage());
@@ -2968,6 +2989,12 @@ impl StagedStream {
             Ahead::Judged(judgment) => capture_metadata_in(self.tmp.parent(), leaf, Some(judgment)),
         };
         if captured.is_some() {
+            let removed =
+                remove_lost_xattrs_in(self.tmp.as_file(), self.applied.as_ref(), captured.as_ref());
+            if let Err(error) = removed {
+                self.spent = true;
+                return Err(error);
+            }
             apply_metadata_in(self.tmp.as_file(), &self.rel, captured.clone());
             self.applied = captured;
         }
@@ -3185,6 +3212,38 @@ mod capture_window {
     }
 }
 
+/// Test-only refusal in `remove_xattrs_via_fd`: the next removal of the
+/// named attribute on the thread that set it is skipped and answers
+/// `EPERM`, as a filesystem that keeps the attribute would, so a test can
+/// leave on a temporary an attribute its removal cannot show gone. The test
+/// that sets it runs where the test filesystem takes user attributes.
+#[cfg(all(test, unix))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) mod xattr_removal_refusal {
+    use std::cell::RefCell;
+    use std::ffi::{OsStr, OsString};
+
+    thread_local! {
+        static REFUSED: RefCell<Option<OsString>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(name: &str) {
+        REFUSED.with(|slot| *slot.borrow_mut() = Some(name.into()));
+    }
+
+    /// Whether the removal of `name` is refused, which spends the refusal.
+    pub(super) fn refuses(name: &OsStr) -> bool {
+        REFUSED.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let refused = slot.as_deref() == Some(name);
+            if refused {
+                *slot = None;
+            }
+            refused
+        })
+    }
+}
+
 #[cfg(unix)]
 fn apply_metadata_in(file: &cap_std::fs::File, rel: &Path, preserved: Option<PreservedMeta>) {
     use std::os::unix::fs::PermissionsExt;
@@ -3198,6 +3257,50 @@ fn apply_metadata_in(file: &cap_std::fs::File, rel: &Path, preserved: Option<Pre
 
 #[cfg(not(unix))]
 fn apply_metadata_in(_file: &cap_std::fs::File, _rel: &Path, _preserved: Option<PreservedMeta>) {}
+
+/// Remove from a staged temporary, through its handle `file`, each extended
+/// attribute `given` lists that `captured` does not: one an earlier step
+/// copied from the replaced file that the file no longer has. A changed
+/// attribute is in both and is left for [`apply_metadata_in`] to set, never
+/// removed first. Nothing is removed where either is `None`. Each removal is
+/// shown by a read back ([`remove_xattrs_via_fd`]), and one that cannot be
+/// shown is the error. Callers remove before they set the mode, which may
+/// take the owner's write permission and with it the right to remove a user
+/// attribute, and before they sync the temporary.
+#[cfg(unix)]
+fn remove_lost_xattrs_in(
+    file: &cap_std::fs::File,
+    given: Option<&PreservedMeta>,
+    captured: Option<&PreservedMeta>,
+) -> Result<()> {
+    let (Some(given), Some(captured)) = (given, captured) else {
+        return Ok(());
+    };
+    let lost: Vec<&std::ffi::OsStr> = given
+        .xattrs
+        .iter()
+        .map(|(name, _)| name.as_os_str())
+        .filter(|name| {
+            !captured
+                .xattrs
+                .iter()
+                .any(|(kept, _)| kept.as_os_str() == *name)
+        })
+        .collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    remove_xattrs_via_fd(file, &lost)
+}
+
+#[cfg(not(unix))]
+fn remove_lost_xattrs_in(
+    _file: &cap_std::fs::File,
+    _given: Option<&PreservedMeta>,
+    _captured: Option<&PreservedMeta>,
+) -> Result<()> {
+    Ok(())
+}
 
 #[cfg(any(
     target_os = "linux",
@@ -3251,6 +3354,48 @@ fn write_xattrs_via_fd(
     }
 }
 
+/// Remove each attribute `names` lists from `file`, reading each back
+/// through the same handle: one the read finds absent is gone, whatever the
+/// removal answered, as a removal of an attribute that is not there answers
+/// that it is missing. One the read still finds, or whose read fails, is
+/// the error, carrying the removal's own error where it failed, and the
+/// names after it are left.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd"
+))]
+fn remove_xattrs_via_fd(file: &cap_std::fs::File, names: &[&std::ffi::OsStr]) -> Result<()> {
+    use xattr::FileExt;
+    let file = file
+        .try_clone()
+        .map_err(|e| ChanError::io_with_context(e, "clone tmp"))?
+        .into_std();
+    for name in names {
+        #[cfg(test)]
+        let removed = if xattr_removal_refusal::refuses(name) {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        } else {
+            file.remove_xattr(name)
+        };
+        #[cfg(not(test))]
+        let removed = file.remove_xattr(name);
+        let error = match file.get_xattr(name) {
+            Ok(None) => continue,
+            Ok(Some(_)) => removed
+                .err()
+                .unwrap_or_else(|| std::io::Error::other("still set after its removal")),
+            Err(read) => read,
+        };
+        return Err(ChanError::io_with_context(
+            error,
+            format!("remove tmp xattr {}", name.to_string_lossy()),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(all(
     unix,
     not(any(
@@ -3262,6 +3407,19 @@ fn write_xattrs_via_fd(
 ))]
 fn read_xattrs_via_fd(_file: &std::fs::File, _rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     Vec::new()
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))
+))]
+fn remove_xattrs_via_fd(_file: &cap_std::fs::File, _names: &[&std::ffi::OsStr]) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(all(

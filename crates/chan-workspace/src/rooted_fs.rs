@@ -12680,6 +12680,11 @@ mod create_and_judged_tests {
         Create,
         Replace,
         Judged,
+        /// Synced ahead as a judged replace, and committed as a judged
+        /// text publication of "mine" in place of the staged body. Only
+        /// the attribute tests, on Linux and macOS, make it.
+        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+        JudgedText,
     }
 
     /// The file syncs the durability seam met, and how many of them came
@@ -12690,8 +12695,9 @@ mod create_and_judged_tests {
     /// Stage "mine" at `rel` in `rooted`, judging the file there first for
     /// a judged form, sync it ahead in `form` under the durability seam,
     /// run `between`, and commit it in the same form: answer the size the
-    /// commit published, or its error, and the file syncs after the ahead
-    /// sync and after the commit.
+    /// commit published, or its error (for the judged text form, whether
+    /// the name may hold the text, then the error), and the file syncs
+    /// after the ahead sync and after the commit.
     #[cfg(unix)]
     fn synced_ahead_and_committed(
         rooted: &RootedFs,
@@ -12699,7 +12705,8 @@ mod create_and_judged_tests {
         form: AheadForm,
         between: impl FnOnce(),
     ) -> (std::result::Result<u64, String>, Syncs, Syncs) {
-        let judgment = (form == AheadForm::Judged).then(|| rooted.judge_file(rel).unwrap());
+        let judged = matches!(form, AheadForm::Judged | AheadForm::JudgedText);
+        let judgment = judged.then(|| rooted.judge_file(rel).unwrap());
         let mut staged = rooted
             .stage_atomic_stream(rel, AtomicWriteKind::Bytes, write_chunk("mine"))
             .unwrap();
@@ -12707,29 +12714,37 @@ mod create_and_judged_tests {
         match (form, &judgment) {
             (AheadForm::Create, _) => rooted.sync_staged(&mut staged, fs_ops::Ahead::Create),
             (AheadForm::Replace, _) => rooted.sync_staged(&mut staged, fs_ops::Ahead::Replace),
-            (AheadForm::Judged, Some(judgment)) => {
+            (AheadForm::Judged | AheadForm::JudgedText, Some(judgment)) => {
                 rooted.sync_staged(&mut staged, fs_ops::Ahead::Judged(judgment))
             }
-            (AheadForm::Judged, None) => unreachable!("a judged form is judged"),
+            (AheadForm::Judged | AheadForm::JudgedText, None) => {
+                unreachable!("a judged form is judged")
+            }
         }
         .unwrap();
         let ahead = file_syncs(&ops.lock().unwrap());
         between();
+        let failed = |error: ChanError| format!("{error:?}");
         let committed = match (form, judgment) {
-            (AheadForm::Create, _) => rooted.commit_staged(staged, fs_ops::Publication::CreateNew),
-            (AheadForm::Replace, _) => rooted.commit_staged(staged, fs_ops::Publication::Replace),
-            (AheadForm::Judged, Some(judgment)) => rooted.commit_staged_judged(staged, judgment),
-            (AheadForm::Judged, None) => unreachable!("a judged form is judged"),
+            (AheadForm::Create, _) => rooted
+                .commit_staged(staged, fs_ops::Publication::CreateNew)
+                .map_err(failed),
+            (AheadForm::Replace, _) => rooted
+                .commit_staged(staged, fs_ops::Publication::Replace)
+                .map_err(failed),
+            (AheadForm::Judged, Some(judgment)) => rooted
+                .commit_staged_judged(staged, judgment)
+                .map_err(failed),
+            (AheadForm::JudgedText, Some(judgment)) => rooted
+                .publish_staged_text_judged(staged, judgment, "mine")
+                .map_err(|failure| format!("{:?}, {:?}", failure.published, failure.error)),
+            (AheadForm::Judged | AheadForm::JudgedText, None) => {
+                unreachable!("a judged form is judged")
+            }
         };
         drop(guard);
         let after = file_syncs(&ops.lock().unwrap());
-        (
-            committed
-                .map(|stat| stat.size)
-                .map_err(|error| format!("{error:?}")),
-            ahead,
-            after,
-        )
+        (committed.map(|stat| stat.size), ahead, after)
     }
 
     /// A stage synced ahead of its commit is synced once in all, by the
@@ -12961,6 +12976,295 @@ mod create_and_judged_tests {
         );
         assert_eq!(names_under(root.path()), ["j.bin"]);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
+    }
+
+    /// A file `t.txt` under a fresh root, holding "before" and the
+    /// attributes `user.chan.gone` = old, `user.chan.changed` = v1 and
+    /// `user.chan.same` = s.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn attributed_target() -> (tempfile::TempDir, RootedFs, PathBuf) {
+        let (root, rooted) = fixture();
+        let target = root.path().join("t.txt");
+        std::fs::write(&target, "before").unwrap();
+        for (name, value) in [("gone", "old"), ("changed", "v1"), ("same", "s")] {
+            xattr::set(&target, format!("user.chan.{name}"), value.as_bytes())
+                .expect("the test filesystem takes user attributes");
+        }
+        (root, rooted, target)
+    }
+
+    /// Change the attributes of `target` as another program would: remove
+    /// gone, set changed to v2 and add added = new.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn change_attributes(target: &Path) {
+        xattr::remove(target, "user.chan.gone").expect("remove gone");
+        xattr::set(target, "user.chan.changed", b"v2").expect("change changed");
+        xattr::set(target, "user.chan.added", b"new").expect("add added");
+    }
+
+    /// The `user.chan.` attributes of `path` and their values, the names
+    /// without that prefix, in name order.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn chan_attributes(path: &Path) -> Vec<(String, String)> {
+        let mut attributes: Vec<(String, String)> = xattr::list(path)
+            .expect("list attributes")
+            .filter_map(|name| {
+                let short = name.to_str()?.strip_prefix("user.chan.")?.to_string();
+                let value = xattr::get(path, &name).expect("read an attribute")?;
+                Some((short, String::from_utf8(value).expect("a UTF-8 value")))
+            })
+            .collect();
+        attributes.sort();
+        attributes
+    }
+
+    /// `pairs` as [`chan_attributes`] answers them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn attributes(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// The forms of commit that take the replaced file's attributes over.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const REPLACING: [AheadForm; 3] =
+        [AheadForm::Replace, AheadForm::Judged, AheadForm::JudgedText];
+
+    /// The replaced file's attributes changed between the ahead sync and
+    /// the commit, in each form that replaces it: one removed, one changed
+    /// and one added. What takes the name carries the file's attributes as
+    /// they are at the commit and none it lost since, and the temporary is
+    /// synced a second time before the publication.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn attributes_changed_after_the_ahead_sync_are_published_as_they_are_at_the_commit() {
+        let mut answers = Vec::new();
+        for form in REPLACING {
+            let (_root, rooted, target) = attributed_target();
+            let (committed, _, after) =
+                synced_ahead_and_committed(&rooted, "t.txt", form, || change_attributes(&target));
+            answers.push((
+                form,
+                committed,
+                after,
+                std::fs::read_to_string(&target).unwrap(),
+                chan_attributes(&target),
+            ));
+        }
+        let published = attributes(&[("added", "new"), ("changed", "v2"), ("same", "s")]);
+        assert_eq!(
+            answers,
+            REPLACING.map(|form| (
+                form,
+                Ok(4),
+                (2, Some(2)),
+                "mine".to_string(),
+                published.clone()
+            )),
+            "(the form, the answer, the file syncs after the commit, the text and the \
+             attributes published)"
+        );
+    }
+
+    /// Nothing changed between the ahead sync and the commit: every
+    /// attribute is kept, and a stream form syncs the temporary once in
+    /// all, while the text form, whose text replaces the staged body,
+    /// syncs it again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn attributes_unchanged_after_the_ahead_sync_are_all_kept() {
+        let mut answers = Vec::new();
+        for form in REPLACING {
+            let (_root, rooted, target) = attributed_target();
+            let (committed, _, after) = synced_ahead_and_committed(&rooted, "t.txt", form, || {});
+            answers.push((form, committed, after, chan_attributes(&target)));
+        }
+        let kept = attributes(&[("changed", "v1"), ("gone", "old"), ("same", "s")]);
+        assert_eq!(
+            answers,
+            [
+                (AheadForm::Replace, Ok(4), (1, Some(1)), kept.clone()),
+                (AheadForm::Judged, Ok(4), (1, Some(1)), kept.clone()),
+                (AheadForm::JudgedText, Ok(4), (2, Some(2)), kept),
+            ],
+            "(the form, the answer, the file syncs after the commit, the attributes published)"
+        );
+    }
+
+    /// The commit cannot show gone an attribute the file lost after the
+    /// ahead sync, its removal from the temporary refused, in each form that
+    /// replaces the file: it publishes nothing (for the text form, the name
+    /// holds none of the text), syncs nothing more, answers the removal's
+    /// error and removes the temporary, and the file keeps its text and its
+    /// attributes as they were changed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_attribute_the_commit_cannot_show_removed_publishes_nothing() {
+        let mut answers = Vec::new();
+        for form in REPLACING {
+            let (root, rooted, target) = attributed_target();
+            let (committed, _, after) = synced_ahead_and_committed(&rooted, "t.txt", form, || {
+                change_attributes(&target);
+                fs_ops::xattr_removal_refusal::set("user.chan.gone");
+            });
+            answers.push((
+                form,
+                committed,
+                after,
+                std::fs::read_to_string(&target).unwrap(),
+                chan_attributes(&target),
+                temporaries(root.path()),
+            ));
+        }
+        let refused =
+            "Io(\"remove tmp xattr user.chan.gone: Operation not permitted (os error 1)\")";
+        let changed = attributes(&[("added", "new"), ("changed", "v2"), ("same", "s")]);
+        assert_eq!(
+            answers,
+            REPLACING.map(|form| (
+                form,
+                Err(match form {
+                    AheadForm::JudgedText => format!("No, {refused}"),
+                    _ => refused.to_string(),
+                }),
+                (1, None),
+                "before".to_string(),
+                changed.clone(),
+                Vec::<String>::new(),
+            )),
+            "(the form, the answer, the file syncs after the commit, the file's text and \
+             attributes, the temporaries left)"
+        );
+    }
+
+    /// A replace's commit removes an attribute the file lost after the
+    /// ahead sync before it syncs the temporary again: read at that sync,
+    /// the folder's temporary, the file being synced, carries none.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_attribute_lost_after_the_ahead_sync_is_gone_from_the_temporary_at_its_sync() {
+        use fs_ops::durability_hooks::{self, Op};
+
+        let (root, rooted, target) = attributed_target();
+        let committing = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _observer = durability_hooks::observe({
+            let (on, folder) = (std::thread::current().id(), root.path().to_path_buf());
+            let (committing, seen) = (Arc::clone(&committing), Arc::clone(&seen));
+            move |op| {
+                let Op::SyncFile(synced) = op else {
+                    return Ok(());
+                };
+                if std::thread::current().id() != on || !committing.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let temporary = temporaries(&folder)
+                    .into_iter()
+                    .map(|name| folder.join(name))
+                    .find(|path| durability_hooks::node(path).is_ok_and(|node| node == *synced));
+                seen.lock().unwrap().push(temporary.map(|path| {
+                    xattr::get(path, "user.chan.gone").map_err(|error| error.to_string())
+                }));
+                Ok(())
+            }
+        });
+
+        let (committed, _, after) =
+            synced_ahead_and_committed(&rooted, "t.txt", AheadForm::Replace, || {
+                change_attributes(&target);
+                committing.store(true, Ordering::SeqCst);
+            });
+
+        assert_eq!((committed, after), (Ok(4), (2, Some(2))));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Some(Ok(None))],
+            "gone on the synced temporary at each file sync of the commit (None where the synced \
+             file is no temporary of the folder)"
+        );
+    }
+
+    /// An attribute the file lost between two ahead syncs is removed by the
+    /// second, so a commit that finds nothing changed since publishes none
+    /// of it, of a plain replace and of a judged one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_attribute_lost_between_two_ahead_syncs_is_not_published() {
+        let mut answers = Vec::new();
+        for form in [AheadForm::Replace, AheadForm::Judged] {
+            let (_root, rooted, target) = attributed_target();
+            let judgment = (form == AheadForm::Judged).then(|| rooted.judge_file("t.txt").unwrap());
+            let mut staged = rooted
+                .stage_atomic_stream("t.txt", AtomicWriteKind::Bytes, write_chunk("mine"))
+                .unwrap();
+            let sync = |staged: &mut StagedWrite| match &judgment {
+                Some(judgment) => rooted.sync_staged(staged, fs_ops::Ahead::Judged(judgment)),
+                None => rooted.sync_staged(staged, fs_ops::Ahead::Replace),
+            };
+            sync(&mut staged).unwrap();
+            xattr::remove(&target, "user.chan.gone").unwrap();
+            sync(&mut staged).unwrap();
+
+            let committed = match judgment {
+                Some(judgment) => rooted.commit_staged_judged(staged, judgment),
+                None => rooted.commit_staged(staged, fs_ops::Publication::Replace),
+            };
+
+            answers.push((
+                form,
+                committed
+                    .map(|stat| stat.size)
+                    .map_err(|e| format!("{e:?}")),
+                std::fs::read_to_string(&target).unwrap(),
+                chan_attributes(&target),
+            ));
+        }
+        let published = attributes(&[("changed", "v1"), ("same", "s")]);
+        assert_eq!(
+            answers,
+            [AheadForm::Replace, AheadForm::Judged].map(|form| (
+                form,
+                Ok(4),
+                "mine".to_string(),
+                published.clone()
+            )),
+            "(the form, the answer, the text and the attributes published)"
+        );
+    }
+
+    /// An attribute the file lost after the ahead sync is gone from the
+    /// temporary too by the commit, taken off it by another hand: the
+    /// commit's removal meets the answer for a missing attribute, the read
+    /// back shows it gone, and the commit publishes without it, in each
+    /// form.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_attribute_already_gone_from_the_temporary_is_shown_gone_and_published() {
+        let mut answers = Vec::new();
+        for form in REPLACING {
+            let (root, rooted, target) = attributed_target();
+            let (committed, _, _) = synced_ahead_and_committed(&rooted, "t.txt", form, || {
+                xattr::remove(&target, "user.chan.gone").expect("remove gone from the file");
+                let [temporary] = <[String; 1]>::try_from(temporaries(root.path()))
+                    .expect("one temporary in the folder");
+                xattr::remove(root.path().join(temporary), "user.chan.gone")
+                    .expect("remove gone from the temporary");
+            });
+            answers.push((
+                form,
+                committed,
+                std::fs::read_to_string(&target).unwrap(),
+                chan_attributes(&target),
+            ));
+        }
+        let published = attributes(&[("changed", "v1"), ("same", "s")]);
+        assert_eq!(
+            answers,
+            REPLACING.map(|form| (form, Ok(4), "mine".to_string(), published.clone())),
+            "(the form, the answer, the text and the attributes published)"
+        );
     }
 
     /// Another writer renames `dir` under `root` to `moved`, and with
