@@ -5637,7 +5637,13 @@ async fn write_session_under(
     if !preconditions.names_a_file_token() {
         let look = run_blocking("write look", {
             let (workspace, path) = (Arc::clone(workspace), session.path.clone());
-            move || workspace.classify_workspace_path(&path)
+            let cover = match &lease {
+                WriteLease::Admitted(held) | WriteLease::Held(held) => held.share(),
+            };
+            move || {
+                let _cover = cover;
+                workspace.classify_workspace_path(&path)
+            }
         })
         .await;
         preconditions.at_path = match look {
@@ -16734,9 +16740,12 @@ pub async fn api_move(
             Err(refusal) => return refusal,
         };
         let destination = match run_blocking("plan move", {
-            let workspace = Arc::clone(&workspace);
+            let (workspace, cover) = (Arc::clone(&workspace), paths.lease.share());
             let (from, to) = (from.clone(), to.clone());
-            move || workspace.preflight_rename(&from, &to)
+            move || {
+                let _cover = cover;
+                workspace.preflight_rename(&from, &to)
+            }
         })
         .await
         {

@@ -6050,7 +6050,9 @@ async fn create_for_open(
     }
     // A competing create can win before preparation or at publication.
     // Re-stat the winner as it is, never replace it or claim its event.
+    let cover = paths.lease.share();
     let target = crate::routes::run_blocking("open", move || {
+        let _cover = cover;
         existing_open_target(&workspace, &rel)
             .map_err(|error| format!("cannot open {rel}: {error}"))
     })
