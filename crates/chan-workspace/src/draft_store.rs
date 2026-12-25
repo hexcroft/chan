@@ -15,6 +15,7 @@
 //! <root>/Drafts/<name>/...                     one directory per draft
 //! <root>/drafts-trash/<id>/{payload,meta.json} discarded drafts, flat
 //! <root>/drafts-staging/<name>.<stamp>/...     drafts being built or retired
+//! <root>/drafts-staging/<name>.kept[-<n>]/... changed drafts no move put back
 //! ```
 //!
 //! Registered workspace drafts also carry a private `.chan-draft-id` file
@@ -95,7 +96,7 @@ const TRASH_DIR_NAME: &str = "drafts-trash";
 
 /// Where a draft is built before it is published into `Drafts/`, and where
 /// a workspace store's promoted draft's source is retired before it is
-/// removed.
+/// removed, or kept when it changed and no move could put it back.
 const STAGING_DIR_NAME: &str = "drafts-staging";
 
 /// Age past which a staging entry is swept when a store opens. An entry
@@ -115,8 +116,10 @@ const STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const TRASH_LABEL: &str = "Drafts";
 
 /// How many new names a changed draft that lost its name tries
-/// ([`DraftStore::retire_promoted`]). Each is the first free one a look
-/// found, so only a writer that takes that very name in between costs one.
+/// ([`DraftStore::retire_promoted`]), and one no move placed tries in
+/// staging ([`DraftStore::keep_in_staging`]). Each is the first free one a
+/// look found, so only a writer that takes that very name in between costs
+/// one.
 const KEPT_NAME_PICKS: usize = 3;
 
 static NEXT_DRAFT_ID: AtomicU64 = AtomicU64::new(1);
@@ -933,19 +936,29 @@ impl DraftStore {
     /// this promotion's to remove. Anything else at the name is left
     /// untouched and answered `StaleDraft`.
     ///
-    /// The draft then goes into staging by one rename, which takes it out
-    /// of reach of every writer that works by its path; a rename that fails
-    /// is `DraftBroken` with the draft where it was. There its entries must
-    /// be exactly `planned`, the identities the scan read, each unchanged
-    /// ([`drafts::retired_unchanged`]), and it is removed:
-    /// [`Retirement::Removed`]. Otherwise nothing of it is removed: it is
-    /// kept ([`Retirement::Kept`]) at its name, or where something took the
+    /// The draft's entries are then read where it is
+    /// ([`drafts::draft_identities`]) and must be exactly `planned`, the
+    /// identities the scan read, each unchanged. A draft that changed, or
+    /// that cannot be read whole, is kept at its name ([`Retirement::Kept`])
+    /// with nothing of it moved, so no death of this process after a move
+    /// can leave the change in staging, where a later open's sweep would
+    /// remove it.
+    ///
+    /// An unchanged draft goes into staging by one rename, which takes it
+    /// out of reach of every writer that works by its path; a rename that
+    /// fails is `DraftBroken` with the draft where it was. A writer by its
+    /// path can still change it up to the rename, so there its entries are
+    /// compared with `planned` once more ([`drafts::retired_unchanged`]),
+    /// and equal, it is removed: [`Retirement::Removed`]. Otherwise nothing
+    /// of it is removed: it is kept at its name, or where something took the
     /// name meanwhile, an empty folder included, at the first free
     /// `<name>-kept`, `<name>-kept-1` and so on, each by
     /// `no_replace::move_to_visible`, which refuses a name something has
     /// (without the native call, by the look and rename that module
-    /// describes). A draft no move places stays in staging, and the answer
-    /// is `DraftBroken` naming where it is.
+    /// describes). A draft no move places stays in staging under a name no
+    /// sweep removes ([`Self::keep_in_staging`]), or where that rename fails
+    /// too, at its stamped name, and the answer is `DraftBroken` naming
+    /// where it is.
     pub(crate) fn retire_promoted(
         &self,
         scan: &drafts::DraftScan,
@@ -956,29 +969,86 @@ impl DraftStore {
         let _serial = self.serial();
         let name = &scan.inspection().name;
         drafts::ensure_lifetime(&self.drafts_dir, name, lifetime_id)?;
+        if !drafts::draft_identities(scan).is_ok_and(|identities| identities == *planned) {
+            return Ok(kept_changed(name, name.clone()));
+        }
         let retired = drafts::retire_to_staging(scan, &self.staging_dir, target_rel)?;
         if drafts::retired_unchanged(scan, &retired, planned) {
             drafts::remove_retired(scan, &retired);
             return Ok(Retirement::Removed);
         }
         match self.move_back(name, &retired) {
-            Ok(kept) => {
-                tracing::warn!(
-                    draft = %name,
-                    %kept,
-                    "a promoted draft changed after the promotion read it and is kept"
-                );
-                Ok(Retirement::Kept(kept))
+            Ok(kept) => Ok(kept_changed(name, kept)),
+            Err(error) => {
+                let at = match self.keep_in_staging(name, &retired) {
+                    Ok(kept) => kept,
+                    Err(keep_error) => {
+                        tracing::warn!(
+                            draft = %name,
+                            retired = %retired.display(),
+                            error = %keep_error,
+                            "a changed draft no move placed keeps its stamped name in staging"
+                        );
+                        retired
+                    }
+                };
+                Err(ChanError::DraftBroken {
+                    name: name.clone(),
+                    message: format!(
+                        "saved to {target_rel}, but the draft changed before its retirement and \
+                         stays at {}: {error}",
+                        at.display()
+                    ),
+                })
             }
-            Err(error) => Err(ChanError::DraftBroken {
-                name: name.clone(),
-                message: format!(
-                    "saved to {target_rel}, but the draft changed before its retirement and \
-                     stays at {}: {error}",
-                    retired.display()
-                ),
-            }),
         }
+    }
+
+    /// Rename `retired`, the staging entry of the changed draft `name` that
+    /// no move gave a name in `Drafts/` again ([`Self::retire_promoted`]),
+    /// inside staging to `<name>.kept`, or where an earlier draft has that,
+    /// the first free `<name>.kept-1`, `<name>.kept-2` and so on, by a move
+    /// that replaces nothing, sync staging, and answer the new path.
+    ///
+    /// The sweep of every later open removes a staging entry once the stamp
+    /// in its name ([`drafts::staging_entry`]) is an hour old. This entry
+    /// holds the only copy of a change, so its name ends in no stamp, and
+    /// no sweep ever removes it.
+    fn keep_in_staging(&self, name: &str, retired: &Path) -> std::io::Result<PathBuf> {
+        let staging =
+            cap_std::fs::Dir::open_ambient_dir(&self.staging_dir, cap_std::ambient_authority())?;
+        let from = Path::new(retired.file_name().ok_or(std::io::ErrorKind::NotFound)?);
+        let mut refused = 0;
+        for n in 0u32.. {
+            let kept = match n {
+                0 => format!("{name}.kept"),
+                n => format!("{name}.kept-{n}"),
+            };
+            if staging.symlink_metadata(&kept).is_ok() {
+                continue;
+            }
+            match crate::no_replace::move_to_visible(&staging, from, &staging, Path::new(&kept)) {
+                Ok(()) => {
+                    if let Err(error) = fs_ops::sync_dir(&self.staging_dir) {
+                        tracing::warn!(
+                            dir = %self.staging_dir.display(),
+                            %error,
+                            "the rename that kept a changed draft in staging is not synced"
+                        );
+                    }
+                    return Ok(self.staging_dir.join(kept));
+                }
+                // Another program took the name after the look found it free.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        && refused + 1 < KEPT_NAME_PICKS =>
+                {
+                    refused += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
     }
 
     /// Give `retired`, the staging entry of the draft `name`, a name in
@@ -1233,6 +1303,17 @@ fn still_named(
 /// synced.
 fn changed_while_kept(name: &str, what: &str) -> ChanError {
     ChanError::Io(format!("draft `{name}` changed while it was kept: {what}"))
+}
+
+/// The retirement of the promoted draft `name` that changed after its
+/// promotion read it and is kept as the draft `kept`.
+fn kept_changed(name: &str, kept: String) -> Retirement {
+    tracing::warn!(
+        draft = %name,
+        %kept,
+        "a promoted draft changed after the promotion read it and is kept"
+    );
+    Retirement::Kept(kept)
 }
 
 /// Open `leaf` of `dir` for reading without following a final symlink and

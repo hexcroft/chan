@@ -139,6 +139,28 @@ impl PromotionPlan {
         self.scan.inspection().total_size
     }
 
+    /// Check that the folder that holds the target is still the one this
+    /// plan saw, for a caller that looks between the calls of a promotion:
+    /// the folder is opened again through `workspace`'s root handle as
+    /// [`Workspace::stage_promotion`] opens it, and closed before this
+    /// answers. `Ok` while its path reaches that same real folder: the
+    /// folder's own name is opened without following a link, so a link
+    /// there is a change wherever it leads, while a link above it is
+    /// followed, and only where the path then leads counts. A path that no
+    /// longer reaches that folder, with a folder on it gone or replaced or
+    /// a link on it leading to no folder, out of the root or through a
+    /// loop of links, and a root whose path no longer names its handle, is a
+    /// change since the plan, `WriteConflict { current_mtime_ns: None }`.
+    /// An open that fails for any other reason, a permission denied among
+    /// them, is its own error and never a conflict, and a lost root is the
+    /// root's loss, as every call of a promotion answers them.
+    pub fn verify_target_parent(&self, workspace: &Workspace) -> Result<()> {
+        workspace
+            .open_planned_target(self)
+            .map(drop)
+            .map_err(|error| workspace.root_loss_or(error))
+    }
+
     fn changed() -> ChanError {
         ChanError::WriteConflict {
             current_mtime_ns: None,
@@ -853,24 +875,29 @@ impl Workspace {
     /// first: a draft that is gone or is another lifetime than the plan's,
     /// discarded and its name reused since the publication, is
     /// `StaleDraft`, with the target published and whatever has the name
-    /// left as it is. The draft then goes into the store's staging by one
+    /// left as it is. Then the draft's entries are compared with the plan's
+    /// where it is: changed since the plan read it, or not readable whole,
+    /// it stays at its name, nothing of it moved, and the answer is
+    /// [`PromotionRetirement::KeptChanged`] with that name and the lifetime
+    /// left live. Otherwise the draft goes into the store's staging by one
     /// rename, which a writer that works by the draft's path cannot follow;
     /// a rename that fails is `DraftBroken`, with the target published and
     /// the draft where it was.
     ///
-    /// In staging the draft's entries are compared with the plan's. Equal,
-    /// the draft is removed there, a copy that cannot be removed left for a
-    /// later open's sweep, and the answer is
-    /// [`PromotionRetirement::Retired`]: the draft's lifetime is retired in
-    /// this Workspace too, whether or not the caller holds its lifecycle,
-    /// so a try for it is stale from then on. Changed since the plan read
-    /// it, or not readable whole, the draft is never removed: it gets a name
-    /// in the drafts directory back, its own, or where something took that
-    /// name meanwhile a new one beside it, by a move that replaces nothing,
-    /// and the answer is [`PromotionRetirement::KeptChanged`] with that
-    /// name and the lifetime left live. A draft no move places stays in the
-    /// store's staging, and the answer is `DraftBroken` naming where it is.
-    /// The target stays published whatever the answer.
+    /// In staging the draft's entries are compared with the plan's again,
+    /// for a change that raced the rename. Equal, the draft is removed
+    /// there, a copy that cannot be removed left for a later open's sweep,
+    /// and the answer is [`PromotionRetirement::Retired`]: the draft's
+    /// lifetime is retired in this Workspace too, whether or not the caller
+    /// holds its lifecycle, so a try for it is stale from then on. Changed,
+    /// or not readable whole, the draft is never removed: it gets a name in
+    /// the drafts directory back, its own, or where something took that name
+    /// meanwhile a new one beside it, by a move that replaces nothing, and
+    /// the answer is [`PromotionRetirement::KeptChanged`] with that name and
+    /// the lifetime left live. A draft no move places stays in the store's
+    /// staging, renamed there, where the rename succeeds, to a name no sweep
+    /// removes, and the answer is `DraftBroken` naming where it is. The
+    /// target stays published whatever the answer.
     pub fn retire_promoted_draft(&self, settled: SettledPromotion) -> Result<PromotionRetirement> {
         let SettledPromotion { plan } = settled;
         let retired = self
@@ -941,14 +968,16 @@ impl Workspace {
 /// The answer for a folder that holds a planned target and could not be
 /// opened again through the root handle, the target at `target_abs`. A
 /// folder that is gone, a name that is no longer a folder, a root that
-/// moved, and a path that now leaves the root are all a change since the
-/// plan, `WriteConflict { current_mtime_ns: None }`. Any other failure of
-/// the open is its own error, never a conflict.
+/// moved, a path that now leaves the root and a path that now goes through
+/// a loop of links are all a change since the plan, `WriteConflict {
+/// current_mtime_ns: None }`. Any other failure of the open is its own
+/// error, never a conflict.
 fn reopen_refusal(error: std::io::Error, target_abs: &Path) -> ChanError {
     if matches!(
         error.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
     ) || no_replace::was_moved(&error)
+        || loops_through_links(&error)
     {
         return PromotionPlan::changed();
     }
@@ -960,6 +989,27 @@ fn reopen_refusal(error: std::io::Error, target_abs: &Path) -> ChanError {
     match fs_ops::map_cap_err(error, parent_abs) {
         ChanError::SymlinkEscape(_) => PromotionPlan::changed(),
         _ => ChanError::Io(message),
+    }
+}
+
+/// Whether an open through the root handle gave up on a path that goes
+/// through a loop of links: `ELOOP` on Unix, from the kernel or from
+/// `cap_std`'s own count of links followed, which on Windows answers
+/// `ERROR_TOO_MANY_LINKS`. Read by its number: the pinned toolchain's
+/// error kind for a loop is unstable.
+fn loops_through_links(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    }
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_TOO_MANY_LINKS as i32)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
     }
 }
 

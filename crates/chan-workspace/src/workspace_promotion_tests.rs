@@ -841,6 +841,248 @@ fn a_targets_folder_that_cannot_be_opened_is_its_own_error_and_never_a_conflict(
     assert_eq!(std::fs::read(f.draft().join("draft.md")).unwrap(), b"mine");
 }
 
+// ---- the check of the target's folder
+
+/// The plan of the one-file draft `untitled` to `target`, every folder on
+/// the way to it made first.
+fn planned_to(f: &Fixture, target: &str) -> PromotionPlan {
+    let folder = Path::new(target).parent().unwrap();
+    std::fs::create_dir_all(f.ws().root().join(folder)).unwrap();
+    let id = f.note();
+    f.ws().plan_promotion("untitled", &id, target).unwrap()
+}
+
+/// `notes/`, the folder that holds the target, is moved aside after the
+/// plan and a link takes its name. The plan opened that name without
+/// following a link, so a link there is a change wherever it leads, the
+/// folder it was included, and nothing is written on either side of it.
+#[cfg(unix)]
+#[test]
+fn a_targets_folder_replaced_by_a_link_since_its_plan_fails_the_folder_check() {
+    let outside = TempDir::new().unwrap();
+    for (case, to) in [
+        ("a link to a file", PathBuf::from("other.txt")),
+        ("a dangling link", PathBuf::from("nowhere")),
+        ("a link out of the root", outside.path().to_path_buf()),
+        (
+            "a link to the folder moved aside",
+            PathBuf::from("notes-old"),
+        ),
+        ("a link to itself", PathBuf::from("notes")),
+    ] {
+        let f = Fixture::new();
+        std::fs::write(f.abs("other.txt"), "other").unwrap();
+        let plan = planned_to(&f, "notes/report.md");
+        std::fs::rename(f.abs("notes"), f.abs("notes-old")).unwrap();
+        std::os::unix::fs::symlink(&to, f.abs("notes")).unwrap();
+
+        let checked = plan.verify_target_parent(f.ws());
+
+        assert!(
+            matches!(&checked, Err(error) if is_drift(error)),
+            "{case}: {checked:?}"
+        );
+        assert_eq!(below(&f.abs("notes-old")), BTreeMap::new(), "{case}");
+        assert_eq!(below(outside.path()), BTreeMap::new(), "{case}");
+    }
+}
+
+/// What another writer puts at the name of `notes/` once it is moved
+/// aside: the case's name and the change, given the path of that name.
+type FolderTaken = (&'static str, fn(&Path));
+
+/// The folder that holds the target is gone after the plan, or a file or
+/// another folder has its name: each is a change.
+#[test]
+fn a_targets_folder_gone_or_replaced_since_its_plan_fails_the_folder_check() {
+    let cases: [FolderTaken; 3] = [
+        ("gone", |_| ()),
+        ("a file", |notes| std::fs::write(notes, "a file").unwrap()),
+        ("another folder", |notes| {
+            std::fs::create_dir(notes).unwrap()
+        }),
+    ];
+    for (case, replace) in cases {
+        let f = Fixture::new();
+        let plan = planned_to(&f, "notes/report.md");
+        std::fs::rename(f.abs("notes"), f.abs("notes-old")).unwrap();
+        replace(&f.abs("notes"));
+
+        let checked = plan.verify_target_parent(f.ws());
+
+        assert!(
+            matches!(&checked, Err(error) if is_drift(error)),
+            "{case}: {checked:?}"
+        );
+    }
+}
+
+/// What takes the name of a folder above the one that holds the target.
+#[cfg(unix)]
+enum Took {
+    Link(PathBuf),
+    File,
+    Folder,
+    Nothing,
+}
+
+/// `a/`, a folder above `a/notes/`, which holds the target, is moved aside
+/// after the plan and something else takes its name. A link there is
+/// followed, so the path reaches no folder, another `notes/` than the plan
+/// saw, or a path out of the root: each is a change.
+#[cfg(unix)]
+#[test]
+fn a_folder_above_the_targets_folder_replaced_since_its_plan_fails_the_folder_check() {
+    let outside = TempDir::new().unwrap();
+    std::fs::create_dir(outside.path().join("notes")).unwrap();
+    for (case, took) in [
+        ("a link to a file", Took::Link("other.txt".into())),
+        ("a dangling link", Took::Link("nowhere".into())),
+        ("a link out of the root", Took::Link(outside.path().into())),
+        (
+            "a link to a folder with another notes",
+            Took::Link("b".into()),
+        ),
+        ("a link to a folder without notes", Took::Link("c".into())),
+        ("a file", Took::File),
+        ("another folder", Took::Folder),
+        ("gone", Took::Nothing),
+    ] {
+        let f = Fixture::new();
+        std::fs::write(f.abs("other.txt"), "other").unwrap();
+        std::fs::create_dir_all(f.abs("b/notes")).unwrap();
+        std::fs::create_dir(f.abs("c")).unwrap();
+        let plan = planned_to(&f, "a/notes/report.md");
+        std::fs::rename(f.abs("a"), f.abs("a-old")).unwrap();
+        match &took {
+            Took::Link(to) => std::os::unix::fs::symlink(to, f.abs("a")).unwrap(),
+            Took::File => std::fs::write(f.abs("a"), "a file").unwrap(),
+            Took::Folder => std::fs::create_dir_all(f.abs("a/notes")).unwrap(),
+            Took::Nothing => {}
+        }
+
+        let checked = plan.verify_target_parent(f.ws());
+
+        assert!(
+            matches!(&checked, Err(error) if is_drift(error)),
+            "{case}: {checked:?}"
+        );
+        assert_eq!(
+            below(&f.abs("a-old")),
+            BTreeMap::from([("notes".to_string(), b"/".to_vec())]),
+            "{case}"
+        );
+        assert_eq!(below(&outside.path().join("notes")), BTreeMap::new());
+    }
+}
+
+/// `a/`, above the folder that holds the target, becomes a link to itself
+/// after the plan, so the path to the folder goes through a loop of links: a
+/// change, at the check and at the stage alike.
+#[cfg(unix)]
+#[test]
+fn a_folder_above_the_targets_folder_turned_into_a_link_loop_fails_the_folder_check() {
+    let f = Fixture::new();
+    let plan = planned_to(&f, "a/notes/report.md");
+    std::fs::rename(f.abs("a"), f.abs("a-old")).unwrap();
+    std::os::unix::fs::symlink("a", f.abs("a")).unwrap();
+
+    let checked = plan.verify_target_parent(f.ws());
+    let staged = f.ws().stage_promotion(plan, &|| false);
+
+    assert!(
+        matches!(&checked, Err(error) if is_drift(error)),
+        "{checked:?}"
+    );
+    assert!(
+        matches!(&staged, Err(error) if is_drift(error)),
+        "{staged:?}"
+    );
+    assert_eq!(
+        below(&f.abs("a-old")),
+        BTreeMap::from([("notes".to_string(), b"/".to_vec())])
+    );
+}
+
+/// The folder that holds the target, or one above it, is the one the plan
+/// saw, and this process may not open it: the open's own error, never the
+/// conflict a changed folder answers.
+#[cfg(unix)]
+#[test]
+fn a_targets_folder_that_cannot_be_opened_fails_the_folder_check_with_its_own_error() {
+    if is_root() {
+        return;
+    }
+    for (case, locked) in [
+        ("the target's folder", "a/notes"),
+        ("a folder above it", "a"),
+    ] {
+        let f = Fixture::new();
+        let plan = planned_to(&f, "a/notes/report.md");
+        set_mode(&f.abs(locked), 0o000);
+
+        let checked = plan.verify_target_parent(f.ws());
+
+        set_mode(&f.abs(locked), 0o755);
+        assert!(
+            matches!(&checked, Err(ChanError::Io(message))
+                if message.starts_with("failed to open target parent")
+                    && message.contains("Permission denied")),
+            "{case}: {checked:?}"
+        );
+    }
+}
+
+/// A case where the path of the folder that holds the target still
+/// reaches it: the case's name, what is made before the plan, and what is
+/// done after it.
+#[cfg(unix)]
+type FolderReached = (&'static str, fn(&Fixture), fn(&Fixture));
+
+/// The folder that holds the target is still the one the plan saw: the
+/// check passes as often as it is asked, also through a link above that
+/// folder that leads to it, whether the link stood before the plan or took
+/// the name after it, and the stage then opens the same folder.
+#[cfg(unix)]
+#[test]
+fn a_targets_folder_reached_as_the_plan_reached_it_passes_the_folder_check() {
+    let cases: [FolderReached; 3] = [
+        ("no link", |_| (), |_| ()),
+        (
+            "a link standing since before the plan",
+            |f| {
+                std::fs::create_dir_all(f.abs("real_a/notes")).unwrap();
+                std::os::unix::fs::symlink("real_a", f.abs("a")).unwrap();
+            },
+            |_| (),
+        ),
+        (
+            "a link put there after the plan",
+            |_| (),
+            |f| {
+                std::fs::rename(f.abs("a"), f.abs("real_a")).unwrap();
+                std::os::unix::fs::symlink("real_a", f.abs("a")).unwrap();
+            },
+        ),
+    ];
+    for (case, before, after) in cases {
+        let f = Fixture::new();
+        before(&f);
+        let plan = planned_to(&f, "a/notes/report.md");
+        after(&f);
+
+        let first = plan.verify_target_parent(f.ws());
+        let second = plan.verify_target_parent(f.ws());
+
+        assert!(
+            matches!((&first, &second), (Ok(()), Ok(()))),
+            "{case}: {first:?} {second:?}"
+        );
+        let staged = f.ws().stage_promotion(plan, &|| false);
+        assert!(staged.is_ok(), "{case}: {staged:?}");
+    }
+}
+
 #[test]
 fn a_discarded_stage_is_removed_and_its_draft_stays() {
     for companions in [false, true] {
@@ -1726,10 +1968,15 @@ fn settled_promotion(f: &Fixture, companions: bool) -> (String, SettledPromotion
     (id, f.ws().settle_promotion(published).unwrap())
 }
 
+/// The draft store's staging directory.
+fn staging_dir(f: &Fixture) -> PathBuf {
+    f.ws().drafts_dir().with_file_name("drafts-staging")
+}
+
 /// The names in the draft store's staging directory, sorted; none when it
 /// is absent.
 fn staging_entries(f: &Fixture) -> Vec<String> {
-    let staging = f.ws().drafts_dir().with_file_name("drafts-staging");
+    let staging = staging_dir(f);
     let mut names: Vec<String> = match std::fs::read_dir(&staging) {
         Ok(read) => read
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -1739,6 +1986,33 @@ fn staging_entries(f: &Fixture) -> Vec<String> {
     };
     names.sort();
     names
+}
+
+/// Have a writer change the draft `untitled` as its retirement moves it
+/// into the store's staging, after the retirement's look at it where it
+/// was: when the retirement reaches the moved copy, a companion is added
+/// there, as a write that landed just before the move left it, and then
+/// `then` runs. Answers what the draft holds once changed.
+fn change_as_it_retires(
+    f: &Fixture,
+    then: impl FnOnce() -> std::io::Result<()> + 'static,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut changed = below(&f.draft());
+    changed.insert("late.png".into(), vec![9]);
+    let staging = staging_dir(f);
+    drafts::steps::at(drafts::steps::Step::Retired, move || {
+        // The moved copy: the one entry named after the draft with a stamp.
+        let copy = std::fs::read_dir(&staging)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|name| name.into_string().ok())
+            .find(|name| name.starts_with("untitled.") && !name.starts_with("untitled.kept"))
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        add_companion(&staging.join(copy));
+        then()
+    });
+    changed
 }
 
 /// The draft `name` is live for the lifetime `id`: its marker holds `id`,
@@ -1789,6 +2063,46 @@ fn a_draft_changed_after_its_settle_is_kept_at_its_name_with_the_target_publishe
     }
 }
 
+/// The draft is changed between its promotion's settle and its retirement.
+/// The retirement finds the change where the draft is and keeps it there,
+/// never moving it into the store's staging: a retirement that dies once
+/// the draft is in staging, as one that panics at the read of the moved
+/// copy does here, would leave the change there, at a name a later open's
+/// sweep removes. The hook set for that death is never reached.
+#[test]
+fn a_draft_changed_before_its_retirement_is_kept_without_entering_the_stores_staging() {
+    for (case, companions, change) in SOURCE_CHANGES {
+        let f = Fixture::new();
+        let (id, settled) = settled_promotion(&f, companions);
+        change(&f.draft());
+        let changed = below(&f.draft());
+        drafts::steps::at(drafts::steps::Step::Retired, || -> std::io::Result<()> {
+            panic!("the retirement dies with the draft in staging")
+        });
+
+        let retirement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.ws().retire_promoted_draft(settled)
+        }));
+
+        let kept = PromotionRetirement::KeptChanged {
+            report: report_of(companions),
+            kept_name: "untitled".into(),
+        };
+        assert!(
+            matches!(&retirement, Ok(Ok(answer)) if *answer == kept),
+            "{case}: {retirement:?}"
+        );
+        assert_eq!(staging_entries(&f), Vec::<String>::new(), "{case}");
+        assert_eq!(below(&f.draft()), changed, "{case}");
+        assert_live(&f, "untitled", &id, case);
+        assert_eq!(
+            below(&f.abs("notes")),
+            published_notes(companions),
+            "{case}"
+        );
+    }
+}
+
 /// A link is added to the draft after its promotion's settle, so its copy
 /// in staging cannot be read whole: the retirement keeps it at its name.
 #[cfg(unix)]
@@ -1813,19 +2127,16 @@ fn a_draft_given_a_link_after_its_settle_is_kept_at_its_name() {
     assert_eq!(staging_entries(&f), Vec::<String>::new());
 }
 
-/// An empty folder takes the draft's name while the changed draft is in
-/// the store's staging. The folder is not replaced: the draft is kept beside
-/// it under a new name, whole and live for its lifetime.
+/// A writer changes the draft as its retirement moves it into the store's
+/// staging, and an empty folder takes the draft's name while it is there.
+/// The folder is not replaced: the draft is kept beside it under a new
+/// name, whole and live for its lifetime.
 #[test]
 fn a_changed_draft_whose_name_was_taken_meanwhile_is_kept_under_a_new_name() {
     let f = Fixture::new();
     let (id, settled) = settled_promotion(&f, true);
-    add_companion(&f.draft());
-    let changed = below(&f.draft());
     let draft = f.draft();
-    drafts::steps::at(drafts::steps::Step::Retired, move || {
-        std::fs::create_dir(draft)
-    });
+    let changed = change_as_it_retires(&f, move || std::fs::create_dir(draft));
 
     let retirement = f.ws().retire_promoted_draft(settled);
 
@@ -1844,50 +2155,98 @@ fn a_changed_draft_whose_name_was_taken_meanwhile_is_kept_under_a_new_name() {
     assert_eq!(below(&f.abs("notes")), published_notes(true));
 }
 
-/// The drafts folder refuses every entry while the changed draft is in the
-/// store's staging: the draft stays whole there, and the answer names it
-/// there, with the target published.
+/// A writer changes the draft as its retirement moves it into the store's
+/// staging, and the drafts folder then refuses every entry, so no move
+/// gives the draft a name there again. The draft is renamed inside staging
+/// to `untitled.kept`, or beside an earlier draft kept there under that
+/// name to `untitled.kept-1`, which leaves the earlier one as it was, and
+/// the answer names where it is, with the target published. An open's
+/// sweep removes a staging entry by the stamp in its name, so the kept
+/// draft, whose name has none, outlasts a sweep for which every stamped
+/// entry is past its age, with a modification time past the sweep's hour
+/// too, where its stamped name would not.
 #[cfg(unix)]
 #[test]
-fn a_changed_draft_no_move_can_place_stays_in_staging_and_the_answer_names_it() {
+fn a_raced_draft_no_move_can_place_is_kept_in_staging_under_a_name_no_sweep_removes() {
     if is_root() {
         return;
     }
-    let f = Fixture::new();
-    let (_, settled) = settled_promotion(&f, true);
-    add_companion(&f.draft());
-    let changed = below(&f.draft());
-    let drafts_dir = f.ws().drafts_dir().to_path_buf();
-    drafts::steps::at(drafts::steps::Step::Retired, move || {
-        set_mode(&drafts_dir, 0o555);
-        Ok(())
-    });
+    for (case, earlier, kept_as) in [
+        ("the first one kept", false, "untitled.kept"),
+        ("an earlier one kept there", true, "untitled.kept-1"),
+    ] {
+        let f = Fixture::new();
+        let (_, settled) = settled_promotion(&f, true);
+        let staging = staging_dir(&f);
+        let theirs = BTreeMap::from([("theirs.txt".to_string(), b"theirs".to_vec())]);
+        if earlier {
+            std::fs::create_dir_all(staging.join("untitled.kept")).unwrap();
+            std::fs::write(staging.join("untitled.kept/theirs.txt"), b"theirs").unwrap();
+        }
+        let drafts_dir = f.ws().drafts_dir().to_path_buf();
+        let changed = change_as_it_retires(&f, move || {
+            set_mode(&drafts_dir, 0o555);
+            Ok(())
+        });
 
-    let retirement = f.ws().retire_promoted_draft(settled);
+        let retirement = f.ws().retire_promoted_draft(settled);
 
-    set_mode(f.ws().drafts_dir(), 0o755);
-    let staged = staging_entries(&f);
-    assert_eq!(staged.len(), 1, "{staged:?}: {retirement:?}");
-    let at = f
-        .ws()
-        .drafts_dir()
-        .with_file_name("drafts-staging")
-        .join(&staged[0]);
-    let named = format!(
-        "saved to notes/report, but the draft changed before its retirement and stays at {}: ",
-        at.display()
-    );
-    assert!(
-        matches!(
-            &retirement,
-            Err(ChanError::DraftBroken { name, message })
-                if name == "untitled" && message.starts_with(&named)
-        ),
-        "{retirement:?}"
-    );
-    assert_eq!(below(&at), changed);
-    assert!(!f.draft().exists());
-    assert_eq!(below(&f.abs("notes")), published_notes(true));
+        set_mode(f.ws().drafts_dir(), 0o755);
+        let lead =
+            "saved to notes/report, but the draft changed before its retirement and stays at ";
+        let at = match &retirement {
+            Err(ChanError::DraftBroken { name, message }) if name == "untitled" => message
+                .strip_prefix(lead)
+                .and_then(|rest| rest.split_once(": "))
+                .map(|(at, _)| PathBuf::from(at)),
+            _ => None,
+        };
+        let Some(at) = at else {
+            panic!("{case}: {retirement:?}");
+        };
+        assert_eq!(at.parent(), Some(staging.as_path()), "{case}");
+        std::fs::File::open(&at)
+            .and_then(|dir| {
+                dir.set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+            })
+            .unwrap();
+        wait_for_the_next_second();
+        drafts::sweep_staging(&staging, Duration::ZERO);
+        assert_eq!(below(&at), changed, "{case}: swept");
+        assert_eq!(
+            at.file_name(),
+            Some(std::ffi::OsStr::new(kept_as)),
+            "{case}"
+        );
+        let mut entries = vec![kept_as.to_string()];
+        if earlier {
+            entries.insert(0, "untitled.kept".into());
+            assert_eq!(below(&staging.join("untitled.kept")), theirs, "{case}");
+        }
+        assert_eq!(staging_entries(&f), entries, "{case}");
+        assert!(!f.draft().exists(), "{case}");
+        assert_eq!(below(&f.abs("notes")), published_notes(true), "{case}");
+    }
+}
+
+/// Wait, a few seconds at most, until the clock's second is past the one
+/// it is in now, so that every staging entry stamped up to now is older
+/// than a sweep of no age.
+#[cfg(unix)]
+fn wait_for_the_next_second() {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    let second = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let now = second();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while second() <= now {
+        assert!(Instant::now() < deadline, "the clock stayed in one second");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The one-call promotion answers the report of the target it published
