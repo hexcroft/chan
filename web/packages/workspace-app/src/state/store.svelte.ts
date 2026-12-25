@@ -192,20 +192,19 @@ import { setNotifyHandler, setStatusReader } from "./notify.svelte";
 import { applyGraphColorPrefs } from "./graphPalette.svelte";
 import {
   allTerminalTabs,
+  answerOwnMove,
   applyFsWritable,
   applyTerminalRoster,
   bumpTabFocusPulse,
-  clearMovedTabMissing,
+  endOwnMove,
   findTeamWorkPendingLead,
   flagExternalChange,
   followPromotedDraft,
   hasWorkspaceDraftTab,
-  isAtOrUnder,
+  issueOwnMove,
   openFileTabs,
-  ownMoveIsOut,
   refreshTabFromDisk,
   type RefreshEnd,
-  rekeyTabsForRename,
   setTerminalBroadcastBySession,
   tabsForPath,
   type MovedOutTerminal,
@@ -1129,7 +1128,7 @@ export function watchSubscription(): WatchSubscription | null {
 
 /// Paths currently mid-rename. The watcher fires "Renamed" events
 /// while `api.move` is still awaiting, which races with our own
-/// `rekeyTabsForRename` call: `tabsForPath(oldPath)` still matches
+/// `answerOwnMove` call: `tabsForPath(oldPath)` still matches
 /// (tabs haven't been rekeyed yet), the resulting `refreshTabFromDisk`
 /// tries to load the now-gone old path and stamps a stale "io error:
 /// No such file" onto the tab. Adding both endpoints to this Set
@@ -7224,8 +7223,9 @@ async function performMove(
   // The server's session at the path the file leaves says `removed` once the
   // rename is done, before this request is answered: until the tabs have
   // followed the answer, or its failure is heard, that word marks none of
-  // them missing (`ownMoveIsOut`).
-  ownMoveIsOut([path], true);
+  // them missing. The tabs at or under the path now are the ones the move
+  // is about, and the only ones its answer moves (`issueOwnMove`).
+  const move = issueOwnMove([path]);
   try {
     const resp = await api.move(path, target);
     forgetLinkKinds();
@@ -7238,16 +7238,12 @@ async function performMove(
     } catch {
       // Read from `tree.error`, where refreshTree put it.
     }
-    rekeyTabsForRename(path, target);
     // A word that the file went, heard from the path it left while the
     // move was on its way (a watcher event that slipped past `movingPaths`,
-    // a read of that path), is not of the file the tab went with. A load's
-    // error is the tab's own and stays (`clearMovedTabMissing`).
-    //
-    // A moved folder took the tabs under it along (`rekeyTabsForRename`), and each is the same case as a tab of a moved file.
-    for (const t of openFileTabs()) {
-      if (isAtOrUnder(t.path, target)) clearMovedTabMissing(t.id);
-    }
+    // a read of that path), is not of the file the tab went with, and ends
+    // as the tab follows; a moved folder takes the tabs under it along, each
+    // the same case (`answerOwnMove`).
+    answerOwnMove(move, path, target);
     revealAndSelect(target, selection);
     // Nudge open tabs to re-check their underlying file. Server-side
     // self_writes dedupe suppresses the watcher echo for our own
@@ -7288,7 +7284,7 @@ async function performMove(
     if (ui.status === "Moving...") ui.status = null;
     movingPaths.delete(path);
     movingPaths.delete(target);
-    ownMoveIsOut([path], false);
+    endOwnMove(move);
   }
 }
 
@@ -7392,7 +7388,7 @@ async function performTransferInto(
     ? sources.filter((source) => parentDir(source) !== destDir)
     : [];
   for (const source of movingSources) movingPaths.add(source);
-  ownMoveIsOut(movingSources, true);
+  const move = issueOwnMove(movingSources);
   try {
     let resp: TransferResponse;
     try {
@@ -7415,13 +7411,7 @@ async function performTransferInto(
       // Read from `tree.error`, where refreshTree put it.
     }
     if (op === "move") {
-      for (const { from, to } of resp.moved) {
-        rekeyTabsForRename(from, to);
-        // A moved folder took the tabs under it along, as a single move's does.
-        for (const t of openFileTabs()) {
-          if (isAtOrUnder(t.path, to)) clearMovedTabMissing(t.id);
-        }
-      }
+      for (const { from, to } of resp.moved) answerOwnMove(move, from, to);
     }
     // What the server did that the caller did not ask for. `moved[].to` is the
     // final destination after collision suffixing, so a `to` that is not the
@@ -7461,7 +7451,7 @@ async function performTransferInto(
     return resp.moved.map((m) => m.to);
   } finally {
     for (const source of movingSources) movingPaths.delete(source);
-    ownMoveIsOut(movingSources, false);
+    endOwnMove(move);
   }
 }
 

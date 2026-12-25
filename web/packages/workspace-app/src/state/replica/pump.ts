@@ -141,7 +141,7 @@ export interface PumpHost {
   storeNow(): boolean;
   /// A GET of the file at the load's address as the probe issues, cancelled through `signal`: only a current 404 under an unchanged binding and address is `absent`. The pump aborts the signal at its deadline and whenever the probe's attempt ends.
   probeFile(signal: AbortSignal): Promise<ProbeResult>;
-  /// Whether a move this page asked for is taking the load's address away: an absence check asks nothing until that move ends, since the move's own rename leaves no file there.
+  /// Whether a move this page asked for, one that captured the load's tab as it was sent, is taking the load's address away: an absence check asks nothing until that move ends, since the move's own rename leaves no file there.
   leaving(): boolean;
   /// The guarded rekey that commits a follow at `to`. Where the load still stands at `from` (its tab of the same life, its load, hub and pump, at `from.path` with `from.renames` renames followed) and nothing holds it at `from.path` or `to`, it moves the load to `to` in this turn, the address `{to, from.renames + 1}` together with its tab's path, rename count, caret and missing mark, and answers "moved". "held" changes nothing: the hold's thaw dials the follow's probe again. "lost" changes nothing: the load no longer stands where the follow started.
   moveTo(from: PumpAddress, to: string): "moved" | "held" | "lost";

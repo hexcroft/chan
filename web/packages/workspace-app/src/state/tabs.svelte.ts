@@ -101,6 +101,7 @@ import {
   startReplicaSync,
   unconfirmedInherited,
   unconfirmedUnderAllocator,
+  type PumpBinding,
   type ReplicaRisk,
 } from "./tabDocs.svelte";
 import { beginLoadSlot, endLoadSlot, sweepAtInstall, type InstallSweep, type LoadSlot } from "./recoveryOffers.svelte";
@@ -119,7 +120,6 @@ import {
 } from "./replica/replica";
 import {
   clearCaretsUnder,
-  moveCaret,
   readCaret,
   recordCaret,
   rekeyCaret,
@@ -4110,7 +4110,7 @@ function fileBackUnderText(t: FileTab, path: string): void {
 /// marks nothing, and nothing of the tab is touched, neither its session nor
 /// a load that is reading the tab's own path.
 ///
-/// A read is of the file at the path as the load began. A rename the tab follows while it reads as loading ends the load or starts a newer one (`followRenameWhileLoading`). One it follows after it stopped reading as loading with the read still out (a word that its file is gone ends that state, and a load that began over input in progress never starts it) ends nothing where the tab holds a buffer of its own (one that holds none is read again where the file now is, `rekeyTabsForRename`), and a second one can bring the tab back to the path, where it is at the file that rename moved there. So a load whose tab has followed a rename since it began (`renamesFollowed`) ends once its read answers, whatever the answer: nothing is installed, marked missing, told to `verify` or said, the tab keeps its text, saved text, tokens, missing state, hub, pump and copy, and the load lets go of its turn at the path and its controller as any load that ends does. At that point it holds no allocator lease and no retained copy: both are taken later, on the way to the install.
+/// A read is of the file at the path as the load began. A rename the tab follows while it reads as loading ends the load or starts a newer one (`followRenameWhileLoading`). One it follows after it stopped reading as loading with the read still out (a word that its file is gone ends that state, and a load that began over input in progress never starts it) ends nothing where the tab holds a buffer of its own (one that holds none is read again where the file now is, `rekeyEntry`), and a second one can bring the tab back to the path, where it is at the file that rename moved there. So a load whose tab has followed a rename since it began (`renamesFollowed`) ends once its read answers, whatever the answer: nothing is installed, marked missing, told to `verify` or said, the tab keeps its text, saved text, tokens, missing state, hub, pump and copy, and the load lets go of its turn at the path and its controller as any load that ends does. At that point it holds no allocator lease and no retained copy: both are taken later, on the way to the install.
 ///
 /// `keepsReplaced` says the person was told the text this load replaces stays available as a recovery copy. The tab's own copy belongs to its lifetime, which removes it once the tab holds the file's text, so the install waits on a copy no lifetime owns (`retainCopy`), proved stored just before it. Where none can be proved the load installs nothing and the tab keeps its text ("kept").
 ///
@@ -4420,14 +4420,15 @@ async function loadTabContent(
       if (reopen) {
         t.error = null;
         notify(`Re-open of ${path} failed: not found. The tab keeps the text it had.`);
-      } else if (leavesByOwnMove(path)) {
+      } else if (cutByOwnMove(t, loadVersion)) {
         // The page's own move took the file from this path before the read
-        // reached the server: the file is where the move put it. Nothing is
-        // marked, and the tab is read there once the page has followed the
-        // move's answer (`rekeyTabsForRename`), or asked about here where
-        // the move ends without taking it (`ownMoveIsOut`).
+        // reached the server, and the move captured this load as it was
+        // sent: the file is where the move put it. Nothing is marked, and
+        // the tab is read there once the page has followed the move's answer
+        // (`rekeyEntry`), or taken up here once the move ends without taking
+        // it (`releaseEntries`). A load begun after the send is not one the
+        // move was about, and what it finds is the path's.
         t.error = null;
-        loadsCutByOwnMove.add(tabId);
         return "ended";
       } else if (verify !== null) {
         // A load that verifies began on a tab missing its file already, by its pump's word or the page's: that state stays as it was, with what it suggests. Only a save's word that the file is still loading ends with the read.
@@ -9577,7 +9578,7 @@ export type LiveSessionKind = {
   resolving?: (path: string, out: boolean) => void;
   /// A move this page asked for, which was taking `source` (a file, or a
   /// folder with what is under it) away, has ended: followed, refused or
-  /// failed (`ownMoveIsOut`). A kind whose session held the server's word
+  /// failed (`endOwnMove`). A kind whose session held the server's word
   /// that its file went while that move was on its way asks the server again
   /// where the session is still at a path under `source`.
   ownMoveEnded?: (source: string) => void;
@@ -13373,9 +13374,9 @@ export function cancelMissingFileCheck(tabId: string): void {
 }
 
 /// The paths, files and folders, that a move this page asked for is taking
-/// away, each with the number of such moves: from the request's send until
-/// the page has followed its answer (`rekeyTabsForRename`) or heard that it
-/// was refused or failed.
+/// away, each with the number of such moves: from the request's send
+/// (`issueOwnMove`) until its end (`endOwnMove`), once the page has followed
+/// its answer or heard that it was refused or failed.
 ///
 /// chan-server writes the sessions at a move's sources, renames, and then has
 /// each of those sessions let its file go and say `removed` on the path the
@@ -13397,36 +13398,159 @@ const ownMovesOut = new Map<string, number>();
 /// Counts the changes of `ownMovesOut`, for what shows whether a path is leaving (`pathLeavesByOwnMove`): it hears a move's start and its end alike.
 let ownMovesChanged = $state(0);
 
-/// The tabs whose load found no file at a path the page's own move was
-/// taking away, by id: the read reached the server after the move's rename.
-/// Each is read again at the path the move takes it to, or asked about at
-/// the path it is left at.
-const loadsCutByOwnMove = new Set<string>();
+/// An open tab at or under a source of a move this page asked for, as the move captured it in the turn its request was sent (`issueOwnMove`). The move acts on that tab only through its entry, and only while the tab still stands as captured (`entryTab`): a tab opened, reloaded or replaced under the same id after the send is not one the request was about, and nothing the move does reaches it.
+interface OwnMoveEntry {
+  /// The source of the request the tab is at or under: the answer's mapping of that source is the tab's.
+  readonly source: string;
+  readonly tabId: string;
+  readonly lifetime: string;
+  readonly path: string;
+  readonly renames: number;
+  /// The tab's load counter at the send (`tabLoadVersions`).
+  readonly loads: number | undefined;
+  /// Whether that load was still reading at the send: what it binds or installs is the tab's as captured.
+  readonly reading: boolean;
+  /// What held the tab's text: a pumped tab's pump binding and hub, none for a classic tab.
+  binding: PumpBinding | null;
+  hub: Mirror | undefined;
+  /// The request has ended without mapping the tab.
+  ended: boolean;
+}
 
-/// A move this page asked for of `sources` is on its way (`out`), or has
-/// ended: its answer followed, or its refusal or failure heard.
+/// A move this page asked for, from its send (`issueOwnMove`) to its end (`endOwnMove`).
+export interface OwnMove {
+  readonly sources: readonly string[];
+  /// The tabs the move captured at its send that no mapping of its answer has taken yet.
+  readonly entries: Set<OwnMoveEntry>;
+}
+
+/// The entries no mapping has taken and no release has ended, of the moves this page asked for that are out and of those that ended without mapping them. An ended move's entry waits here until no such move takes its path away (`releaseEntries`).
+const heldEntries = new Set<OwnMoveEntry>();
+
+/// The loads that found no file at a path a move this page asked for was taking away, each one such a move captured (`cutByOwnMove`), by tab id: the lifetime and the load counter of each. Each is read again at the path the move's answer takes its tab to (`rekeyEntry`), or taken up at the path it is left at once its entry is released (`releaseEntries`).
+const loadsCutByOwnMove = new Map<string, { lifetime: string; loads: number }>();
+
+/// The moves sent through `ownMoveIsOut`, which names a move by its sources alone, oldest first.
+const movesBySources: OwnMove[] = [];
+
+/// The send of a move this page asked for of `sources`, called in the turn its request goes out: from here its sources are leaving (`leavesByOwnMove`), and each open tab at or under one of them is captured as it stands now. Only those tabs follow the move's answer (`answerOwnMove`) or are asked about at its end (`endOwnMove`).
+export function issueOwnMove(sources: readonly string[]): OwnMove {
+  countOwnMove(sources, true);
+  const move: OwnMove = { sources: [...sources], entries: captureEntries(sources) };
+  for (const e of move.entries) heldEntries.add(e);
+  return move;
+}
+
+/// The answer of `move` maps its source `from` to `to`: each tab the move captured at or under `from` that still stands as captured moves to the same place under `to` (`rekeyEntry`), and a word that its file went, heard from the path it left while the move was out, ends in that turn (`clearMovedTabMissing`). No other tab moves or is cleared, one at `from` or `to` now included.
+export function answerOwnMove(move: OwnMove, from: string, to: string): void {
+  for (const e of [...move.entries]) {
+    if (e.source !== from) continue;
+    move.entries.delete(e);
+    heldEntries.delete(e);
+    if (rekeyEntry(e, mappedPath(e.path, from, to))) clearMovedTabMissing(e.tabId);
+  }
+}
+
+/// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`).
+export function endOwnMove(move: OwnMove): void {
+  countOwnMove(move.sources, false);
+  for (const source of move.sources) {
+    if (ownMovesOut.has(source)) continue;
+    for (const hook of ownMoveEndedHooks) hook(source);
+  }
+  for (const e of move.entries) e.ended = true;
+  move.entries.clear();
+  releaseEntries();
+}
+
+/// A move this page asked for of `sources` is sent (`out`), or has ended: the send and the end (`issueOwnMove`, `endOwnMove`) for a caller that names a move by its sources alone and maps none of them. An end ends the oldest move sent here with the same sources.
 export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
+  if (out) {
+    movesBySources.push(issueOwnMove(sources));
+    return;
+  }
+  const at = movesBySources.findIndex((m) => m.sources.length === sources.length && m.sources.every((s, i) => s === sources[i]));
+  endOwnMove(at < 0 ? { sources, entries: new Set() } : movesBySources.splice(at, 1)[0]!);
+}
+
+function countOwnMove(sources: readonly string[], out: boolean): void {
   for (const source of sources) {
     const n = (ownMovesOut.get(source) ?? 0) + (out ? 1 : -1);
     if (n > 0) ownMovesOut.set(source, n);
     else ownMovesOut.delete(source);
   }
   ownMovesChanged = untrack(() => ownMovesChanged) + 1;
-  if (out) return;
-  for (const source of sources) {
-    if (ownMovesOut.has(source)) continue;
-    for (const hook of ownMoveEndedHooks) hook(source);
-    // A tab a live session holds has that session to speak for its path. A pump checks its own file, and a pump that follows the file or has stopped takes no such word.
-    for (const node of Object.values(layout.nodes)) {
-      if (node.kind !== "leaf") continue;
-      for (const t of allPaneTabs(node)) {
-        if (t.kind !== "file" || !isAtOrUnder(t.path, source)) continue;
-        loadsCutByOwnMove.delete(t.id);
-        if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
-        else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
-      }
-    }
+}
+
+/// An entry for each open tab at or under one of `sources`, as the tab stands now, under the first source that holds it.
+function captureEntries(sources: readonly string[]): Set<OwnMoveEntry> {
+  const entries = new Set<OwnMoveEntry>();
+  for (const t of untrack(openFileTabs)) {
+    const source = sources.find((s) => isAtOrUnder(t.path, s));
+    if (source === undefined) continue;
+    entries.add({
+      source, tabId: t.id, lifetime: t.tabLifetimeId, path: t.path, renames: renamesFollowed(t.id),
+      loads: tabLoadVersions.get(t.id), reading: tabLoadControllers.has(t.id),
+      binding: pumpBindingOf(t), hub: untrack(() => hubFor(t.id)), ended: false,
+    });
   }
+  return entries;
+}
+
+/// Where a move of `from` to `to` puts `path`, at or under `from`.
+function mappedPath(path: string, from: string, to: string): string {
+  return path === from ? to : `${to}${path.slice(from.length)}`;
+}
+
+/// The tab `e` captured, where it still stands as captured: the tab of that id and life, at the same path with the same renames followed, under the same load, held by the same pump and hub or by none. The load that was reading at the send may have bound a pump and hub since (its binding's version is its counter) or installed classic text: what it left is the tab as captured from then on. Any other change (a load begun since, a replacement under the same id, a rename followed, another pump) leaves null, and the move does nothing for that tab.
+function entryTab(e: OwnMoveEntry): FileTab | null {
+  const t = liveFileTabById(e.tabId);
+  if (t === null || t.tabLifetimeId !== e.lifetime || t.path !== e.path || renamesFollowed(t.id) !== e.renames ||
+    tabLoadVersions.get(t.id) !== e.loads) return null;
+  const binding = pumpBindingOf(t);
+  const hub = untrack(() => hubFor(t.id));
+  if (binding === e.binding && hub === e.hub) return t;
+  if (!e.reading || (binding !== null && binding.version !== e.loads)) return null;
+  e.binding = binding;
+  e.hub = hub;
+  return t;
+}
+
+/// Releases each entry whose move has ended without mapping its tab, once no move this page asked for takes its path away (`leavesByOwnMove`), whether or not that move captured the tab: one sent before the tab opened takes the file away all the same. A tab that still stands as captured (`entryTab`) takes up what it put off while the path was leaving, once. A load the move cut short, on a tab that still holds no buffer of its own, is read again at the path the tab names, as a first open reads it: a file put back there is installed, and one not there reads as missing. The check of the file the other tabs take would find a file there and read nothing, leaving an empty editor. A tab that holds a buffer keeps it and has its file asked about: a pump checks its own, and a tab with no live session is asked about at the files route (`checkFileIsThere`), since a move with no answer may have taken its file.
+function releaseEntries(): void {
+  for (const e of [...heldEntries]) {
+    if (!e.ended || leavesByOwnMove(e.path)) continue;
+    heldEntries.delete(e);
+    const t = entryTab(e);
+    if (t === null) continue;
+    if (takeCut(e) && !holdsOwnBuffer(t)) {
+      t.fileMissing = null;
+      t.loading = true;
+      void loadTabContent(t.id, t.path);
+    } else if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
+    else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
+  }
+}
+
+/// Whether a move this page asked for that captured the tab of `tabId`, standing as captured (`entryTab`), still takes its path away: from the send until the answer maps the tab or the release of its entry, a word that its file is not at that path is the move's own. A tab opened, reloaded or replaced after the send is no such tab: what is said of its path is said of it.
+export function heldByOwnMove(tabId: string): boolean {
+  for (const e of heldEntries) if (e.tabId === tabId && entryTab(e) !== null) return true;
+  return false;
+}
+
+/// Whether load `loads` of `t`, which found no file, is one a move this page asked for captured at its send and still takes the path of away (`heldByOwnMove`). Such a load is recorded as cut short by the move, for the tab's entry to take up.
+function cutByOwnMove(t: FileTab, loads: number): boolean {
+  if (tabLoadVersions.get(t.id) !== loads || !heldByOwnMove(t.id)) return false;
+  loadsCutByOwnMove.set(t.id, { lifetime: t.tabLifetimeId, loads });
+  return true;
+}
+
+/// Takes the cut of the load `e` captured, once: true where a move cut that load short (`cutByOwnMove`).
+function takeCut(e: OwnMoveEntry): boolean {
+  const cut = loadsCutByOwnMove.get(e.tabId);
+  if (cut === undefined || cut.lifetime !== e.lifetime || cut.loads !== e.loads) return false;
+  loadsCutByOwnMove.delete(e.tabId);
+  return true;
 }
 
 /// Whether `path` is one a move this page asked for is taking away: a source
@@ -13466,7 +13590,7 @@ export function isAtOrUnder(path: string, root: string): boolean {
 /// attach it leads to. A refusal heard while a move of this page's takes the
 /// path away is the move's own (no file is left there, and the answer takes
 /// the tab to where it is), so nothing is asked then: the move's end asks
-/// about a tab it left at the path (`ownMoveIsOut`).
+/// about a tab it captured and left at the path (`releaseEntries`).
 export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
   if (leavesByOwnMove(path)) return;
   checkFileIsThere(tabId, path);
@@ -13505,7 +13629,7 @@ function checkFileIsThere(tabId: string, path: string): void {
   });
 }
 
-/// The renames each file tab has followed (`rekeyTabsForRename`), by id.
+/// The renames each file tab has followed (`rekeyEntry`, `followTabToPath`), by id.
 const renameCounts = new Map<string, number>();
 
 export function renamesFollowed(tabId: string): number {
@@ -13518,8 +13642,8 @@ export function renamesFollowed(tabId: string): number {
 /// tab that has followed a rename since is at another file, back at that
 /// path included, where the rename put the file it left. Nor does it while a
 /// move this page asked for is taking the path away, since that move's rename
-/// leaves no file there; the move's end asks again of a tab it leaves at the
-/// path (`ownMoveIsOut`).
+/// leaves no file there; the move's end asks again of a tab it captured and
+/// leaves at the path (`releaseEntries`).
 function noFileReadSaysGone(tabId: string, path: string, renames: number): boolean {
   if (renamesFollowed(tabId) !== renames || leavesByOwnMove(path)) return false;
   return findFileTabById(tabId)?.tab.path === path;
@@ -14205,65 +14329,56 @@ export function tabsForPath(path: string): { paneId: string; tabId: string }[] {
   return out;
 }
 
-/// Rewrite tab paths in place after a rename/move. Handles both
-/// the single-file rename (exact path match) and the directory
-/// rename (every tab whose path starts with `from/`). Editor state
-/// - buffer, cursor, dirty flag, savedMtime - is preserved so the
-/// rename feels like a relabel rather than a close+reopen. The
-/// server already moved the bytes atomically; mtime stays valid
-/// for the moved file, so the next save's CAS check still works.
+/// Rewrite tab paths in place after a rename/move: every open tab at `from`,
+/// or under the folder `from`, moves to the same place under `to`, each as
+/// a move this page asked for and answered in one turn moves the tabs it
+/// captured (`rekeyEntry`). Editor state - buffer, cursor, dirty flag,
+/// savedMtime - is preserved so the rename feels like a relabel rather than
+/// a close+reopen.
+export function rekeyTabsForRename(from: string, to: string): void {
+  for (const e of captureEntries([from])) rekeyEntry(e, mappedPath(e.path, from, to));
+}
+
+/// Moves the tab `e` captured to `to`, where it still stands as captured (`entryTab`); false, with nothing changed, where it does not. The server already moved the bytes atomically; mtime stays valid for the moved file, so the next save's CAS check still works.
 ///
-/// Tabs that were dirty stay dirty after the rename: the user's
-/// unsaved buffer follows the file. If the new path doesn't accept
-/// it (kind change, etc.) the next save surfaces the failure beside
-/// the editor. Create-only goes with the tab too: the renamed file
-/// is one the tab still holds no token for.
+/// A tab that was dirty stays dirty: the user's unsaved buffer follows the
+/// file. If the new path doesn't accept it (kind change, etc.) the next save
+/// surfaces the failure beside the editor. Create-only goes with the tab
+/// too: the renamed file is one the tab still holds no token for. The tab's
+/// one caret key goes with it (`rekeyCaret`), and no other: each file of a
+/// folder has its own tab's entry, and a caret no open tab follows stays.
 ///
 /// A load running on a renamed tab reads the path the file left, and
 /// its install would put that answer on a tab no longer on it, so the
 /// load ends here (`followRenameWhileLoading`).
-export function rekeyTabsForRename(from: string, to: string): void {
-  // Move the persisted caret(s) with the file/dir so a renamed file keeps its
-  // remembered caret and does not orphan a stale entry.
-  rekeyCaret(from, to);
-  const dirPrefix = `${from}/`;
-  const newDirPrefix = `${to}/`;
-  for (const node of Object.values(layout.nodes)) {
-    if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) {
-      if (t.kind !== "file") continue;
-      const before = t.path;
-      if (t.path === from) {
-        // What holds the tab live is keyed to the old path server-side: it is released at once and told the tab leaves its path, since text the server took and has not written stays with the object at that path, and the file that moved may never hold it.
-        releaseDocSessionForTab(t.id, true, true);
-        t.path = to;
-      } else if (t.path.startsWith(dirPrefix)) {
-        releaseDocSessionForTab(t.id, true, true);
-        t.path = newDirPrefix + t.path.slice(dirPrefix.length);
-      } else {
-        continue;
-      }
-      renameCounts.set(t.id, renamesFollowed(t.id) + 1);
-      // A drawing parse reason depends on the path's format; a failed write
-      // still names an unwritten buffer after a rename. The hold stays.
-      if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {
-        t.saveError = null;
-      }
-      // A load the move itself cut short, by renaming before its read
-      // arrived, is taken up where a load still reading is.
-      const cut = loadsCutByOwnMove.delete(t.id);
-      // So is a read still out for a tab with no buffer of its own, loading or not. A word that its file is gone stops such a tab reading as loading and ends no read, and the read of the path it left installs nothing once it answers (`loadTabContent`): left alone, the tab would show an empty editor for a file nothing read.
-      const unread = tabLoadControllers.has(t.id) && !holdsOwnBuffer(t);
-      if (t.loading || cut || unread) followRenameWhileLoading(t, before, cut);
-    }
+function rekeyEntry(e: OwnMoveEntry, to: string): boolean {
+  const t = entryTab(e);
+  if (t === null) return false;
+  const before = t.path;
+  rekeyCaret(before, to, untrack(openFileTabs).some((o) => o.id !== t.id && o.path === to));
+  // What holds the tab live is keyed to the old path server-side: it is released at once and told the tab leaves its path, since text the server took and has not written stays with the object at that path, and the file that moved may never hold it.
+  releaseDocSessionForTab(t.id, true, true);
+  t.path = to;
+  renameCounts.set(t.id, renamesFollowed(t.id) + 1);
+  // A drawing parse reason depends on the path's format; a failed write
+  // still names an unwritten buffer after a rename. The hold stays.
+  if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {
+    t.saveError = null;
   }
+  // A load the move itself cut short, by renaming before its read
+  // arrived, is taken up where a load still reading is.
+  const cut = takeCut(e);
+  // So is a read still out for a tab with no buffer of its own, loading or not. A word that its file is gone stops such a tab reading as loading and ends no read, and the read of the path it left installs nothing once it answers (`loadTabContent`): left alone, the tab would show an empty editor for a file nothing read.
+  const unread = tabLoadControllers.has(t.id) && !holdsOwnBuffer(t);
+  if (t.loading || cut || unread) followRenameWhileLoading(t, before, cut);
+  return true;
 }
 
 /// A pumped tab whose pump proved its file at `to` follows it there, in the turn its pump's address moves (the guarded rekey of the pump's follow): the tab's path, its rename count, its caret's one key and its missing mark, and nothing else. The tab keeps its hub, its views, its pump and its text, and no other tab moves, one under the same folder included: each document follows its own move. A missing mark from the path it left is cleared outright, unlike a rename's (`clearMovedTabMissing`): the pump proved the file where the tab now is. A tab of another life, or one no longer at `from`, is left as it is, and the answer is false. The caller has checked the rest of what the pump's address holds, the rename count with it.
 export function followTabToPath(tabId: string, lifetime: string, from: string, to: string): boolean {
   const t = liveFileTabById(tabId);
   if (t === null || t.tabLifetimeId !== lifetime || t.path !== from) return false;
-  moveCaret(from, to, openFileTabs().some((o) => o.id !== tabId && o.path === to));
+  rekeyCaret(from, to, openFileTabs().some((o) => o.id !== tabId && o.path === to));
   t.path = to;
   renameCounts.set(tabId, renamesFollowed(tabId) + 1);
   if (t.fileMissing) t.fileMissing = null;

@@ -54,7 +54,7 @@ const STORAGE_PROBE_KEY = "__chan_caret_index_probe__";
 /// The `prefix + root + ":"` namespace for the current workspace, or null when
 /// no workspace is mounted yet (boot / SSR / tests). Scoping to the live root
 /// keeps two workspaces with a same-relative-path file from sharing a caret
-/// and keeps the bulk-ops (clear-under / rekey) confined to this workspace.
+/// and keeps the bulk clear (`clearCaretsUnder`) confined to this workspace.
 function caretKeyPrefix(): string | null {
   const root = workspace.info?.root;
   if (!root) return null;
@@ -186,40 +186,8 @@ export function clearCaretsUnder(path: string): void {
   }
 }
 
-/// Move caret entries from `from` to `to` on a rename / move, including
-/// descendants for a directory move, so a renamed file keeps its caret and
-/// does not orphan a stale entry. Best-effort: a collision at the destination
-/// is overwritten by the moved value.
-export function rekeyCaret(from: string, to: string): void {
-  const prefix = caretKeyPrefix();
-  if (prefix === null || !isStorageAvailable(STORAGE_PROBE_KEY)) return;
-  const dirPrefix = `${from}/`;
-  const moves: Array<{ oldKey: string; newPath: string; raw: string }> = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    if (!key || !key.startsWith(prefix)) continue;
-    const p = key.slice(prefix.length);
-    let newPath: string | null = null;
-    if (p === from) newPath = to;
-    else if (p.startsWith(dirPrefix)) newPath = `${to}/${p.slice(dirPrefix.length)}`;
-    if (newPath === null) continue;
-    const raw = localStorage.getItem(key);
-    if (raw) moves.push({ oldKey: key, newPath, raw });
-  }
-  for (const { oldKey, newPath, raw } of moves) {
-    cancelPending(oldKey);
-    localStorage.removeItem(oldKey);
-    try {
-      const parsed = JSON.parse(raw) as CaretIndexEntry;
-      writeCaret(`${prefix}${newPath}`, newPath, parsed.from, parsed.to);
-    } catch {
-      // Drop a corrupt entry rather than carry it to the new key.
-    }
-  }
-}
-
-/// Moves the caret of the one file at `from` to `to`, for a tab that follows its file there. A write still debounced for `from` is cancelled, so its timer cannot bring `from`'s entry back, and its position, else the one stored for `from`, goes to `to`'s key, unless a write is pending there or `keepTo` says another open tab is at `to`, whose caret stays. Nothing under `from` moves: each file of a folder moves its own.
-export function moveCaret(from: string, to: string, keepTo: boolean): void {
+/// Moves the caret of the one file at `from` to `to`, for a tab that follows its file there. A write still debounced for `from` is cancelled, so its timer cannot bring `from`'s entry back, and its position, else the one stored for `from`, goes to `to`'s key, unless a write is pending there or `keepTo` says another open tab is at `to`, whose caret stays. Nothing under `from` moves: each file of a folder moves its own, and a caret no open tab follows stays where it is, since nothing can tell whether a file at its path now is the one it was kept for.
+export function rekeyCaret(from: string, to: string, keepTo = false): void {
   const fromKey = caretKey(from);
   const toKey = caretKey(to);
   if (fromKey === null || toKey === null || !isStorageAvailable(STORAGE_PROBE_KEY)) return;

@@ -56,7 +56,7 @@ import {
 import {
   followTabToPath,
   formatSaveErrorLine,
-  leavesByOwnMove,
+  heldByOwnMove,
   liveFileTabById,
   noteSavedStat,
   registerLiveSessionKind,
@@ -147,15 +147,16 @@ function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; c
     // A spent record is written only under the name it bounds.
     proveSpent: (id, upTo) => untrack(() => proveSpentHeld(lifetime, id, upTo)),
     storeNow: () => untrack(() => storeCopyNowForTab(binding.tabId).stored),
-    // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at the path of the address the probe went out under, with no rename followed past that address's count (the file may have gone and come back by two), and while no move of this page's is taking the path away, whose own rename leaves nothing there. Any other answer is no proof either way.
+    // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at the path of the address the probe went out under, with no rename followed past that address's count (the file may have gone and come back by two), and while no move of this page's that captured the tab as it stands is taking the path away (`heldByOwnMove`), whose own rename leaves nothing there. Any other answer is no proof either way.
     probeFile: async (signal: AbortSignal) => {
       const at = binding.address();
       const found = await api.probeFile(at.path, signal);
       if (found !== "absent") return found;
-      const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === at.renames && !leavesByOwnMove(at.path));
+      const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === at.renames && !heldByOwnMove(binding.tabId));
       return holds ? "absent" : "unknown";
     },
-    leaving: () => untrack(() => leavesByOwnMove(binding.address().path)),
+    // Only a move that captured the tab as it stands puts its check off: one opened or reloaded after the send is checked at once.
+    leaving: () => untrack(() => heldByOwnMove(binding.tabId)),
     // The one guarded rekey of a follow: the tab moves with the address in this turn, or nothing does.
     moveTo: (from, to) =>
       untrack(() => {
