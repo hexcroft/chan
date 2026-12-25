@@ -72,7 +72,14 @@ function isCaretKey(key: string): boolean {
   return key.startsWith(CARET_INDEX_PREFIX) || key.startsWith(CARET_DRAFT_PREFIX);
 }
 
-const pendingWrites = new Map<string, ReturnType<typeof setTimeout>>();
+/// A debounced write and the position it will write.
+interface PendingWrite {
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly from: number;
+  readonly to: number;
+}
+
+const pendingWrites = new Map<string, PendingWrite>();
 
 /// Amortized eviction. This store is far smaller than the origin quota, so a
 /// quota-exceeded write (which triggers a prune) is rarely how it hits its own
@@ -88,14 +95,12 @@ export function recordCaret(path: string, from: number, to: number): void {
   const key = caretKey(path);
   if (key === null || !isStorageAvailable(STORAGE_PROBE_KEY)) return;
   const existing = pendingWrites.get(key);
-  if (existing !== undefined) clearTimeout(existing);
-  pendingWrites.set(
-    key,
-    setTimeout(() => {
-      pendingWrites.delete(key);
-      writeCaret(key, path, from, to);
-    }, CARET_WRITE_DEBOUNCE_MS),
-  );
+  if (existing !== undefined) clearTimeout(existing.timer);
+  const timer = setTimeout(() => {
+    pendingWrites.delete(key);
+    writeCaret(key, path, from, to);
+  }, CARET_WRITE_DEBOUNCE_MS);
+  pendingWrites.set(key, { timer, from, to });
 }
 
 function writeCaret(
@@ -155,7 +160,7 @@ export function readCaret(path: string): { from: number; to: number } | null {
 function cancelPending(key: string): void {
   const t = pendingWrites.get(key);
   if (t !== undefined) {
-    clearTimeout(t);
+    clearTimeout(t.timer);
     pendingWrites.delete(key);
   }
 }
@@ -211,6 +216,19 @@ export function rekeyCaret(from: string, to: string): void {
       // Drop a corrupt entry rather than carry it to the new key.
     }
   }
+}
+
+/// Moves the caret of the one file at `from` to `to`, for a tab that follows its file there. A write still debounced for `from` is cancelled, so its timer cannot bring `from`'s entry back, and its position, else the one stored for `from`, goes to `to`'s key, unless a write is pending there or `keepTo` says another open tab is at `to`, whose caret stays. Nothing under `from` moves: each file of a folder moves its own.
+export function moveCaret(from: string, to: string, keepTo: boolean): void {
+  const fromKey = caretKey(from);
+  const toKey = caretKey(to);
+  if (fromKey === null || toKey === null || !isStorageAvailable(STORAGE_PROBE_KEY)) return;
+  const pending = pendingWrites.get(fromKey);
+  const pos = pending === undefined ? readCaret(from) : { from: pending.from, to: pending.to };
+  cancelPending(fromKey);
+  localStorage.removeItem(fromKey);
+  if (pos === null || keepTo || pendingWrites.has(toKey)) return;
+  writeCaret(toKey, to, pos.from, pos.to);
 }
 
 /// Eviction sweep over this store's prefix only (never touches the editor

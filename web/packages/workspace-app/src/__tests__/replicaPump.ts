@@ -186,6 +186,10 @@ export class FakeHost implements PumpHost {
   maxEditableBytes = 2097152;
   /// The address `address()` answers: where the load's file is.
   at: PumpAddress = { path: "n.md", renames: 0 };
+  /// What `moveTo` answers where the load still stands at the address it names: "moved" moves the address.
+  moveAnswer: "moved" | "held" | "lost" = "moved";
+  /// Each commit the pump asked for, in order: the address it named and the path it moves to.
+  readonly moves: { from: PumpAddress; to: string }[] = [];
   /// Each proof the pump asked for, in order, proved or not.
   readonly spent: { id: string; upTo: number }[] = [];
   /// The spent records storage holds, by id: the highest number each covers. A test plants one as another page left it.
@@ -274,6 +278,14 @@ export class FakeHost implements PumpHost {
 
   probeFile(signal: AbortSignal): Promise<ProbeResult> {
     return new Promise((resolve, reject) => this.probes.push({ signal, resolve, reject }));
+  }
+
+  /// As the registry's guarded rekey: the address moves to `to` with one more rename, only where it still is the one the follow started from.
+  moveTo(from: PumpAddress, to: string): "moved" | "held" | "lost" {
+    this.moves.push({ from, to });
+    if (!this.bound || from.path !== this.at.path || from.renames !== this.at.renames) return "lost";
+    if (this.moveAnswer === "moved") this.at = { path: to, renames: from.renames + 1 };
+    return this.moveAnswer;
   }
 
   changed(): void {

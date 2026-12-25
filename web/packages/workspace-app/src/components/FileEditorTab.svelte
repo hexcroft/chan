@@ -739,6 +739,8 @@
     "version-overflow": "The server cannot record more edits for this file.",
     crlf: "This file has Windows line endings, which live editing does not keep.",
   };
+  /// A stop because a move could not be verified, in place of the moved stop's words: nothing proves where the file went.
+  const UNVERIFIED_MOVE_TEXT = "The move could not be verified. Your edits are still in this tab. Save a copy or download them before reopening.";
 
   /// Why the tab asks which text to keep, by the engine's reason, in words of what differs. The choice itself is one sentence for every reason (`QUESTION_CHOICE`), matching the buttons.
   const QUESTION_TEXT: Record<AskWhy, string> = {
@@ -791,7 +793,10 @@
     const r = replicaReading;
     if (r === null) return null;
     const copyOffered: { copy?: true } = replicaCopyGrounds(r).length > 0 ? { copy: true } : {};
-    if (r.stop !== null) return { text: `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`, reload: true, copy: true, download: true };
+    if (r.stop !== null) {
+      const text = r.unverified === true ? UNVERIFIED_MOVE_TEXT : `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`;
+      return { text, reload: true, copy: true, download: true };
+    }
     if (r.missing) {
       // The pump has stopped and the text is kept, as for any file that went; what the tab says and offers waits for the move's end.
       if (leavingByOwnMove) return null;

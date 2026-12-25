@@ -4,7 +4,8 @@
 ///
 /// What it never does: send while the host is frozen or the replica blocks publication, attach or push under a name the page does not hold, push before every retired number is proved spent, hold two pushes in flight across both transports, number or renumber an edit itself, read an error's message, or write T whole.
 
-import { ANSWERED, evaluateAnswer } from "./evaluate";
+import { ANSWERED, evaluateAnswer, type AnswerOutcome } from "./evaluate";
+import { judgeAnswer, raiseEvidence, startFollow, takeHop, type Follow, type FollowAnswer, type FollowPhase, type MoveEvidence } from "./follow";
 import {
   beginAttach,
   blocksPublication,
@@ -44,8 +45,10 @@ import {
   isPushReplyFrame,
   isSyncResponse,
   isVersion,
+  readMovedFrame,
   type AttachQuery,
   type FlushFrame,
+  type MovedFrame,
   type PeerCursor,
   type PushFailedFrame,
   type PushFrame,
@@ -66,6 +69,8 @@ export const ATTACH_RETRY_MAX_MS = 30000;
 export const SYNC_TIMEOUT_MS = 8000;
 /// A file probe after a refused attach that has not answered by then is aborted and counts as unknown.
 export const PROBE_TIMEOUT_MS = 8000;
+/// A follow's socket that has not answered its attach by then is given up and dialed again in backoff: a clean follow owes the server nothing, so no silence clock runs for it.
+const FOLLOW_DEADLINE_MS = 8000;
 /// A socket batch fills to the target; one update alone may pass it, but stays strictly below 16 MiB.
 export const WS_TARGET = 8 * 1024 * 1024;
 export const WS_CEILING = 16 * 1024 * 1024 - 1;
@@ -116,8 +121,8 @@ export interface PumpHost {
   drainInput(): void;
   /// Whether the tab lifetime, load generation and path are still bound and the hub is not retired.
   alive(): boolean;
-  /// Whether the close barrier is raised: nothing may be sent.
-  frozen(): boolean;
+  /// Whether nothing may be sent: the close barrier is raised, or a resolution is out at the load's address or at `target`, the path a follow of the load dials now (null outside a follow).
+  frozen(target: string | null): boolean;
   /// A fresh allocator id, asked for only at the last number; null when none can be had now.
   freshClientId(): string | null;
   /// Whether the page holds `id`'s name: nothing attaches or pushes under an id it does not.
@@ -136,7 +141,9 @@ export interface PumpHost {
   storeNow(): boolean;
   /// A GET of the file at the load's address as the probe issues, cancelled through `signal`: only a current 404 under an unchanged binding and address is `absent`. The pump aborts the signal at its deadline and whenever the probe's attempt ends.
   probeFile(signal: AbortSignal): Promise<ProbeResult>;
-  /// The reading may have changed.
+  /// The guarded rekey that commits a follow at `to`. Where the load still stands at `from` (its tab of the same life, its load, hub and pump, at `from.path` with `from.renames` renames followed) and nothing holds it at `from.path` or `to`, it moves the load to `to` in this turn, the address `{to, from.renames + 1}` together with its tab's path, rename count, caret and missing mark, and answers "moved". "held" changes nothing: the hold's thaw dials the follow's probe again. "lost" changes nothing: the load no longer stands where the follow started.
+  moveTo(from: PumpAddress, to: string): "moved" | "held" | "lost";
+  /// The reading may have changed, or the path a follow dials did: holds at that path apply from now.
   changed(): void;
   /// The live socket's presence. Called inside the pump's turn, so a host records it and acts on it later. A sync exchange's carets are not passed on: no word of a caret that moves or goes follows its reply.
   presence?(p: Presence): void;
@@ -227,6 +234,15 @@ export interface PumpReading {
   readonly awaitingOwner: string | null;
   /// The first attach answer is still to be checked against the text the file must hold; the reading is not saved meanwhile.
   readonly verifying: boolean;
+  /// With `stop: "moved"`: the pump stopped because a move could not be verified (the server said so, or a follow found no proof of where the document went), not because the server said the file moved. The words of the stop differ; what it keeps does not.
+  readonly unverified?: boolean;
+}
+
+/// A follow of a moved document as readers outside the pump see it: its phase, the path it dials and the strongest word of the move it holds.
+export interface FollowReading {
+  readonly phase: FollowPhase;
+  readonly target: string;
+  readonly evidence: MoveEvidence;
 }
 
 /// `unsettled`: the exchange answered and flushed, but local work is still queued (a stale or skipped push, or an attach-only Save). `refused`: the sync route refused the request before acting on it.
@@ -266,6 +282,10 @@ export interface ReplicaPump {
   sendCursor(anchor: number, head: number): boolean;
   settledNow(): boolean;
   whenSettled(deadlineAt: number, signal: AbortSignal): Promise<SettleResult>;
+  /// The page's own move says this load's file may have moved: "provisional" for a durable item of its answer, "none" where the answer says nothing either way. A follow already running takes the stronger word and nothing else. Otherwise a follow starts at the old path, attach-only; a replica that names no epoch has no history to follow, and stops instead where the word is provisional, its text kept. A halted pump takes no word.
+  moveHint(evidence: "provisional" | "none"): void;
+  /// The follow this load is in, or null.
+  following(): FollowReading | null;
   /// Ends every attempt, exchange, probe and timer at once: nothing issued before it acts after it. Idempotent.
   freeze(): void;
   /// After a freeze, attaches afresh under a new generation. Idempotent.
@@ -285,8 +305,15 @@ interface Conn {
   readonly via: Via;
   readonly gen: number;
   phase: "hello" | "answer" | "live";
+  /// The path the attempt dialed and the query it sent.
+  readonly path: string;
+  readonly sent: AttachQuery;
   /// A socket's attach query, applied to the replica at its hello.
   readonly query?: AttachQuery;
+  /// The follow the attempt dials for, until its answer ends it. Such an attempt installs nothing at its hello: its answer is judged over the attach it would make, and installed with it only once accepted.
+  follow?: Follow;
+  /// The capabilities a follow attempt's hello proved, installed with its answer.
+  caps?: readonly string[];
 }
 
 interface Dial {
@@ -355,7 +382,7 @@ type Built = Step<PushOutcome> & { batch: PushFrame | null; blocking: UpdateId |
 type Next = "now" | "backoff" | "none";
 /// How an exchange ended: its reply read through, cut short by a frame, lost (timeout, network, 503 or a malformed body), refused by status, or replaced by a newer attempt.
 type Ending = "complete" | "dropped" | "unknown" | "refused" | "overtaken";
-type TimerName = "ws-retry" | "attach-retry" | "push-retry" | "proof-retry" | "proof-spacing" | "silence";
+type TimerName = "ws-retry" | "attach-retry" | "push-retry" | "proof-retry" | "proof-spacing" | "silence" | "deadline";
 
 function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
@@ -393,8 +420,10 @@ function peerCursor(f: Record<string, unknown> | PeerCursor): PeerCursor {
   return { id: f.id as number, w: f.w as string, anchor: f.anchor as number, head: f.head as number, version: f.version as number };
 }
 
-function isMovedFrame(f: Record<string, unknown>): boolean {
-  return f.path === undefined || typeof f.path === "string";
+/// L: the epoch the replica names, an open question's other side or else its base, as `beginAttach` names one; null where it names none.
+function epochOf(r: Replica): string | null {
+  if (r.question !== null) return r.question.theirs.epoch;
+  return r.base !== null && r.synced !== null ? r.base.epoch : null;
 }
 
 function saveRun(): SaveRun {
@@ -428,7 +457,7 @@ function sameReading(a: PumpReading, b: PumpReading): boolean {
     a.conflict === b.conflict && a.conflictDisk?.mtimeNs === b.conflictDisk?.mtimeNs && a.conflictDisk?.side === b.conflictDisk?.side &&
     a.stop === b.stop && a.missing === b.missing && a.unchecked === b.unchecked &&
     a.sizeBlocked === b.sizeBlocked && a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld &&
-    a.awaitingOwner === b.awaitingOwner && a.verifying === b.verifying;
+    a.awaitingOwner === b.awaitingOwner && a.verifying === b.verifying && a.unverified === b.unverified;
 }
 
 class Pump implements ReplicaPump {
@@ -496,6 +525,15 @@ class Pump implements ReplicaPump {
   #exchangeRefused: number | null = null;
   /// The run a refused request carried, through its push's last number. An exchange that carries no push says nothing of that body, so its answer lifts no such refusal and its own refusal replaces none; the refusal ends once none of that work is queued, or when a Save is answered whole.
   #refusedPush: { readonly client: string; readonly upTo: number } | null = null;
+
+  /// The follow of a moved document this load is in. While it runs every dial is attach-only at its current phase's path, and nothing is pushed or flushed.
+  #follow: Follow | null = null;
+  /// The backoff before the follow's next dial of its phase: the attach backoff, from its floor again at each confirmed hop.
+  #followDelay = ATTACH_RETRY_MIN_MS;
+  /// The path a follow dialed when the host last heard of it, so a hold there is applied once it changes.
+  #heardTarget: string | null = null;
+  /// The pump stopped because a move could not be verified.
+  #unverified = false;
 
   /// A Save not yet dispatched; later calls join it.
   #saveWaiting: SaveRun | null = null;
@@ -600,6 +638,28 @@ class Pump implements ReplicaPump {
     });
   }
 
+  moveHint(evidence: "provisional" | "none"): void {
+    this.#continue(null, () => {
+      if (this.#isHalted()) return;
+      if (this.#follow !== null) {
+        raiseEvidence(this.#follow, evidence);
+        return;
+      }
+      // With no epoch there is no history to follow: a provisional word stops the load as a move does, its text kept, and a word of nothing is no reason to stop.
+      if (epochOf(this.#host.replica()) === null) {
+        if (evidence === "provisional") this.#stopAs("moved");
+        return;
+      }
+      // The answer came after the move ended, so the lookup at the old path goes at once.
+      this.#beginFollow(evidence, null, false);
+    });
+  }
+
+  following(): FollowReading | null {
+    const f = this.#retired ? null : this.#follow;
+    return f === null ? null : { phase: f.phase, target: f.target, evidence: f.evidence };
+  }
+
   freeze(): void {
     this.#continue(null, () => {
       this.#frozen = true;
@@ -691,7 +751,8 @@ class Pump implements ReplicaPump {
       return;
     }
     if (this.#http !== null || this.#probe !== null) return;
-    if (this.#syncLed && this.#driveSync()) return;
+    // A follow carries nothing: its next dial is its phase's, attach-only.
+    if (this.#follow === null && this.#syncLed && this.#driveSync()) return;
     if (!this.#timers.has("ws-retry") && !this.#timers.has("attach-retry")) this.#dial();
   }
 
@@ -738,7 +799,10 @@ class Pump implements ReplicaPump {
     this.#clearSettledFailure();
     this.#syncSilence();
     const next = this.#read();
-    if (!sameReading(next, this.#last)) {
+    const target = this.#follow?.target ?? null;
+    const retargeted = target !== this.#heardTarget;
+    this.#heardTarget = target;
+    if (!sameReading(next, this.#last) || retargeted) {
       this.#last = next;
       this.#host.changed();
     }
@@ -1002,18 +1066,23 @@ class Pump implements ReplicaPump {
 
   // The socket.
 
-  /// The attach takes effect on the replica at the hello, when the server has registered the socket: one that fails before it leaves a proven attachment standing for the next exchange. Nothing is dialed under a name the page does not hold; the host's grant kicks the pump to dial.
+  /// The attach takes effect on the replica at the hello, when the server has registered the socket: one that fails before it leaves a proven attachment standing for the next exchange. Nothing is dialed under a name the page does not hold; the host's grant kicks the pump to dial. During a follow the socket dials the phase's path with the follow's query and has the follow's deadline to answer.
   #dial(): void {
     if (!this.#canSend() || !this.#owned(attachIdOf(this.#host.replica()))) return;
     this.#invalidate();
     this.#wsDue = false;
     const gen = ++this.#generation;
-    const query = beginAttach(this.#host.replica()).query;
-    const conn: Conn = { via: "ws", gen, phase: "hello", query };
-    const path = this.#host.address().path;
+    const follow = this.#follow;
+    let conn: Conn;
+    if (follow === null) {
+      const query = beginAttach(this.#host.replica()).query;
+      conn = { via: "ws", gen, phase: "hello", path: this.#host.address().path, sent: query, query };
+    } else {
+      conn = { via: "ws", gen, phase: "hello", path: follow.target, sent: this.#followAttach().query, follow };
+    }
     let socket: PumpSocket;
     try {
-      socket = this.#net.openSocket(query, path);
+      socket = this.#net.openSocket(conn.sent, conn.path);
     } catch {
       this.#invalidate();
       this.#exchange("fallback", null);
@@ -1022,6 +1091,7 @@ class Pump implements ReplicaPump {
     this.#ws = { socket, conn, at: this.#clock.now() };
     socket.onmessage = (text) => this.#continue(gen, () => this.#wsMessage(conn, text));
     socket.onclose = () => this.#continue(gen, () => this.#wsClosed(conn));
+    if (follow !== null) this.#arm("deadline", FOLLOW_DEADLINE_MS, gen, () => this.#redial("backoff"));
   }
 
   #wsMessage(conn: Conn, text: string): void {
@@ -1072,7 +1142,7 @@ class Pump implements ReplicaPump {
   }
 
   #handle(conn: Conn, f: unknown): boolean {
-    if (!isRecord(f) || typeof f.type !== "string") return this.#invalid(conn);
+    if (!isRecord(f) || typeof f.type !== "string") return this.#refuse(conn);
     // Every hello proves both caps, in any phase: a later one that lacks either stops the load as a first one would. A capability is never carried over from an earlier hello.
     if (f.type === "hello") {
       const caps = capsOf(f);
@@ -1080,21 +1150,184 @@ class Pump implements ReplicaPump {
         this.#stopAs("older-server");
         return true;
       }
-      return conn.phase === "hello" ? this.#hello(conn, caps) : this.#invalid(conn);
+      if (conn.phase !== "hello") return this.#refuse(conn);
+      return conn.follow === undefined ? this.#hello(conn, caps) : this.#followHello(conn, caps);
     }
-    if (conn.phase === "hello") return this.#invalid(conn);
+    if (conn.phase === "hello") return this.#refuse(conn);
+    if (f.type === "removed") {
+      this.#enterMissing();
+      return true;
+    }
+    if (conn.follow !== undefined) return this.#followAnswer(conn, conn.follow, f);
     switch (f.type) {
       case "moved":
-        if (!isMovedFrame(f)) return this.#invalid(conn);
-        this.#stopAs("moved");
-        return true;
-      case "removed":
-        this.#enterMissing();
-        return true;
+        return this.#moved(conn, f);
       case "error":
         return this.#error(conn, f);
     }
     return conn.phase === "answer" ? this.#answer(conn, f) : this.#live(conn, f);
+  }
+
+  /// A frame that is no answer the attempt can stand on: outside a follow its attempt ends in backoff; in a follow it is no proof of where the document went.
+  #refuse(conn: Conn): boolean {
+    if (conn.follow === undefined) return this.#invalid(conn);
+    this.#stopUnverified();
+    return true;
+  }
+
+  /// A move on an attempt outside a follow. Only two are words to follow: a `done:false` on a live attachment, for the path it dialed and the epoch the replica names now, and a `done:true` as the first answer to an attach, for the path it dialed and the epoch its query named (a redirect, which is confirmed). Any other `moved`, malformed, for another path or epoch or in another phase, is no move the page can follow: it stops the load as a move does, the text kept. So does a valid one for a replica that names no epoch, which has no history to follow.
+  #moved(conn: Conn, f: Record<string, unknown>): boolean {
+    const moved = readMovedFrame(f);
+    const epoch = epochOf(this.#host.replica());
+    if (moved !== null && moved.from === conn.path && epoch !== null) {
+      if (conn.phase === "live" && !moved.done && moved.epoch === epoch) {
+        this.#beginFollow("provisional", null, true);
+        return false;
+      }
+      if (conn.phase === "answer" && moved.done && moved.epoch === conn.sent.epoch) {
+        this.#beginFollow("done", moved, false);
+        return false;
+      }
+    }
+    this.#stopAs("moved");
+    return true;
+  }
+
+  // Following a moved document.
+
+  /// Starts a follow at the old path holding `evidence`, or, from a redirect, at the probe of its destination. The attempt, its timers and any probe end, and nothing of the replica changes: its text, base, queue, held input, question, numbering and sent bounds stay, typing goes on, and nothing is pushed or flushed until the follow ends. The first dial goes after the follow's backoff where the move may still be under way (`later`), else at once.
+  #beginFollow(evidence: MoveEvidence, hop: MovedFrame | null, later: boolean): void {
+    const follow = startFollow(this.#host.address(), evidence);
+    this.#follow = follow;
+    this.#followDelay = ATTACH_RETRY_MIN_MS;
+    this.#invalidate();
+    if (hop !== null && !takeHop(follow, hop)) {
+      this.#stopUnverified();
+      return;
+    }
+    if (later) this.#followRetry();
+  }
+
+  /// The follow's attach: the replica's own query, which asks for a snapshot once the follow's one retry is taken. Computed for each attempt and each answer, never installed until an answer is accepted.
+  #followAttach(): Step<"attaching"> & { query: AttachQuery } {
+    const attach = beginAttach(this.#host.replica());
+    return this.#follow?.snapshot === true ? { ...attach, query: { ...attach.query, snapshot: 1 } } : attach;
+  }
+
+  /// The current phase is dialed again after the follow's backoff.
+  #followRetry(): void {
+    if (!this.#canSend() || this.#timers.has("attach-retry")) return;
+    this.#arm("attach-retry", this.#followDelay, null, () => this.#dial());
+    this.#followDelay = Math.min(this.#followDelay * 2, ATTACH_RETRY_MAX_MS);
+  }
+
+  /// A follow attempt's hello changes nothing of the replica: it proves the caps, and that the replica still names the query the attempt sent.
+  #followHello(conn: Conn, caps: readonly string[]): boolean {
+    if (JSON.stringify(this.#followAttach().query) !== JSON.stringify(conn.sent)) {
+      this.#drop(conn, "now");
+      return false;
+    }
+    conn.caps = caps;
+    conn.phase = "answer";
+    return true;
+  }
+
+  /// The answer to a follow's attempt, judged (`judgeAnswer`) before anything of it is installed. A resume or snapshot is evaluated over the replica the attach and its hello would leave, computed now and installed only with an answer the follow accepts, so a rejection installs nothing.
+  #followAnswer(conn: Conn, follow: Follow, f: Record<string, unknown>): boolean {
+    let answer: FollowAnswer;
+    let attach: Step<string> | null = null;
+    let noted: Step<string> | null = null;
+    const expected = this.#host.verify();
+    if (f.type === "updates" || f.type === "snapshot") {
+      const a = this.#followAttach();
+      if (JSON.stringify(a.query) !== JSON.stringify(conn.sent)) {
+        this.#drop(conn, "now");
+        return false;
+      }
+      attach = a;
+      noted = noteHello(a.replica, conn.caps);
+      answer = { kind: "state", frame: f, evaluation: evaluateAnswer(noted.replica, f, expected) };
+    } else if (f.type === "moved" || f.type === "error") {
+      answer = { kind: f.type, frame: f };
+    } else {
+      answer = { kind: "other" };
+    }
+    const verdict = judgeAnswer(follow, { path: conn.path, query: conn.sent }, answer);
+    switch (verdict.kind) {
+      case "hop":
+        if (!takeHop(follow, verdict.moved)) {
+          this.#stopUnverified();
+          return true;
+        }
+        this.#followDelay = ATTACH_RETRY_MIN_MS;
+        // The drive at the end of this transition dials the new target.
+        this.#invalidate();
+        return false;
+      case "retry":
+        follow.snapshot = true;
+        this.#drop(conn, "now");
+        return false;
+      case "redial":
+        this.#drop(conn, "backoff");
+        return false;
+      case "absence":
+        this.#attachFailed();
+        return true;
+      case "unverified":
+        this.#stopUnverified();
+        return true;
+      case "engine":
+        this.#endFollow(conn);
+        this.#host.apply(attach!);
+        this.#host.apply(noted!);
+        return this.#answer(conn, f);
+      case "stop":
+        if (verdict.step === null) {
+          this.#stopAs("version-overflow");
+          return true;
+        }
+        this.#endFollow(conn);
+        this.#host.apply(attach!);
+        this.#host.apply(noted!);
+        return this.#install(conn, f, verdict.step, expected);
+      case "accept":
+        return this.#accept(conn, follow, f, attach!, noted!, verdict.step, expected);
+    }
+  }
+
+  /// A probe answer that proves the document at the attempt's path. At a destination the host moves the load there first (`moveTo`), and only then is the step installed, once, the one the answer was judged by; at the old path itself nothing moves. A hold defers the commit to the probe the thaw dials; a load that no longer stands where the follow started ends the follow with nothing installed. The install's listeners may close the tab or move it: the load is checked again after them.
+  #accept(conn: Conn, follow: Follow, f: Record<string, unknown>, attach: Step<string>, noted: Step<string>, step: Step<AnswerOutcome>, expected: string | null): boolean {
+    if (conn.path !== follow.from.path) {
+      const moved = this.#host.moveTo(follow.from, conn.path);
+      if (moved === "held") {
+        this.#invalidate();
+        return false;
+      }
+      if (moved === "lost") {
+        this.#endFollow(conn);
+        this.#invalidate();
+        return false;
+      }
+    }
+    this.#endFollow(conn);
+    this.#host.apply(attach);
+    this.#host.apply(noted);
+    const handled = this.#install(conn, f, step, expected);
+    if (!this.#host.alive()) this.retire();
+    return handled;
+  }
+
+  #endFollow(conn: Conn): void {
+    this.#follow = null;
+    conn.follow = undefined;
+    this.#disarm("deadline");
+  }
+
+  /// The stop of a move that could not be verified: the stop a move takes (T kept and stored, nothing sent again), named as unverified.
+  #stopUnverified(): void {
+    this.#unverified = true;
+    this.#follow = null;
+    this.#stopAs("moved");
   }
 
   #hello(conn: Conn, caps: readonly string[]): boolean {
@@ -1112,14 +1345,17 @@ class Pump implements ReplicaPump {
     return true;
   }
 
-  /// Installs the step the answer is judged to be (`evaluateAnswer`, against the text the host verifies, where it verifies one), whatever its outcome, and goes on as that outcome says. A snapshot the engine took is a reset settled, and its copy is stored before the attempt goes live.
+  /// Installs the step the answer is judged to be (`evaluateAnswer`, against the text the host verifies, where it verifies one), whatever its outcome, and goes on as that outcome says.
   #answer(conn: Conn, f: Record<string, unknown>): boolean {
-    const r = this.#host.replica();
     const expected = this.#host.verify();
-    const answer = evaluateAnswer(r, f, expected);
+    const answer = evaluateAnswer(this.#host.replica(), f, expected);
     if (answer.kind === "invalid") return this.#invalid(conn);
     if (answer.kind === "snapshot") return this.#forceSnapshot(conn);
-    const step = answer.step;
+    return this.#install(conn, f, answer.step, expected);
+  }
+
+  /// Installs `step`, the answer's, and goes on as its outcome says. A snapshot the engine took is a reset settled, and its copy is stored before the attempt goes live.
+  #install(conn: Conn, f: Record<string, unknown>, step: Step<AnswerOutcome>, expected: string | null): boolean {
     this.#host.apply(step);
     switch (step.outcome) {
       case "resync":
@@ -1332,6 +1568,10 @@ class Pump implements ReplicaPump {
       case "attach-failed":
         this.#attachFailed();
         return true;
+      case "move-unverified":
+        // The server could not verify a move of this file: nothing proves where it is, so live editing stops here, the text kept.
+        this.#stopUnverified();
+        return true;
       case "not-recorded":
         // The push task failed after the frame was read: whether its prefix landed is settled by echo or receipt on a reattach under the same client, not by a resend.
         this.#host.apply(noteError(this.#host.replica(), reason));
@@ -1427,6 +1667,10 @@ class Pump implements ReplicaPump {
 
   /// Arms the socket's retry in backoff, unless one is already on its way: exchanges in a row never push it further out.
   #scheduleWs(): void {
+    if (this.#follow !== null) {
+      this.#followRetry();
+      return;
+    }
     if (!this.#canSend() || this.#timers.has("ws-retry")) return;
     this.#armWsRetry(this.#clock.now() + this.#wsDelay);
     this.#wsDelay = Math.min(this.#wsDelay * 2, WS_RETRY_MAX_MS);
@@ -1449,6 +1693,8 @@ class Pump implements ReplicaPump {
   // The sync route.
 
   /// One finite attach over `POST /api/doc/sync`. It carries a push only from a proven attachment at head (a live socket's, or the one a whole exchange left), planned as the socket plans one, and selects and marks the prefix before `beginAttach` clears that attachment. A push in flight leaves its outcome open, so the exchange attaches only and settles it by echo or receipt; the push retry deadline holds back every push, an explicit Save's too, which then asks for its flush alone; and a refused request's push goes again only with an explicit Save, as on the socket. A carry that cannot go answers false and starts nothing. A socket retry armed before it stays armed.
+  ///
+  /// During a follow every exchange, a Save's included, is the follow's attempt at its phase's path: it carries no push and asks no flush, and it records the follow's query instead of installing it, so its answer is judged before anything of it goes in.
   #exchange(kind: "fallback" | "carry" | "save", save: SaveRun | null): boolean {
     if (!this.#canSend()) {
       save?.resolve(this.#haltVerdict() ?? "unavailable");
@@ -1459,10 +1705,12 @@ class Pump implements ReplicaPump {
       save?.resolve("blocked");
       return false;
     }
-    const fields = this.#net.syncFields(this.#host.address().path);
-    const flush = kind === "save";
+    const follow = this.#follow;
+    const path = follow?.target ?? this.#host.address().path;
+    const fields = this.#net.syncFields(path);
+    const flush = follow === null && kind === "save";
     let built: Built | null = null;
-    if (this.#slot === null && !this.#pushHeld() && (kind === "save" || this.#exchangeRefused === null)) {
+    if (follow === null && this.#slot === null && !this.#pushHeld() && (kind === "save" || this.#exchangeRefused === null)) {
       built = this.#build("http", () => this.#syncBounds(fields, flush));
     }
     // A repair in the build can move the allocator at the last number, and the attach then names the fresh id: its name is waited for as any attach's, before anything is marked sent.
@@ -1480,12 +1728,18 @@ class Pump implements ReplicaPump {
     this.#invalidate();
     if (retryAt !== null) this.#armWsRetry(retryAt);
     const gen = ++this.#generation;
-    const attach = beginAttach(this.#host.replica());
-    this.#host.apply(attach);
-    const body = syncBody(fields, attach.query, push, flush);
+    let conn: Conn;
+    if (follow === null) {
+      const attach = beginAttach(this.#host.replica());
+      this.#host.apply(attach);
+      conn = { via: "http", gen, phase: "hello", path, sent: attach.query };
+    } else {
+      conn = { via: "http", gen, phase: "hello", path, sent: this.#followAttach().query, follow };
+    }
+    const body = syncBody(fields, conn.sent, push, flush);
     const controller = new AbortController();
     const ex: Exchange = {
-      conn: { via: "http", gen, phase: "hello" },
+      conn,
       controller,
       timer: null,
       pushed: push !== null,
@@ -1581,10 +1835,10 @@ class Pump implements ReplicaPump {
     this.#syncLed = proven;
     if (ex.save !== null) ex.save.resolve(this.#verdict(ex, ending));
     if (this.#isHalted() || this.#saveWaiting !== null) return;
-    // After a Save, or with the socket's retry come due meanwhile, the socket comes back at once; otherwise in backoff.
+    // After a Save, or with the socket's retry come due meanwhile, the socket comes back at once; otherwise in backoff. A follow's phase keeps its own backoff whatever ended.
     const due = this.#wsDue;
     this.#wsDue = false;
-    const then = (ex.save !== null || due) && next !== "none" ? "now" : next;
+    const then = this.#follow === null && (ex.save !== null || due) && next !== "none" ? "now" : next;
     if (then === "now") this.#dial();
     else if (then === "backoff") this.#scheduleWs();
   }
@@ -1640,6 +1894,7 @@ class Pump implements ReplicaPump {
   /// Terminal for this load: both transports and every timer end, nothing is dialed or pushed again, and T is stored at once.
   #halt(): void {
     this.#halted = true;
+    this.#follow = null;
     // Nothing attaches again and no retirement is tried again, so no name is waited for.
     this.#awaiting = null;
     this.#retireAwaiting = null;
@@ -1656,6 +1911,7 @@ class Pump implements ReplicaPump {
     this.#generation += 1;
     this.#disarm("ws-retry");
     this.#disarm("attach-retry");
+    this.#disarm("deadline");
     const probe = this.#probe;
     if (probe !== null) {
       this.#probe = null;
@@ -1739,7 +1995,7 @@ class Pump implements ReplicaPump {
   }
 
   #isFrozen(): boolean {
-    return this.#frozen || this.#host.frozen();
+    return this.#frozen || this.#host.frozen(this.#follow?.target ?? null);
   }
 
   #saveOpen(): boolean {
@@ -1781,6 +2037,7 @@ class Pump implements ReplicaPump {
       numberingHeld: r.heldInput !== null,
       awaitingOwner: awaiting,
       verifying: this.#host.verify() !== null,
+      unverified: this.#unverified,
     };
   }
 }

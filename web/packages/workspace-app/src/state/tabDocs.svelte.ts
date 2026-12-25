@@ -50,7 +50,7 @@ export interface PumpBinding {
   readonly tabId: string;
   readonly tabLifetimeId: string;
   readonly version: number;
-  /// The path the load read and the renames its tab had followed when the pump was bound. The binding, its pump and the sync module read it here at each use, never from a copy kept past one dial, probe or check.
+  /// Where the load's file is: the path the load read and the renames its tab had followed when the pump was bound, until a follow of the file moves it (`publishPumpAddress`). The binding, its pump and the sync module read it here at each use, never from a copy kept past one dial, probe or check.
   address(): PumpAddress;
   readonly verify?: string;
   readonly conflictDisk: ConflictDiskSide | null;
@@ -150,6 +150,10 @@ interface Bound {
   lost: boolean;
   /// The load started the pump (`startReplicaSync`): until then it dials nothing.
   started: boolean;
+  /// What `binding.address()` answers, held apart from the binding so the pump can read it while it is made.
+  readonly where: { address: PumpAddress };
+  /// The renames the tab has followed now, as the sync module that made the address counts them.
+  readonly renames: () => number;
 }
 
 let deps: TabDocsDeps | null = null;
@@ -518,20 +522,31 @@ function boundTo(id: string, hub: Mirror): Bound | undefined {
 /// Binds a new pump to the load that just installed `hub` for `tab`, starting it in the disk conflict `conflictDisk` names where it names one, and checking its first attach answer against `verify` where the load was reserved to verify a text.
 function bindPump(tab: FileTab, hub: Mirror, version: number, conflictDisk: ConflictDiskSide | null, verify?: string): void {
   if (sync === null) return;
-  const address: PumpAddress = { path: tab.path, renames: sync.renames(tab.id) };
-  const binding: PumpBinding = { tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, address: () => address, conflictDisk, ...(verify === undefined ? {} : { verify }) };
+  const made = sync;
+  const where = { address: { path: tab.path, renames: made.renames(tab.id) } };
+  const binding: PumpBinding = { tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, address: () => where.address, conflictDisk, ...(verify === undefined ? {} : { verify }) };
   const b: Bound = {
     binding,
     hub,
-    pump: sync.create(binding, hub, {
+    pump: made.create(binding, hub, {
       alive: () => stillBound(b),
       changed: () => readingMoved(tab.id),
     }),
     lost: false,
     started: false,
+    where,
+    renames: () => made.renames(tab.id),
   };
   bound.set(tab.id, b);
   entryOf(tab.id).readingMoved();
+}
+
+/// Moves the address of the load `binding` names to `to`, in the turn its tab moves there with it: a follow of the load's file proved it at `to`, so the tab's new path and rename count are the binding's, and the pump, the hub and every view stay. False, changing nothing, where `binding` is no longer its tab's bound load.
+export function publishPumpAddress(binding: PumpBinding, to: PumpAddress): boolean {
+  const b = bound.get(binding.tabId);
+  if (b === undefined || b.binding !== binding) return false;
+  b.where.address = to;
+  return true;
 }
 
 /// Retires the pump bound to `id`, if any: its generation ends and its transports close. The hub stays.
@@ -543,7 +558,7 @@ function unbind(id: string): void {
   entries.get(id)?.readingMoved();
 }
 
-/// Whether `b`'s binding still stands: it is still the tab's pump over the tab's hub, and the tab the layout holds for its id is of the same lifetime and at its address's path. A tab that left the path keeps its hub, whose pump is then done for good: the hub stays pumped and reads as stopped until a load installs again. The pump asks this before every continuation.
+/// Whether `b`'s binding still stands: it is still the tab's pump over the tab's hub, and the tab the layout holds for its id is of the same lifetime, at its address's path and with its address's renames followed. A tab that left the address, by a rename the address did not take, keeps its hub, whose pump is then done for good: the hub stays pumped and reads as stopped until a load installs again. A rename away and back leaves the path as it was and the file the second rename moved there, so the count tells it. The pump asks this before every continuation.
 function stillBound(b: Bound): boolean {
   if (bound.get(b.binding.tabId) !== b || entries.get(b.binding.tabId)?.peek() !== b.hub || b.hub.retired) return false;
   if (!leftBinding(b)) return true;
@@ -557,7 +572,9 @@ function stillBound(b: Bound): boolean {
 
 function leftBinding(b: Bound): boolean {
   const tab = untrack(() => deps?.liveTab(b.binding.tabId));
-  return tab === undefined || tab.tabLifetimeId !== b.binding.tabLifetimeId || tab.path !== b.binding.address().path;
+  if (tab === undefined || tab.tabLifetimeId !== b.binding.tabLifetimeId) return true;
+  const at = b.binding.address();
+  return tab.path !== at.path || b.renames() !== at.renames;
 }
 
 function boundSettled(b: Bound): boolean {

@@ -48,11 +48,13 @@ import {
   boundPumps,
   configureReplicaSync,
   hubFor,
+  publishPumpAddress,
   pumpFor,
   replicaReadingOf,
   type PumpBinding,
 } from "./tabDocs.svelte";
 import {
+  followTabToPath,
   formatSaveErrorLine,
   leavesByOwnMove,
   liveFileTabById,
@@ -129,8 +131,8 @@ function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; c
     drainInput: () => hub.drainInput(),
     // The pump's turns run from sockets, timers and calls; none of them follows the layout or the barrier it reads here.
     alive: () => untrack(() => hooks.alive()),
-    // Between a pump's making and its first hold (`followHolds`) this alone keeps it from sending.
-    frozen: () => held(binding),
+    // Between a pump's making and its first hold (`followHolds`) this alone keeps it from sending, and so it does at a path a follow dials before its hold there is taken.
+    frozen: (target) => held(binding, target),
     // Every id the load numbers, attaches or pushes under is a name its lifetime holds: the allocator it leased, a fresh one the registry leases at the last number, or a name taken one at a time for the wait.
     freshClientId: () => untrack(() => freshAllocator(lifetime)),
     owns: (id) => untrack(() => ownsName(lifetime, id)),
@@ -152,7 +154,21 @@ function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; c
       const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === at.renames && !leavesByOwnMove(at.path));
       return holds ? "absent" : "unknown";
     },
-    changed: hooks.changed,
+    // The one guarded rekey of a follow: the tab moves with the address in this turn, or nothing does.
+    moveTo: (from, to) =>
+      untrack(() => {
+        const at = binding.address();
+        if (!hooks.alive() || at.path !== from.path || at.renames !== from.renames) return "lost";
+        if (held(binding, to)) return "held";
+        if (!followTabToPath(binding.tabId, lifetime, from.path, to)) return "lost";
+        publishPumpAddress(binding, { path: to, renames: from.renames + 1 });
+        return "moved";
+      }),
+    // A follow that moved on to another path takes up the holds there.
+    changed: () => {
+      hooks.changed();
+      followHolds();
+    },
     presence: (p) => presenceOf(hub, binding.tabId).hear(p),
     // The file the server wrote or read is the one at the load's address, whatever tab shows it: the tree's entry takes its time and size.
     diskStat: (mtimeNs, size) => noteSavedStat(binding.address().path, mtimeNs, size),
@@ -169,15 +185,16 @@ const resolutionsOut = new Map<string, number>();
 /// The pumps frozen here, until a thaw or a retirement here.
 const frozenPumps = new WeakSet<ReplicaPump>();
 
-/// Whether something holds the pump of `binding`: the barrier of a close over its tab's life, or a resolution out at its address's path.
-function held(binding: PumpBinding): boolean {
-  return untrack(() => isLifetimeFrozen(binding.tabLifetimeId)) || resolutionsOut.has(binding.address().path);
+/// Whether something holds the pump of `binding`: the barrier of a close over its tab's life, or a resolution out at its address's path or at `target`, the path its follow dials (null outside a follow), where the file the follow commits to may be answered for.
+function held(binding: PumpBinding, target: string | null): boolean {
+  if (untrack(() => isLifetimeFrozen(binding.tabLifetimeId)) || resolutionsOut.has(binding.address().path)) return true;
+  return target !== null && resolutionsOut.has(target);
 }
 
-/// Every bound pump follows its holds. The first hold freezes it in the call that took it, so nothing it had issued (a socket, an exchange, a probe, a timer) can apply anything after the close captured the tab or the resolution went out. When the last hold ends it thaws, attaching again under a new generation for the server's word; a pump whose binding no longer stands (a close that removed the tab, a rename that took it off the path) retires instead, since nothing it holds is to be sent from there, and the registry reads it stopped.
+/// Every bound pump follows its holds. The first hold freezes it in the call that took it, so nothing it had issued (a socket, an exchange, a probe, a timer) can apply anything after the close captured the tab or the resolution went out. When the last hold ends it thaws, attaching again under a new generation for the server's word, a follow's at its current phase; a pump whose binding no longer stands (a close that removed the tab, a rename that took it off the path) retires instead, since nothing it holds is to be sent from there, and the registry reads it stopped.
 function followHolds(): void {
   for (const { binding, pump } of boundPumps()) {
-    const hold = held(binding);
+    const hold = held(binding, pump.following()?.target ?? null);
     if (hold === frozenPumps.has(pump)) continue;
     if (hold) {
       frozenPumps.add(pump);
@@ -478,6 +495,9 @@ const STOP_WORDS: Record<StopReason, string> = {
   "version-overflow": "the server cannot record more edits for this file",
 };
 
+/// A stop whose move could not be verified: nothing proves where the file went, so the text is only the tab's.
+const UNVERIFIED_STOP = "live editing stopped: the move could not be verified";
+
 type HeldResult = Exclude<SaveResult, "saved" | "unproved-concurrent-activity">;
 
 function isHeld(result: SaveResult): result is HeldResult {
@@ -502,7 +522,7 @@ function heldReason(result: HeldResult, reading: PumpReading | null): string {
     case "blocked":
       return "a choice, a reset or the size limit holds the edits";
     case "stopped":
-      return `live editing stopped: ${STOP_WORDS[reading?.stop ?? "moved"]}`;
+      return reading?.unverified === true ? UNVERIFIED_STOP : `live editing stopped: ${STOP_WORDS[reading?.stop ?? "moved"]}`;
     case "missing":
       return "the file is gone";
   }
@@ -598,7 +618,7 @@ configureReplicaSync({
     made = pump;
     served.set(pump, { binding, bound: hooks.alive });
     // The registry binds the pump once this returns. One made while a hold is on is frozen as soon as it is bound; until then its host's `frozen` holds it.
-    if (held(binding)) queueMicrotask(followHolds);
+    if (held(binding, null)) queueMicrotask(followHolds);
     return pump;
   },
   storeNow: (tabId) => untrack(() => storeCopyNowForTab(tabId).stored),

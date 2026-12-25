@@ -119,6 +119,7 @@ import {
 } from "./replica/replica";
 import {
   clearCaretsUnder,
+  moveCaret,
   readCaret,
   recordCaret,
   rekeyCaret,
@@ -14233,6 +14234,17 @@ export function rekeyTabsForRename(from: string, to: string): void {
       if (t.loading || cut || unread) followRenameWhileLoading(t, before, cut);
     }
   }
+}
+
+/// A pumped tab whose pump proved its file at `to` follows it there, in the turn its pump's address moves (the guarded rekey of the pump's follow): the tab's path, its rename count, its caret's one key and its missing mark, and nothing else. The tab keeps its hub, its views, its pump and its text, and no other tab moves, one under the same folder included: each document follows its own move. A missing mark from the path it left is cleared outright, unlike a rename's (`clearMovedTabMissing`): the pump proved the file where the tab now is. A tab of another life, or one no longer at `from`, is left as it is, and the answer is false. The caller has checked the rest of what the pump's address holds, the rename count with it.
+export function followTabToPath(tabId: string, lifetime: string, from: string, to: string): boolean {
+  const t = liveFileTabById(tabId);
+  if (t === null || t.tabLifetimeId !== lifetime || t.path !== from) return false;
+  moveCaret(from, to, openFileTabs().some((o) => o.id !== tabId && o.path === to));
+  t.path = to;
+  renameCounts.set(tabId, renamesFollowed(tabId) + 1);
+  if (t.fileMissing) t.fileMissing = null;
+  return true;
 }
 
 /// End the load of a tab a rename moved from `before`: its read is of the
