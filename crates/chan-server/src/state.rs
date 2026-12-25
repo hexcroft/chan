@@ -101,10 +101,11 @@ pub struct AppState {
     /// keep the sessions and the disk in step. Same reset semantics as
     /// `doc_sessions`.
     pub scene_sessions: Arc<crate::scene_sessions::SceneRegistry>,
-    /// The folders streamed disk-path writes must make, provisional from
-    /// before each write's stage job starts until the write has ended, its
-    /// take-back of them included ([`ProvisionalFolders`]): what a caller
-    /// asks before it acts on a folder such a write may still remove.
+    /// The folders streamed disk-path writes must make and those a move's
+    /// destination lacked, provisional until the write or the move has
+    /// ended, its take-back of them included ([`ProvisionalFolders`]): what
+    /// a caller asks before it acts on a folder one of them may still
+    /// remove.
     pub(crate) provisional_folders: Arc<ProvisionalFolders>,
     /// Process-wide shutdown signal. Fires once SIGINT/SIGTERM or
     /// the idle-timeout watcher trip. Long-lived handlers (e.g.
