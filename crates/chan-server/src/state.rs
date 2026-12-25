@@ -101,6 +101,11 @@ pub struct AppState {
     /// keep the sessions and the disk in step. Same reset semantics as
     /// `doc_sessions`.
     pub scene_sessions: Arc<crate::scene_sessions::SceneRegistry>,
+    /// The folders streamed disk-path writes must make, provisional from
+    /// before each write's stage job starts until the write has ended, its
+    /// take-back of them included ([`ProvisionalFolders`]): what a caller
+    /// asks before it acts on a folder such a write may still remove.
+    pub(crate) provisional_folders: Arc<ProvisionalFolders>,
     /// Process-wide shutdown signal. Fires once SIGINT/SIGTERM or
     /// the idle-timeout watcher trip. Long-lived handlers (e.g.
     /// `/ws`) observe this to close their sockets promptly so axum's
@@ -305,6 +310,110 @@ pub(crate) struct MutationPaths {
 /// A mutation's paths in their fenced state ([`MutationPaths::into_fenced`]):
 /// the claim and the sealed keys, with no lease.
 pub(crate) type FencedPaths = crate::path_gate::Fenced<crate::doc_sessions::Claim>;
+
+/// The folders a streamed disk-path write must make, registered as
+/// provisional from before its stage job starts until the write has ended,
+/// its take-back of them included: for each folder, how many live holds
+/// ([`ProvisionalHold`]) name it, and a count of the holds of a folder or
+/// more that were let go. While a hold names a folder, the write that holds
+/// it may still remove that folder, if it ends with its file not holding its
+/// body.
+///
+/// A caller that must not build on such a folder takes a mark
+/// ([`Self::mark`]) before its look at its folders, under its lease, and asks
+/// [`Self::settled_since`] after it, with the folders it found: true means no
+/// hold names any of them and none was let go between the two, so none of
+/// them was provisional at any time in between.
+///
+/// An entry is a folder's workspace-relative path exactly as
+/// [`chan_workspace::MissingFolders::missing`] holds it, which is the
+/// spelling the gate's keys and `session_path` use
+/// (`chan_workspace::fs_ops::rel_path_text`): `/` between components, no
+/// leading or trailing slash, no empty or `.` component. The root is never an
+/// entry. A caller of [`Self::settled_since`] spells its folders so.
+///
+/// The lock is a `std` one, held across no await and no file operation; a
+/// poisoned one is recovered, as the sessions' state locks are.
+#[derive(Default)]
+pub(crate) struct ProvisionalFolders(Mutex<(HashMap<String, usize>, u64)>);
+
+impl ProvisionalFolders {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (HashMap<String, usize>, u64)> {
+        // A poisoned lock is recovered: nothing done under the guard panics,
+        // so no change of the counts is left half made.
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Register `folders` as provisional until the returned hold drops: each
+    /// is counted up once. A hold of no folder registers nothing, and its
+    /// drop counts no release.
+    pub(crate) fn hold(self: &Arc<Self>, folders: &[String]) -> ProvisionalHold {
+        if !folders.is_empty() {
+            let mut held = self.lock();
+            for folder in folders {
+                *held.0.entry(folder.clone()).or_default() += 1;
+            }
+        }
+        ProvisionalHold {
+            registry: Arc::clone(self),
+            folders: folders.to_vec(),
+        }
+    }
+
+    /// How many holds of a folder or more were let go so far: the mark a
+    /// caller takes before its look, for [`Self::settled_since`].
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "a batch writer takes it before its look at its folders"
+        )
+    )]
+    pub(crate) fn mark(&self) -> u64 {
+        self.lock().1
+    }
+
+    /// Whether no hold was let go since `mark` and none names any of
+    /// `folders`, spelled as entries are. An empty list answers by the mark
+    /// alone: true while no hold was let go since it.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "a batch writer asks it after its look at its folders"
+        )
+    )]
+    pub(crate) fn settled_since(&self, mark: u64, folders: &[String]) -> bool {
+        let held = self.lock();
+        held.1 == mark && folders.iter().all(|folder| !held.0.contains_key(folder))
+    }
+}
+
+/// A streamed write's registration of the folders it makes as provisional
+/// ([`ProvisionalFolders::hold`]): its drop counts each folder down, removes
+/// an entry that reaches zero, and counts one release.
+pub(crate) struct ProvisionalHold {
+    registry: Arc<ProvisionalFolders>,
+    folders: Vec<String>,
+}
+
+impl Drop for ProvisionalHold {
+    fn drop(&mut self) {
+        if self.folders.is_empty() {
+            return;
+        }
+        let mut held = self.registry.lock();
+        for folder in &self.folders {
+            if let Some(count) = held.0.get_mut(folder) {
+                *count -= 1;
+                if *count == 0 {
+                    held.0.remove(folder);
+                }
+            }
+        }
+        held.1 += 1;
+    }
+}
 
 impl MutationPaths {
     /// The mutation turned into its fenced state
@@ -651,6 +760,7 @@ pub(crate) mod test_support {
             scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::with_gate(Arc::clone(
                 &gate,
             ))),
+            provisional_folders: Arc::default(),
             gate,
             shutdown_rx,
             scope_registry: Arc::new(crate::bus::ScopeRegistry::new()),
@@ -833,6 +943,91 @@ pub(crate) mod test_support {
         assert!(
             shutdown.has_changed().is_err(),
             "the shutdown receiver sees the channel close with the last owner"
+        );
+    }
+
+    /// The provisional folders: a folder is settled for a mark only while no
+    /// hold names it and no hold of a folder was let go since the mark. A
+    /// hold of `t` and `t/tasks` leaves `t/tasks` unsettled and `u` settled; a
+    /// second hold of `t/tasks`, taken and let go, leaves it unsettled for a
+    /// mark taken after that, by the first hold; once the first is let go too,
+    /// it is unsettled for a mark taken before that release and settled for
+    /// one taken after; and a hold of no folder, taken and let go, moves no
+    /// mark.
+    #[test]
+    fn a_provisional_folder_is_settled_only_with_no_hold_and_no_release_since_a_mark() {
+        let folders = Arc::new(super::ProvisionalFolders::default());
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mark = folders.mark();
+        let first = folders.hold(&names(&["t", "t/tasks"]));
+        let first_held = (
+            folders.settled_since(mark, &names(&["t/tasks"])),
+            folders.settled_since(mark, &names(&["u"])),
+        );
+        let second = folders.hold(&names(&["t/tasks"]));
+        drop(second);
+        let after_second = folders.mark();
+        let second_let_go = folders.settled_since(after_second, &names(&["t/tasks"]));
+        drop(first);
+        let after_first = folders.mark();
+        let first_let_go = (
+            folders.settled_since(after_second, &names(&["t/tasks"])),
+            folders.settled_since(after_first, &names(&["t/tasks"])),
+        );
+        drop(folders.hold(&[]));
+        let none_let_go = (
+            folders.mark() == after_first,
+            folders.settled_since(after_first, &names(&["t", "t/tasks"])),
+        );
+        assert_eq!(
+            (first_held, second_let_go, first_let_go, none_let_go),
+            ((false, true), false, (false, true), (true, true)),
+            "((the first held: t/tasks settled, u settled), the second let go: t/tasks settled \
+             for a mark after it, (the first let go: t/tasks settled for a mark before it, for \
+             one after it), (a hold of no folder let go: the mark unmoved, t and t/tasks still \
+             settled))"
+        );
+    }
+
+    /// One hold of several folders names each of them: while a hold of `t`
+    /// and `t/tasks` lives, a fresh mark is not settled for `u` beside
+    /// `t/tasks`, in either order, nor for `t` alone, and is for `u` alone and
+    /// for no folder. An empty list answers by the mark alone: once the hold
+    /// is let go it is settled for the mark of then and not for a mark from
+    /// before that release.
+    #[test]
+    fn a_provisional_hold_of_several_folders_names_each_of_them() {
+        let folders = Arc::new(super::ProvisionalFolders::default());
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let held = folders.hold(&names(&["t", "t/tasks"]));
+        let mark = folders.mark();
+        let while_held = (
+            folders.settled_since(mark, &names(&["u", "t/tasks"])),
+            folders.settled_since(mark, &names(&["t/tasks", "u"])),
+            folders.settled_since(mark, &names(&["t"])),
+            folders.settled_since(mark, &names(&["u"])),
+            folders.settled_since(mark, &[]),
+        );
+        drop(held);
+        let let_go = (
+            folders.settled_since(folders.mark(), &[]),
+            folders.settled_since(mark, &[]),
+        );
+        assert_eq!(
+            (while_held, let_go),
+            ((false, false, false, true, true), (true, false)),
+            "((while the hold lives: u and t/tasks, t/tasks and u, t, u, no folder), (the hold \
+             let go: no folder for a mark of then, for the mark from before the release))"
         );
     }
 

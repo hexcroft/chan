@@ -3657,6 +3657,12 @@ const DISK_WRITE_ADMISSIONS: usize = 3;
 /// - A write whose file does not hold its body when it ends has its staged
 ///   body removed ([`remove_staged`]), then takes back the folders it made
 ///   ([`take_back_written_folders`]), and only then ends.
+/// - The folders it must make are provisional
+///   ([`crate::state::ProvisionalFolders`]) from before the job that opens
+///   its stage is spawned until it ends: the hold [`stage_text`] hands out
+///   is a local of this function, let go after the publication of a write
+///   whose file holds its body, after the take-back of one that published
+///   nothing, or in the unwind of a panic.
 ///
 /// Answers how the write ended, which the request answers once this task
 /// has ended ([`disk_write_response`]), or the answer of a look at the
@@ -3677,6 +3683,9 @@ async fn write_streamed_text(
         cancel: state.bulk_transfer.stall_signal(),
     };
     let mut made = Vec::new();
+    // The folders this write makes stay provisional until it has ended:
+    // this local goes last, after the publication or the take-back.
+    let mut provisional = None;
     let staged = stage_text(
         state,
         &stage,
@@ -3684,6 +3693,7 @@ async fn write_streamed_text(
         body,
         request_gone.clone(),
         &mut made,
+        &mut provisional,
     )
     .await;
     let written = match staged {
@@ -3745,6 +3755,15 @@ enum Opening {
 /// what it found, once, the second admission ending at the first one's
 /// deadline; a second difference is busy. None is busy, with nothing made.
 /// `made` takes the folders the write made, also where it then fails.
+///
+/// Once each admission is had, and before the job that opens the stage is
+/// spawned, the folders that admission plans to make are registered as
+/// provisional ([`crate::state::ProvisionalFolders::hold`]). A replan lets
+/// that hold go and the next round takes its own, and so does an end
+/// before the stage opened with no word from the job; where the stage
+/// opened, or the job answered that it failed (whether or not it made a
+/// folder first), the hold is handed out in `provisional`, set where `made`
+/// is set, for its caller to keep until the write has ended.
 async fn stage_text(
     state: &AppState,
     stage: &TextStage,
@@ -3752,6 +3771,7 @@ async fn stage_text(
     body: Body,
     request_gone: RequestGone,
     made: &mut Vec<chan_workspace::OwnedFolder>,
+    provisional: &mut Option<crate::state::ProvisionalHold>,
 ) -> chan_workspace::Result<Option<StagedText>> {
     // Once the plan changed: the first admission's deadline, which the
     // next shares.
@@ -3770,6 +3790,7 @@ async fn stage_text(
         else {
             return Ok(None);
         };
+        let hold = state.provisional_folders.hold(&folders.missing);
         let (tx, rx) = mpsc::channel(8);
         let (opened_tx, opened) = tokio::sync::oneshot::channel();
         let job = tokio::task::spawn_blocking({
@@ -3782,6 +3803,7 @@ async fn stage_text(
         match opening {
             Ok(Opening::Open(tokens)) => {
                 *made = tokens;
+                *provisional = Some(hold);
                 break (job, tx);
             }
             Ok(Opening::Replan(again)) => {
@@ -3794,6 +3816,7 @@ async fn stage_text(
             }
             Ok(Opening::Failed(tokens, error)) => {
                 *made = tokens;
+                *provisional = Some(hold);
                 return Err(*error);
             }
             // The job ended without a word: it did not return.
@@ -5126,6 +5149,7 @@ async fn write_via_session(
         preconditions,
         content,
         WriteLease::Admitted(held),
+        None,
     )
     .await
     .into_response()
@@ -5191,7 +5215,10 @@ async fn write_via_session(
 /// under it whatever the session's file time, and admits nothing.
 /// A write that names nothing over a session with a stored history is
 /// merged by the session under its io lock, taken under a share of the
-/// lease, which the session lets go before the flush below takes it.
+/// lease, which the session lets go before the flush below takes it. Its
+/// caller's check of the merged text (`accept`, [`replace_held_validated`])
+/// is handed to the session, which asks it of that merge alone: its refusal
+/// is [`SessionWrite::Refused`] with the stale outcome, nothing applied.
 async fn write_session_under(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -5199,6 +5226,7 @@ async fn write_session_under(
     mut preconditions: WritePreconditions,
     content: &str,
     lease: WriteLease,
+    accept: Option<&crate::doc_sessions::MergedCheck>,
 ) -> SessionWrite {
     use crate::doc_sessions::DocReplaceOutcome;
 
@@ -5251,6 +5279,7 @@ async fn write_session_under(
             state.doc_sessions.freezes(),
             state.doc_sessions.write_deadline_length(),
             cover,
+            accept,
         )
         .await
     {
@@ -5426,7 +5455,8 @@ impl HeldReplace {
 /// the runtime, never from a job of the blocking pool. A caller that needs
 /// a stored history loaded looks the path up before its admission, with
 /// nothing held ([`document_writer`]), and keeps that answer until this has
-/// returned.
+/// returned. A caller that validated its own text, and must not have a
+/// page's edits merged into it unseen, calls [`replace_held_validated`].
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "the batch writers call it under their admission")
@@ -5437,6 +5467,55 @@ pub(crate) async fn replace_held(
     held: &crate::path_gate::Lease,
     path: &str,
     text: &str,
+) -> HeldReplace {
+    replace_held_checked(state, workspace, held, path, text, None).await
+}
+
+/// [`replace_held`] with the caller's check of the text the session merges
+/// the write into. Over a session with a stored history the write names
+/// nothing and the session merges it three ways from the durable baseline,
+/// which can keep a page's edits beside the caller's; `accept` is then given
+/// the merged text, once, under the contract
+/// [`crate::doc_sessions::MergedCheck`] states, and its false is
+/// [`HeldReplace::Session`] of [`SessionWrite::Refused`] with the stale
+/// outcome, nothing applied, whose [`HeldReplace::refusal`] is the classic
+/// write's 409 `write_conflict`. It is asked also where the merged text is
+/// the text the session holds. A write that is not merged (over a session
+/// with no stored history it names the pair and the file time of the
+/// session's view) never asks it, and every other end is [`replace_held`]'s.
+/// It sees the merged text alone: a page's edit that lands after the write
+/// is committed and before its forced flush is written with it, unseen. A
+/// check that panics ends the replacement as failed
+/// ([`HeldReplace::Failed`], its task not having returned), the io lock and
+/// the lease's share let go by the unwind.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the batch writers call it with their own check of the merged text"
+    )
+)]
+pub(crate) async fn replace_held_validated(
+    state: &Arc<AppState>,
+    workspace: &Arc<chan_workspace::Workspace>,
+    held: &crate::path_gate::Lease,
+    path: &str,
+    text: &str,
+    accept: Box<crate::doc_sessions::MergedCheck>,
+) -> HeldReplace {
+    replace_held_checked(state, workspace, held, path, text, Some(accept)).await
+}
+
+/// The body of [`replace_held`] and [`replace_held_validated`]: the
+/// replacement's task owns `accept`, the check of the merged text where one
+/// is given, and hands it to the session's write ([`write_session_under`]).
+async fn replace_held_checked(
+    state: &Arc<AppState>,
+    workspace: &Arc<chan_workspace::Workspace>,
+    held: &crate::path_gate::Lease,
+    path: &str,
+    text: &str,
+    accept: Option<Box<crate::doc_sessions::MergedCheck>>,
 ) -> HeldReplace {
     let Ok(cover) = held.covering(&state.gate, path) else {
         return HeldReplace::Uncovered;
@@ -5472,6 +5551,7 @@ pub(crate) async fn replace_held(
                 preconditions,
                 &text,
                 WriteLease::Held(cover),
+                accept.as_deref(),
             )
             .await;
             HeldReplace::Session(written)
@@ -5761,12 +5841,16 @@ pub async fn api_create_file(
         if editors_closing(&state) {
             return editors_frozen_response("create");
         }
-        if let Err(error) = state
+        match state
             .doc_sessions
             .prepare_destination(&path, &workspace, &paths.lease)
             .await
         {
-            return err_from(&error);
+            Ok(crate::doc_sessions::Destination::Ready) => {}
+            Ok(crate::doc_sessions::Destination::Frozen) => {
+                return editors_frozen_response("create");
+            }
+            Err(error) => return err_from(&error),
         }
         // Record the self-write before the blocking create so the
         // watcher's echo carries the requesting window without racing the await;
@@ -12727,22 +12811,36 @@ async fn admit_mutation(
 
 /// Prepare each path of `paths` at or under a destination of `items` for
 /// what lands there, under the mutation's lease
-/// ([`DocRegistry::prepare_destination`](crate::doc_sessions::DocRegistry::prepare_destination)).
+/// ([`DocRegistry::prepare_destination`](crate::doc_sessions::DocRegistry::prepare_destination)),
+/// and stop at the first error or frozen answer; a ready path goes on to
+/// the next. An error is answered as the route answers it ([`err_from`]);
+/// a preparation that found the editors frozen
+/// ([`Destination::Frozen`](crate::doc_sessions::Destination::Frozen)) is
+/// the route's own frozen answer, 503 with `Retry-After`, naming `what` it
+/// did not apply ([`editors_frozen_response`]).
 async fn prepare_destinations(
     paths: &MutationPaths,
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     items: &[TransferItem],
-) -> chan_workspace::Result<()> {
+    what: &str,
+) -> Result<(), Response> {
     for path in &paths.keys {
         if items
             .iter()
             .any(|item| crate::collab_sessions::at_or_under(path, &item.to))
         {
-            state
+            match state
                 .doc_sessions
                 .prepare_destination(path, workspace, &paths.lease)
-                .await?;
+                .await
+            {
+                Ok(crate::doc_sessions::Destination::Ready) => {}
+                Ok(crate::doc_sessions::Destination::Frozen) => {
+                    return Err(editors_frozen_response(what));
+                }
+                Err(error) => return Err(err_from(&error)),
+            }
         }
     }
     Ok(())
@@ -13108,9 +13206,7 @@ async fn write_sessions_a_move_takes(
     // When paths overlap, evicting a destination can take the same
     // session's io lock that write_for_move holds through the rename.
     if destination == RenameDestination::Absent {
-        prepare_destinations(&hold.paths, state, workspace, items)
-            .await
-            .map_err(|error| err_from(&error))?;
+        prepare_destinations(&hold.paths, state, workspace, items, "move").await?;
     }
     // Each session is written by the token its preparation made: no session
     // comes to a source path under the move's lease.
@@ -14017,9 +14113,7 @@ async fn prepare_copy(
     write_sessions_a_copy_reads(&state, &workspace, &plan.items, &paths)
         .await
         .map_err(|error| err_from(&error))?;
-    prepare_destinations(&paths, &state, &workspace, &plan.items)
-        .await
-        .map_err(|error| err_from(&error))?;
+    prepare_destinations(&paths, &state, &workspace, &plan.items, "copy").await?;
     let sources = record_copy_sources(&workspace, &plan.items, &paths.lease).await?;
     Ok(PreparedCopy {
         plan,
@@ -32380,6 +32474,20 @@ mod text_safety_tests {
         }
     }
 
+    /// Whether `done` says so within ten seconds of the real clock, looked at
+    /// as [`until`] looks, yielding to the runtime between looks: a wait
+    /// whose end is one of a test's readings rather than a fixture's step.
+    async fn within_ten_seconds(mut done: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while !done() {
+            if start.elapsed() >= std::time::Duration::from_secs(10) {
+                return false;
+            }
+            tokio::task::yield_now().await;
+        }
+        true
+    }
+
     /// What a write's request answered, within ten seconds: its status, its
     /// `Retry-After` header and its JSON body.
     async fn answer_of(
@@ -32892,6 +33000,417 @@ mod text_safety_tests {
              holds): {answer}"
         );
         drop(first_tx);
+    }
+
+    /// The folders a streamed write must make are provisional for as long as
+    /// the write may still take them back, from before its stage opens until
+    /// it has ended. Cut, its request dropped while its body arrives, the
+    /// folder it made is still held while its take-back waits for the
+    /// folder's key, and is let go only once the take-back has returned: a
+    /// mark taken at that wait is not settled, by the hold then and by its
+    /// release after, and one taken after the release is, the folder gone.
+    /// Published, the folder is still held at the publication, for a mark
+    /// taken there, and settled once the write has answered, the file in the
+    /// folder. Each arm on a tenant of its own, every arm's reading compared
+    /// at once: the cut arm's wait for its hold to go, bounded by ten seconds
+    /// of the real clock, is one of them.
+    #[tokio::test(start_paused = true)]
+    async fn a_streamed_writes_folders_are_provisional_until_it_has_ended() {
+        let tasks = vec!["t/tasks".to_string()];
+
+        let (_cfg, root, state) = divert_app();
+        std::fs::create_dir(root.path().join("t")).unwrap();
+        let folder = root.path().join("t/tasks");
+        let folders = Arc::clone(&state.provisional_folders);
+        let (cut_body, cut) = put_arriving(&state, "/api/fs/t/tasks/x.md".into(), "first".into());
+        until("the cut write's stage holding its first chunk", || {
+            holds_a_staged_body(&folder)
+        })
+        .await;
+        let streaming = folders.settled_since(folders.mark(), &tasks);
+        let key = crate::path_gate::top_level(state.gate.admit(
+            crate::path_gate::Op::Write,
+            tasks.clone(),
+            None,
+        ))
+        .await
+        .expect("the test's admission of the folder's key");
+        cut.abort();
+        until(
+            "the cut write's take-back waiting for the folder's key",
+            || state.gate.test_users("t/tasks") == 2,
+        )
+        .await;
+        let at_wait = folders.mark();
+        let held_at_wait = folders.settled_since(at_wait, &tasks);
+        drop(key);
+        let let_go = within_ten_seconds(|| folders.mark() != at_wait).await;
+        let cut_readings = (
+            streaming,
+            held_at_wait,
+            let_go,
+            folder.exists(),
+            folders.settled_since(folders.mark(), &tasks),
+            folders.settled_since(at_wait, &tasks),
+        );
+        drop(cut_body);
+
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        std::fs::create_dir(root.path().join("t")).unwrap();
+        let folder = root.path().join("t/tasks");
+        let folders = Arc::clone(&state.provisional_folders);
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        super::commit_handover_hold::set(
+            workspace.root(),
+            "t/tasks/x.md",
+            Box::new({
+                let (folders, tasks) = (Arc::clone(&folders), tasks.clone());
+                move || {
+                    let mark = folders.mark();
+                    let _ = seen_tx.send(folders.settled_since(mark, &tasks));
+                }
+            }),
+        );
+        let (body, put) = put_arriving(&state, "/api/fs/t/tasks/x.md".into(), "body".into());
+        until(
+            "the published write's stage holding its first chunk",
+            || holds_a_staged_body(&folder),
+        )
+        .await;
+        let streaming = folders.settled_since(folders.mark(), &tasks);
+        drop(body);
+        let status = put_answered(put).await;
+        let published_readings = (
+            streaming,
+            seen.try_recv().ok(),
+            status,
+            std::fs::read_to_string(folder.join("x.md")).ok(),
+            folders.settled_since(folders.mark(), &tasks),
+        );
+        assert_eq!(
+            (cut_readings, published_readings),
+            (
+                (false, false, true, false, true, false),
+                (
+                    false,
+                    Some(false),
+                    StatusCode::OK,
+                    Some("body".to_string()),
+                    true
+                ),
+            ),
+            "((cut: settled while the body streams, settled for a mark taken at the take-back's \
+             wait, the hold let go after it, the folder there then, settled for a mark taken \
+             then, settled for the wait's mark), (published: settled while the body streams, \
+             settled for a mark taken at the publication, the status, the file, settled for a \
+             mark taken once it answered))"
+        );
+    }
+
+    /// A streamed write's folders are provisional from before they are made:
+    /// in the job that opens its stage, once its folders are made and before
+    /// the stage opens, the folder is there and not settled for a mark taken
+    /// before the write began.
+    #[tokio::test(start_paused = true)]
+    async fn a_streamed_writes_folder_is_provisional_once_it_is_there() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        std::fs::create_dir(root.path().join("t")).unwrap();
+        let folders = Arc::clone(&state.provisional_folders);
+        let before = folders.mark();
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        super::stage_open_hold::set(
+            workspace.root(),
+            "t/tasks/x.md",
+            Box::new({
+                let (folders, folder) = (Arc::clone(&folders), root.path().join("t/tasks"));
+                move || {
+                    let settled = folders.settled_since(before, &["t/tasks".to_string()]);
+                    let _ = seen_tx.send((folder.is_dir(), settled));
+                }
+            }),
+        );
+        let (body, put) = put_arriving(&state, "/api/fs/t/tasks/x.md".into(), "body".into());
+        let mut heard = None;
+        until("the write's stage job past its folders", || {
+            heard = seen.try_recv().ok();
+            heard.is_some()
+        })
+        .await;
+        drop(body);
+        let status = put_answered(put).await;
+        assert_eq!(
+            (heard, status),
+            (Some((true, false)), StatusCode::OK),
+            "((the folder there, settled for a mark taken before the write) in the stage's job, \
+             the write's status)"
+        );
+    }
+
+    /// A create whose destination's preparation finds the editors frozen at
+    /// one of its steps stops there and answers its own frozen answer, 503
+    /// with `Retry-After: 1`: over a session whose file is gone, a freeze that
+    /// begins while the preparation retires the session's history leaves the
+    /// session removed, its page told, and still registered, not evicted,
+    /// and no file is made.
+    #[tokio::test]
+    async fn a_create_whose_preparation_meets_a_freeze_answers_frozen_and_evicts_nothing() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let _cold = cold_history(&workspace, "n.md");
+        let (page, mut frames, _) = attach_page(&state, "n.md", "reader").await;
+        std::fs::remove_file(root.path().join("n.md")).unwrap();
+        let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+        let frozen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _observing = stages::observe({
+            let (docs, frozen) = (Arc::clone(&state.doc_sessions), Arc::clone(&frozen));
+            move |at, named, reached| {
+                if at == store.as_path()
+                    && named == "lineage/f/n.md/record"
+                    && reached == Stage::Unlink
+                {
+                    frozen.lock().unwrap().push(docs.freeze());
+                }
+                Ok(())
+            }
+        });
+        let (status, retry, body) = super::doc_divert_tests::answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"n.md","is_dir":false}"#,
+        )
+        .await;
+        let registered = state
+            .doc_sessions
+            .get("n.md")
+            .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
+        assert_eq!(
+            (
+                status,
+                retry,
+                root.path().join("n.md").exists(),
+                page.session().is_removed(),
+                registered,
+                drain(&mut frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "removed"),
+                frozen.lock().unwrap().len(),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_string()),
+                false,
+                true,
+                true,
+                true,
+                1,
+            ),
+            "(the create's status, its Retry-After, a file made, the session removed, the session \
+             still registered, the page told of the removal, the freezes taken at the record's \
+             unlink): {body}"
+        );
+    }
+
+    /// A streamed write whose stage job made a folder and then failed to open
+    /// its stage keeps that folder provisional until it has ended: with the
+    /// folder's key held by the test, so that the write's take-back of the
+    /// folder waits for it, a mark taken at that wait is not settled, and the
+    /// hold goes once the take-back has returned. The stage fails to open
+    /// because a file is put where the folder was, once the folder is made.
+    #[tokio::test(start_paused = true)]
+    async fn a_streamed_write_whose_stage_failed_to_open_keeps_its_folder_provisional() {
+        let tasks = vec!["t/tasks".to_string()];
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        std::fs::create_dir(root.path().join("t")).unwrap();
+        let folder = root.path().join("t/tasks");
+        let folders = Arc::clone(&state.provisional_folders);
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        super::stage_open_hold::set(
+            workspace.root(),
+            "t/tasks/x.md",
+            Box::new({
+                let folder = folder.clone();
+                move || {
+                    let _ = reached_tx.send(());
+                    let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+                    std::fs::remove_dir(&folder).unwrap();
+                    std::fs::write(&folder, "in the folder's way").unwrap();
+                }
+            }),
+        );
+        let (body, put) = put_arriving(&state, "/api/fs/t/tasks/x.md".into(), "body".into());
+        until("the write's stage job past its folders", || {
+            reached.try_recv().is_ok()
+        })
+        .await;
+        let key = tokio::spawn({
+            let state = Arc::clone(&state);
+            crate::path_gate::top_level(async move {
+                state
+                    .gate
+                    .admit(
+                        crate::path_gate::Op::Write,
+                        vec!["t/tasks".to_string()],
+                        None,
+                    )
+                    .await
+            })
+        });
+        until("the test's admission waiting behind the write's", || {
+            state.gate.test_users("t/tasks") == 2
+        })
+        .await;
+        release.send(()).unwrap();
+        until("the test's admission had", || key.is_finished()).await;
+        let key = key
+            .await
+            .unwrap()
+            .expect("the test's admission of the folder's key");
+        until("the write's take-back waiting for the folder's key", || {
+            state.gate.test_users("t/tasks") == 2
+        })
+        .await;
+        let at_wait = folders.mark();
+        let held_at_wait = folders.settled_since(at_wait, &tasks);
+        drop(key);
+        let let_go = within_ten_seconds(|| folders.mark() != at_wait).await;
+        let readings = (
+            held_at_wait,
+            let_go,
+            folders.settled_since(folders.mark(), &tasks),
+        );
+        drop(body);
+        put_answered(put).await;
+        assert_eq!(
+            readings,
+            (false, true, true),
+            "(settled for a mark taken at the take-back's wait, the hold let go after it, settled \
+             for a mark taken then)"
+        );
+    }
+
+    /// A streamed write into a folder that is there makes no folder and
+    /// registers none: its folder reads settled while its body streams and
+    /// once it has ended, and no hold is let go, the mark unmoved.
+    #[tokio::test(start_paused = true)]
+    async fn a_streamed_write_into_a_folder_that_is_there_registers_no_folder() {
+        let tasks = vec!["t/tasks".to_string()];
+        let (_cfg, root, state) = divert_app();
+        std::fs::create_dir_all(root.path().join("t/tasks")).unwrap();
+        let folder = root.path().join("t/tasks");
+        let folders = Arc::clone(&state.provisional_folders);
+        let before = folders.mark();
+        let (body, put) = put_arriving(&state, "/api/fs/t/tasks/x.md".into(), "body".into());
+        until("the write's stage holding its first chunk", || {
+            holds_a_staged_body(&folder)
+        })
+        .await;
+        let streaming = (
+            folders.mark() == before,
+            folders.settled_since(before, &tasks),
+        );
+        drop(body);
+        let status = put_answered(put).await;
+        let ended = (
+            folders.mark() == before,
+            folders.settled_since(before, &tasks),
+        );
+        assert_eq!(
+            (streaming, status, ended),
+            ((true, true), StatusCode::OK, (true, true)),
+            "((the mark unmoved, settled) while the body streams, the status, (the mark unmoved, \
+             settled) once it ended)"
+        );
+    }
+
+    /// A move and a copy whose destination's preparation finds the editors
+    /// frozen stop there and answer their own frozen answer, 503 with
+    /// `Retry-After: 1` naming the move or the copy: onto a path whose
+    /// session's file is gone, a freeze that begins while the preparation
+    /// retires the session's history leaves that session removed, its page
+    /// told, and still registered, the source in place and nothing at the
+    /// destination. Each arm on a tenant of its own, every arm's reading
+    /// compared at once.
+    #[tokio::test]
+    async fn a_move_or_a_copy_whose_preparation_meets_a_freeze_answers_frozen_and_evicts_nothing() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let mut readings = Vec::new();
+        let mut expected = Vec::new();
+        for (what, uri, request) in [
+            ("move", "/api/move", r#"{"from":"n.md","to":"to/n.md"}"#),
+            (
+                "copy",
+                "/api/fs/transfer",
+                r#"{"op":"copy","sources":["n.md"],"dest_dir":"to"}"#,
+            ),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let _cold = cold_history(&workspace, "to/n.md");
+            let (page, mut frames, _) = attach_page(&state, "to/n.md", "reader").await;
+            std::fs::remove_file(root.path().join("to/n.md")).unwrap();
+            workspace.write_text("n.md", "source").unwrap();
+            let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+            let frozen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let _observing = stages::observe({
+                let (docs, frozen) = (Arc::clone(&state.doc_sessions), Arc::clone(&frozen));
+                move |at, named, reached| {
+                    if at == store.as_path()
+                        && named == "lineage/d/to/f/n.md/record"
+                        && reached == Stage::Unlink
+                    {
+                        frozen.lock().unwrap().push(docs.freeze());
+                    }
+                    Ok(())
+                }
+            });
+            let (status, retry, answer) =
+                super::doc_divert_tests::answered(&state, "POST", uri, request).await;
+            let registered = state
+                .doc_sessions
+                .get("to/n.md")
+                .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
+            readings.push((
+                what,
+                status,
+                retry,
+                answer["error"].clone(),
+                page.session().is_removed(),
+                registered,
+                drain(&mut frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "removed"),
+                workspace.read_text("n.md").ok(),
+                root.path().join("to/n.md").exists(),
+                frozen.lock().unwrap().len(),
+            ));
+            expected.push((
+                what,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_string()),
+                json!(format!(
+                    "the workspace is closing or being reset, so the {what} was not applied; \
+                     retry once it is open"
+                )),
+                true,
+                true,
+                true,
+                Some("source".to_string()),
+                false,
+                1,
+            ));
+        }
+        assert_eq!(
+            readings, expected,
+            "per arm: (the route, its status, its Retry-After, its error, the destination's \
+             session removed, still registered, its page told of the removal, the source, a file \
+             at the destination, the freezes taken at the record's unlink)"
+        );
     }
 
     /// A write into folders it made, whose deeper folder another program
@@ -33889,6 +34408,290 @@ mod text_safety_tests {
                 );
             }
         }
+    }
+
+    /// A check of a merged text that records the texts it is given and
+    /// answers `answer`, with the record it fills.
+    fn recording_check(
+        answer: bool,
+    ) -> (
+        Box<crate::doc_sessions::MergedCheck>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let check = Box::new(move |text: &str| {
+            seen.lock().unwrap().push(text.to_owned());
+            answer
+        });
+        (check, calls)
+    }
+
+    /// A tenant whose `a.md` holds `one\ntwo\nthree\n` over a checkpoint
+    /// seeded at version 7, and a page whose push turned `one` into `ONE`,
+    /// text the file lacks: the session, at 8, merges a write that names
+    /// nothing. The tenant's state and workspace, the page and its frames.
+    async fn merging_session() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<AppState>,
+        Arc<chan_workspace::Workspace>,
+        DocAttachHandle,
+        UnboundedReceiver<String>,
+    ) {
+        let (cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let base = "one\ntwo\nthree\n";
+        workspace.write_text("a.md", base).unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "a.md",
+            base.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
+        let pushed = page
+            .push(
+                Ok(&workspace),
+                7,
+                None,
+                vec![update("c1", json!([[3, "ONE"], base.len() - 3]))],
+            )
+            .await;
+        assert!(pushed.is_ok(), "fixture: the page's push");
+        drain(&mut frames);
+        (cfg, root, state, workspace, page, frames)
+    }
+
+    /// A replacement under a caller's lease with the caller's check of the
+    /// merged text, over a session that merges it (a stored history, and
+    /// text a page typed on another line): the check is given the merged
+    /// text, both edits in it, once, and its refusal is the stale outcome,
+    /// 409 `write_conflict`, with nothing applied: the session keeps the
+    /// page's text at its version, the file its base, and the page hears no
+    /// `$http` update. The refusal's body is the one a classic write naming a
+    /// stale version gets from the same session, field for field. One
+    /// attempt, and nothing is held once the lease is dropped.
+    #[tokio::test]
+    async fn a_held_replacement_whose_merged_text_its_check_refuses_is_stale() {
+        let (_cfg, _root, state, workspace, page, mut frames) = merging_session().await;
+        let epoch = page.session().epoch();
+        let (check, calls) = recording_check(false);
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held_validated(
+                    &state,
+                    &workspace,
+                    held,
+                    "a.md",
+                    "one\ntwo\nTHREE\n",
+                    check,
+                )
+                .await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        let refusal = refused(batch.answer).await;
+        drop(batch.paths);
+        let (stale, stale_body) = http(
+            &state,
+            "PUT",
+            &format!("/api/fs/a.md?authority_version=7&authority_epoch={epoch}"),
+            "stale",
+        )
+        .await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                answer,
+                refusal
+                    .as_ref()
+                    .map(|(status, _, body)| (*status, body["code"].clone())),
+                refusal.map(|(_, _, body)| (stale, body == stale_body)),
+                calls.lock().unwrap().clone(),
+                (view.content, view.authority_version),
+                workspace.read_text("a.md").unwrap(),
+                http_updates(&mut frames),
+                attempts,
+                held_by_gate(&state),
+            ),
+            (
+                "refused: stale".to_string(),
+                Some((StatusCode::CONFLICT, json!("write_conflict"))),
+                Some((StatusCode::CONFLICT, true)),
+                vec!["ONE\ntwo\nTHREE\n".to_string()],
+                ("ONE\ntwo\nthree\n".to_string(), 8),
+                "one\ntwo\nthree\n".to_string(),
+                0,
+                1,
+                (0, true, true),
+            ),
+            "(the answer, its refusal (status, code), (a stale classic write's status, its body \
+             the refusal's), the texts the check was given, the session's text and version, the \
+             file, the $http updates the page heard, attempts, what the gate holds)"
+        );
+    }
+
+    /// A check of the merged text that accepts lets the merged write go on
+    /// as any held replacement does: written at the next version, the
+    /// session and the file holding the merged text, the check given it
+    /// once. A write the session does not merge (no stored history: it names
+    /// the pair and the file time of the session's view) never asks the
+    /// check, which would refuse it, and is written. Each arm on a tenant of
+    /// its own, every arm's reading compared at once.
+    #[tokio::test]
+    async fn a_held_replacements_check_is_asked_of_a_merged_text_alone() {
+        let (_cfg, _root, state, workspace, page, _frames) = merging_session().await;
+        let epoch = page.session().epoch();
+        let (check, calls) = recording_check(true);
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held_validated(
+                    &state,
+                    &workspace,
+                    held,
+                    "a.md",
+                    "one\ntwo\nTHREE\n",
+                    check,
+                )
+                .await
+            },
+        )
+        .await;
+        let merged = (
+            "merged, the check accepting",
+            held_end(&batch.answer),
+            session_text(&state, "a.md"),
+            workspace.read_text("a.md").unwrap(),
+            calls.lock().unwrap().clone(),
+        );
+        let merged_expected = (
+            "merged, the check accepting",
+            format!("written at 9 of {epoch}"),
+            "ONE\ntwo\nTHREE\n".to_string(),
+            "ONE\ntwo\nTHREE\n".to_string(),
+            vec!["ONE\ntwo\nTHREE\n".to_string()],
+        );
+        drop(batch);
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
+        let epoch = page.session().epoch();
+        let (check, calls) = recording_check(false);
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held_validated(&state, &workspace, held, "a.md", "two\n", check)
+                    .await
+            },
+        )
+        .await;
+        let unmerged = (
+            "not merged, the check refusing",
+            held_end(&batch.answer),
+            session_text(&state, "a.md"),
+            workspace.read_text("a.md").unwrap(),
+            calls.lock().unwrap().clone(),
+        );
+        let unmerged_expected = (
+            "not merged, the check refusing",
+            format!("written at 1 of {epoch}"),
+            "two\n".to_string(),
+            "two\n".to_string(),
+            Vec::<String>::new(),
+        );
+        drop(batch);
+        assert_eq!(
+            vec![merged, unmerged],
+            vec![merged_expected, unmerged_expected],
+            "per arm: (the arm, the answer, the session's text, the file, the texts the check was \
+             given)"
+        );
+    }
+
+    /// A held replacement with a check of the merged text, of the very text
+    /// the session holds over a stored history, asks the check too, once,
+    /// with that text. Refused, it is the stale answer with nothing written
+    /// and no frame heard; accepted, it goes on to the answer the replacement
+    /// gives with no check: written at the session's version, the file then
+    /// holding the text. Each arm on a tenant of its own, every arm's reading
+    /// compared at once.
+    #[tokio::test]
+    async fn a_held_replacement_of_the_text_its_session_holds_asks_its_check_too() {
+        let mut readings = Vec::new();
+        let mut expected = Vec::new();
+        for accepts in [false, true] {
+            let (_cfg, _root, state, workspace, page, mut frames) = merging_session().await;
+            let epoch = page.session().epoch();
+            let (check, calls) = recording_check(accepts);
+            let batch = under_admission(
+                &state,
+                &[],
+                &["a.md"],
+                async |held: &crate::path_gate::Lease| {
+                    super::replace_held_validated(
+                        &state,
+                        &workspace,
+                        held,
+                        "a.md",
+                        "ONE\ntwo\nthree\n",
+                        check,
+                    )
+                    .await
+                },
+            )
+            .await;
+            let answer = held_end(&batch.answer);
+            drop(batch);
+            let heard = drain(&mut frames);
+            readings.push((
+                accepts,
+                answer,
+                calls.lock().unwrap().clone(),
+                workspace.read_text("a.md").unwrap(),
+                heard
+                    .iter()
+                    .filter(|frame| {
+                        frame["type"] == "updates" && frame["updates"][0]["clientID"] == "$http"
+                    })
+                    .count(),
+                (!accepts).then_some(heard.len()),
+            ));
+            expected.push((
+                accepts,
+                if accepts {
+                    format!("written at 8 of {epoch}")
+                } else {
+                    "refused: stale".to_string()
+                },
+                vec!["ONE\ntwo\nthree\n".to_string()],
+                if accepts {
+                    "ONE\ntwo\nthree\n".to_string()
+                } else {
+                    "one\ntwo\nthree\n".to_string()
+                },
+                0,
+                (!accepts).then_some(0),
+            ));
+        }
+        assert_eq!(
+            readings, expected,
+            "per arm: (the check accepts, the answer, the texts the check was given, the file, \
+             the $http updates the page heard, the frames it heard where the check refused)"
+        );
     }
 
     /// A replacement under a caller's lease to a session in conflict is

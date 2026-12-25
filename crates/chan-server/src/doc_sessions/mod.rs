@@ -2966,6 +2966,22 @@ enum WholeTextMerge {
     Merged { text: String, base: MergeBase },
 }
 
+/// A caller's check of the text a whole-text write is merged into
+/// ([`DocSession::replace_document`]), which may refuse it. It is called at
+/// most once for a write, and only where the session merges that write (a
+/// stored history and a write that names nothing); on a runtime worker,
+/// with the session's io lock and a share of the caller's lease held; it
+/// does no I/O, takes no lock, waits for nothing and does not panic, and its
+/// time is bounded by the text. It is given the merged text, its line ends
+/// LF, which is the write's own text where the merge changed nothing, and it
+/// is asked also where the merged text is the text the session holds; false
+/// refuses the write as stale with nothing of the session changed but what
+/// the settlement of a standing intent before the merge changed. It is asked
+/// of the merged text alone: a page's edit that lands after the write is
+/// committed and before its forced flush captures the text is written with
+/// it, unseen by the check.
+pub(crate) type MergedCheck = dyn Fn(&str) -> bool + Send + Sync;
+
 /// The answer a whole-text write gets whose base moved under it, or that
 /// cannot be taken over what the session holds.
 fn stale_outcome(st: &DocState) -> HttpReplaceOutcome {
@@ -6196,6 +6212,7 @@ impl DocSession {
                 editors,
                 length,
                 test_cover(&self.path).await,
+                None,
             )
             .await?;
         Ok(match result {
@@ -6285,7 +6302,13 @@ impl DocSession {
     /// the write's text, and 1, 3 and 5 hold it, in place of any condition,
     /// against what the merge was computed from ([`MergeBase`]); 3 and 5 also
     /// against an intent maybe published and a look owed
-    /// ([`WriteProof::admitted_by`]). The merge is not made again.
+    /// ([`WriteProof::admitted_by`]). The merge is not made again. Where the
+    /// caller gives a check of the merged text (`accept`, [`MergedCheck`]),
+    /// it is asked once the merge has answered and before anything else is
+    /// done with the text, with the io lock alone held: its false is the
+    /// stale refusal, read under the state lock, and nothing of the session
+    /// changes but what the settlement before the merge changed. A write
+    /// that is not merged never asks it.
     ///
     /// A write that names no file token, the session holding no file time,
     /// is held against what its route found at the path
@@ -6348,6 +6371,7 @@ impl DocSession {
         editors: &Freezes,
         length: Duration,
         cover: Lease,
+        accept: Option<&MergedCheck>,
     ) -> Result<DocReplaceOutcome, HttpWriteError> {
         // The body enters the authority as every other text does, its line
         // ends LF ([`normalize_lf`]): a CR would reach every page, and an
@@ -6379,6 +6403,13 @@ impl DocSession {
                     return Ok(DocReplaceOutcome::Refused { outcome, epoch });
                 }
                 WholeTextMerge::Merged { text, base } => {
+                    if accept.is_some_and(|accept| !accept(&text)) {
+                        let st = self.lock_state();
+                        return Ok(DocReplaceOutcome::Refused {
+                            outcome: stale_outcome(&st),
+                            epoch: st.image.id.clone(),
+                        });
+                    }
                     merged = text;
                     (merged.as_str(), Some(WriteProof::Merged(base)), Some(io))
                 }
@@ -10339,6 +10370,30 @@ pub(crate) struct Ended {
     pub(crate) live: bool,
 }
 
+/// What a destination's preparation answers
+/// ([`DocRegistry::prepare_destination`]) where it found nothing to refuse.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Destination {
+    /// The path is ready for its caller's publication: no file is at it, a
+    /// session there is retired and evicted, and a history there retired.
+    Ready,
+    /// The registry's editors were found frozen at one of the preparation's
+    /// steps, which it ended at; its caller answers its own frozen answer.
+    /// Found after the look at the path, before its session is looked up, or
+    /// before the history of a path with no session is retired, nothing
+    /// changed. Found over a live session, between the hold of its io lock
+    /// and its record slot and its retirement, nothing changed: the lock and
+    /// the slot are let go and the session is not marked. Found before the
+    /// eviction, what the retirement before it did stands: a session with
+    /// nothing unwritten is marked removed, its pages told, its history
+    /// retired, and it is still registered, the state a delete leaves, which
+    /// the reaper, a later preparation, an attach and a write on the disk path
+    /// each take from there; one with unwritten text is in the conflict over
+    /// its file's removal.
+    Frozen,
+}
+
 pub(crate) struct DeleteHold {
     slots: Vec<(SlotHeld, IoGuard)>,
     cold: Vec<String>,
@@ -12063,12 +12118,21 @@ impl DocRegistry {
     /// Called under `held`, a lease its caller holds that covers `path`,
     /// before exclusive publication. A dirty deletion stays a conflict and
     /// cannot lend its name to a new file.
+    ///
+    /// The registry's freeze is read at each of its steps: after the look at
+    /// the path, before its session is looked up; over a live session that is
+    /// not removed, with its io lock and record slot held, before it is
+    /// retired; before a session at the path is evicted; and before the
+    /// history of a path with no session is retired. Found frozen, it ends
+    /// there with [`Destination::Frozen`], whose doc says what each leaves;
+    /// the retirement of a delete or a move, which comes after its file has
+    /// gone, reads no freeze ([`Self::retire_removed`]).
     pub(crate) async fn prepare_destination(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
         held: &Lease,
-    ) -> Result<(), ChanError> {
+    ) -> Result<Destination, ChanError> {
         let cover = self.covering(held, path)?;
         self.ensure_inventory(workspace).await;
         let (ws, at) = (Arc::clone(workspace), path.to_owned());
@@ -12087,15 +12151,32 @@ impl DocRegistry {
         })
         .await
         .map_err(|e| ChanError::Io(e.to_string()))??;
+        if self.freezes.held() {
+            return Ok(Destination::Frozen);
+        }
         if let Some(session) = self.get(path) {
             if !session.is_removed() {
-                self.retire_removed(path, workspace, held).await?;
+                // `Self::retire_removed`, with the freeze read between its
+                // hold and its retirement.
+                let hold = self.hold_delete(&[path.to_owned()], held).await?;
+                if self.freezes.held() {
+                    return Ok(Destination::Frozen);
+                }
+                hold.retire_removed(workspace).await?;
             }
-            self.evict_removed(&session, workspace, cover, ()).await
+            if self.freezes.held() {
+                return Ok(Destination::Frozen);
+            }
+            self.evict_removed(&session, workspace, cover, ())
+                .await
+                .map(|()| Destination::Ready)
         } else {
+            if self.freezes.held() {
+                return Ok(Destination::Frozen);
+            }
             retire_history(workspace, &self.histories, path, cover)
                 .await
-                .map(drop)
+                .map(|_| Destination::Ready)
         }
     }
 
@@ -12433,7 +12514,8 @@ impl DocRegistry {
     /// (`retired`) or whose history is proved gone: the session evicted, or
     /// the history retired, and the path's lock answered for a publication
     /// that creates the file unless one is back at the name. None while the
-    /// registry's editors are frozen.
+    /// registry's editors are frozen: at its own look, or as the
+    /// destination's preparation finds them ([`Destination::Frozen`]).
     async fn retired_writer(
         &self,
         workspace: &Arc<Workspace>,
@@ -12451,8 +12533,13 @@ impl DocRegistry {
                 .await?;
             create_only = !file_is_back(workspace, path).await;
         } else {
-            self.prepare_destination(path, workspace, &hold.lease)
-                .await?;
+            match self
+                .prepare_destination(path, workspace, &hold.lease)
+                .await?
+            {
+                Destination::Ready => {}
+                Destination::Frozen => return Ok(None),
+            }
         }
         Ok(Some(DiskWriter {
             _hold: hold,
@@ -20015,6 +20102,337 @@ mod tests {
         assert!(!registry.histories.retiring("a.md"));
         registry.reap_pass();
         assert!(registry.get("a.md").is_none());
+    }
+
+    /// A lease on `a.md` from `fx`'s registry's own gate, as a create's or a
+    /// move's caller holds one over a destination.
+    async fn destination_lease(fx: &Fixture) -> Lease {
+        path_gate::top_level(
+            fx.registry
+                .gate()
+                .admit(Op::Write, vec!["a.md".to_owned()], None),
+        )
+        .await
+        .expect("the test's admission of the destination")
+    }
+
+    /// Whether `fx`'s record store holds the record of `a.md`'s history.
+    fn history_stored(fx: &Fixture) -> bool {
+        fx.workspace
+            .paths()
+            .editor_sessions
+            .join("lineage/f/a.md/record")
+            .exists()
+    }
+
+    /// A session on `a.md` attached over a checkpoint seeded at 7, its file
+    /// then removed by another program, and the session not told: live,
+    /// clean and not removed.
+    async fn session_whose_file_is_gone() -> (Fixture, DocAttachHandle, Arc<DocSession>) {
+        let fx = fixture(&[("a.md", "hello")]);
+        let ws = &fx.workspace;
+        seed_cold_checkpoint(ws, "a.md", b"hello", ws.stat("a.md").unwrap().mtime_ns, 7);
+        let (page, _) = attach(&fx, "a.md", "w", None).await;
+        let session = Arc::clone(page.session());
+        ws.remove("a.md").unwrap();
+        (fx, page, session)
+    }
+
+    /// A destination's preparation over a freeze held before it starts ends
+    /// at a read of the freeze and changes nothing. Over a live clean session
+    /// whose file is gone, the read after the look and before the session is
+    /// looked up ends it: it never waits for the session's record slot, which
+    /// the test holds, and the session is not removed. A removed session is
+    /// still registered, the preparation ended by that read or, were it gone,
+    /// by the read before the eviction, no await standing between the two;
+    /// and a stored history whose file is gone, with no session, is still
+    /// stored, ended by that read or by the read before the history's
+    /// retirement, which follows it with no await between. Only the first
+    /// arm tells the first read from the later ones. Each arm on a fixture of
+    /// its own, every arm's reading compared at once.
+    #[tokio::test]
+    async fn a_preparation_under_a_freeze_changes_nothing() {
+        let mut readings = Vec::new();
+
+        let (fx, _page, session) = session_whose_file_is_gone().await;
+        let slot = Arc::clone(&session.record_slot).lock_owned().await;
+        let mut waits = session.test_on_next_slot_wait();
+        let lease = destination_lease(&fx).await;
+        let frozen = fx.registry.freeze();
+        let answer = {
+            let prepared = fx
+                .registry
+                .prepare_destination("a.md", &fx.workspace, &lease);
+            tokio::pin!(prepared);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    biased;
+                    answer = &mut prepared => format!("{answer:?}"),
+                    _ = &mut waits => "it waited for the record slot".to_string(),
+                }
+            })
+            .await
+        };
+        drop((slot, frozen, lease));
+        readings.push(("a live clean session", answer.ok(), session.is_removed()));
+
+        let (fx, _page, session) = session_whose_file_is_gone().await;
+        reconcile_session(&session, &fx.workspace).await;
+        session.test_backdate_pending_removal();
+        reconcile_session(&session, &fx.workspace).await;
+        assert!(session.is_removed(), "fixture: the session is removed");
+        let lease = destination_lease(&fx).await;
+        let frozen = fx.registry.freeze();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            fx.registry
+                .prepare_destination("a.md", &fx.workspace, &lease),
+        )
+        .await
+        .map(|answer| format!("{answer:?}"));
+        drop((frozen, lease));
+        let registered = fx
+            .registry
+            .get("a.md")
+            .is_some_and(|live| Arc::ptr_eq(&live, &session));
+        readings.push(("a removed session", answer.ok(), registered));
+
+        let fx = fixture(&[("a.md", "hello")]);
+        let ws = &fx.workspace;
+        seed_cold_checkpoint(ws, "a.md", b"hello", ws.stat("a.md").unwrap().mtime_ns, 7);
+        ws.remove("a.md").unwrap();
+        assert!(history_stored(&fx), "fixture: the history is stored");
+        let lease = destination_lease(&fx).await;
+        let frozen = fx.registry.freeze();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            fx.registry.prepare_destination("a.md", ws, &lease),
+        )
+        .await
+        .map(|answer| format!("{answer:?}"));
+        drop((frozen, lease));
+        readings.push((
+            "a stored history and no session",
+            answer.ok(),
+            history_stored(&fx),
+        ));
+
+        let frozen = Some("Ok(Frozen)".to_string());
+        assert_eq!(
+            readings,
+            vec![
+                ("a live clean session", frozen.clone(), false),
+                ("a removed session", frozen.clone(), true),
+                ("a stored history and no session", frozen, true),
+            ],
+            "per arm: (the arm, the preparation's answer within its bound, (the session \
+             removed | the session still registered | the history still stored))"
+        );
+    }
+
+    /// A freeze that begins while a destination's preparation holds a live
+    /// session's io lock and waits for its record slot ends the preparation
+    /// once it has them, before the session is retired: it answers frozen,
+    /// its hold of the io lock and the record slot let go, and the session is
+    /// not removed and still registered.
+    #[tokio::test]
+    async fn a_freeze_that_begins_at_a_preparations_hold_ends_it_before_the_retirement() {
+        let (fx, _page, session) = session_whose_file_is_gone().await;
+        let mut slot = Some(Arc::clone(&session.record_slot).lock_owned().await);
+        let mut waits = session.test_on_next_slot_wait();
+        let lease = destination_lease(&fx).await;
+        let mut frozen = None;
+        let answer = {
+            let prepared = fx
+                .registry
+                .prepare_destination("a.md", &fx.workspace, &lease);
+            tokio::pin!(prepared);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        answer = &mut prepared => break format!("{answer:?}"),
+                        _ = &mut waits, if frozen.is_none() => {
+                            frozen = Some(fx.registry.freeze());
+                            drop(slot.take());
+                        }
+                    }
+                }
+            })
+            .await
+        };
+        let readings = (
+            answer.ok(),
+            frozen.is_some(),
+            session.io_lock.try_lock().is_ok(),
+            session.record_slot.try_lock().is_ok(),
+            session.is_removed(),
+            fx.registry
+                .get("a.md")
+                .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+        );
+        drop((frozen, lease));
+        assert_eq!(
+            readings,
+            (
+                Some("Ok(Frozen)".to_string()),
+                true,
+                true,
+                true,
+                false,
+                true
+            ),
+            "(the preparation's answer within its bound, the freeze taken at its wait for the \
+             slot, the io lock free, the record slot free, the session removed, the session \
+             still registered)"
+        );
+    }
+
+    /// A freeze that begins inside a destination's preparation, while it
+    /// retires a live session whose file is gone (at the unlink of the
+    /// history's record), ends it before the eviction: it answers frozen,
+    /// and what the retirement did stands. The session is removed, still
+    /// registered and not closed, and its history is retired.
+    #[tokio::test]
+    async fn a_freeze_that_begins_in_a_preparations_retirement_ends_it_before_the_eviction() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (fx, _page, session) = session_whose_file_is_gone().await;
+        let store = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+        let frozen = Arc::new(Mutex::new(Vec::new()));
+        let observing = stages::observe({
+            let (registry, frozen) = (Arc::clone(&fx.registry), Arc::clone(&frozen));
+            move |at, named, reached| {
+                if at == store.as_path()
+                    && named == "lineage/f/a.md/record"
+                    && reached == Stage::Unlink
+                {
+                    frozen
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(registry.freeze());
+                }
+                Ok(())
+            }
+        });
+        let lease = destination_lease(&fx).await;
+        let answer = fx
+            .registry
+            .prepare_destination("a.md", &fx.workspace, &lease)
+            .await;
+        drop((observing, lease));
+        let readings = (
+            format!("{answer:?}"),
+            frozen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .len(),
+            session.is_removed(),
+            fx.registry
+                .get("a.md")
+                .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+            session.closed.load(Ordering::SeqCst),
+            history_stored(&fx),
+        );
+        assert_eq!(
+            readings,
+            ("Ok(Frozen)".to_string(), 1, true, true, false, false),
+            "(the preparation's answer, the freezes taken at the record's unlink, the session \
+             removed, still registered, closed, its history stored)"
+        );
+    }
+
+    /// A caller's check of the merged text is asked with the session's io
+    /// lock held and its state lock free: a check that looks at both,
+    /// waiting for neither, finds the io lock taken and the state lock free,
+    /// and its refusal is the stale answer.
+    #[tokio::test]
+    async fn a_merged_texts_check_is_asked_with_the_io_lock_held_and_the_state_lock_free() {
+        let base = "one\ntwo\nthree\n";
+        let fx = fixture(&[("a.md", base)]);
+        let ws = &fx.workspace;
+        seed_cold_checkpoint(
+            ws,
+            "a.md",
+            base.as_bytes(),
+            ws.stat("a.md").unwrap().mtime_ns,
+            7,
+        );
+        let (page, _rx) = attach(&fx, "a.md", "w", None).await;
+        let session = Arc::clone(page.session());
+        page.push(
+            Ok(ws),
+            7,
+            None,
+            vec![update("c1", json!([[3, "ONE"], base.len() - 3]))],
+        )
+        .await
+        .expect("fixture: the page's push");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let check = {
+            let (session, seen) = (Arc::clone(&session), Arc::clone(&seen));
+            move |_: &str| {
+                let state_free = session.state.try_lock().is_ok();
+                let io_held = session.io_lock.try_lock().is_err();
+                seen.lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push((state_free, io_held));
+                false
+            }
+        };
+        let answer = session
+            .replace_document(
+                ws,
+                &fx.self_writes,
+                HTTP_CLIENT,
+                "one\ntwo\nTHREE\n",
+                WritePreconditions::default(),
+                &Freezes::default(),
+                PUSH_RECORD_DEADLINE,
+                test_cover("a.md").await,
+                Some(&check as &MergedCheck),
+            )
+            .await;
+        let refused = matches!(
+            answer,
+            Ok(DocReplaceOutcome::Refused {
+                outcome: HttpReplaceOutcome::Stale { .. },
+                ..
+            })
+        );
+        let seen = seen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        assert_eq!(
+            (refused, seen),
+            (true, vec![(true, true)]),
+            "(the write refused as stale, (the state lock free, the io lock held) at each call of \
+             the check)"
+        );
+    }
+
+    /// The retirement of a delete or a move, whose file has gone, reads no
+    /// freeze: under one, a live session whose file is gone is retired, the
+    /// session removed and its history retired.
+    #[tokio::test]
+    async fn a_retirement_under_a_freeze_retires_the_session_its_file_left() {
+        let (fx, _page, session) = session_whose_file_is_gone().await;
+        let frozen = fx.registry.freeze();
+        let lease = destination_lease(&fx).await;
+        let retired = fx
+            .registry
+            .retire_removed("a.md", &fx.workspace, &lease)
+            .await;
+        drop((frozen, lease));
+        assert_eq!(
+            (
+                format!("{retired:?}"),
+                session.is_removed(),
+                history_stored(&fx)
+            ),
+            ("Ok(())".to_string(), true, false),
+            "(the retirement's answer, the session removed, its history stored)"
+        );
     }
 
     #[tokio::test]

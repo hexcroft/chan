@@ -1282,6 +1282,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         // One gate, shared by both editor registries and the routes.
         doc_sessions: Arc::new(doc_sessions::DocRegistry::with_gate(Arc::clone(&gate))),
         scene_sessions: Arc::new(scene_sessions::SceneRegistry::with_gate(Arc::clone(&gate))),
+        provisional_folders: Arc::default(),
         gate,
         shutdown_rx,
         scope_registry,
