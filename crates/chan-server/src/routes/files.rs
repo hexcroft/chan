@@ -3420,6 +3420,38 @@ pub(super) mod move_cutoff_length {
     }
 }
 
+/// Sets the length that stands in for [`DELETE_SETTLE_WAIT`] in the wait
+/// before the check of every later staged delete under a workspace root,
+/// read where the check is handed to its lane worker
+/// ([`check_staged_removal`]). A root no test set keeps
+/// [`DELETE_SETTLE_WAIT`].
+#[cfg(test)]
+pub(super) mod delete_settle_length {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Duration;
+
+    static LENGTHS: LazyLock<Mutex<HashMap<PathBuf, Duration>>> = LazyLock::new(Default::default);
+
+    /// Wait out `length` in place of [`super::DELETE_SETTLE_WAIT`] before
+    /// the check of every later staged delete under `root`.
+    pub(crate) fn set(root: &Path, length: Duration) {
+        LENGTHS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, "").0, length);
+    }
+
+    pub(super) fn get(root: &Path) -> Option<Duration> {
+        LENGTHS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&super::hold_key(root, "").0)
+            .copied()
+    }
+}
+
 /// Holds a move at its gap, on the route's task once its seal is done
 /// ([`seal_move`]) and it turned ([`MoveHold::turn`]), before its exclusive
 /// re-entry ([`reenter_for_renames`]): once per item, in request order,
@@ -3960,6 +3992,21 @@ const DELETE_FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(1
 /// shared under a re-entry of its own ([`clean_up_staged_delete`]), so the
 /// tree is held shared for no longer than one batch.
 const DELETE_BATCH_OPS: usize = 64;
+
+/// How long after the last write a staged delete knows of the check of its
+/// original begins ([`check_staged_removal`]): chan-workspace's check
+/// ([`Workspace::verify_removal`](chan_workspace::Workspace::verify_removal))
+/// never verifies a file modified less than this long before it hashes it,
+/// and finds such a file drifted, so a note saved an instant before its
+/// delete would be copied again and kept beside its name. That bound is
+/// private to chan-workspace; a test of a note saved an instant before its
+/// delete holds the two together.
+const DELETE_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The longest a staged delete's wait before its check sleeps between two
+/// looks at its job's cancel ([`sleep_unless_cancelled`]), so the lane's
+/// shutdown ends the wait within it.
+const DELETE_SETTLE_SLICE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// How long after its request was received a move, `POST /api/move` or a
 /// transfer's move, waits for the path gate and for its link rewrite: its
@@ -13702,6 +13749,16 @@ struct DeleteFlags {
     drawings: Vec<crate::scene_sessions::Leaving>,
 }
 
+impl DeleteFlags {
+    /// The paths of the flagged sessions' files, the documents' then the
+    /// drawings'.
+    fn paths(&self) -> Vec<String> {
+        let documents = self.documents.iter().map(|leaving| leaving.path());
+        let drawings = self.drawings.iter().map(|leaving| leaving.path());
+        documents.chain(drawings).map(str::to_owned).collect()
+    }
+}
+
 /// A folder's delete on the trash's device in its fenced state, from its turn
 /// ([`MutationPaths::into_fenced`]) to its removal's job ([`delete_folder`]):
 /// its flags, its reservation and its plan, and its admission's fenced value,
@@ -14197,7 +14254,9 @@ type ParkedStage = std::sync::Mutex<Option<chan_workspace::StagedRemoval>>;
 /// A staged delete in its fenced state, from its turn to its publication's
 /// lease ([`delete_staged`]): its flags; `R`, its reservation until its
 /// staging takes it into the stage, and nothing from then on; the hidden name
-/// its removal reserved; its plan; its job parked on the transfer lane, which
+/// its removal reserved; its plan; the last write of chan's own its read
+/// found ([`latest_write`]), which its check waits out; its job parked on
+/// the transfer lane, which
 /// holds its slot and, from its staging, its stage ([`ParkedStage`]); and its
 /// admission's fenced value, whose claim keeps its fences raised over its
 /// folder or its file and the hidden name. It holds no tree, no key, no io
@@ -14213,6 +14272,7 @@ struct StagedDelete<R> {
     reservation: R,
     hidden: String,
     plan: chan_workspace::RemovalPlan,
+    written: Option<std::time::SystemTime>,
     job: crate::bulk_transfer::ParkedBulkJob<ParkedStage>,
     fenced: crate::state::FencedPaths,
 }
@@ -14233,8 +14293,9 @@ struct StagedDelete<R> {
 ///    reservation is given back on the blocking pool ([`give_back`]).
 /// 2. The admission and the work under it, on this task, up to the turn
 ///    into the fenced state ([`turn_staged_delete`]), a folder's plan ahead
-///    of its flags and a file's after them, then a test build's gap seam
-///    (`delete_gap_hold`).
+///    of its flags and a file's after them, and once its sessions are
+///    flagged the read of the last write of chan's own it can know of
+///    ([`latest_write`]), then a test build's gap seam (`delete_gap_hold`).
 /// 3. The staging, on a lane worker under the fences alone
 ///    ([`stage_turned_delete`]): the job parks again with the stage, or ends
 ///    and the way back is answered.
@@ -14274,9 +14335,9 @@ struct StagedDelete<R> {
 ///    answer of a folder kept so ([`delete_displaced_response`]). Issued: the
 ///    settle under the lease the job answered ([`settle_deleted_folder`]),
 ///    and the lease let go.
-/// 7. The check and its one copy again, on a lane worker under the fences
-///    alone, the job's last phase, which frees the slot
-///    ([`check_staged_removal`]).
+/// 7. The wait for that write to settle, the check and its one copy again,
+///    on a lane worker under the fences alone, the job's last phase, which
+///    frees the slot ([`check_staged_removal`]).
 /// 8. The batches and the release, each under a shared re-entry of its own
 ///    ([`clean_up_staged_delete`]).
 /// 9. The forget under the claim alone ([`forget_under_claim`]), which drops
@@ -14354,6 +14415,7 @@ async fn delete_staged(
         fenced,
         flags,
         plan,
+        written,
         job,
         ..
     } = turned;
@@ -14415,7 +14477,7 @@ async fn delete_staged(
     };
     let settled = settle_deleted_folder(state, workspace, &keys, flags, &lease).await;
     drop(lease);
-    let issued = check_staged_removal(workspace, path, job, issued).await;
+    let issued = check_staged_removal(workspace, path, job, issued, written).await;
     let cleanup = clean_up_staged_delete(workspace, path, &fenced, issued).await;
     forget_under_claim(workspace, path, fenced).await;
     staged_delete_response(path, settled, cleanup)
@@ -14463,9 +14525,19 @@ fn delete_cancelled() -> Response {
 /// that fails its error; then under its lease, over the keys at or under
 /// `path`, the editors' freeze and the cold sources ([`prepare_for_delete`]);
 /// then, for a folder where `folder` says so, the plan
-/// ([`plan_folder_removal`]), the flags ([`flag_for_delete`]) and the
-/// readiness look ([`ready_for_delete`]), and for a file the flags, the
-/// readiness look and the plan ([`plan_staged_removal`]).
+/// ([`plan_folder_removal`]), the flags ([`flag_for_delete`]), the readiness
+/// look ([`ready_for_delete`]) and the read of its flagged sessions' last
+/// writes ([`read_flagged_writes`]), and for a file the flags, the readiness
+/// look and the plan with the read of its own and its sessions' last writes
+/// ([`plan_staged_removal`]).
+///
+/// Each read comes once the flags and the readiness look are done, so that
+/// nothing of chan's writes at or under `path` any more: the latest
+/// modification time it finds ([`latest_write`]), kept in the turned delete,
+/// is the last write of chan's own the delete can know of, which its check
+/// waits out ([`check_staged_removal`]). A folder's read walks no folder: a
+/// file no live session holds was not written by a session of chan's in the
+/// delete's last moments.
 ///
 /// A folder's plan comes ahead of its flags, as on the trash's device: it
 /// records the folder itself, which no write of a session under it changes,
@@ -14557,11 +14629,16 @@ async fn turn_staged_delete(
             take_back_unturned(workspace, Some(flags), reservation, job, paths, refusal).await,
         );
     }
-    let (reservation, plan) = match folder_plan {
-        Some(plan) => (reservation, plan),
+    let mut files = flags.paths();
+    let (reservation, plan, written) = match folder_plan {
+        Some(plan) => {
+            let written = read_flagged_writes(workspace, path, &paths.lease, files).await;
+            (reservation, plan, written)
+        }
         None => {
-            let (reservation, planned) =
-                match plan_staged_removal(workspace, &paths.lease, reservation).await {
+            files.push(path.to_owned());
+            let (reservation, planned, written) =
+                match plan_staged_removal(workspace, &paths.lease, reservation, files).await {
                     Ok(planned) => planned,
                     Err(failed) => {
                         drop(flags);
@@ -14571,7 +14648,7 @@ async fn turn_staged_delete(
                     }
                 };
             match planned {
-                Ok(plan) if !plan.is_folder() => (reservation, plan),
+                Ok(plan) if !plan.is_folder() => (reservation, plan, written),
                 refused => {
                     let error = match refused {
                         Err(error) => error,
@@ -14598,6 +14675,7 @@ async fn turn_staged_delete(
         reservation,
         hidden,
         plan,
+        written,
         job,
         fenced: paths.into_fenced(),
     };
@@ -14630,17 +14708,20 @@ async fn take_back_unturned(
 /// the blocking pool that holds a share of `held` until it ends, takes
 /// `reservation` and hands it back with the plan's answer
 /// ([`Workspace::plan_removal`](chan_workspace::Workspace::plan_removal)),
-/// which makes no device probe, the reservation's mode being final. A job
-/// that does not return answers how its task failed, the reservation gone
-/// with it.
+/// which makes no device probe, the reservation's mode being final, and with
+/// the latest modification time of `files`, the file's own and its flagged
+/// sessions' ([`latest_write`]). A job that does not return answers how its
+/// task failed, the reservation gone with it.
 async fn plan_staged_removal(
     workspace: &Arc<chan_workspace::Workspace>,
     held: &crate::path_gate::Lease,
     mut reservation: chan_workspace::RemovalReservation,
+    files: Vec<String>,
 ) -> Result<
     (
         chan_workspace::RemovalReservation,
         chan_workspace::Result<chan_workspace::RemovalPlan>,
+        Option<std::time::SystemTime>,
     ),
     super::BlockingTaskFailed,
 > {
@@ -14650,10 +14731,66 @@ async fn plan_staged_removal(
         move || {
             let _cover = cover;
             let planned = workspace.plan_removal(&mut reservation, &|| false);
-            (reservation, planned)
+            let written = latest_write(&workspace, &files);
+            (reservation, planned, written)
         }
     })
     .await
+}
+
+/// The read of a staged folder's last writes ([`turn_staged_delete`]), under
+/// its lease `held`, once its sessions are flagged and found ready: where it
+/// flagged a session, one job of the blocking pool that holds a share of
+/// `held` until it ends and answers the latest modification time of `files`,
+/// the flagged sessions' ([`latest_write`]). None where it flagged no
+/// session, and none where the job did not return, which is logged at warn
+/// and refuses nothing.
+async fn read_flagged_writes(
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    held: &crate::path_gate::Lease,
+    files: Vec<String>,
+) -> Option<std::time::SystemTime> {
+    if files.is_empty() {
+        return None;
+    }
+    let read = run_blocking("delete read", {
+        let workspace = Arc::clone(workspace);
+        let cover = held.share();
+        move || {
+            let _cover = cover;
+            latest_write(&workspace, &files)
+        }
+    })
+    .await;
+    read.unwrap_or_else(|_| {
+        tracing::warn!(
+            path = %path,
+            "delete: the read of a staged folder's last writes did not return; its check waits \
+             for none"
+        );
+        None
+    })
+}
+
+/// The latest modification time among the files at `paths`
+/// ([`Workspace::stat`](chan_workspace::Workspace::stat)): the last write of
+/// chan's own a staged delete can know of ([`turn_staged_delete`]). A path
+/// that is a folder, a look that fails and a time the look does not give each
+/// count as none and refuse nothing. Blocking.
+fn latest_write(
+    workspace: &chan_workspace::Workspace,
+    paths: &[String],
+) -> Option<std::time::SystemTime> {
+    paths
+        .iter()
+        .filter_map(|path| workspace.stat(path).ok())
+        .filter(|stat| !stat.is_dir)
+        .filter_map(|stat| u64::try_from(stat.mtime_ns?).ok())
+        .filter_map(|nanos| {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(nanos))
+        })
+        .max()
 }
 
 /// The staging of a staged delete ([`delete_staged`]): its parked job
@@ -14684,6 +14821,7 @@ async fn stage_turned_delete(
         reservation,
         hidden,
         plan,
+        written,
         job,
     } = turned;
     let staging = job.resume_parking({
@@ -14696,6 +14834,7 @@ async fn stage_turned_delete(
             reservation: (),
             hidden,
             plan,
+            written,
             job,
             fenced,
         }),
@@ -14890,8 +15029,16 @@ struct CheckedRemoval {
 /// publication's lease let go ([`delete_staged`]): its parked job
 /// resumed a last time on a lane worker with the issued removal and a handle
 /// of the workspace, which takes no lock of the gate or of a session and
-/// waits for nothing but the disk, while this task holds the fences alone.
-/// The work checks what is under its hidden name against its copy
+/// waits for nothing but the disk and its own wait, while this task holds
+/// the fences alone. The work first waits for `written`, the last write of
+/// chan's own the delete read ([`turn_staged_delete`]), to be
+/// [`DELETE_SETTLE_WAIT`] old ([`delete_settle_wait`]), so the check finds no
+/// note chan wrote an instant before the delete too recent to verify: never
+/// longer than that from the wait's start, and not at all where no write was
+/// kept or it is that old already, so a delete of anything older takes no
+/// longer; the wait asks the job's own cancel between two slices of its
+/// sleep, and a cancel ends it at once ([`sleep_unless_cancelled`]). Then
+/// the work checks what is under its hidden name against its copy
 /// ([`Workspace::verify_removal`](chan_workspace::Workspace::verify_removal))
 /// and, where that found files drifted, copies them again once
 /// ([`Workspace::recopy_drifted`](chan_workspace::Workspace::recopy_drifted)),
@@ -14907,11 +15054,17 @@ async fn check_staged_removal(
     path: &str,
     job: crate::bulk_transfer::ParkedBulkJob<ParkedStage>,
     issued: chan_workspace::RemovalIssued,
+    written: Option<std::time::SystemTime>,
 ) -> Option<chan_workspace::RemovalIssued> {
     use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+    let settle = DELETE_SETTLE_WAIT;
+    #[cfg(test)]
+    let settle = delete_settle_length::get(workspace.root()).unwrap_or(settle);
     let checking = job.resume_parking({
         let workspace = Arc::clone(workspace);
         move |_, cancel| {
+            let wait = delete_settle_wait(written, std::time::SystemTime::now(), settle);
+            sleep_unless_cancelled(wait, cancel);
             let mut issued = issued;
             let cancelled = || cancel.is_cancelled();
             let checked = workspace.verify_removal(&mut issued, &cancelled);
@@ -14963,6 +15116,44 @@ async fn check_staged_removal(
         );
     }
     Some(issued)
+}
+
+/// How long the check of a staged delete waits before it begins
+/// ([`check_staged_removal`]), from `written`, the last write of chan's own
+/// the delete read, and `now`, the clock as the wait begins: until `written`
+/// is `settle` behind the clock, and never longer than `settle`, so a write
+/// ahead of the clock is not waited out further. No write waits for nothing,
+/// and neither does one `settle` old. `settle` is [`DELETE_SETTLE_WAIT`],
+/// which a test build may stand another length in for. The check reads its
+/// own clock after the wait has ended, so a file the wait covered is then
+/// older than chan-workspace's bound, as that bound requires.
+fn delete_settle_wait(
+    written: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+    settle: std::time::Duration,
+) -> std::time::Duration {
+    let Some(settled) = written.and_then(|written| written.checked_add(settle)) else {
+        return std::time::Duration::ZERO;
+    };
+    settled
+        .duration_since(now)
+        .unwrap_or(std::time::Duration::ZERO)
+        .min(settle)
+}
+
+/// Sleep `wait` on the calling lane worker, in slices of at most
+/// [`DELETE_SETTLE_SLICE`], asking `cancel` before each: a cancel, which
+/// only the lane's shutdown sets for a delete, ends the wait at once. No
+/// slice sleeps past `wait` from the wait's start. Blocking.
+fn sleep_unless_cancelled(wait: std::time::Duration, cancel: &crate::bulk_transfer::BulkCancel) {
+    let until = std::time::Instant::now() + wait;
+    while !cancel.is_cancelled() {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(DELETE_SETTLE_SLICE));
+    }
 }
 
 /// How the cleanup of a staged delete ended ([`clean_up_staged_delete`]).
@@ -31168,6 +31359,227 @@ mod text_safety_tests {
             ),
             "(the answer, its words the failed task's, f/a.md, the page heard `removed`, its next \
              push, the folder's note, what the gate holds, the slot free): {body}"
+        );
+    }
+
+    // ---- a staged delete's wait for the last write it knows of ------------
+
+    /// How long a test of a staged delete's wait before its check gives the
+    /// delete to answer on the real clock: [`super::DELETE_SETTLE_WAIT`] and
+    /// the copy of a small file or folder, with room to spare.
+    const SETTLED_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A note saved an instant before its delete is deleted, not kept: a file
+    /// written just before the request with a clean live document at it, and
+    /// a folder whose one live document's file was written just before the
+    /// request, every other file under it set [`BACKDATED`] back. Each delete
+    /// waits out [`super::DELETE_SETTLE_WAIT`] from the note's last write
+    /// before its check, which then verifies the note: 204 with no body, no
+    /// sooner than that after the note's modification time and within
+    /// [`SETTLED_ANSWER`]; nothing at the path, under a hidden name or beside
+    /// the name; the trash lists the file or the folder once, and it restores
+    /// the note's bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_note_saved_an_instant_before_its_delete_is_deleted_not_kept() {
+        let mut seen = Vec::new();
+        for (path, note, beside) in [("a.md", "a.md", "a copy.md"), ("f", "f/live.md", "f copy")] {
+            let (fx, _forced) = staged_app();
+            let workspace = fx.state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            if path == "f" {
+                workspace.write_text("f/old.md", "old\n").unwrap();
+                workspace.write_text("f/sub/older.md", "older\n").unwrap();
+                backdate_tree(&root, "f");
+            }
+            workspace.write_text(note, "saved\n").unwrap();
+            let (_page, _frames, _) = attach_page(&fx.state, note, "w-page").await;
+            let modified = std::fs::metadata(root.join(note))
+                .unwrap()
+                .modified()
+                .unwrap();
+            let start = std::time::Instant::now();
+            let (status, body) = tokio::time::timeout(
+                SETTLED_ANSWER,
+                http(&fx.state, "DELETE", &format!("/api/fs/{path}"), ""),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the delete of {path} answers within SETTLED_ANSWER"));
+            let settled = std::time::SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age >= super::DELETE_SETTLE_WAIT);
+            seen.push((
+                path,
+                (status, body),
+                (settled, start.elapsed() < SETTLED_ANSWER),
+                (
+                    root.join(path).exists(),
+                    hidden_names(&workspace),
+                    root.join(beside).exists(),
+                ),
+                listed_in_trash(&workspace),
+                restored(&workspace, note),
+            ));
+        }
+        assert_eq!(
+            seen,
+            ["a.md", "f"]
+                .map(|path| (
+                    path,
+                    (StatusCode::NO_CONTENT, Value::Null),
+                    (true, true),
+                    (false, Vec::<String>::new(), false),
+                    vec![path.to_string()],
+                    Some("saved\n".to_string()),
+                ))
+                .to_vec(),
+            "(the path, (the answer, its body), (answered no sooner than the wait after the \
+             note's last write, within the bound), (a file at the path, the hidden names, a \
+             name kept beside it), the trash's listing, the note restored)"
+        );
+    }
+
+    /// The length of a staged delete's wait before its check, read from its
+    /// function alone at a fixed instant, with no clock read and no sleep:
+    /// no write waits for nothing, and neither does one
+    /// [`super::DELETE_SETTLE_WAIT`] or [`BACKDATED`] behind the clock; one a
+    /// second behind it waits a second; one at the clock waits the whole
+    /// wait, and so does one [`BACKDATED`] ahead of it, never more.
+    #[test]
+    fn a_staged_deletes_wait_lasts_until_its_last_write_is_settled_and_never_longer() {
+        use super::{delete_settle_wait, DELETE_SETTLE_WAIT};
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let wait =
+            |written: Option<SystemTime>| delete_settle_wait(written, now, DELETE_SETTLE_WAIT);
+        assert_eq!(
+            [
+                wait(None),
+                wait(Some(now - DELETE_SETTLE_WAIT)),
+                wait(Some(now - BACKDATED)),
+                wait(Some(now - Duration::from_secs(1))),
+                wait(Some(now)),
+                wait(Some(now + BACKDATED)),
+            ],
+            [
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::from_secs(1),
+                DELETE_SETTLE_WAIT,
+                DELETE_SETTLE_WAIT,
+            ],
+            "(no write, one the wait's length behind the clock, one an hour behind, one a second \
+             behind, one at the clock, one an hour ahead)"
+        );
+    }
+
+    /// How far apart a staged delete with no recent write may reach its
+    /// metadata's publication and its check: well under
+    /// [`super::DELETE_SETTLE_WAIT`].
+    const UNWAITED: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// A file [`BACKDATED`] back is not waited for: its staged delete answers
+    /// 204 within [`SETTLED_ANSWER`], reaching its metadata's publication and
+    /// then its check, which begins less than [`UNWAITED`] after the
+    /// publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_staged_delete_of_an_old_file_begins_its_check_at_once() {
+        use chan_workspace::removal_hooks::{at, Step};
+        let (fx, _forced) = staged_app();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "old\n").unwrap();
+        backdate(workspace.root(), "a.md");
+        let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hooks = [Step::MetaPublished, Step::Verifying].map(|step| {
+            let reached = Arc::clone(&reached);
+            at(&workspace.root().join("a.md"), step, move || {
+                reached
+                    .lock()
+                    .unwrap()
+                    .push((step, std::time::Instant::now()));
+            })
+        });
+        let (status, body) = tokio::time::timeout(
+            SETTLED_ANSWER,
+            http(&fx.state, "DELETE", "/api/fs/a.md", ""),
+        )
+        .await
+        .expect("the delete answers within SETTLED_ANSWER");
+        let reached = reached.lock().unwrap().clone();
+        let steps: Vec<Step> = reached.iter().map(|&(step, _)| step).collect();
+        let at_once = match reached[..] {
+            [(_, published), (_, verifying)] => verifying.duration_since(published) < UNWAITED,
+            _ => false,
+        };
+        assert_eq!(
+            (status, steps, at_once),
+            (
+                StatusCode::NO_CONTENT,
+                vec![Step::MetaPublished, Step::Verifying],
+                true
+            ),
+            "(the answer, the steps reached in order, the check begun within UNWAITED of the \
+             publication): {body}"
+        );
+    }
+
+    /// The length the test of a lane that shuts down sets a staged delete's
+    /// wait before its check to: far past [`SETTLED_ANSWER`], so only a wait
+    /// the shutdown ends lets the delete answer within it.
+    const SHUT_DOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The lane's shutdown ends a staged delete's wait before its check at
+    /// once. With the wait's length set to [`SHUT_DOWN_WAIT`] for the
+    /// workspace (`delete_settle_length`) and a file written just before the
+    /// request, the lane shuts down once the delete's metadata is published
+    /// and the gate holds its fences alone, which it does from the lease's
+    /// drop after the settle, right as its check is handed to a lane worker:
+    /// the delete answers 200 with `kept_as` null within [`SETTLED_ANSWER`],
+    /// its check begun after the shutdown or not at all, and nothing is at
+    /// the path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lane_that_shuts_down_ends_a_staged_deletes_wait_at_once() {
+        use chan_workspace::removal_hooks::{at, Step};
+        let (mut fx, _forced) = staged_app();
+        let state = Arc::clone(&fx.state);
+        let workspace = state.try_workspace().unwrap();
+        super::delete_settle_length::set(workspace.root(), SHUT_DOWN_WAIT);
+        workspace.write_text("a.md", "saved\n").unwrap();
+        let (published, _published) = step_reached(&workspace, "a.md", Step::MetaPublished);
+        let verifying = Arc::new(std::sync::Mutex::new(None));
+        let _verifying = at(&workspace.root().join("a.md"), Step::Verifying, {
+            let verifying = Arc::clone(&verifying);
+            move || *verifying.lock().unwrap() = Some(std::time::Instant::now())
+        });
+        let deleting = start_delete(&state, "a.md");
+        let waiting = within_ten_seconds(|| {
+            published.load(std::sync::atomic::Ordering::SeqCst)
+                && held_by_gate(&state) == (0, true, false)
+        })
+        .await;
+        let shutting = std::time::Instant::now();
+        let dropping = shut_lane_down(&mut fx).await;
+        let answer = tokio::time::timeout(SETTLED_ANSWER, deleting)
+            .await
+            .expect("the delete answers within SETTLED_ANSWER once its lane shuts down")
+            .unwrap();
+        dropping.join().unwrap();
+        let checked = *verifying.lock().unwrap();
+        assert_eq!(
+            (
+                waiting,
+                answer,
+                checked.is_none_or(|checked| checked > shutting),
+                workspace.root().join("a.md").exists(),
+            ),
+            (
+                true,
+                (StatusCode::OK, None, json!({"kept_as": null})),
+                true,
+                false,
+            ),
+            "(the delete published with the gate holding its fences alone, the answer, its check \
+             begun after the shutdown or not at all, a file at the path)"
         );
     }
 
