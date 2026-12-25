@@ -2591,7 +2591,9 @@ impl SceneRegistry {
             // session the move leaves, with nothing folded in, loaded or
             // registered. From here to its registration the attach holds the
             // path's key, under which alone a move's hold is set, so no later
-            // look of the attach meets one.
+            // look of the attach meets one. A hold outlives the move's keys,
+            // and from the move's seal to its settle the move's fence refuses
+            // a second attach at its admission.
             if self
                 .get(path)
                 .is_some_and(|session| session.lock_state().held_by_move())
@@ -3320,8 +3322,9 @@ impl SceneRegistry {
     /// holds its record slot too. A push the flag refused stays unsent in its
     /// canvas, which dials again and meets the session once the move settles
     /// it; one taken before the flag is in the file the move takes. The
-    /// answer's [`MoveIo`] keeps the io lock, so no reconcile reads the disk
-    /// into the session until the move lets it go. A session in a conflict is
+    /// answer's [`MoveIo`] keeps the io lock to the move's seal, so no
+    /// reconcile reads the disk into the session meanwhile, and from the seal
+    /// the move's fences refuse one at its admission. A session in a conflict is
     /// not asked to write, as [`Self::flush_path`] says. Any answer but
     /// [`MoveWrite::Marked`] leaves the token's flag as it is, for the token
     /// to take back.
@@ -3713,8 +3716,9 @@ pub(crate) enum MoveWrite {
 
 /// The io lock a move's write of a drawing took
 /// ([`SceneRegistry::write_for_move`]), under a share of the move's lease,
-/// held through the rename so that no reconcile reads the disk into the
-/// session meanwhile, as the document registry's
+/// held to the move's seal so that no reconcile reads the disk into the
+/// session meanwhile, and from there the move's fences refuse a reconcile
+/// at its admission, as the document registry's
 /// [`MoveIo`](crate::doc_sessions::MoveIo) is. Dropping it lets the io lock
 /// go, then the share; the session stays marked, its mark the token's
 /// ([`Leaving`]).
@@ -3767,10 +3771,6 @@ impl Leaving {
 
     /// Whether the session is marked by this token, read under its state
     /// lock.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only tests read a token's mark")
-    )]
     pub(crate) fn owns_mark(&self) -> bool {
         matches!(
             self.session.lock_state().move_state,

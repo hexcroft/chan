@@ -1979,20 +1979,6 @@ mod tests {
             .status()
     }
 
-    /// Whether `count` holders reach the lock of `path` within ten seconds:
-    /// a dial that waits for a move counts beside the move. Both registries
-    /// take the tenant's one set of path locks.
-    async fn path_lock_users_reach(state: &AppState, path: &str, count: usize) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.gate.test_users(path) < count {
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        true
-    }
-
     /// The types of the frames a socket hears until it is silent for 300 ms.
     async fn types_until_quiet(client: &mut Client) -> Vec<String> {
         let mut heard = Vec::new();
@@ -2006,8 +1992,10 @@ mod tests {
     /// A board with no move of its own pushes while another page's move
     /// holds the drawing, between the move's write and its settle: the push
     /// is refused `moving`, a reason the board dials again on, and none of
-    /// it is taken. The board's dial waits for the move and meets the
-    /// session as the move left it. Where the rename failed (another file has
+    /// it is taken. The board's dial meets the move's fence and is not
+    /// answered while the move waits at its gap; let go within the dial's
+    /// deadline, the move ends and the dial meets the session as the move
+    /// left it. Where the rename failed (another file has
     /// the name), that is the session at the path as it was, which takes the
     /// board's element; where it went through, a removed session, which
     /// refuses it `removed`, and the moved file lacks it.
@@ -2057,7 +2045,6 @@ mod tests {
             let (refusal, refusal_close) = answer_to_push(&mut board).await;
             let mut redial = dial(address, "b.excalidraw").await;
             assert_eq!(next_frame(&mut redial).await["type"], "hello");
-            let waited = path_lock_users_reach(&state, "b.excalidraw", 2).await;
             let answered_while_held =
                 text_within(&mut redial, std::time::Duration::from_millis(200)).await;
             assert!(release.send(()).is_ok(), "fixture: the move lets go");
@@ -2090,7 +2077,6 @@ mod tests {
                 rename_fails,
                 refusal,
                 refusal_close,
-                waited,
                 answered_while_held,
                 moved,
                 opening,
@@ -2116,7 +2102,6 @@ mod tests {
                     true,
                     refusal.clone(),
                     moving_close.clone(),
-                    true,
                     None,
                     axum::http::StatusCode::CONFLICT,
                     owned(&["snapshot"]),
@@ -2130,7 +2115,6 @@ mod tests {
                     false,
                     refusal,
                     moving_close,
-                    true,
                     None,
                     axum::http::StatusCode::OK,
                     owned(&["snapshot", "removed"]),
@@ -2141,10 +2125,144 @@ mod tests {
                     Some(false),
                 ),
             ],
-            "(the rename fails, the answer to the push during the move, its close, the \
-             redial waited on the path's lock, a frame it heard while the move held, the \
-             move, the redial's opening, the answer to its push, its reason, its close, \
-             whether b.excalidraw and c.excalidraw hold the element after a flush)"
+            "(the rename fails, the answer to the push during the move, its close, a frame \
+             the redial heard while the move held, the move, the redial's opening, the answer \
+             to its push, its reason, its close, whether b.excalidraw and c.excalidraw hold \
+             the element after a flush)"
+        );
+    }
+
+    /// Both dials meet a move whose renames hold the tenant's tree
+    /// exclusive, on real sockets and the real clock. The move waits under
+    /// its exclusive lease, the destination's name taken in its gap by
+    /// another file: the board's push is refused `moving` at once, while a
+    /// redial of the moving drawing and a dial of another drawing each hear
+    /// their hello, then a `path-busy` error, then a 1008 close naming it, at
+    /// the admission's deadline. Let go, the move answers 409, and a redial of
+    /// each drawing attaches, the moving drawing's taking the board's push.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drawing_dials_while_a_moves_renames_hold_the_tree_hear_path_busy_and_attach_once_it_ends(
+    ) {
+        use futures::SinkExt;
+        let ten = std::time::Duration::from_secs(10);
+        let board_text = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        let push = json!({
+            "type": "push",
+            "elements": [{"id": "typed", "type": "rectangle", "version": 1,
+                          "versionNonce": 1, "index": "a1", "isDeleted": false}],
+        })
+        .to_string();
+        let (_cfg, root, state) = board_state();
+        let workspace = state.try_workspace().unwrap();
+        workspace
+            .write_text("other.excalidraw", board_text)
+            .unwrap();
+        let (address, server) = serve(state.clone()).await;
+        let mut board = dial(address, "b.excalidraw").await;
+        assert_eq!(next_frame(&mut board).await["type"], "hello");
+        assert_eq!(next_frame(&mut board).await["type"], "snapshot");
+        let (at_gap, gap) =
+            crate::routes::files::move_gap_hold::hold(workspace.root(), "b.excalidraw");
+        let (at_exclusive, exclusive) =
+            crate::routes::files::move_exclusive_hold::hold(workspace.root(), "b.excalidraw");
+        let moving = tokio::spawn(post_move(state.clone(), "b.excalidraw", "c.excalidraw"));
+        assert!(
+            matches!(tokio::time::timeout(ten, at_gap).await, Ok(Ok(()))),
+            "fixture: the move reaches its gap"
+        );
+        workspace.write_text("c.excalidraw", board_text).unwrap();
+        assert!(gap.send(()).is_ok(), "fixture: the move waits at its gap");
+        assert!(
+            matches!(tokio::time::timeout(ten, at_exclusive).await, Ok(Ok(()))),
+            "fixture: the move reaches its exclusive lease"
+        );
+        let tree_exclusive = crate::path_gate::top_level(async {
+            state
+                .gate
+                .try_admit(crate::path_gate::Op::Flush, "c.md")
+                .is_none()
+        })
+        .await
+            && state.gate.test_users("b.excalidraw") == 1;
+        let pushed = std::time::Instant::now();
+        board
+            .send(tokio_tungstenite::tungstenite::Message::text(push.clone()))
+            .await
+            .expect("send the push");
+        let (refusal, refusal_close) = answer_to_push(&mut board).await;
+        let refused_at_once = pushed.elapsed() < crate::path_gate::ADMISSION_WAIT;
+        let dialed = std::time::Instant::now();
+        let (redial, unrelated) = tokio::join!(
+            whole_exchange(address, "b.excalidraw"),
+            whole_exchange(address, "other.excalidraw")
+        );
+        let dials_waited = dialed.elapsed() >= crate::path_gate::ADMISSION_WAIT;
+        assert!(
+            exclusive.send(()).is_ok(),
+            "fixture: the move waits under its lease"
+        );
+        let moved = tokio::time::timeout(ten, moving)
+            .await
+            .expect("the move is answered once its seam lets go")
+            .unwrap();
+        let mut again = dial(address, "b.excalidraw").await;
+        let again_opening = (
+            next_frame(&mut again).await["type"].clone(),
+            next_frame(&mut again).await["type"].clone(),
+        );
+        again
+            .send(tokio_tungstenite::tungstenite::Message::text(push))
+            .await
+            .expect("send the push again");
+        let (answer, _) = answer_to_push(&mut again).await;
+        let mut other = dial(address, "other.excalidraw").await;
+        let other_opening = (
+            next_frame(&mut other).await["type"].clone(),
+            next_frame(&mut other).await["type"].clone(),
+        );
+        server.abort();
+        let frames = |texts: Vec<String>| {
+            texts
+                .iter()
+                .map(|text| serde_json::from_str::<Value>(text).expect("server frames are JSON"))
+                .collect::<Vec<_>>()
+        };
+        let busy = (
+            vec![
+                serde_json::from_str::<Value>(HELLO).unwrap(),
+                json!({"type": "error", "reason": "path-busy", "message": "path busy"}),
+            ],
+            Some((1008, "path-busy".to_string())),
+        );
+        let opened = (json!("hello"), json!("snapshot"));
+        assert_eq!(
+            (
+                tree_exclusive,
+                (refusal["reason"].clone(), refusal_close, refused_at_once),
+                (frames(redial.0), redial.1),
+                (frames(unrelated.0), unrelated.1),
+                dials_waited,
+                moved,
+                (again_opening, answer["type"].clone()),
+                other_opening,
+                std::fs::read_to_string(root.path().join("c.excalidraw")).ok(),
+            ),
+            (
+                true,
+                (json!("moving"), Some((1008, "moving".to_string())), true),
+                busy.clone(),
+                busy,
+                true,
+                axum::http::StatusCode::CONFLICT,
+                (opened.clone(), json!("push-ok")),
+                opened,
+                Some(board_text.to_owned()),
+            ),
+            "(the tree exclusive at the move's lease, (the push's refusal, its close, at once), \
+             (the redial of b.excalidraw's frames, its close), (the dial of other.excalidraw's \
+             frames, its close), the dials waited the admission's deadline, the move, (the \
+             opening of a redial of b.excalidraw, the answer to the board's push there), the \
+             opening of a dial of other.excalidraw, c.excalidraw)"
         );
     }
 

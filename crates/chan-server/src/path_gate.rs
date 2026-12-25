@@ -300,7 +300,9 @@ impl<C: OwnedFences> Mutation<C> {
 /// had, and its owner, the claim's ([`OwnedFences`]), re-enters, with the
 /// tree shared ([`Self::reenter`]) or exclusive ([`Self::reenter_exclusive`]).
 ///
-/// A workspace copy is the mutation that turns. A sealed key no fence covers, a
+/// A workspace copy and a move are the mutations that turn: a copy re-enters
+/// shared to publish, and a move re-enters with the tree exclusive for its
+/// renames. A sealed key no fence covers, a
 /// path held by its exact key alone (a copy's destination folder, the root's
 /// key for a copy into the root), is held by nobody in the fenced state: any
 /// admission may take it and let it go, a shared re-entry waits for it as any
@@ -383,13 +385,6 @@ impl<C: OwnedFences> Fenced<C> {
     /// [`Busy`] holds nothing and leaves the value as it was; each call is a
     /// fresh admission with a deadline of its own, and a future dropped
     /// while it waits for its next try holds nothing.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "nothing outside the tests re-enters with the tree exclusive"
-        )
-    )]
     pub(crate) async fn reenter_exclusive(
         &self,
         op: Op,
@@ -460,10 +455,6 @@ impl<C: OwnedFences> Fenced<C> {
 
     /// The sealed keys, sorted: the keys a re-entry takes, shared
     /// ([`Self::reenter`]) or exclusive ([`Self::reenter_exclusive`]).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nothing outside the tests reads the sealed keys")
-    )]
     pub(crate) fn sealed_keys(&self) -> &[String] {
         &self.keys
     }
@@ -1134,14 +1125,6 @@ impl ExclusiveLease {
     /// the sealed keys, which does not own the claim. Nothing turns a lease
     /// exclusive again: an operation that wants the tree exclusive lets its
     /// lease go and re-enters.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "nothing outside the tests re-enters with the tree exclusive, so \
-                      nothing downgrades"
-        )
-    )]
     pub(crate) fn downgrade(self) -> Lease {
         Lease(Arc::new(Holding {
             _guards: self._guards,
@@ -1157,14 +1140,6 @@ impl ExclusiveLease {
     }
 
     /// Whether the lease holds `path`'s key.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "nothing outside the tests re-enters with the tree exclusive, so \
-                      nothing asks an exclusive lease what it holds"
-        )
-    )]
     pub(crate) fn holds(&self, path: &str) -> bool {
         self.keys
             .binary_search_by(|key| key.as_str().cmp(path))

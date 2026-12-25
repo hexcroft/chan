@@ -47,8 +47,10 @@
 //! guard to the blocking job that writes, which takes in the write (token,
 //! baseline, echo) before it lets go, so a caller dropped mid-write cannot
 //! split the write from what the session knows of it. A move of a session's
-//! file holds the lock from its last write of the session through its
-//! rename, the session marked removed meanwhile ([`MoveIo`]). The move's hold
+//! file holds the lock from its last write of the session to its seal
+//! ([`MoveIo`]), and from there to its settle its fences refuse a reconcile
+//! of the path at its admission, the session marked removed meanwhile. The
+//! move's hold
 //! on the session, its flag from its preparation and then its mark, is a
 //! token held apart from the lock ([`Leaving`]).
 //!
@@ -3539,9 +3541,10 @@ pub enum PushError {
     /// A move of the file holds the session, from the move's preparation of
     /// it ([`DocRegistry::prepare_for_move`]) to its settle, and it takes no
     /// edit then. The refusal passes: the page keeps the edit and dials
-    /// again, and the dial waits for the move and meets the session as the
-    /// move left it, the same session at the path where the rename failed
-    /// and a removed one where the file went.
+    /// again. A dial made while the move's fences stand hears `path-busy`
+    /// at its admission's deadline, and one made once the move has ended
+    /// meets the session as the move left it, the same session at the path
+    /// where the rename failed and a removed one where the file went.
     #[error("the file is being moved; the edit was not applied and is sent again later")]
     Moving,
     /// The push was not recorded in the editor-session store by its deadline,
@@ -10259,7 +10262,8 @@ impl DocAttachHandle {
             return Some(PushError::WrongEpoch);
         }
         // A move holds the session: the page dials again, and its attach
-        // waits for the move and meets the session it left. A session
+        // hears `path-busy` at its deadline while the move's fences stand
+        // and meets the session the move left once it has ended. A session
         // removed before the move flagged it is held all the same.
         if st.held_by_move() {
             return Some(PushError::Moving);
@@ -12736,7 +12740,9 @@ impl DocRegistry {
             // A move holds the session: the page dials again and meets the
             // session the move leaves. From here to its registration the
             // attach holds the path's key, under which alone a move's hold is
-            // set, so no later look of the attach meets one.
+            // set, so no later look of the attach meets one. A hold outlives
+            // the move's keys, and from the move's seal to its settle the
+            // move's fence refuses a second attach at its admission.
             if self
                 .get(path)
                 .is_some_and(|session| session.lock_state().held_by_move())
@@ -13686,8 +13692,10 @@ impl DocRegistry {
     /// look at its state, under the record slot. A push the flag refused
     /// stays unsent in its page, which dials again and meets the session once
     /// the move settles it; one that committed before the flag is in the file
-    /// the move takes. The answer's [`MoveIo`] keeps the io lock, so no
-    /// reconcile reads the disk into the session until the move lets it go. A
+    /// the move takes. The answer's [`MoveIo`] keeps the io lock to the
+    /// move's seal, so no reconcile reads the disk into the session
+    /// meanwhile, and from the seal the move's fences refuse one at its
+    /// admission. A
     /// session in a conflict is not asked to write, as [`Self::flush_path`]
     /// says. A pair the session's load left unproven is removed in each round
     /// before the mark, behind a look of the move's own
@@ -14036,8 +14044,9 @@ pub(crate) enum MoveWrite {
 
 /// The io lock a move's write of a session took
 /// ([`DocRegistry::write_for_move`]), under a share of the move's lease, held
-/// through the rename so that no reconcile reads the disk into the session
-/// meanwhile. Dropping it lets the io lock go, then the share; the session
+/// to the move's seal so that no reconcile reads the disk into the session
+/// meanwhile; from there the move's fences refuse a reconcile at its
+/// admission. Dropping it lets the io lock go, then the share; the session
 /// stays marked, its mark the token's ([`Leaving`]).
 pub(crate) struct MoveIo {
     _io: IoGuard,
@@ -14086,10 +14095,6 @@ impl Leaving {
 
     /// Whether the session is marked by this token, read under its state
     /// lock.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only tests read a token's mark")
-    )]
     pub(crate) fn owns_mark(&self) -> bool {
         matches!(
             self.session.lock_state().move_state,

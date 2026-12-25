@@ -12,9 +12,11 @@
 //! read through its insert, a write from its registry re-check through its
 //! rename, and the open-time loader of recovery records around each record it
 //! loads. A move is admitted to the key of every live session's path it
-//! moves, all in one sorted order, from before it writes those sessions
-//! through its rename, so no classic write or attach of those paths lands
-//! between the two.
+//! moves, all in one sorted order, from before it writes those sessions to
+//! its seal; from there to its renames its claim's fences refuse a classic
+//! write or an attach of those paths at its admission, and it takes those
+//! keys again, with the tree exclusive, for its renames. So no classic
+//! write or attach of those paths lands between its write and its rename.
 //!
 //! The map holds an entry only while a holder or a waiter has the path: each
 //! one is counted in before it waits and counted out when its guard drops,

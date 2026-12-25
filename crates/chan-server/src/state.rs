@@ -425,7 +425,8 @@ impl MutationPaths {
     /// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)) or, for a
     /// checked change of names, exclusive
     /// ([`Fenced::reenter_exclusive`](crate::path_gate::Fenced::reenter_exclusive)).
-    /// A workspace copy is the mutation that turns. Meanwhile only the claimed
+    /// A workspace copy and a move are the mutations that turn. Meanwhile only
+    /// the claimed
     /// prefixes are refused: an exact key beside them (a copy's destination
     /// folder, the root's key for a copy into the root) is free to any
     /// admission, so what it guards is looked at again under the re-entered
@@ -521,6 +522,26 @@ impl AppState {
         paths.sort_unstable();
         paths.dedup();
         Ok(paths)
+    }
+
+    /// Whether every path of the tenant's inventory at or under `prefixes`
+    /// now ([`Self::mutation_inventory`], with no exact path) is one of
+    /// `sealed`, sorted: a subset, never an equality. A move sweeps its
+    /// destinations once it is admitted, retiring histories and evicting
+    /// sessions, so its inventory may have lost paths since its seal; what
+    /// this refuses is a path that came. It takes the history index's lock
+    /// and each registry's map lock, each a `std` lock held across no await
+    /// and no file operation, and its work grows with the index's rows
+    /// times the prefixes. An inventory that fails is the error.
+    pub(crate) fn inventory_stands(
+        &self,
+        prefixes: &[String],
+        sealed: &[String],
+    ) -> Result<bool, chan_workspace::ChanError> {
+        let inventory = self.mutation_inventory(prefixes, &[])?;
+        Ok(inventory
+            .iter()
+            .all(|path| sealed.binary_search(path).is_ok()))
     }
 
     /// Admit `op` to a mutation of `prefixes`, the one entry of every route
