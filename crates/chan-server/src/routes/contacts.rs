@@ -432,22 +432,25 @@ impl Batch {
     /// exact key of the folder they go in.
     ///
     /// With nothing held, a close of the editors under way is looked at
-    /// first. Then each note that replaces its contact's own name has its
-    /// document looked up ([`document_writer`]), which loads a stored
-    /// history and keeps the session pinned until the chunk ends: a claim
-    /// would refuse that load, and the lookup admits its own path, so it
-    /// comes before the chunk's admission. A lookup that refuses is its
-    /// note's outcome, `Failed` with the refusal's words, and the note is
-    /// left out of the chunk's claims and turns.
+    /// first: at the first chunk it refuses the request, and at a later
+    /// one it fails each note in the words of a write the close refused.
+    /// Then each note that replaces its contact's own name has its document
+    /// looked up ([`document_writer`]), which loads a stored history and
+    /// keeps the session pinned until the chunk ends: a claim would refuse
+    /// that load, and the lookup admits its own path, so it comes before
+    /// the chunk's admission. A lookup that refuses is its note's outcome,
+    /// `Failed` with the refusal's words, and the note is left out of the
+    /// chunk's claims and turns.
     ///
     /// The first chunk is admitted with the folders it makes, and makes
     /// them ([`Self::admit_first`]); a refusal there is the request's, with
     /// nothing made. A later chunk holds the folder's key alone and makes no
     /// folder; where it is not admitted in time, or its folder may yet be
-    /// taken back ([`Self::settled`]), each of its notes still without an
-    /// outcome is `Failed` with the refusal's words and the import goes on.
-    /// Under the admission each note left has its turn, in input order
-    /// ([`Self::turn`]). The lookups' pins are let go, then the admission.
+    /// taken back or is gone ([`Self::settled`]), each of its notes still
+    /// without an outcome is `Failed` with the refusal's words and the
+    /// import goes on. Under the admission each note left has its turn, in
+    /// input order ([`Self::turn`]). The lookups' pins are let go, then the
+    /// admission.
     async fn chunk(
         &self,
         number: usize,
@@ -460,12 +463,12 @@ impl Batch {
             self.step(import_step::At::Gap(number)).await;
         }
         if editors_closing(&self.state) {
-            let refused = editors_frozen_response(IMPORT);
             if first {
-                return Err(Box::new(refused));
+                return Err(Box::new(editors_frozen_response(IMPORT)));
             }
-            let reason = reason_of(refused).await;
-            outcomes.refuse(self.notes(&range), &reason);
+            // Earlier chunks may have written their notes, so the answer is
+            // the 200, where each note of this chunk fails on its own.
+            outcomes.refuse(self.notes(&range), &write_frozen().await);
             return Ok(());
         }
         let mut docs = Vec::with_capacity(range.len());
@@ -499,9 +502,10 @@ impl Batch {
             };
             #[cfg(test)]
             self.step(import_step::At::Admitted(number)).await;
-            if let Err(unsettled) = self.settled(number, &probe, &paths.lease).await {
-                let reason = reason_of(unsettled).await;
+            if let Err(reason) = self.settled(number, &probe, &paths.lease).await {
                 outcomes.refuse(self.notes(&range), &reason);
+                drop(docs);
+                drop(paths);
                 return Ok(());
             }
             paths
@@ -656,29 +660,39 @@ impl Batch {
     }
 
     /// Whether a later chunk's notes may go into their folder, under its
-    /// admission's `lease`. The first chunk's check of the folders it built
-    /// on ends with its lease, and between chunks a move can vacate the
-    /// folder and a streamed write make it again as one it may still take
-    /// back. So the folders above `probe` are looked at again
-    /// ([`Self::look_under`]), between a mark of the streamed writes'
-    /// folder holds and the check that none was let go since and none
-    /// names a folder the look found ([`crate::state::ProvisionalFolders`]):
-    /// 503 `path_busy` where the check fails, the look's error where it
-    /// failed. A folder the look finds missing is not made again: the notes
-    /// fail at their creates.
-    async fn settled(&self, number: usize, probe: &str, lease: &Lease) -> Result<(), Response> {
+    /// admission's `lease`, or the words each of them fails with. The first
+    /// chunk's check of the folders it built on ends with its lease, and
+    /// between chunks a move can vacate the folder and a streamed write make
+    /// it again as one it may still take back. So the folders above `probe`
+    /// are looked at again ([`Self::look_under`]), between a mark of the
+    /// streamed writes' folder holds and the check that none was let go
+    /// since and none names a folder the look found
+    /// ([`crate::state::ProvisionalFolders`]): `path busy` where the check
+    /// fails, the look's error where it failed.
+    ///
+    /// A folder the look finds missing is not made again: the notes fail
+    /// with its absence, in the words their creates would answer, before
+    /// any of them is offered to its document's session, whose flush makes
+    /// the folders above its file.
+    async fn settled(&self, number: usize, probe: &str, lease: &Lease) -> Result<(), String> {
         let mark = self.state.provisional_folders.mark();
-        let looked = self.look_under(number, probe, lease).await?;
+        let looked = match self.look_under(number, probe, lease).await {
+            Ok(looked) => looked,
+            Err(refused) => return Err(reason_of(refused).await),
+        };
         let built_on = built_on(&looked.existing);
-        if self
+        if !self
             .state
             .provisional_folders
             .settled_since(mark, &built_on)
         {
-            Ok(())
-        } else {
-            Err(path_busy_response())
+            return Err(reason_of(path_busy_response()).await);
         }
+        if !looked.missing.is_empty() {
+            let gone = ChanError::NotFound(format!("not found: {}", self.plan.dir()));
+            return Err(gone.to_string());
+        }
+        Ok(())
     }
 
     /// The folders above `probe` ([`Workspace::missing_folders`]), by a look
@@ -1162,6 +1176,9 @@ mod tests {
     /// known to hold it.
     const UNFLUSHED: &str =
         "the document's session applied the text; disk publication is unconfirmed";
+
+    /// A note's reason where its folder, `Contacts`, is gone.
+    const CONTACTS_GONE: &str = "io error: not found: Contacts";
 
     const BOUNDARY: &str = "contacts-import";
 
@@ -1959,6 +1976,152 @@ mod tests {
         );
     }
 
+    /// A note with a suffixed name only creates, also where the import
+    /// overwrites: a file and its page that take that name after the plan
+    /// keep it, the note skipped and the session unasked, while the
+    /// contact's own name is written.
+    #[tokio::test]
+    async fn a_suffixed_note_never_replaces_a_file_and_page_that_take_its_name() {
+        let (_cfg, root, state, workspace) = app();
+        workspace.create_dir("Contacts").unwrap();
+        let suffixed = format!("Contacts/{} (2).md", name(1));
+        let held = hold_at(&workspace, "Contacts", At::Plan(1));
+        let mut request = spawn_import(&state, "Contacts", vec![name(1), name(1)], true);
+        reach(&mut request, held.entered).await;
+        std::fs::write(root.path().join(&suffixed), "theirs\n").unwrap();
+        let (page, mut frames) = attach_page(&state, &suffixed).await;
+        let version = page.session().http_read_view().authority_version;
+        held.release.send(()).unwrap();
+        let answer = answer_within(request).await;
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text(&suffixed).unwrap(),
+                state.self_writes.origin(&suffixed),
+                drain(&mut frames).len(),
+                page.session().http_read_view().authority_version,
+            ),
+            (
+                listed(
+                    notes("Contacts", [1]),
+                    vec![],
+                    vec![json!({ "path": suffixed, "reason": "exists" })],
+                    vec![]
+                ),
+                "theirs\n".to_string(),
+                SelfWriteOrigin::Unnoted,
+                0,
+                version,
+            ),
+            "(the answer, the suffixed name's file, its self-write note, the frames its page \
+             heard, its session's version)"
+        );
+    }
+
+    /// A file another program puts at a free name as the proof that the name
+    /// is free runs: a note that replaces its contact's own name, with
+    /// nothing else holding it, goes on and is written over the file, noted
+    /// for the window; a note that only creates is skipped, their bytes kept
+    /// and no self-write noted.
+    #[tokio::test]
+    async fn a_file_put_at_a_free_name_by_the_proof_is_replaced_only_with_overwrite() {
+        type Reading = (bool, Answer, bool, bool, SelfWriteOrigin);
+        let mut readings: Vec<Reading> = Vec::new();
+        let mut expected: Vec<Reading> = Vec::new();
+        for overwrite in [true, false] {
+            let (_cfg, root, state, workspace) = app();
+            let path = note("Contacts", 1);
+            let file = root.path().join(&path);
+            import_step::set(workspace.root(), "Contacts", At::Proof, {
+                let file = file.clone();
+                move || std::fs::write(file, "theirs\n").unwrap()
+            });
+            let answer = import(&state, "?w=w1", "Contacts", &names(1..=1), overwrite).await;
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            readings.push((
+                overwrite,
+                answer,
+                is_body(&text, 1),
+                text == "theirs\n",
+                state.self_writes.origin(&path),
+            ));
+            expected.push(if overwrite {
+                (
+                    overwrite,
+                    listed(vec![], vec![path], vec![], vec![]),
+                    true,
+                    false,
+                    SelfWriteOrigin::Window("w1".to_string()),
+                )
+            } else {
+                (
+                    overwrite,
+                    listed(
+                        vec![],
+                        vec![],
+                        vec![json!({ "path": path, "reason": "exists" })],
+                        vec![],
+                    ),
+                    false,
+                    true,
+                    SelfWriteOrigin::Unnoted,
+                )
+            });
+        }
+        assert_eq!(
+            readings, expected,
+            "per overwrite: (the answer, the file holds the note, the file holds their bytes, its \
+             self-write note)"
+        );
+    }
+
+    /// The ordinary re-import: plain files at two contacts' own names, with
+    /// no session and no history, are replaced with overwrite and noted for
+    /// the window, and the third note created; the same import without
+    /// overwrite skips all three and keeps their bytes.
+    #[tokio::test]
+    async fn a_reimport_replaces_plain_files_with_overwrite_and_skips_them_without() {
+        let (_cfg, root, state, workspace) = app();
+        for n in [1, 2] {
+            workspace.write_text(&note("Contacts", n), "old\n").unwrap();
+        }
+        let replaced = import(&state, "?w=w1", "Contacts", &names(1..=3), true).await;
+        let read = |n: usize| {
+            std::fs::read_to_string(root.path().join(note("Contacts", n))).unwrap_or_default()
+        };
+        let bodies: Vec<bool> = (1..=3).map(|n| is_body(&read(n), n)).collect();
+        let origins: Vec<SelfWriteOrigin> = (1..=3)
+            .map(|n| state.self_writes.origin(&note("Contacts", n)))
+            .collect();
+        let before: Vec<String> = (1..=3).map(read).collect();
+        let skipped = import(&state, "", "Contacts", &names(1..=3), false).await;
+        let after: Vec<String> = (1..=3).map(read).collect();
+        assert_eq!(
+            (replaced, bodies, origins, skipped, before == after),
+            (
+                listed(
+                    notes("Contacts", [3]),
+                    notes("Contacts", [1, 2]),
+                    vec![],
+                    vec![]
+                ),
+                vec![true; 3],
+                vec![SelfWriteOrigin::Window("w1".to_string()); 3],
+                listed(
+                    vec![],
+                    vec![],
+                    (1..=3)
+                        .map(|n| json!({ "path": note("Contacts", n), "reason": "exists" }))
+                        .collect(),
+                    vec![]
+                ),
+                true,
+            ),
+            "(the answer with overwrite, whether each file holds its note, each note's self-write \
+             note, the answer without overwrite, the bytes kept)"
+        );
+    }
+
     // ---- a close of the editors ---------------------------------------------
 
     /// A close of the editors under way refuses the import, 503 with
@@ -2130,6 +2293,46 @@ mod tests {
         );
     }
 
+    /// A close met at a later chunk's head, once earlier chunks wrote their
+    /// notes, fails each note of that chunk inside the 200 in the words of a
+    /// write the close refused, not the import's own, and before the chunk
+    /// asks for its admission; the import goes on with the next chunk.
+    #[tokio::test]
+    async fn a_close_at_a_later_chunks_head_fails_its_notes_as_refused_writes() {
+        let (_cfg, root, state, workspace) = app();
+        let hold = kept(None);
+        import_step::set(
+            workspace.root(),
+            "Contacts",
+            At::Gap(2),
+            freeze_into(&state, &hold),
+        );
+        import_step::set(workspace.root(), "Contacts", At::Plan(2), || {});
+        import_step::set(workspace.root(), "Contacts", At::Gap(3), let_go(&hold));
+        let answer = import(&state, "", "Contacts", &names(1..=129), false).await;
+        assert_eq!(
+            (
+                import_step::unset(workspace.root(), "Contacts", At::Plan(2)),
+                hold.lock().unwrap().is_none(),
+                answer,
+                entries(&root.path().join("Contacts")).map(|names| names.len()),
+            ),
+            (
+                true,
+                true,
+                listed(
+                    notes("Contacts", (1..=64).chain([129])),
+                    vec![],
+                    vec![],
+                    failed(65..=128, WRITE_FROZEN)
+                ),
+                Some(65),
+            ),
+            "(the second chunk's admission step still set, the close let go at the third chunk's \
+             step, the answer, how many notes the folder holds)"
+        );
+    }
+
     // ---- the folders ---------------------------------------------------------
 
     /// A folder a streamed write still holds refuses the import, 503
@@ -2272,7 +2475,7 @@ mod tests {
     }
 
     /// A folder removed between chunks is not made again: each note left
-    /// fails with its absence, its self-write note withdrawn.
+    /// fails with its absence, with no self-write note left.
     #[tokio::test]
     async fn a_folder_removed_between_chunks_fails_the_notes_left_and_is_not_made_again() {
         let (_cfg, root, state, workspace) = app();
@@ -2294,7 +2497,7 @@ mod tests {
                     notes("Contacts", 1..=64),
                     vec![],
                     vec![],
-                    failed([65], "io error: not found: Contacts")
+                    failed([65], CONTACTS_GONE)
                 ),
                 SelfWriteOrigin::Unnoted,
                 false,
@@ -2302,6 +2505,99 @@ mod tests {
             ),
             "(the answer, note 65's self-write note, the folder there again, how many notes the \
              moved folder holds)"
+        );
+    }
+
+    /// What an import of 66 contacts with overwrite leaves where `Contacts`
+    /// moves to `Moved` between its chunks, with a page's live session at
+    /// note 65's name: (the answer, the moved note 65's file, what
+    /// `Contacts` holds, how many entries `Moved` holds, the `$http` updates
+    /// the page heard, the session's text).
+    type MovedFolder = (
+        Answer,
+        String,
+        Option<Vec<String>>,
+        Option<usize>,
+        usize,
+        String,
+    );
+
+    /// [`MovedFolder`], over a note 65's file whose time is ordinary or,
+    /// where `no_file_time`, set before the epoch, which a stat reads as no
+    /// time.
+    async fn import_while_the_folder_moves(no_file_time: bool) -> MovedFolder {
+        let (_cfg, root, state, workspace) = app();
+        let path = note("Contacts", 65);
+        workspace.write_text(&path, "before\n").unwrap();
+        if no_file_time {
+            std::fs::File::options()
+                .write(true)
+                .open(root.path().join(&path))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH - Duration::from_secs(86_400))
+                .unwrap();
+            assert_eq!(
+                workspace.stat(&path).unwrap().mtime_ns,
+                None,
+                "fixture: no file time"
+            );
+        }
+        let (page, mut frames) = attach_page(&state, &path).await;
+        import_step::set(workspace.root(), "Contacts", At::Gap(2), {
+            let root = root.path().to_path_buf();
+            move || std::fs::rename(root.join("Contacts"), root.join("Moved")).unwrap()
+        });
+        let answer = import(&state, "", "Contacts", &names(1..=66), true).await;
+        (
+            answer,
+            workspace.read_text("Moved/N065.md").unwrap_or_default(),
+            entries(&root.path().join("Contacts")),
+            entries(&root.path().join("Moved")).map(|names| names.len()),
+            http_updates(&mut frames),
+            page.session().http_read_view().content,
+        )
+    }
+
+    /// What [`import_while_the_folder_moves`] should leave: the later
+    /// chunk's notes failed with the folder's absence and none offered to
+    /// the session, so nothing is made at the folder's name.
+    fn the_moved_folder_left_alone() -> MovedFolder {
+        (
+            listed(
+                notes("Contacts", 1..=64),
+                vec![],
+                vec![],
+                failed([65, 66], CONTACTS_GONE),
+            ),
+            "before\n".to_string(),
+            None,
+            Some(65),
+            0,
+            "before\n".to_string(),
+        )
+    }
+
+    /// A folder moved away between chunks is not made again by a live
+    /// session's flush: the later chunk's notes fail with the folder's
+    /// absence before any of them reaches its document's session.
+    #[tokio::test]
+    async fn a_folder_moved_between_chunks_is_not_made_again_through_a_live_session() {
+        assert_eq!(
+            import_while_the_folder_moves(false).await,
+            the_moved_folder_left_alone(),
+            "(the answer, the moved note 65's file, what Contacts holds, how many entries Moved \
+             holds, the $http updates the page heard, the session's text)"
+        );
+    }
+
+    /// The same where note 65's file has no time a stat can read.
+    #[tokio::test]
+    async fn a_folder_moved_between_chunks_is_not_made_again_through_a_session_with_no_file_time() {
+        assert_eq!(
+            import_while_the_folder_moves(true).await,
+            the_moved_folder_left_alone(),
+            "(the answer, the moved note 65's file, what Contacts holds, how many entries Moved \
+             holds, the $http updates the page heard, the session's text)"
         );
     }
 
