@@ -11,9 +11,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chan_workspace::{
-    ChanError, DraftLifecycle, DraftPromoteReport, PathKind, PromotionMode, PromotionPlan,
-    PromotionRefusal, PromotionRetirement, PublishArm, PublishedPromotion, StagedPromotion,
-    WorkspacePath,
+    ChanError, DraftLifecycle, DraftPromoteReport, PromotionMode, PromotionPlan, PromotionRefusal,
+    PromotionRetirement, PublishArm, PublishedPromotion, StagedPromotion, WorkspacePath,
 };
 use serde::{Deserialize, Serialize};
 
@@ -749,7 +748,7 @@ async fn promotion(
         }
     };
     let admitted = admit_with_lifecycle(&state, &workspace, &plan).await?;
-    look_and_prepare(&state, &workspace, &plan, &admitted).await?;
+    let plan = look_and_prepare(&state, &workspace, plan, &admitted).await?;
     let publish = PublishJob::new(state, workspace, &plan, source, source_w);
     match slot {
         None => Ok(Publication::File(Box::new(FilePublication {
@@ -956,21 +955,30 @@ fn folders_down_to(parent: &str) -> Vec<String> {
     folders
 }
 
-/// Whether a folder from the top down to `parent` is no longer a folder,
-/// asked once a look under it failed, to tell a folder that changed since
-/// the plan from a failure of the disk: the first that is gone, a file, or
-/// a special file is a change. A link is followed by the look at the
-/// folder below it. A look that fails, or folders that all stand, answer
-/// no, and the failed look's own error stands.
-fn folder_changed(workspace: &chan_workspace::Workspace, parent: &str) -> bool {
-    for folder in folders_down_to(parent) {
-        match workspace.classify_workspace_path(&folder) {
-            Ok(WorkspacePath::Directory(_) | WorkspacePath::Special(PathKind::Symlink)) => {}
-            Ok(_) => return true,
-            Err(_) => return false,
-        }
-    }
-    false
+/// Whether the folder that holds the plan's target changed since the plan,
+/// asked once a look under it failed, to tell a change from a failure of
+/// the disk: opened again as the plan opened it, the folder answers
+/// `WriteConflict` with no time ([`PromotionPlan::verify_target_parent`]).
+/// Any other answer, the folder standing or an open that failed otherwise,
+/// is no, and the failed look's own error stands.
+fn target_folder_changed(workspace: &chan_workspace::Workspace, plan: &PromotionPlan) -> bool {
+    matches!(
+        plan.verify_target_parent(workspace),
+        Err(ChanError::WriteConflict {
+            current_mtime_ns: None
+        })
+    )
+}
+
+/// Whether the folder a merge places into is no longer a folder at its
+/// name: gone, a file, a link or a special file. A look that fails, and
+/// any other mode, answer no.
+fn merge_stem_changed(workspace: &chan_workspace::Workspace, plan: &PromotionPlan) -> bool {
+    plan.mode() == PromotionMode::MergeFolder
+        && matches!(
+            workspace.classify_workspace_path(plan.target_path()),
+            Ok(WorkspacePath::Missing | WorkspacePath::Regular(_) | WorkspacePath::Special(_))
+        )
 }
 
 /// What a promotion looks at and prepares under its admission, in order,
@@ -982,43 +990,46 @@ fn folder_changed(workspace: &chan_workspace::Workspace, parent: &str) -> bool {
 /// before it and asked after it, so that a folder a streamed write may
 /// still take back answers busy; then the held paths the promotion places
 /// at, prepared for what lands there: a file's target alone, and for a
-/// folder each held path at or under what it places.
+/// folder each held path at or under what it places. A preparation that
+/// fails is answered by [`preparation_refusal`]. The look's job takes the
+/// plan and hands it back, and so does this.
 async fn look_and_prepare(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
-    plan: &PromotionPlan,
+    plan: PromotionPlan,
     admitted: &Admitted,
-) -> Result<(), Response> {
+) -> Result<PromotionPlan, Response> {
     let paths = &admitted.paths;
     if editors_closing(state) {
         return Err(editors_frozen_response(PROMOTION));
     }
-    let folder_mode = plan.mode() != PromotionMode::File;
     let mark = state.provisional_folders.mark();
     let looked = run_blocking("look at a promotion's names", {
-        let (workspace, requested, parent) = (
-            Arc::clone(workspace),
-            plan.requested_path().to_owned(),
-            plan.parent_path().to_owned(),
-        );
-        let cover = paths.lease.share();
+        let (workspace, cover) = (Arc::clone(workspace), paths.lease.share());
         move || {
             #[cfg(test)]
-            promotion_step::run(workspace.root(), &requested, promotion_step::Step::Names);
-            let looked = look_at_names(&workspace, &requested, &parent, folder_mode);
+            promotion_step::run(
+                workspace.root(),
+                plan.requested_path(),
+                promotion_step::Step::Names,
+            );
+            let looked = look_at_names(&workspace, &plan);
             drop(cover);
-            looked
+            (plan, looked)
         }
     })
     .await;
+    let (plan, looked) = match looked {
+        Ok(looked) => looked,
+        Err(failed) => return Err(failed.into_response()),
+    };
     let (requested_free, folders) = match looked {
-        Ok(Ok(Names::Looked(requested_free, folders))) => (requested_free, folders),
-        Ok(Ok(Names::FolderChanged)) => {
+        Ok(Names::Looked(requested_free, folders)) => (requested_free, folders),
+        Ok(Names::FolderChanged) => {
             let target = plan.target_path();
             return Err(path_changed(target, changed_after_planned(target)));
         }
-        Ok(Err(error)) => return Err(err_from(&error)),
-        Err(failed) => return Err(failed.into_response()),
+        Err(error) => return Err(err_from(&error)),
     };
     if !requested_free {
         let requested = plan.requested_path().to_owned();
@@ -1030,11 +1041,18 @@ async fn look_and_prepare(
     }
     if !state
         .provisional_folders
-        .settled_since(mark, &built_on(plan))
+        .settled_since(mark, &built_on(&plan))
     {
         return Err(path_busy_response());
     }
-    let placed = placed_paths(plan);
+    #[cfg(test)]
+    promotion_step::run(
+        workspace.root(),
+        plan.requested_path(),
+        promotion_step::Step::Prepare,
+    );
+    let folder_mode = plan.mode() != PromotionMode::File;
+    let placed = placed_paths(&plan);
     for key in &paths.keys {
         // Nothing lands below a file: what the admission holds there is
         // history that a refused promotion must leave as it is.
@@ -1055,32 +1073,64 @@ async fn look_and_prepare(
         {
             Ok(Destination::Ready) => {}
             Ok(Destination::Frozen) => return Err(editors_frozen_response(PROMOTION)),
-            Err(error) => return Err(err_from(&error)),
+            Err(error) => {
+                return Err(preparation_refusal(workspace, plan, &paths.lease, error).await)
+            }
         }
     }
-    Ok(())
+    Ok(plan)
+}
+
+/// The answer to a preparation that failed with `error`, after a look on
+/// the blocking pool under a share of `lease`: the folder that holds the
+/// target changed since the plan ([`target_folder_changed`]), or for a
+/// merge the folder it places into ([`merge_stem_changed`]), is
+/// `path_changed` naming the target; anything else is `error` itself, a
+/// taken name's 409 and a refused permission among them.
+async fn preparation_refusal(
+    workspace: &Arc<chan_workspace::Workspace>,
+    plan: PromotionPlan,
+    lease: &Lease,
+    error: ChanError,
+) -> Response {
+    let target = plan.target_path().to_owned();
+    let changed = run_blocking("look at a promotion's folders", {
+        let (workspace, cover) = (Arc::clone(workspace), lease.share());
+        move || {
+            let changed =
+                target_folder_changed(&workspace, &plan) || merge_stem_changed(&workspace, &plan);
+            drop(cover);
+            changed
+        }
+    })
+    .await;
+    match changed {
+        Ok(true) => path_changed(&target, changed_after_planned(&target)),
+        Ok(false) => err_from(&error),
+        Err(failed) => failed.into_response(),
+    }
 }
 
 /// What a promotion's look at its names found.
 enum Names {
     /// Whether the requested name is free, and the folders above it.
     Looked(bool, chan_workspace::MissingFolders),
-    /// A folder above the target is no longer a folder ([`folder_changed`]).
+    /// The folder that holds the target changed since the plan
+    /// ([`target_folder_changed`]).
     FolderChanged,
 }
 
 /// Whether the requested name is free, looked at in the folder modes only,
-/// where nothing lands at it; and the folders above it, down to `parent`,
-/// which holds the target. A look that fails because one of those folders
-/// changed is that change.
+/// where nothing lands at it; and the folders above it, down to the one
+/// that holds the target. A look that fails where that folder changed
+/// since the plan ([`target_folder_changed`]) is that change.
 fn look_at_names(
     workspace: &chan_workspace::Workspace,
-    requested: &str,
-    parent: &str,
-    folder_mode: bool,
+    plan: &PromotionPlan,
 ) -> chan_workspace::Result<Names> {
+    let requested = plan.requested_path();
     let look = || -> chan_workspace::Result<Names> {
-        let requested_free = !folder_mode
+        let requested_free = plan.mode() == PromotionMode::File
             || matches!(
                 workspace.classify_workspace_path(requested)?,
                 WorkspacePath::Missing
@@ -1089,7 +1139,7 @@ fn look_at_names(
         Ok(Names::Looked(requested_free, folders))
     };
     match look() {
-        Err(_) if folder_changed(workspace, parent) => Ok(Names::FolderChanged),
+        Err(_) if target_folder_changed(workspace, plan) => Ok(Names::FolderChanged),
         looked => looked,
     }
 }
@@ -1523,15 +1573,14 @@ impl PromotionPublication {
 /// What a promotion's publication works with beside what it holds, all of
 /// it captured by its job and none of it a lease: the tenant, the
 /// workspace, the prefixes its admission claimed, the paths it notes, its
-/// requested name, the folder that holds its target and the target, the
-/// draft's tagged source and the requesting window.
+/// requested name and its target, the draft's tagged source and the
+/// requesting window.
 struct PublishJob {
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     prefixes: Vec<String>,
     noted: Vec<String>,
     requested: String,
-    parent: String,
     target: String,
     source: FileIdentity,
     source_w: Option<String>,
@@ -1551,7 +1600,6 @@ impl PublishJob {
             prefixes: promotion_keys(plan).0,
             noted: placed_paths(plan),
             requested: plan.requested_path().to_owned(),
-            parent: plan.parent_path().to_owned(),
             target: plan.target_path().to_owned(),
             source,
             source_w,
@@ -1653,7 +1701,7 @@ impl PublishJob {
             Ok(false) => return self.let_go(issued, Vec::new(), self.opened_under_target()),
             Err(error) => return self.let_go(issued, Vec::new(), err_from(&error)),
         }
-        if let Err(taken) = self.requested_name_free() {
+        if let Err(taken) = self.requested_name_free(issued.staged.get()) {
             return self.let_go(issued, Vec::new(), *taken);
         }
         let notes = self.reserve();
@@ -1679,7 +1727,7 @@ impl PublishJob {
                 if editors_closing(&self.state) {
                     return self.let_go(issued, notes, editors_frozen_response(PROMOTION));
                 }
-                if let Err(taken) = self.requested_name_free() {
+                if let Err(taken) = self.requested_name_free(issued.staged.get()) {
                     return self.let_go(issued, notes, *taken);
                 }
                 let Some(staged) = issued.staged.take() else {
@@ -1806,16 +1854,20 @@ impl PublishJob {
 
     /// Whether the requested name is still free. The claim keeps chan's
     /// writers off it, so what this finds there is another program's. A
-    /// look that fails because a folder above the target changed is that
-    /// change ([`folder_changed`]).
-    fn requested_name_free(&self) -> Result<(), Box<Response>> {
+    /// look that fails where the folder that holds the target changed since
+    /// the plan of `staged` is that change ([`target_folder_changed`]).
+    fn requested_name_free(&self, staged: Option<&StagedPromotion>) -> Result<(), Box<Response>> {
         match self.workspace.classify_workspace_path(&self.requested) {
             Ok(WorkspacePath::Missing) => Ok(()),
             Ok(_) => {
                 let taken = ChanError::PathAlreadyExists(self.requested.clone());
                 Err(Box::new(err_from(&taken)))
             }
-            Err(_) if folder_changed(&self.workspace, &self.parent) => {
+            Err(_)
+                if staged.is_some_and(|staged| {
+                    target_folder_changed(&self.workspace, staged.plan())
+                }) =>
+            {
                 let target = &self.target;
                 Err(Box::new(path_changed(
                     target,
@@ -2003,6 +2055,9 @@ mod promotion_step {
         /// In the job that looks at the requested name and the folders
         /// above it under the admission, before it looks.
         Names,
+        /// On the task, once that look found the names as planned, before
+        /// the held paths are prepared.
+        Prepare,
         /// On the lane worker, before the stage is made.
         Stage,
         /// On the task, between an admitted re-entry and the claim.
@@ -5140,7 +5195,7 @@ mod tests {
         let Ok(admitted) = super::admit_with_lifecycle(state, workspace, &plan).await else {
             panic!("fixture: the promotion is admitted");
         };
-        let Ok(()) = super::look_and_prepare(state, workspace, &plan, &admitted).await else {
+        let Ok(plan) = super::look_and_prepare(state, workspace, plan, &admitted).await else {
             panic!("fixture: the promotion is prepared");
         };
         let publish = super::PublishJob::new(
@@ -5435,6 +5490,345 @@ mod tests {
         assert_eq!(
             seen, expected,
             "(the step the folder was made unsearchable at, the status, the body)"
+        );
+    }
+
+    /// Move the folder `folder` to `aside` and put a link to `to` at its
+    /// name.
+    #[cfg(unix)]
+    fn replace_folder_by_link(folder: &Path, aside: &Path, to: &Path) {
+        std::fs::rename(folder, aside).unwrap();
+        std::os::unix::fs::symlink(to, folder).unwrap();
+    }
+
+    /// Where the links another program puts at a folder's name lead:
+    /// `other.txt`, a file at the root holding `other`; a folder outside the
+    /// root; and `nowhere`, which nothing makes.
+    #[cfg(unix)]
+    struct LinkTargets {
+        outside: TempDir,
+    }
+
+    #[cfg(unix)]
+    impl LinkTargets {
+        fn new(fx: &Promo) -> Self {
+            std::fs::write(fx.path("other.txt"), "other\n").unwrap();
+            Self {
+                outside: TempDir::new().unwrap(),
+            }
+        }
+
+        /// Whether each is as it was made: nothing written through a link.
+        fn as_made(&self, fx: &Promo) -> bool {
+            holds(&fx.path("other.txt"), "other\n")
+                && entries(self.outside.path()).is_empty()
+                && !fx.path("nowhere").exists()
+        }
+    }
+
+    /// Whether the file at `path`, through a link there, holds `text`.
+    fn holds(path: &Path, text: &str) -> bool {
+        std::fs::read_to_string(path).is_ok_and(|held| held == text)
+    }
+
+    /// What a promotion that another program's change met at one of its
+    /// steps answers and leaves.
+    #[derive(Debug, PartialEq)]
+    struct Drifted {
+        /// The status, the code and the paths answered.
+        answer: (StatusCode, Value, Value),
+        /// What the folder the change moved aside holds, stages included.
+        aside: Vec<String>,
+        /// Whether what the change made, and where its links lead, is as it
+        /// was made: nothing published there or through a link.
+        as_made: bool,
+        /// The draft pinnable.
+        pinnable: bool,
+        /// The keys in use, and no fence raised.
+        clean: (usize, bool),
+    }
+
+    impl Drifted {
+        /// Promote `source` to `target` and read what it answers and
+        /// leaves: the folder moved aside at `aside`, and what the change
+        /// made by `as_made`.
+        async fn of(
+            fx: &Promo,
+            source: &Value,
+            target: &str,
+            aside: &str,
+            as_made: impl FnOnce() -> bool,
+        ) -> Self {
+            let (status, _, body) = answered(fx.promote(source, target, None)).await;
+            Self {
+                answer: (status, body["code"].clone(), body["paths"].clone()),
+                aside: entries(&fx.path(aside)),
+                as_made: as_made(),
+                pinnable: fx.pinnable(source),
+                clean: fx.clean(),
+            }
+        }
+
+        /// 409 `path_changed` naming `path`; the folder moved aside holding
+        /// `held` and nothing else, no stage among it; what the change made
+        /// as made; the draft pinnable; no key and no fence.
+        fn changed(path: &str, held: &[&str]) -> Self {
+            Self {
+                answer: (StatusCode::CONFLICT, json!("path_changed"), json!([path])),
+                aside: held.iter().map(|name| (*name).to_owned()).collect(),
+                as_made: true,
+                pinnable: true,
+                clean: (0, true),
+            }
+        }
+    }
+
+    /// The folder that holds a one-file promotion's target, replaced after
+    /// the plan by a link to a file or by a link to nothing, is
+    /// `path_changed` naming the target: the look at the names fails under
+    /// it, and the folder opened again as the plan opened it is a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_replaced_by_a_link_after_the_plan_is_path_changed() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for (case, to) in [
+            ("a link to a file", "other.txt"),
+            ("a link to nothing", "nowhere"),
+        ] {
+            let fx = Promo::new();
+            let targets = LinkTargets::new(&fx);
+            let source = fx.draft(false);
+            let _at = promotion_hooks::at(&fx.draft_dir(), At::Planned, {
+                let (notes, moved) = (fx.path("notes"), fx.path("moved"));
+                move || replace_folder_by_link(&notes, &moved, Path::new(to))
+            });
+            let as_made = || targets.as_made(&fx);
+            seen.push((
+                case,
+                Drifted::of(&fx, &source, SAVED, "moved", as_made).await,
+            ));
+            expected.push((case, Drifted::changed(SAVED, &[])));
+        }
+        assert_eq!(seen, expected, "(the link, what is answered and left)");
+    }
+
+    /// A folder on the way to a new folder's target, replaced by a link once
+    /// the draft is staged, is `path_changed` naming the target: the folder
+    /// that holds it by a link to a file or out of the root, and a folder
+    /// above that by a link to a file or to itself. The look at the
+    /// requested name fails under it, and the folder that holds the target
+    /// does not open as the plan opened it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_on_the_way_replaced_by_a_link_once_staged_is_path_changed() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        // `None` leads to the folder outside the root.
+        for (case, above, to) in [
+            (
+                "the folder that holds it, to a file",
+                false,
+                Some("other.txt"),
+            ),
+            ("the folder that holds it, out of the root", false, None),
+            ("a folder above it, to a file", true, Some("other.txt")),
+            ("a folder above it, to itself", true, Some("a")),
+        ] {
+            let fx = Promo::new();
+            let targets = LinkTargets::new(&fx);
+            let (folder, holder, aside) = if above {
+                fx.workspace.create_dir("a").unwrap();
+                fx.workspace.create_dir("a/notes").unwrap();
+                ("a", "a/notes", "moved/notes")
+            } else {
+                ("notes", "notes", "moved")
+            };
+            let source = fx.draft(true);
+            let to = to.map_or_else(|| targets.outside.path().to_path_buf(), PathBuf::from);
+            let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, {
+                let (folder, moved) = (fx.path(folder), fx.path("moved"));
+                move || replace_folder_by_link(&folder, &moved, &to)
+            });
+            let requested = format!("{holder}/saved.md");
+            let as_made = || targets.as_made(&fx);
+            seen.push((
+                case,
+                Drifted::of(&fx, &source, &requested, aside, as_made).await,
+            ));
+            expected.push((case, Drifted::changed(&format!("{holder}/saved"), &[])));
+        }
+        assert_eq!(
+            seen, expected,
+            "(the folder and the link, what is answered and left)"
+        );
+    }
+
+    /// A folder above the one that holds the target, replaced by a file or
+    /// gone, is `path_changed` naming the target, for a draft of one file
+    /// after the plan and for a new folder once staged: nothing published
+    /// or staged where the folders went, the draft pinnable, no key and no
+    /// fence.
+    #[tokio::test]
+    async fn a_folder_above_the_targets_folder_replaced_by_a_file_or_gone_is_path_changed() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for (case, companion, at, gone) in [
+            ("a file, after the plan", false, At::Planned, false),
+            ("a file, once staged", true, At::Compared, false),
+            ("gone, after the plan", false, At::Planned, true),
+            ("gone, once staged", true, At::Compared, true),
+        ] {
+            let fx = Promo::new();
+            fx.workspace.create_dir("a").unwrap();
+            fx.workspace.create_dir("a/b").unwrap();
+            let source = fx.draft(companion);
+            let a = fx.path("a");
+            let _at = promotion_hooks::at(&fx.draft_dir(), at, {
+                let (a, moved) = (a.clone(), fx.path("moved"));
+                move || {
+                    if gone {
+                        std::fs::rename(&a, &moved).unwrap();
+                    } else {
+                        replace_folder_by_file(&a, &moved);
+                    }
+                }
+            });
+            let as_made = || {
+                if gone {
+                    !a.exists()
+                } else {
+                    holds(&a, "other\n")
+                }
+            };
+            let target = "a/b/saved.md";
+            seen.push((
+                case,
+                Drifted::of(&fx, &source, target, "moved/b", as_made).await,
+            ));
+            let named = if companion { "a/b/saved" } else { target };
+            expected.push((case, Drifted::changed(named, &[])));
+        }
+        assert_eq!(
+            seen, expected,
+            "(what the folder above became and when, what is answered and left)"
+        );
+    }
+
+    /// The folder a merge places into, replaced after the plan by a file or
+    /// by a link to a file, is `path_changed` naming it: the preparation
+    /// under it fails, and it is no longer a folder. The folder moved aside
+    /// holds what it held, the file and the link's file are as written,
+    /// nothing is staged, the draft is pinnable, no key and no fence.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_merge_whose_folder_became_a_file_or_a_link_after_the_plan_is_path_changed() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for (case, link) in [("a file", false), ("a link to a file", true)] {
+            let fx = Promo::new();
+            let targets = LinkTargets::new(&fx);
+            fx.workspace.create_dir("notes/saved").unwrap();
+            fx.workspace
+                .write_text("notes/saved/keep.md", "keep\n")
+                .unwrap();
+            let source = fx.draft(true);
+            let _at = promotion_hooks::at(&fx.draft_dir(), At::Planned, {
+                let (stem, moved) = (fx.path("notes/saved"), fx.path("moved"));
+                move || {
+                    if link {
+                        replace_folder_by_link(&stem, &moved, Path::new("../other.txt"));
+                    } else {
+                        replace_folder_by_file(&stem, &moved);
+                    }
+                }
+            });
+            let as_made = || {
+                holds(&fx.path("notes/saved"), "other\n")
+                    && stage_entries(&fx.path("notes")).is_empty()
+                    && targets.as_made(&fx)
+            };
+            seen.push((
+                case,
+                Drifted::of(&fx, &source, SAVED, "moved", as_made).await,
+            ));
+            expected.push((case, Drifted::changed("notes/saved", &["keep.md"])));
+        }
+        assert_eq!(
+            seen, expected,
+            "(what the merge's folder became, what is answered and left)"
+        );
+    }
+
+    /// The folder that holds a one-file promotion's target, replaced by a
+    /// file or by a link to a file after the look at the names found it,
+    /// is `path_changed` naming the target: the preparation fails under it,
+    /// and it does not open as the plan opened it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_changed_before_the_preparation_is_path_changed() {
+        use super::promotion_step::{set, Step};
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for (case, link) in [("a file", false), ("a link to a file", true)] {
+            let fx = Promo::new();
+            let targets = LinkTargets::new(&fx);
+            let source = fx.draft(false);
+            let _prepare = set(fx.workspace.root(), SAVED, Step::Prepare, {
+                let (notes, moved) = (fx.path("notes"), fx.path("moved"));
+                move || {
+                    if link {
+                        replace_folder_by_link(&notes, &moved, Path::new("other.txt"));
+                    } else {
+                        replace_folder_by_file(&notes, &moved);
+                    }
+                }
+            });
+            let as_made = || holds(&fx.path("notes"), "other\n") && targets.as_made(&fx);
+            seen.push((
+                case,
+                Drifted::of(&fx, &source, SAVED, "moved", as_made).await,
+            ));
+            expected.push((case, Drifted::changed(SAVED, &[])));
+        }
+        assert_eq!(
+            seen, expected,
+            "(what the folder became, what is answered and left)"
+        );
+    }
+
+    /// A link above the target that stands since the plan and leads to a
+    /// folder in the root is no change: a draft of one file and a new
+    /// folder promote through it into the folder it leads to, with no key
+    /// and no fence left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_above_the_target_that_stands_since_the_plan_promotes() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for (companion, published) in [
+            (false, "real_a/notes/saved.md"),
+            (true, "real_a/notes/saved/draft.md"),
+        ] {
+            let fx = Promo::new();
+            fx.workspace.create_dir("real_a").unwrap();
+            fx.workspace.create_dir("real_a/notes").unwrap();
+            std::os::unix::fs::symlink("real_a", fx.path("a")).unwrap();
+            let source = fx.draft(companion);
+            let (status, _, _) = answered(fx.promote(&source, "a/notes/saved.md", None)).await;
+            seen.push((
+                companion,
+                status,
+                std::fs::read_to_string(fx.path(published)).ok(),
+                fx.clean(),
+            ));
+            let draft = Some("# draft\n".to_owned());
+            expected.push((companion, StatusCode::OK, draft, (0, true)));
+        }
+        assert_eq!(
+            seen, expected,
+            "(companions, the status, what the target holds in the folder the link leads to, \
+             (keys in use, no fence))"
         );
     }
 
@@ -5795,6 +6189,38 @@ mod tests {
             seen, expected,
             "(companions, what is answered and left, (the draft's companion, the companion \
              published))"
+        );
+    }
+
+    /// The answer for a draft kept under another name than its own names
+    /// the kept draft, in its words and as `draft`, beside the target and
+    /// the primary published. No route test makes the two names differ, so
+    /// the answer is asked for directly.
+    #[tokio::test]
+    async fn a_draft_kept_under_another_name_is_answered_by_that_name() {
+        let report = chan_workspace::DraftPromoteReport {
+            name: "untitled".to_owned(),
+            target_path: "notes/saved".to_owned(),
+            primary_path: "notes/saved/draft.md".to_owned(),
+            mode: chan_workspace::DraftPromoteMode::DirectoryCreated,
+        };
+        let answer = super::kept_after_publication(&report, "untitled-kept");
+        assert_eq!(
+            parts(answer).await,
+            (
+                StatusCode::CONFLICT,
+                None,
+                json!({
+                    "error": "saved to notes/saved, but draft untitled-kept changed before \
+                              retirement and was kept",
+                    "code": "draft_changed_after_publish",
+                    "paths": ["notes/saved"],
+                    "target": "notes/saved",
+                    "primary": "notes/saved/draft.md",
+                    "draft": "untitled-kept",
+                })
+            ),
+            "(the status, the Retry-After, the body)"
         );
     }
 
