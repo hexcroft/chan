@@ -1,15 +1,15 @@
 // @vitest-environment jsdom
 //
-// A pumped tab's disk conflict resolved through the tab module: Overwrite disk is asked and sent by the pump's reading alone, never by a flag a load or an answer left on the tab, and names the replica's base with the disk side the pump heard last, its time an explicit null where the conflict's frame named none. A refusal over a stale choice asks again over the side the read names, which the pump takes; a read never starts a conflict the pump has not heard. Use disk text reloads through the resolve route naming no disk side. While a resolution is out the pump sends nothing, and its answer never reaches the tab's text. The document socket is a fake behind the transport's factory; the resolve route is the real client over a stubbed fetch where the request body is checked.
+// A pumped tab's disk conflict resolved through the tab module: Overwrite disk is asked and sent by the pump's reading alone, never by a flag a load or an answer left on the tab, and names the replica's base with the disk side the pump heard last, its time an explicit null where the conflict's frame named none. A refusal over a stale choice asks again over the side the read names, which the pump takes; a read never starts a conflict the pump has not heard. Use disk text reloads through the resolve route naming no disk side. While a resolution is out the pump sends nothing, and its answer never reaches the tab's text. A conflict two tabs of one path hear end with no snapshot clears on both at once, while the error of the save it held keeps both unsaved until a clean flush saves them and names the file's time. The document socket is a fake behind the transport's factory; the resolve route is the real client over a stubbed fetch where the request body is checked.
 
 import { flushSync } from "svelte";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { deferred } from "../__tests__/closePreflightHost";
-import { answer, blank, docSockets, goLive, installDocSockets, L1, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, type DocSocket, docSockets, goLive, installDocSockets, L1, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -17,8 +17,16 @@ import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
-import { hubFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, DOC_DISK_CONFLICT_BODY, forceReloadFromDisk, overwriteDiskConflict, setTabContentByPerson } from "./tabs.svelte";
+import { hubFor, replicaBase, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
+import {
+  clearRecentlyClosedTabsForTest,
+  DOC_DISK_CONFLICT_BODY,
+  forceReloadFromDisk,
+  isDirty,
+  overwriteDiskConflict,
+  registerSavedStatSink,
+  setTabContentByPerson,
+} from "./tabs.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
 Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
@@ -28,6 +36,8 @@ const OVERWRITE_TITLE = "Choose the live document or the disk file";
 const OVERWRITE_LABEL = "Overwrite disk (revert external edits)";
 const ASKED_AGAIN = `${PATH} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`;
 const STALE = () => new ApiError(409, "stale", { code: "stale_resolution" });
+/// What the server answers a save it cannot write while a conflict holds.
+const CONFLICT_FLUSH_ERROR = "the file changed on disk and conflicts with this text; nothing is written until the conflict is resolved";
 
 let notes: string[] = [];
 
@@ -267,6 +277,63 @@ describe("a read's disk side", () => {
       askedAgain: true,
       conflict: false,
       disk: null,
+    });
+  });
+});
+
+describe("a disk conflict two pumped tabs of one path hear end with no snapshot", () => {
+  test("clears on both at once, the held save's error keeps both unsaved, and the clean flush alone saves both and names the file's time, with no snapshot, read, write or redial", async () => {
+    const stats: unknown[] = [];
+    onTestFinished(registerSavedStatSink((path, mtimeNs, size) => stats.push({ path, mtimeNs, size })));
+    const ids = ["writer", "observer"];
+    resetLayout(ids.map((id) => blank(id)));
+    const sockets: DocSocket[] = [];
+    for (const id of ids) {
+      await load(id, "hello\n");
+      sockets.push(goLive());
+    }
+    await settle();
+    const read = vi.spyOn(api, "read");
+    const reload = vi.spyOn(api, "readStream");
+    const loads = reload.mock.calls.length;
+    const write = vi.spyOn(api, "write");
+    const tabs = () => ids.map((id) => ({ conflict: replicaReading(id)?.conflict, status: replicaReading(id)?.status, dirty: isDirty(readTab(id)!) }));
+
+    for (const s of sockets) {
+      s.deliver(
+        { type: "conflict", active: true, disk_mtime_ns: "5000", disk_side: "d1" },
+        { type: "flush", dirty: true, mtime_ns: "2000", size: 6 },
+        { type: "flush", dirty: true, error: CONFLICT_FLUSH_ERROR },
+      );
+    }
+    await settle();
+    const conflicted = { tabs: tabs(), stats: [...stats] };
+    for (const s of sockets) s.deliver({ type: "conflict", active: false });
+    await settle();
+    const cleared = { tabs: tabs(), stats: [...stats] };
+    for (const s of sockets) s.deliver({ type: "flush", dirty: false, mtime_ns: "6000", size: 6 });
+    await settle();
+
+    const unsaved = { conflict: false, status: "unsaved", dirty: true };
+    const fresh = { path: PATH, mtimeNs: "6000", size: 6 };
+    expect({
+      conflicted,
+      cleared,
+      flushed: { tabs: tabs(), stats },
+      held: ids.map((id, i) => ({ text: hubFor(id)!.text(), base: replicaBase(id), attached: hubFor(id)!.replica().attachedClient === sockets[i]!.param("client") })),
+      sockets: docSockets.map((s) => ({ snapshot: s.param("snapshot"), closed: s.closed, sent: s.sent.length })),
+      reads: read.mock.calls.length,
+      reloads: reload.mock.calls.length - loads,
+      writes: write.mock.calls.length,
+    }).toEqual({
+      conflicted: { tabs: [{ ...unsaved, conflict: true }, { ...unsaved, conflict: true }], stats: [] },
+      cleared: { tabs: [unsaved, unsaved], stats: [] },
+      flushed: { tabs: [{ conflict: false, status: "saved", dirty: false }, { conflict: false, status: "saved", dirty: false }], stats: [fresh, fresh] },
+      held: [{ text: "hello\n", base: { epoch: L1, version: 1 }, attached: true }, { text: "hello\n", base: { epoch: L1, version: 1 }, attached: true }],
+      sockets: [{ snapshot: null, closed: false, sent: 0 }, { snapshot: null, closed: false, sent: 0 }],
+      reads: 0,
+      reloads: 0,
+      writes: 0,
     });
   });
 });

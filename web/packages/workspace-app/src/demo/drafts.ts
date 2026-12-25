@@ -118,7 +118,7 @@ export class DemoDrafts {
     const name = path.split("/")[0] ?? "";
     if (name === "" || !draftId || this.#lifetimes.get(name) !== draftId) {
       throw new DemoDraftRefusal(409, {
-        error: `draft \`${name}\` session closed, is closing, or its name was reused; refetch its identity`,
+        error: `draft \`${name}\` closed or its name was reused; refetch its identity`,
         code: "draft_stale",
         name,
       });

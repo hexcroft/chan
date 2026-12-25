@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The banner of a pumped tab whose pump holds a disk conflict offers its two resolutions, Use disk text and Overwrite disk, on the conflict's own row and on the row of the flush error the server reports while the conflict holds; each asks first and, on yes, sends its resolution naming what the tab shows. The pump runs over a fake document socket behind the transport's factory; the resolve route is a spy.
+// The banner of a pumped tab whose pump holds a disk conflict offers its two resolutions, Use disk text and Overwrite disk, on the conflict's own row and on the row of the flush error the server reports while the conflict holds; each asks first and, on yes, sends its resolution naming what the tab shows. A conflict that ends with no snapshot takes its resolutions off at once, and the error of the save it held keeps the tab unsaved under its row until a clean flush clears both, with no snapshot and no read. The pump runs over a fake document socket behind the transport's factory; the resolve route is a spy.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -9,14 +9,14 @@ vi.mock("../state/caretIndex");
 
 import FileEditorTab from "./FileEditorTab.svelte";
 import { flushFrame } from "../__tests__/replicaPump";
-import { answer, blank, goLive, installDocSockets, L1, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, L1, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { setNotifyHandler } from "../state/notify.svelte";
 import { resetTabDocsForTests } from "../state/tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, DOC_DISK_CONFLICT_BODY } from "../state/tabs.svelte";
+import { clearRecentlyClosedTabsForTest, DOC_DISK_CONFLICT_BODY, isDirty } from "../state/tabs.svelte";
 
 class TestResizeObserver {
   observe() {}
@@ -148,6 +148,39 @@ describe("a pumped tab in disk conflict", () => {
     expect({ chosen, sent: resolve.mock.calls }).toEqual({
       chosen: { pressed: true, asked: { title: "Reload from disk?", label: USE_DISK, message: DOC_DISK_CONFLICT_BODY } },
       sent: [[PATH, "reload", { version: 1, epoch: L1 }]],
+    });
+  });
+});
+
+describe("a pumped tab whose disk conflict ends with no snapshot", () => {
+  test("drops the conflict's resolutions at once and stays unsaved under the held save's error until the clean flush clears the banner, with no snapshot or read", async () => {
+    const target = await pumpedTab({ type: "conflict", active: true, disk_mtime_ns: "5000", disk_side: "d1" }, flushFrame(true, CONFLICT_FLUSH_ERROR));
+    const read = vi.spyOn(api, "read");
+    const reload = vi.spyOn(api, "readStream");
+    const loads = reload.mock.calls.length;
+    const shown = () => ({ banners: banners(target), dirty: isDirty(readTab(TAB)!) });
+    const conflicted = shown();
+    lastDocSocket().deliver({ type: "conflict", active: false });
+    await settle();
+    const cleared = shown();
+    lastDocSocket().deliver({ type: "flush", dirty: false, mtime_ns: "6000", size: 6 });
+    await settle();
+
+    const row = `The server could not write the file: ${CONFLICT_FLUSH_ERROR}.`;
+    expect({
+      conflicted,
+      cleared,
+      flushed: shown(),
+      sockets: docSockets.map((s) => ({ snapshot: s.param("snapshot"), closed: s.closed })),
+      reads: read.mock.calls.length,
+      reloads: reload.mock.calls.length - loads,
+    }).toEqual({
+      conflicted: { banners: [{ text: row, buttons: [USE_DISK, OVERWRITE_DISK] }], dirty: true },
+      cleared: { banners: [{ text: row, buttons: [] }], dirty: true },
+      flushed: { banners: [], dirty: false },
+      sockets: [{ snapshot: null, closed: false }],
+      reads: 0,
+      reloads: 0,
     });
   });
 });
