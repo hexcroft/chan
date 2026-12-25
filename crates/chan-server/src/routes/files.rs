@@ -41955,6 +41955,7 @@ mod text_safety_tests {
     /// take-back finds that folder gone from its path, or another one there,
     /// keeps it and stops: the folder moved away stays where it went, empty,
     /// and the shallower folder the write made stays too.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_write_whose_folder_was_swapped_keeps_it_where_it_went() {
         use super::doc_divert_tests::entries_in;
@@ -42001,6 +42002,53 @@ mod text_safety_tests {
             answers, expected,
             "(a folder put at the moved one's name, the answer, its code, what the moved folder \
              holds, what a holds, what a/b holds)"
+        );
+    }
+
+    /// On Windows the write's folder cannot be renamed away while the body
+    /// arrives: the write holds its stage open in it, and NTFS refuses to
+    /// rename a folder while a handle inside it is open. The rename, which
+    /// a swap with or without another folder put at the name begins with,
+    /// is refused, and the write then lands whole where it was aimed, with
+    /// no temporary left and nothing where the rename asked.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_write_whose_folder_was_swapped_keeps_it_where_it_went() {
+        use super::doc_divert_tests::entries_in;
+        let (_cfg, root, state) = divert_app();
+        let folder = root.path().join("a/b");
+        let moved = root.path().join("moved");
+        let (tx, put) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "one".into());
+        until("the write's stage holding its first chunk", || {
+            holds_a_staged_body(&folder)
+        })
+        .await;
+        let rename = std::fs::rename(&folder, &moved);
+        assert!(
+            matches!(
+                &rename,
+                Err(refused) if refused.raw_os_error() == Some(32)
+                    || refused.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "the rename while the body arrives: {rename:?}"
+        );
+        tx.send(Ok(Bytes::from_static(b" two"))).unwrap();
+        drop(tx);
+        let (status, _, answer) = answer_of(put).await;
+        assert_eq!(
+            (
+                status,
+                std::fs::read_to_string(folder.join("x.md")).ok(),
+                entries_in(&folder),
+                entries_in(&moved)
+            ),
+            (
+                StatusCode::OK,
+                Some("one two".to_owned()),
+                Some(vec!["x.md".to_owned()]),
+                None
+            ),
+            "(the answer, the file, what a/b holds, the moved folder): {answer}"
         );
     }
 

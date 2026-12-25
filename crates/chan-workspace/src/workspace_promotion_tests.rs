@@ -1374,6 +1374,7 @@ fn a_publication_refuses_a_draft_whose_marker_is_gone() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_publication_refuses_a_targets_folder_replaced_since_the_plan() {
     let case = Recheck {
@@ -1391,6 +1392,46 @@ fn a_publication_refuses_a_targets_folder_replaced_since_the_plan() {
         assert_eq!(below(&f.abs("notes-old")), BTreeMap::new());
         assert_eq!(below(&f.draft()).len(), 5);
     }
+}
+
+/// On Windows the folder that holds the target cannot be replaced once the
+/// draft is staged: the stage holds handles on it and inside it, and NTFS
+/// refuses to rename a folder while a handle inside it is open. The rename
+/// is refused, and the publication then lands whole in that folder under
+/// either arm, with no stage left, nothing aside and the draft kept.
+#[cfg(windows)]
+#[test]
+fn a_publication_refuses_a_targets_folder_replaced_since_the_plan() {
+    for arm in ARMS {
+        let f = Fixture::new();
+        let id = f.note_with_companions();
+        let staged = f.staged(&id, "notes/report.md");
+        assert_eq!(staged.plan().mode(), PromotionMode::NewFolder, "{arm:?}");
+        let rename = std::fs::rename(f.abs("notes"), f.abs("notes-old"));
+        assert!(
+            refused_while_open(&rename),
+            "{arm:?}: the rename once staged: {rename:?}"
+        );
+
+        let published = f.ws().publish_promotion(staged, arm);
+
+        assert!(published.is_ok(), "{arm:?}: {published:?}");
+        assert_eq!(below(&f.abs("notes")), published_notes(true), "{arm:?}");
+        assert!(!f.abs("notes-old").exists(), "{arm:?}");
+        assert_eq!(below(&f.draft()).len(), 5, "{arm:?}");
+    }
+}
+
+/// Whether `rename` is the refusal NTFS gives a rename of a folder while a
+/// handle inside it is open: a sharing violation (raw OS error 32) or
+/// access denied.
+#[cfg(windows)]
+fn refused_while_open(rename: &std::io::Result<()>) -> bool {
+    matches!(
+        rename,
+        Err(refused) if refused.raw_os_error() == Some(32)
+            || refused.kind() == std::io::ErrorKind::PermissionDenied
+    )
 }
 
 /// The root is renamed away and nothing takes its path. The answer is the
@@ -1814,6 +1855,7 @@ fn a_settle_that_cannot_sync_takes_the_publication_back_and_keeps_the_draft() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_settle_that_finds_its_publication_moved_is_a_conflict_and_keeps_the_draft() {
     let f = Fixture::new();
@@ -1837,6 +1879,34 @@ fn a_settle_that_finds_its_publication_moved_is_a_conflict_and_keeps_the_draft()
         below(&f.abs("notes")),
         BTreeMap::from([("elsewhere".to_string(), b"/".to_vec())])
     );
+    assert_eq!(below(&f.draft()).len(), 5);
+}
+
+/// On Windows the published folder cannot be moved before its settle: the
+/// publication holds the folder it placed open, and NTFS refuses to rename
+/// a folder while a handle inside it is open. The rename is refused, and
+/// the settle then makes the publication final where it was placed, the
+/// draft kept for its retirement.
+#[cfg(windows)]
+#[test]
+fn a_settle_that_finds_its_publication_moved_is_a_conflict_and_keeps_the_draft() {
+    let f = Fixture::new();
+    let id = f.note_with_companions();
+    let staged = f.staged(&id, "notes/report.md");
+    let published = f
+        .ws()
+        .publish_promotion(staged, PublishArm::NativeOnly)
+        .unwrap();
+    let rename = std::fs::rename(f.abs("notes/report"), f.abs("notes/elsewhere"));
+    assert!(
+        refused_while_open(&rename),
+        "the rename before the settle: {rename:?}"
+    );
+
+    let settled = f.ws().settle_promotion(published);
+
+    assert!(settled.is_ok(), "{settled:?}");
+    assert_eq!(below(&f.abs("notes")), published_notes(true));
     assert_eq!(below(&f.draft()).len(), 5);
 }
 

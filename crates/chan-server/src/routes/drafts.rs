@@ -3883,6 +3883,7 @@ mod tests {
     /// let go before its stage is removed and its fences after it, no stage
     /// is left in either folder, the draft is pinnable and the stem's note
     /// is cancelled.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_refused_folder_publication_lets_the_tree_go_before_its_stage() {
         use super::promotion_step::{set, Step};
@@ -3931,6 +3932,58 @@ mod tests {
             "(the status, the code, (the tree free, the stem fenced) at each stage's removal, the \
              stages left in the folder and in the one moved away, the draft pinnable, the stem's \
              origin)"
+        );
+    }
+
+    /// On Windows the folder that holds the target cannot be replaced once
+    /// the draft is staged: the stage holds handles on it and inside it, and
+    /// NTFS refuses to rename a folder while a handle inside it is open. The
+    /// rename is refused, and the publication then lands whole: no stage is
+    /// let go unpublished and none is left, nothing is where the rename
+    /// asked, the stem is noted for the window and the draft is retired.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_refused_folder_publication_lets_the_tree_go_before_its_stage() {
+        use super::promotion_step::{set, Step};
+        let fx = Promo::new();
+        let source = fx.draft(true);
+        let (notes, moved) = (fx.path("notes"), fx.path("notes-old"));
+        let (hook, renamed) = renaming(notes.clone(), moved.clone());
+        let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, hook);
+        let discarded = Arc::new(Mutex::new(0));
+        let _discard = set(fx.workspace.root(), SAVED, Step::Discard, {
+            let discarded = Arc::clone(&discarded);
+            move || *discarded.lock().unwrap() += 1
+        });
+        let (status, _, body) = answered(fx.promote(&source, SAVED, Some("w-8"))).await;
+        assert!(
+            refused_while_open(&renamed),
+            "the rename once staged: {renamed:?}"
+        );
+        let discarded = *discarded.lock().unwrap();
+        assert_eq!(
+            (
+                status,
+                body["mode"].clone(),
+                discarded,
+                entries(&fx.path("notes/saved")),
+                stage_entries(&notes),
+                moved.exists(),
+                fx.draft_dir().exists(),
+                fx.origin("notes/saved")
+            ),
+            (
+                StatusCode::OK,
+                json!("directory_created"),
+                0,
+                vec!["draft.md".to_owned(), "image.png".to_owned()],
+                Vec::<String>::new(),
+                false,
+                false,
+                SelfWriteOrigin::Window("w-8".into())
+            ),
+            "(the status, the mode, the stages let go unpublished, what the stem holds, the stages \
+             left, a folder where the rename asked, the draft's folder, the stem's origin)"
         );
     }
 
@@ -5180,6 +5233,34 @@ mod tests {
         std::fs::write(folder, "other\n").unwrap();
     }
 
+    /// What a rename a hook tried answered, once the hook ran.
+    #[cfg(windows)]
+    type Renamed = Arc<Mutex<Option<std::io::Result<()>>>>;
+
+    /// A hook that renames the folder `folder` to `aside` and records what
+    /// the rename answered, where a refusal must not end the hook's thread.
+    #[cfg(windows)]
+    fn renaming(folder: PathBuf, aside: PathBuf) -> (impl FnOnce() + Send + 'static, Renamed) {
+        let renamed = Renamed::default();
+        let hook = {
+            let renamed = Arc::clone(&renamed);
+            move || *renamed.lock().unwrap() = Some(std::fs::rename(&folder, &aside))
+        };
+        (hook, renamed)
+    }
+
+    /// Whether the rename `renamed` records is the refusal NTFS gives a
+    /// rename of a folder while a handle inside it is open: a sharing
+    /// violation (raw OS error 32) or access denied.
+    #[cfg(windows)]
+    fn refused_while_open(renamed: &Renamed) -> bool {
+        matches!(
+            renamed.lock().unwrap().as_ref(),
+            Some(Err(refused)) if refused.raw_os_error() == Some(32)
+                || refused.kind() == std::io::ErrorKind::PermissionDenied
+        )
+    }
+
     /// A folder promotion of `source` to `notes/saved.md` up to its stage,
     /// parked, by the route's own calls; and what its publication works
     /// with.
@@ -5421,6 +5502,7 @@ mod tests {
     /// the draft is staged, is `path_changed` naming the target: the file as
     /// written, no stage left where the folder went, the draft pinnable, no
     /// key and no fence.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_folder_replaced_by_a_file_once_staged_is_path_changed() {
         let fx = Promo::new();
@@ -5452,6 +5534,50 @@ mod tests {
             ),
             "(the status, the code, the paths, the file at the folder's name, the stages left \
              where the folder went, the draft pinnable, (keys in use, no fence))"
+        );
+    }
+
+    /// On Windows the folder that holds the target cannot be replaced once
+    /// the draft is staged: the stage holds handles on it and inside it, and
+    /// NTFS refuses to rename a folder while a handle inside it is open. The
+    /// rename that would begin the replacement is refused, and the new
+    /// folder is then published whole where it was aimed: no stage left,
+    /// nothing where the rename asked, the draft retired, no key and no
+    /// fence.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_folder_replaced_by_a_file_once_staged_is_path_changed() {
+        let fx = Promo::new();
+        let source = fx.draft(true);
+        let (notes, moved) = (fx.path("notes"), fx.path("moved"));
+        let (hook, renamed) = renaming(notes.clone(), moved.clone());
+        let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, hook);
+        let (status, _, body) = answered(fx.promote(&source, SAVED, None)).await;
+        assert!(
+            refused_while_open(&renamed),
+            "the rename once staged: {renamed:?}"
+        );
+        assert_eq!(
+            (
+                status,
+                body["mode"].clone(),
+                entries(&fx.path("notes/saved")),
+                stage_entries(&notes),
+                moved.exists(),
+                fx.draft_dir().exists(),
+                fx.clean()
+            ),
+            (
+                StatusCode::OK,
+                json!("directory_created"),
+                vec!["draft.md".to_owned(), "image.png".to_owned()],
+                Vec::<String>::new(),
+                false,
+                false,
+                (0, true)
+            ),
+            "(the status, the mode, what the new folder holds, the stages left, a folder where \
+             the rename asked, the draft's folder, (keys in use, no fence))"
         );
     }
 
@@ -5673,14 +5799,24 @@ mod tests {
     /// after the plan and for a new folder once staged: nothing published
     /// or staged where the folders went, the draft pinnable, no key and no
     /// fence.
+    ///
+    /// On Windows the folder above cannot be moved once the draft is
+    /// staged: the stage holds handles inside it, and NTFS refuses to rename
+    /// a folder while a handle inside it is open. The cases after the plan,
+    /// with no handle open there, run on every platform; on Windows the move
+    /// once staged, which both of its cases begin with, is refused, and the
+    /// new folder is then published whole where it was aimed.
     #[tokio::test]
     async fn a_folder_above_the_targets_folder_replaced_by_a_file_or_gone_is_path_changed() {
         let mut seen = Vec::new();
         let mut expected = Vec::new();
+        // NTFS refuses the moves once staged; Windows reads them below.
         for (case, companion, at, gone) in [
             ("a file, after the plan", false, At::Planned, false),
+            #[cfg(unix)]
             ("a file, once staged", true, At::Compared, false),
             ("gone, after the plan", false, At::Planned, true),
+            #[cfg(unix)]
             ("gone, once staged", true, At::Compared, true),
         ] {
             let fx = Promo::new();
@@ -5717,6 +5853,43 @@ mod tests {
             seen, expected,
             "(what the folder above became and when, what is answered and left)"
         );
+        #[cfg(windows)]
+        {
+            let fx = Promo::new();
+            fx.workspace.create_dir("a").unwrap();
+            fx.workspace.create_dir("a/b").unwrap();
+            let source = fx.draft(true);
+            let moved = fx.path("moved");
+            let (hook, renamed) = renaming(fx.path("a"), moved.clone());
+            let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, hook);
+            let (status, _, body) = answered(fx.promote(&source, "a/b/saved.md", None)).await;
+            assert!(
+                refused_while_open(&renamed),
+                "the move once staged: {renamed:?}"
+            );
+            assert_eq!(
+                (
+                    status,
+                    body["mode"].clone(),
+                    entries(&fx.path("a/b/saved")),
+                    stage_entries(&fx.path("a/b")),
+                    moved.exists(),
+                    fx.draft_dir().exists(),
+                    fx.clean()
+                ),
+                (
+                    StatusCode::OK,
+                    json!("directory_created"),
+                    vec!["draft.md".to_owned(), "image.png".to_owned()],
+                    Vec::<String>::new(),
+                    false,
+                    false,
+                    (0, true)
+                ),
+                "once staged: (the status, the mode, what the new folder holds, the stages left, \
+                 a folder where the move asked, the draft's folder, (keys in use, no fence))"
+            );
+        }
     }
 
     /// The folder a merge places into, replaced after the plan by a file or

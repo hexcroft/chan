@@ -539,6 +539,7 @@ fn drift_since_the_plan_is_a_write_conflict_with_nothing_moved() {
     assert!(hidden_names(f.workspace.root()).is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_root_renamed_away_is_its_loss_with_nothing_moved() {
     let f = Fixture::new();
@@ -556,6 +557,50 @@ fn a_root_renamed_away_is_its_loss_with_nothing_moved() {
     );
     assert_eq!(failure.content, RemovalContent::InPlace);
     assert!(entry_dirs(&f.trash()).is_empty());
+    assert_eq!(std::fs::read(f.abs("a.md")).unwrap(), b"alpha");
+}
+
+/// On Windows the root cannot be renamed away while its workspace is open:
+/// the workspace holds handles on it and inside it, and NTFS refuses to
+/// rename a folder while a handle inside it is open. The rename is refused,
+/// and the planned removal then moves the file whole into its trash entry,
+/// from which it restores with its bytes.
+#[cfg(windows)]
+#[test]
+fn a_root_renamed_away_is_its_loss_with_nothing_moved() {
+    let f = Fixture::new();
+    f.write("a.md", "alpha");
+    let (reservation, plan) = f.reserve_and_plan("a.md");
+    let id = reservation.id().to_string();
+    let moved = f.root.path().with_extension("moved");
+    let rename = std::fs::rename(f.root.path(), &moved);
+    assert!(
+        matches!(
+            &rename,
+            Err(refused) if refused.raw_os_error() == Some(32)
+                || refused.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "the rename of the root: {rename:?}"
+    );
+    let (renamed, _hooks) = note_renames(&f, "a.md");
+    let issued = f
+        .ws()
+        .remove_planned(&plan, reservation)
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(renamed.load(Ordering::SeqCst), "a.md was not moved");
+    assert!(issued.is_complete());
+    assert!(!issued.is_folder());
+    assert!(!moved.exists());
+    assert!(!f.abs("a.md").exists());
+    let listed = f.ws().trash_list().unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| (entry.size, entry.is_dir))
+            .collect::<Vec<_>>(),
+        [(5, false)]
+    );
+    f.ws().trash_restore(&id).unwrap();
     assert_eq!(std::fs::read(f.abs("a.md")).unwrap(), b"alpha");
 }
 
