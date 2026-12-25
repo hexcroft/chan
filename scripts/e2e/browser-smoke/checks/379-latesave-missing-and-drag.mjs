@@ -17,10 +17,9 @@
 // (30 s), so the server drops the session and the tab hears nothing of the
 // removal. Back online, its attach is refused (`attach-failed`), and the
 // read of the file it then makes is answered 500 by the relay, once: the tab
-// must say the server refused live editing and could not say whether the
-// file is there, retrying, with T kept. The next read gets the server's real
-// 404: the tab must say the file is no longer on the server, with T kept.
-// Save here then puts T back.
+// must say it is checking whether the file is still on the server, with T
+// kept. The next read gets the server's real 404: the tab must say the file
+// is no longer on the server, with T kept. Save here then puts T back.
 //
 // Save here over a changed file. Under a missing file, Save here's create
 // is held at its answer while the file is written with other text from
@@ -70,7 +69,7 @@ const SEED = "first line\n\nlast line\n";
 const DRAIN_MS = 2_000;
 // The server drops a session with no socket this long after its last one left.
 const DETACH_GRACE_MS = 30_000;
-const UNCHECKED = "The server refused live editing for this file and could not say whether the file is still there. Retrying.";
+const UNCHECKED = "Checking whether this file is still on the server.";
 const MISSING = "This file is no longer on the server.";
 const CROSS_TAB_MIME = "application/x-chan-tab+json";
 

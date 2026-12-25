@@ -767,6 +767,8 @@
   const AWAITING_TEXT = `Sending this tab's edits waits until another window of this browser lets go of them. ${STILL_IN_TAB}`;
   const NO_ALLOCATOR_TEXT = `Your newest edits are past the numbering limit, and this page could not start a new count to send them. ${STILL_IN_TAB}`;
   const VERIFYING_TEXT = `Checking that the file on the server holds this tab's text. ${STILL_IN_TAB}`;
+  /// What a pumped tab says while its pump checks whether its file is gone, whatever started the check: a refused attach, a removed frame, the watcher, a Reload that found no file, the end of the page's own move.
+  const CHECKING_TEXT = `Checking whether this file is still on the server. ${STILL_IN_TAB}`;
 
   type ReplicaBanner = {
     text: string;
@@ -805,8 +807,7 @@
     if (r.unchecked) {
       // A check that waits for the page's own move to end says nothing until it does, as a missing file says nothing then.
       if (leavingByOwnMove) return null;
-      const text = `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL_IN_TAB}`;
-      return { text, ...copyOffered, download: true };
+      return { text: CHECKING_TEXT, ...copyOffered, download: true };
     }
     const q = shownQuestion;
     if (q !== null) return { text: questionText(q.question), question: q, ...copyOffered, download: true };
