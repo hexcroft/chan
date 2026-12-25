@@ -11,8 +11,9 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chan_workspace::{
-    ChanError, DraftLifecycle, DraftPromoteReport, PromotionMode, PromotionPlan, PromotionRefusal,
-    PublishArm, PublishedPromotion, StagedPromotion, WorkspacePath,
+    ChanError, DraftLifecycle, DraftPromoteReport, PathKind, PromotionMode, PromotionPlan,
+    PromotionRefusal, PromotionRetirement, PublishArm, PublishedPromotion, StagedPromotion,
+    WorkspacePath,
 };
 use serde::{Deserialize, Serialize};
 
@@ -837,9 +838,11 @@ struct Admitted {
 /// an admission's wait from now. The lifecycle is asked for right after
 /// each admission, with nothing awaited between: a pin or another lifecycle
 /// of the lifetime lets the admission go whole, and the next try waits for
-/// the pace with nothing held. A pace that would reach the deadline answers
-/// `draft_busy`; an admission that does is `path_busy`, a re-admission's
-/// included; a lifetime the try finds retired or replaced is `draft_stale`.
+/// the pace with nothing held. Both ends are judged by the clock when the
+/// task runs again, which can be late: a pace that ends at or past the
+/// deadline answers `draft_busy`; an admission that does, or that is
+/// granted at or past it, is `path_busy`, a re-admission's included; a
+/// lifetime the try finds retired or replaced is `draft_stale`.
 async fn admit_with_lifecycle(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -852,6 +855,12 @@ async fn admit_with_lifecycle(
     let mut admitted = admit_promotion(state, workspace, plan, deadline).await;
     loop {
         let paths = admitted?;
+        // The gate judges the deadline when an admission begins, and a key
+        // let go after it can still be handed to a waiter.
+        if tokio::time::Instant::now() >= deadline {
+            drop(paths);
+            return Err(path_busy_response());
+        }
         match workspace.try_begin_draft_lifecycle(plan.name(), plan.lifetime_id()) {
             Ok(Some(lifecycle)) => return Ok(Admitted { lifecycle, paths }),
             Ok(None) => drop(paths),
@@ -860,8 +869,10 @@ async fn admit_with_lifecycle(
                 return Err(err_from(&error));
             }
         }
+        // A tick answers the instant it was due, not the one it was polled
+        // at, so the clock says whether the pace ended in time.
         match tokio::time::timeout_at(deadline, pace.tick()).await {
-            Ok(tick) if tick < deadline => {}
+            Ok(_) if tokio::time::Instant::now() < deadline => {}
             _ => return Err(err_from(&busy_draft(plan.name()))),
         }
         // Each try is a fresh admission, made with nothing held.
@@ -926,7 +937,15 @@ fn placed_paths(plan: &PromotionPlan) -> Vec<String> {
 /// each folder from the top down to the one that holds the target, the
 /// root aside, and for a merge the stem it places into.
 fn built_on(plan: &PromotionPlan) -> Vec<String> {
-    let parent = plan.parent_path();
+    let mut folders = folders_down_to(plan.parent_path());
+    if plan.mode() == PromotionMode::MergeFolder {
+        folders.extend(plan.stem_path().map(str::to_owned));
+    }
+    folders
+}
+
+/// Each folder from the top down to `parent`, the root aside.
+fn folders_down_to(parent: &str) -> Vec<String> {
     let mut folders: Vec<String> = parent
         .match_indices('/')
         .map(|(at, _)| parent[..at].to_owned())
@@ -934,10 +953,24 @@ fn built_on(plan: &PromotionPlan) -> Vec<String> {
     if !parent.is_empty() {
         folders.push(parent.to_owned());
     }
-    if plan.mode() == PromotionMode::MergeFolder {
-        folders.extend(plan.stem_path().map(str::to_owned));
-    }
     folders
+}
+
+/// Whether a folder from the top down to `parent` is no longer a folder,
+/// asked once a look under it failed, to tell a folder that changed since
+/// the plan from a failure of the disk: the first that is gone, a file, or
+/// a special file is a change. A link is followed by the look at the
+/// folder below it. A look that fails, or folders that all stand, answer
+/// no, and the failed look's own error stands.
+fn folder_changed(workspace: &chan_workspace::Workspace, parent: &str) -> bool {
+    for folder in folders_down_to(parent) {
+        match workspace.classify_workspace_path(&folder) {
+            Ok(WorkspacePath::Directory(_) | WorkspacePath::Special(PathKind::Symlink)) => {}
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// What a promotion looks at and prepares under its admission, in order,
@@ -945,10 +978,11 @@ fn built_on(plan: &PromotionPlan) -> Vec<String> {
 /// preparation reads (a drawing freeze, a stopping tenant); one look on the
 /// blocking pool under a share of the lease, at the requested name in the
 /// folder modes, which must be free, and at the folders above it, which
-/// must all be there, the provisional folders marked before it and asked
-/// after it, so that a folder a streamed write may still take back answers
-/// busy; then each held path at or under what the promotion places,
-/// prepared for what lands there.
+/// must all be there and still be folders, the provisional folders marked
+/// before it and asked after it, so that a folder a streamed write may
+/// still take back answers busy; then the held paths the promotion places
+/// at, prepared for what lands there: a file's target alone, and for a
+/// folder each held path at or under what it places.
 async fn look_and_prepare(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -962,17 +996,27 @@ async fn look_and_prepare(
     let folder_mode = plan.mode() != PromotionMode::File;
     let mark = state.provisional_folders.mark();
     let looked = run_blocking("look at a promotion's names", {
-        let (workspace, requested) = (Arc::clone(workspace), plan.requested_path().to_owned());
+        let (workspace, requested, parent) = (
+            Arc::clone(workspace),
+            plan.requested_path().to_owned(),
+            plan.parent_path().to_owned(),
+        );
         let cover = paths.lease.share();
         move || {
-            let looked = look_at_names(&workspace, &requested, folder_mode);
+            #[cfg(test)]
+            promotion_step::run(workspace.root(), &requested, promotion_step::Step::Names);
+            let looked = look_at_names(&workspace, &requested, &parent, folder_mode);
             drop(cover);
             looked
         }
     })
     .await;
     let (requested_free, folders) = match looked {
-        Ok(Ok(looked)) => looked,
+        Ok(Ok(Names::Looked(requested_free, folders))) => (requested_free, folders),
+        Ok(Ok(Names::FolderChanged)) => {
+            let target = plan.target_path();
+            return Err(path_changed(target, changed_after_planned(target)));
+        }
         Ok(Err(error)) => return Err(err_from(&error)),
         Err(failed) => return Err(failed.into_response()),
     };
@@ -992,10 +1036,16 @@ async fn look_and_prepare(
     }
     let placed = placed_paths(plan);
     for key in &paths.keys {
-        if !placed
-            .iter()
-            .any(|prefix| crate::path_gate::under(key, prefix))
-        {
+        // Nothing lands below a file: what the admission holds there is
+        // history that a refused promotion must leave as it is.
+        let prepared = if folder_mode {
+            placed
+                .iter()
+                .any(|prefix| crate::path_gate::under(key, prefix))
+        } else {
+            key == plan.target_path()
+        };
+        if !prepared {
             continue;
         }
         match state
@@ -1011,19 +1061,37 @@ async fn look_and_prepare(
     Ok(())
 }
 
+/// What a promotion's look at its names found.
+enum Names {
+    /// Whether the requested name is free, and the folders above it.
+    Looked(bool, chan_workspace::MissingFolders),
+    /// A folder above the target is no longer a folder ([`folder_changed`]).
+    FolderChanged,
+}
+
 /// Whether the requested name is free, looked at in the folder modes only,
-/// where nothing lands at it; and the folders above it.
+/// where nothing lands at it; and the folders above it, down to `parent`,
+/// which holds the target. A look that fails because one of those folders
+/// changed is that change.
 fn look_at_names(
     workspace: &chan_workspace::Workspace,
     requested: &str,
+    parent: &str,
     folder_mode: bool,
-) -> chan_workspace::Result<(bool, chan_workspace::MissingFolders)> {
-    let requested_free = !folder_mode
-        || matches!(
-            workspace.classify_workspace_path(requested)?,
-            WorkspacePath::Missing
-        );
-    Ok((requested_free, workspace.missing_folders(requested)?))
+) -> chan_workspace::Result<Names> {
+    let look = || -> chan_workspace::Result<Names> {
+        let requested_free = !folder_mode
+            || matches!(
+                workspace.classify_workspace_path(requested)?,
+                WorkspacePath::Missing
+            );
+        let folders = workspace.missing_folders(requested)?;
+        Ok(Names::Looked(requested_free, folders))
+    };
+    match look() {
+        Err(_) if folder_changed(workspace, parent) => Ok(Names::FolderChanged),
+        looked => looked,
+    }
 }
 
 /// A promotion of a draft of one file, admitted and prepared.
@@ -1130,6 +1198,10 @@ impl StageSlot {
     fn put(&mut self, staged: StagedPromotion) {
         self.staged = Some(staged);
     }
+
+    fn get(&self) -> Option<&StagedPromotion> {
+        self.staged.as_ref()
+    }
 }
 
 #[cfg(test)]
@@ -1187,7 +1259,10 @@ fn stage_held(
 /// lane job stages the draft ([`stage_held`]). Parked with the stage, it
 /// re-enters its sealed keys with the tree exclusive up to
 /// [`PUBLISH_ADMISSIONS`] times, each a fresh admission raced against the
-/// job's end, the stage and the fences kept between them; a job the lane
+/// job's end, the stage and the fences kept between them. Before each, with
+/// no lease held, the draft is looked at again on the blocking pool
+/// ([`staged_source_unchanged`]): a draft changed since its stage removes
+/// the stage and publishes nothing ([`let_parked_go`]). A job the lane
 /// ended lets the parked job go with no lease held, and the last busy
 /// answer removes the stage ([`expire`]). An admitted re-entry is followed
 /// by the claim with no await between them ([`claim_issued`]).
@@ -1215,6 +1290,10 @@ async fn stage_and_claim(
     let mut attempts = 0;
     let exclusive = loop {
         attempts += 1;
+        let unchanged = staged_source_unchanged(&parked, &publish).await;
+        if let Err(answer) = unchanged {
+            return Err(let_parked_go(parked, &publish, answer).await);
+        }
         let reentered = tokio::select! {
             biased;
             () = parked.cancelled() => {
@@ -1232,6 +1311,39 @@ async fn stage_and_claim(
         }
     };
     claim_issued(parked, exclusive, publish).map_err(|answer| *answer)
+}
+
+/// Whether the draft a parked folder promotion staged is still the one it
+/// staged, looked at on the blocking pool with nothing of the path gate held
+/// but the fences ([`chan_workspace::Workspace::verify_promotion_source`]).
+/// The job is handed a weak reference to the parked value and never a share
+/// of it, so a job the pool refuses lets nothing of the promotion go under
+/// the pool's lock ([`DropOnPool`]). A change is the answer the promotion
+/// gives: `path_changed` naming the target, or `draft_stale`.
+async fn staged_source_unchanged(
+    parked: &ParkedBulkJob<ParkedPromotion>,
+    publish: &PublishJob,
+) -> Result<(), Response> {
+    let held = Arc::downgrade(parked.staged());
+    let workspace = Arc::clone(&publish.workspace);
+    let looked = run_blocking("look at a staged draft", move || {
+        // The task keeps its share across this job, so the value is there.
+        let Some(held) = held.upgrade() else {
+            return Ok(());
+        };
+        let looked = held
+            .staged
+            .get()
+            .map_or(Ok(()), |staged| workspace.verify_promotion_source(staged));
+        drop(held);
+        looked
+    })
+    .await;
+    match looked {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(publication_refusal(&error, &publish.target)),
+        Err(failed) => Err(failed.into_response()),
+    }
 }
 
 /// The claim of a parked folder promotion under its exclusive lease, made
@@ -1298,14 +1410,25 @@ fn claim_issued(
     })
 }
 
-/// A folder promotion busy at its last re-entry: claimed as a publication
-/// is, with no lease held, and its stage removed by one job of the blocking
-/// pool, the lifecycle let go first and the fences last; a job the pool
-/// never ran gives the value back to the claimed lane job, whose worker
-/// lets it go in its order. Then `path_busy`, and the claimed job, holding
-/// nothing staged, lets its slot go. A claim the lane's shutdown won lets
-/// the task's share go, the value with it.
+/// A folder promotion busy at its last re-entry, let go ([`let_parked_go`])
+/// with `path_busy`.
 async fn expire(parked: ParkedBulkJob<ParkedPromotion>, publish: &PublishJob) -> Response {
+    let_parked_go(parked, publish, path_busy_response()).await
+}
+
+/// A parked folder promotion that publishes nothing: claimed as a
+/// publication is, with no lease held, and its stage removed by one job of
+/// the blocking pool, the lifecycle let go first and the fences last; a job
+/// the pool never ran gives the value back to the claimed lane job, whose
+/// worker lets it go in its order. Then `answer`, and the claimed job,
+/// holding nothing staged, lets its slot go. A claim the lane's shutdown
+/// won lets the task's share go, the value with it, and the promotion did
+/// not complete.
+async fn let_parked_go(
+    parked: ParkedBulkJob<ParkedPromotion>,
+    publish: &PublishJob,
+    answer: Response,
+) -> Response {
     let keep = Arc::clone(parked.staged());
     let mut claimed = match parked.claim::<Infallible>() {
         Ok(claimed) => claimed,
@@ -1334,7 +1457,7 @@ async fn expire(parked: ParkedBulkJob<ParkedPromotion>, publish: &PublishJob) ->
         }
     }
     drop(claimed);
-    path_busy_response()
+    answer
 }
 
 /// What a folder promotion's publication job runs, given the promotion
@@ -1400,14 +1523,15 @@ impl PromotionPublication {
 /// What a promotion's publication works with beside what it holds, all of
 /// it captured by its job and none of it a lease: the tenant, the
 /// workspace, the prefixes its admission claimed, the paths it notes, its
-/// requested name and target, the draft's tagged source and the requesting
-/// window.
+/// requested name, the folder that holds its target and the target, the
+/// draft's tagged source and the requesting window.
 struct PublishJob {
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     prefixes: Vec<String>,
     noted: Vec<String>,
     requested: String,
+    parent: String,
     target: String,
     source: FileIdentity,
     source_w: Option<String>,
@@ -1427,6 +1551,7 @@ impl PublishJob {
             prefixes: promotion_keys(plan).0,
             noted: placed_paths(plan),
             requested: plan.requested_path().to_owned(),
+            parent: plan.parent_path().to_owned(),
             target: plan.target_path().to_owned(),
             source,
             source_w,
@@ -1435,8 +1560,9 @@ impl PublishJob {
 
     /// A draft of one file, under `cover`, a share of its admission's lease:
     /// staged as one temporary file beside its target; a close of the
-    /// editors looked at right before the write; the target noted for the
-    /// requesting window and published; then settled, retired and
+    /// editors looked at right before the write; the draft looked at again,
+    /// a draft changed since its stage publishing nothing; the target noted
+    /// for the requesting window and published; then settled, retired and
     /// announced. The stage is discarded under the share where nothing is
     /// published.
     fn run_file(
@@ -1464,6 +1590,12 @@ impl PublishJob {
             discard_stage(&self.workspace, staged);
             drop(cover);
             return editors_frozen_response(PROMOTION);
+        }
+        if let Err(error) = self.workspace.verify_promotion_source(&staged) {
+            drop(lifecycle);
+            discard_stage(&self.workspace, staged);
+            drop(cover);
+            return publication_refusal(&error, &self.target);
         }
         let notes = self.reserve();
         let published = match self
@@ -1494,13 +1626,15 @@ impl PublishJob {
     /// the editors; the tenant's inventory under the claimed prefixes, which
     /// must still be among the sealed keys, so that a document or drawing
     /// opened under them since the seal refuses; the requested name, which
-    /// must still be free; the notes; the native publication, which places
-    /// a constant number of entries. A filesystem without the native rename
-    /// turns the lease shared, looks at the close and the requested name
-    /// again and publishes by the fallback. Each way out spells its release:
-    /// a publication settles, retires the draft and announces it with its
-    /// lease let go, the fences last; anything else lets the promotion go
-    /// ([`Self::let_go`]).
+    /// must still be free; the notes; the native publication, one rename for
+    /// a new folder and one placement per top-level entry for a merge, a
+    /// merge refused at a later entry taking back what it placed before it
+    /// where each is still the one placed. A filesystem without the native
+    /// rename turns the lease shared, looks at the close and the requested
+    /// name again and publishes by the fallback. Each way out spells its
+    /// release: a publication settles, retires the draft and announces it
+    /// with its lease let go, the fences last; anything else lets the
+    /// promotion go ([`Self::let_go`]).
     fn run_folder(self, mut issued: IssuedPromotion) -> Response {
         #[cfg(test)]
         promotion_step::run(
@@ -1585,10 +1719,13 @@ impl PublishJob {
         answer
     }
 
-    /// Let a folder promotion go without publishing it, on this thread, in
-    /// a promotion's order: the lease, exclusive or shared; the lifecycle,
-    /// which reopens the draft; the stage, removed here; the notes taken
-    /// for it; the fences last. Answers `answer`.
+    /// Let a folder promotion go with nothing of it left published, on this
+    /// thread, in a promotion's order: the lease, exclusive or shared; the
+    /// lifecycle, which reopens the draft; the stage, removed here; the
+    /// notes taken for it; the fences last. A refused merge took back the
+    /// entries it had placed only where each was still the one placed: an
+    /// entry another writer changed since stays as found, and its note goes
+    /// with the rest. Answers `answer`.
     fn let_go(
         &self,
         mut issued: IssuedPromotion,
@@ -1610,7 +1747,10 @@ impl PublishJob {
     /// took back what it placed where it could, so its notes are cancelled.
     /// A retirement that fails leaves the target published and durable, so
     /// its notes are kept; the draft is left as found and its lifecycle
-    /// reopens when the caller lets it go.
+    /// reopens when the caller lets it go. So does a retirement that finds
+    /// the draft changed since its stage and keeps it live: nothing is
+    /// announced, and the answer names the target published and the draft
+    /// kept ([`kept_after_publication`]).
     fn settle_and_retire(
         &self,
         published: PublishedPromotion,
@@ -1629,9 +1769,15 @@ impl PublishJob {
             }
         };
         let retired = self.workspace.retire_promoted_draft(settled);
-        let report = retired.map_err(|error| Box::new(err_from(&error)))?;
-        lifecycle.retire();
-        Ok(report)
+        match retired.map_err(|error| Box::new(err_from(&error)))? {
+            PromotionRetirement::Retired(report) => {
+                lifecycle.retire();
+                Ok(report)
+            }
+            PromotionRetirement::KeptChanged { report, kept_name } => {
+                Err(Box::new(kept_after_publication(&report, &kept_name)))
+            }
+        }
     }
 
     /// Announce a promoted draft and answer it.
@@ -1659,13 +1805,22 @@ impl PublishJob {
     }
 
     /// Whether the requested name is still free. The claim keeps chan's
-    /// writers off it, so what this finds there is another program's.
+    /// writers off it, so what this finds there is another program's. A
+    /// look that fails because a folder above the target changed is that
+    /// change ([`folder_changed`]).
     fn requested_name_free(&self) -> Result<(), Box<Response>> {
         match self.workspace.classify_workspace_path(&self.requested) {
             Ok(WorkspacePath::Missing) => Ok(()),
             Ok(_) => {
                 let taken = ChanError::PathAlreadyExists(self.requested.clone());
                 Err(Box::new(err_from(&taken)))
+            }
+            Err(_) if folder_changed(&self.workspace, &self.parent) => {
+                let target = &self.target;
+                Err(Box::new(path_changed(
+                    target,
+                    changed_after_planned(target),
+                )))
             }
             Err(error) => Err(Box::new(err_from(&error))),
         }
@@ -1686,7 +1841,9 @@ impl PublishJob {
         }
     }
 
-    /// The error and the stage of a publication that placed nothing; a
+    /// The error and the stage of a refused publication, which left nothing
+    /// of its own placed but what a merge could not take back: an entry
+    /// another writer changed since it was placed stays as found. A
     /// fallback that cannot place is as the whole promotion answers it.
     fn refused_parts(&self, refusal: PromotionRefusal) -> (ChanError, StagedPromotion) {
         match refusal {
@@ -1804,6 +1961,24 @@ fn changed_after_planned(path: &str) -> String {
     )
 }
 
+/// 409 `draft_changed_after_publish`: the target is published and the
+/// draft, changed since its stage, was kept live under `kept_name` rather
+/// than retired.
+fn kept_after_publication(report: &DraftPromoteReport, kept_name: &str) -> Response {
+    let target = &report.target_path;
+    err_code(
+        StatusCode::CONFLICT,
+        format!("saved to {target}, but draft {kept_name} changed before retirement and was kept"),
+        "draft_changed_after_publish",
+        serde_json::json!({
+            "paths": [target],
+            "target": target,
+            "primary": report.primary_path,
+            "draft": kept_name,
+        }),
+    )
+}
+
 fn changed_before_final(path: &str) -> String {
     format!(
         "the promotion was not completed: {path} changed before it was final; what it had placed \
@@ -1825,6 +2000,9 @@ mod promotion_step {
         /// In the plan's job, between its look at the marker and its look
         /// at the payload's file.
         Looked,
+        /// In the job that looks at the requested name and the folders
+        /// above it under the admission, before it looks.
+        Names,
         /// On the lane worker, before the stage is made.
         Stage,
         /// On the task, between an admitted re-entry and the claim.
@@ -3011,7 +3189,8 @@ mod tests {
     const SAVED: &str = "notes/saved.md";
 
     /// A served workspace with a `notes` folder, whose transfer lane is its
-    /// own.
+    /// own. Its self-write notes outlive a slow run, so a test reads a note
+    /// or its absence, never its expiry.
     struct Promo {
         _cfg: TempDir,
         _root: TempDir,
@@ -3033,6 +3212,9 @@ mod tests {
             let state = Arc::new(AppState {
                 token: Some("secret".to_string()),
                 bulk_transfer: tenant.clone(),
+                self_writes: Arc::new(crate::self_writes::SelfWrites::with_window(
+                    Duration::from_secs(600),
+                )),
                 ..workspace_app_state(lib, root.path().to_path_buf(), Arc::clone(&workspace))
             });
             Self {
@@ -3295,15 +3477,21 @@ mod tests {
 
     /// A one-file promotion stages and publishes under a shared admission
     /// of its target and of the folder that holds it, and notes its target
-    /// for the requesting window: at its stage the tree is held shared and
-    /// each of the two keys has the promotion alone. Once answered no key
-    /// and no fence is left.
+    /// for the requesting window before it publishes: at its stage the tree
+    /// is held shared and each of the two keys has the promotion alone, and
+    /// at its publication the target is noted. Once answered no key and no
+    /// fence is left.
     #[tokio::test]
     async fn a_one_file_promotion_is_admitted_shared_and_notes_its_window() {
         let fx = Promo::new();
         let source = fx.draft(false);
         let (hook, held) = holding();
         let _at = promotion_hooks::at(&fx.draft_dir(), At::Staged, hook);
+        let at_publication = Arc::new(Mutex::new(None));
+        let _published = promotion_hooks::at(&fx.draft_dir(), At::Published, {
+            let (state, noted) = (Arc::clone(&fx.state), Arc::clone(&at_publication));
+            move || *noted.lock().unwrap() = Some(state.self_writes.origin(SAVED))
+        });
         let promoting = fx.promote(&source, SAVED, Some("w-1"));
         held.reached().await;
         let gate = &fx.state.gate;
@@ -3314,9 +3502,11 @@ mod tests {
         );
         held.release();
         let (status, _, body) = answered(promoting).await;
+        let at_publication = at_publication.lock().unwrap().clone();
         assert_eq!(
             (
                 at_stage,
+                at_publication,
                 status,
                 body["mode"].clone(),
                 fx.origin(SAVED),
@@ -3324,13 +3514,15 @@ mod tests {
             ),
             (
                 (1, 1, false),
+                Some(SelfWriteOrigin::Window("w-1".into())),
                 StatusCode::OK,
                 json!("file"),
                 SelfWriteOrigin::Window("w-1".into()),
                 (0, true)
             ),
-            "((the target's key users, the folder's, the tree free) at the stage, the status, the \
-             mode, the target's origin, (the keys in use, no fence))"
+            "((the target's key users, the folder's, the tree free) at the stage, the target's \
+             origin at its publication, the status, the mode, the target's origin, (the keys in \
+             use, no fence))"
         );
     }
 
@@ -3396,17 +3588,25 @@ mod tests {
     }
 
     /// A merge claims each entry it places in the stem and the requested
-    /// name, not the stem itself: at its stage a create beside the entries
-    /// in the stem succeeds, and one at the requested name is `path_busy`.
-    /// It merges, leaving the stem's own file as it was.
+    /// name, not the stem itself, which its admission holds by its key: at
+    /// its look the stem's key has the promotion alone, and at its stage a
+    /// create beside the entries in the stem succeeds and one at the
+    /// requested name is `path_busy`. It merges, leaving the stem's own file
+    /// as it was.
     #[tokio::test(start_paused = true)]
     async fn a_merge_claims_its_entries_and_keys_its_stem() {
+        use super::promotion_step::{set, Step};
         let fx = Promo::new();
         fx.workspace.create_dir("notes/saved").unwrap();
         fx.workspace
             .write_text("notes/saved/keep.md", "keep\n")
             .unwrap();
         let source = fx.draft(true);
+        let stem_users = Arc::new(Mutex::new(None));
+        let _names = set(fx.workspace.root(), SAVED, Step::Names, {
+            let (gate, users) = (Arc::clone(&fx.state.gate), Arc::clone(&stem_users));
+            move || *users.lock().unwrap() = Some(gate.test_users("notes/saved"))
+        });
         let (hook, held) = holding();
         let _at = promotion_hooks::at(&fx.draft_dir(), At::Staged, hook);
         let promoting = fx.promote(&source, SAVED, None);
@@ -3425,8 +3625,10 @@ mod tests {
         ];
         held.release();
         let (status, _, body) = answered(promoting).await;
+        let stem_users = *stem_users.lock().unwrap();
         assert_eq!(
             (
+                stem_users,
                 at_stage,
                 others,
                 status,
@@ -3434,15 +3636,16 @@ mod tests {
                 fx.workspace.read_text("notes/saved/keep.md").ok()
             ),
             (
+                Some(1),
                 (true, true, false, true),
                 [(true, None), (false, Some("path_busy".to_owned()))],
                 StatusCode::OK,
                 json!("directory_merged"),
                 Some("keep\n".to_owned())
             ),
-            "((each entry fenced, the stem's file fenced, the requested name fenced) at the stage, \
-             (the create in the stem, the create at the requested name), the status, the mode, \
-             the stem's file)"
+            "(the stem's key users at the look, (each entry fenced, the stem's file fenced, the \
+             requested name fenced) at the stage, (the create in the stem, the create at the \
+             requested name), the status, the mode, the stem's file)"
         );
     }
 
@@ -3618,8 +3821,9 @@ mod tests {
 
     /// A folder publication refused, the folder that holds its target
     /// replaced since its stage, is `path_changed`: its exclusive lease is
-    /// let go before its stage is removed, no stage is left in either
-    /// folder, the draft is pinnable and the stem's note is cancelled.
+    /// let go before its stage is removed and its fences after it, no stage
+    /// is left in either folder, the draft is pinnable and the stem's note
+    /// is cancelled.
     #[tokio::test]
     async fn a_refused_folder_publication_lets_the_tree_go_before_its_stage() {
         use super::promotion_step::{set, Step};
@@ -3636,7 +3840,13 @@ mod tests {
         let tree_free = Arc::new(Mutex::new(Vec::new()));
         let _discard = set(fx.workspace.root(), SAVED, Step::Discard, {
             let (gate, tree_free) = (Arc::clone(&fx.state.gate), Arc::clone(&tree_free));
-            move || tree_free.lock().unwrap().push(gate.test_tree_free())
+            move || {
+                let fenced = gate.fences().covers("notes/saved");
+                tree_free
+                    .lock()
+                    .unwrap()
+                    .push((gate.test_tree_free(), fenced));
+            }
         });
         let (status, _, body) = answered(fx.promote(&source, SAVED, Some("w-8"))).await;
         let recorded = tree_free.lock().unwrap().clone();
@@ -3653,14 +3863,15 @@ mod tests {
             (
                 StatusCode::CONFLICT,
                 json!("path_changed"),
-                vec![true],
+                vec![(true, true)],
                 Vec::new(),
                 Vec::new(),
                 true,
                 SelfWriteOrigin::Unnoted
             ),
-            "(the status, the code, the tree free at each stage's removal, the stages left in the \
-             folder and in the one moved away, the draft pinnable, the stem's origin)"
+            "(the status, the code, (the tree free, the stem fenced) at each stage's removal, the \
+             stages left in the folder and in the one moved away, the draft pinnable, the stem's \
+             origin)"
         );
     }
 
@@ -4149,42 +4360,49 @@ mod tests {
 
     /// A folder a streamed write may still take back refuses a promotion
     /// built on it as `path_busy`, with nothing staged: the folder that
-    /// holds the target, and a merge's stem.
+    /// holds the target, for a draft of one file and for a new folder, and
+    /// a merge's stem.
     #[tokio::test]
     async fn a_provisional_folder_refuses_the_promotion() {
+        let legs = [(false, false), (true, false), (true, true)];
         let mut seen = Vec::new();
-        for merge in [false, true] {
+        for (companion, merge) in legs {
             let fx = Promo::new();
             if merge {
                 fx.workspace.create_dir("notes/saved").unwrap();
             }
-            let source = fx.draft(true);
+            let source = fx.draft(companion);
             let folder = if merge { "notes/saved" } else { "notes" };
             let hold = fx.state.provisional_folders.hold(&[folder.to_owned()]);
             let (status, retry, body) = answered(fx.promote(&source, SAVED, None)).await;
             drop(hold);
+            let placed = if companion {
+                "notes/saved/draft.md"
+            } else {
+                SAVED
+            };
             seen.push((
-                merge,
+                (companion, merge),
                 status,
                 retry,
                 body["code"].clone(),
                 stage_entries(&fx.path("notes")),
-                fx.path("notes/saved/draft.md").exists(),
+                fx.path(placed).exists(),
             ));
         }
         assert_eq!(
             seen,
-            [false, true]
-                .map(|merge| (
-                    merge,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Some("1".to_owned()),
-                    json!("path_busy"),
-                    Vec::new(),
-                    false
-                ))
-                .to_vec(),
-            "(a merge, the status, the Retry-After, the code, the stages left, the draft placed)"
+            legs.map(|leg| (
+                leg,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                json!("path_busy"),
+                Vec::new(),
+                false
+            ))
+            .to_vec(),
+            "((companions, a merge), the status, the Retry-After, the code, the stages left, the \
+             draft placed)"
         );
     }
 
@@ -4413,8 +4631,8 @@ mod tests {
     /// lease go before the stage is removed, on a blocking pool of one
     /// thread whose queue runs in order: a step after the lost claim waits
     /// for a job of that pool, so a removal already handed to it runs
-    /// first. `promotion did not complete`, then no stage, no fence, no
-    /// slot, and the draft pinnable.
+    /// first. `promotion did not complete`, the step reached at both of its
+    /// places, then no stage, no fence, no slot, and the draft pinnable.
     #[test]
     fn a_claim_lost_under_the_exclusive_lease_lets_the_lease_go_before_the_stage() {
         use super::promotion_step::{set, Step};
@@ -4434,12 +4652,17 @@ mod tests {
                 drop(lane);
             });
             let pool = tokio::runtime::Handle::current();
-            let _lost = set(&root, SAVED, Step::ClaimLost, move || {
-                let (ran, done) = std::sync::mpsc::channel();
-                drop(pool.spawn_blocking(move || {
-                    let _ = ran.send(());
-                }));
-                let _ = done.recv_timeout(HOLD);
+            let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let _lost = set(&root, SAVED, Step::ClaimLost, {
+                let lost = Arc::clone(&lost);
+                move || {
+                    lost.fetch_add(1, Ordering::SeqCst);
+                    let (ran, done) = std::sync::mpsc::channel();
+                    drop(pool.spawn_blocking(move || {
+                        let _ = ran.send(());
+                    }));
+                    let _ = done.recv_timeout(HOLD);
+                }
             });
             let tree_free = Arc::new(Mutex::new(Vec::new()));
             let _discard = set(&root, SAVED, Step::Discard, {
@@ -4458,17 +4681,19 @@ mod tests {
                 (
                     status,
                     body["error"].clone(),
+                    lost.load(Ordering::SeqCst),
                     recorded,
                     fx.pinnable(&source)
                 ),
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!("promotion did not complete"),
+                    2,
                     vec![true],
                     true
                 ),
-                "(the status, the error, the tree free at each stage's removal, the draft \
-                 pinnable)"
+                "(the status, the error, the lost claim's steps reached, the tree free at each \
+                 stage's removal, the draft pinnable)"
             );
         });
     }
@@ -4880,6 +5105,848 @@ mod tests {
                 json!(["notes/saved.md"])
             ),
             "(the status, the Retry-After, the code, the paths)"
+        );
+    }
+
+    /// Replace the file `path` by a new file with `text` at its name.
+    fn replace_file(path: &Path, text: &str) {
+        let fresh = path.with_extension("new");
+        std::fs::write(&fresh, text).unwrap();
+        std::fs::rename(&fresh, path).unwrap();
+    }
+
+    /// Move the folder `folder` to `aside` and put a file at its name.
+    fn replace_folder_by_file(folder: &Path, aside: &Path) {
+        std::fs::rename(folder, aside).unwrap();
+        std::fs::write(folder, "other\n").unwrap();
+    }
+
+    /// A folder promotion of `source` to `notes/saved.md` up to its stage,
+    /// parked, by the route's own calls; and what its publication works
+    /// with.
+    async fn parked_promotion(
+        fx: &Promo,
+        source: &Value,
+    ) -> (ParkedBulkJob<super::ParkedPromotion>, super::PublishJob) {
+        let super::TaggedDraftPromotePayload { source, target } =
+            serde_json::from_value(json!({"source": source, "target": SAVED})).unwrap();
+        let (state, workspace) = (&fx.state, &fx.workspace);
+        let Ok(plan) = super::plan_draft_promotion(workspace, &source, &target) else {
+            panic!("fixture: the promotion is planned");
+        };
+        let Ok(slot) = super::promotion_slot(state).await else {
+            panic!("fixture: the promotion takes a slot");
+        };
+        let Ok(admitted) = super::admit_with_lifecycle(state, workspace, &plan).await else {
+            panic!("fixture: the promotion is admitted");
+        };
+        let Ok(()) = super::look_and_prepare(state, workspace, &plan, &admitted).await else {
+            panic!("fixture: the promotion is prepared");
+        };
+        let publish = super::PublishJob::new(
+            Arc::clone(state),
+            Arc::clone(workspace),
+            &plan,
+            source,
+            None,
+        );
+        let super::Admitted { lifecycle, paths } = admitted;
+        let prepared = super::PreparedPromotion {
+            lifecycle,
+            plan,
+            fenced: paths.into_fenced(),
+        };
+        let resumed = slot.resume_parking(move |(), cancel| super::stage_held(prepared, cancel));
+        match resumed.outcome().await {
+            BulkOutcome::Done(Staged::Parked(parked)) => (parked, publish),
+            _ => panic!("fixture: the promotion is staged"),
+        }
+    }
+
+    /// A refused one-file promotion leaves the history of a path below its
+    /// target as it was: its preparation retires nothing but the target's.
+    #[tokio::test]
+    async fn a_refused_file_promotion_keeps_the_history_below_its_target() {
+        let fx = Promo::new();
+        let below = "notes/saved.md/old.md";
+        crate::doc_sessions::seed_cold_checkpoint(&fx.workspace, below, b"old\n", None, 3);
+        fx.state.doc_sessions.ensure_inventory(&fx.workspace).await;
+        let indexed = || {
+            fx.state
+                .doc_sessions
+                .indexed_paths(&[SAVED.to_owned()])
+                .unwrap()
+                .contains(&below.to_owned())
+        };
+        assert!(indexed(), "fixture: the history is indexed");
+        let source = fx.draft(false);
+        let target = fx.path(SAVED);
+        let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, move || {
+            std::fs::write(target, "theirs\n").unwrap()
+        });
+        let (status, _, _) = answered(fx.promote(&source, SAVED, None)).await;
+        assert_eq!(
+            (
+                status,
+                fx.workspace.read_text(SAVED).ok(),
+                fx.pinnable(&source),
+                indexed()
+            ),
+            (
+                StatusCode::CONFLICT,
+                Some("theirs\n".to_owned()),
+                true,
+                true
+            ),
+            "(the status, the target, the draft pinnable, the history below the target indexed)"
+        );
+    }
+
+    /// An admission granted past its deadline, the key it waited for let go
+    /// late, is let go and answered `path_busy`, the draft untouched.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_let_go_past_the_deadline_admits_nothing() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        let fx = Promo::new();
+        let source = fx.draft(false);
+        let id = source["draft_id"].as_str().unwrap();
+        fx.state.doc_sessions.ensure_inventory(&fx.workspace).await;
+        let plan = fx.workspace.plan_promotion("untitled", id, SAVED).unwrap();
+        let key = fx.state.gate.test_hold_key("notes").await;
+        let mut admitting = Box::pin(crate::path_gate::top_level(super::admit_with_lifecycle(
+            &fx.state,
+            &fx.workspace,
+            &plan,
+        )));
+        let waiting = poll_fn(|cx| Poll::Ready(admitting.as_mut().poll(cx).is_pending())).await;
+        let users = fx.state.gate.test_users("notes");
+        tokio::time::advance(ADMISSION_WAIT + Duration::from_millis(1)).await;
+        drop(key);
+        let code = match admitting.await {
+            Ok(_) => json!("admitted"),
+            Err(refused) => parts(refused).await.2["code"].clone(),
+        };
+        assert_eq!(
+            (waiting, users, code, fx.clean(), fx.pinnable(&source)),
+            (true, 2, json!("path_busy"), (0, true), true),
+            "(waiting at the key, the key's users, the answer's code, (keys in use, no fence), the \
+             draft pinnable)"
+        );
+    }
+
+    /// A pinned draft whose pace wait is woken only past the deadline is
+    /// `draft_busy` with its name: a tick answers when it was due, and the
+    /// clock is past it. Nothing is held between tries or after.
+    #[tokio::test(start_paused = true)]
+    async fn a_pace_wait_woken_past_the_deadline_is_draft_busy() {
+        let fx = Promo::new();
+        let source = fx.draft(false);
+        let id = source["draft_id"].as_str().unwrap();
+        let pin = fx.workspace.pin_draft("untitled", id).unwrap();
+        let attempts = fx.state.gate.test_attempts();
+        let promoting = fx.promote(&source, SAVED, None);
+        until_yielding("the promotion's first try", || {
+            fx.state.gate.test_attempts() > attempts
+        })
+        .await;
+        let between = fx.clean();
+        tokio::time::advance(ADMISSION_WAIT + Duration::from_millis(1)).await;
+        let (status, retry, body) = answered(promoting).await;
+        drop(pin);
+        assert_eq!(
+            (
+                between,
+                status,
+                retry,
+                body["code"].clone(),
+                body["name"].clone(),
+                fx.clean()
+            ),
+            (
+                (0, true),
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                json!("draft_busy"),
+                json!("untitled"),
+                (0, true)
+            ),
+            "((keys in use, no fence) between tries, the status, the Retry-After, the code, the \
+             name, (keys in use, no fence))"
+        );
+    }
+
+    /// On the real clock, a pinned draft whose promotion is polled only
+    /// past its deadline is `draft_busy` with its name. The runtime's one
+    /// thread is kept from right after the first try until an admission's
+    /// wait past it: the deadline, an admission's wait from a start before
+    /// that try, has passed by then whatever the host's load, and the
+    /// promotion, which holds nothing and waits for its pace, is polled
+    /// only after.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pace_wait_polled_past_the_deadline_on_the_real_clock_is_draft_busy() {
+        let fx = Promo::new();
+        // Inventoried first, so no try of the promotion waits for it.
+        fx.state.doc_sessions.ensure_inventory(&fx.workspace).await;
+        let source = fx.draft(false);
+        let id = source["draft_id"].as_str().unwrap();
+        let pin = fx.workspace.pin_draft("untitled", id).unwrap();
+        let attempts = fx.state.gate.test_attempts();
+        let promoting = fx.promote(&source, SAVED, None);
+        until_yielding("the promotion's first try", || {
+            fx.state.gate.test_attempts() > attempts
+        })
+        .await;
+        std::thread::sleep(ADMISSION_WAIT + Duration::from_millis(100));
+        let answer = tokio::time::timeout(HOLD, promoting)
+            .await
+            .expect("the promotion is answered in time")
+            .unwrap();
+        let (status, retry, body) = parts(answer).await;
+        drop(pin);
+        assert_eq!(
+            (
+                status,
+                retry,
+                body["code"].clone(),
+                body["name"].clone(),
+                fx.clean()
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                json!("draft_busy"),
+                json!("untitled"),
+                (0, true)
+            ),
+            "(the status, the Retry-After, the code, the name, (keys in use, no fence))"
+        );
+    }
+
+    /// The folder that holds a one-file promotion's target, replaced by a
+    /// file after the plan, is `path_changed` naming the target: the file
+    /// as written, the draft pinnable, no key and no fence.
+    #[tokio::test]
+    async fn a_folder_replaced_by_a_file_after_the_plan_is_path_changed() {
+        let fx = Promo::new();
+        let source = fx.draft(false);
+        let (notes, moved) = (fx.path("notes"), fx.path("moved"));
+        let _at = promotion_hooks::at(&fx.draft_dir(), At::Planned, {
+            let notes = notes.clone();
+            move || replace_folder_by_file(&notes, &moved)
+        });
+        let (status, _, body) = answered(fx.promote(&source, SAVED, None)).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                std::fs::read_to_string(&notes).ok(),
+                fx.pinnable(&source),
+                fx.clean()
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!("path_changed"),
+                json!([SAVED]),
+                Some("other\n".to_owned()),
+                true,
+                (0, true)
+            ),
+            "(the status, the code, the paths, the file at the folder's name, the draft pinnable, \
+             (keys in use, no fence))"
+        );
+    }
+
+    /// The folder that holds a new folder's target, replaced by a file once
+    /// the draft is staged, is `path_changed` naming the target: the file as
+    /// written, no stage left where the folder went, the draft pinnable, no
+    /// key and no fence.
+    #[tokio::test]
+    async fn a_folder_replaced_by_a_file_once_staged_is_path_changed() {
+        let fx = Promo::new();
+        let source = fx.draft(true);
+        let (notes, moved) = (fx.path("notes"), fx.path("moved"));
+        let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, {
+            let (notes, moved) = (notes.clone(), moved.clone());
+            move || replace_folder_by_file(&notes, &moved)
+        });
+        let (status, _, body) = answered(fx.promote(&source, SAVED, None)).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                std::fs::read_to_string(&notes).ok(),
+                stage_entries(&moved),
+                fx.pinnable(&source),
+                fx.clean()
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!("path_changed"),
+                json!(["notes/saved"]),
+                Some("other\n".to_owned()),
+                Vec::<String>::new(),
+                true,
+                (0, true)
+            ),
+            "(the status, the code, the paths, the file at the folder's name, the stages left \
+             where the folder went, the draft pinnable, (keys in use, no fence))"
+        );
+    }
+
+    /// A look at the requested name that fails while every folder down to
+    /// the one that holds the target still stands is answered as its own
+    /// error, as the same look answers it, and not as a changed folder: the
+    /// folder that holds a new folder's target made unsearchable after the
+    /// plan, which fails the look under the admission, and once the draft
+    /// is staged, which fails the look under the exclusive re-entry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_look_that_fails_under_standing_folders_keeps_its_own_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for at in [At::Planned, At::Compared] {
+            let fx = Promo::new();
+            let source = fx.draft(true);
+            let notes = fx.path("notes");
+            let _at = promotion_hooks::at(&fx.draft_dir(), at, {
+                let notes = notes.clone();
+                move || std::fs::set_permissions(&notes, mode(0o000)).unwrap()
+            });
+            let (status, _, body) = answered(fx.promote(&source, SAVED, None)).await;
+            let privileged = std::fs::read_dir(&notes).is_ok();
+            let looked = fx.workspace.classify_workspace_path(SAVED);
+            std::fs::set_permissions(&notes, mode(0o755)).unwrap();
+            if privileged {
+                eprintln!("SKIPPED: this process reads a 0o000 directory");
+                return;
+            }
+            let Err(error) = looked else {
+                panic!("fixture: the look fails in an unsearchable folder: {looked:?}");
+            };
+            let (own_status, _, own_body) = parts(err_from(&error)).await;
+            seen.push((at, status, body));
+            expected.push((at, own_status, own_body));
+        }
+        assert_eq!(
+            seen, expected,
+            "(the step the folder was made unsearchable at, the status, the body)"
+        );
+    }
+
+    /// What a promotion refused for a draft changed since its stage leaves,
+    /// for a draft of one file (`false`) and for a new folder (`true`): the
+    /// target made, the stages left, the draft pinnable, the target's origin,
+    /// (keys in use, no fence).
+    type ChangeLeft = (bool, Vec<String>, bool, SelfWriteOrigin, (usize, bool));
+
+    fn refused_change_left(fx: &Promo, source: &Value, companion: bool) -> ChangeLeft {
+        let target = if companion { "notes/saved" } else { SAVED };
+        (
+            fx.path(target).exists(),
+            stage_entries(&fx.path("notes")),
+            fx.pinnable(source),
+            fx.origin(target),
+            fx.clean(),
+        )
+    }
+
+    /// A draft replaced once it is staged publishes nothing: `path_changed`
+    /// naming the target, for a draft of one file and for a new folder,
+    /// nothing at the target, no stage, the replaced draft as written and
+    /// pinnable, nothing noted.
+    #[tokio::test]
+    async fn a_draft_replaced_once_staged_publishes_nothing() {
+        let mut seen = Vec::new();
+        for companion in [false, true] {
+            let fx = Promo::new();
+            let source = fx.draft(companion);
+            let primary = fx.draft_dir().join("draft.md");
+            let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, {
+                let primary = primary.clone();
+                move || replace_file(&primary, "# replaced\n")
+            });
+            let (status, _, body) = answered(fx.promote(&source, SAVED, Some("w-a"))).await;
+            seen.push((
+                companion,
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                std::fs::read_to_string(&primary).ok(),
+                refused_change_left(&fx, &source, companion),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [(false, SAVED), (true, "notes/saved")]
+                .map(|(companion, target)| (
+                    companion,
+                    StatusCode::CONFLICT,
+                    json!("path_changed"),
+                    json!([target]),
+                    Some("# replaced\n".to_owned()),
+                    (false, Vec::new(), true, SelfWriteOrigin::Unnoted, (0, true))
+                ))
+                .to_vec(),
+            "(companions, the status, the code, the paths, the draft's file, (the target made, \
+             the stages left, the draft pinnable, the target's origin, (keys in use, no fence)))"
+        );
+    }
+
+    /// A companion added to a draft once it is staged publishes nothing:
+    /// `path_changed` naming the target, for a draft of one file and for a
+    /// new folder, nothing at the target, no stage, the companion in the
+    /// draft and the draft pinnable, nothing noted.
+    #[tokio::test]
+    async fn a_companion_added_once_staged_publishes_nothing() {
+        let mut seen = Vec::new();
+        for companion in [false, true] {
+            let fx = Promo::new();
+            let source = fx.draft(companion);
+            let added = fx.draft_dir().join("added.txt");
+            let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, {
+                let added = added.clone();
+                move || std::fs::write(added, "added\n").unwrap()
+            });
+            let (status, _, body) = answered(fx.promote(&source, SAVED, Some("w-b"))).await;
+            seen.push((
+                companion,
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                std::fs::read_to_string(&added).ok(),
+                refused_change_left(&fx, &source, companion),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [(false, SAVED), (true, "notes/saved")]
+                .map(|(companion, target)| (
+                    companion,
+                    StatusCode::CONFLICT,
+                    json!("path_changed"),
+                    json!([target]),
+                    Some("added\n".to_owned()),
+                    (false, Vec::new(), true, SelfWriteOrigin::Unnoted, (0, true))
+                ))
+                .to_vec(),
+            "(companions, the status, the code, the paths, the companion, (the target made, the \
+             stages left, the draft pinnable, the target's origin, (keys in use, no fence)))"
+        );
+    }
+
+    /// Give the draft in the folder `draft` another lifetime, as a draft
+    /// deleted and made again at its name has: another marker at its name.
+    fn another_lifetime(draft: &Path) {
+        let marker = format!("v1:{}\n", "0".repeat(64));
+        replace_file(&draft.join(".chan-draft-id"), &marker);
+    }
+
+    /// A draft given another lifetime once it is staged publishes nothing:
+    /// `draft_stale` with its name, for a draft of one file and for a new
+    /// folder; nothing at the target, no stage, the draft's file as it was,
+    /// nothing noted, no key and no fence.
+    #[tokio::test]
+    async fn a_draft_given_another_lifetime_once_staged_is_draft_stale() {
+        let mut seen = Vec::new();
+        for companion in [false, true] {
+            let fx = Promo::new();
+            let source = fx.draft(companion);
+            let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, {
+                let draft = fx.draft_dir();
+                move || another_lifetime(&draft)
+            });
+            let (status, _, body) = answered(fx.promote(&source, SAVED, Some("w-l"))).await;
+            let target = if companion { "notes/saved" } else { SAVED };
+            seen.push((
+                companion,
+                status,
+                body["code"].clone(),
+                body["name"].clone(),
+                fx.path(target).exists(),
+                stage_entries(&fx.path("notes")),
+                std::fs::read_to_string(fx.draft_dir().join("draft.md")).ok(),
+                fx.origin(target),
+                fx.clean(),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [false, true]
+                .map(|companion| (
+                    companion,
+                    StatusCode::CONFLICT,
+                    json!("draft_stale"),
+                    json!("untitled"),
+                    false,
+                    Vec::<String>::new(),
+                    Some("# draft\n".to_owned()),
+                    SelfWriteOrigin::Unnoted,
+                    (0, true)
+                ))
+                .to_vec(),
+            "(companions, the status, the code, the name, the target made, the stages left, the \
+             draft's file, the target's origin, (keys in use, no fence))"
+        );
+    }
+
+    /// A draft replaced while its folder promotion waits between two
+    /// exclusive re-entries, the first answered busy, publishes nothing:
+    /// `path_changed` once that first re-entry ends, with the key still
+    /// held; no stem, no stage, the replaced draft as written and pinnable,
+    /// no fence, nothing noted.
+    #[tokio::test(start_paused = true)]
+    async fn a_draft_replaced_between_two_reentries_publishes_nothing() {
+        let fx = Promo::new();
+        let source = fx.draft(true);
+        let primary = fx.draft_dir().join("draft.md");
+        let (hook, held) = holding();
+        let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, hook);
+        let promoting = fx.promote(&source, SAVED, Some("w-r"));
+        held.reached().await;
+        let key = fx.state.gate.test_hold_key("notes").await;
+        let attempts = fx.state.gate.test_attempts();
+        held.release();
+        until_yielding("the promotion's first re-entry", || {
+            fx.state.gate.test_attempts() > attempts
+        })
+        .await;
+        replace_file(&primary, "# replaced\n");
+        let first = tokio::time::Instant::now();
+        let (status, _, body) = answered_within(ADMISSION_WAIT * 5, promoting).await;
+        let waited = first.elapsed();
+        drop(key);
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                (ADMISSION_WAIT..ADMISSION_WAIT * 2).contains(&waited),
+                fx.path("notes/saved").exists(),
+                stage_entries(&fx.path("notes")),
+                std::fs::read_to_string(&primary).ok(),
+                fx.pinnable(&source),
+                fx.state.gate.fences().is_empty(),
+                fx.origin("notes/saved")
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!("path_changed"),
+                true,
+                false,
+                Vec::<String>::new(),
+                Some("# replaced\n".to_owned()),
+                true,
+                true,
+                SelfWriteOrigin::Unnoted
+            ),
+            "(the status, the code, answered once the first re-entry ended: {waited:?}, the stem \
+             made, the stages left, the draft's file, the draft pinnable, no fence, the stem's \
+             origin)"
+        );
+    }
+
+    /// What a promotion whose draft changed after its publication and
+    /// before its retirement answers and leaves.
+    #[derive(Debug, PartialEq)]
+    struct KeptChange {
+        /// The answer's status, code, paths, target, primary, draft and
+        /// error.
+        answer: Value,
+        /// The published primary file.
+        published: Option<String>,
+        /// The draft pinnable.
+        pinnable: bool,
+        /// The target's origin.
+        origin: SelfWriteOrigin,
+        /// A `promoted` frame sent.
+        announced: bool,
+        /// The keys in use, and no fence raised.
+        clean: (usize, bool),
+    }
+
+    impl KeptChange {
+        /// The target and the primary a draft of one file (`false`) or a
+        /// new folder (`true`) publishes.
+        fn published(companion: bool) -> (&'static str, &'static str) {
+            if companion {
+                ("notes/saved", "notes/saved/draft.md")
+            } else {
+                (SAVED, SAVED)
+            }
+        }
+
+        /// Promote a draft of one file (`false`) or with a companion
+        /// (`true`) for the window `w`, `change` made to the draft's folder
+        /// once its publication settled: what it answers and leaves, and the
+        /// fixture.
+        async fn of(
+            companion: bool,
+            w: &str,
+            change: impl FnOnce(&Path) + Send + 'static,
+        ) -> (Self, Promo) {
+            let fx = Promo::new();
+            let source = fx.draft(companion);
+            let mut events = fx.state.events_tx.subscribe();
+            let _at = promotion_hooks::at(&fx.draft_dir(), At::Settled, {
+                let draft = fx.draft_dir();
+                move || change(&draft)
+            });
+            let (status, _, body) = answered(fx.promote(&source, SAVED, Some(w))).await;
+            let (target, primary) = Self::published(companion);
+            let kept = Self {
+                answer: json!({
+                    "status": status.as_u16(),
+                    "code": body["code"],
+                    "paths": body["paths"],
+                    "target": body["target"],
+                    "primary": body["primary"],
+                    "draft": body["draft"],
+                    "error": body["error"],
+                }),
+                published: std::fs::read_to_string(fx.path(primary)).ok(),
+                pinnable: fx.pinnable(&source),
+                origin: fx.origin(target),
+                announced: promoted_sent(&mut events),
+                clean: fx.clean(),
+            };
+            (kept, fx)
+        }
+
+        /// What a correct promotion answers and leaves: 409 naming the
+        /// target published and the draft kept, the target holding the
+        /// draft as staged and noted for `w`, the draft pinnable, nothing
+        /// announced, no key and no fence.
+        fn expected(companion: bool, w: &str) -> Self {
+            let (target, primary) = Self::published(companion);
+            Self {
+                answer: json!({
+                    "status": 409,
+                    "code": "draft_changed_after_publish",
+                    "paths": [target],
+                    "target": target,
+                    "primary": primary,
+                    "draft": "untitled",
+                    "error": format!(
+                        "saved to {target}, but draft untitled changed before retirement and was \
+                         kept"
+                    ),
+                }),
+                published: Some("# draft\n".to_owned()),
+                pinnable: true,
+                origin: SelfWriteOrigin::Window(w.to_owned()),
+                announced: false,
+                clean: (0, true),
+            }
+        }
+    }
+
+    /// A draft replaced after its promotion published it and before it was
+    /// retired is kept: 409 `draft_changed_after_publish` naming the target
+    /// published and the draft kept, for a draft of one file and for a new
+    /// folder; the target holds the draft as staged and is noted, the draft
+    /// holds the replacement and is pinnable, nothing is announced.
+    #[tokio::test]
+    async fn a_draft_replaced_before_its_retirement_is_kept_and_named() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for companion in [false, true] {
+            let (kept, fx) = KeptChange::of(companion, "w-c", |draft| {
+                replace_file(&draft.join("draft.md"), "# replaced\n")
+            })
+            .await;
+            let draft = std::fs::read_to_string(fx.draft_dir().join("draft.md")).ok();
+            seen.push((companion, kept, draft));
+            let replaced = Some("# replaced\n".to_owned());
+            expected.push((companion, KeptChange::expected(companion, "w-c"), replaced));
+        }
+        assert_eq!(
+            seen, expected,
+            "(companions, what is answered and left, the draft's file)"
+        );
+    }
+
+    /// A companion added to a draft after its promotion published it and
+    /// before it was retired is kept: 409 `draft_changed_after_publish`, for
+    /// a draft of one file and for a new folder; the target holds the draft
+    /// as staged, without the companion, and is noted, the draft holds the
+    /// companion and is pinnable, nothing is announced.
+    #[tokio::test]
+    async fn a_companion_added_before_its_retirement_is_kept_and_named() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for companion in [false, true] {
+            let (kept, fx) = KeptChange::of(companion, "w-d", |draft| {
+                std::fs::write(draft.join("added.txt"), "added\n").unwrap()
+            })
+            .await;
+            let added = (
+                std::fs::read_to_string(fx.draft_dir().join("added.txt")).ok(),
+                fx.path("notes/added.txt").exists() || fx.path("notes/saved/added.txt").exists(),
+            );
+            seen.push((companion, kept, added));
+            let added = (Some("added\n".to_owned()), false);
+            expected.push((companion, KeptChange::expected(companion, "w-d"), added));
+        }
+        assert_eq!(
+            seen, expected,
+            "(companions, what is answered and left, (the draft's companion, the companion \
+             published))"
+        );
+    }
+
+    /// A provisional folder let go while a promotion looks at its names
+    /// refuses it as `path_busy`: the promotion marks the provisional
+    /// folders before that look, so a release during it is seen. Nothing is
+    /// published and the draft is pinnable.
+    #[tokio::test]
+    async fn a_provisional_folder_let_go_during_the_look_refuses_the_promotion() {
+        use super::promotion_step::{set, Step};
+        let fx = Promo::new();
+        let source = fx.draft(false);
+        let hold = Mutex::new(Some(
+            fx.state.provisional_folders.hold(&["notes".to_owned()]),
+        ));
+        let _names = set(fx.workspace.root(), SAVED, Step::Names, move || {
+            let hold = hold.lock().unwrap().take();
+            drop(hold);
+        });
+        let (status, retry, body) = answered(fx.promote(&source, SAVED, None)).await;
+        assert_eq!(
+            (
+                status,
+                retry,
+                body["code"].clone(),
+                fx.path(SAVED).exists(),
+                fx.pinnable(&source),
+                fx.clean()
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                json!("path_busy"),
+                false,
+                true,
+                (0, true)
+            ),
+            "(the status, the Retry-After, the code, the target made, the draft pinnable, (keys in \
+             use, no fence))"
+        );
+    }
+
+    /// A folder promotion notes for the requesting window what it places:
+    /// a new folder its stem, a merge each entry it places in the stem and
+    /// not the stem itself.
+    #[tokio::test]
+    async fn a_folder_promotion_notes_what_it_places_for_its_window() {
+        let mut seen = Vec::new();
+        for merge in [false, true] {
+            let fx = Promo::new();
+            if merge {
+                fx.workspace.create_dir("notes/saved").unwrap();
+            }
+            let source = fx.draft(true);
+            let (status, _, body) = answered(fx.promote(&source, SAVED, Some("w-n"))).await;
+            let origins = [
+                "notes/saved",
+                "notes/saved/draft.md",
+                "notes/saved/image.png",
+            ]
+            .map(|path| fx.origin(path));
+            seen.push((merge, status, body["mode"].clone(), origins));
+        }
+        let (noted, unnoted) = (
+            SelfWriteOrigin::Window("w-n".to_owned()),
+            SelfWriteOrigin::Unnoted,
+        );
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    false,
+                    StatusCode::OK,
+                    json!("directory_created"),
+                    [noted.clone(), unnoted.clone(), unnoted.clone()]
+                ),
+                (
+                    true,
+                    StatusCode::OK,
+                    json!("directory_merged"),
+                    [unnoted, noted.clone(), noted]
+                ),
+            ],
+            "(a merge, the status, the mode, the origins of the stem and of each entry)"
+        );
+    }
+
+    /// A folder promotion busy at its last re-entry, whose stage the
+    /// blocking pool of its stopping runtime never removes, gives its value
+    /// back to the claimed lane job: a lane worker removes the stage with
+    /// the tree free and no key in use. `path_busy`, then no stage, no
+    /// fence, no lane job, and the draft pinnable.
+    #[test]
+    fn an_expiry_the_pool_never_runs_goes_back_to_the_lane() {
+        use super::promotion_step::{set, Step};
+        use crate::routes::tests::{driven_on_a_thread, holds_within, HOLD_BOUND};
+        let runtime = publication_runtime();
+        let fx = runtime.block_on(async { Promo::new() });
+        let source = fx.draft(true);
+        let record = Arc::new(Mutex::new(None));
+        let _discard = set(fx.workspace.root(), SAVED, Step::Discard, {
+            let (gate, record) = (Arc::clone(&fx.state.gate), Arc::clone(&record));
+            move || {
+                let name = std::thread::current().name().map(str::to_owned);
+                *record.lock().unwrap() =
+                    Some((name, gate.test_tree_free(), gate.test_keys_in_use()));
+            }
+        });
+        let (parked, publish) =
+            runtime.block_on(crate::path_gate::top_level(parked_promotion(&fx, &source)));
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let (driving, answer) = driven_on_a_thread(&handle, async move {
+            parts(super::expire(parked, &publish).await).await
+        });
+        let (status, retry, body) = answer.recv_timeout(HOLD_BOUND).expect("the expiry answers");
+        driving.join().unwrap();
+        let clean = || {
+            (
+                stage_entries(&fx.path("notes")).is_empty(),
+                fx.state.gate.fences().is_empty(),
+                crate::bulk_transfer::test_support::active_jobs(&fx.tenant),
+            )
+        };
+        holds_within(HOLD_BOUND, || clean() == (true, true, 0));
+        let record = record.lock().unwrap().clone();
+        let by_lane = record.as_ref().is_some_and(|(name, free, keys)| {
+            name.as_deref()
+                .is_some_and(|name| name.starts_with("chan-bulk-transfer-"))
+                && *free
+                && *keys == 0
+        });
+        assert_eq!(
+            (
+                status,
+                retry,
+                body["code"].clone(),
+                by_lane,
+                clean(),
+                fx.pinnable(&source)
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                json!("path_busy"),
+                true,
+                (true, true, 0),
+                true
+            ),
+            "(the status, the Retry-After, the code, the stage removed by a lane worker with the \
+             tree free and no key in use: {record:?}, (no stage, no fence, the lane's active \
+             jobs), the draft pinnable)"
         );
     }
 }
