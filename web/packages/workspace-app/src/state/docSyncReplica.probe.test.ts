@@ -68,7 +68,7 @@ const AT_RISK = { saved: false, settled: false, risky: true, copy: true };
 const SETTLED = { saved: true, settled: true, risky: false, copy: false };
 
 describe("a refused attach's file probe", () => {
-  test("marks the file missing on the files route's 404 for the load's own file", async () => {
+  test("marks the file missing once the fresh attach after the files route's 404 for the load's own file is refused", async () => {
     const probe = vi.spyOn(api, "probeFile").mockResolvedValue("absent");
 
     await refused();
@@ -196,7 +196,7 @@ describe("once the probe has answered", () => {
     expect({ asked, open: readTab(TAB) !== undefined }).toEqual({ asked: true, open: true });
   });
 
-  test("that the file is there, the check is settled and nothing keeps the tab from a move", async () => {
+  test("that the file is there, the tab stays at risk until the next attach is answered, then nothing keeps it from a move", async () => {
     vi.spyOn(api, "probeFile").mockResolvedValue("present");
     const notes: string[] = [];
     setNotifyHandler((msg) => notes.push(msg));

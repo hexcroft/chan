@@ -388,7 +388,7 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
     expect({ doc: tabDocFor(TAB), held: held(hub), content: readTab(TAB)!.content }).toEqual({ doc: hub, held: before, content: "one two" });
   });
 
-  test("a load that finds the file missing", async () => {
+  test("a load whose read finds no file marks nothing, and the pump checks the file", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
     const hub = await hubWithLandedEdit(TAB, "one", "one two");
     const before = held(hub);

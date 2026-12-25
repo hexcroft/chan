@@ -1014,7 +1014,7 @@ describe("Close of a tab whose file is gone", () => {
     });
   });
 
-  test("from the page's own missing-file state of a reload that found no file, asks nothing either, and keeps the text", async () => {
+  test("from the banner, once the pump's check proves the file gone after a reload found none, asks nothing either, and keeps the text", async () => {
     const target = await pumpedTab();
     await edit("hello!\n");
     vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));

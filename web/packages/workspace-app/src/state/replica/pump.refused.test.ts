@@ -124,7 +124,7 @@ describe("a refused attach", () => {
     expect(t.host.stores).toBe(0);
   });
 
-  it("enters missing only on a current 404: stored at once, nothing dialed again", async () => {
+  it("enters missing only when the fresh attach after a current 404 is refused: stored at once, nothing dialed again", async () => {
     const t = refusedOverSocket();
     await probed(t, "absent");
     // The 404 alone proves nothing: the fresh attach it entitles goes at once, and only its refusal does.
@@ -176,7 +176,7 @@ describe("a refused attach", () => {
     expect(t.pump.reading()).toMatchObject({ missing: true, unchecked: false });
   });
 
-  it("tells a Save waiting on the refusal what the probe found", async () => {
+  it("answers a Save waiting on the refusal unknown whatever the check finds, the check having cut its exchange short", async () => {
     const t = rig();
     t.pump.start();
     type(t, "b");
@@ -199,7 +199,7 @@ describe("a refused attach", () => {
     expect(await unsure).toBe("unknown");
   });
 
-  it("turns an unchecked file into a missing one on a proved 404", async () => {
+  it("turns an unchecked file into a missing one only when the fresh attach after a current 404 is refused", async () => {
     const t = rig();
     t.pump.start();
     refuse(t);
@@ -214,7 +214,7 @@ describe("a refused attach", () => {
     expect(t.pump.settledNow()).toBe(false);
   });
 
-  it("enters missing on a removed frame without a probe", async () => {
+  it("starts the check on a removed frame, storing the text at once, and enters missing once the attach after its 404 is refused", async () => {
     const t = rig();
     t.pump.start();
     type(t, "b");
@@ -325,7 +325,7 @@ describe("a file a refused attach left unchecked", () => {
     });
   }
 
-  it("stays unchecked when the attach after an unknown check is refused again, until a check finds the file there", async () => {
+  it("stays unchecked when the attach after an unknown check is refused again, and through a check that finds the file there, until an attach is answered", async () => {
     const t = refusedClean();
     await probed(t, "unknown");
     expect(state(t)).toEqual(HELD);
@@ -340,7 +340,7 @@ describe("a file a refused attach left unchecked", () => {
     expect(state(t)).toEqual(CLEAR);
   });
 
-  it("tells its readers when a check settles the file, though nothing else in its reading moves", async () => {
+  it("tells its readers nothing when a check finds the file there, and tells them when the next attach settles it", async () => {
     const t = refusedOverSocket();
     const before = t.pump.reading();
     const changes = t.host.changes;

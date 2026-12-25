@@ -147,7 +147,7 @@ describe("a pumped tab whose pump heard the file go, at a path this page's own m
     await settle();
   }
 
-  test.each(SOURCES)("a move of %s: Save here creates nothing and says the move is under way, and the pump stays stopped with its text kept", async (_what, sources) => {
+  test.each(SOURCES)("a move of %s: Save here creates nothing and says the move is under way, and the pump's check waits while the move is out, with its text and copy kept", async (_what, sources) => {
     await pumped();
     const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
     const stream = vi.spyOn(api, "readStream").mockImplementation(() => new Promise(() => {}));

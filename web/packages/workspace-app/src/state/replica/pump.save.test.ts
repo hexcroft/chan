@@ -297,7 +297,7 @@ describe("a Save's result comes from its own exchange", () => {
     expect(t.host.r.question?.why).toBe("lineage");
   });
 
-  it("is stopped on 404 and on a stop frame, missing on removed, refused on 400", async () => {
+  it("is stopped on 404 and on a stop frame, unknown on removed, which starts the check, refused on 400", async () => {
     const a = savingPrefix();
     a.t.net.sync.resolve({ status: 404, body: null });
     await settle();
