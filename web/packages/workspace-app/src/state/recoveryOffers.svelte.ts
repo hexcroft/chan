@@ -1,6 +1,6 @@
 /// Recovery copies other page loads left, resumed by the loads of their path or offered in its tabs.
 ///
-/// A pumped load takes its place among its path's loads as it begins (`beginLoadSlot`) and sweeps the path once its hub is installed, before its pump dials (`sweepAtInstall`). The sweep never waits on a lock: it asks for each protected copy's id once, `ifAvailable`. Each full replica copy it was granted that still reads the same under the grant, numbers under its own id and has a lineage covering its whole queue is paired, newest first, with the path's loads still to sweep in the order they began: the load resumes its own under its fresh allocator and keeps the claimed id held until its run has gone, and one paired with a load still reading is held for that load. Whatever no load resumes is offered, and each tab's own offer is chosen only once the page knows which ids it holds, so a copy another window holds never displaces a free one. A copy refused at once waits for its id: a grant soon after the load, while the tab is untouched, still resumes it; any other grant offers it. While a load of a path runs, nothing else claims that path's copies. A copy its writer's window reserved across a reload it ran itself is that window's next page load's first: that load pairs it before any other copy, and a page of another window that is granted its id gives the id back and asks once more when the reservation ends (`yieldsToReload`). A page that may be put to sleep (a doubt armed) withdraws every request it has waiting and gives back, untouched, any id granted to it before its wake check answers: a sleeping page then holds no copy's id it did not already hold, and its claims ask again once it has woken.
+/// A pumped load takes its place among its path's loads as it begins (`beginLoadSlot`) and sweeps the path once its hub is installed, before its pump dials (`sweepAtInstall`). The sweep never waits on a lock: it asks for each protected copy's id once, `ifAvailable`. Each full replica copy it was granted that still reads the same under the grant, numbers under its own id and has a lineage covering its whole queue is paired, newest first, with the path's loads still to sweep in the order they began: the load resumes its own under its fresh allocator and keeps the claimed id held until its run has gone, and one paired with a load still reading is held for that load. Whatever no load resumes is offered, and each tab's own offer is chosen only once the page knows which ids it holds, so a copy another window holds never displaces a free one. A copy refused at once waits for its id: a grant soon after the load, while the tab is untouched, still resumes it; any other grant offers it. While a load of a path runs, nothing else claims that path's copies. A copy its writer's window reserved across a reload it ran itself is that window's next page load's first: that load pairs it before any other copy, and a page of another window that is granted its id gives the id back and asks once more when the reservation ends (`yieldsToReload`). A page that may be put to sleep (a doubt armed) withdraws every request it has waiting and gives back, untouched, any id granted to it before its wake check answers: a sleeping page then holds no copy's id it did not already hold, and its claims ask again once it has woken. A load whose read finds no file, at a tab that had no hub, pump or buffer as it began, takes the one full copy at its path that names an epoch in the same turn, under the same grant rules, and binds it into a hub of its own, whose pump looks the file up from that copy's history (`claimColdCopy`).
 ///
 /// A protected copy (written under its id's lock) is claimed before it is
 /// offered: the page takes the id's lock, first `ifAvailable` and then by one
@@ -1094,6 +1094,15 @@ export interface InstallSweep {
 
 export type SweepEnd = "resumed" | "offered" | "none" | "ended";
 
+/// What a pumped load whose read found no file hands the claim of a copy a closed page left at its path (`claimColdCopy`): its slot, whether it still stands, and how to bind a claimed copy into a hub of its own.
+export interface ColdClaim {
+  readonly slot: LoadSlot;
+  /// The load still stands: the same tab, lifetime, load version, path and renames, untouched since it began, with no close holding its writes.
+  current(): boolean;
+  /// Restores the claimed copy into a hub of the tab's own, bound to the load, under an allocator the load leased; "busy" where nothing of it stands once that is tried.
+  bind(copy: ReplicaCopy, envelope: { id: string; lineage: readonly { id: string; upTo: number }[] }): "bound" | "busy";
+}
+
 /// The sweep of a pumped load's path, run once its hub is installed and before its pump dials; it answers once both of its passes are done. Sweeps of one path run in turn. It waits on no lock: every take is `ifAvailable`, and an answer slow to come counts as a refusal. After each await and before its one install it checks that the load still stands. A page without Web Locks, in doubt, or whose offers are not installed resumes nothing; its copies are offered once the tab shows its text.
 ///
 /// The first pass pairs the full replica copies the page could take at once, newest first, with the path's loads still to be paired in the order they began (a claim this page already held for the load's tab, or an extra it showed, counts as taken): the load's own is resumed through `resume`, its id's hold kept with the tab until its run has gone, and one paired with a load still reading is held for that load. A copy equal to the loaded text is removed instead only when it is inert with an empty lineage. A copy this window reserved across its own reload is paired before any other, and one another window reserved is given back at once and counts as refused, as does an id granted once the page is in doubt or given back when a doubt was armed before the last take answered. The second pass leaves the rest to the offers: each copy taken becomes a claim of this tab, its own offer the newest taken, and each refused one waits for its id (one given back to a reload, for its reservation's end), a replica copy among them still able to resume into this load on a grant soon after it.
@@ -1365,6 +1374,120 @@ function untouched(tab: FileTab, slot: LoadSlot): boolean {
     if (reading === null || reading.recordFailure !== null || reading.flushError !== null || reading.conflict || reading.stop !== null) return false;
     return replicaSettled(tab.id) === true;
   });
+}
+
+/// A copy a load whose read found no file may follow that file from: a whole replica under its protected key at the path (`fullCopy`), the highest of its history and named by no other's `preds`, naming the epoch it was synced in (its question's other side, else the base of the text it holds), neither this page's own nor held for another load of the path. Null unless exactly one copy is such: two, of one history or two, leave the page no way to tell which is the file's.
+function coldCandidate(scanned: { copies: Scanned[]; superseded: Set<string> }, prefix: string, state: SlotState): { c: Scanned; value: ReplicaValue } | null {
+  const found: Array<{ c: Scanned; value: ReplicaValue }> = [];
+  for (const c of scanned.copies) {
+    if (copyPathPrefix(c.envelope) !== prefix || scanned.superseded.has(c.key)) continue;
+    const value = fullCopy(c);
+    if (value === null || namedEpoch(value.copy) === null) continue;
+    if (ownedByThisPage(c.key) || isOwnCopyId(value.id)) continue;
+    if (state.reserved?.key !== c.key && reservedFor(c.key)) continue;
+    found.push({ c, value });
+  }
+  return found.length === 1 ? found[0]! : null;
+}
+
+/// The epoch a copy's attach would name: its question's other side, else the base of the text it holds; null where it names none, a copy with no history to look up.
+function namedEpoch(copy: ReplicaCopy): string | null {
+  if (copy.question !== null) return copy.question.theirs.epoch;
+  return copy.synced !== null && copy.base !== null ? copy.base.epoch : null;
+}
+
+/// A claim this load holds and installed nothing from is the tab's to offer: decided once the tab shows the text its load left.
+function offerHeld(claim: Claim, slot: LoadSlot): void {
+  const hasOwn = [...claims.values()].some((c) => c !== claim && c.lifetime === slot.lifetime && c.role === "own" && !c.ended);
+  claim.lifetime = slot.lifetime;
+  claim.role = hasOwn ? "extra" : "own";
+  claim.redecide = true;
+  claim.offer = null;
+  scheduleRefresh();
+}
+
+/// The claim of a load whose read found no file at its path, where the tab had no hub, pump or buffer as the load began: the one copy a closed page left there that may say where the file went (`coldCandidate`) is claimed and bound into the load, whose pump then looks the file up from that copy's history. It takes the path's turn among its loads' sweeps, as a sweep does, and a copy an earlier sweep held for this load is taken as any other candidate is. Its id is asked for once, `ifAvailable`, as a sweep asks; a refusal or no answer within `IMMEDIATE_TAKE_MS` leaves the claim waiting, and its grant is decided as an offer. Nothing read before the grant is acted on: under it the copies are scanned and the key read again, and the grant goes to the offers with nothing installed where the key is gone, superseded or other bytes, another copy now qualifies, the copy is this page's own, the page may have slept or is in doubt, or the load no longer stands. A copy bound is adopted in that turn: the tab's lifetime keeps the claim's hold and the copy's loss evidence, so the bound replica distrusts what the lost page may have sent. True once the copy is bound and adopted with the load still standing.
+export async function claimColdCopy(s: ColdClaim): Promise<boolean> {
+  const state = slotStates.get(s.slot);
+  if (state === undefined || state.phase !== "reading") return false;
+  state.phase = "sweeping";
+  const prefix = s.slot.prefix;
+  const before = sweepTails.get(prefix);
+  let finish = (): void => {};
+  const tail = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  sweepTails.set(prefix, tail);
+  let bound = false;
+  try {
+    if (before !== undefined) await before;
+    bound = await claimCold(s, state);
+    return bound;
+  } finally {
+    // A load that bound nothing ends as any load that installed nothing: its slot reads as still reading until the load ends.
+    state.phase = bound ? "swept" : "reading";
+    if (sweepTails.get(prefix) === tail) sweepTails.delete(prefix);
+    finish();
+  }
+}
+
+async function claimCold(s: ColdClaim, state: SlotState): Promise<boolean> {
+  const slot = s.slot;
+  const prefix = slot.prefix;
+  if (!s.current()) return false;
+  const locks = pageLockManager();
+  if (!installed || prefix === "" || locks === null || doubtArmed()) return false;
+  const gen = lifeGen();
+  const found = coldCandidate(scan(), prefix, state);
+  if (found === null) return false;
+  let claim: Claim;
+  const reserved = state.reserved;
+  if (reserved !== null && reserved.key === found.c.key) {
+    state.reserved = null;
+    claim = heldClaim(reserved, prefix, slot.lifetime, "own");
+  } else {
+    const existing = claims.get(found.c.key);
+    if (existing !== undefined) {
+      // A claim this page holds of the copy for this tab, or as an extra it shows, is taken over; one another tab shows, or one still waiting for its id, is left as it is.
+      const ours = existing.lifetime === slot.lifetime || existing.lifetime === null || existing.role === "extra";
+      if (existing.ended || existing.hidden || existing.hold === null || !ours) return false;
+      claim = existing;
+    } else {
+      claim = newClaim(found.c, prefix);
+      claim.lifetime = slot.lifetime;
+      const answer = await takeNow(claim);
+      // A grant the page gave back when a doubt was armed since is none: the name may be another window's now.
+      const hold = sweepGrants.get(claim) === answer ? answer : null;
+      sweepGrants.delete(claim);
+      if (claim.ended) {
+        hold?.release();
+        return false;
+      }
+      if (hold === null) {
+        if (claim.take === null && claim.retry === null) waitFor(claim);
+        return false;
+      }
+      claim.hold = hold;
+      if (yieldsToReload(claim)) return false;
+    }
+  }
+  // Under the grant: the copies as they are now, and the key's own bytes.
+  const now = coldCandidate(scan(), prefix, state);
+  const entry = readEntry(claim.key);
+  const value = entry === null ? null : fullCopy(entry);
+  if (
+    now?.c.key !== claim.key || entry === null || value === null || entry.raw !== found.c.raw ||
+    lifeGen() !== gen || doubtArmed() || !s.current() || resumedLoads.has(loadKey(slot))
+  ) {
+    offerHeld(claim, slot);
+    return false;
+  }
+  if (s.bind(value.copy, { id: value.id, lineage: value.lineage as readonly LineageEntry[] }) !== "bound") {
+    offerHeld(claim, slot);
+    return false;
+  }
+  adopt(slot, claim, value, entry.raw);
+  return s.current();
 }
 
 let installed = false;

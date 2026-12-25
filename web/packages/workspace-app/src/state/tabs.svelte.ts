@@ -84,6 +84,7 @@ import { reportUncertainOutcome } from "./mutationReport";
 import {
   configureTabDocs,
   hubFor,
+  installColdTabDoc,
   installTabDoc,
   liveSyncOptedOut,
   loadMayBePumped,
@@ -105,7 +106,7 @@ import {
   type PumpBinding,
   type ReplicaRisk,
 } from "./tabDocs.svelte";
-import { beginLoadSlot, endLoadSlot, sweepAtInstall, type InstallSweep, type LoadSlot } from "./recoveryOffers.svelte";
+import { beginLoadSlot, claimColdCopy, endLoadSlot, sweepAtInstall, type ColdClaim, type InstallSweep, type LoadSlot } from "./recoveryOffers.svelte";
 import type { Mirror } from "./replica/mirror";
 import {
   lineageOf,
@@ -4004,7 +4005,7 @@ function fileTextOf(t: FileTab): string | null | undefined {
   return synced === undefined ? t.saved : synced;
 }
 
-/// How a load ended: it installed the file's text, found the file gone, failed another way with the tab left as it was, found the tab's text edited while it read and installed nothing, kept the tab's text (a file back at the path of a missing tab whose text may be its only copy, with other text in it, `fileBackUnderText`; or text the person was told stays available as a recovery copy, which could not be kept), was ended by a newer load or the tab's close, or, for a load reserved to verify a saved file alone, read a file no pump could hold the tab's text over and left the tab as it was ("ineligible").
+/// How a load ended: it installed the file's text (or, where it found no file at a tab that had nothing of its own, a closed page's copy of that text whose pump looks the file up, `followFromCopy`), found the file gone, failed another way with the tab left as it was, found the tab's text edited while it read and installed nothing, kept the tab's text (a file back at the path of a missing tab whose text may be its only copy, with other text in it, `fileBackUnderText`; or text the person was told stays available as a recovery copy, which could not be kept), was ended by a newer load or the tab's close, or, for a load reserved to verify a saved file alone, read a file no pump could hold the tab's text over and left the tab as it was ("ineligible").
 export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "kept" | "ended" | "ineligible";
 
 /// A load reserved to verify the file at a Save here's path (`loadTabContent`'s `verify`). `read` hears, once the load has read the file, whether the file holds T, the text the tab's hub holds as the load installs. `failed` hears why a read that found neither a file nor its absence failed, in place of the status line: what the Save here says of its outcome names it.
@@ -4124,6 +4125,8 @@ function fileBackUnderText(t: FileTab, path: string): void {
 /// `verify` reserves the load to verify the file at a Save here's path: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran, and tells `verify.read` whether the file it read holds T. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it. It installs a pumped hub or nothing: where the file it read is not editable, T is over that file's budget, or no pump would hold the install (`installTabDoc`'s "ineligible"), it ends "ineligible" and the tab keeps its text, saved text, missing state, unsaved mark, hub, pump and copy. Its read is the one read of the path a Save here makes, on a tab already missing its file: one that finds no file ends "missing" with nothing marked, and one that fails tells `verify.failed` why and says nothing on the status line.
 ///
 /// A replacement the person chose throws away what the pump before had not confirmed. The lease's commit is told of it (`AllocatorLease.commit`): its own allocator's numbers, proved spent where its copy cannot be removed, and the runs it carried under other ids (a resumed copy's), whose spent records are proved under the names the lifetime holds, and owed, with each name kept, until storage takes them.
+///
+/// A load that may be pumped whose read finds no file, at a tab that had no hub, no bound pump and no buffer as it began (a first open, a restored layout), may have a closed page's copy of the file to follow it from: the file may have moved while no page held it. Where every other way a 404 is read has declined (a re-open, the page's own move, a verifying load, a pump before), the one such copy at the path is claimed and bound into a hub of the tab's own, and its pump looks the file up before anything else (`followFromCopy`); the load ends "installed", with no file token and the saved text it had. Where none can be, the tab reads missing as for any 404.
 async function loadTabContent(
   tabId: string,
   path: string,
@@ -4175,6 +4178,10 @@ async function loadTabContent(
   // complete then leaves it and says so, where a tab with none shows the
   // error in place of the editor.
   let kept = false;
+  // Where the tab had no hub, no bound pump and no buffer as the load began: its text then and its lifetime's count of the person's edits, which a read finding no file must find unchanged before a closed page's copy of the file goes in (`followFromCopy`). Null for any other tab, whose 404 takes the paths it always took.
+  let cold: ColdStart | null = null;
+  // A copy this load bound after a 404 was given back once its lease was committed: the pump it bound is not started.
+  let startsNothing = false;
   // The text the load was asked over: the tab's when the load began, or the
   // earlier text its caller names.
   let began: string | undefined;
@@ -4214,6 +4221,7 @@ async function loadTabContent(
       if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
       kept = holdsBuffer(start);
       began = askedOver ?? start.content;
+      if (!kept && hubFor(tabId) === undefined && pumpBindingOf(start) === null) cold = { content: start.content, edits: localEditRevision(start.tabLifetimeId) };
       // The read-only state the load starts updates the hub's views, which
       // throws away the input CodeMirror has not read yet (on Android a
       // composition's commit waits for the next frame), so the views read it
@@ -4442,12 +4450,25 @@ async function loadTabContent(
         // A pump a move stopped says nothing of whether the file is at the tab's path: the move may have taken it. A mark here would open Save here, whose create can put a second file at this path, so nothing is marked and the stop keeps T, its copy and its offers.
         t.error = null;
       } else {
-        markFileMissing(t);
+        let gone: FileTab | null = t;
+        if (cold !== null && slot !== null) {
+          // The read is over: its stall bound has nothing left to cut.
+          clearTimeout(stallTimer);
+          const followed = await followFromCopy(slot, path, loadVersion, renames, cold, live, byOp);
+          if (followed === "bound") return live() === null ? "ended" : "installed";
+          if (followed === "given-back") {
+            startsNothing = true;
+            return "ended";
+          }
+          gone = choice.current();
+          if (gone === null || renamesFollowed(gone.id) !== renames) return "ended";
+        }
+        markFileMissing(gone);
         // A Reload whose session let go of the file found no disk copy
         // either. Keep its only text under the same check as the read.
         if (askedOver !== undefined) {
-          t.diskConflicted = false;
-          withholdLiveSave(t, FILE_GONE_REASON);
+          gone.diskConflicted = false;
+          withholdLiveSave(gone, FILE_GONE_REASON);
         }
       }
       return "missing";
@@ -4486,7 +4507,7 @@ async function loadTabContent(
           // The pump bound to the tab's hub starts once its loading has ended: this load's, or, where this load installed nothing, the one a load it superseded while that load swept the copies bound and never started. Never before the sweep of the load that bound it has ended: one still running starts it as it ends.
           const bound = pumpBindingOf(t);
           if (bound !== null && sweepsRunning.get(tabId) === bound.version) startsAfterSweep.set(tabId, bound.version);
-          else startReplicaSync(t.id);
+          else if (!startsNothing) startReplicaSync(t.id);
         }
       }
     } finally {
@@ -4528,6 +4549,56 @@ async function sweepCopiesAtInstall(slot: LoadSlot, loaded: string, live: () => 
   } catch (err) {
     console.error("[chan] sweeping the recovery copies at a load failed", err);
   }
+}
+
+/// A tab with no hub, no bound pump and no buffer as its load began: its text then and its lifetime's count of the person's edits.
+interface ColdStart {
+  readonly content: string;
+  readonly edits: number;
+}
+
+/// A load whose read of `path` found no file, where its tab had no hub, pump or buffer as it began (`cold`), has no pump to follow the file with: one a closed page left a copy of, with edits queued, may have moved while no page held it. The one copy at the path that may say where it went is claimed (`claimColdCopy`), restored under an allocator this load leases, never under the copy's own id, with the copy's lineage, into a hub of the tab's own whose budget is the server's write limit (`installColdTabDoc`), and the lease committed where the load's binding stands, as an install commits it. The pump bound there looks the file up at `path` from the copy's history before anything else (`PumpBinding.cold`), and the load's end starts it. "bound": it stands, adopted; "given-back": it was bound but the load no longer stood once the lease was committed, so the copy went back to the offers and the pump is not started; "none": nothing was bound, and the tab reads missing as for any 404.
+///
+/// The load stands while it is the tab's latest, of the same life, at `path` with no rename followed since it began, still loading, untouched (the text it began with until a hub holds the tab's text, and no edit of the person's counted), and no close holds the tab's writes (its barrier, or a discard of its copies).
+async function followFromCopy(
+  slot: LoadSlot, path: string, version: number, renames: number, cold: ColdStart, live: () => FileTab | null, byOp?: string,
+): Promise<"bound" | "given-back" | "none"> {
+  let bound = false;
+  const standing = (): FileTab | null => {
+    const t = live();
+    if (t === null || t.path !== path || renamesFollowed(t.id) !== renames || !t.loading) return null;
+    // Untouched: a person's edit moves the count, and any other write of a hub-less tab its text.
+    if (localEditRevision(t.tabLifetimeId) !== cold.edits || (!bound && t.content !== cold.content)) return null;
+    if (bound && pumpBindingOf(t)?.version !== version) return null;
+    if (closeRefusesWrite(t, byOp)) return null;
+    return t;
+  };
+  const claim: ColdClaim = {
+    slot,
+    current: () => standing() !== null,
+    bind: (copy, envelope) => {
+      const t = standing();
+      if (t === null) return "busy";
+      const lease = leaseAllocator(t.tabLifetimeId);
+      let made: "created" | "ineligible" | "busy" = "busy";
+      try {
+        made = installColdTabDoc(t, restoreFromRecovery(copy, lease.id, envelope.lineage), version);
+      } catch (err) {
+        console.error("[chan] a recovery copy could not be rebuilt", err);
+      } finally {
+        if (made === "created" && pumpBindingOf(t)?.version === version) lease.commit(null);
+        else lease.cancel();
+      }
+      if (made !== "created") return "busy";
+      bound = true;
+      tabInstalledLoads.set(t.id, version);
+      // A save asked for during the read ("file is still loading") left nothing to say once the load ends.
+      t.error = null;
+      return standing() === null ? "busy" : "bound";
+    },
+  };
+  if (await claimColdCopy(claim)) return "bound";
+  return bound ? "given-back" : "none";
 }
 
 /// Whether a freshly loaded replica is still only the load: live from the file's text, its allocator unused, with nothing queued, held, retired, asked or stopped. A copy resumes only into such a one, which it replaces whole.

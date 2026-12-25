@@ -18,7 +18,7 @@ import { newUuid } from "./ids";
 import { freshAllocator, numberingAllowed } from "./recoveryCopies.svelte";
 import { createMirror, type Mirror } from "./replica/mirror";
 import type { ConflictDiskSide, PumpAddress, PumpReading, ReplicaPump } from "./replica/pump";
-import { isReplicaEligible, loadReplica, queueOf, unprovedRetirements, type AskWhy, type Replica, type ReplicaLoad } from "./replica/replica";
+import { isReplicaEligible, loadReplica, queueOf, replicaText, unprovedRetirements, type AskWhy, type Replica, type ReplicaLoad } from "./replica/replica";
 import { readStorageFlag } from "./storage";
 import type { FileTab } from "./tabs.svelte";
 import { windowCaps } from "./windowCaps";
@@ -54,6 +54,8 @@ export interface PumpBinding {
   address(): PumpAddress;
   readonly verify?: string;
   readonly conflictDisk: ConflictDiskSide | null;
+  /// The load read no file: its hub holds a closed page's copy of the text (`installColdTabDoc`), and its pump first looks the file up at the address before anything else is asked or sent there.
+  readonly cold?: true;
 }
 
 /// What the sync module hands the registry, once, at its load.
@@ -202,6 +204,9 @@ export function replicaBudget(v: unknown): number | null {
   return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : null;
 }
 
+/// The server's write limit: the cap every read serves as `max_editable_bytes` and the one its pushes fold under. A load whose read found no file has no read to take a budget from, so a hub it builds from a recovery copy takes this one. fixtures/text-limits/limits.json pins it to the server's value.
+export const TEXT_WRITE_LIMIT_BYTES = 2_097_152;
+
 /// The load a hub takes `content` from, or null where the text may not have
 /// one: no valid budget, a board, a window with no workspace, a draft, a
 /// drawing or a path with no text, a carriage return (the replica splits
@@ -284,6 +289,20 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
   return "created";
 }
 
+/// Creates the hub of `tab` for its pumped load `version` from `replica`, rebuilt from a closed page's recovery copy where the load's read found no file, and binds the load's pump to it marked cold (`PumpBinding.cold`): no file was read, so nothing of the tab's fields is the file's, and the pump's first dial looks the file up. The hub's budget is the server's write limit (`TEXT_WRITE_LIMIT_BYTES`), since no read served one. "ineligible" builds nothing where the restored text may not have a hub under that budget (its UTF-8 bytes over it, a carriage return, a board, a draft or a path with no text); "busy" builds nothing where the tab has any entry already, hub or legacy, or no sync module is loaded.
+export function installColdTabDoc(tab: FileTab, replica: Replica, version: number): "created" | "ineligible" | "busy" {
+  if (sync === null || entries.get(tab.id)?.peek() !== undefined) return "busy";
+  const eligible = hubLoad(tab, replicaText(replica), replicaBudget(TEXT_WRITE_LIMIT_BYTES), { authorityEpoch: null, authorityVersion: null, mtimeNs: null });
+  if (eligible === null) return "ineligible";
+  noteFocus(tab.id);
+  const created = createMirror(replica, eligible.maxEditableBytes, sinksFor(tab.id, () => created), allocatorOptions(tab.tabLifetimeId));
+  entryOf(tab.id).write(created);
+  installProbe();
+  publishText(tab.id, created, created.text());
+  bindPump(tab, created, version, null, undefined, true);
+  return "created";
+}
+
 /// Starts the pump the tab's last install bound, once the load has written the tab's tokens and its sweep of recovery copies has ended. Nothing for a tab no pump holds; a pump already started goes on as it is.
 export function startReplicaSync(tabId: string): void {
   const b = bound.get(tabId);
@@ -356,7 +375,7 @@ export function replicaOf(tab: FileTab): { hub: Mirror; load: number } | null {
   return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : { hub: b.hub, load: b.binding.version };
 }
 
-/// Whether a hub holds `tab`'s text. A file's text that is not a load's (a conflict's answer, a sibling's save, the strip a save wrote) asks before it writes the tab's text: a hub's base is the server's word alone, never the tab's fields, so nothing is installed into one and the tab keeps its text. Only a load installs into a hub; a replica rebuilt from a recovery copy goes in through `resumeTabDoc`.
+/// Whether a hub holds `tab`'s text. A file's text that is not a load's (a conflict's answer, a sibling's save, the strip a save wrote) asks before it writes the tab's text: a hub's base is the server's word alone, never the tab's fields, so nothing is installed into one and the tab keeps its text. Only a load installs into a hub; a replica rebuilt from a recovery copy goes in through `resumeTabDoc`, or through `installColdTabDoc` where the load read no file.
 export function hubHoldsText(tab: FileTab): boolean {
   return hubFor(tab.id) !== undefined;
 }
@@ -519,12 +538,15 @@ function boundTo(id: string, hub: Mirror): Bound | undefined {
   return b?.hub === hub ? b : undefined;
 }
 
-/// Binds a new pump to the load that just installed `hub` for `tab`, starting it in the disk conflict `conflictDisk` names where it names one, and checking its first attach answer against `verify` where the load was reserved to verify a text.
-function bindPump(tab: FileTab, hub: Mirror, version: number, conflictDisk: ConflictDiskSide | null, verify?: string): void {
+/// Binds a new pump to the load that just installed `hub` for `tab`, starting it in the disk conflict `conflictDisk` names where it names one, checking its first attach answer against `verify` where the load was reserved to verify a text, and marked `cold` where the load read no file (`installColdTabDoc`).
+function bindPump(tab: FileTab, hub: Mirror, version: number, conflictDisk: ConflictDiskSide | null, verify?: string, cold = false): void {
   if (sync === null) return;
   const made = sync;
   const where = { address: { path: tab.path, renames: made.renames(tab.id) } };
-  const binding: PumpBinding = { tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, address: () => where.address, conflictDisk, ...(verify === undefined ? {} : { verify }) };
+  const binding: PumpBinding = {
+    tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, address: () => where.address, conflictDisk,
+    ...(verify === undefined ? {} : { verify }), ...(cold ? { cold: true as const } : {}),
+  };
   const b: Bound = {
     binding,
     hub,

@@ -301,8 +301,10 @@ export interface ReplicaPump {
 }
 
 /// `conflictDisk` is the disk side of a conflict the server's session is known to hold as the pump is made (the load's read said so), or null where none is known. The pump holds that conflict from its first reading, before any frame, as one a frame told it of: a `conflict` frame or a snapshot replaces or ends it, a read's fresher side updates it, and nothing else does, so a socket that says nothing, a `hello` or a resume leaves it standing.
-export function createPump(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null = null): ReplicaPump {
-  return new Pump(host, net, clock, conflictDisk);
+///
+/// `cold` says the load read no file at its address and its replica is a closed page's recovery copy: the file may have moved while no page held it. The pump is made in a follow at the address holding no word of a move, so its first dial is the follow's attach-only lookup there with the replica's base or question, and the follow's rules read the answer: a redirect is followed, a resume or `gap` for its epoch attaches there, and a refusal starts the absence check. A Save meanwhile answers `moving`.
+export function createPump(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null = null, cold = false): ReplicaPump {
+  return new Pump(host, net, clock, conflictDisk, cold);
 }
 
 type Via = "ws" | "http";
@@ -578,13 +580,15 @@ class Pump implements ReplicaPump {
   readonly #waiters = new Set<Waiter>();
   #last: PumpReading;
 
-  constructor(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null) {
+  constructor(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null, cold: boolean) {
     this.#host = host;
     this.#net = net;
     this.#clock = clock;
     // Set before the first reading is taken, so no reader ever sees the pump clean over a conflict the load already knew of.
     this.#conflict = conflictDisk !== null;
     this.#conflictDisk = conflictDisk;
+    // Held from the making, not hinted after the start: the start's drive would dial an ordinary attach first.
+    if (cold) this.#follow = startFollow(host.address(), "none");
     this.#last = this.#read();
   }
 
