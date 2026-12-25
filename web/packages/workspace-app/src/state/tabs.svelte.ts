@@ -6090,6 +6090,7 @@ function unsavedReason(held: SaveHold): string {
   if (held === "paused") return "the connection to the server is down";
   if (held === "held") return "a close holds its writes while it decides";
   if (held === "unsettled") return "the server did not confirm that the file holds it";
+  if (held === "moving") return SAVE_HERE_MOVING_REASON;
   return "its save did not finish";
 }
 
@@ -8618,8 +8619,8 @@ const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /// is another life: its save is its own, and never the closed life's, whose
 /// write may still be out. Reactive, for `saveInFlightOrFailed`.
 const savingTabs = new SvelteMap<string, Promise<SaveHold>>();
-/// The tab as the running classic save's current pass found it when the pass began: its path, the load whose text it held (`tabInstalledLoads`) and the count of its buffer replacements (`tabBufferReplacements`). Each pass writes the tab as it then is, so a failure is that pass's, whatever a call that joined the save found; a person's Save judges a failure by it (`saveTabByPerson`). One object per running save, by the tab's lifetime, updated as each pass begins (`runSave`).
-type ClassicSaveIssue = { path: string; installed: number | undefined; replaced: number | undefined };
+/// The tab as the running classic save's current pass found it when the pass began: its path, the renames it had followed (`renamesFollowed`), the load whose text it held (`tabInstalledLoads`) and the count of its buffer replacements (`tabBufferReplacements`). Each pass writes the tab as it then is, so a failure is that pass's, whatever a call that joined the save found; a person's Save and an autosave judge a failure by it (`saveTabByPerson`, `scheduleAutosave`). One object per running save, by the tab's lifetime, updated as each pass begins (`runSave`).
+type ClassicSaveIssue = { path: string; renames: number; installed: number | undefined; replaced: number | undefined };
 const classicSaveIssues = new Map<string, ClassicSaveIssue>();
 const savingTabActivity = $state<Record<string, boolean>>({});
 /// The lifetimes whose running save is with the tab's live session: the
@@ -9845,6 +9846,9 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
 /// While a close refuses the tab's writes (`closeRefusesWrite`) nothing is
 /// written: a save asked for then does not run, and a pass queued behind a
 /// running save writes nothing when its turn comes (`performSaveOnce`).
+/// Nor is anything written while a move this page asked for takes the tab's
+/// path away: the pass holds, and the autosave armed once the move ends or
+/// its answer takes the tab writes the text (`ownMoveHoldsWrite`).
 ///
 /// A tab whose load bound a pump saves through that pump alone, found by the tab's life and the load that bound it (`pumpBindingOf`) before the running save of that life is read: a classic save still running for an earlier load of the same life is that load's, and a Save of the pumped load never joins it or waits on it. Every Save asked for reaches the pump, which runs or joins its own exchanges (`savePumped`), with `beforePumpedSave` run in the turn the pump takes it.
 function performSave(t: FileTab, byOp?: string, beforePumpedSave?: (t: FileTab) => void): Promise<SaveHold> {
@@ -9875,9 +9879,18 @@ function performSave(t: FileTab, byOp?: string, beforePumpedSave?: (t: FileTab) 
 function classicSaveIssue(t: FileTab): ClassicSaveIssue {
   return untrack(() => ({
     path: (tabOfLife(t) ?? t).path,
+    renames: renamesFollowed(t.id),
     installed: tabInstalledLoads.get(t.id),
     replaced: tabBufferReplacements.get(t.id),
   }));
+}
+
+/// The tab of `t`'s life where it still stands where the classic save's pass `issue` found it: at the same path, with no rename followed since. A failure of that pass's write is said on this tab's save line alone. A tab closed or reopened under its id, or one a move took elsewhere, back to the same path included, holds text at another file than the one the write went to, and is told nothing of it.
+function tabOfIssue(t: FileTab, issue: ClassicSaveIssue): FileTab | null {
+  const live = tabOfLife(t);
+  if (live === null || live.path !== issue.path) return null;
+  if (renamesFollowed(live.id) !== issue.renames) return null;
+  return live;
 }
 
 /// Whether a close refuses a classic write of `t`'s text now: one holds the
@@ -9907,8 +9920,8 @@ function tabOfLife(t: FileTab): FileTab | null {
   return now !== null && now.tabLifetimeId === t.tabLifetimeId ? now : null;
 }
 
-/// Why a save's last pass left the buffer unwritten without a reason on the tab's save line: a live session refused the buffer, the session's connection outage paused the save, or a close holds the tab's writes. "unsettled": a pump did not answer its Save as saved, whatever its reading says of the text; the session says why on the save line.
-type SaveHold = "refused" | "paused" | "held" | "unsettled" | "unproved" | null;
+/// Why a save's last pass left the buffer unwritten without a reason on the tab's save line: a live session refused the buffer, the session's connection outage paused the save, a close holds the tab's writes, or a move this page asked for is taking the tab's path away (`ownMoveHoldsWrite`). "unsettled": a pump did not answer its Save as saved, whatever its reading says of the text; the session says why on the save line.
+type SaveHold = "refused" | "paused" | "held" | "moving" | "unsettled" | "unproved" | null;
 
 async function runSave(t: FileTab, issue: ClassicSaveIssue, byOp?: string): Promise<SaveHold> {
   const lifetime = t.tabLifetimeId;
@@ -10036,6 +10049,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   if (live.loading) return null;
   // A save asked for before a close began refusing the tab's writes writes nothing once it refuses them. The request below is checked once more after its base is hashed, just before it goes out (`classicWriteAdmitted`).
   if (closeRefusesWrite(live, byOp)) return "held";
+  // A move this page asked for is taking the tab's path away: nothing is hashed, sent or marked, the tab keeps its text unsaved, and its text is written once the move ends or its answer takes the tab (`ownMoveHoldsWrite`).
+  if (ownMoveHoldsWrite(live)) return "moving";
   // The gate every classic write of a tab's text passes. A drawing's session holds it while a dead-server outage is still being retried: a classic PUT would hit the same unreachable server, and the edits live in the buffer (and editorBuffer) for the reattach diff-push; a reachable degraded drawing may PUT only after its prior push has a known outcome. A push a session that ended left with no answer holds it too.
   //
   // A push in doubt says why on the save line and leaves the tab unsaved. An outage's pause says nothing here.
@@ -10116,6 +10131,9 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   // What the tab holds as the request goes out. The answer is the tab's to
   // take only while the tab still holds it (`holdsWhatWasSentOver`).
   const sentOver: SentOver = {
+    lifetime: live.tabLifetimeId,
+    path,
+    renames: renamesFollowed(live.id),
     saved: live.saved,
     mtimeNs: expectedMtimeNs,
     mtime: expectedMtime,
@@ -10132,6 +10150,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   classicWritesOut[path] = (untrack(() => classicWritesOut[path]) ?? 0) + 1;
   let out = true;
   let sent = false;
+  // Why the request was last refused as it was about to go out, set by `admitted` below.
+  let refusal = null as ClassicWriteRefusal;
   const writeAnswered = (): void => {
     if (!out) return;
     out = false;
@@ -10154,7 +10174,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     //
     // Each request goes out only while it is still the tab's classic write of the load it was built over, checked once its base is hashed, just before it is sent (`classicWriteAdmitted`).
     const admitted = (): boolean => {
-      if (!classicWriteAdmitted(live, path, sentOver, byOp)) return false;
+      refusal = classicWriteRefusal(live, path, sentOver, byOp);
+      if (refusal !== null) return false;
       sent = true;
       classicRequestsSent.add(live.tabLifetimeId);
       return true;
@@ -10173,36 +10194,41 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       },
     );
     writeAnswered();
-    // Resolved again: the write is the second await a move can land in. A
-    // tab closed meanwhile, or reopened under the same id as a new life,
-    // takes nothing of an answer to its old life's write.
-    const done = liveFileTabById(t.id) ?? live;
-    if (!answerOverwrite(overwriting) || done.tabLifetimeId !== live.tabLifetimeId || liveFileTabById(t.id) === null) {
-      noteSavedStat(
-        path,
-        r.mtime_ns,
-        r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
-      );
+    // Resolved again: the write is the second await a move can land in. The
+    // answer is of the file at the path the write went to, and only the tab
+    // of the write's life that still stands there takes any of it
+    // (`tabOfWrite`). A tab closed meanwhile, reopened under the same id as a
+    // new life, or that a rename or a promotion moved off that path, back to
+    // it included, takes none of it, since what it names (the saved text, the
+    // token, the end of the mark) is of that path's file as the write found
+    // it and says nothing of the one the tab holds text for now: the tab
+    // keeps its text, base and mark, reads unsaved, and its next save writes
+    // its own path. Nor is the answer handed on: no other tab at the path
+    // takes the sent text, and the tree takes no time from it, since the file
+    // at that path may since have moved with the tab or be another one put
+    // there, and a write of a tab that no longer stands there settles only
+    // its own bookkeeping.
+    const done = tabOfWrite(live.id, sentOver);
+    if (done === null) {
+      // An Overwrite's choice this write was made under is answered, and the
+      // tab goes on naming the base its text descends from: its next save
+      // names that base at its own path, and the file there decides it, never
+      // the choice's token alone. A tab of the same life that left the path
+      // is told where the save went; one closed, reopened, or back at the
+      // path by a later move is told nothing, as a failure tells it nothing.
+      const moved = tabOfLife(live);
+      if (answerOverwrite(overwriting) && moved !== null && moved.path !== path) {
+        notify(`The save went to ${path}, which the tab left for ${moved.path} while it saved. The tab keeps its text, unsaved at ${moved.path}.`);
+      }
       return null;
     }
-    // The answer is of the path the write went to. A tab a rename or a
-    // promotion moved off that path while the write was on the wire takes
-    // none of it, since what it names (the saved text, the token, the end of
-    // the mark) is of that path's file and says nothing of the one the tab
-    // is on now: the tab keeps its text, base and mark, reads unsaved, and
-    // its next save writes its own path.
-    if (done.path !== path) {
-      // An Overwrite's choice this write was made under is answered, and the
-      // tab, which takes none of the answer, goes on naming the base its text
-      // descends from: its next save names that base at its own path, and the
-      // file there decides it, never the choice's token alone.
-      mirrorToSiblings(path, content, done.id);
+    // A newer Overwrite's choice owns the tab's next write, and the tab takes nothing of an answer to an older one. The write did reach the tab's file, so the file's entry in the tree takes its time.
+    if (!answerOverwrite(overwriting)) {
       noteSavedStat(
         path,
         r.mtime_ns,
         r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
       );
-      notify(`The save went to ${path}, which the tab left for ${done.path} while it saved. The tab keeps its text, unsaved at ${done.path}.`);
       return null;
     }
     // The answer is of the buffer the write was sent over. A tab that holds
@@ -10258,19 +10284,19 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     return null;
   } catch (e) {
     writeAnswered();
-    // Nothing was sent, and the tab is another writer's or another load's now: it is left as it is.
-    if (e instanceof WriteNotAdmittedError) return null;
+    // The tab a refusal of the write is of, as for its answer: only the tab of the write's life that still stands at the path it went to (`tabOfWrite`). Any other tab, or none, takes nothing of it but the end of the Overwrite's choice it answered: no prompt, mark, base or save line.
+    const current = tabOfWrite(live.id, sentOver);
+    // Nothing was sent, and the tab is another writer's or another load's now, or a move this page asked for is taking its path away, which writes the text once it ends (`ownMoveHoldsWrite`): it is left as it is.
+    if (e instanceof WriteNotAdmittedError) return refusal === "moving" ? "moving" : null;
     if (
       e instanceof ApiError &&
       (e.status === 409 || e.status === 428) &&
       apiErrorCode(e) === "write_conflict"
     ) {
-      const current = liveFileTabById(t.id) ?? live;
-      // A tab closed or reopened as a new life meanwhile is asked nothing,
-      // and takes no Overwrite's choice this refusal answered.
-      if (!answerOverwrite(overwriting) || current.tabLifetimeId !== live.tabLifetimeId || liveFileTabById(t.id) === null) {
-        return null;
-      }
+      // A tab closed or reopened as a new life meanwhile, or moved off the
+      // path, is asked nothing, and takes no Overwrite's choice this refusal
+      // answered.
+      if (!answerOverwrite(overwriting) || current === null) return null;
       // The refusal is of the buffer the write was sent over. A tab that
       // holds another when it arrives is asked nothing and marked by nothing
       // of it: its next save names what it holds, and the file decides that
@@ -10337,8 +10363,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       // Without a version the tab has no new base and the choice still
       // applies to its retry.
       if (typeof data?.authority_version !== "number") throw e;
-      const current = tabOfLife(live);
-      if (current === null || current.path !== path) {
+      if (current === null) {
         // A moved or reopened tab keeps its own base. Retire the old
         // choice so its token alone cannot overwrite a file there.
         answerOverwrite(overwriting);
@@ -10356,18 +10381,24 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     }
     // The draft is gone: the tab holds the only copy of what was typed, and
     // says so the way a tab whose file vanished does. A tab closed since has
-    // no text left to say it of, and one reopened under the same id is
-    // another life, which the answer says nothing of.
+    // no text left to say it of, one reopened under the same id is another
+    // life, and one that left the path is at another file, which the answer
+    // says nothing of.
     if (e instanceof DraftGoneError) {
-      const gone = tabOfLife(live);
-      if (gone !== null) markFileMissing(gone);
+      if (current !== null) markFileMissing(current);
     }
+    // Any other failure is thrown to the caller, which says it on the save
+    // line only of a tab that still stands where its pass found it
+    // (`tabOfIssue`).
     throw e;
   }
 }
 
-/// What a tab holds as a classic write of its text goes out: the base it names (the saved text, the file's time, a session's version and object), whether it is missing its file, the count of its loads, and the load whose text it holds (`tabInstalledLoads`).
+/// What a tab holds as a classic write of its text goes out: the life it is of, the path the write goes to and the renames it has followed, the base it names (the saved text, the file's time, a session's version and object), whether it is missing its file, the count of its loads, and the load whose text it holds (`tabInstalledLoads`).
 type SentOver = {
+  lifetime: string;
+  path: string;
+  renames: number;
   saved: string;
   mtimeNs: string | null;
   mtime: number | null;
@@ -10415,12 +10446,32 @@ function holdsWhatWasSentOver(now: FileTab, sent: SentOver): boolean {
     (now.authorityVersion ?? null) === sent.version && (now.authorityEpoch ?? null) === sent.epoch;
 }
 
-/// Whether a classic write of `live`'s text at `path`, built over `sent`, may still go out: the tab of that life is open at that path, no close refuses its request (`closeRefusesSend`), and it still holds the load the write was built over and its base, with no load reading and no pump bound since (`holdsWhatWasSentOver`). Asked just before the request is sent, after its base is hashed, and again before a write conflict's refusal is taken. Any load installed since ends the write, whatever text and tokens it left: a Reload of a file that had not changed is the person's choice to give up the text the write carries. A read that failed installed nothing, so the write goes on over the buffer it left.
+/// Whether a classic write of `live`'s text at `path`, built over `sent`, may still go out (`classicWriteRefusal`). Asked just before the request is sent, after its base is hashed, and again before a write conflict's refusal is taken.
 function classicWriteAdmitted(live: FileTab, path: string, sent: SentOver, byOp?: string): boolean {
+  return classicWriteRefusal(live, path, sent, byOp) === null;
+}
+
+/// Why a classic write may not go out now: "moving" where a move this page asked for is taking the tab's path away (`ownMoveHoldsWrite`), "refused" for any other reason, null where it may.
+type ClassicWriteRefusal = "moving" | "refused" | null;
+
+/// Why a classic write of `live`'s text at `path`, built over `sent`, may not go out now, or null where it may: the tab of that life is open at that path with no rename followed since the write was built, back to the same path included, no move this page asked for is taking that path away (`ownMoveHoldsWrite`), no close refuses its request (`closeRefusesSend`), and it still holds the load the write was built over and its base, with no load reading and no pump bound since (`holdsWhatWasSentOver`). A move that ended while the base was hashed has left the tab at another file than the one the write names, even at the same path. Any load installed since ends the write, whatever text and tokens it left: a Reload of a file that had not changed is the person's choice to give up the text the write carries. A read that failed installed nothing, so the write goes on over the buffer it left.
+function classicWriteRefusal(live: FileTab, path: string, sent: SentOver, byOp?: string): ClassicWriteRefusal {
   const now = tabOfLife(live);
-  if (now === null || now.path !== path || closeRefusesSend(now, byOp)) return false;
-  if (tabInstalledLoads.get(now.id) !== sent.installed) return false;
-  return holdsWhatWasSentOver(now, sent);
+  if (now === null || now.path !== path) return "refused";
+  if (renamesFollowed(now.id) !== sent.renames) return "refused";
+  if (ownMoveHoldsWrite(now)) return "moving";
+  if (closeRefusesSend(now, byOp)) return "refused";
+  if (tabInstalledLoads.get(now.id) !== sent.installed) return "refused";
+  return holdsWhatWasSentOver(now, sent) ? null : "refused";
+}
+
+/// The tab a classic write's answer or refusal is of: the tab of the life the write was sent for, still at the path it went to with the renames it had followed then (`SentOver`). Null where that life closed, a tab reopened under the id is another life, or the tab left that path, back to it by later moves included: the answer is of the file the write went to, and such a tab holds text for another.
+function tabOfWrite(tabId: string, sent: SentOver): FileTab | null {
+  const now = liveFileTabById(tabId);
+  if (now === null || now.tabLifetimeId !== sent.lifetime) return null;
+  if (now.path !== sent.path) return null;
+  if (renamesFollowed(tabId) !== sent.renames) return null;
+  return now;
 }
 
 /// The body of a write refused as the write conflict.
@@ -10485,15 +10536,20 @@ export function scheduleAutosave(paneId: string, tabId: string): void {
     if (!t) return;
     // A tab whose pump or live session holds its save writes nothing here: that writer saves it. The autosave effect already skips such a tab; this re-check covers a change in the debounce window between schedule and fire, a load that bound a pump included.
     if (!classicAutosaveDue(t)) return;
+    let issue = classicSaveIssue(t);
     try {
-      await performSave(t);
+      const saving = performSave(t);
+      // The classic save of the tab's life that runs once this one started or joined it, in this turn: a failure is of that save's pass (`ClassicSaveIssue`).
+      issue = classicSaveIssues.get(t.tabLifetimeId) ?? issue;
+      await saving;
     } catch (e) {
       // The save took a turn or more, so the object `t` is not necessarily
       // the one the layout holds any more; a message written on the old one
       // is never shown. A tab reopened under the same id meanwhile is another
-      // life, and the failure is not its save's.
-      const live = tabOfLife(t) ?? t;
-      sayClassicSaveFailure(live, e);
+      // life, and one a move took elsewhere, back to the same path included,
+      // holds text for another file: the failure is said to neither.
+      const live = tabOfIssue(t, issue);
+      if (live !== null) sayClassicSaveFailure(live, e);
     }
   }, AUTOSAVE_DEBOUNCE_MS);
   autosaveTimers.set(tabId, timer);
@@ -13128,7 +13184,7 @@ export async function saveTab(t: Tab, byOp?: string): Promise<void> {
   await performSave(t, byOp, byOp === undefined ? stripBeforePumpedSave : undefined);
 }
 
-/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab whose text it carried: the same life at the path the write went to, holding the buffer of the same load and of no resolution's answer since. A tab closed, reopened, moved, reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
+/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab whose text it carried: the same life at the path the write went to with no rename followed since (`tabOfIssue`), holding the buffer of the same load and of no resolution's answer since. A tab closed, reopened, moved (back to the same path included), reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
 ///
 /// A Save asked for while a classic save of the tab's life runs joins that save and fails with it (`performSave`), so the write it is judged by is the running save's pass (`ClassicSaveIssue`), not the tab as the Save found it: a write sent before a reload fails over the old load's text, whoever asked last.
 export async function saveTabByPerson(t: FileTab): Promise<void> {
@@ -13139,8 +13195,8 @@ export async function saveTabByPerson(t: FileTab): Promise<void> {
   try {
     await saving;
   } catch (e) {
-    const live = tabOfLife(t);
-    if (live === null || live.path !== issue.path) return;
+    const live = tabOfIssue(t, issue);
+    if (live === null) return;
     if (tabInstalledLoads.get(live.id) !== issue.installed || tabBufferReplacements.get(live.id) !== issue.replaced) return;
     sayClassicSaveFailure(live, e);
   }
@@ -13488,7 +13544,10 @@ export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvide
 function mapEntry(move: OwnMove, e: OwnMoveEntry, to: string): void {
   move.entries.delete(e);
   heldEntries.delete(e);
-  if (rekeyEntry(e, to)) clearMovedTabMissing(e.tabId);
+  if (!rekeyEntry(e, to)) return;
+  clearMovedTabMissing(e.tabId);
+  // A classic write the move held is written at the path the tab is at now, where no move of the page's takes it away.
+  rearmWritesHeldByOwnMove();
 }
 
 /// The pump of `t`, the tab `e` captured, hears the answer's word of its move and looks the document up at the path it dialed: a follow speaks for the tab from here, so a load the move cut short is its to take up, never a read at either path. The tab stays at its path and its entry is released at the move's end, when a pump that does not follow (one with no epoch to look up, which a word of nothing leaves as it was) is checked as any other.
@@ -13503,7 +13562,7 @@ function stoppedUnverified(t: FileTab): boolean {
   return reading?.stop === "moved" && reading.unverified === true;
 }
 
-/// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. A word that a tab's file went, put off by path while that path was leaving (`ownMoveDefers`), is asked again for a tab no such move captured (`askPathHeldAgain`). Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`).
+/// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. A word that a tab's file went, put off by path while that path was leaving (`ownMoveDefers`), is asked again for a tab no such move captured (`askPathHeldAgain`). Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`). A classic write held while the path was leaving is written then, at the path the tab is at (`rearmWritesHeldByOwnMove`).
 export function endOwnMove(move: OwnMove): void {
   countOwnMove(move.sources, false);
   for (const source of move.sources) {
@@ -13514,6 +13573,7 @@ export function endOwnMove(move: OwnMove): void {
   move.entries.clear();
   askPathHeldAgain();
   releaseEntries();
+  rearmWritesHeldByOwnMove();
 }
 
 /// A move this page asked for of `sources` is sent (`out`), or has ended: the send and the end (`issueOwnMove`, `endOwnMove`) for a caller that names a move by its sources alone and maps none of them. An end ends the oldest move sent here with the same sources.
@@ -13597,6 +13657,28 @@ function ownMoveDefers(tabId: string, path: string): boolean {
   const t = liveFileTabById(tabId);
   if (t !== null) pathHeldChecks.set(tabId, { lifetime: t.tabLifetimeId, path });
   return true;
+}
+
+/// The classic writes a move this page asked for held (`ownMoveHoldsWrite`): the id of each held tab, by its life. Each is written again once no such move takes the tab's path away (`rearmWritesHeldByOwnMove`).
+const writesHeldByOwnMove = new Map<string, string>();
+
+/// Whether a classic write of `t`'s text waits for a move this page asked for that is taking `t`'s path away (`leavesByOwnMove`): it sends nothing now, since the move takes the file elsewhere and its answer takes the tab after it, and a write at the path the file left would put a second file there. The tab's life is recorded, so its text is written once the move ends or its answer takes the tab (`rearmWritesHeldByOwnMove`).
+function ownMoveHoldsWrite(t: FileTab): boolean {
+  if (!leavesByOwnMove(t.path)) return false;
+  writesHeldByOwnMove.set(t.tabLifetimeId, t.id);
+  return true;
+}
+
+/// Arms the autosave again for each tab whose classic write a move this page asked for held (`ownMoveHoldsWrite`), once no such move takes the tab's path away, as the end of a close's hold arms it (`releaseClassicWrites`): the write a Cmd+S, a close or a queued pass asked for is that autosave's, at the path the tab is at then. A tab of a life that closed is forgotten, and one still at a path such a move takes away waits on. A tab with no change left to write, or one a close holds, is left to what holds it: the close's end arms it.
+function rearmWritesHeldByOwnMove(): void {
+  for (const [lifetime, tabId] of [...writesHeldByOwnMove]) {
+    const found = findFileTabById(tabId);
+    const held = found?.tab.tabLifetimeId === lifetime ? found : null;
+    if (held !== null && leavesByOwnMove(held.tab.path)) continue;
+    writesHeldByOwnMove.delete(lifetime);
+    if (held === null || writeHeldByClose(held.tab)) continue;
+    if (classicAutosaveDue(held.tab)) scheduleAutosave(held.paneId, tabId);
+  }
 }
 
 /// Asks again about each tab whose file a word said went while a move this page asked for took its path away (`ownMoveDefers`), once no such move takes that path away, where the tab is of the same life and still at that path. A tab a move captured as it stands (`heldByOwnMove`) is left to its entry, which takes the word up once it is released (`releaseEntries`, `takePutOff`). A pump checks its own file, and a tab with no live session is asked about at the files route (`checkFileIsThere`).
