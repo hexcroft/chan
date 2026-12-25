@@ -428,9 +428,10 @@ impl MutationPaths {
     /// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)) or, for a
     /// checked change of names, exclusive
     /// ([`Fenced::reenter_exclusive`](crate::path_gate::Fenced::reenter_exclusive)).
-    /// A workspace copy, a move, the delete of a folder on the trash's
-    /// device and the delete of a file on another device, which re-enters
-    /// shared, are the mutations that turn. Meanwhile only the claimed
+    /// A workspace copy, a move, a folder's delete and the delete of a file
+    /// on another device are the mutations that turn; a move and a folder's
+    /// delete re-enter exclusive for their renames, and every other re-entry
+    /// is shared. Meanwhile only the claimed
     /// prefixes are refused: an exact key beside them (a copy's
     /// destination folder, the root's key for a copy into the root) is free to
     /// any admission, so what it guards is looked at again under the

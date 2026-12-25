@@ -278,9 +278,9 @@ struct SceneState {
     /// keeps the state the move's removed mark replaced for the settle to put
     /// back where the rename failed, as a document session's `move_state`
     /// does. A delete holds it by the same flag alone, from its hold of the
-    /// session ([`SceneRegistry::hold_delete`]), or, for a folder on the
-    /// trash's device and a file on another device, from its flags before its
-    /// removal, to its settle or its drop. A push meanwhile is refused
+    /// session ([`SceneRegistry::hold_delete`]), or, for a folder and for a
+    /// file on another device, from its flags before its removal, to its
+    /// settle or its drop. A push meanwhile is refused
     /// `moving`, not `removed`. Only the
     /// token that set the hold takes it back ([`Leaving`]).
     move_state: Option<MoveState>,
@@ -3294,9 +3294,9 @@ impl SceneRegistry {
     /// the flag is refused at its look. A session another move or a delete
     /// holds is [`Refused::Busy`], its hold left as it is. Nothing but the
     /// token outlives the answer. A delete's hold of the session sets this
-    /// same flag ([`Self::hold_delete`]), and the delete of a folder on the
-    /// trash's device flags each drawing under the folder, and the delete of
-    /// a file on another device each drawing at the file, by this
+    /// same flag ([`Self::hold_delete`]), and the delete of a folder flags
+    /// each drawing under the folder, and the delete of a file on another
+    /// device each drawing at the file, by this
     /// preparation, before its removal, for its hold of them once the file
     /// or the folder has gone ([`Self::hold_flagged`]).
     ///

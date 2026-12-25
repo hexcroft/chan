@@ -52,8 +52,9 @@
 //! of the path at its admission, the session marked removed meanwhile. The
 //! move's hold on the session, its flag from its preparation and then its
 //! mark, is a token held apart from the lock ([`Leaving`]). The delete of a
-//! folder on the trash's device holds each session under the folder by the
-//! same flag, from before its removal to its settle, and never marks one.
+//! folder, and of a file on another device than the trash, holds each
+//! session under the folder or at the file by the same flag, from before its
+//! removal to its settle, and never marks one.
 //!
 //! Every write and removal of a session's pair in the editor-session store
 //! (its recovery record and the journal beside it) runs under the session's
@@ -3195,8 +3196,8 @@ struct DocState {
     /// move's preparation of the session to its settle: its flag, then, from
     /// the move's write, its mark, which keeps the state the move's removed
     /// mark replaced for the settle to put back where the rename failed; or
-    /// what the delete of a folder on the trash's device, or of a file on
-    /// another device, holds of it, its flag alone, from the delete's flags
+    /// what the delete of a folder, or of a file on another device, holds of
+    /// it, its flag alone, from the delete's flags
     /// to its settle. A push meanwhile is refused `moving`, not `removed`, so
     /// its page dials again and meets the settled session rather than take
     /// its file for gone. Only the token that set the hold takes it back
@@ -3275,9 +3276,9 @@ impl OwedLookTries {
 /// What a move of a session's file holds of the session
 /// ([`DocState::move_state`]): set by the move's preparation and its write,
 /// and taken back by the token that set it ([`Leaving`]), whose `owner` it
-/// names. The delete of a folder on the trash's device sets the flag alone
-/// on each session under the folder, and the delete of a file on another
-/// device on each session at the file, by the same preparation.
+/// names. The delete of a folder sets the flag alone on each session under
+/// the folder, and the delete of a file on another device on each session at
+/// the file, by the same preparation.
 #[derive(Debug)]
 enum MoveState {
     /// The move, or a delete that flags it, prepared the session
@@ -3555,8 +3556,8 @@ pub enum PushError {
     /// at its admission's deadline, and one made once the move has ended
     /// meets the session as the move left it, the same session at the path
     /// where the rename failed and a removed one where the file went. The
-    /// delete of a folder on the trash's device holds each session under the
-    /// folder the same way, by its flag, from before its removal to its
+    /// delete of a folder holds each session under the folder the same way,
+    /// by its flag, from before its removal to its
     /// settle, and the delete of a file on another device each session at
     /// the file: a dial made once it has ended meets the session it left,
     /// removed, in the conflict over the removal, or as it was where nothing
@@ -13662,9 +13663,9 @@ impl DocRegistry {
     /// The answer is the flag's token ([`Leaving`]), which the move's write
     /// turns into its mark ([`Self::write_for_move`]) and its settle or its
     /// drop takes back; none where no live session is at `path`, or where it
-    /// is closed by the time the slot is had. The delete of a folder on the
-    /// trash's device flags each session under the folder by it too, and the
-    /// delete of a file on another device each session at the file, and
+    /// is closed by the time the slot is had. The delete of a folder flags
+    /// each session under the folder by it too, and the delete of a file on
+    /// another device each session at the file, and
     /// neither writes or marks one: its token goes once the delete has
     /// settled the session.
     ///
@@ -14096,9 +14097,9 @@ pub(crate) struct MoveIo {
 /// panicked), it takes its hold back: the session is as it was, and the
 /// watcher's report of its path settles it as any change on disk.
 ///
-/// The delete of a folder on the trash's device holds each session under the
-/// folder by such a token too, and the delete of a file on another device
-/// each session at the file, its flag never turned into a mark, from its
+/// The delete of a folder holds each session under the folder by such a
+/// token too, and the delete of a file on another device each session at
+/// the file, its flag never turned into a mark, from its
 /// flags until its settle has left the session's state at where its file
 /// went; it then drops the token, which takes the flag back, as does a
 /// delete that removed nothing.
