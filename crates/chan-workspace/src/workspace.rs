@@ -350,9 +350,9 @@ pub struct RenameOutcome {
 
 /// A rename [`Workspace::plan_rename`] planned with nothing changed, which
 /// [`Workspace::rename_planned`] issues later, on any thread: what the
-/// rename checked, what it found at both ends, and what it moves if its
-/// rename answers true (one that answers false moves nothing). It holds no
-/// handle.
+/// rename checked, what it found at both ends, what it moves if its rename
+/// answers true (one that answers false moves nothing), and the deletes
+/// under a folder source that had not finished. It holds no handle.
 #[derive(Clone, Debug)]
 pub struct RenamePlan {
     look: RenameLook,
@@ -361,6 +361,7 @@ pub struct RenamePlan {
     renamed: Vec<(String, String)>,
     entries: usize,
     unread: usize,
+    unsettled: Vec<String>,
 }
 
 impl RenamePlan {
@@ -417,6 +418,19 @@ impl RenamePlan {
     /// [`renamed`](Self::renamed).
     pub fn unread(&self) -> usize {
         self.unread
+    }
+
+    /// The sources of the deletes under a folder source that had not
+    /// finished when the plan was made, sorted, each once. Each such delete
+    /// keeps what is left of its source under its hidden name in the folder
+    /// that holds that source, and only its intent says where, until the
+    /// replay at the workspace's next open settles it there: a rename of the
+    /// folder would take that hidden name where the replay does not look, so
+    /// a caller refuses a plan with any. A delete that is only reserved,
+    /// with nothing of its source moved, is not among them. Empty for a file
+    /// and for a same-path plan.
+    pub fn unsettled(&self) -> &[String] {
+        &self.unsettled
     }
 
     /// The pairs of [`renamed`](Self::renamed) that move a file: all of
@@ -4411,7 +4425,12 @@ impl Workspace {
     ///   takes before it renames: the same entries and spelling, bounded at
     ///   [`fs_ops::LIST_TREE_LIMIT`] entries (`ListingTooLarge`), with
     ///   `cancelled` asked with each walked entry (`Cancelled` on a yes), and
-    ///   each entry it cannot read counted ([`RenamePlan::unread`]).
+    ///   each entry it cannot read counted ([`RenamePlan::unread`]);
+    /// - unless the two paths are the same path, for a folder source, one
+    ///   listing of the trash for the deletes in the folder or under it that
+    ///   have not finished ([`RenamePlan::unsettled`]), with `cancelled`
+    ///   asked before each trash entry (`Cancelled` on a yes), a trash that
+    ///   cannot be listed being the error.
     ///
     /// No folder and no probe temporary is made, no handle is held once it
     /// returns, and no mutex of this crate is taken. Neither step takes or
@@ -4438,8 +4457,8 @@ impl Workspace {
         let look = self.fs.plan_rename(from, to, expected)?;
         let from_canon = canonical_posix(from);
         let to_canon = canonical_posix(to);
-        let (renamed, entries, unread) = if look.is_noop() {
-            (Vec::new(), 0, 0)
+        let (renamed, entries, unread, unsettled) = if look.is_noop() {
+            (Vec::new(), 0, 0, Vec::new())
         } else if look.is_folder() {
             let from_rel = self.rel(&from_canon)?;
             let tree =
@@ -4449,9 +4468,16 @@ impl Workspace {
             if renamed.is_empty() {
                 renamed.push((from_canon.clone(), to_canon.clone()));
             }
-            (renamed, tree.entries, tree.unread)
+            let unsettled =
+                trash::unfinished_under(&self.paths.trash, &self.fs, &from_canon, cancelled)?;
+            (renamed, tree.entries, tree.unread, unsettled)
         } else {
-            (vec![(from_canon.clone(), to_canon.clone())], 1, 0)
+            (
+                vec![(from_canon.clone(), to_canon.clone())],
+                1,
+                0,
+                Vec::new(),
+            )
         };
         Ok(RenamePlan {
             look,
@@ -4460,6 +4486,7 @@ impl Workspace {
             renamed,
             entries,
             unread,
+            unsettled,
         })
     }
 
@@ -7377,7 +7404,11 @@ fn parse_for_graph(
 /// We accept that minor risk in exchange for predictable UX across
 /// platforms. ASCII-only fold (no Unicode) matches the rest of the
 /// crate's case-folding policy.
-fn path_under(path: &str, prefix: &str) -> bool {
+///
+/// The trash's look for unfinished deletes under a folder
+/// (`trash::unfinished_under`) matches folders by it too, so a folder
+/// spelled in another case holds back what its own spelling would.
+pub(crate) fn path_under(path: &str, prefix: &str) -> bool {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
         return true;

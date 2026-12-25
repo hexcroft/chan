@@ -95,9 +95,9 @@ impl RemovalReservation {
 
 /// What [`Workspace::plan_removal`] found of a removal's source, with nothing
 /// changed: its kind and identity, the identity of the folder that holds it,
-/// and what the walk of a folder counted. [`Workspace::remove_planned`]
-/// removes the source only while it is still what the plan recorded. It
-/// holds no handle.
+/// what the walk of a folder counted, and the deletes under a folder that
+/// had not finished. [`Workspace::remove_planned`] removes the source only
+/// while it is still what the plan recorded. It holds no handle.
 #[derive(Clone, Debug)]
 pub struct RemovalPlan {
     path: String,
@@ -105,6 +105,7 @@ pub struct RemovalPlan {
     size: u64,
     entries: usize,
     unread: usize,
+    unsettled: Vec<String>,
 }
 
 impl RemovalPlan {
@@ -136,6 +137,16 @@ impl RemovalPlan {
     /// [`size`](Self::size) misses what is in them.
     pub fn unread(&self) -> usize {
         self.unread
+    }
+
+    /// The sources of the deletes under a folder that had not finished when
+    /// the plan was made, sorted, each once, as a rename's plan names them
+    /// ([`RenamePlan::unsettled`](crate::RenamePlan::unsettled)): the
+    /// folder's rename would take their hidden names into the trash with it,
+    /// where the replay at the workspace's next open does not look, so a
+    /// caller refuses a plan with any. Empty for a file.
+    pub fn unsettled(&self) -> &[String] {
+        &self.unsettled
     }
 }
 
@@ -414,6 +425,12 @@ impl Workspace {
     ///   with `cancelled` asked before each entry (`Cancelled` on a yes):
     ///   [`RemovalPlan::size`] sums its regular files, and
     ///   [`RemovalPlan::entry_count`] and [`RemovalPlan::unread`] count;
+    /// - for a folder, one listing of the trash for the deletes in it or
+    ///   under it that have not finished ([`RemovalPlan::unsettled`]), with
+    ///   `cancelled` asked before each trash entry (`Cancelled` on a yes), a
+    ///   trash that cannot be listed being the error; the reservation's own
+    ///   entry never counts, since its source is not in a folder under
+    ///   itself;
     /// - while the mode is tentative, the device probe, through the handle of
     ///   the folder that holds the source: an empty folder made under the
     ///   hidden name by an exclusive `mkdir`, renamed into the trash entry
@@ -440,6 +457,16 @@ impl Workspace {
         } else {
             (look.file_len(), 1, 0)
         };
+        let unsettled = if look.is_folder() {
+            trash::unfinished_under(
+                &self.paths.trash,
+                &self.fs,
+                &reservation.intent.source_path,
+                cancelled,
+            )?
+        } else {
+            Vec::new()
+        };
         if !reservation.proven {
             self.prove_device(reservation, &rel_path, &parent)?;
         }
@@ -449,6 +476,7 @@ impl Workspace {
             size,
             entries,
             unread,
+            unsettled,
         })
     }
 

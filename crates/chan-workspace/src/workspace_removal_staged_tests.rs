@@ -3210,3 +3210,97 @@ fn a_replay_that_cannot_measure_the_payload_keeps_its_meta_and_its_intent() {
     assert!(intents(&f.trash()).is_empty());
     assert_eq!(f.listed(&id).size, 14);
 }
+
+/// A published removal dropped before its release has not finished: its
+/// original waits under its hidden name in the folder that holds its
+/// source. The plans of a move and of a delete of that folder name its
+/// source, and so do those of a folder further above the source of another
+/// one; a sibling folder, a file and a new folder at the source's name name
+/// nothing, and once the replay at the next open has settled both, no plan
+/// names anything.
+#[test]
+fn a_removal_left_unfinished_is_unsettled_for_every_folder_above_its_source() {
+    let f = Fixture::new();
+    f.seed_folder("p/f");
+    f.seed_folder("a/p/f");
+    f.write("p/x.md", "x");
+    f.write("s/y.md", "y");
+    let (issued, _) = f.publish("p/f");
+    drop(issued);
+    let (issued, _) = f.publish("a/p/f");
+    drop(issued);
+    f.write("p/f/n.md", "n");
+    let looks = |f: &Fixture| {
+        let renamed = |from: &str, to: &str| {
+            f.ws()
+                .plan_rename(from, to, None, &|| false)
+                .unwrap()
+                .unsettled()
+                .to_vec()
+        };
+        let removed = |rel: &str| {
+            let (reservation, plan) = f.reserve_and_plan(rel);
+            f.ws().discard_removal(reservation).unwrap();
+            plan.unsettled().to_vec()
+        };
+        (
+            (renamed("p", "q"), removed("p")),
+            (renamed("a", "b"), removed("a")),
+            (
+                renamed("s", "t"),
+                renamed("p/x.md", "p/z.md"),
+                removed("p/x.md"),
+            ),
+            (renamed("p/f", "p/g"), removed("p/f")),
+        )
+    };
+    let before = looks(&f);
+    let f = f.reopen();
+    let after = looks(&f);
+    let owned =
+        |paths: &[&str]| -> Vec<String> { paths.iter().map(|path| path.to_string()).collect() };
+    assert_eq!(
+        (before, after),
+        (
+            (
+                (owned(&["p/f"]), owned(&["p/f"])),
+                (owned(&["a/p/f"]), owned(&["a/p/f"])),
+                (owned(&[]), owned(&[]), owned(&[])),
+                (owned(&[]), owned(&[])),
+            ),
+            (
+                (owned(&[]), owned(&[])),
+                (owned(&[]), owned(&[])),
+                (owned(&[]), owned(&[]), owned(&[])),
+                (owned(&[]), owned(&[])),
+            ),
+        ),
+        "(before the next open, after it), each ((the move of p, its delete), (the move of a, \
+         its delete), (the move of s, the move of p/x.md, its delete), (the move of the new \
+         p/f, its delete))"
+    );
+}
+
+/// A reservation whose delete has moved nothing, its intent alone in its
+/// entry, holds no folder back: the plans of a move and of a delete of the
+/// folder that holds its source name nothing.
+#[test]
+fn a_bare_reservation_is_unsettled_for_no_folder() {
+    let f = Fixture::new();
+    f.write("p/x/a.md", "a");
+    let reservation = f.ws().reserve_removal("p/x").unwrap();
+    let renamed = f
+        .ws()
+        .plan_rename("p", "q", None, &|| false)
+        .unwrap()
+        .unsettled()
+        .to_vec();
+    let (other, removed) = f.reserve_and_plan("p");
+    f.ws().discard_removal(other).unwrap();
+    f.ws().discard_removal(reservation).unwrap();
+    assert_eq!(
+        (renamed, removed.unsettled().to_vec()),
+        (Vec::<String>::new(), Vec::<String>::new()),
+        "(the move of p, its delete)"
+    );
+}

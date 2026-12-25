@@ -1318,6 +1318,121 @@ fn settle_hidden(
     }
 }
 
+/// The source paths of the deletes in `trash_dir` that have not finished
+/// and whose source is in the folder `folder` or in a folder under it,
+/// sorted and each once. Such a delete keeps what is left of its source
+/// under its hidden name in the folder that holds that source, and only its
+/// intent says where: the replay at the next open settles it there
+/// ([`replay_intents`]), so a move or a delete of a folder above it, which
+/// would take the hidden name where the intent does not look, is the
+/// caller's to refuse until then.
+///
+/// A delete has not finished while its entry holds an intent that reads
+/// ([`read_intent`]) and names that entry, and either the entry holds its
+/// [`PAYLOAD`] or something is under the hidden name in the folder that
+/// holds the source, reached through `root`; neither look follows a link.
+/// An intent with neither is a reservation that has moved nothing and does
+/// not count, so a delete that is only reserved holds no folder back. A
+/// delete on one device counts as one across devices does. Folders are
+/// matched by component with ASCII case folded
+/// ([`path_under`](crate::workspace::path_under)); the root folder never
+/// is, so a source at the top of the workspace never counts and an empty
+/// `folder` matches nothing.
+///
+/// The trash folder is listed once, a missing one holding no entry, and
+/// `cancelled` is asked before each entry ([`ChanError::Cancelled`] on a
+/// yes). A listing that fails is the error. An entry that cannot be looked
+/// at, or whose intent does not read or names another entry, is skipped and
+/// logged at debug. Nothing is changed and no lock is taken.
+pub(crate) fn unfinished_under(
+    trash_dir: &Path,
+    root: &RootedFs,
+    folder: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<String>> {
+    let mut unfinished = Vec::new();
+    if folder.trim_end_matches('/').is_empty() {
+        return Ok(unfinished);
+    }
+    let entries = match fs::read_dir(trash_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(unfinished),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        if cancelled() {
+            return Err(ChanError::Cancelled);
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "trash: an entry the look for unfinished deletes could not read is skipped"
+                );
+                continue;
+            }
+        };
+        let entry_dir = entry.path();
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let intent = match read_intent(&entry_dir) {
+            Ok(Some(intent)) => intent,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::debug!(
+                    %id,
+                    %error,
+                    "trash: an intent that does not read is skipped by the look for unfinished \
+                     deletes"
+                );
+                continue;
+            }
+        };
+        if intent.trash_id != id || intent.tombstone != format!("{TOMBSTONE_PREFIX}{id}") {
+            tracing::debug!(
+                %id,
+                "trash: an intent that names another entry is skipped by the look for unfinished \
+                 deletes"
+            );
+            continue;
+        }
+        let source_folder = intent
+            .source_path
+            .rsplit_once('/')
+            .map_or("", |(source_folder, _)| source_folder);
+        if source_folder.is_empty() || !crate::workspace::path_under(source_folder, folder) {
+            continue;
+        }
+        match source_moved(&entry_dir, root, &intent) {
+            Ok(true) => unfinished.push(intent.source_path),
+            Ok(false) => {}
+            Err(error) => tracing::debug!(
+                %id,
+                %error,
+                "trash: an entry the look for unfinished deletes could not look at is skipped"
+            ),
+        }
+    }
+    unfinished.sort();
+    unfinished.dedup();
+    Ok(unfinished)
+}
+
+/// Whether anything of the source of `intent`, the delete of the entry
+/// `entry_dir`, has moved ([`unfinished_under`]): its [`PAYLOAD`] in the
+/// entry, or anything under its hidden name in the folder that holds the
+/// source, reached through `root`. Neither look follows a link.
+fn source_moved(entry_dir: &Path, root: &RootedFs, intent: &DeleteIntent) -> Result<bool> {
+    if is_present(fs::symlink_metadata(entry_dir.join(PAYLOAD)).map(drop))? {
+        return Ok(true);
+    }
+    let rel_path = root.rel(&intent.source_path)?;
+    let (parent, _) = root.removal_parent(&rel_path)?;
+    Ok(is_present(
+        parent.symlink_metadata(&intent.tombstone).map(drop),
+    )?)
+}
+
 /// Whether a look found its entry: `NotFound` is `false`, and any other
 /// error is answered.
 fn is_present(looked: io::Result<()>) -> io::Result<bool> {
@@ -2958,6 +3073,58 @@ mod tests {
         assert_eq!(
             std::fs::read(workspace.path().join("kept.md")).unwrap(),
             b"ordinary"
+        );
+    }
+
+    /// The look for deletes that have not finished under a folder counts an
+    /// entry whose intent names it and whose source moved, by the folder
+    /// that holds the source: a delete on one device with something under
+    /// its hidden name in that folder, and one whose payload is in its
+    /// entry. It skips an intent that does not parse, an intent alone with
+    /// nothing moved and a source in another folder; a folder spelled in
+    /// another case matches, a source's own path and the root match nothing,
+    /// and a cancel is the answer.
+    #[test]
+    fn the_look_for_unfinished_deletes_counts_a_moved_source_by_its_folder() {
+        let tmp = TempDir::new().unwrap();
+        let (root, trash) = (tmp.path().join("root"), tmp.path().join("trash"));
+        std::fs::create_dir_all(root.join("p/q")).unwrap();
+        std::fs::create_dir_all(root.join("o")).unwrap();
+        let fs = RootedFs::open(root.clone(), 1 << 20).unwrap();
+        let moved = |payload: bool| InFlight {
+            marker: true,
+            payload,
+            meta_deleted_at: None,
+        };
+        let (hidden, _) = in_flight_entry(&trash, "p/f", moved(false));
+        std::fs::create_dir(root.join(format!("p/{TOMBSTONE_PREFIX}{hidden}"))).unwrap();
+        in_flight_entry(&trash, "p/q/g", moved(true));
+        in_flight_entry(&trash, "p/bare", moved(false));
+        let (_, unparsable) = in_flight_entry(&trash, "p/h", moved(true));
+        std::fs::write(unparsable.join(INTENT_FILE), b"{ not an intent").unwrap();
+        in_flight_entry(&trash, "o/k", moved(true));
+        let look = |folder: &str| unfinished_under(&trash, &fs, folder, &|| false).unwrap();
+        let owned =
+            |paths: &[&str]| -> Vec<String> { paths.iter().map(|path| path.to_string()).collect() };
+        assert_eq!(
+            (
+                (look("p"), look("P"), look("p/q")),
+                (look("o"), look("p/f"), look("")),
+                matches!(
+                    unfinished_under(&trash, &fs, "p", &|| true),
+                    Err(ChanError::Cancelled)
+                ),
+            ),
+            (
+                (
+                    owned(&["p/f", "p/q/g"]),
+                    owned(&["p/f", "p/q/g"]),
+                    owned(&["p/q/g"])
+                ),
+                (owned(&["o/k"]), owned(&[]), owned(&[])),
+                true,
+            ),
+            "((p, P, p/q), (o, the source p/f, the root), cancelled)"
         );
     }
 }

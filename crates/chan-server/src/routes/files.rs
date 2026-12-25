@@ -13642,16 +13642,21 @@ fn discard_removal(
 /// at the folder's hidden name stays covered, and that takes `reservation`
 /// and hands it back with its answer
 /// ([`Workspace::plan_removal`](chan_workspace::Workspace::plan_removal)).
-/// It ends one of three ways. A plan refused gives the reservation back and
-/// is answered as a file's plan refused ([`delete_in_place_response`]): 404
+/// It ends one of four ways. A plan refused gives the reservation back and is
+/// answered as a file's plan refused ([`delete_in_place_response`]): 404
 /// where the folder went since the look and 415 where a link took it, a
 /// delete's 409 `path_changed` for an entry changed under the plan's own
 /// look, any other error through [`err_from`]. A plan that finds a file at
 /// the name, put there since the look, gives it back and is a delete's 409
-/// `path_changed`: the delete is not started again as a file's. Any other
-/// answers the reservation, whose mode is final then, and the plan: a folder
-/// on the trash's device is deleted as [`delete_folder`] says, and one on
-/// another device, by its reservation or by the probe, through a staged copy
+/// `path_changed`: the delete is not started again as a file's. A plan that
+/// finds deletes under the folder that have not finished
+/// ([`chan_workspace::RemovalPlan::unsettled`]) gives it back and is 409
+/// `delete_unfinished` ([`unfinished_delete_refusal`]), since the folder's
+/// rename would take their hidden names into the trash with it, where the
+/// replay at the workspace's next open does not look. Any other answers the
+/// reservation, whose mode is final then, and the plan: a folder on the
+/// trash's device is deleted as [`delete_folder`] says, and one on another
+/// device, by its reservation or by the probe, through a staged copy
 /// ([`delete_staged`]). Entries the walk could not read refuse nothing, and
 /// their count is logged at debug: on the trash's device the folder's rename
 /// takes them with the rest, and a staged copy leaves them in the original,
@@ -13681,14 +13686,20 @@ async fn plan_folder_removal(
                 Ok(plan) => plan,
                 Err(error) => {
                     discard_removal(&workspace, reservation);
-                    return Err(error);
+                    return Err(FolderPlanStop::Refused(error));
                 }
             };
             if !plan.is_folder() {
                 discard_removal(&workspace, reservation);
-                return Err(chan_workspace::ChanError::WriteConflict {
-                    current_mtime_ns: None,
-                });
+                return Err(FolderPlanStop::Refused(
+                    chan_workspace::ChanError::WriteConflict {
+                        current_mtime_ns: None,
+                    },
+                ));
+            }
+            if !plan.unsettled().is_empty() {
+                discard_removal(&workspace, reservation);
+                return Err(FolderPlanStop::Unsettled(plan.unsettled().to_vec()));
             }
             if plan.unread() > 0 {
                 tracing::debug!(
@@ -13703,9 +13714,22 @@ async fn plan_folder_removal(
     .await;
     match planned {
         Ok(Ok(planned)) => Ok(planned),
-        Ok(Err(error)) => Err(delete_in_place_response(path, &error)),
+        Ok(Err(FolderPlanStop::Refused(error))) => Err(delete_in_place_response(path, &error)),
+        Ok(Err(FolderPlanStop::Unsettled(sources))) => {
+            Err(unfinished_delete_refusal("deleted", path, &sources))
+        }
         Err(failed) => Err(failed.into_response()),
     }
+}
+
+/// Why the plan's job of a folder's delete ([`plan_folder_removal`]) gave
+/// its reservation back.
+enum FolderPlanStop {
+    /// The plan was refused, or found a file at the name (a write conflict
+    /// with no time).
+    Refused(chan_workspace::ChanError),
+    /// Deletes under the folder had not finished: their sources.
+    Unsettled(Vec<String>),
 }
 
 /// The tokens of a folder's delete, or of a file's on another device, on its
@@ -16219,11 +16243,15 @@ async fn write_sessions_a_move_takes(
 /// back the folders it made ([`take_back_folders`]) and answers: the cutoff
 /// passed at its first look or in a walk
 /// ([`chan_workspace::ChanError::Cancelled`]), 503 `path_busy` with
-/// `Retry-After: 1`; a plan whose walk could not read some entries under its
-/// folder ([`chan_workspace::RenamePlan::unread`]), refused before any later
-/// item is planned ([`unread_entries_refusal`]), since a rename of that
-/// folder would carry what its plan, its record and its link rewrite do not
-/// know; a mkdir or a plan that fails, that failure as it is ([`err_from`]).
+/// `Retry-After: 1`; a plan of a folder above deletes that have not finished
+/// ([`chan_workspace::RenamePlan::unsettled`]), refused before any later item
+/// is planned ([`unfinished_delete_refusal`]), since a rename of that folder
+/// would take their hidden names where the replay at the workspace's next
+/// open does not look; a plan whose walk could not read some entries under
+/// its folder ([`chan_workspace::RenamePlan::unread`]), refused the same way
+/// ([`unread_entries_refusal`]), since a rename of that folder would carry
+/// what its plan, its record and its link rewrite do not know; a mkdir or a
+/// plan that fails, that failure as it is ([`err_from`]).
 /// A job the pool does not run, or that panics, is answered as a failed
 /// task. Each way the caller drops the hold with that answer, every flag and
 /// mark with it. Before the job is spawned, `missing` is registered as
@@ -16263,10 +16291,14 @@ async fn seal_move(
             let mut plans = Vec::with_capacity(pairs.len());
             for (from, to) in &pairs {
                 let stop = match workspace.plan_rename(from, to, Some(class), &passed) {
-                    Ok(plan) if plan.unread() == 0 => {
+                    Ok(plan) if plan.unread() == 0 && plan.unsettled().is_empty() => {
                         plans.push(plan);
                         continue;
                     }
+                    Ok(plan) if !plan.unsettled().is_empty() => SealStop::Unsettled {
+                        from: plan.from_path().to_owned(),
+                        sources: plan.unsettled().to_vec(),
+                    },
                     Ok(plan) => SealStop::Unread {
                         from: plan.from_path().to_owned(),
                         unread: plan.unread(),
@@ -16290,6 +16322,9 @@ async fn seal_move(
             Err(crate::error::path_busy_response())
         }
         Ok(Err(SealStop::Failed(error))) => Err(err_from(&error)),
+        Ok(Err(SealStop::Unsettled { from, sources })) => {
+            Err(unfinished_delete_refusal("moved", &from, &sources))
+        }
         Ok(Err(SealStop::Unread { from, unread })) => Err(unread_entries_refusal(&from, unread)),
         Err(failed) => Err(failed.into_response()),
     }
@@ -16301,9 +16336,35 @@ enum SealStop {
     /// A mkdir or a plan failed, or the move's cutoff had passed
     /// ([`chan_workspace::ChanError::Cancelled`]).
     Failed(chan_workspace::ChanError),
+    /// Deletes under the folder `from` had not finished: `sources`, theirs.
+    Unsettled { from: String, sources: Vec<String> },
     /// The walk of the folder `from` could not read `unread` entries under
     /// it.
     Unread { from: String, unread: usize },
+}
+
+/// The refusal, 409 with the code `delete_unfinished`, `sources` in `paths`
+/// and no `Retry-After`, of a move or a delete of the folder `path` above
+/// deletes that have not finished, `sources` theirs
+/// ([`chan_workspace::RenamePlan::unsettled`],
+/// [`chan_workspace::RemovalPlan::unsettled`]): nothing was `done` (`moved`
+/// or `deleted`). Each such delete, one whose cleanup stopped
+/// ([`StagedCleanup::Stopped`]) or one the process did not live through,
+/// keeps what is left of its source under its hidden name in the folder
+/// that holds that source, and only its intent says where. The replay at the
+/// workspace's next open settles it there, which ends the refusal; a rename
+/// of the folder before then would leave the replay nothing to find.
+fn unfinished_delete_refusal(done: &str, path: &str, sources: &[String]) -> Response {
+    let first = sources.first().map_or("", String::as_str);
+    err_code(
+        StatusCode::CONFLICT,
+        format!(
+            "nothing was {done}: a delete under {path} has not finished ({first}); it finishes \
+             when the workspace is opened again"
+        ),
+        "delete_unfinished",
+        serde_json::json!({ "paths": sources }),
+    )
 }
 
 /// The refusal, 409 with no code, of a move whose seal found `unread`
@@ -31406,6 +31467,474 @@ mod text_safety_tests {
             ),
             "(the answer, its words the failed task's, f/a.md, the page heard `removed`, its next \
              push, the folder's note, what the gate holds, the slot free): {body}"
+        );
+    }
+
+    // ---- a folder above a delete that has not finished --------------------
+
+    /// A staged delete of the folder `<dir>/f` left unfinished, on a paused
+    /// clock that runs again once it returns: `<dir>/f/a.md`, "old" and set
+    /// [`BACKDATED`] back, is copied, another program writes
+    /// `<dir>/f/late.md` "only" at the stage, and with the folder's key held
+    /// from the check on, the cleanup's first batch is busy at three
+    /// re-entries. The delete answers 200 with `kept_as` null; with the key
+    /// let go nothing is held, and the trash entry keeps its intent, the
+    /// original with `late.md` under its hidden name in `<dir>`. Answers the
+    /// fixture, the entry's id and the guard that keeps the workspace's
+    /// removals on another device than the trash.
+    async fn unfinished_staged_delete(
+        dir: &str,
+    ) -> (
+        super::workspace_upload_ordering_tests::Fixture,
+        String,
+        chan_workspace::removal_hooks::Guard,
+    ) {
+        use super::workspace_upload_ordering_tests::until_yielding;
+        use crate::path_gate::ADMISSION_WAIT;
+        use chan_workspace::removal_hooks::{at, Step};
+        let (fx, forced) = staged_app();
+        let state = &fx.state;
+        let workspace = state.try_workspace().unwrap();
+        let folder = format!("{dir}/f");
+        workspace
+            .write_text(&format!("{folder}/a.md"), "old")
+            .unwrap();
+        backdate(workspace.root(), &format!("{folder}/a.md"));
+        let late = at(&workspace.root().join(&folder), Step::Staged, {
+            let late = workspace.root().join(&folder).join("late.md");
+            move || std::fs::write(&late, "only").unwrap()
+        });
+        let verifying = RemovalHold::new(&workspace, &folder, Step::Verifying);
+        let deleting = start_delete(state, &folder);
+        assert!(verifying.reached().await, "the delete reaches its check");
+        let id = trash_entries(&workspace)
+            .pop()
+            .expect("one delete in flight");
+        let key = state.gate.test_hold_key(&folder).await;
+        let start = tokio::time::Instant::now();
+        verifying.release();
+        until_yielding(
+            "the cleanup's first re-entry waits for the held key",
+            || state.gate.test_users(&folder) == 2,
+        )
+        .await;
+        tokio::time::sleep_until(start + ADMISSION_WAIT * 3).await;
+        let answer = delete_answer(deleting).await;
+        drop((key, verifying, late));
+        tokio::time::resume();
+        let entry = workspace.paths().trash.join(&id);
+        assert_eq!(
+            (
+                answer,
+                gate_held(state),
+                entry.join("delete-intent.json").exists(),
+                std::fs::read_to_string(
+                    workspace
+                        .root()
+                        .join(format!("{dir}/.chan-trash-del-{id}/late.md"))
+                )
+                .ok(),
+            ),
+            (
+                (StatusCode::OK, None, json!({"kept_as": null})),
+                (0, true, true),
+                true,
+                Some("only".to_string()),
+            ),
+            "fixture: (the delete's answer, what the gate holds, the entry's intent, the late file \
+             under the hidden name)"
+        );
+        (fx, id, forced)
+    }
+
+    /// The 409 `delete_unfinished` a move (`done` "moved") or a delete
+    /// ("deleted") of the folder `path` answers while the delete of `source`
+    /// under it has not finished, as [`super::doc_divert_tests::answered`]
+    /// reads it.
+    fn unfinished_refusal(
+        done: &str,
+        path: &str,
+        source: &str,
+    ) -> (StatusCode, Option<String>, Value) {
+        (
+            StatusCode::CONFLICT,
+            None,
+            json!({
+                "error": format!(
+                    "nothing was {done}: a delete under {path} has not finished ({source}); it \
+                     finishes when the workspace is opened again"
+                ),
+                "code": "delete_unfinished",
+                "paths": [source],
+            }),
+        )
+    }
+
+    /// Close `fx`'s workspace and open it again through its library, which
+    /// replays the delete of `<dir>/f` that [`unfinished_staged_delete`]
+    /// left, and assert what the replay made of it: the tree route's listing
+    /// of `<dir>` shows `<dir>/f copy` alone, and that folder's listing the
+    /// file another program wrote, `late.md`, with its text; no name in
+    /// `<dir>` is a hidden one; the trash lists the folder once; and it
+    /// restores with its own file.
+    async fn settled_at_the_next_open(
+        fx: super::workspace_upload_ordering_tests::Fixture,
+        dir: &str,
+    ) {
+        use super::workspace_upload_ordering_tests::until_yielding;
+        let super::workspace_upload_ordering_tests::Fixture {
+            _cfg,
+            root,
+            state,
+            lane,
+            tenant,
+        } = fx;
+        let closed = Arc::downgrade(&state.try_workspace().unwrap());
+        drop((state, tenant, lane));
+        until_yielding("the workspace is closed", || closed.upgrade().is_none()).await;
+        let library = chan_workspace::Library::open_at(_cfg.path().join("config.toml")).unwrap();
+        let reopened = library.open_workspace(root.path()).unwrap();
+        let listing = |dir: &str| -> Vec<(String, bool)> {
+            super::list_files_sync(
+                &reopened,
+                super::ListFilesQuery {
+                    dir: Some(dir.to_owned()),
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path, entry.is_dir))
+            .collect()
+        };
+        let kept = format!("{dir}/f copy");
+        let listed = (
+            listing(dir),
+            listing(&kept),
+            reopened.read_text(&format!("{kept}/late.md")).ok(),
+        );
+        let hidden: Vec<String> = names_in(&reopened.root().join(dir))
+            .into_iter()
+            .filter(|name| name.starts_with(".chan-trash-del-"))
+            .collect();
+        assert_eq!(
+            (
+                listed,
+                hidden,
+                listed_in_trash(&reopened),
+                restored(&reopened, &format!("{dir}/f/a.md")),
+            ),
+            (
+                (
+                    vec![(kept.clone(), true)],
+                    vec![(format!("{kept}/late.md"), false)],
+                    Some("only".to_string()),
+                ),
+                Vec::<String>::new(),
+                vec![format!("{dir}/f")],
+                Some("old".to_string()),
+            ),
+            "at the next open: ((the listing of {dir}, the listing of the kept folder, its \
+             late.md), the hidden names in {dir}, the trash's listing, the folder's a.md once \
+             restored)"
+        );
+    }
+
+    /// A move of a folder above a delete that has not finished is refused,
+    /// since the folder's rename would carry the original under its hidden
+    /// name where the delete's intent does not find it: 409
+    /// `delete_unfinished` with the delete's source in `paths` and no
+    /// `Retry-After`, the hidden name still in the folder with what it
+    /// holds, nothing at the destination, nothing held. The next open
+    /// settles the delete as it does any other.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_of_a_folder_above_an_unfinished_delete_is_refused_until_the_next_open() {
+        let (fx, id, forced) = unfinished_staged_delete("p").await;
+        drop(forced);
+        let state = &fx.state;
+        let root = state.try_workspace().unwrap().root().to_path_buf();
+        let answer = super::doc_divert_tests::answered(
+            state,
+            "POST",
+            "/api/move",
+            r#"{"from":"p","to":"q"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                answer,
+                std::fs::read_to_string(root.join(format!("p/.chan-trash-del-{id}/late.md"))).ok(),
+                root.join("q").exists(),
+                gate_held(state),
+            ),
+            (
+                unfinished_refusal("moved", "p", "p/f"),
+                Some("only".to_string()),
+                false,
+                (0, true, true),
+            ),
+            "(the move's answer, the late file under the hidden name in p, a folder at q, what \
+             the gate holds)"
+        );
+        settled_at_the_next_open(fx, "p").await;
+    }
+
+    /// A transfer's move of a folder above a delete that has not finished,
+    /// into a folder that exists, is refused as `POST /api/move` refuses it:
+    /// 409 `delete_unfinished`, the hidden name still in the folder, nothing
+    /// in the destination folder, nothing held. The next open settles the
+    /// delete.
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_move_of_a_folder_above_an_unfinished_delete_is_refused() {
+        let (fx, id, forced) = unfinished_staged_delete("p").await;
+        drop(forced);
+        let state = &fx.state;
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("r").unwrap();
+        let root = workspace.root().to_path_buf();
+        drop(workspace);
+        let answer = super::doc_divert_tests::answered(
+            state,
+            "POST",
+            "/api/fs/transfer",
+            r#"{"op":"move","sources":["p"],"dest_dir":"r"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                answer,
+                std::fs::read_to_string(root.join(format!("p/.chan-trash-del-{id}/late.md"))).ok(),
+                names_in(&root.join("r")),
+                gate_held(state),
+            ),
+            (
+                unfinished_refusal("moved", "p", "p/f"),
+                Some("only".to_string()),
+                Vec::<String>::new(),
+                (0, true, true),
+            ),
+            "(the transfer's answer, the late file under the hidden name in p, what r holds, what \
+             the gate holds)"
+        );
+        settled_at_the_next_open(fx, "p").await;
+    }
+
+    /// A delete of a folder above a delete that has not finished, on the
+    /// trash's device, is refused by its plan before any session is flagged:
+    /// 409 `delete_unfinished`, the folder in place with the hidden name in
+    /// it, its reservation given back so the trash holds the first delete's
+    /// entry alone, nothing held. The next open settles the first delete.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_of_a_folder_above_an_unfinished_delete_is_refused() {
+        let (fx, id, forced) = unfinished_staged_delete("p").await;
+        drop(forced);
+        let state = &fx.state;
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let answer = super::doc_divert_tests::answered(state, "DELETE", "/api/fs/p", "").await;
+        assert_eq!(
+            (
+                answer,
+                std::fs::read_to_string(root.join(format!("p/.chan-trash-del-{id}/late.md"))).ok(),
+                trash_entries(&workspace),
+                gate_held(state),
+            ),
+            (
+                unfinished_refusal("deleted", "p", "p/f"),
+                Some("only".to_string()),
+                vec![id.clone()],
+                (0, true, true),
+            ),
+            "(the delete's answer, the late file under the hidden name in p, the trash's entries, \
+             what the gate holds)"
+        );
+        drop(workspace);
+        settled_at_the_next_open(fx, "p").await;
+    }
+
+    /// A staged delete of a folder above a delete that has not finished is
+    /// refused by its plan as one on the trash's device is: 409
+    /// `delete_unfinished`, its slot freed, its reservation given back so the
+    /// trash holds the first delete's entry alone, the folder in place,
+    /// nothing held.
+    #[tokio::test(start_paused = true)]
+    async fn a_staged_delete_of_a_folder_above_an_unfinished_delete_is_refused() {
+        let (fx, id, _forced) = unfinished_staged_delete("p").await;
+        let state = &fx.state;
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let answer = super::doc_divert_tests::answered(state, "DELETE", "/api/fs/p", "").await;
+        assert_eq!(
+            (
+                answer,
+                slot_freed(&fx).await,
+                trash_entries(&workspace),
+                std::fs::read_to_string(root.join(format!("p/.chan-trash-del-{id}/late.md"))).ok(),
+                gate_held(state),
+            ),
+            (
+                unfinished_refusal("deleted", "p", "p/f"),
+                true,
+                vec![id.clone()],
+                Some("only".to_string()),
+                (0, true, true),
+            ),
+            "(the delete's answer, the slot free, the trash's entries, the late file under the \
+             hidden name in p, what the gate holds)"
+        );
+    }
+
+    /// A folder two levels above a delete that has not finished refuses its
+    /// move and its delete as the folder that holds the source does, both
+    /// 409 `delete_unfinished` naming the source; the next open settles the
+    /// delete.
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_further_above_an_unfinished_delete_refuses_its_move_and_its_delete() {
+        let (fx, id, forced) = unfinished_staged_delete("a/p").await;
+        drop(forced);
+        let state = &fx.state;
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let moved = super::doc_divert_tests::answered(
+            state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a","to":"b"}"#,
+        )
+        .await;
+        let deleted = super::doc_divert_tests::answered(state, "DELETE", "/api/fs/a", "").await;
+        assert_eq!(
+            (
+                moved,
+                deleted,
+                std::fs::read_to_string(root.join(format!("a/p/.chan-trash-del-{id}/late.md")))
+                    .ok(),
+                root.join("b").exists(),
+                trash_entries(&workspace),
+                gate_held(state),
+            ),
+            (
+                unfinished_refusal("moved", "a", "a/p/f"),
+                unfinished_refusal("deleted", "a", "a/p/f"),
+                Some("only".to_string()),
+                false,
+                vec![id.clone()],
+                (0, true, true),
+            ),
+            "(the move's answer, the delete's answer, the late file under the hidden name in a/p, \
+             a folder at b, the trash's entries, what the gate holds)"
+        );
+        drop(workspace);
+        settled_at_the_next_open(fx, "a/p").await;
+    }
+
+    /// While a delete under `p` has not finished, what does not move or
+    /// delete a folder above it is answered as with no delete pending: a
+    /// write of a new file in `p`; a move of a file in `p`; a move of a new
+    /// folder at the source's name, `p/f`, beside it; a transfer's copy of
+    /// `p`, which leaves the hidden name and what it holds out; a delete of
+    /// a folder in another folder, `s/s2`, which finishes, and then the move
+    /// of `s`, whose finished delete under it holds nothing back; and the
+    /// root fence, had at once.
+    #[tokio::test(start_paused = true)]
+    async fn work_beside_an_unfinished_delete_is_answered_as_with_none_pending() {
+        use futures::FutureExt as _;
+        let (fx, id, forced) = unfinished_staged_delete("p").await;
+        drop(forced);
+        let state = &fx.state;
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        workspace.write_text("p/g.md", "g\n").unwrap();
+        workspace.write_text("s/s2/b.md", "b\n").unwrap();
+        workspace.write_text("s/c.md", "c\n").unwrap();
+        workspace.create_dir("c").unwrap();
+        let written = http(state, "PUT", "/api/fs/p/new.md", "new\n").await.0;
+        let renamed = http(
+            state,
+            "POST",
+            "/api/move",
+            r#"{"from":"p/g.md","to":"p/h.md"}"#,
+        )
+        .await
+        .0;
+        workspace.write_text("p/f/n.md", "n\n").unwrap();
+        let refolded = http(state, "POST", "/api/move", r#"{"from":"p/f","to":"p/f2"}"#)
+            .await
+            .0;
+        let copied = http(
+            state,
+            "POST",
+            "/api/fs/transfer",
+            r#"{"op":"copy","sources":["p"],"dest_dir":"c"}"#,
+        )
+        .await
+        .0;
+        let deleted = http(state, "DELETE", "/api/fs/s/s2", "").await.0;
+        let moved = http(state, "POST", "/api/move", r#"{"from":"s","to":"t"}"#)
+            .await
+            .0;
+        let fenced = crate::path_gate::top_level(state.gate.fence(None))
+            .now_or_never()
+            .is_some_and(|fence| fence.is_ok());
+        assert_eq!(
+            (
+                (written, renamed, refolded, copied, deleted, moved, fenced),
+                names_in(&root.join("p")),
+                names_in(&root.join("c/p")),
+                (names_in(&root.join("t")), listed_in_trash(&workspace)),
+            ),
+            (
+                (
+                    StatusCode::OK,
+                    StatusCode::OK,
+                    StatusCode::OK,
+                    StatusCode::OK,
+                    StatusCode::NO_CONTENT,
+                    StatusCode::OK,
+                    true,
+                ),
+                vec![
+                    format!(".chan-trash-del-{id}"),
+                    "f2".to_string(),
+                    "h.md".to_string(),
+                    "new.md".to_string(),
+                ],
+                vec!["f2".to_string(), "h.md".to_string(), "new.md".to_string()],
+                (vec!["c.md".to_string()], vec!["s/s2".to_string()]),
+            ),
+            "((the write, the file's move, the new folder's move, the copy, the delete under s, \
+             the move of s, the root fence had at once), what p holds, what the copy of p holds, \
+             (what t holds, the trash's listing))"
+        );
+    }
+
+    /// A staged delete under a folder that finishes leaves nothing to hold
+    /// the folder back: the delete of `p/f` answers 204 and the move of `p`
+    /// then answers 200, the trash listing the deleted folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_above_a_finished_staged_delete_moves() {
+        let (fx, _forced) = staged_app();
+        let state = &fx.state;
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("p/f/a.md", "old").unwrap();
+        backdate(workspace.root(), "p/f/a.md");
+        let (deleted, _, body) =
+            super::doc_divert_tests::answered(state, "DELETE", "/api/fs/p/f", "").await;
+        let (moved, answer) = http(state, "POST", "/api/move", r#"{"from":"p","to":"q"}"#).await;
+        assert_eq!(
+            (
+                deleted,
+                moved,
+                listed_in_trash(&workspace),
+                workspace.root().join("q").is_dir(),
+            ),
+            (
+                StatusCode::NO_CONTENT,
+                StatusCode::OK,
+                vec!["p/f".to_string()],
+                true,
+            ),
+            "(the delete's status, the move's status, the trash's listing, a folder at q): \
+             {body} {answer}"
         );
     }
 
