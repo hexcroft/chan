@@ -5507,13 +5507,6 @@ enum WriteLease {
     /// A share of a lease the write's caller holds that covers the path
     /// ([`replace_held`]): kept from the first look to the end of the forced
     /// flush whatever the session's file time, and nothing is admitted.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "replace_held builds it, which the batch writers call"
-        )
-    )]
     Held(crate::path_gate::Lease),
 }
 
@@ -5743,10 +5736,6 @@ async fn write_session_under(
 
 /// How a whole-text replacement under a lease its caller holds ended
 /// ([`replace_held`]).
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "replace_held answers it to the batch writers")
-)]
 pub(crate) enum HeldReplace {
     /// A live session took the write, or refused it: how
     /// ([`SessionWrite`]). Only [`SessionWrite::Written`] leaves the file
@@ -5797,10 +5786,6 @@ impl HeldReplace {
     /// `path_busy`, a failure its error, and a lease that does not cover the
     /// path the error a registry reports for one, the caller's fault. A
     /// caller that reports per item reads the variant instead.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the batch writers read a replacement's refusal")
-    )]
     pub(crate) fn refusal(self) -> Option<Response> {
         match self {
             Self::Session(SessionWrite::Written { .. }) | Self::NoSession => None,
@@ -5858,10 +5843,6 @@ impl HeldReplace {
 /// nothing held ([`document_writer`]), and keeps that answer until this has
 /// returned. A caller that validated its own text, and must not have a
 /// page's edits merged into it unseen, calls [`replace_held_validated`].
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the batch writers call it under their admission")
-)]
 pub(crate) async fn replace_held(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -5889,13 +5870,6 @@ pub(crate) async fn replace_held(
 /// check that panics ends the replacement as failed
 /// ([`HeldReplace::Failed`], its task not having returned), the io lock and
 /// the lease's share let go by the unwind.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the batch writers call it with their own check of the merged text"
-    )
-)]
 pub(crate) async fn replace_held_validated(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -5987,13 +5961,6 @@ async fn replace_held_checked(
 /// head nothing was typed over. Read the other way round, a push landing in
 /// between would give a view that names the typed text's own version, and
 /// the write would replace that text unseen.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "replace_held calls it, which the batch writers call"
-    )
-)]
 fn held_preconditions(session: &DocSession) -> WritePreconditions {
     let view = session.http_write_view();
     if session.holds_history() {

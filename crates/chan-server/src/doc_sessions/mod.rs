@@ -394,13 +394,6 @@ enum HttpHistory {
 
 /// What holds a path for a whole-text replacement under a lease its caller
 /// holds ([`DocRegistry::held_writer`]).
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "held_writer answers it to replace_held, which the batch writers call"
-    )
-)]
 pub(crate) enum HeldWriter {
     /// A live session that is not removed, pinned as a classic writer pins
     /// one, so the reaper leaves it while this lives.
@@ -6250,13 +6243,6 @@ impl DocSession {
     /// (`Index::persisted`, true from a step's reservation on). The test
     /// [`Self::replace_document`] makes where it decides whether a write is
     /// merged or held against the file.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "replace_held reads it, which the batch writers call"
-        )
-    )]
     pub(crate) fn holds_history(&self) -> bool {
         self.history_pin.is_some() && self.histories.persisted(&self.path)
     }
@@ -12456,13 +12442,6 @@ impl DocRegistry {
     /// (`Index::try_pin`), its owner's own included, so a caller that needs
     /// a stored history loaded looks the path up before its admission
     /// ([`Self::http_writer`]).
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "replace_held calls it, which the batch writers call"
-        )
-    )]
     pub(crate) async fn held_writer(
         &self,
         workspace: &Arc<Workspace>,

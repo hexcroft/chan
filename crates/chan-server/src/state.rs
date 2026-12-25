@@ -364,13 +364,6 @@ impl ProvisionalFolders {
 
     /// How many holds of a folder or more were let go so far: the mark a
     /// caller takes before its look, for [`Self::settled_since`].
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a batch writer takes it before its look at its folders"
-        )
-    )]
     pub(crate) fn mark(&self) -> u64 {
         self.lock().1
     }
@@ -378,13 +371,6 @@ impl ProvisionalFolders {
     /// Whether no hold was let go since `mark` and none names any of
     /// `folders`, spelled as entries are. An empty list answers by the mark
     /// alone: true while no hold was let go since it.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "a batch writer asks it after its look at its folders"
-        )
-    )]
     pub(crate) fn settled_since(&self, mark: u64, folders: &[String]) -> bool {
         let held = self.lock();
         held.1 == mark && folders.iter().all(|folder| !held.0.contains_key(folder))
