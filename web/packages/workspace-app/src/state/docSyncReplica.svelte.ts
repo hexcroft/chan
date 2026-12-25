@@ -96,36 +96,35 @@ function pumpSocket(ws: WebSocket): PumpSocket {
   return socket;
 }
 
-function netFor(binding: PumpBinding): PumpNet {
-  return {
-    openSocket: (query) => pumpSocket(createSocket(attachUrl(binding.path, query))),
-    postSync: (body, signal) => api.docSync(body, signal),
-    syncFields: () => ({ path: binding.path, w: sessionWindowId(), h: clientHolder() }),
-  };
-}
+/// Every pump's network: each dial names the path the pump read from its address as the dial went out.
+const net: PumpNet = {
+  openSocket: (query, path) => pumpSocket(createSocket(attachUrl(path, query))),
+  postSync: (body, signal) => api.docSync(body, signal),
+  syncFields: (path) => ({ path, w: sessionWindowId(), h: clientHolder() }),
+};
 
-/// The load a pump serves: its binding, the renames its tab had followed when the pump was made, and the registry's word on whether the binding stands (the pump is still its tab's hub's, under the same load, and the tab is of the same life at the same path).
+/// The load a pump serves: its binding, whose address holds the renames its tab had followed when the pump was bound, and the registry's word on whether the binding stands (the pump is still its tab's hub's, under the same load, and the tab is of the same life at its address's path).
 interface Served {
   readonly binding: PumpBinding;
-  readonly renames: number;
   readonly bound: () => boolean;
 }
 
 const served = new WeakMap<ReplicaPump, Served>();
 
-/// Whether `pump` still serves the load it was made for: its binding stands and the tab has followed no rename since. A tab renamed away and back stands at its path again, but its pump may have retired while it was away, and its file is the one the second rename moved there.
+/// Whether `pump` still serves the load it was made for: its binding stands and the tab has followed no rename its address does not hold. A tab renamed away and back stands at its path again, but its pump may have retired while it was away, and its file is the one the second rename moved there.
 function stillServes(pump: ReplicaPump): boolean {
   const s = served.get(pump);
-  return s !== undefined && untrack(() => s.bound() && renamesFollowed(s.binding.tabId) === s.renames);
+  return s !== undefined && untrack(() => s.bound() && renamesFollowed(s.binding.tabId) === s.binding.address().renames);
 }
 
 /// The host of the pump made for `binding`. `kick` reaches that pump once it exists: a name it waited for was granted.
-function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { alive(): boolean; changed(): void }, kick: () => void): PumpHost {
+function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; changed(): void }, kick: () => void): PumpHost {
   const lifetime = binding.tabLifetimeId;
   // The text a load reserved to verify a saved file must find there, until the first attach answer settles the check.
   let expected = binding.verify ?? null;
   return {
     replica: () => hub.replica(),
+    address: () => binding.address(),
     apply: (step) => hub.applyStep(step),
     drainInput: () => hub.drainInput(),
     // The pump's turns run from sockets, timers and calls; none of them follows the layout or the barrier it reads here.
@@ -145,17 +144,18 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
     // A spent record is written only under the name it bounds.
     proveSpent: (id, upTo) => untrack(() => proveSpentHeld(lifetime, id, upTo)),
     storeNow: () => untrack(() => storeCopyNowForTab(binding.tabId).stored),
-    // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at its path, with no rename followed since (the file may have gone and come back by two), and while no move of this page's is taking the path away, whose own rename leaves nothing there. Any other answer is no proof either way.
+    // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at the path of the address the probe went out under, with no rename followed past that address's count (the file may have gone and come back by two), and while no move of this page's is taking the path away, whose own rename leaves nothing there. Any other answer is no proof either way.
     probeFile: async (signal: AbortSignal) => {
-      const found = await api.probeFile(binding.path, signal);
+      const at = binding.address();
+      const found = await api.probeFile(at.path, signal);
       if (found !== "absent") return found;
-      const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === renames && !leavesByOwnMove(binding.path));
+      const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === at.renames && !leavesByOwnMove(at.path));
       return holds ? "absent" : "unknown";
     },
     changed: hooks.changed,
     presence: (p) => presenceOf(hub, binding.tabId).hear(p),
-    // The file the server wrote or read is the one at the load's path, whatever tab shows it: the tree's entry takes its time and size.
-    diskStat: (mtimeNs, size) => noteSavedStat(binding.path, mtimeNs, size),
+    // The file the server wrote or read is the one at the load's address, whatever tab shows it: the tree's entry takes its time and size.
+    diskStat: (mtimeNs, size) => noteSavedStat(binding.address().path, mtimeNs, size),
     get maxEditableBytes() {
       return hub.budget;
     },
@@ -169,9 +169,9 @@ const resolutionsOut = new Map<string, number>();
 /// The pumps frozen here, until a thaw or a retirement here.
 const frozenPumps = new WeakSet<ReplicaPump>();
 
-/// Whether something holds the pump of `binding`: the barrier of a close over its tab's life, or a resolution out at its path.
+/// Whether something holds the pump of `binding`: the barrier of a close over its tab's life, or a resolution out at its address's path.
 function held(binding: PumpBinding): boolean {
-  return untrack(() => isLifetimeFrozen(binding.tabLifetimeId)) || resolutionsOut.has(binding.path);
+  return untrack(() => isLifetimeFrozen(binding.tabLifetimeId)) || resolutionsOut.has(binding.address().path);
 }
 
 /// Every bound pump follows its holds. The first hold freezes it in the call that took it, so nothing it had issued (a socket, an exchange, a probe, a timer) can apply anything after the close captured the tab or the resolution went out. When the last hold ends it thaws, attaching again under a new generation for the server's word; a pump whose binding no longer stands (a close that removed the tab, a rename that took it off the path) retires instead, since nothing it holds is to be sent from there, and the registry reads it stopped.
@@ -591,18 +591,18 @@ function project(tabId: string): void {
 configureReplicaSync({
   create(binding, hub, hooks) {
     watchOnce();
-    const renames = untrack(() => renamesFollowed(binding.tabId));
     // A grant can land inside the turn that asked for the name, so the kick it brings runs after that turn.
     let made: ReplicaPump | null = null;
     // The pump starts in the disk conflict its binding names, so its first reading already holds what the load's read said.
-    const pump = createPump(hostFor(binding, hub, renames, hooks, () => queueMicrotask(() => made?.kick())), netFor(binding), clock, binding.conflictDisk);
+    const pump = createPump(hostFor(binding, hub, hooks, () => queueMicrotask(() => made?.kick())), net, clock, binding.conflictDisk);
     made = pump;
-    served.set(pump, { binding, renames, bound: hooks.alive });
+    served.set(pump, { binding, bound: hooks.alive });
     // The registry binds the pump once this returns. One made while a hold is on is frozen as soon as it is bound; until then its host's `frozen` holds it.
     if (held(binding)) queueMicrotask(followHolds);
     return pump;
   },
   storeNow: (tabId) => untrack(() => storeCopyNowForTab(tabId).stored),
+  renames: (tabId) => untrack(() => renamesFollowed(tabId)),
   readingMoved: project,
 });
 
@@ -650,7 +650,7 @@ registerLiveSessionKind({
   },
   // A read of the path named the side the server's conflict holds now: every pump bound there takes it as its freshest word, while it holds a conflict.
   readConflictDisk(path: string, disk: ConflictDisk) {
-    for (const { binding, pump } of boundPumps()) if (binding.path === path) pump.heardConflictDisk(disk);
+    for (const { binding, pump } of boundPumps()) if (binding.address().path === path) pump.heardConflictDisk(disk);
   },
   // Nothing classic asks these of a pumped tab: each classic write, and each question of what a tab holds unsaved, reads the tab's pump first, by its binding and its reading, and stops there.
   savePaused: () => false,

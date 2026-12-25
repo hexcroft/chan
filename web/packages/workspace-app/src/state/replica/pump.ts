@@ -4,10 +4,8 @@
 ///
 /// What it never does: send while the host is frozen or the replica blocks publication, attach or push under a name the page does not hold, push before every retired number is proved spent, hold two pushes in flight across both transports, number or renumber an edit itself, read an error's message, or write T whole.
 
+import { ANSWERED, evaluateAnswer } from "./evaluate";
 import {
-  applyReset,
-  applyResume,
-  askAgainst,
   beginAttach,
   blocksPublication,
   buildPushBatch,
@@ -88,8 +86,7 @@ const DENIED_STATUSES: readonly number[] = [401, 403];
 /// Quiet sockets are replaced at once this many times in a row; the next one to go quiet hands the attach to the sync route.
 const SILENT_REDIALS = 2;
 
-/// Engine outcomes that answer an attach, and those that a live `updates` frame may end in. Any other outcome, a later engine's included, names a frame the connection cannot stand on.
-const ANSWERED: ReadonlySet<string> = new Set(["resumed", "applied", "refreshed", "withdrawn", "asked", "adopted", "push", "merged"]);
+/// Engine outcomes that a live `updates` frame may end in (those that answer an attach are `ANSWERED`). Any other outcome, a later engine's included, names a frame the connection cannot stand on.
 const STEPPED: ReadonlySet<string> = new Set(["applied", "ignored", "refreshed", "withdrawn", "asked", "resumed"]);
 
 export type ProbeResult = "present" | "absent" | "unknown";
@@ -101,10 +98,18 @@ export type Presence =
   | { readonly kind: "gone"; readonly id: number }
   | { readonly kind: "clear" };
 
+/// Where a pumped load's file is: the path its dials, file probes and disk stats name, and the renames its tab had followed when that path was given. Each dial and probe reads it as it goes out and keeps what it read.
+export interface PumpAddress {
+  readonly path: string;
+  readonly renames: number;
+}
+
 /// The hub side of one pumped load.
 export interface PumpHost {
   /// The hub's current replica.
   replica(): Replica;
+  /// The load's address now.
+  address(): PumpAddress;
   /// Installs an engine step and publishes its revision.
   apply(step: Step<string>): void;
   /// Makes every view read its pending input now.
@@ -129,7 +134,7 @@ export interface PumpHost {
   proveSpent(id: string, upTo: number): boolean;
   /// Stores a recovery copy of the current T synchronously; true once proved.
   storeNow(): boolean;
-  /// A GET of the file bound to this load, cancelled through `signal`: only a current 404 under an unchanged binding is `absent`. The pump aborts the signal at its deadline and whenever the probe's attempt ends.
+  /// A GET of the file at the load's address as the probe issues, cancelled through `signal`: only a current 404 under an unchanged binding and address is `absent`. The pump aborts the signal at its deadline and whenever the probe's attempt ends.
   probeFile(signal: AbortSignal): Promise<ProbeResult>;
   /// The reading may have changed.
   changed(): void;
@@ -167,12 +172,14 @@ export interface SyncReply {
   body: unknown;
 }
 
+/// Every attach names the file it is for: the pump hands each dial the path of the address it read as the dial went out.
 export interface PumpNet {
-  /// Opens `GET /api/doc/ws` with the caller's path, window and holder.
-  openSocket(query: AttachQuery): PumpSocket;
+  /// Opens `GET /api/doc/ws` for `path`, with the caller's window and holder.
+  openSocket(query: AttachQuery, path: string): PumpSocket;
   /// Answers every status without throwing; rejects only on a network failure or an abort.
   postSync(body: SyncBody, signal: AbortSignal): Promise<SyncReply>;
-  syncFields(): SyncFields;
+  /// The caller's half of a sync attach to `path`.
+  syncFields(path: string): SyncFields;
 }
 
 /// No `onopen`: opening proves nothing, and the first frame must be a hello.
@@ -366,11 +373,6 @@ function needsAttach(r: Replica): boolean {
 /// The id the next attach names, as `beginAttach` picks it: the head run's, else the allocator's.
 function attachIdOf(r: Replica): string {
   return headRun(r)?.client ?? r.clientId;
-}
-
-/// A resume that names no update: the server's text at the attach's position is S.
-function isEmptyResume(f: Record<string, unknown>): boolean {
-  return Array.isArray(f.updates) && f.updates.length === 0;
 }
 
 function targetVersion(r: Replica): number {
@@ -1008,9 +1010,10 @@ class Pump implements ReplicaPump {
     const gen = ++this.#generation;
     const query = beginAttach(this.#host.replica()).query;
     const conn: Conn = { via: "ws", gen, phase: "hello", query };
+    const path = this.#host.address().path;
     let socket: PumpSocket;
     try {
-      socket = this.#net.openSocket(query);
+      socket = this.#net.openSocket(query, path);
     } catch {
       this.#invalidate();
       this.#exchange("fallback", null);
@@ -1109,18 +1112,14 @@ class Pump implements ReplicaPump {
     return true;
   }
 
-  /// While the host verifies, the answer is judged against the text the file must hold before T may move: only an empty resume over an S equal to it, or a snapshot of it, passes; a snapshot of any other text asks with both texts kept; any other resume could move T unseen, so a snapshot is asked for and judged instead. A snapshot the engine took is a reset settled, and its copy is stored before the attempt goes live.
+  /// Installs the step the answer is judged to be (`evaluateAnswer`, against the text the host verifies, where it verifies one), whatever its outcome, and goes on as that outcome says. A snapshot the engine took is a reset settled, and its copy is stored before the attempt goes live.
   #answer(conn: Conn, f: Record<string, unknown>): boolean {
     const r = this.#host.replica();
     const expected = this.#host.verify();
-    let step: Step<string>;
-    if (f.type === "updates") {
-      if (expected !== null && !(isEmptyResume(f) && r.synced?.toString() === expected)) return this.#forceSnapshot(conn);
-      step = applyResume(r, f as unknown as UpdatesFrame);
-    } else if (f.type === "snapshot") {
-      const frame = f as unknown as SnapshotFrame;
-      step = expected === null || frame.doc === expected ? applyReset(r, frame) : askAgainst(r, frame, expected);
-    } else return this.#invalid(conn);
+    const answer = evaluateAnswer(r, f, expected);
+    if (answer.kind === "invalid") return this.#invalid(conn);
+    if (answer.kind === "snapshot") return this.#forceSnapshot(conn);
+    const step = answer.step;
     this.#host.apply(step);
     switch (step.outcome) {
       case "resync":
@@ -1460,7 +1459,7 @@ class Pump implements ReplicaPump {
       save?.resolve("blocked");
       return false;
     }
-    const fields = this.#net.syncFields();
+    const fields = this.#net.syncFields(this.#host.address().path);
     const flush = kind === "save";
     let built: Built | null = null;
     if (this.#slot === null && !this.#pushHeld() && (kind === "save" || this.#exchangeRefused === null)) {
