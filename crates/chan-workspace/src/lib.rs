@@ -153,13 +153,14 @@ pub use workspace::ReconcileReport;
 pub use workspace::{
     semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, CopyOutcome,
     DirEntry, EmptyRemoval, FileStat, ForgetRemoved, ForgetSubtreeOutcome, Forgot, ListedFiles,
-    PromotionMode, PromotionPlan, PromotionRefusal, PublishArm, Published, PublishedPromotion,
-    RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus, RemovalCheck,
-    RemovalContent, RemovalFailure, RemovalIssued, RemovalMode, RemovalPlan, RemovalProgress,
-    RemovalRelease, RemovalReservation, RenameOutcome, RenamePlan, ResolvedLink, RewriteCandidates,
-    RewritePlan, RewriteStep, SearchOpts, SettledPromotion, StagedPromotion, StagedRemoval,
-    TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath, WorkspaceReadiness,
-    WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
+    PromotionMode, PromotionPlan, PromotionRefusal, PromotionRetirement, PublishArm, Published,
+    PublishedPromotion, RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass,
+    RecoveryStatus, RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued, RemovalMode,
+    RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, RenameOutcome, RenamePlan,
+    ResolvedLink, RewriteCandidates, RewritePlan, RewriteStep, SearchOpts, SettledPromotion,
+    StagedPromotion, StagedRemoval, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration,
+    WorkspacePath, WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE,
+    TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,

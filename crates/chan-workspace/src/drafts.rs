@@ -1468,21 +1468,35 @@ fn copy_file_into(src: &Path, dir: &Dir, leaf: &OsStr) -> std::io::Result<()> {
 /// later open. A standalone draft is removed in place; its reader lists a
 /// directory, never a broken draft.
 pub(crate) fn remove_promoted_source(scan: &DraftScan, target_rel: &str) -> Result<()> {
-    let unfinished = |error: std::io::Error| {
-        broken(
-            &scan.inspection.name,
-            format!("saved to {target_rel} but failed to remove draft: {error}"),
-        )
-    };
     let Some(staging_root) = &scan.retire_into else {
         return source_removing(&scan.src, &scan.src)
             .and_then(|()| fs::remove_dir_all(&scan.src))
-            .map_err(unfinished);
+            .map_err(|error| unfinished(scan, target_rel, error));
     };
-    let retired = staging_entry(staging_root, &scan.inspection.name).map_err(unfinished)?;
-    fs::rename(&scan.src, &retired).map_err(unfinished)?;
+    let retired = retire_to_staging(scan, staging_root, target_rel)?;
+    remove_retired(scan, &retired);
+    Ok(())
+}
+
+/// Rename the scanned draft into a fresh entry of `staging_root` and answer
+/// the entry's path. A rename that fails leaves the draft whole where it was
+/// and is `DraftBroken`, the target at `target_rel` published.
+pub(crate) fn retire_to_staging(
+    scan: &DraftScan,
+    staging_root: &Path,
+    target_rel: &str,
+) -> Result<PathBuf> {
+    let failed = |error| unfinished(scan, target_rel, error);
+    let retired = staging_entry(staging_root, &scan.inspection.name).map_err(failed)?;
+    fs::rename(&scan.src, &retired).map_err(failed)?;
+    Ok(retired)
+}
+
+/// Remove `retired`, the scanned draft's copy in staging. A copy that cannot
+/// be removed is left, with a warning, for the sweep of a later open.
+pub(crate) fn remove_retired(scan: &DraftScan, retired: &Path) {
     if let Err(error) =
-        source_removing(&scan.src, &retired).and_then(|()| fs::remove_dir_all(&retired))
+        source_removing(&scan.src, retired).and_then(|()| fs::remove_dir_all(retired))
     {
         tracing::warn!(
             retired = %retired.display(),
@@ -1490,7 +1504,40 @@ pub(crate) fn remove_promoted_source(scan: &DraftScan, target_rel: &str) -> Resu
             "a promoted draft's retired copy stays until a later open sweeps it"
         );
     }
-    Ok(())
+}
+
+fn unfinished(scan: &DraftScan, target_rel: &str, error: std::io::Error) -> ChanError {
+    broken(
+        &scan.inspection.name,
+        format!("saved to {target_rel} but failed to remove draft: {error}"),
+    )
+}
+
+/// Whether `retired`, the scanned draft's copy in staging, holds exactly the
+/// entries of `planned`, each the entry it was: [`tree_identities`] of the
+/// copy, its directory opened from the staging directory without following a
+/// link, equals `planned`, read from the draft with the same marker left
+/// out. The rename into staging keeps every entry below the draft's
+/// directory as it was, so only an entry written, replaced, added or
+/// removed since `planned` was read tells the two apart. A copy that cannot
+/// be read whole, one that holds an entry neither a file nor a directory
+/// among them, is not.
+pub(crate) fn retired_unchanged(
+    scan: &DraftScan,
+    retired: &Path,
+    planned: &TreeIdentities,
+) -> bool {
+    let read = || -> std::io::Result<TreeIdentities> {
+        #[cfg(test)]
+        steps::reached(steps::Step::Retired)?;
+        let (Some(staging), Some(leaf)) = (retired.parent(), retired.file_name()) else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let staging = Dir::open_ambient_dir(staging, cap_std::ambient_authority())?;
+        let copy = open_real_dir(&staging, leaf)?;
+        tree_identities(&copy, scan.private_marker)
+    };
+    read().is_ok_and(|identities| identities == *planned)
 }
 
 /// The test seam's `SOURCE_REMOVING` step: `dir` is about to be removed for
@@ -1625,6 +1672,10 @@ pub(crate) mod steps {
         /// The promotion holds the target its facade resolved and has
         /// staged nothing.
         Resolved,
+        /// A workspace draft's retirement renamed it into staging and has
+        /// not read its copy there. An error is a read of the copy that
+        /// failed.
+        Retired,
         /// Every directory the promotion makes durable is synced, and what
         /// it placed has not been looked at a last time.
         Synced,

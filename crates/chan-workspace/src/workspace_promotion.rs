@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use cap_std::fs::Dir;
 
 use super::{Workspace, WorkspacePath};
+use crate::draft_store::Retirement;
 use crate::drafts::{self, DraftPromoteMode, DraftPromoteReport, PromotionTarget};
 use crate::error::{ChanError, Result};
 use crate::file_identity::{dir_at, dir_node, open_dir_at, FileId, NodeId};
@@ -268,6 +269,24 @@ impl SettledPromotion {
     pub fn mode(&self) -> PromotionMode {
         self.plan.mode
     }
+}
+
+/// What [`Workspace::retire_promoted_draft`] did with the draft of a
+/// promotion whose target is published and final.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromotionRetirement {
+    /// The draft was what the promotion read, and it is removed: its
+    /// lifetime is retired in this `Workspace`.
+    Retired(DraftPromoteReport),
+    /// The draft changed after the promotion read it, an entry written,
+    /// replaced, added or removed, and it is kept, live, as the draft
+    /// `kept_name`: at its own name, or at a new one beside it where
+    /// something took its name meanwhile. Its lifetime is not retired. The
+    /// target holds what the promotion copied.
+    KeptChanged {
+        report: DraftPromoteReport,
+        kept_name: String,
+    },
 }
 
 /// What [`Workspace::publish_promotion`] may do where the filesystem has no
@@ -552,6 +571,37 @@ impl Workspace {
         })))
     }
 
+    /// Check that the draft of `staged` is still what its plan read, for a
+    /// caller that waits between the stage and the publication: the draft's
+    /// marker still holds the plan's lifetime (`StaleDraft` otherwise), and
+    /// its entries, read now, are exactly the plan's, none added, removed,
+    /// replaced or written (`WriteConflict { current_mtime_ns: None }`
+    /// otherwise). On a lost root the answer is the root's loss, as every
+    /// call of a promotion answers it.
+    ///
+    /// A look at each entry of the draft, as the stage's own comparison is,
+    /// and like it under no lock: the draft store's serial is not taken, so
+    /// the check never waits on another draft's create or retirement. Its
+    /// answer holds only when it is given;
+    /// [`retire_promoted_draft`](Self::retire_promoted_draft) compares again,
+    /// under the serial, before it removes anything.
+    pub fn verify_promotion_source(&self, staged: &StagedPromotion) -> Result<()> {
+        self.source_unchanged(&staged.0.plan)
+            .map_err(|error| self.root_loss_or(error))
+    }
+
+    fn source_unchanged(&self, plan: &PromotionPlan) -> Result<()> {
+        drafts::ensure_lifetime(
+            self.draft_store()?.drafts_dir(),
+            plan.name(),
+            &plan.lifetime_id,
+        )?;
+        if drafts::draft_identities(&plan.scan)? != plan.identities {
+            return Err(PromotionPlan::changed());
+        }
+        Ok(())
+    }
+
     /// Open the folder that holds the plan's target, through the root
     /// handle as the plan opened it. A folder that cannot be reached as the
     /// plan reached it ([`reopen_refusal`]), or that is another folder than
@@ -799,24 +849,43 @@ impl Workspace {
     }
 
     /// Retire the draft of a settled promotion, under the draft store's
-    /// serial, held for this alone: the draft goes into the store's staging
-    /// by one rename and is removed there. The draft's marker is read once
-    /// more first: a draft that is gone or is another lifetime than the
-    /// plan's, discarded and its name reused since the publication, is
+    /// serial, held for this alone. The draft's marker is read once more
+    /// first: a draft that is gone or is another lifetime than the plan's,
+    /// discarded and its name reused since the publication, is
     /// `StaleDraft`, with the target published and whatever has the name
-    /// left as it is. A rename that fails is
-    /// `DraftBroken`, with the target published and the draft where it was;
-    /// a retired copy that cannot be removed is left for a later open's
-    /// sweep and the promotion is reported. Once the draft is retired its
-    /// lifetime is retired in this Workspace too, whether or not the caller
-    /// holds the draft's lifecycle: a try for it is stale from then on.
-    pub fn retire_promoted_draft(&self, settled: SettledPromotion) -> Result<DraftPromoteReport> {
+    /// left as it is. The draft then goes into the store's staging by one
+    /// rename, which a writer that works by the draft's path cannot follow;
+    /// a rename that fails is `DraftBroken`, with the target published and
+    /// the draft where it was.
+    ///
+    /// In staging the draft's entries are compared with the plan's. Equal,
+    /// the draft is removed there, a copy that cannot be removed left for a
+    /// later open's sweep, and the answer is
+    /// [`PromotionRetirement::Retired`]: the draft's lifetime is retired in
+    /// this Workspace too, whether or not the caller holds its lifecycle,
+    /// so a try for it is stale from then on. Changed since the plan read
+    /// it, or not readable whole, the draft is never removed: it gets a name
+    /// in the drafts directory back, its own, or where something took that
+    /// name meanwhile a new one beside it, by a move that replaces nothing,
+    /// and the answer is [`PromotionRetirement::KeptChanged`] with that
+    /// name and the lifetime left live. A draft no move places stays in the
+    /// store's staging, and the answer is `DraftBroken` naming where it is.
+    /// The target stays published whatever the answer.
+    pub fn retire_promoted_draft(&self, settled: SettledPromotion) -> Result<PromotionRetirement> {
         let SettledPromotion { plan } = settled;
-        self.draft_store()?
-            .retire_promoted(&plan.scan, &plan.lifetime_id, &plan.target)
+        let retired = self
+            .draft_store()?
+            .retire_promoted(
+                &plan.scan,
+                &plan.lifetime_id,
+                &plan.identities,
+                &plan.target,
+            )
             .map_err(|error| self.root_loss_or(error))?;
-        self.draft_operations
-            .observe_absent(plan.name(), &plan.lifetime_id);
+        if matches!(retired, Retirement::Removed) {
+            self.draft_operations
+                .observe_absent(plan.name(), &plan.lifetime_id);
+        }
         let primary_path = match plan.mode {
             PromotionMode::File => plan.target.clone(),
             PromotionMode::NewFolder | PromotionMode::MergeFolder => format!(
@@ -825,11 +894,15 @@ impl Workspace {
                 fs_ops::rel_path_text(plan.scan.primary())
             ),
         };
-        Ok(DraftPromoteReport {
+        let report = DraftPromoteReport {
             name: plan.scan.inspection().name.clone(),
             target_path: plan.target,
             primary_path,
             mode: plan.mode.reported(),
+        };
+        Ok(match retired {
+            Retirement::Removed => PromotionRetirement::Retired(report),
+            Retirement::Kept(kept_name) => PromotionRetirement::KeptChanged { report, kept_name },
         })
     }
 

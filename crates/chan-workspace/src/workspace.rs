@@ -47,8 +47,8 @@ mod promotion;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use promotion::promotion_hooks;
 pub use promotion::{
-    PromotionMode, PromotionPlan, PromotionRefusal, PublishArm, PublishedPromotion,
-    SettledPromotion, StagedPromotion,
+    PromotionMode, PromotionPlan, PromotionRefusal, PromotionRetirement, PublishArm,
+    PublishedPromotion, SettledPromotion, StagedPromotion,
 };
 
 #[path = "workspace_removal.rs"]
@@ -4207,6 +4207,10 @@ impl Workspace {
     /// fails answers the root's loss first, as a write does; with the root
     /// in place, a root path that names another directory than the handle
     /// is the write conflict.
+    ///
+    /// A draft that changed after it was copied is kept, live, rather than
+    /// retired ([`PromotionRetirement::KeptChanged`]), and the answer is
+    /// still the report of the target, which holds the copy published.
     pub fn promote_draft(
         &self,
         name: &str,
@@ -4225,7 +4229,10 @@ impl Workspace {
             }
         };
         let settled = self.settle_promotion(published)?;
-        self.retire_promoted_draft(settled)
+        match self.retire_promoted_draft(settled)? {
+            PromotionRetirement::Retired(report)
+            | PromotionRetirement::KeptChanged { report, .. } => Ok(report),
+        }
     }
 
     /// Pick the smallest unused `untitled-N` name under the drafts

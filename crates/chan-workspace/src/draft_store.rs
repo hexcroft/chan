@@ -114,7 +114,22 @@ const STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// store root, and the store's directory is not dot-hidden.
 const TRASH_LABEL: &str = "Drafts";
 
+/// How many new names a changed draft that lost its name tries
+/// ([`DraftStore::retire_promoted`]). Each is the first free one a look
+/// found, so only a writer that takes that very name in between costs one.
+const KEPT_NAME_PICKS: usize = 3;
+
 static NEXT_DRAFT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// What [`DraftStore::retire_promoted`] did with a promoted draft.
+#[derive(Debug)]
+pub(crate) enum Retirement {
+    /// The draft was what the promotion read, and it is removed.
+    Removed,
+    /// The draft changed after the promotion read it, and it is kept as
+    /// the draft of this name.
+    Kept(String),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StoreMode {
@@ -356,17 +371,24 @@ impl DraftStore {
     /// takes, finds nothing under it: on a case-insensitive filesystem
     /// `untitled` is taken by an entry spelled `Untitled`.
     fn next_untitled_name_by(&self, held: impl Fn(&str) -> bool) -> Result<String> {
+        self.first_free_name("untitled", held)
+    }
+
+    /// The first of `base`, `base-1`, `base-2` and so on that no entry of
+    /// the drafts directory has and no create in this process holds, as
+    /// [`next_untitled_name_by`](Self::next_untitled_name_by) looks.
+    fn first_free_name(&self, base: &str, held: impl Fn(&str) -> bool) -> Result<String> {
         let occupied = drafts::occupied_names(&self.drafts_dir)?;
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = |name: &str| {
             occupied.contains(std::ffi::OsStr::new(name)) || reserved.contains(name) || held(name)
         };
-        if !taken("untitled") {
-            return Ok("untitled".to_string());
+        if !taken(base) {
+            return Ok(base.to_string());
         }
         let mut i: u32 = 1;
         loop {
-            let candidate = format!("untitled-{i}");
+            let candidate = format!("{base}-{i}");
             if !taken(&candidate) {
                 return Ok(candidate);
             }
@@ -904,22 +926,107 @@ impl DraftStore {
     }
 
     /// Retire the draft a promotion scanned ([`Self::scan_for_promotion`])
-    /// and published at `target_rel`, under this store's serial: into
-    /// staging by one rename, then removed there. The draft's name must
-    /// still hold the lifetime `lifetime_id`, the one the promotion planned
-    /// with: the serial was free since the scan, and a draft discarded
-    /// meanwhile leaves its name to another, which is not this promotion's
-    /// to remove. Anything else at the name is left untouched and answered
-    /// `StaleDraft`.
+    /// and published at `target_rel`, under this store's serial. The
+    /// draft's name must still hold the lifetime `lifetime_id`, the one the
+    /// promotion planned with: the serial was free since the scan, and a
+    /// draft discarded meanwhile leaves its name to another, which is not
+    /// this promotion's to remove. Anything else at the name is left
+    /// untouched and answered `StaleDraft`.
+    ///
+    /// The draft then goes into staging by one rename, which takes it out
+    /// of reach of every writer that works by its path; a rename that fails
+    /// is `DraftBroken` with the draft where it was. There its entries must
+    /// be exactly `planned`, the identities the scan read, each unchanged
+    /// ([`drafts::retired_unchanged`]), and it is removed:
+    /// [`Retirement::Removed`]. Otherwise nothing of it is removed: it is
+    /// kept ([`Retirement::Kept`]) at its name, or where something took the
+    /// name meanwhile, an empty folder included, at the first free
+    /// `<name>-kept`, `<name>-kept-1` and so on, each by
+    /// `no_replace::move_to_visible`, which refuses a name something has
+    /// (without the native call, by the look and rename that module
+    /// describes). A draft no move places stays in staging, and the answer
+    /// is `DraftBroken` naming where it is.
     pub(crate) fn retire_promoted(
         &self,
         scan: &drafts::DraftScan,
         lifetime_id: &str,
+        planned: &drafts::TreeIdentities,
         target_rel: &str,
-    ) -> Result<()> {
+    ) -> Result<Retirement> {
         let _serial = self.serial();
-        drafts::ensure_lifetime(&self.drafts_dir, &scan.inspection().name, lifetime_id)?;
-        drafts::remove_promoted_source(scan, target_rel)
+        let name = &scan.inspection().name;
+        drafts::ensure_lifetime(&self.drafts_dir, name, lifetime_id)?;
+        let retired = drafts::retire_to_staging(scan, &self.staging_dir, target_rel)?;
+        if drafts::retired_unchanged(scan, &retired, planned) {
+            drafts::remove_retired(scan, &retired);
+            return Ok(Retirement::Removed);
+        }
+        match self.move_back(name, &retired) {
+            Ok(kept) => {
+                tracing::warn!(
+                    draft = %name,
+                    %kept,
+                    "a promoted draft changed after the promotion read it and is kept"
+                );
+                Ok(Retirement::Kept(kept))
+            }
+            Err(error) => Err(ChanError::DraftBroken {
+                name: name.clone(),
+                message: format!(
+                    "saved to {target_rel}, but the draft changed before its retirement and \
+                     stays at {}: {error}",
+                    retired.display()
+                ),
+            }),
+        }
+    }
+
+    /// Give `retired`, the staging entry of the draft `name`, a name in
+    /// `Drafts/` again ([`Self::retire_promoted`]) and answer that name.
+    /// The error is the last move's.
+    fn move_back(&self, name: &str, retired: &Path) -> Result<String> {
+        let root = self.open_root()?;
+        let leaf = retired.file_name().ok_or(ChanError::PathEmpty)?;
+        let from = Path::new(STAGING_DIR_NAME).join(leaf);
+        let place = |to: &str| {
+            crate::no_replace::move_to_visible(
+                &root,
+                &from,
+                &root,
+                &Path::new(DRAFTS_DIR_NAME).join(to),
+            )
+        };
+        let mut refused = match place(name) {
+            Ok(()) => return Ok(self.synced_back(name.to_string())),
+            Err(error) => error,
+        };
+        for _ in 0..KEPT_NAME_PICKS {
+            let kept = self.first_free_name(&format!("{name}-kept"), |candidate| {
+                self.name_held(candidate)
+            })?;
+            match place(&kept) {
+                Ok(()) => return Ok(self.synced_back(kept)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => refused = error,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(refused.into())
+    }
+
+    /// Sync `Drafts`, which now holds the kept draft's name, and staging,
+    /// which held it, so that on Unix the name survives a crash. A sync that
+    /// fails is a warning: the draft has its name either way.
+    fn synced_back(&self, kept: String) -> String {
+        for dir in [&self.drafts_dir, &self.staging_dir] {
+            if let Err(error) = fs_ops::sync_dir(dir) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "the move that kept a changed draft is not synced"
+                );
+            }
+        }
+        kept
     }
 
     /// List trash entries, newest first, after a lazy sweep.

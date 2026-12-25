@@ -168,7 +168,15 @@ fn needs_shared(publication: Publication) -> StagedPromotion {
 #[cfg(unix)]
 fn finish(f: &Fixture, published: PublishedPromotion) -> drafts::DraftPromoteReport {
     let settled = f.ws().settle_promotion(published).unwrap();
-    f.ws().retire_promoted_draft(settled).unwrap()
+    retired(f.ws().retire_promoted_draft(settled).unwrap())
+}
+
+/// The report of a retirement that removed its draft.
+fn retired(retirement: PromotionRetirement) -> drafts::DraftPromoteReport {
+    match retirement {
+        PromotionRetirement::Retired(report) => report,
+        kept => panic!("the retirement kept its draft: {kept:?}"),
+    }
 }
 
 /// Whether the tests run as root, which no permission bit stops.
@@ -368,6 +376,7 @@ fn every_promotion_type_can_be_sent_to_and_shared_with_another_thread() {
     sendable::<SettledPromotion>();
     sendable::<PublishArm>();
     sendable::<PromotionRefusal>();
+    sendable::<PromotionRetirement>();
 }
 
 // ---- the calls in order
@@ -407,7 +416,7 @@ fn the_calls_in_order_publish_each_mode_and_retire_the_draft() {
         let settled = f.ws().settle_promotion(published).unwrap();
         assert_eq!((settled.target_path(), settled.mode()), (target, mode));
         assert_eq!(settled.plan().name(), "untitled");
-        let report = f.ws().retire_promoted_draft(settled).unwrap();
+        let report = retired(f.ws().retire_promoted_draft(settled).unwrap());
 
         let primary = match mode {
             PromotionMode::File => "notes/report.md",
@@ -590,7 +599,7 @@ fn the_draft_stores_serial_is_held_while_a_promoted_draft_is_retired() {
         "a discard ran while a retirement held the store: {meanwhile:?}"
     );
     assert!(matches!(after, Ok(Ok(()))), "{after:?}");
-    assert_eq!(report.unwrap().target_path, "notes/report.md");
+    assert_eq!(retired(report.unwrap()).target_path, "notes/report.md");
     assert!(!f.draft().exists());
     assert!(!f.ws().drafts_dir().join("other").exists());
 }
@@ -849,6 +858,163 @@ fn a_discarded_stage_is_removed_and_its_draft_stays() {
         assert_eq!(below(&f.abs("notes")), BTreeMap::new());
         assert!(f.draft().join("draft.md").is_file());
     }
+}
+
+// ---- the source check
+
+/// A change another writer makes to the draft `untitled` behind a
+/// promotion's back, its lifetime kept: the case's name, whether the draft
+/// holds [`COMPANIONS`] or one file, and the change.
+type SourceChange = (&'static str, bool, fn(&Path));
+
+const SOURCE_CHANGES: [SourceChange; 5] = [
+    ("replaced", true, replace_primary),
+    ("replaced, one file", false, replace_primary),
+    ("rewritten in place", true, rewrite_primary_in_place),
+    ("given a companion", true, add_companion),
+    ("lost an entry", true, remove_companion),
+];
+
+/// The same bytes in another file.
+fn replace_primary(draft: &Path) {
+    std::fs::write(draft.join("fresh"), "mine").unwrap();
+    std::fs::rename(draft.join("fresh"), draft.join("draft.md")).unwrap();
+}
+
+/// Other bytes of the same length in the same file.
+fn rewrite_primary_in_place(draft: &Path) {
+    use std::io::Write as _;
+    let path = draft.join("draft.md");
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    (&file).write_all(b"MINE").unwrap();
+    // A clock coarser than the time between the two writes would leave the
+    // modification time as it was.
+    file.set_modified(written + Duration::from_secs(1)).unwrap();
+}
+
+fn add_companion(draft: &Path) {
+    std::fs::write(draft.join("late.png"), [9]).unwrap();
+}
+
+fn remove_companion(draft: &Path) {
+    std::fs::remove_file(draft.join("sub/deep.txt")).unwrap();
+}
+
+/// The draft is changed after its stage: the check finds the change and
+/// leaves the draft as the other writer left it, and the stage to its
+/// owner.
+#[test]
+fn a_source_check_refuses_a_draft_replaced_rewritten_given_or_losing_an_entry_since_its_plan() {
+    for (case, companions, change) in SOURCE_CHANGES {
+        let f = Fixture::new();
+        let id = if companions {
+            f.note_with_companions()
+        } else {
+            f.note()
+        };
+        let staged = f.staged(&id, "notes/report.md");
+        change(&f.draft());
+        let changed = below(&f.draft());
+
+        let checked = f.ws().verify_promotion_source(&staged);
+
+        assert!(
+            matches!(&checked, Err(error) if is_drift(error)),
+            "{case}: {checked:?}"
+        );
+        assert_eq!(below(&f.draft()), changed, "{case}");
+        assert_eq!(stages(&f.abs("notes")).len(), 1, "{case}");
+    }
+}
+
+/// The draft's marker holds another lifetime after the stage, and then the
+/// draft is gone: the check answers each as the stale lifetime.
+#[test]
+fn a_source_check_refuses_another_lifetime_and_a_draft_that_is_gone_as_stale() {
+    let f = Fixture::new();
+    let id = f.note_with_companions();
+    let staged = f.staged(&id, "notes/report.md");
+
+    write_marker(&f.draft(), &other_id());
+    let another = f.ws().verify_promotion_source(&staged);
+    std::fs::remove_dir_all(f.draft()).unwrap();
+    let gone = f.ws().verify_promotion_source(&staged);
+
+    assert!(
+        matches!(&another, Err(error) if stale(error)),
+        "{another:?}"
+    );
+    assert!(matches!(&gone, Err(error) if stale(error)), "{gone:?}");
+}
+
+/// An unchanged draft passes the check as often as it is asked, and its
+/// stage then publishes and retires it.
+#[test]
+fn a_source_check_passes_an_unchanged_draft_whose_stage_then_publishes() {
+    for companions in [false, true] {
+        let f = Fixture::new();
+        let id = if companions {
+            f.note_with_companions()
+        } else {
+            f.note()
+        };
+        let staged = f.staged(&id, "notes/report.md");
+
+        let first = f.ws().verify_promotion_source(&staged);
+        let second = f.ws().verify_promotion_source(&staged);
+
+        assert!(
+            matches!((&first, &second), (Ok(()), Ok(()))),
+            "{first:?} {second:?}"
+        );
+        let published = f
+            .ws()
+            .publish_promotion(staged, PublishArm::NativeOnly)
+            .unwrap();
+        let settled = f.ws().settle_promotion(published).unwrap();
+        let report = retired(f.ws().retire_promoted_draft(settled).unwrap());
+        assert_eq!(report, report_of(companions));
+        assert_eq!(below(&f.abs("notes")), published_notes(companions));
+        assert!(!f.draft().exists());
+    }
+}
+
+/// The report a promotion of the draft `untitled` to `notes/report.md`
+/// answers, for a draft with companions or of one file.
+fn report_of(companions: bool) -> drafts::DraftPromoteReport {
+    let (target, primary, mode) = if companions {
+        (
+            "notes/report",
+            "notes/report/draft.md",
+            drafts::DraftPromoteMode::DirectoryCreated,
+        )
+    } else {
+        (
+            "notes/report.md",
+            "notes/report.md",
+            drafts::DraftPromoteMode::File,
+        )
+    };
+    drafts::DraftPromoteReport {
+        name: "untitled".into(),
+        target_path: target.into(),
+        primary_path: primary.into(),
+        mode,
+    }
+}
+
+/// What `notes/` holds once the draft `untitled`, with companions or of one
+/// file, is published from `notes/report.md`.
+fn published_notes(companions: bool) -> BTreeMap<String, Vec<u8>> {
+    if !companions {
+        return BTreeMap::from([("report.md".to_string(), b"mine".to_vec())]);
+    }
+    companions_published()
+        .into_iter()
+        .map(|(rel, bytes)| (format!("report/{rel}"), bytes))
+        .chain([("report".to_string(), b"/".to_vec())])
+        .collect()
 }
 
 // ---- the publication's looks
@@ -1542,6 +1708,209 @@ fn a_retirement_leaves_a_draft_of_another_lifetime_that_took_the_name_and_answer
         below(&f.abs("notes")),
         BTreeMap::from([("report.md".to_string(), b"mine".to_vec())])
     );
+}
+
+/// The draft `untitled`, with companions or of one file, promoted to
+/// `notes/report.md` up to its retirement. Answers its lifetime ID.
+fn settled_promotion(f: &Fixture, companions: bool) -> (String, SettledPromotion) {
+    let id = if companions {
+        f.note_with_companions()
+    } else {
+        f.note()
+    };
+    let staged = f.staged(&id, "notes/report.md");
+    let published = f
+        .ws()
+        .publish_promotion(staged, PublishArm::NativeOnly)
+        .unwrap();
+    (id, f.ws().settle_promotion(published).unwrap())
+}
+
+/// The names in the draft store's staging directory, sorted; none when it
+/// is absent.
+fn staging_entries(f: &Fixture) -> Vec<String> {
+    let staging = f.ws().drafts_dir().with_file_name("drafts-staging");
+    let mut names: Vec<String> = match std::fs::read_dir(&staging) {
+        Ok(read) => read
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read {}: {error}", staging.display()),
+    };
+    names.sort();
+    names
+}
+
+/// The draft `name` is live for the lifetime `id`: its marker holds `id`,
+/// the draft list shows it, it inspects, and it pins.
+fn assert_live(f: &Fixture, name: &str, id: &str, case: &str) {
+    assert_eq!(f.ws().draft_id(name).unwrap(), id, "{case}");
+    let listed = f.ws().list_drafts().unwrap();
+    assert!(
+        listed.iter().any(|draft| draft.name == name),
+        "{case}: {listed:?}"
+    );
+    let inspected = f.ws().inspect_draft(name);
+    assert!(inspected.is_ok(), "{case}: {inspected:?}");
+    let pinned = f.workspace.pin_draft(name, id);
+    assert!(pinned.is_ok(), "{case}: {:?}", pinned.err());
+}
+
+/// The draft is changed between its promotion's settle and its retirement,
+/// its lifetime kept. The retirement keeps it at its name as the other
+/// writer left it, live for its lifetime, answers the target it published,
+/// and leaves nothing in the store's staging.
+#[test]
+fn a_draft_changed_after_its_settle_is_kept_at_its_name_with_the_target_published() {
+    for (case, companions, change) in SOURCE_CHANGES {
+        let f = Fixture::new();
+        let (id, settled) = settled_promotion(&f, companions);
+        change(&f.draft());
+        let changed = below(&f.draft());
+
+        let retirement = f.ws().retire_promoted_draft(settled);
+
+        let kept = PromotionRetirement::KeptChanged {
+            report: report_of(companions),
+            kept_name: "untitled".into(),
+        };
+        assert!(
+            matches!(&retirement, Ok(answer) if *answer == kept),
+            "{case}: {retirement:?}"
+        );
+        assert_eq!(below(&f.draft()), changed, "{case}");
+        assert_live(&f, "untitled", &id, case);
+        assert_eq!(
+            below(&f.abs("notes")),
+            published_notes(companions),
+            "{case}"
+        );
+        assert_eq!(staging_entries(&f), Vec::<String>::new(), "{case}");
+    }
+}
+
+/// A link is added to the draft after its promotion's settle, so its copy
+/// in staging cannot be read whole: the retirement keeps it at its name.
+#[cfg(unix)]
+#[test]
+fn a_draft_given_a_link_after_its_settle_is_kept_at_its_name() {
+    let f = Fixture::new();
+    let (_, settled) = settled_promotion(&f, true);
+    std::os::unix::fs::symlink("draft.md", f.draft().join("link.md")).unwrap();
+    let changed = below(&f.draft());
+
+    let retirement = f.ws().retire_promoted_draft(settled);
+
+    assert!(
+        matches!(
+            &retirement,
+            Ok(PromotionRetirement::KeptChanged { kept_name, .. }) if kept_name == "untitled"
+        ),
+        "{retirement:?}"
+    );
+    assert_eq!(below(&f.draft()), changed);
+    assert!(f.draft().join("link.md").is_symlink());
+    assert_eq!(staging_entries(&f), Vec::<String>::new());
+}
+
+/// An empty folder takes the draft's name while the changed draft is in
+/// the store's staging. The folder is not replaced: the draft is kept beside
+/// it under a new name, whole and live for its lifetime.
+#[test]
+fn a_changed_draft_whose_name_was_taken_meanwhile_is_kept_under_a_new_name() {
+    let f = Fixture::new();
+    let (id, settled) = settled_promotion(&f, true);
+    add_companion(&f.draft());
+    let changed = below(&f.draft());
+    let draft = f.draft();
+    drafts::steps::at(drafts::steps::Step::Retired, move || {
+        std::fs::create_dir(draft)
+    });
+
+    let retirement = f.ws().retire_promoted_draft(settled);
+
+    assert!(
+        matches!(
+            &retirement,
+            Ok(PromotionRetirement::KeptChanged { kept_name, .. }) if kept_name == "untitled-kept"
+        ),
+        "{retirement:?}"
+    );
+    assert!(f.draft().is_dir());
+    assert_eq!(below(&f.draft()), BTreeMap::new());
+    assert_eq!(below(&f.ws().drafts_dir().join("untitled-kept")), changed);
+    assert_live(&f, "untitled-kept", &id, "a taken name");
+    assert_eq!(staging_entries(&f), Vec::<String>::new());
+    assert_eq!(below(&f.abs("notes")), published_notes(true));
+}
+
+/// The drafts folder refuses every entry while the changed draft is in the
+/// store's staging: the draft stays whole there, and the answer names it
+/// there, with the target published.
+#[cfg(unix)]
+#[test]
+fn a_changed_draft_no_move_can_place_stays_in_staging_and_the_answer_names_it() {
+    if is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    let (_, settled) = settled_promotion(&f, true);
+    add_companion(&f.draft());
+    let changed = below(&f.draft());
+    let drafts_dir = f.ws().drafts_dir().to_path_buf();
+    drafts::steps::at(drafts::steps::Step::Retired, move || {
+        set_mode(&drafts_dir, 0o555);
+        Ok(())
+    });
+
+    let retirement = f.ws().retire_promoted_draft(settled);
+
+    set_mode(f.ws().drafts_dir(), 0o755);
+    let staged = staging_entries(&f);
+    assert_eq!(staged.len(), 1, "{staged:?}: {retirement:?}");
+    let at = f
+        .ws()
+        .drafts_dir()
+        .with_file_name("drafts-staging")
+        .join(&staged[0]);
+    let named = format!(
+        "saved to notes/report, but the draft changed before its retirement and stays at {}: ",
+        at.display()
+    );
+    assert!(
+        matches!(
+            &retirement,
+            Err(ChanError::DraftBroken { name, message })
+                if name == "untitled" && message.starts_with(&named)
+        ),
+        "{retirement:?}"
+    );
+    assert_eq!(below(&at), changed);
+    assert!(!f.draft().exists());
+    assert_eq!(below(&f.abs("notes")), published_notes(true));
+}
+
+/// The one-call promotion answers the report of the target it published
+/// and keeps, live, a draft another writer changed after the settle.
+#[test]
+fn the_one_call_promotion_reports_its_target_and_keeps_a_draft_changed_after_its_settle() {
+    let f = Fixture::new();
+    let id = f.note_with_companions();
+    let draft = f.draft();
+    let _change = promotion_hooks::at(&f.draft(), Step::Settled, move || add_companion(&draft));
+
+    let report = f.ws().promote_draft("untitled", "notes/report.md");
+
+    assert!(
+        matches!(&report, Ok(report) if *report == report_of(true)),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read(f.draft().join("late.png")).ok(),
+        Some(vec![9])
+    );
+    assert_live(&f, "untitled", &id, "one call");
+    assert_eq!(below(&f.abs("notes")), published_notes(true));
 }
 
 // ---- a process that dies at a step
