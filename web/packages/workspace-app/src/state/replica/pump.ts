@@ -294,6 +294,8 @@ export interface ReplicaPump {
   whenSettled(deadlineAt: number, signal: AbortSignal): Promise<SettleResult>;
   /// The page's own move says this load's file may have moved: "provisional" for a durable item of its answer, "none" where the answer says nothing either way. A follow already running takes the stronger word and nothing else. Otherwise a follow starts at the old path, attach-only; a replica that names no epoch has no history to follow, and stops instead where the word is provisional, its text kept. A halted pump takes no word.
   moveHint(evidence: "provisional" | "none"): void;
+  /// Whether a follow of this load took a confirmed redirect under `intent` and ended where an answer proved the document, at a destination or back at the path it started from with no rekey: a word of a move under that intent is of one this load has already followed, and the load stands where that follow left it.
+  followed(intent: string): boolean;
   /// The page heard that this load's file may be gone (the watcher's removal, a read of it that found none, the end of the page's own move that left the tab where it was): the load checks, as for a `removed`. A follow, a check already running and a halted pump take no such word, except that a check waiting for the page's own move to end runs now.
   absenceHint(): void;
   /// A move this page asked for captured this load as it was sent and takes its address away (`PumpHost.leaving`): nothing the load heard before it proves the file gone after it, since the move's own rename leaves no file at the path. A check under way ends its cycle there, its attempt, GET, deadline and retry included, and waits with the word of a move it held for that move's end (`absenceHint`). A follow, and a load with no check, go on as they were.
@@ -590,6 +592,8 @@ class Pump implements ReplicaPump {
   #heardTarget: string | null = null;
   /// The pump stopped because a move could not be verified.
   #unverified = false;
+  /// The intents of the confirmed redirects each follow of this load took, once that follow ended where an answer proved the document (`#accept`).
+  readonly #followed = new Set<string>();
   /// The absence check this load is in. While it runs every dial is attach-only at the address, and nothing is pushed or flushed.
   #check: Check | null = null;
   /// How many moves of the page's own have captured this load (`ownMoveOut`): part of every check's bound.
@@ -740,6 +744,10 @@ class Pump implements ReplicaPump {
       this.#invalidate();
       this.#checkCycle();
     });
+  }
+
+  followed(intent: string): boolean {
+    return this.#followed.has(intent);
   }
 
   following(): FollowReading | null {
@@ -1431,6 +1439,8 @@ class Pump implements ReplicaPump {
       }
     }
     this.#endFollow(conn);
+    // Every intent the follow took is followed now, a return to the old path's too, which rekeys nothing: a later word of one of them is stale (`followed`).
+    for (const intent of follow.hops) this.#followed.add(intent);
     this.#host.apply(attach);
     this.#host.apply(noted);
     const handled = this.#install(conn, f, step, expected, !moves);

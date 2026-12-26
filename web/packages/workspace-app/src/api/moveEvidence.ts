@@ -15,13 +15,14 @@ import { isCanonicalPath, isIntentId } from "../state/replica/wire";
 import { ApiError, isUncertainOutcome } from "./errors";
 
 /// What a move's answer says of one source its request named, read against that request:
-/// - `durable`: the item moved to `to` under an intent the server recorded, which a live document can be followed by;
+/// - `durable`: the item moved to `to` under the intent `intent` the server recorded, which a live document can be followed by;
 /// - `legacy`: the item moved to `to` with no intent recorded (`intent_id: null`), as every move did before intents;
 /// - `older`: a server that names no items mapped the source to `to`;
 /// - `unmoved`: nothing moved for the source: a no-op, a skip, or a refusal answered before any rename;
 /// - `unknown`: the answer says nothing the page can stand on, and the item may or may not have moved.
 export type SourceEvidence =
-  | { readonly kind: "durable" | "legacy" | "older"; readonly to: string }
+  | { readonly kind: "durable"; readonly to: string; readonly intent: string }
+  | { readonly kind: "legacy" | "older"; readonly to: string }
   | { readonly kind: "unmoved" | "unknown" };
 
 const UNMOVED: SourceEvidence = { kind: "unmoved" };
@@ -43,7 +44,7 @@ export function readMoveAnswer(from: string, to: string, answer: unknown): Sourc
   const item = items[0];
   if (item === undefined) return UNMOVED;
   if (item.from !== from || item.to !== to) return UNKNOWN;
-  return { kind: item.intent === null ? "legacy" : "durable", to };
+  return movedTo(to, item.intent);
 }
 
 /// A failed `/api/move`. The server answers 409 and 503 before it renames anything, so either one, read whole or by its status alone, moved nothing. Any other failure, a lost or late answer included, may have come after the rename.
@@ -75,8 +76,13 @@ export function readTransferAnswer(sources: readonly string[], destDir: string, 
   }
   if (skipped.some((source) => !sources.includes(source) || items.some((item) => item.from === source))) return read;
   for (const source of skipped) read.set(source, UNMOVED);
-  for (const item of items) read.set(item.from, { kind: item.intent === null ? "legacy" : "durable", to: item.to });
+  for (const item of items) read.set(item.from, movedTo(item.to, item.intent));
   return read;
+}
+
+/// An item that moved to `to`, under `intent` or with none recorded.
+function movedTo(to: string, intent: string | null): SourceEvidence {
+  return intent === null ? { kind: "legacy", to } : { kind: "durable", to, intent };
 }
 
 /// The `items` of an answer, each entry well formed, with no destination and no recorded intent named twice; null for any other value.

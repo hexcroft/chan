@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Every word the page hears that a pumped tab's file may be gone reaches the pump's one absence check, through the real tab, registry and sync modules in a page with Web Locks: the watcher's removal, a reload whose read finds no file, and the end of this page's own move that leaves the tab where it was. None of them marks the tab missing itself or reads the file as a classic tab's check does; the check asks the files route for the address, then the document route, and only the refusal of the fresh attach a current 404 entitles marks the tab missing. While the page's own move takes the path away the check asks nothing. A pump that follows the file, or has stopped, takes no such word at a move's end. Save here waits on an unresolved check, whatever the page has marked, and opens on the check's own proof. A Reload whose read finds no file under a pump a move stopped marks nothing, and Save here creates nothing there. After the pump followed the file to a new path, a later check asks about the new path.
+// Every word the page hears that a pumped tab's file may be gone reaches the pump's one absence check, through the real tab, registry and sync modules in a page with Web Locks: the watcher's removal, a reload whose read finds no file, and the end of this page's own move that leaves the tab where it was. None of them marks the tab missing itself or reads the file as a classic tab's check does; the check asks the files route for the address, then the document route, and only the refusal of the fresh attach a current 404 entitles marks the tab missing. While the page's own move takes the path away the check asks nothing. A pump that follows the file, or has stopped, takes no such word at a move's end. Save here waits on an unresolved check, whatever the page has marked, and opens on the check's own proof. A Reload whose read finds no file under a pump a move stopped marks nothing, and Save here creates nothing there. After the pump followed the file to a new path, a later check asks about the new path. A late answer of the page's own move whose intent the pump already followed, away and back, starts no lookup and asks nothing, while a newer move is still followed.
 
 import { vi } from "vitest";
 
@@ -29,7 +29,7 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { ATTACH_RETRY_MIN_MS } from "./replica/pump";
 import { pumpFor, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
-import type { SourceEvidence } from "../api/moveEvidence";
+import { readMoveAnswer, type SourceEvidence } from "../api/moveEvidence";
 import {
   answerOwnMove,
   clearRecentlyClosedTabsForTest,
@@ -456,7 +456,7 @@ describe("a move of this page's own sent while the pump's check is under way", (
     await route.answer(hello(), errorFrame("attach-failed"));
     const refused = { said: said(), gets: gets.length, attempts: route.attempts() };
     const to = source === A ? dest : `${dest}/a.md`;
-    endMove(move, source, { kind: "durable", to: dest });
+    endMove(move, source, { kind: "durable", to: dest, intent: "7a".repeat(16) });
     await settle();
     const lookup = { at: route.at(), following: pumpFor(TAB)?.following()?.phase ?? null, said: said() };
     await route.answer(hello(), moved(A, to, true));
@@ -641,5 +641,68 @@ describe("a check that a move of this page's own put off, on a tab whose next lo
     await refuseFresh();
 
     expect(said()).toEqual(MISSING);
+  });
+});
+
+describe("the late answer of a move of this page's own that the pump already followed away and back", () => {
+  /// The intent of the move that brought the document back.
+  const BACK = "bc".repeat(16);
+  const SETTLED = { checking: false, unchecked: false, missing: false, stop: null, pageMissing: null };
+
+  /// The answer of a move of `A` to `to` naming one item that moved under `intent`.
+  function durable(to: string, intent: string): SourceEvidence {
+    return readMoveAnswer(A, to, { items: [{ from: { root: "workspace", path: A }, to: { root: "workspace", path: to }, intent_id: intent }] });
+  }
+
+  /// A move of `A` is sent; while it is out the pump hears it live and follows it to `B`, a move under another intent takes the document back to `A`, and the probe of `A` resumes there with no rekey.
+  async function wentAndCameBack(): Promise<OwnMove> {
+    await pumped();
+    const move = sendMove([A]);
+    lastDocSocket().deliver(moved(A, B, false));
+    await settle();
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    lastDocSocket().deliver(hello(), moved(A, B, true));
+    await settle();
+    lastDocSocket().deliver(hello(), { ...moved(B, A, true), intent_id: BACK });
+    await settle();
+    lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle();
+    return move;
+  }
+
+  test("naming the intent the follow took: no lookup is dialed and nothing is asked at the move's end, the tab stays settled at A, and a Save goes out with its flush", async () => {
+    const move = await wentAndCameBack();
+    const back = { at: lastDocSocket().param("path"), sockets: docSockets.length, following: pumpFor(TAB)?.following() ?? null, path: readTab(TAB)!.path, said: said() };
+    const posts = vi.spyOn(api, "docSync").mockImplementation(() => new Promise(() => {}));
+
+    endMove(move, A, durable(B, "7a".repeat(16)));
+    await settle();
+    await vi.advanceTimersByTimeAsync(60_000);
+    const answered = { sockets: docSockets.length, following: pumpFor(TAB)?.following() ?? null, gets: gets.length, path: readTab(TAB)!.path, said: said() };
+    void pumpFor(TAB)!.save();
+    await settle();
+
+    expect({ back, answered, posts: posts.mock.calls.map(([body]) => { const { path, flush } = body as { path?: unknown; flush?: unknown }; return { path, flush }; }) }).toEqual({
+      back: { at: A, sockets: 4, following: null, path: A, said: SETTLED },
+      answered: { sockets: 4, following: null, gets: 0, path: A, said: SETTLED },
+      posts: [{ path: A, flush: true }],
+    });
+  });
+
+  // Green at both: a move sent after the return names an intent no follow took, so its answer is looked up at the path the tab is at.
+  test("a newer move of the page's own, answered after it, is still followed: its durable answer looks the document up at A", async () => {
+    const first = await wentAndCameBack();
+    endMove(first, A, durable(B, "7a".repeat(16)));
+    await settle();
+
+    const second = sendMove([A]);
+    endMove(second, A, durable(A2, "c3".repeat(16)));
+    await settle();
+
+    expect({ following: pumpFor(TAB)?.following() ?? null, at: lastDocSocket().param("path"), path: readTab(TAB)!.path }).toEqual({
+      following: { phase: "old-path", target: A, evidence: "provisional" },
+      at: A,
+      path: A,
+    });
   });
 });

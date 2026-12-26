@@ -13559,7 +13559,7 @@ interface OwnMoveEntry {
   hub: Mirror | undefined;
   /// The request has ended without mapping the tab.
   ended: boolean;
-  /// The answer said nothing moved for the tab's source (a no-op, a skip, or a refusal before any rename): its release asks nothing of the tab's file but what was put off while the move was out.
+  /// The answer leaves the tab's file where the tab is: nothing moved for the tab's source (a no-op, a skip, or a refusal before any rename), or the tab's pump has already followed the move the answer names and stands where that follow proved the document (`ReplicaPump.followed`). Its release asks nothing of the tab's file but what was put off while the move was out.
   unmoved: boolean;
 }
 
@@ -13589,7 +13589,7 @@ export function issueOwnMove(sources: readonly string[]): OwnMove {
   return move;
 }
 
-/// The answer of `move` says `evidence` of its source `from`, and each tab the move captured at or under `from` that still stands as captured (`entryTab`) acts on it; no other tab does, one at `from` or at the destination now included. A tab no pump holds takes the mapping of an item that moved, whatever the server recorded of it (`mapEntry`). A pumped tab takes a mapping only where the item moved with no intent recorded (`legacy`), the one case its pump has nothing to follow; otherwise the answer is only a word for its pump to look up at the path it dialed (`moveHint`), provisional for an item with an intent and none where the answer cannot say, since an answer never proves where a document's history went. A tab left at its path is released at the move's end: one the answer said nothing moved for asks nothing then but what it put off (`releaseEntries`). A pump stopped because a move could not be verified takes nothing from any answer.
+/// The answer of `move` says `evidence` of its source `from`, and each tab the move captured at or under `from` that still stands as captured (`entryTab`) acts on it; no other tab does, one at `from` or at the destination now included. A tab no pump holds takes the mapping of an item that moved, whatever the server recorded of it (`mapEntry`). A pumped tab takes a mapping only where the item moved with no intent recorded (`legacy`), the one case its pump has nothing to follow; otherwise the answer is only a word for its pump to look up at the path it dialed (`moveHint`), provisional for an item with an intent and none where the answer cannot say, since an answer never proves where a document's history went. An item whose intent the pump's follow already took is no word at all: that follow ended where an answer proved the document, back at the tab's path where the tab still stands as captured, and a lookup now would follow the move a second time. A tab left at its path is released at the move's end: one the answer said nothing moved for, or whose pump followed the move already, asks nothing then but what it put off (`releaseEntries`). A pump stopped because a move could not be verified takes nothing from any answer.
 export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvidence): void {
   for (const e of [...move.entries]) {
     if (e.source !== from) continue;
@@ -13607,6 +13607,7 @@ export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvide
       case "durable":
       case "older":
         if (!pumped) mapEntry(move, e, mappedPath(e.path, from, evidence.to));
+        else if (evidence.kind === "durable" && pumpFor(t.id)?.followed(evidence.intent) === true) e.unmoved = true;
         else hintEntry(e, t, evidence.kind === "durable" ? "provisional" : "none");
         break;
       case "unknown":
