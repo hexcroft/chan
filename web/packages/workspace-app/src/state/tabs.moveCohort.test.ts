@@ -620,6 +620,8 @@ describe("the watcher's check of whether a tab's file is there, heard once a lat
   }
 
   const unchecked = () => holdsUncheckedFileText(readTab("a")!);
+  /// The names the page looked up elsewhere in the workspace for a tab whose file it found gone.
+  const searched = () => vi.mocked(api.search).mock.calls.map(([name]) => name);
 
   test("a tab holding unsaved text, its file said to be back while the read was out: the read's 404 marks nothing, and nothing is asked again", async () => {
     placeTyped();
@@ -715,6 +717,148 @@ describe("the watcher's check of whether a tab's file is there, heard once a lat
       during: true,
       shown: { path: B, text: "typed\n", loading: false, missing: false },
       checked: [A, B],
+      unchecked: false,
+    });
+  });
+
+  test("a tab with no unsaved text, its file said to be back while the watcher's reload of it read: the reload's 404 marks nothing and looks nothing up, and nothing is asked again", async () => {
+    place("a", A);
+    await removedHeard(A);
+    expect(asked(), "fixture: the watcher's check reloads the tab").toEqual([A]);
+    cancelMissingFileCheck("a");
+    reads[0]!.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ shown: shown("a"), asked: asked(), searched: searched(), unchecked: unchecked() }).toEqual({
+      shown: { path: A, text: "hello\n", loading: false, missing: false },
+      asked: [A],
+      searched: [],
+      unchecked: false,
+    });
+  });
+
+  test("a tab with no unsaved text, its file said to be back while the watcher's reload of it read: a reload that said nothing of the file asks nothing again", async () => {
+    place("a", A);
+    await removedHeard(A);
+    cancelMissingFileCheck("a");
+    reads[0]!.fail(new ApiError(500, "disk on fire"));
+    await settle();
+    const after = unchecked();
+    await longAfter();
+
+    expect({ after, shown: shown("a"), asked: asked(), unchecked: unchecked() }).toEqual({
+      after: false,
+      shown: { path: A, text: "hello\n", loading: false, missing: false },
+      asked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab renamed while its move's end waited to ask again about its old path, whose new path the watcher then said was removed: that wait's end leaves the tab unchecked until the new path's own check answers", async () => {
+    place("a", A);
+    const first = holdCheck();
+    await moveWithNoAnswer();
+    expect(checked, "fixture: the move's end asked the files route").toEqual([A]);
+    first.fail(new ApiError(500, "disk on fire"));
+    await settle();
+    const reload = reloadTabFromDisk("a");
+    await settle();
+    // A second move's end asks while the Reload reads: its check waits to ask again, of the path the tab is at then.
+    await moveWithNoAnswer();
+    reads[0]!.answer("hello\n");
+    await reload;
+    await settle();
+    rekeyTabsForRename(A, B);
+    await vi.advanceTimersByTimeAsync(1_900);
+    await settle();
+    expect({ unchecked: unchecked(), asked: asked() }, "fixture: the check still waits, and the rename read nothing").toEqual({ unchecked: true, asked: [A] });
+    scheduleMissingFileCheck("a", B);
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    const during = unchecked();
+    await vi.advanceTimersByTimeAsync(50);
+    await settle();
+    reads[1]!.answer("hello\n");
+    await settle();
+    await longAfter();
+
+    expect({ during, shown: shown("a"), asked: asked(), checked, unchecked: unchecked() }).toEqual({
+      during: true,
+      shown: { path: B, text: "hello\n", loading: false, missing: false },
+      asked: [A, B],
+      checked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab with no unsaved text whose watcher's reload finds no file is marked missing, and the one file of its name found elsewhere is offered in its place (control)", async () => {
+    vi.mocked(api.search).mockResolvedValue([{ path: "archive/a.md", is_dir: false, mtime: null, size: 0 }]);
+    place("a", A);
+    await removedHeard(A);
+    const during = unchecked();
+    reads[0]!.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ during, shown: shown("a"), offered: readTab("a")!.fileMissing?.suggestedPath, searched: searched(), asked: asked(), unchecked: unchecked() }).toEqual({
+      during: true,
+      shown: { path: A, text: "hello\n", loading: false, missing: true },
+      offered: "archive/a.md",
+      searched: ["a.md"],
+      asked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab with no unsaved text whose watcher's reload finds the file takes its text and ends the check (control)", async () => {
+    place("a", A);
+    await removedHeard(A);
+    const during = unchecked();
+    reads[0]!.answer("fresh\n");
+    await settle();
+    await longAfter();
+
+    expect({ during, shown: shown("a"), asked: asked(), searched: searched(), unchecked: unchecked() }).toEqual({
+      during: true,
+      shown: { path: A, text: "fresh\n", loading: false, missing: false },
+      asked: [A],
+      searched: [],
+      unchecked: false,
+    });
+  });
+
+  test("a tab with no unsaved text whose watcher's reload said nothing of the file is asked again after the wait, and that reload decides (control)", async () => {
+    place("a", A);
+    await removedHeard(A);
+    reads[0]!.fail(new ApiError(500, "disk on fire"));
+    await settle();
+    const waiting = unchecked();
+    // The first wait, then the wait before the watcher's check reads: the reload that asks again is out, short of its stall bound.
+    await vi.advanceTimersByTimeAsync(1_150);
+    await settle();
+    reads[1]!.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ waiting, shown: shown("a"), asked: asked(), unchecked: unchecked() }).toEqual({
+      waiting: true,
+      shown: { path: A, text: "hello\n", loading: false, missing: true },
+      asked: [A, A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab missing its file whose watcher's reload finds other text there keeps its own text, no longer missing (control)", async () => {
+    place("a", A, "hello\n", { fileMissing: { path: A, fragment: null } });
+    await removedHeard(A);
+    reads[0]!.answer("other\n");
+    await settle();
+    await longAfter();
+
+    expect({ shown: shown("a"), asked: asked(), unchecked: unchecked() }).toEqual({
+      shown: { path: A, text: "hello\n", loading: false, missing: false },
+      asked: [A],
       unchecked: false,
     });
   });

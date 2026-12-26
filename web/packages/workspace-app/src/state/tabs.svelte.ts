@@ -4127,7 +4127,9 @@ function fileBackUnderText(t: FileTab, path: string): void {
 ///
 /// A replacement the person chose throws away what the pump before had not confirmed. The lease's commit is told of it (`AllocatorLease.commit`): its own allocator's numbers, proved spent where its copy cannot be removed, and the runs it carried under other ids (a resumed copy's), whose spent records are proved under the names the lifetime holds, and owed, with each name kept, until storage takes them.
 ///
-/// A load that may be pumped whose read finds no file, at a tab that had no hub, no bound pump and no buffer as it began (a first open, a restored layout), may have a closed page's copy of the file to follow it from: the file may have moved while no page held it. Where every other way a 404 is read has declined (a re-open, the page's own move, a verifying load, a pump before), the one such copy at the path is claimed and bound into a hub of the tab's own, and its pump looks the file up before anything else (`followFromCopy`); the load ends "installed", with no file token and the saved text it had. Where none can be, the tab reads missing as for any 404.
+/// `check` is the watcher's check of the file that this load answers (`resolveMissingFileCheck`). A read that finds no file marks the tab missing only while that check is still the tab's latest (`ownsFileCheck`): one answered or taken over while the load read (the watcher's word that the file is back, a later word or check) may be newer than the read, so its 404 marks nothing and follows no copy.
+///
+/// A load that may be pumped whose read finds no file, at a tab that had no hub, no bound pump and no buffer as it began (a first open, a restored layout), may have a closed page's copy of the file to follow it from: the file may have moved while no page held it. Where every other way a 404 is read has declined (a re-open, the page's own move, a verifying load, a pump before, a watcher's check taken over), the one such copy at the path is claimed and bound into a hub of the tab's own, and its pump looks the file up before anything else (`followFromCopy`); the load ends "installed", with no file token and the saved text it had. Where none can be, the tab reads missing as for any 404.
 async function loadTabContent(
   tabId: string,
   path: string,
@@ -4138,6 +4140,7 @@ async function loadTabContent(
   keepsReplaced = false,
   chosen = false,
   verify: VerifyingLoad | null = null,
+  check: FileCheck | null = null,
 ): Promise<LoadEnd> {
   const at = liveFileTabById(tabId);
   if (!at || (!reopen && at.path !== path)) return "ended";
@@ -4449,6 +4452,9 @@ async function loadTabContent(
         prior.absenceHint();
       } else if (prior !== undefined && pumpFor(t.id) === prior && pumpStoppedByMove(t)) {
         // A pump a move stopped says nothing of whether the file is at the tab's path: the move may have taken it. A mark here would open Save here, whose create can put a second file at this path, so nothing is marked and the stop keeps T, its copy and its offers.
+        t.error = null;
+      } else if (check !== null && !ownsFileCheck(check)) {
+        // The watcher's check this load answers was answered or taken over while it read: what ended it may be newer than this 404, so nothing is marked, and a save's word that the file is still loading ends with the read.
         t.error = null;
       } else {
         let gone: FileTab | null = t;
@@ -13882,14 +13888,18 @@ export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
 /// file itself, unless a check of the tab already waits to ask again, which
 /// then waits on. Otherwise a check of the tab as it stands now begins, and
 /// every read it sends acts for that tab alone (`askFileRoute`).
-function checkFileIsThere(tabId: string, path: string): void {
+///
+/// `generation` is the tab's check the question stands for (`fileCheckGenerations`, null for none): the tab's latest as a word asks afresh (a move's end, a refused attach), and the check that waited where a wait asks it again. A wait whose check a later word or check took over since does nothing.
+function checkFileIsThere(tabId: string, path: string, generation: number | null = fileCheckGenerations.get(tabId) ?? null): void {
+  // The check that took over owns the tab's record of checks unanswered and its wait, and a path the tab has left since names nothing of that check.
+  if ((fileCheckGenerations.get(tabId) ?? null) !== generation) return;
   const before = findFileTabById(tabId);
   if (!before || before.tab.path !== path || before.tab.fileMissing) {
     fileCheckAnswered(tabId);
     return;
   }
   if (before.tab.loading) {
-    if (fileCheckRetries.has(tabId)) askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path));
+    if (fileCheckRetries.has(tabId)) askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path, generation));
     return;
   }
   askFileRoute(beginFileCheck(before.tab));
@@ -13904,7 +13914,7 @@ interface FileAsked {
   readonly installed: number | undefined;
 }
 
-/// A check of whether a tab's file is there, at the files route (`checkFileIsThere`, and the watcher's read of a tab holding unsaved text in `resolveMissingFileCheck`): the tab as the check found it (`FileAsked`), and the check's generation (`fileCheckGenerations`). The check is asked only of a tab no pump holds, and a pump is bound only by a load that installs, so the load the tab holds stands for the tab's handle too.
+/// A check of whether a tab's file is there, at the files route (`checkFileIsThere`, and the watcher's read or reload of a tab in `resolveMissingFileCheck`): the tab as the check found it (`FileAsked`), and the check's generation (`fileCheckGenerations`). The check is asked only of a tab no pump holds, and a pump is bound only by a load that installs, so the load the tab holds stands for the tab's handle too.
 interface FileCheck extends FileAsked {
   readonly generation: number;
 }
@@ -14064,8 +14074,13 @@ async function resolveMissingFileCheck(
   // of a missing tab that may be its only copy where the file is back with
   // other text (`fileBackUnderText`). A read that failed (no answer within
   // the load's bound, a transport error, another status) keeps the tab's
-  // text and says nothing of the file, so the check is asked again.
-  const ended = await loadTabContent(tabId, path);
+  // text and says nothing of the file, so the check is asked again. The
+  // reload is the tab's latest check as it goes out, and its 404 marks the
+  // tab missing only while it still is.
+  const check = beginFileCheck(tab);
+  const ended = await loadTabContent(tabId, path, undefined, undefined, false, undefined, false, false, null, check);
+  // A check answered or taken over while the reload read owns nothing of the tab's: the watcher's word that the file is back, or a later word or check, may be newer than what the read heard.
+  if (!ownsFileCheck(check)) return;
   if (ended === "failed") {
     askFileCheckAgain(tabId, () => scheduleMissingFileCheck(tabId, path));
     return;
