@@ -1131,7 +1131,7 @@ export interface ColdClaim {
 
 /// The sweep of a pumped load's path, run once its hub is installed and before its pump dials; it answers once both of its passes are done. Sweeps of one path run in turn. It waits on no lock: every take is `ifAvailable`, and an answer slow to come counts as a refusal. After each await and before its one install it checks that the load still stands. A page without Web Locks, in doubt, or whose offers are not installed resumes nothing; its copies are offered once the tab shows its text.
 ///
-/// The first pass pairs the full replica copies the page could take at once, newest first, with the path's loads still to be paired in the order they began (a claim this page already held for the load's tab, or an extra it showed, counts as taken): the load's own is resumed through `resume`, its id's hold kept with the tab until its run has gone, and one paired with a load still reading is held for that load. A copy equal to the loaded text is removed instead only when it is inert with an empty lineage. A copy this window reserved across its own reload is paired before any other, and one another window reserved is given back at once and counts as refused, as does an id granted once the page is in doubt or given back when a doubt was armed before the last take answered. The second pass leaves the rest to the offers: each copy taken becomes a claim of this tab, its own offer the newest taken, and each refused one waits for its id (one given back to a reload, for its reservation's end), a replica copy among them still able to resume into this load on a grant soon after it.
+/// The first pass pairs the full replica copies the page could take at once, newest first, with the path's loads still to be paired in the order they began (a claim this page already held for the load's tab, or an extra it showed, counts as taken): the load's own is resumed through `resume`, its id's hold kept with the tab until its run has gone, and one paired with a load still reading is held for that load. A copy equal to the loaded text is removed instead only when it is inert with an empty lineage. It pairs and removes only on a scan under the grants that listed and read every key; on one that did not, every copy taken goes to the second pass as it is. A copy this window reserved across its own reload is paired before any other, and one another window reserved is given back at once and counts as refused, as does an id granted once the page is in doubt or given back when a doubt was armed before the last take answered. The second pass leaves the rest to the offers: each copy taken becomes a claim of this tab, its own offer the newest taken, and each refused one waits for its id (one given back to a reload, for its reservation's end), a replica copy among them still able to resume into this load on a grant soon after it.
 export async function sweepAtInstall(s: InstallSweep): Promise<SweepEnd> {
   const state = slotStates.get(s.slot);
   if (state === undefined || state.phase !== "reading") return s.current() ? "none" : "ended";
@@ -1238,14 +1238,14 @@ async function sweep(s: InstallSweep, state: SlotState, late: Claim[]): Promise<
   });
   const standing = s.current() && !doubtArmed() && lifeGen() === gen;
 
-  // The first pass: under each grant the key is read again; a full replica copy that still reads as one is paired, newest first, with the loads still to be paired, in the order they began.
+  // The first pass: under each grant the key is read again; a full replica copy that still reads as one is paired, newest first, with the loads still to be paired, in the order they began. A scan under the grants that did not list and read every key pairs and removes nothing: a key it missed may hold a later generation that supersedes a copy, whose queued edits would then be sent again. Each copy held then goes to the second pass as it is, to be offered.
   const fresh = scan();
   const full: Array<{ claim: Claim; value: ReplicaValue; raw: string }> = [];
   for (const claim of held) {
     // A claim that ended or lost its hold while the sweep waited speaks for its key no more: another window may hold that id now.
     if (claim.ended || claim.hold === null) continue;
     const entry = readEntry(claim.key);
-    if (entry === null || fresh.superseded.has(claim.key) || isOwnCopyId(claim.id)) continue;
+    if (entry === null || !fresh.complete || fresh.superseded.has(claim.key) || isOwnCopyId(claim.id)) continue;
     const value = state.verify ? null : fullCopy(entry);
     if (value === null) continue;
     if (standing && inert(value) && offerText(entry)?.text === s.loaded) {
@@ -1365,7 +1365,7 @@ function adoptHold(slot: LoadSlot, claim: Claim, value: ReplicaValue, raw: strin
   }
 }
 
-/// The grant of a copy a load could not take at once. Within `LATE_GRANT_MS` of that load's sweep, with the claim still that tab's and the tab untouched since (the same load's pump, at the address it held as the sweep ended, over an idle hub that resumed nothing, numbered nothing and asks nothing, no local edit, no save running or failed, no close that captured its text or discarded its copies), the copy resumes there: the load's pump is let go and a new one serves the resumed replica. A pump that follows its moved file or checks whether it is gone keeps the tab (`resumeTabDoc`). Answers whether it settled the claim; a claim whose tab is gone is let go untouched. Otherwise the caller offers the copy.
+/// The grant of a copy a load could not take at once. Within `LATE_GRANT_MS` of that load's sweep, with the claim still that tab's and the tab untouched since (the same load's pump, at the address it held as the sweep ended, over an idle hub that resumed nothing, numbered nothing and asks nothing, no local edit, no save running or failed, no close that captured its text or discarded its copies), the copy resumes there: the load's pump is let go and a new one serves the resumed replica. It resumes only on a scan that listed and read every key and found no later generation of its history. A pump that follows its moved file or checks whether it is gone keeps the tab (`resumeTabDoc`). Answers whether it settled the claim; a claim whose tab is gone is let go untouched. Otherwise the caller offers the copy.
 function resumeLate(claim: Claim): boolean {
   const late = claim.late!;
   claim.late = null;
@@ -1381,7 +1381,10 @@ function resumeLate(claim: Claim): boolean {
   if (localEditRevision(slot.lifetime) !== late.editRevision || !untouched(tab, slot, late.address)) return false;
   const entry = readEntry(claim.key);
   const value = entry === null ? null : fullCopy(entry);
-  if (entry === null || value === null || scan().superseded.has(claim.key) || isOwnCopyId(value.id)) return false;
+  if (entry === null || value === null) return false;
+  // Only a scan that listed and read every key lets the copy resume: a key it missed may hold a later generation that supersedes it, whose queued edits would then be sent again.
+  const scanned = scan();
+  if (!scanned.complete || scanned.superseded.has(claim.key) || isOwnCopyId(value.id)) return false;
   const hub = untrack(() => hubFor(tab.id));
   const allocator = copyFieldsOf(slot.lifetime).copyId;
   if (hub === undefined || allocator === null || hub.replica().clientId !== allocator) return false;
