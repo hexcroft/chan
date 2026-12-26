@@ -86,7 +86,7 @@ pub use draft_files::{DraftFiles, DraftLifecycle, DraftPin};
 pub use draft_store::{DraftStore, RecoveredDraft};
 pub use drafts::{DraftInspection, DraftPromoteMode, DraftPromoteReport, DraftRef};
 pub use error::{ChanError, Result};
-pub use file_identity::{FileJudgment, WrittenFile};
+pub use file_identity::{FileJudgment, FileNode, WrittenFile};
 pub use fs_ops::{
     classify, classify_path, FileClass, IndexScopeDecision, IndexScopeExclusion, IndexScopePolicy,
     PathClass, PathKind, PathPermission, WalkFilter,

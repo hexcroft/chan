@@ -260,6 +260,14 @@ impl FileId {
     }
 }
 
+/// Which file a judgment found ([`FileJudgment::node`]): its device and
+/// inode on Unix, its volume serial number and file index on Windows. It is
+/// compared only for equality, and it names one file only while a handle of
+/// that file is open, since the number of a freed file can be given to
+/// another file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileNode(NodeId);
+
 /// A regular file as one open of its name saw it, held open.
 ///
 /// A replace that streams its body before it publishes takes this first and
@@ -292,6 +300,14 @@ impl FileJudgment {
         self.id.len
     }
 
+    /// Which file was judged ([`FileNode`]), as the judgment's look read it.
+    /// While the judgment lives its handle keeps that file, so its number is
+    /// given to no other file: a judgment taken while this one lives that
+    /// answers the same node judged the same file.
+    pub fn node(&self) -> FileNode {
+        FileNode(self.id.node)
+    }
+
     /// Whether `current`, a later look at the name, is the judged file,
     /// unwritten.
     pub(crate) fn still_holds(&self, current: &FileId) -> bool {
@@ -304,6 +320,31 @@ impl FileJudgment {
     #[cfg(unix)]
     pub(crate) fn held_metadata(&self) -> io::Result<std::fs::Metadata> {
         self._handle.metadata()
+    }
+
+    /// Which file the judgment's own handle holds, read straight from that
+    /// handle with nothing between (Unix: its `fstat`, device and inode;
+    /// Windows: its file information, volume and file index), whatever the
+    /// judgment's look read.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn held_node(&self) -> io::Result<NodeId> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = self._handle.metadata()?;
+            Ok(NodeId {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            windows::raw_node_of(&self._handle)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(unsupported())
+        }
     }
 }
 
@@ -477,6 +518,63 @@ pub(crate) mod judge_hooks {
         if let Some(hook) = OPENED.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
+    }
+}
+
+/// Test-only: the identity pins that are live, each registered under a
+/// scope (a workspace's graph directory) by the node its own handle holds
+/// ([`FileJudgment::held_node`]), so a count is answered by the files the
+/// handles really hold. A pin registers when it is taken, and its
+/// [`PinMark`] unregisters it on drop, with the handle it marks.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) mod pin_hooks {
+    use super::NodeId;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static PINS: LazyLock<Mutex<HashMap<PathBuf, Vec<NodeId>>>> = LazyLock::new(Default::default);
+
+    /// One registered pin; dropping it unregisters the pin.
+    #[derive(Debug)]
+    pub(crate) struct PinMark {
+        scope: PathBuf,
+        node: NodeId,
+    }
+
+    impl Drop for PinMark {
+        fn drop(&mut self) {
+            let mut pins = PINS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(nodes) = pins.get_mut(&self.scope) {
+                if let Some(at) = nodes.iter().position(|node| *node == self.node) {
+                    nodes.swap_remove(at);
+                }
+                if nodes.is_empty() {
+                    pins.remove(&self.scope);
+                }
+            }
+        }
+    }
+
+    /// Register a live pin of `node` under `scope`, until the mark drops.
+    pub(crate) fn register(scope: &Path, node: NodeId) -> PinMark {
+        PINS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(scope.to_path_buf())
+            .or_default()
+            .push(node);
+        PinMark {
+            scope: scope.to_path_buf(),
+            node,
+        }
+    }
+
+    /// How many pins registered under `scope` are live.
+    pub(crate) fn count(scope: &Path) -> usize {
+        PINS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(scope)
+            .map_or(0, Vec::len)
     }
 }
 
@@ -798,6 +896,13 @@ mod windows {
     }
 
     pub(super) fn node_of(file: &impl AsRawHandle) -> io::Result<NodeId> {
+        Ok(node(&information(file)?))
+    }
+
+    /// Which entry the handle `file` is, read straight from its file
+    /// information and nothing else.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) fn raw_node_of(file: &impl AsRawHandle) -> io::Result<NodeId> {
         Ok(node(&information(file)?))
     }
 
