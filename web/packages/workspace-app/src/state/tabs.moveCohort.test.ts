@@ -28,8 +28,11 @@ import { setNotifyHandler } from "./notify.svelte";
 import { fileOps } from "./store.svelte";
 import { pumpBindingOf, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
+  cancelMissingFileCheck,
   clearRecentlyClosedTabsForTest,
   closeTab,
+  forgetFileChecksForTests,
+  holdsUncheckedFileText,
   layout,
   openFileTabs,
   openInPane,
@@ -398,6 +401,198 @@ describe("two moves out at once over a first open they cut short: a folder's and
       afterRefusal: { asked: ["dir/a.md"], shown: { path: "dir/a.md", text: "", loading: false, missing: false } },
       asked: ["dir/a.md", "dir/a.md"],
       after: { path: "dir/a.md", text: "", loading: false, missing: true },
+    });
+  });
+});
+
+describe("the files route's answer to a move's end that asked whether a tab's file is there, heard once the tab is another", () => {
+  const A = "notes/a.md";
+
+  afterEach(() => {
+    forgetFileChecksForTests();
+  });
+
+  /// The next read of the files route a check asks, answered only by hand.
+  function holdCheck(): { found(): void; fail(reason: unknown): void } {
+    const held = { found: () => {}, fail: (_reason: unknown) => {} };
+    vi.mocked(api.read).mockImplementationOnce((path) => new Promise((resolve, reject) => {
+      checked.push(path);
+      held.found = () => resolve(classic(path, files.get(path) ?? "hello\n"));
+      held.fail = reject;
+    }));
+    return held;
+  }
+
+  /// A move of the tab's folder that gets no answer it can read: its end asks the files route about the tab it left at its path.
+  async function moveWithNoAnswer(): Promise<void> {
+    const { done, request } = await sendMove("notes", "archive");
+    request.fail(new ApiError(500, "uncertain"));
+    await done.catch(() => {});
+    await settle();
+  }
+
+  /// Lets every wait before a check asks again run out.
+  async function longAfter(): Promise<void> {
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+  }
+
+  test("a Reload that installed the file's text while the read was out: its 404 marks nothing, and nothing is asked again", async () => {
+    place("a", A);
+    const read = holdCheck();
+    await moveWithNoAnswer();
+    expect(checked, "fixture: the move's end asked the files route").toEqual([A]);
+    const reload = reloadTabFromDisk("a");
+    await settle();
+    reads[0]!.answer("fresh\n");
+    await reload;
+    await settle();
+    read.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ shown: shown("a"), checked, unchecked: holdsUncheckedFileText(readTab("a")!) }).toEqual({
+      shown: { path: A, text: "fresh\n", loading: false, missing: false },
+      checked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a Reload that bound a pump while the read was out: its 404 marks nothing, and the pump keeps the text it loaded", async () => {
+    place("a", A);
+    const read = holdCheck();
+    await moveWithNoAnswer();
+    localStorage.removeItem("chan.docsync");
+    const reload = reloadTabFromDisk("a");
+    await settle();
+    reads[0]!.answer("fresh\n", answer(A, "fresh\n"));
+    await reload;
+    await settle();
+    expect(pumpBindingOf(readTab("a")!), "fixture: the Reload bound a pump").not.toBeNull();
+    read.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ shown: shown("a"), checked }).toEqual({
+      shown: { path: A, text: "fresh\n", loading: false, missing: false },
+      checked: [A],
+    });
+  });
+
+  test("the tab closed and opened again under its id while the read was out: its 404 marks nothing on the tab opened again", async () => {
+    place("a", A);
+    const read = holdCheck();
+    await moveWithNoAnswer();
+    await closeTab(PANE, "a", { force: true });
+    place("a", A, "other\n");
+    await settle();
+    read.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ shown: shown("a"), checked }).toEqual({
+      shown: { path: A, text: "other\n", loading: false, missing: false },
+      checked: [A],
+    });
+  });
+
+  test("the tab closed and opened again under its id while the read was out: a read that said nothing leaves the tab opened again unchecked by it, and asks nothing again", async () => {
+    place("a", A);
+    const read = holdCheck();
+    await moveWithNoAnswer();
+    await closeTab(PANE, "a", { force: true });
+    place("a", A, "other\n");
+    await settle();
+    read.fail(new ApiError(500, "disk on fire"));
+    await settle();
+    const unchecked = holdsUncheckedFileText(readTab("a")!);
+    await longAfter();
+
+    expect({ unchecked, shown: shown("a"), checked }).toEqual({
+      unchecked: false,
+      shown: { path: A, text: "other\n", loading: false, missing: false },
+      checked: [A],
+    });
+  });
+
+  test("a read that said nothing, then a Reload that installed the file's text before the check asked again: nothing more is asked, and the tab keeps that text", async () => {
+    place("a", A);
+    const read = holdCheck();
+    await moveWithNoAnswer();
+    read.fail(new ApiError(500, "disk on fire"));
+    await settle();
+    const reload = reloadTabFromDisk("a");
+    await settle();
+    reads[0]!.answer("fresh\n");
+    await reload;
+    await settle();
+    await longAfter();
+
+    expect({ shown: shown("a"), checked, unchecked: holdsUncheckedFileText(readTab("a")!) }).toEqual({
+      shown: { path: A, text: "fresh\n", loading: false, missing: false },
+      checked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a 404 heard while a Reload still reads marks nothing; the Reload's failure has the file asked again, and that answer marks it missing with its text kept", async () => {
+    place("a", A);
+    const read = holdCheck();
+    await moveWithNoAnswer();
+    const reload = reloadTabFromDisk("a");
+    await settle();
+    read.fail(notFound(A));
+    await settle();
+    const during = shown("a");
+    reads[0]!.fail(new ApiError(500, "disk on fire"));
+    await reload;
+    await settle();
+    await longAfter();
+
+    expect({ during, after: shown("a"), checked }).toEqual({
+      during: { path: A, text: "hello\n", loading: true, missing: false },
+      after: { path: A, text: "hello\n", loading: false, missing: true },
+      checked: [A, A],
+    });
+  });
+
+  test("the watcher's word that the file is back while the read was out: its 404 marks nothing", async () => {
+    place("a", A);
+    const read = holdCheck();
+    await moveWithNoAnswer();
+    cancelMissingFileCheck("a");
+    read.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ shown: shown("a"), checked, unchecked: holdsUncheckedFileText(readTab("a")!) }).toEqual({
+      shown: { path: A, text: "hello\n", loading: false, missing: false },
+      checked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a later move's end asks again while the first check waits to ask again: the file is asked once more, not twice", async () => {
+    place("a", A);
+    files.set(A, "hello\n");
+    const first = holdCheck();
+    await moveWithNoAnswer();
+    first.fail(new ApiError(500, "disk on fire"));
+    await settle();
+    const second = holdCheck();
+    await moveWithNoAnswer();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle();
+    const asked = [...checked];
+    second.found();
+    await settle();
+    await longAfter();
+
+    expect({ asked, checked, shown: shown("a"), unchecked: holdsUncheckedFileText(readTab("a")!) }).toEqual({
+      asked: [A, A],
+      checked: [A, A],
+      shown: { path: A, text: "hello\n", loading: false, missing: false },
+      unchecked: false,
     });
   });
 });

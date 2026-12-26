@@ -10393,7 +10393,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       // A refusal for a file that is gone is not an external edit: the tab
       // says the file was moved or deleted and keeps the buffer, and no
       // prompt asks to reload a file that has nothing to read.
-      const renames = renamesFollowed(t.id);
+      const askedGone = fileAsked(current, path);
       const fileGone = await writeMetFileGone(path, data);
       // The read took a round trip: a tab closed in it, or reopened under the same id, is marked by nothing of the refusal and asked nothing, and so is one that left the path, took another load or a pump as its writer, or that a close froze (`classicWriteAdmitted`): the refusal is of a write that tab would not send now.
       const asked = tabOfLife(live);
@@ -10401,7 +10401,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       if (fileGone) {
         // The read was of the path the write went to: a tab a move took from
         // it meanwhile is not missing the file it went with.
-        if (noFileReadSaysGone(asked.id, path, renames) && !asked.fileMissing) markTabFileMissing(asked.id);
+        if (noFileReadSaysGone(askedGone) && !asked.fileMissing) markTabFileMissing(asked.id);
         return null;
       }
       // A create only refused: a file took the name. The tab is no longer
@@ -13435,7 +13435,12 @@ function fileCheckAnswered(tabId: string): void {
   if (prior?.timer) clearTimeout(prior.timer);
   fileCheckRetries.delete(tabId);
   fileChecksUnanswered.delete(tabId);
+  fileCheckGenerations.delete(tabId);
 }
+
+/// The generation of each tab's latest check at the files route (`FileCheck`), by tab id: set as such a check begins (`beginFileCheck`) and gone once any check of the tab is answered (`fileCheckAnswered`), the watcher's word that the file is back included. A check whose generation is no longer here was answered or taken over by a later one: what it hears touches nothing of the tab's, not the record of checks unanswered, not the wait before asking again, not the missing mark.
+const fileCheckGenerations = new Map<string, number>();
+let fileChecksBegun = 0;
 
 /// The watcher's removals heard while a live session held the tab, by tab
 /// id: the path each named. The session speaks for the path while the page
@@ -13473,6 +13478,7 @@ export function forgetFileChecksForTests(): void {
   for (const timer of pendingMissingChecks.values()) clearTimeout(timer);
   pendingMissingChecks.clear();
   fileChecksUnanswered.clear();
+  fileCheckGenerations.clear();
   removalsHeard.clear();
   pathHeldChecks.clear();
 }
@@ -13855,13 +13861,12 @@ export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
 }
 
 /// Ask the files route whether the file of the tab at `path` is there, and
-/// mark the tab missing where it is not. Nothing is loaded, and a tab whose
-/// file is there, or one that left the path, was marked or began a load
-/// meanwhile, is left as it is. A tab that left the path or was marked
-/// missing has nothing left to ask, and the check ends. A load reads the
-/// file and speaks for it where it answers, but one that fails says nothing,
-/// so a check asked again that meets a load waits and asks again: the chain
-/// ends only at an answer.
+/// mark the tab missing where it is not. Nothing is loaded. A tab that left
+/// the path or was marked missing has nothing left to ask, and the check
+/// ends. A tab whose load is reading is left to that load, which reads the
+/// file itself, unless a check of the tab already waits to ask again, which
+/// then waits on. Otherwise a check of the tab as it stands now begins, and
+/// every read it sends acts for that tab alone (`askFileRoute`).
 function checkFileIsThere(tabId: string, path: string): void {
   const before = findFileTabById(tabId);
   if (!before || before.tab.path !== path || before.tab.fileMissing) {
@@ -13872,19 +13877,88 @@ function checkFileIsThere(tabId: string, path: string): void {
     if (fileCheckRetries.has(tabId)) askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path));
     return;
   }
-  const renames = renamesFollowed(tabId);
-  fileChecksUnanswered.add(tabId);
-  void api.read(path).then(() => fileCheckAnswered(tabId), (e: unknown) => {
-    // A read that said nothing of the file is asked again.
-    if (!isMissingFileError(e)) {
-      askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path));
-      return;
-    }
-    fileCheckAnswered(tabId);
-    if (!noFileReadSaysGone(tabId, path, renames)) return;
-    const found = findFileTabById(tabId);
-    if (found && !found.tab.fileMissing) markTabFileMissing(tabId);
-  });
+  askFileRoute(beginFileCheck(before.tab));
+}
+
+/// What a read of whether a tab's file is there was asked for: the tab's id and life, the path asked of, the renames the tab had followed and the load whose text it held (`tabInstalledLoads`). The answer is of the file at that path then, and speaks for that tab alone (`askedTab`).
+interface FileAsked {
+  readonly tabId: string;
+  readonly lifetime: string;
+  readonly path: string;
+  readonly renames: number;
+  readonly installed: number | undefined;
+}
+
+/// A check of whether a tab's file is there, at the files route (`checkFileIsThere`): the tab as the check found it (`FileAsked`), and the check's generation (`fileCheckGenerations`). The check is asked only of a tab no pump holds, and a pump is bound only by a load that installs, so the load the tab holds stands for the tab's handle too.
+interface FileCheck extends FileAsked {
+  readonly generation: number;
+}
+
+function fileAsked(t: FileTab, path: string): FileAsked {
+  return { tabId: t.id, lifetime: t.tabLifetimeId, path, renames: renamesFollowed(t.id), installed: tabInstalledLoads.get(t.id) };
+}
+
+/// A check of `t`'s file at its path begins: it is the tab's latest from here, and one begun before it hears nothing more of the tab's.
+function beginFileCheck(t: FileTab): FileCheck {
+  fileChecksBegun += 1;
+  fileCheckGenerations.set(t.id, fileChecksBegun);
+  return { ...fileAsked(t, t.path), generation: fileChecksBegun };
+}
+
+/// Whether `check` is still its tab's latest check, answered by nothing since.
+function ownsFileCheck(check: FileCheck): boolean {
+  return fileCheckGenerations.get(check.tabId) === check.generation;
+}
+
+/// The tab `asked` names, where it still stands as the question found it: the tab of that id and life, at the path asked of with no rename followed since, holding the text of the same load. Null for a tab closed or opened again under the id, moved (back to the same path included), or given a load's text since: that load read the file itself, and an earlier read of the path says nothing of what the tab holds now.
+function askedTab(asked: FileAsked): FileTab | null {
+  const t = liveFileTabById(asked.tabId);
+  if (t === null || t.tabLifetimeId !== asked.lifetime || t.path !== asked.path) return null;
+  if (renamesFollowed(t.id) !== asked.renames) return null;
+  if (tabInstalledLoads.get(t.id) !== asked.installed) return null;
+  return t;
+}
+
+/// Sends the read of `check`, the first one or one asked again, while the check is its tab's latest (`ownsFileCheck`) and the tab stands as asked (`askedTab`). A tab that does not, or was marked missing, has nothing left to ask, and the check ends. A tab whose load is reading has the check wait and ask again: a load that installs reads the file itself and ends the check, and one that fails says nothing of it.
+function askFileRoute(check: FileCheck): void {
+  // A check answered or taken over since sends nothing, and leaves the wait of the one that took over as it is.
+  if (!ownsFileCheck(check)) return;
+  const t = askedTab(check);
+  if (t === null || t.fileMissing) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  if (t.loading) {
+    askFileCheckAgain(check.tabId, () => askFileRoute(check));
+    return;
+  }
+  // The tab's load counter as the read goes out: a load begun after it may have read the file after the read did.
+  const loads = tabLoadVersions.get(t.id);
+  fileChecksUnanswered.add(t.id);
+  void api.read(check.path).then(
+    () => answerFileCheck(check, loads, "there"),
+    (e: unknown) => answerFileCheck(check, loads, isMissingFileError(e) ? "gone" : "unsaid"),
+  );
+}
+
+/// A read `check` sent while its tab's load counter stood at `loads` answered that the file is `read`: there, gone, or nothing of it (no answer within the bound, a transport error, another status).
+function answerFileCheck(check: FileCheck, loads: number | undefined, read: "there" | "gone" | "unsaid"): void {
+  // A check answered or taken over since owns nothing of the tab's: what its read heard may be older than what ended it.
+  if (!ownsFileCheck(check)) return;
+  // A file that is there ends the check, and so does a tab that no longer stands as asked: the answer is of what the tab held before.
+  if (read === "there" || askedTab(check) === null) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  // A read that said nothing, or a 404 a load began after, is asked again; the next read waits out a load still reading.
+  if (read === "unsaid" || tabLoadVersions.get(check.tabId) !== loads) {
+    askFileCheckAgain(check.tabId, () => askFileRoute(check));
+    return;
+  }
+  fileCheckAnswered(check.tabId);
+  if (!noFileReadSaysGone(check)) return;
+  const found = findFileTabById(check.tabId);
+  if (found && !found.tab.fileMissing) markTabFileMissing(check.tabId);
 }
 
 /// The renames each file tab has followed (`rekeyEntry`, `followTabToPath`), by id.
@@ -13894,17 +13968,17 @@ export function renamesFollowed(tabId: string): number {
   return renameCounts.get(tabId) ?? 0;
 }
 
-/// Whether a read of `path`, asked for the tab with `tabId` when it had
-/// followed `renames` renames, that found no file there says the tab's file
-/// is gone. It says so only of the file the tab was at when it was asked: a
-/// tab that has followed a rename since is at another file, back at that
-/// path included, where the rename put the file it left. Nor does it while a
-/// move this page asked for is taking the path away, since that move's rename
-/// leaves no file there; the move's end asks again of a tab it leaves at the
-/// path (`ownMoveDefers`).
-function noFileReadSaysGone(tabId: string, path: string, renames: number): boolean {
-  if (renamesFollowed(tabId) !== renames || ownMoveDefers(tabId, path)) return false;
-  return findFileTabById(tabId)?.tab.path === path;
+/// Whether a read asked for the tab `asked` names that found no file at the
+/// path asked of says the tab's file is gone. It says so only of the tab as
+/// it stood when it was asked (`askedTab`): a tab that has followed a rename
+/// since is at another file, back at that path included, where the rename put
+/// the file it left; one closed or opened again under the id is another tab;
+/// and one a load gave text since holds what that load read. Nor does it
+/// while a move this page asked for is taking the path away, since that
+/// move's rename leaves no file there; the move's end asks again of a tab it
+/// leaves at the path (`ownMoveDefers`).
+function noFileReadSaysGone(asked: FileAsked): boolean {
+  return askedTab(asked) !== null && !ownMoveDefers(asked.tabId, asked.path);
 }
 
 async function resolveMissingFileCheck(
@@ -13936,7 +14010,7 @@ async function resolveMissingFileCheck(
   if (holdsUnsavedText(tab)) {
     // Buffer is dirty. Don't clobber the user's in-flight typing; just
     // probe existence and clear / set fileMissing.
-    const renames = renamesFollowed(tabId);
+    const asked = fileAsked(tab, path);
     try {
       await api.read(path);
       fileCheckAnswered(tabId);
@@ -13952,7 +14026,7 @@ async function resolveMissingFileCheck(
       fileCheckAnswered(tabId);
       // The read was of `path`: a tab a rename took from it meanwhile is not
       // missing the file it went with.
-      if (noFileReadSaysGone(tabId, path, renames)) markTabFileMissing(tabId);
+      if (noFileReadSaysGone(asked)) markTabFileMissing(tabId);
     }
     return;
   }
