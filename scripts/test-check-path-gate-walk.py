@@ -3218,7 +3218,9 @@ class NameRuleSpellingTests(NameRuleCase):
     def test_a_finding_names_the_chain_it_resolved_through(self) -> None:
         spelling = next(spelling for spelling in SPELLINGS if spelling.name == "fs/re-export-chain")
         _expected, result = run_seed(spelling.edits("plain"))
-        (finding,) = result.findings
+        rendered = "\n".join(finding.render() for finding in result.findings) or "(no findings)"
+        self.assertEqual(len(result.findings), 1, rendered)
+        finding = result.findings[0]
         self.assertIn("resolves to `std::fs::write`", finding.message)
         self.assertIn("use read::write_file as publish_file", finding.message)
         self.assertIn("use std::fs::write as write_file", finding.message)
@@ -3359,6 +3361,10 @@ class NameRuleSeedTests(NameRuleCase):
             "std set_permissions": ("denied-path", 'let _ = std::fs::set_permissions("a.md", perms);'),
             "tokio set_permissions": ("denied-path", 'let _ = tokio::fs::set_permissions("a.md", perms);'),
             "file set_permissions": ("denied-method", "let _ = file.set_permissions(perms);"),
+            # The same setter called by path names no method, so only the
+            # path entries catch it.
+            "std File::set_permissions": ("denied-path", "let _ = std::fs::File::set_permissions(&file, perms);"),
+            "tokio File::set_permissions": ("denied-path", "let _ = tokio::fs::File::set_permissions(&file, perms);"),
             "unix symlink": ("denied-path", 'let _ = std::os::unix::fs::symlink("a", "b");'),
             "tokio symlink": ("denied-path", 'let _ = tokio::fs::symlink("a", "b");'),
             "soft_link": ("denied-path", 'let _ = std::fs::soft_link("a", "b");'),
@@ -3566,6 +3572,83 @@ class NameRulePassingTests(NameRuleCase):
             with self.subTest(mode=mode):
                 self.assertPasses(tree.walk(mode))
         self.assertEqual({finding.rule for finding in tree.walk(walk.MODE_FULL).findings}, {"denied-path"})
+
+
+# The default name tables, written out by hand. The seeds above take their
+# entries from the checker's own tables, so an entry dropped there drops its
+# seed too; these copies make the drop fail.
+_WRITTEN_FS_CALLS = (
+    "write", "rename", "remove_file", "remove_dir", "remove_dir_all", "create_dir", "create_dir_all", "copy",
+    "hard_link", "set_permissions",
+    # Each spelling of a symlink create, under both roots whether or not the
+    # root has it: std::fs has only the deprecated `soft_link`, tokio::fs has
+    # `symlink` on unix and `symlink_file` and `symlink_dir` on windows, and
+    # std's platform modules have their own (below).
+    "soft_link", "symlink", "symlink_file", "symlink_dir",
+    "OpenOptions", "DirBuilder",
+    # The `File` fns that open for writing without naming `OpenOptions`, and
+    # the permissions setter called by path rather than as a method.
+    "File::create", "File::create_new", "File::options", "File::set_permissions",
+)
+WRITTEN_TABLES = {
+    # The host's raw workspace getters and the library's workspace openers.
+    # `WorkspaceCellHandle::workspace`, `Workspace::open`, `Indexer::spawn`,
+    # `PathGate::new` and the registry constructors are denied by their types.
+    "denied_names": {"live_workspace", "live_workspace_by_key", "open_workspace", "reset_workspace"},
+    "denied_fields": {"workspace_root", "workspace_cell", "unserve", "spine", "reports"},
+    "denied_types": {
+        "UnserveScope", "StandaloneEditors", "WorkspaceCellHandle", "WorkspaceCell", "WorkspaceCellLock", "GraphView",
+        "ListedFiles", "IndexScopePolicy", "BoundedFileReader", "DraftPin", "DraftLifecycle", "DraftFiles", "DraftRef",
+        "StagedWrite", "SidecarStore", "Indexer", "DocRegistry", "SceneRegistry", "PathGate", "Lease",
+    },
+    # The raw workspace type shares its bare name with other crates' types,
+    # so it is denied by path: at chan-workspace's root and in its public
+    # `workspace` module.
+    "denied_type_paths": {"chan_workspace::Workspace", "chan_workspace::workspace::Workspace"},
+    "denied_constructors": {"Library::open", "Library::open_*"},
+    "denied_paths": {f"{root}::{name}" for root in ("std::fs", "tokio::fs") for name in _WRITTEN_FS_CALLS}
+    | {
+        "std::os::unix::fs::symlink", "std::os::windows::fs::symlink_file", "std::os::windows::fs::symlink_dir",
+        # tempfile's creates in a named directory (`tempdir_in` is
+        # `TempDir::new_in`) and its persists called by path.
+        "tempfile::NamedTempFile::new_in", "tempfile::tempdir_in", "tempfile::TempDir::new_in",
+        "tempfile::NamedTempFile::persist", "tempfile::NamedTempFile::persist_noclobber",
+        "tempfile::TempPath::persist", "tempfile::TempPath::persist_noclobber",
+        # chan-workspace's publication helpers.
+        "chan_workspace::fs_ops::atomic_write", "chan_workspace::fs_ops::persist_tempfile",
+    },
+    # tempfile's persists and the file permissions setter, on any receiver.
+    "denied_methods": {"persist", "persist_noclobber", "set_permissions"},
+    "denied_globs": {"std::fs", "tokio::fs", "chan_workspace", "crate::path_gate"},
+    "gate_types": {"GateTicket", "RowContext", "TicketSlot", "Admit", "Assembly"},
+    # std's collection types, and SmallVec, which stores its elements the
+    # same way.
+    "collection_types": {
+        "Vec", "VecDeque", "LinkedList", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "BinaryHeap", "SmallVec",
+    },
+    # Inventory names that types other than the raw workspace also have:
+    # `remove`, `rename`, `copy`, `list`, `watch`, `root` and `paths` on std,
+    # http, tokio, notify, chan-library and crate types, and the
+    # `MiniWorkspace` and `DraftStore` methods the standalone handlers call.
+    # `reconcile` and `boot` belong to no other type, so they stay denied
+    # outright; `list` is a read, so it is never denied either way.
+    "collision_names": {
+        "remove", "rename", "copy", "list", "watch", "root", "paths",
+        "create_dir", "create_file", "ensure_writable", "write_text", "write_text_if_unchanged",
+        "write_atomic_stream_judged", "create_atomic_stream", "resolve_write_target", "create_draft",
+    },
+}
+
+
+class DefaultTableTests(unittest.TestCase):
+    def test_default_name_tables_match_their_written_copies(self) -> None:
+        denied = {field.name for field in dataclasses.fields(walk.PolicyConfig) if field.name.startswith("denied_")}
+        self.assertEqual(denied - set(WRITTEN_TABLES), set(), "a deny table with no written copy")
+        for name, written in WRITTEN_TABLES.items():
+            with self.subTest(table=name):
+                listed = set(getattr(walk.DEFAULT_POLICY, name))
+                missing, extra = sorted(written - listed), sorted(listed - written)
+                self.assertEqual((missing, extra), ([], []), f"{name}: missing {missing}; extra {extra}")
 
 
 # ---------------------------------------------------------------------------

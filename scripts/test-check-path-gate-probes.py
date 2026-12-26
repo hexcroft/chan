@@ -151,6 +151,13 @@ def dependency(root: Path) -> Origin:
     )
 
 
+def vendored_chan_server(root: Path) -> Origin:
+    """A copy of chan-server outside this tree, as a vendored or patched
+    dependency would be: its lib target has the same kind and name, and only
+    its manifest tells it apart."""
+    return chan_server(root.parent / "vendor")
+
+
 def span(
     file_name: str, line: int, column: int, width: int = 6, primary: bool = True
 ) -> dict[str, Any]:
@@ -519,6 +526,18 @@ class NegativeOutcomeTest(ProbeCheckTest):
             "mutator", "error from another package", "no error from the chan-server lib"
         )
 
+    def test_error_from_another_package_whose_lib_target_is_named_chan_server(self) -> None:
+        line, column = self.site("mutator")
+        copy = vendored_chan_server(self.root)
+        self.assertEqual((copy.target["kind"], copy.target["name"]), (["lib"], "chan_server"))
+        self.assertNotEqual(copy.manifest_path, self.lib.manifest_path)
+        self.answer("mutator", 101, error_at(copy, "E0599", MODULE, line, column), finished(False))
+        self.assert_one_failure(
+            "mutator",
+            f"error from another package {copy.package_id}",
+            "no error from the chan-server lib",
+        )
+
     def test_error_from_a_chan_server_bin_target(self) -> None:
         line, column = self.site("getter")
         tool = chan_server(self.root, "bin", "chan-server", "src/main.rs")
@@ -588,6 +607,12 @@ class ControlOutcomeTest(ProbeCheckTest):
         warning = plain_warning(dependency(self.root), "src/lib.rs", 3)
         self.answer("read", 0, warning, finished(True))
         self.assert_one_failure("read", "warning from another package registry+")
+
+    def test_warning_from_another_package_whose_lib_target_is_named_chan_server(self) -> None:
+        line, _ = self.site("read")
+        copy = vendored_chan_server(self.root)
+        self.answer("read", 0, plain_warning(copy, MODULE, line), finished(True))
+        self.assert_one_failure("read", f"warning from another package {copy.package_id}")
 
     def test_error_on_the_control(self) -> None:
         line, column = self.site("read")
