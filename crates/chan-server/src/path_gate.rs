@@ -648,6 +648,14 @@ impl PathGate {
         (op.lifecycle() || life.open).then_some(life.generation)
     }
 
+    /// The generation the gate is in now. A hosted call reads it with its
+    /// snapshot of the workspace cell
+    /// ([`AppState::try_workspace_at`](crate::state::AppState::try_workspace_at))
+    /// and holds only leases admitted in it ([`Lease::in_generation`]).
+    pub(crate) fn generation(&self) -> u64 {
+        self.life().generation
+    }
+
     /// The deadline of an admission that starts at `start`.
     fn deadline(start: Instant, cutoff: Option<Instant>) -> Instant {
         cutoff.map_or(start + ADMISSION_WAIT, |cutoff| {
@@ -1092,6 +1100,24 @@ impl Lease {
             .binary_search_by(|key| key.as_str().cmp(path))
             .is_ok()
     }
+
+    /// The generation the lease was admitted in.
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.generation
+    }
+
+    /// This lease, where it was admitted in `generation`: the generation a
+    /// hosted call read with its snapshot of the workspace cell
+    /// ([`PathGate::generation`]). A lease of another generation was
+    /// admitted after a reset or an import swapped the workspace the call
+    /// took, so it covers a workspace the call never looked at: it is let
+    /// go, and the call is [`Busy`].
+    pub(crate) fn in_generation(self, generation: u64) -> Result<Lease, Busy> {
+        if self.generation() != generation {
+            return Err(Busy);
+        }
+        Ok(self)
+    }
 }
 
 #[cfg(test)]
@@ -1104,11 +1130,6 @@ impl Lease {
     /// The keys the lease holds, in the order it took them.
     pub(crate) fn keys(&self) -> Vec<&str> {
         self.0._guards.iter().map(PathGuard::path).collect()
-    }
-
-    /// The generation the lease was admitted in.
-    pub(crate) fn generation(&self) -> u64 {
-        self.0.generation
     }
 }
 
@@ -1619,12 +1640,12 @@ mod tests {
     async fn a_registry_entry_opens_an_operation_only_for_a_bare_test_body() {
         let registry = Arc::new(crate::doc_sessions::DocRegistry::new());
         assert!(
-            registry.http_read("a.md").await.is_ok(),
+            registry.http_read("a.md", None, None).await.is_ok(),
             "a bare test body is an operation of its own"
         );
         let spawned = tokio::spawn({
             let registry = Arc::clone(&registry);
-            async move { registry.http_read("a.md").await.map(drop) }
+            async move { registry.http_read("a.md", None, None).await.map(drop) }
         });
         let failed = spawned
             .await

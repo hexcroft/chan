@@ -258,25 +258,108 @@ pub(crate) fn cold_authority(
     content: &str,
     stat: &FileStat,
 ) -> Option<(String, u64)> {
-    if content.len() > journal::HASHED_TEXT_LIMIT
-        || content.contains('\r')
-        || stat.size != content.len() as u64
-        || recovery::marked(workspace, path)
-    {
+    if !provable(content, stat) {
         return None;
     }
-    let token = stat.mtime_ns?.to_string();
-    let key = lineage::Key::new(path).ok()?;
-    let store = recovery::existing_store(workspace).ok()??;
-    if !recovery::pair_absent(&store, path).ok()? {
-        return None;
+    match classify_cold(workspace, path, Some((content, stat))) {
+        ColdAuthority::Proved { epoch, version, .. } => Some((epoch, version)),
+        ColdAuthority::Baseless | ColdAuthority::Uncertain => None,
     }
-    let image = key.read(&store).ok()?.select(lineage::Selector::Clean)?;
-    let checkpoint = image.checkpoint?;
-    (checkpoint.version == Some(image.version)
-        && checkpoint.mtime_ns.as_ref() == Some(&token)
-        && checkpoint.matches(content.as_bytes()))
-    .then_some((image.id, image.version))
+}
+
+/// What a cold file's stored history says of the bytes a read found there
+/// ([`classify_cold`]).
+pub(crate) enum ColdAuthority {
+    /// The path's stored clean image proves the bytes: its id, its version
+    /// and the checkpoint that proves them.
+    Proved {
+        epoch: String,
+        version: u64,
+        checkpoint: chan_llm::HostedCheckpoint,
+    },
+    /// The path's recovery is settled and no history proves the bytes: no
+    /// recovery mark and no pair, and no store, no lineage record, or a
+    /// readable one whose clean image does not prove them.
+    Baseless,
+    /// What the path's history holds is not known: a recovery mark, a pair,
+    /// damaged lineage, or a store or a record that could not be read.
+    Uncertain,
+}
+
+/// Classify the authority of a cold file's bytes three ways
+/// ([`ColdAuthority`]), for a caller that holds the path's read hold. `text`
+/// is the file's text and its stat where the read buffered them; a file past
+/// the buffered bound is never proved, and is only told baseless from
+/// uncertain. What fails to read is uncertain, never baseless.
+pub(crate) fn classify_cold(
+    workspace: &Workspace,
+    path: &str,
+    text: Option<(&str, &FileStat)>,
+) -> ColdAuthority {
+    if recovery::marked(workspace, path) {
+        return ColdAuthority::Uncertain;
+    }
+    let Ok(key) = lineage::Key::new(path) else {
+        return ColdAuthority::Uncertain;
+    };
+    let store = match recovery::existing_store(workspace) {
+        Ok(Some(store)) => store,
+        Ok(None) => return ColdAuthority::Baseless,
+        Err(_) => return ColdAuthority::Uncertain,
+    };
+    if !matches!(recovery::pair_absent(&store, path), Ok(true)) {
+        return ColdAuthority::Uncertain;
+    }
+    let metadata = match key.read(&store) {
+        Ok(lineage::Metadata::Missing) => return ColdAuthority::Baseless,
+        Ok(lineage::Metadata::Damaged) | Err(_) => return ColdAuthority::Uncertain,
+        Ok(metadata) => metadata,
+    };
+    let Some(image) = metadata.select(lineage::Selector::Clean) else {
+        return ColdAuthority::Baseless;
+    };
+    let proved = image.checkpoint.filter(|checkpoint| {
+        text.is_some_and(|(content, stat)| {
+            provable(content, stat)
+                && checkpoint.version == Some(image.version)
+                && checkpoint.mtime_ns == stat.mtime_ns.map(|ns| ns.to_string())
+                && checkpoint.matches(content.as_bytes())
+        })
+    });
+    match proved {
+        Some(checkpoint) => ColdAuthority::Proved {
+            epoch: image.id,
+            version: image.version,
+            checkpoint: hosted_checkpoint(checkpoint),
+        },
+        None => ColdAuthority::Baseless,
+    }
+}
+
+/// Whether a clean image could prove `content`, read with `stat`: text the
+/// journal hashes, with no carriage return, of the stat's size and with a
+/// time to compare.
+fn provable(content: &str, stat: &FileStat) -> bool {
+    content.len() <= journal::HASHED_TEXT_LIMIT
+        && !content.contains('\r')
+        && stat.size == content.len() as u64
+        && stat.mtime_ns.is_some()
+}
+
+/// A lineage checkpoint as a hosted base carries it: the same fields.
+fn hosted_checkpoint(checkpoint: Checkpoint) -> chan_llm::HostedCheckpoint {
+    let Checkpoint {
+        version,
+        mtime_ns,
+        size,
+        sha256,
+    } = checkpoint;
+    chan_llm::HostedCheckpoint {
+        version,
+        mtime_ns,
+        size,
+        sha256,
+    }
 }
 
 #[cfg(test)]
@@ -409,8 +492,17 @@ pub(crate) enum HeldWriter {
 }
 
 pub(crate) enum DocRead {
-    Live(HttpReadView),
+    Live(HttpReadView, HostedEvidence),
     Cold { hold: ReadHold, may_label: bool },
+}
+
+/// What a hosted read's base needs of a live document beside its
+/// [`HttpReadView`], which drawings share, read with that view under the
+/// same state lock.
+pub(crate) struct HostedEvidence {
+    /// The checkpoint of the session's image: the file last proved on disk
+    /// for its history, or none.
+    pub(crate) checkpoint: Option<chan_llm::HostedCheckpoint>,
 }
 
 /// All live doc sessions, keyed by workspace-relative POSIX path.
@@ -12239,9 +12331,21 @@ impl DocRegistry {
     }
 
     /// The lease serializes a cold read with insertion and publication. A
-    /// prefix claim refuses the pin, and the gate tries again outside it.
-    pub(crate) async fn http_read(&self, path: &str) -> Result<DocRead, Busy> {
-        let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Read, path, None)).await?;
+    /// prefix claim refuses the pin, and the gate tries again outside it,
+    /// until `cutoff` where the caller owes its answer by one. A hosted call
+    /// passes the `generation` it took its workspace in, and a lease of
+    /// another is let go as busy ([`Lease::in_generation`]).
+    pub(crate) async fn http_read(
+        &self,
+        path: &str,
+        cutoff: Option<tokio::time::Instant>,
+        generation: Option<u64>,
+    ) -> Result<DocRead, Busy> {
+        let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Read, path, cutoff)).await?;
+        let lease = match generation {
+            Some(generation) => lease.in_generation(generation)?,
+            None => lease,
+        };
         let hold = ReadHold { lease, _pin: pin };
         let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
         let sessions = self.lock_sessions();
@@ -12255,7 +12359,10 @@ impl DocRegistry {
                     may_label: false,
                 });
             }
-            return Ok(DocRead::Live(session.read_view(&st)));
+            let evidence = HostedEvidence {
+                checkpoint: st.image.checkpoint.clone().map(hosted_checkpoint),
+            };
+            return Ok(DocRead::Live(session.read_view(&st), evidence));
         }
         Ok(DocRead::Cold { hold, may_label })
     }
@@ -12263,6 +12370,13 @@ impl DocRegistry {
     #[cfg(test)]
     pub(crate) fn has_read_pin(&self, path: &str) -> bool {
         self.histories.pinned(path)
+    }
+
+    /// Mark `path`'s history retiring, as a retirement whose pair is
+    /// invalidated and whose selector is not yet removed leaves it.
+    #[cfg(test)]
+    pub(crate) fn test_retiring(&self, path: &str) {
+        self.histories.retirement_owed(path);
     }
 
     fn sessions_snapshot(&self) -> Vec<Arc<DocSession>> {
@@ -34190,7 +34304,10 @@ mod tests {
             for what in ["read", "attach"] {
                 let (start, before) = (tokio::time::Instant::now(), gate.test_attempts());
                 let busy = if what == "read" {
-                    matches!(fx.registry.http_read("notes/a.md").await, Err(Busy))
+                    matches!(
+                        fx.registry.http_read("notes/a.md", None, None).await,
+                        Err(Busy)
+                    )
                 } else {
                     let attached = fx
                         .registry
@@ -34205,7 +34322,11 @@ mod tests {
                 assert_eq!(gate.test_keys_in_use(), 0, "{what} holds nothing");
             }
             drop(claim);
-            assert!(fx.registry.http_read("notes/a.md").await.is_ok());
+            assert!(fx
+                .registry
+                .http_read("notes/a.md", None, None)
+                .await
+                .is_ok());
             assert!(fx
                 .registry
                 .attach(&fx.workspace, "notes/a.md", "w1", None)

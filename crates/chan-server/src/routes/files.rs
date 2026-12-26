@@ -1638,8 +1638,8 @@ pub async fn api_read_file(
     };
     // Copy a live view atomically. A cold lookup carries the path's lease
     // and the pin only as far as the disk read, never into the response body.
-    let held = match state.doc_sessions.http_read(&path).await {
-        Ok(crate::doc_sessions::DocRead::Live(view)) => {
+    let held = match state.doc_sessions.http_read(&path, None, None).await {
+        Ok(crate::doc_sessions::DocRead::Live(view, _)) => {
             return read_via_session(&workspace, view, &path, &query).await;
         }
         Ok(crate::doc_sessions::DocRead::Cold { hold, may_label }) => (hold, may_label),
@@ -21644,7 +21644,7 @@ mod doc_divert_tests {
             gate.fences().covers(crate::path_gate::ROOT_KEY),
             gate.fences().covers("new.md"),
         );
-        let mut read = Box::pin(state.doc_sessions.http_read("other.md"));
+        let mut read = Box::pin(state.doc_sessions.http_read("other.md", None, None));
         let held_back = futures::poll!(read.as_mut()).is_pending();
         let lease = lease.downgrade();
         let answered = read.await.is_ok();
@@ -27352,7 +27352,7 @@ mod text_safety_tests {
         let _ = removing.await;
         assert!(!workspace.try_exists("notes").unwrap());
         assert_eq!(docs.gate().test_users("notes/a.md"), 1);
-        let mut pending = std::pin::pin!(docs.http_read("notes/new.md"));
+        let mut pending = std::pin::pin!(docs.http_read("notes/new.md", None, None));
         assert!(futures::poll!(&mut pending).is_pending());
         assert!(!docs.has_read_pin("notes/new.md"));
         held.release();
@@ -33789,14 +33789,14 @@ mod text_safety_tests {
         assert_eq!(destination(), None);
         assert!(source().is_some());
         assert_eq!(docs.gate().test_users("to/sub/a.md"), 0);
-        let mut pending_source = std::pin::pin!(docs.http_read("from/new.md"));
+        let mut pending_source = std::pin::pin!(docs.http_read("from/new.md", None, None));
         assert!(futures::poll!(&mut pending_source).is_pending());
         assert!(!docs.has_read_pin("from/new.md"));
-        let mut pending = std::pin::pin!(docs.http_read("to/new.md"));
+        let mut pending = std::pin::pin!(docs.http_read("to/new.md", None, None));
         assert!(futures::poll!(&mut pending).is_pending());
         assert!(!docs.has_read_pin("to/new.md"));
         assert_eq!(docs.gate().test_users("from/sub/a.md"), 0);
-        let mut sibling = std::pin::pin!(docs.http_read("together/new.md"));
+        let mut sibling = std::pin::pin!(docs.http_read("together/new.md", None, None));
         assert!(futures::poll!(&mut sibling).is_ready());
         assert!(held.send(()).is_ok());
         let _read = tokio::time::timeout(std::time::Duration::from_secs(10), pending)

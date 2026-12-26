@@ -50,6 +50,7 @@ pub mod handoff;
 mod handover_bus;
 #[cfg(all(test, unix))]
 mod host_release_test_support;
+mod hosted_text;
 mod indexer;
 #[cfg(unix)]
 mod local_socket;
