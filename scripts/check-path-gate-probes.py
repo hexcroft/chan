@@ -5,8 +5,13 @@
 `chan_gate_probe` cfg. Each probe's planted line ends in a `// gate-probe:
 <value>` comment, and the identifier it plants is a field or method access on
 that line: `read` reaches the read view, which must compile, and every other
-value reaches past a module boundary, which must not. Each probe is compiled
-alone with
+value reaches past a module boundary, which must not. The module is lexed
+whole, as rustc lexes it, so a marker is a `//` line comment and an access is
+a `.` token then the identifier's token: nothing inside a block comment
+(nested or spanning lines) or a string, byte, C, raw or char literal counts.
+A planted line holds no macro invocation, and its access is not inside one,
+since a macro decides what rustc compiles in place of the written tokens.
+Each probe is compiled alone with
 
   cargo rustc -p chan-server --lib --locked --profile check \\
       --message-format=json [--no-default-features] \\
@@ -20,8 +25,13 @@ chan-server lib target carrying the expected code, whose one primary span
 starts at the planted identifier. A warning, including one `-D warnings`
 raised to an error (its code is a lint name, not an E-code), a diagnostic from
 another package or target, a second error, a crash without a compiler message
-and output that is not cargo's JSON all fail. Both feature sets always run, so
-a failure in the first does not hide the second.
+and output that is not cargo's JSON all fail, and so does an expected error
+with any span, primary, secondary or on a child note, that a macro expansion
+produced. Every compile must end in exactly one build-finished record, the
+last on stdout, whose success agrees with the exit status; the control must
+also report a compiler-artifact record from the chan-server lib target. A
+cargo ended by a signal fails whatever it printed. Both feature sets always
+run, so a failure in the first does not hide the second.
 
   check-path-gate-probes.py [--repo-root DIR] [--probe-file PATH] [-v]
 
@@ -34,9 +44,10 @@ Cargo's stderr (its progress and any error it hits before rustc runs) passes
 through to this script's stderr; only stdout, the JSON, is read.
 
 Exits 0 when all 14 compiles end as expected, 1 with one line per invocation
-that did not, and 2 when it cannot run (no cargo on PATH, an unreadable probe
-file, a missing, repeated or unknown marker, or a planted identifier that is
-not on its marker's line exactly once).
+that did not, and 2 when it cannot run (no cargo on PATH, an unreadable or
+unlexable probe file, a missing, repeated or unknown marker, a planted
+identifier that is not on its marker's line exactly once, or a macro on or
+around a planted line).
 """
 
 from __future__ import annotations
@@ -96,7 +107,6 @@ FEATURE_SETS = (
 )
 
 MARKER = re.compile(r"//\s*gate-probe:(?P<value>.*)$")
-CHAR_LITERAL = re.compile(r"'(?:\\.|[^\\'])'")
 # rustc's own error codes; any other code names a lint.
 ERROR_CODE = re.compile(r"E\d{4}")
 
@@ -124,58 +134,182 @@ def layout(root: Path) -> Layout:
     return Layout(root, root / MANIFEST, root / PROBE_MODULE)
 
 
-def split_comment(line: str) -> tuple[str, str]:
-    """The line's code before its `//` comment, and the comment.
+# Rust's token shapes, enough to tell code from comments and literals across
+# the whole file. Prefixed literals come before identifiers so `b"x"` is not
+# `b` then a string, and char literals before lifetimes so `'a'` is a char. A
+# block comment or a raw string only opens here and lex() finds its end: block
+# comments nest, and a raw string ends at a quote with its own count of `#`.
+_TOKEN = re.compile(
+    r"""
+    (?P<space>[ \t\n\r\x0b\x0c\x85\u200e\u200f\u2028\u2029]+)
+  | (?P<comment>//[^\n]*)
+  | (?P<block_comment>/\*)
+  | (?P<raw_string>(?:br|cr|r)(?P<hashes>\#*)")
+  | (?P<string>[bc]?"[^"\\]*(?:\\(?s:.)[^"\\]*)*")
+  | (?P<char>b?'(?:[^'\\\n\r\t]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]*\}|[^\n]))')
+  | (?P<lifetime>'(?:r\#)?[^\W\d]\w*)
+  | (?P<unterminated>[bc]?"|b?')
+  | (?P<raw_ident>r\#[^\W\d]\w*)
+  | (?P<ident>[^\W\d]\w*)
+  | (?P<number>(?:0b[0-9_]*|0o[0-9_]*|0x[0-9a-fA-F_]*|[0-9][0-9_]*)
+        (?:\.(?![.]|[^\W\d])(?:[0-9][0-9_]*(?:[eE][+-]?[0-9_]*)?)?|[eE][+-]?[0-9_]*)?
+        (?:[^\W\d]\w*)?)
+  | (?P<punct>>>=|<<=|\.\.\.|\.\.=|::|->|=>|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|/=
+        |%=|\^=|&=|\|=|<<|>>|\.\.|[-+*/%^!&|=<>@.,;:\#$?~])
+  | (?P<open>[(\[{])
+  | (?P<close>[)\]}])
+  | (?P<bad>(?s:.))
+    """,
+    re.VERBOSE,
+)
+_LITERALS = frozenset({"raw_string", "string", "char", "number"})
+_BLOCK_MARK = re.compile(r"/\*|\*/")
+_CLOSER = {"(": ")", "[": "]", "{": "}"}
+# No keyword names a macro, so `if !x` or `return !x` invokes none.
+KEYWORDS = frozenset(
+    "as async await break const continue crate dyn else enum extern false fn for if impl in let"
+    " loop match mod move mut pub ref return self Self static struct super trait true type unsafe"
+    " use where while abstract become box do final gen macro override priv try typeof unsized"
+    " virtual yield".split()
+)
 
-    String and character literals in the code are blanked to spaces, keeping
-    every column, so neither an identifier nor a `//` inside one counts.
-    """
-    code: list[str] = []
-    in_string = False
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if in_string:
-            if char == "\\" and index + 1 < len(line):
-                code.append("  ")
-                index += 2
-                continue
-            in_string = char != '"'
-            code.append(char if char == '"' else " ")
-        elif char == '"':
-            in_string = True
-            code.append(char)
-        elif line.startswith("//", index):
-            return "".join(code), line[index:]
-        elif (literal := CHAR_LITERAL.match(line, index)) is not None:
-            code.append("'" + " " * (len(literal.group()) - 2) + "'")
-            index = literal.end()
+
+@dataclass(frozen=True)
+class Token:
+    # comment (a `//` line comment, doc comments included), literal,
+    # lifetime, ident, raw_ident, punct, open or close.
+    kind: str
+    text: str
+    line: int
+    column: int
+
+
+class LexError(Exception):
+    """Source rustc would not lex, or delimiters that do not pair."""
+
+    def __init__(self, message: str, line: int, column: int) -> None:
+        super().__init__(f"{line}:{column}: {message}")
+
+
+def block_comment_end(text: str, start: int) -> int:
+    """The offset just past the block comment opening at START, counting
+    nested comments as rustc does, or -1 when it never closes."""
+    depth = 0
+    pos = start
+    while (mark := _BLOCK_MARK.search(text, pos)) is not None:
+        depth += 1 if mark.group() == "/*" else -1
+        pos = mark.end()
+        if depth == 0:
+            return pos
+    return -1
+
+
+def lex(text: str) -> list[Token]:
+    """Every token of TEXT but whitespace and block comments, at rustc's
+    1-based line and column: lines end at `\\n` alone and columns count
+    characters. Line comments stay, since the markers are in them."""
+    tokens: list[Token] = []
+    # rustc drops a leading byte order mark before it counts columns.
+    pos = 1 if text.startswith("\ufeff") else 0
+    line, line_start = 1, pos
+    while pos < len(text):
+        column = pos - line_start + 1
+        match = _TOKEN.match(text, pos)
+        # `bad` takes any one character, so a match always has a group.
+        if match is None or match.lastgroup is None:
+            raise LexError("no token", line, column)
+        kind, end = match.lastgroup, match.end()
+        if kind == "block_comment":
+            end = block_comment_end(text, pos)
+            if end < 0:
+                raise LexError("unterminated block comment", line, column)
+        elif kind == "raw_string":
+            close = '"' + match.group("hashes")
+            found = text.find(close, end)
+            if found < 0:
+                raise LexError("unterminated raw string", line, column)
+            end = found + len(close)
+        elif kind == "unterminated":
+            raise LexError("unterminated literal", line, column)
+        elif kind == "bad":
+            raise LexError(f"unexpected character {match.group()!r}", line, column)
+        if kind not in ("space", "block_comment"):
+            shape = "literal" if kind in _LITERALS else kind
+            tokens.append(Token(shape, text[pos:end], line, column))
+        newlines = text.count("\n", pos, end)
+        if newlines:
+            line += newlines
+            line_start = text.rfind("\n", pos, end) + 1
+        pos = end
+    return tokens
+
+
+def macro_name(code: Sequence[Token], index: int) -> Token | None:
+    """CODE[index] when it names a macro: a name that is not a keyword with a
+    lone `!` after it, as in `fake!(..)`, `std::println!{..}` and the
+    `macro_rules!` that defines one."""
+    token = code[index]
+    named = token.kind == "raw_ident" or (token.kind == "ident" and token.text not in KEYWORDS)
+    bang = index + 1 < len(code) and (code[index + 1].kind, code[index + 1].text) == ("punct", "!")
+    return token if named and bang else None
+
+
+def macro_input(code: Sequence[Token]) -> dict[int, Token]:
+    """The index in CODE of every token between a macro's delimiters, mapped
+    to the macro's name: rustc compiles the expansion there, not those
+    tokens. LexError when the delimiters do not pair."""
+    opens: dict[int, Token] = {}
+    for index in range(len(code)):
+        name = macro_name(code, index)
+        if name is None:
             continue
-        else:
-            code.append(char)
-        index += 1
-    return "".join(code), ""
+        after = index + 2
+        if name.text == "macro_rules" and after < len(code) and code[after].kind == "ident":
+            after += 1
+        if after < len(code) and code[after].kind == "open":
+            opens[after] = name
+    inside: dict[int, Token] = {}
+    groups: list[tuple[Token, Token | None]] = []
+    for index, token in enumerate(code):
+        if token.kind == "open":
+            enclosing = groups[-1][1] if groups else None
+            groups.append((token, opens.get(index, enclosing)))
+        elif token.kind == "close":
+            if not groups or _CLOSER[groups[-1][0].text] != token.text:
+                raise LexError(f"unmatched `{token.text}`", token.line, token.column)
+            groups.pop()
+        elif groups and groups[-1][1] is not None:
+            inside[index] = groups[-1][1]
+    if groups:
+        opened = groups[-1][0]
+        raise LexError(f"unclosed `{opened.text}`", opened.line, opened.column)
+    return inside
 
 
 def planted_sites(text: str, source: str) -> dict[str, Site]:
     """Each probe's site, read from its marker. CannotRun names every marker
-    that is missing, repeated or unknown, and every planted identifier that
-    is not in its line's code exactly once."""
+    that is missing, repeated or unknown, every planted identifier that is
+    not a member access on its marker's line exactly once, every planted
+    line that invokes a macro or lies inside one, and source that does not
+    lex."""
     by_value = {probe.value: probe for probe in PROBES}
+    try:
+        tokens = lex(text)
+        code = [token for token in tokens if token.kind != "comment"]
+        in_macro = macro_input(code)
+    except LexError as error:
+        raise CannotRun(f"{source}:{error}") from error
     lines_of: dict[str, list[int]] = {}
     problems: list[str] = []
-    # rustc numbers lines by `\n` alone; str.splitlines would also split on
-    # form feeds and Unicode separators and shift every line after one.
-    lines = [line.removesuffix("\r") for line in text.split("\n")]
-    for number, line in enumerate(lines, 1):
-        marker = MARKER.search(split_comment(line)[1])
+    for token in tokens:
+        marker = MARKER.search(token.text) if token.kind == "comment" else None
         if marker is None:
             continue
         value = marker.group("value").strip()
         if value not in by_value:
-            problems.append(f"{source}:{number}: unknown gate-probe marker {value!r}")
+            problems.append(f"{source}:{token.line}: unknown gate-probe marker {value!r}")
             continue
-        lines_of.setdefault(value, []).append(number)
+        lines_of.setdefault(value, []).append(token.line)
     sites: dict[str, Site] = {}
     for probe in PROBES:
         numbers = lines_of.get(probe.value, [])
@@ -186,17 +320,36 @@ def planted_sites(text: str, source: str) -> dict[str, Site]:
             )
             continue
         number = numbers[0]
-        code = split_comment(lines[number - 1])[0]
-        access = re.compile(rf"(?<!\.)\.{re.escape(probe.identifier)}(?!\w)")
-        found = [match.start() for match in access.finditer(code)]
+        on_line = [index for index, token in enumerate(code) if token.line == number]
+        found = [
+            index
+            for index in on_line
+            if (code[index].kind, code[index].text) == ("ident", probe.identifier)
+            and index > 0
+            and (code[index - 1].kind, code[index - 1].text) == ("punct", ".")
+        ]
         if len(found) != 1:
             problems.append(
                 f"{source}:{number}: the {probe.value!r} probe's code has "
                 f"`.{probe.identifier}` {len(found)} times, expected once"
             )
             continue
-        # The identifier starts one past the dot; columns are 1-based.
-        sites[probe.value] = Site(number, found[0] + 2)
+        macros = [name for name in (macro_name(code, index) for index in on_line) if name]
+        if macros:
+            problems.append(
+                f"{source}:{number}: the {probe.value!r} probe's line invokes "
+                f"`{macros[0].text}!`, which decides what compiles there"
+            )
+            continue
+        macro = in_macro.get(found[0])
+        if macro is not None:
+            problems.append(
+                f"{source}:{number}: the {probe.value!r} probe's `.{probe.identifier}` is "
+                f"input to `{macro.text}!` from line {macro.line}, not code"
+            )
+            continue
+        # rustc's span for a member access starts at the identifier.
+        sites[probe.value] = Site(number, code[found[0]].column)
     if problems:
         raise CannotRun("; ".join(problems))
     return sites
@@ -281,15 +434,23 @@ class Span:
 
 
 @dataclass(frozen=True)
-class Diagnostic:
+class Origin:
+    """The package and target a cargo record names."""
+
     package_id: str
     manifest_path: str
     target_kind: tuple[str, ...]
     target_name: str
+
+
+@dataclass(frozen=True)
+class Diagnostic(Origin):
     level: str
     code: str | None
     message: str
     primary: tuple[Span, ...]
+    # Each span, of the message or of a child note, a macro expansion made.
+    expansions: tuple[str, ...]
 
     def summary(self) -> str:
         where = ", ".join(f"{s.file_name}:{s.line}:{s.column}" for s in self.primary)
@@ -302,6 +463,11 @@ class Output:
     # compile with none at all is cargo failing before rustc reported.
     messages: int
     diagnostics: tuple[Diagnostic, ...]
+    # Each compiler-artifact record's origin: a unit cargo built or found
+    # fresh.
+    artifacts: tuple[Origin, ...]
+    # Every record's reason, in stdout order.
+    reasons: tuple[str, ...]
     problems: tuple[str, ...]
 
 
@@ -325,12 +491,53 @@ def is_bookkeeping(level: str, code: str | None, spans: list[Any], message: str)
     )
 
 
-def compiler_message(record: dict[str, Any]) -> Diagnostic | None:
-    message = field(record, "message", dict)
+def origin_of(record: dict[str, Any]) -> Origin:
     target = field(record, "target", dict)
     kind = field(target, "kind", list)
     if not all(isinstance(k, str) for k in kind):
         raise Malformed(f"target kind is {kind!r}")
+    return Origin(
+        field(record, "package_id", str),
+        field(record, "manifest_path", str),
+        tuple(kind),
+        field(target, "name", str),
+    )
+
+
+def expansion_of(span: Any) -> str | None:
+    """The macro whose expansion made SPAN, or None for source as written.
+    rustc writes the key on every span, null for written source."""
+    if not isinstance(span, dict) or "expansion" not in span:
+        raise Malformed("a span has no 'expansion' field")
+    if span["expansion"] is None:
+        return None
+    return field(span["expansion"], "macro_decl_name", str)
+
+
+def expansions(message: dict[str, Any], child: bool = False) -> list[str]:
+    """Each span of MESSAGE, or of a child note or help under it, that a
+    macro expansion made: the planted line's tokens are then not what rustc
+    compiled and checked there."""
+    found: list[str] = []
+    for span in field(message, "spans", list):
+        macro = expansion_of(span)
+        if macro is None:
+            continue
+        if child:
+            role = "a child's span"
+        elif field(span, "is_primary", bool):
+            role = "the primary span"
+        else:
+            role = "a secondary span"
+        found.append(f"{role} comes from {macro}")
+    for note in field(message, "children", list):
+        found += expansions(note, child=True)
+    return found
+
+
+def compiler_message(record: dict[str, Any]) -> Diagnostic | None:
+    origin = origin_of(record)
+    message = field(record, "message", dict)
     level = field(message, "level", str)
     text = field(message, "message", str)
     spans = field(message, "spans", list)
@@ -347,14 +554,15 @@ def compiler_message(record: dict[str, Any]) -> Diagnostic | None:
         if field(span, "is_primary", bool)
     )
     return Diagnostic(
-        field(record, "package_id", str),
-        field(record, "manifest_path", str),
-        tuple(kind),
-        field(target, "name", str),
+        origin.package_id,
+        origin.manifest_path,
+        origin.target_kind,
+        origin.target_name,
         level,
         code,
         text,
         primary,
+        tuple(expansions(message)),
     )
 
 
@@ -366,12 +574,15 @@ def parse_output(completed: Completed) -> Output:
         lines.pop()
     messages = 0
     diagnostics: list[Diagnostic] = []
+    artifacts: list[Origin] = []
+    reasons: list[str] = []
     problems: list[str] = []
     for number, line in enumerate(lines, 1):
         try:
             record = json.loads(line)
         except ValueError:
-            return Output(messages, (), (f"stdout line {number} is not JSON: {line[:120]!r}",))
+            problem = f"stdout line {number} is not JSON: {line[:120]!r}"
+            return Output(messages, (), (), (), (problem,))
         try:
             reason = field(record, "reason", str)
             if reason == "compiler-message":
@@ -379,6 +590,8 @@ def parse_output(completed: Completed) -> Output:
                 diagnostic = compiler_message(record)
                 if diagnostic is not None:
                     diagnostics.append(diagnostic)
+            elif reason == "compiler-artifact":
+                artifacts.append(origin_of(record))
             elif reason == "build-finished":
                 success = field(record, "success", bool)
                 if success != (completed.returncode == 0):
@@ -386,11 +599,36 @@ def parse_output(completed: Completed) -> Output:
                         f"build-finished says success={str(success).lower()} "
                         f"but cargo exited {completed.returncode}"
                     )
-            elif reason not in ("compiler-artifact", "build-script-executed"):
+            elif reason != "build-script-executed":
                 raise Malformed(f"unknown record reason {reason!r}")
         except Malformed as error:
-            return Output(messages, (), (f"stdout line {number} is not a cargo record: {error}",))
-    return Output(messages, tuple(diagnostics), tuple(problems))
+            problem = f"stdout line {number} is not a cargo record: {error}"
+            return Output(messages, (), (), (), (problem,))
+        reasons.append(reason)
+    return Output(
+        messages, tuple(diagnostics), tuple(artifacts), tuple(reasons), tuple(problems)
+    )
+
+
+def completion_problems(output: Output) -> list[str]:
+    """Cargo ends every build, failed or not, with one build-finished record
+    and prints nothing after it. Without that the stream was cut short, so
+    the diagnostics it carries may not be all there were."""
+    finished = [
+        number for number, reason in enumerate(output.reasons, 1) if reason == "build-finished"
+    ]
+    if not finished:
+        return ["no build-finished record: cargo's output stops before its build ended"]
+    problems: list[str] = []
+    if len(finished) > 1:
+        lines = ", ".join(map(str, finished))
+        problems.append(
+            f"{len(finished)} build-finished records, on stdout lines {lines}, expected one"
+        )
+    if finished[0] < len(output.reasons):
+        after = output.reasons[finished[0]]
+        problems.append(f"stdout line {finished[0] + 1} ({after}) comes after build-finished")
+    return problems
 
 
 def same_file(path: str | Path, expected: Path, root: Path) -> bool:
@@ -404,7 +642,9 @@ def same_file(path: str | Path, expected: Path, root: Path) -> bool:
     )
 
 
-def in_lib_target(diagnostic: Diagnostic, where: Layout) -> bool:
+def in_lib_target(diagnostic: Origin, where: Layout) -> bool:
+    """Whether a record, a diagnostic or an artifact, comes from this tree's
+    chan-server lib target: its manifest, then the target's kind and name."""
     return (
         same_file(diagnostic.manifest_path, where.manifest, where.root)
         and diagnostic.target_kind == ("lib",) and diagnostic.target_name == LIB_TARGET
@@ -438,6 +678,10 @@ def control_problems(completed: Completed, output: Output, where: Layout) -> lis
     if completed.returncode != 0:
         alone = "" if problems else " with no diagnostic"
         problems.insert(0, f"cargo exited {completed.returncode}{alone}")
+    elif not any(in_lib_target(artifact, where) for artifact in output.artifacts):
+        # A clean exit says only that cargo finished; the lib's own artifact
+        # record says it checked the lib with the probe in it.
+        problems.append("no compiler-artifact record from the chan-server lib target")
     return problems
 
 
@@ -480,6 +724,7 @@ def mismatches(probe: Probe, site: Site, error: Diagnostic, where: Layout) -> li
         problems.append(f"wrong level {error.level}: {error.summary()}")
     if error.code != probe.code:
         problems.append(f"wrong code {error.code or 'none'}: {error.summary()}")
+    problems += [f"macro expansion, {made}: {error.summary()}" for made in error.expansions]
     if len(error.primary) != 1:
         problems.append(f"{len(error.primary)} primary spans, expected one: {error.summary()}")
         return problems
@@ -496,6 +741,9 @@ def mismatches(probe: Probe, site: Site, error: Diagnostic, where: Layout) -> li
 
 def verdict(invocation: Invocation, site: Site, completed: Completed, where: Layout) -> list[str]:
     """What is wrong with one compile, or nothing."""
+    if completed.returncode < 0:
+        # An interrupted compile proves nothing, whatever it printed first.
+        return [f"cargo ended by signal {-completed.returncode}"]
     output = parse_output(completed)
     if output.problems:
         return list(output.problems)
@@ -504,6 +752,9 @@ def verdict(invocation: Invocation, site: Site, completed: Completed, where: Lay
             f"cargo crashed: exit {completed.returncode} with no compiler message "
             "(its stderr above says why)"
         ]
+    unfinished = completion_problems(output)
+    if unfinished:
+        return unfinished
     if invocation.probe.code is None:
         return control_problems(completed, output, where)
     return negative_problems(invocation.probe, site, completed, output, where)

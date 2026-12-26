@@ -6,9 +6,10 @@ Each case writes a probe module into a scratch tree laid out like the
 workspace and hands main() a fake cargo through its runner seam. The fake
 answers each of the 14 compiles with records shaped as cargo 1.95 and rustc
 1.95 print them (built below: field names, nesting, the failure notes, a lint
-`-D warnings` raises to an error), and a case changes one answer. Only the
-real-runner case spawns anything, and that is a stand-in script named cargo;
-no case compiles.
+`-D warnings` raises to an error, a macro expansion), and a case changes one
+answer. Two cases spawn a process: the real-runner case runs a stand-in
+script named cargo, and the formatter case pipes the probe module through the
+pinned rustfmt, which it requires on PATH. No case compiles.
 
 CHECK_PATH_GATE_PROBES names a copy of the checker to test instead of the
 script beside this one.
@@ -20,6 +21,9 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -40,6 +44,8 @@ checker = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = checker
 spec.loader.exec_module(checker)
 
+# The checkout this file is in: its rust-toolchain.toml pins the formatter.
+REPO = Path(__file__).resolve().parents[1]
 MODULE = "crates/chan-server/src/routes/gate_probe.rs"
 VALUES = ("read", "mutator", "getter", "cell", "pin", "capability", "scope")
 IDENTIFIERS = {
@@ -61,17 +67,20 @@ CODES = {
 }
 # Each probe's subject and planted line, as the module plants them.
 PROBES = {
-    "read": (
-        "state: &crate::state::AppState",
-        'let _ = state.workspace.read_view().map(|v| (v.read_text("a.md").is_ok(), '
-        'v.list("").is_ok()));',
-    ),
+    "read": ("state: &crate::state::AppState", "let view = state.workspace.read_view();"),
     "mutator": ("view: &crate::state::ReadView", 'let _ = view.write_text("a.md", "x");'),
     "getter": ("state: &crate::state::AppState", "let _ = state.workspace.try_workspace();"),
     "cell": ("state: &crate::state::AppState", "let _ = &state.workspace.cell;"),
     "pin": ("view: &crate::state::ReadView", "let _ = &view.pinned;"),
     "capability": ("ticket: &crate::state::GateTicket", "let _ = &ticket.binding;"),
     "scope": ("state: &crate::state::AppState", "let _ = &state.workspace.scope;"),
+}
+# Lines after a planted line in its fn. The control maps what its marked line
+# bound on a line of its own: rustfmt puts each link of one long chain from
+# `state` to the map on its own line, which leaves the marker on the map's
+# line and `.read_view()` on another.
+FOLLOWING = {
+    "read": ('let _ = view.map(|v| (v.read_text("a.md").is_ok(), v.list("").is_ok()));',),
 }
 
 
@@ -82,6 +91,7 @@ def probe_module() -> str:
             f'#[cfg(chan_gate_probe = "{value}")]',
             f"fn {value}({subject}) {{",
             f"    {planted} // gate-probe: {value}",
+            *(f"    {line}" for line in FOLLOWING.get(value, ())),
             "}",
             "",
         ]
@@ -178,14 +188,27 @@ def span(
     }
 
 
-def note(level: str, text: str) -> dict[str, Any]:
+def from_macro(spanned: dict[str, Any], macro: str, line: int) -> dict[str, Any]:
+    """SPANNED, a span, as the expansion of MACRO invoked on LINE made it:
+    rustc names the invocation's span, the macro and its definition's span."""
+    return {
+        **spanned,
+        "expansion": {
+            "span": span(MODULE, line, 13, 18, primary=False),
+            "macro_decl_name": macro,
+            "def_site_span": span(MODULE, 3, 1, 40, primary=False),
+        },
+    }
+
+
+def note(level: str, text: str, spans: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return {
         "children": [],
         "code": None,
         "level": level,
         "message": text,
         "rendered": None,
-        "spans": [],
+        "spans": spans or [],
     }
 
 
@@ -410,8 +433,8 @@ class GreenTest(ProbeCheckTest):
         # rustc 1.95 put E0599 for `    let _ = view.write_text(...)` at column
         # 18 and E0616 for `    let _ = &view.pinned;` at column 19.
         sites = checker.read_sites(self.root / MODULE)
-        self.assertEqual((sites["mutator"].line, sites["mutator"].column), (11, 18))
-        self.assertEqual((sites["pin"].line, sites["pin"].column), (26, 19))
+        self.assertEqual((sites["mutator"].line, sites["mutator"].column), (12, 18))
+        self.assertEqual((sites["pin"].line, sites["pin"].column), (27, 19))
         self.assertEqual({v: (s.line, s.column) for v, s in sites.items()}, sites_of(PROBE_TEXT))
 
     def test_failure_notes_and_the_aborting_count_are_not_diagnostics(self) -> None:
@@ -456,7 +479,7 @@ class GreenTest(ProbeCheckTest):
         )
         self.write_module(text)
         sites = checker.read_sites(self.root / MODULE)
-        self.assertEqual((sites["mutator"].line, sites["mutator"].column), (11, 18))
+        self.assertEqual((sites["mutator"].line, sites["mutator"].column), (12, 18))
 
 
 class NegativeOutcomeTest(ProbeCheckTest):
@@ -664,6 +687,131 @@ class CargoOutputTest(ProbeCheckTest):
         self.assert_one_failure("getter", "is not a cargo record", "manifest_path")
 
 
+NO_LIB_ARTIFACT = "no compiler-artifact record from the chan-server lib target"
+
+
+class CompletionTest(ProbeCheckTest):
+    def test_signal_after_the_expected_error(self) -> None:
+        line, column = self.site("mutator")
+        self.answer("mutator", -9, error_at(self.lib, "E0599", MODULE, line, column))
+        self.assert_one_failure("mutator", "cargo ended by signal 9")
+
+    def test_signal_fails_a_negative_whose_records_all_hold(self) -> None:
+        line, column = self.site("pin")
+        self.answer(
+            "pin",
+            -15,
+            error_at(self.lib, "E0616", MODULE, line, column),
+            failure_note(self.lib, "E0616"),
+            finished(False),
+        )
+        self.assert_one_failure("pin", "cargo ended by signal 15")
+
+    def test_control_with_empty_stdout(self) -> None:
+        self.answer("read", 0)
+        self.assert_one_failure("read", "no build-finished record")
+
+    def test_no_build_finished_after_the_expected_error(self) -> None:
+        line, column = self.site("mutator")
+        self.answer(
+            "mutator",
+            101,
+            error_at(self.lib, "E0599", MODULE, line, column),
+            failure_note(self.lib, "E0599"),
+        )
+        self.assert_one_failure("mutator", "no build-finished record")
+
+    def test_two_build_finished_records(self) -> None:
+        line, column = self.site("cell")
+        self.answer(
+            "cell",
+            101,
+            error_at(self.lib, "E0616", MODULE, line, column),
+            failure_note(self.lib, "E0616"),
+            finished(False),
+            finished(False),
+        )
+        self.assert_one_failure(
+            "cell", "2 build-finished records, on stdout lines 3, 4, expected one"
+        )
+
+    def test_compiler_message_after_build_finished(self) -> None:
+        line, column = self.site("scope")
+        self.answer(
+            "scope",
+            101,
+            error_at(self.lib, "E0616", MODULE, line, column),
+            finished(False),
+            failure_note(self.lib, "E0616"),
+        )
+        self.assert_one_failure(
+            "scope", "stdout line 3 (compiler-message) comes after build-finished"
+        )
+
+    def test_artifact_after_build_finished_on_the_control(self) -> None:
+        self.answer("read", 0, finished(True), artifact(self.lib))
+        self.assert_one_failure(
+            "read", "stdout line 2 (compiler-artifact) comes after build-finished"
+        )
+
+    def test_control_without_the_lib_artifact(self) -> None:
+        self.answer("read", 0, artifact(dependency(self.root)), finished(True))
+        self.assert_one_failure("read", NO_LIB_ARTIFACT)
+
+    def test_control_with_an_artifact_from_another_package_only(self) -> None:
+        copy = vendored_chan_server(self.root)
+        self.assertEqual((copy.target["kind"], copy.target["name"]), (["lib"], "chan_server"))
+        self.answer("read", 0, artifact(copy), finished(True))
+        self.assert_one_failure("read", NO_LIB_ARTIFACT)
+
+    def test_control_with_an_artifact_from_another_chan_server_target_only(self) -> None:
+        tool = chan_server(self.root, "bin", "chan_server", "src/main.rs")
+        self.answer("read", 0, artifact(tool), finished(True))
+        self.assert_one_failure("read", NO_LIB_ARTIFACT)
+
+    def test_artifact_missing_its_target(self) -> None:
+        record = artifact(self.lib)
+        del record["target"]
+        self.answer("read", 0, record, finished(True))
+        self.assert_one_failure("read", "stdout line 1 is not a cargo record", "'target'")
+
+
+class MacroExpansionTest(ProbeCheckTest):
+    def test_expected_error_whose_primary_span_a_macro_made(self) -> None:
+        line, column = self.site("mutator")
+        record = error_at(self.lib, "E0599", MODULE, line, column)
+        spans = record["message"]["spans"]
+        spans[0] = from_macro(spans[0], "fake!", line)
+        self.answer("mutator", 101, record, finished(False))
+        self.assert_one_failure("mutator", "macro expansion, the primary span comes from fake!")
+
+    def test_expected_error_with_a_secondary_span_a_macro_made(self) -> None:
+        # A macro that pastes a planted `.write_text` into its body: the
+        # primary span stays on the written identifier, and a secondary one
+        # points into the expansion.
+        line, column = self.site("mutator")
+        record = error_at(self.lib, "E0599", MODULE, line, column)
+        inner = span(MODULE, 3, 30, 10, primary=False)
+        record["message"]["spans"].append(from_macro(inner, "fake!", line))
+        self.answer("mutator", 101, record, finished(False))
+        self.assert_one_failure("mutator", "macro expansion, a secondary span comes from fake!")
+
+    def test_expected_error_with_a_child_span_a_macro_made(self) -> None:
+        line, column = self.site("cell")
+        record = error_at(self.lib, "E0616", MODULE, line, column)
+        inner = from_macro(span(MODULE, 3, 30, 4), "fake!", line)
+        record["message"]["children"].append(note("note", "in this macro invocation", [inner]))
+        self.answer("cell", 101, record, finished(False))
+        self.assert_one_failure("cell", "macro expansion, a child's span comes from fake!")
+
+    def test_span_without_an_expansion_field(self) -> None:
+        line, column = self.site("getter")
+        record = error_at(self.lib, "E0599", MODULE, line, column)
+        del record["message"]["spans"][0]["expansion"]
+        self.answer("getter", 101, record, finished(False))
+        self.assert_one_failure("getter", "is not a cargo record", "no 'expansion' field")
+
+
 class MarkerTest(ProbeCheckTest):
     def test_missing_marker_value(self) -> None:
         self.write_module(replaced(PROBE_TEXT, " // gate-probe: capability", ""))
@@ -672,7 +820,7 @@ class MarkerTest(ProbeCheckTest):
     def test_duplicated_marker_value(self) -> None:
         self.write_module(replaced(PROBE_TEXT, "// gate-probe: scope", "// gate-probe: cell"))
         self.assert_cannot_run(
-            "gate-probe marker 'cell' on lines 21, 36", "marker 'scope' on no line"
+            "gate-probe marker 'cell' on lines 22, 37", "marker 'scope' on no line"
         )
 
     def test_unknown_marker_value(self) -> None:
@@ -696,6 +844,113 @@ class MarkerTest(ProbeCheckTest):
         self.assert_cannot_run(
             "the 'capability' probe's code has `.binding` 0 times, expected once"
         )
+
+    def test_name_without_a_dot_before_it_is_not_a_member_access(self) -> None:
+        self.write_module(replaced(PROBE_TEXT, "let _ = &ticket.binding;", "let binding = &ticket;"))
+        self.assert_cannot_run(
+            "the 'capability' probe's code has `.binding` 0 times, expected once"
+        )
+
+    def test_macro_invocation_on_a_planted_line(self) -> None:
+        # A macro takes the written tokens as input and expands to whatever
+        # it likes, an error at the planted column included.
+        self.write_module(
+            replaced(
+                PROBE_TEXT, 'let _ = view.write_text("a.md", "x");', "let _ = fake!(.write_text);"
+            )
+        )
+        self.assert_cannot_run("the 'mutator' probe's line invokes `fake!`")
+
+    def test_macro_beside_the_planted_access(self) -> None:
+        planted = "let _ = (&state.workspace.scope, line!());"
+        self.write_module(replaced(PROBE_TEXT, "let _ = &state.workspace.scope;", planted))
+        self.assert_cannot_run("the 'scope' probe's line invokes `line!`")
+
+    def test_planted_access_inside_a_macro_opened_on_an_earlier_line(self) -> None:
+        planted = '    let _ = view.write_text("a.md", "x"); // gate-probe: mutator'
+        split = '    let _ = fake!(view\n        .write_text("a.md", "x")); // gate-probe: mutator'
+        self.write_module(replaced(PROBE_TEXT, planted, split))
+        self.assert_cannot_run(
+            "the 'mutator' probe's `.write_text` is input to `fake!` from line 12, not code"
+        )
+
+    def test_planted_access_inside_a_macro_rules_body(self) -> None:
+        planted = '    let _ = view.write_text("a.md", "x"); // gate-probe: mutator'
+        body = (
+            "    macro_rules! fake {\n"
+            '        () => { view.write_text("a.md", "x") }; // gate-probe: mutator\n'
+            "    }"
+        )
+        self.write_module(replaced(PROBE_TEXT, planted, body))
+        self.assert_cannot_run("`.write_text` is input to `macro_rules!` from line 12, not code")
+
+    def test_a_keyword_before_a_bang_is_not_a_macro(self) -> None:
+        planted = "if !false { let _ = &state.workspace.cell; }"
+        text = replaced(PROBE_TEXT, "let _ = &state.workspace.cell;", planted)
+        self.write_module(text)
+        sites = checker.read_sites(self.root / MODULE)
+        self.assertEqual((sites["cell"].line, sites["cell"].column), sites_of(text)["cell"])
+
+
+class LexTest(ProbeCheckTest):
+    """The module is lexed whole: comments and literals hide markers and
+    accesses wherever they start and end."""
+
+    READ = "let view = state.workspace.read_view(); // gate-probe: read"
+
+    def test_member_access_inside_a_block_comment_does_not_count(self) -> None:
+        planted = "let view = state; /* .read_view() */"
+        self.write_module(replaced(PROBE_TEXT, "let view = state.workspace.read_view();", planted))
+        self.assert_cannot_run("the 'read' probe's code has `.read_view` 0 times, expected once")
+
+    def test_control_commented_out_by_a_multi_line_block_comment(self) -> None:
+        commented = f"    /*\n    {self.READ}\n    */"
+        self.write_module(replaced(PROBE_TEXT, f"    {self.READ}", commented))
+        self.assert_cannot_run("gate-probe marker 'read' on no line")
+
+    def test_nested_block_comments_end_at_the_outer_close(self) -> None:
+        commented = f"    /* outer /* inner */\n    {self.READ}\n    */"
+        self.write_module(replaced(PROBE_TEXT, f"    {self.READ}", commented))
+        self.assert_cannot_run("gate-probe marker 'read' on no line")
+
+    def test_marker_inside_a_block_comment_is_not_a_marker(self) -> None:
+        commented = " /* // gate-probe: read\n    */"
+        self.write_module(replaced(PROBE_TEXT, " // gate-probe: read", commented))
+        self.assert_cannot_run("gate-probe marker 'read' on no line")
+
+    def test_member_access_inside_a_raw_string_does_not_count(self) -> None:
+        planted = 'let view = r#"state".read_view()"workspace"#;'
+        self.write_module(replaced(PROBE_TEXT, "let view = state.workspace.read_view();", planted))
+        self.assert_cannot_run("the 'read' probe's code has `.read_view` 0 times, expected once")
+
+    def test_marker_inside_a_multi_line_raw_string_is_not_a_marker(self) -> None:
+        quoted = f'    let _ = r##"\n    {self.READ}\n    "##;'
+        self.write_module(replaced(PROBE_TEXT, f"    {self.READ}", quoted))
+        self.assert_cannot_run("gate-probe marker 'read' on no line")
+
+    def test_marker_inside_multi_line_string_byte_and_c_string_literals(self) -> None:
+        for prefix in ("", "b", "c"):
+            with self.subTest(prefix=prefix):
+                quoted = f'    let _ = {prefix}"\n    {self.READ}\n    ";'
+                self.write_module(replaced(PROBE_TEXT, f"    {self.READ}", quoted))
+                self.assert_cannot_run("gate-probe marker 'read' on no line")
+
+    def test_lifetimes_and_char_literals_around_the_planted_access(self) -> None:
+        text = replaced(
+            PROBE_TEXT,
+            "fn read(state: &crate::state::AppState) {",
+            "fn read<'a>(state: &'a crate::state::AppState) {",
+        )
+        planted = "let view = ('\"', b'\\'', state.workspace.read_view(), '/').2;"
+        text = replaced(text, "let view = state.workspace.read_view();", planted)
+        self.write_module(text)
+        sites = checker.read_sites(self.root / MODULE)
+        self.assertEqual((sites["read"].line, sites["read"].column), sites_of(text)["read"])
+
+    def test_unterminated_block_comment(self) -> None:
+        self.write_module(PROBE_TEXT + "/* never closed\n")
+        line = PROBE_TEXT.count("\n") + 1
+        self.assert_cannot_run(f"gate_probe.rs:{line}:1: unterminated block comment")
 
 
 class RunTest(ProbeCheckTest):
@@ -808,6 +1063,43 @@ class RunTest(ProbeCheckTest):
             self.assertEqual(argv[:2], ["rustc", "-p"])
             self.assertEqual(rustflags, "-D warnings")
             self.assertEqual(os.path.realpath(cwd), os.path.realpath(self.root))
+
+
+def members_at(sites: dict[str, Any], text: str) -> dict[str, tuple[int, int, str]]:
+    """Each site's line and column, and the identifier TEXT has there."""
+    lines = text.split("\n")
+    found = {}
+    for value, site in sites.items():
+        word = re.match(r"\w*", lines[site.line - 1][site.column - 1 :])
+        found[value] = (site.line, site.column, word.group() if word else "")
+    return found
+
+
+class FormatterTest(unittest.TestCase):
+    def test_probe_module_is_rustfmt_stable_and_keeps_its_sites(self) -> None:
+        # A marker must stay on its access's line once the module is
+        # formatted, or the checked-in shape cannot be the one that lands.
+        rustfmt = shutil.which("rustfmt")
+        if rustfmt is None:
+            self.fail("rustfmt is not on PATH; the probe module's shape needs the pinned formatter")
+        result = subprocess.run(
+            [rustfmt, "--edition", "2021", "--emit", "stdout"],
+            input=PROBE_TEXT.encode("utf-8"),
+            capture_output=True,
+            cwd=REPO,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual((result.returncode, result.stderr.decode("utf-8", "replace")), (0, ""))
+        formatted = result.stdout.decode("utf-8")
+        original = members_at(checker.planted_sites(PROBE_TEXT, "the probe module"), PROBE_TEXT)
+        self.assertEqual({value: member for value, (_, _, member) in original.items()}, IDENTIFIERS)
+        try:
+            kept = members_at(checker.planted_sites(formatted, "rustfmt's output"), formatted)
+        except checker.CannotRun as error:
+            self.fail(f"formatting moved a planted site: {error}")
+        self.assertEqual(kept, original)
+        self.assertEqual(formatted, PROBE_TEXT)
 
 
 if __name__ == "__main__":
