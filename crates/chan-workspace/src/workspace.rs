@@ -577,9 +577,242 @@ pub enum RewriteStep {
     Unconfirmed(ChanError),
 }
 
-/// The most keys one graph query of [`Workspace::rewrite_candidates`] holds,
-/// so that each is one statement and one reader checkout.
+/// The most keys one graph query of [`Workspace::rewrite_candidates`] or of
+/// [`Workspace::preview_rewrite`] holds, so that each is one statement: one
+/// reader checkout each in the first, all on its snapshot's one checkout in
+/// the second.
 const REWRITE_KEYS_PER_QUERY: usize = 500;
+
+/// The link rewrite of a move, planned before any of its renames
+/// ([`Workspace::preview_rewrite`]): the rename log's revision as planning
+/// read it with the log, each planned item, and the notes to visit, each
+/// with its path at planning, how planning reached it and whether the
+/// caller's live check took it. [`stands`](Self::stands) reserves the
+/// publication of the move's record where nothing changed the log since
+/// planning read it, and [`project`](Self::project) answers the notes to
+/// visit once the renames that answered true are recorded. It holds no
+/// handle and takes no lock.
+///
+/// A candidate keeps its path at planning, `now`: a backlink's source taken
+/// through the log as planning read it, a moved file's old path, or a
+/// destination of that log itself. A backlink's source as the graph gave it,
+/// the key it links to and the log are not kept: `now` folds in all that the
+/// projection reads of them. Beside `now` is how planning reached the
+/// candidate, any of three at once: as a backlink, as a destination, or as
+/// the moved file of which planned items.
+#[derive(Debug)]
+pub struct RewritePreview {
+    /// The rename log's revision, read with the log under its mutex.
+    revision: u64,
+    /// The rename log's revision itself, shared with its workspace.
+    log_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Each planned item, in the order the plans were given.
+    items: Vec<PlannedItem>,
+    /// The candidates, by planned path, ties by path at planning.
+    candidates: Vec<PlannedCandidate>,
+}
+
+/// A planned item of a [`RewritePreview`]: its plan's source and
+/// destination, which match it to a recorded plan, and the plan's pairs.
+#[derive(Debug)]
+struct PlannedItem {
+    from: String,
+    to: String,
+    pairs: Vec<(String, String)>,
+}
+
+/// A candidate of a [`RewritePreview`]: its path at planning, how planning
+/// reached it, and whether it is live.
+#[derive(Debug, Default)]
+struct PlannedCandidate {
+    /// Its path at planning.
+    now: String,
+    /// A link edge of the graph leads from it into a key.
+    backlink: bool,
+    /// The log as planning read it maps an old name to it.
+    destination: bool,
+    /// The planned items, by index, that move it from `now`.
+    moved: Vec<usize>,
+    /// The caller's live check took it; a moved file never is.
+    live: bool,
+}
+
+impl PlannedCandidate {
+    /// Whether planning reached it as a destination alone.
+    fn only_destination(&self) -> bool {
+        self.destination && !self.backlink && self.moved.is_empty()
+    }
+}
+
+/// The new path of each old path of the pairs of `items`, for exact lookups.
+fn pair_moves<'a>(items: impl IntoIterator<Item = &'a PlannedItem>) -> HashMap<&'a str, &'a str> {
+    items
+        .into_iter()
+        .flat_map(|item| &item.pairs)
+        .map(|(old, new)| (old.as_str(), new.as_str()))
+        .collect()
+}
+
+/// `path` through `moves`: the new path of the pair whose old path it is,
+/// else `path` itself.
+fn moved_path<'a>(moves: &HashMap<&str, &'a str>, path: &'a str) -> &'a str {
+    moves.get(path).copied().unwrap_or(path)
+}
+
+impl RewritePreview {
+    /// Reserve the publication of the move's record where nothing changed
+    /// the rename log since planning read it: one compare-and-swap of the
+    /// log's revision from the even revision planning read to the next, odd
+    /// one, answering the reservation that finishes it
+    /// ([`RenameReservation`]). It answers `None` at once where the revision
+    /// read is odd (a publication was reserved when planning read it), and
+    /// `None` where the revision is no longer the one read: a reservation
+    /// held now or finished since, a change of the log, or a rebuild's
+    /// clear. It takes no lock and never waits, so it never waits behind a
+    /// record's persistence or a clear made under the log's mutex.
+    pub fn stands(&self) -> Option<RenameReservation> {
+        if !self.revision.is_multiple_of(2) {
+            return None;
+        }
+        self.log_revision
+            .compare_exchange(
+                self.revision,
+                self.revision + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()?;
+        Some(RenameReservation {
+            log_revision: Arc::clone(&self.log_revision),
+        })
+    }
+
+    /// The notes to visit once the move's renames are recorded
+    /// ([`RewriteTarget`]). `renamed` holds the plans whose renames answered
+    /// true, as [`Workspace::record_renames`] took them, each matched to its
+    /// planned item by its source and destination. A candidate counts as a
+    /// moved file only where its item renamed: one planning reached only as
+    /// the moved file of items that did not rename is left out, and one that
+    /// is also a backlink or a destination stays at its old path. Each
+    /// target's path is its path at planning taken through the pairs of the
+    /// items that renamed, looked up exactly, never through an item that did
+    /// not; one that is then not a note the graph indexes (`.md`, `.txt`) is
+    /// left out. The answer is sorted by path, each path once: where two
+    /// candidates come to one path the moved file of an item that renamed is
+    /// kept, else the first by path at planning. It reads and writes no file.
+    pub fn project(self, renamed: &[&RenamePlan]) -> Vec<RewriteTarget> {
+        let recorded: HashSet<(&str, &str)> = renamed
+            .iter()
+            .map(|plan| (plan.from_path(), plan.to_path()))
+            .collect();
+        let item_renamed: Vec<bool> = self
+            .items
+            .iter()
+            .map(|item| recorded.contains(&(item.from.as_str(), item.to.as_str())))
+            .collect();
+        let moves = pair_moves(
+            self.items
+                .iter()
+                .zip(&item_renamed)
+                .filter(|(_, renamed)| **renamed)
+                .map(|(item, _)| item),
+        );
+        let mut targets: Vec<(bool, RewriteTarget)> = Vec::new();
+        for candidate in self.candidates {
+            let moved_here = candidate.moved.iter().any(|&item| item_renamed[item]);
+            if !(candidate.backlink || candidate.destination || moved_here) {
+                continue;
+            }
+            let path = moved_path(&moves, &candidate.now).to_owned();
+            if !fs_ops::is_indexable_text(&path) {
+                continue;
+            }
+            let target = RewriteTarget {
+                path,
+                planned_at: candidate.now,
+                live: candidate.live,
+            };
+            targets.push((moved_here, target));
+        }
+        targets.sort_by(|(a_moved, a), (b_moved, b)| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| b_moved.cmp(a_moved))
+                .then_with(|| a.planned_at.cmp(&b.planned_at))
+        });
+        targets.dedup_by(|(_, later), (_, kept)| later.path == kept.path);
+        targets.into_iter().map(|(_, target)| target).collect()
+    }
+}
+
+#[cfg(test)]
+impl RewritePreview {
+    /// Each candidate's path at planning, its planned path and whether it is
+    /// live, in its order.
+    fn listed(&self) -> Vec<(String, String, bool)> {
+        let planned = pair_moves(&self.items);
+        self.candidates
+            .iter()
+            .map(|candidate| {
+                let path = moved_path(&planned, &candidate.now).to_owned();
+                (candidate.now.clone(), path, candidate.live)
+            })
+            .collect()
+    }
+}
+
+/// A publication into the rename log, reserved by
+/// [`RewritePreview::stands`]: while it lives the log's revision is odd, so
+/// no other planning stands and a full rebuild keeps the log. Dropping it
+/// finishes the reservation, moving the revision to the next even one. The
+/// caller drops it once [`Workspace::record_renames`] has returned for the
+/// move, or once the move has renamed nothing; a refusal, a rollback or a
+/// panic that drops it finishes it as well, so none leaves it held. It
+/// takes no lock.
+#[derive(Debug)]
+#[must_use]
+pub struct RenameReservation {
+    log_revision: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for RenameReservation {
+    fn drop(&mut self) {
+        let found = self.log_revision.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(
+            !found.is_multiple_of(2),
+            "a rename reservation was finished at the even revision {found}"
+        );
+    }
+}
+
+/// A note a move's link rewrite visits ([`RewritePreview::project`]).
+#[derive(Debug)]
+pub struct RewriteTarget {
+    path: String,
+    planned_at: String,
+    live: bool,
+}
+
+impl RewriteTarget {
+    /// Its path once the move's recorded renames have renamed, spelled as
+    /// the rename log spells paths.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Its path when the move was planned: the path the caller's live check
+    /// was asked about, by which a snapshot of live sessions taken then is
+    /// keyed.
+    pub fn planned_at(&self) -> &str {
+        &self.planned_at
+    }
+
+    /// Whether the caller's live check took it at planning; a file the move
+    /// moves never is.
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+}
 
 /// Result of `Workspace::copy`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1506,6 +1739,105 @@ pub mod rebuild_hooks {
             .remove(&(workspace.paths.graph_dir.clone(), step));
         if let Some(hook) = hook {
             hook();
+        }
+    }
+}
+
+/// Test steps inside the planning of a move's link rewrite
+/// ([`Workspace::preview_rewrite`]): a one-shot hook after its graph batches
+/// and before its read transaction ends, handed that transaction's snapshot,
+/// and a fault that fails each of its graph batches before its query.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. Both are keyed by the workspace's graph directory. A
+/// hook runs once, on the planning's own thread, in the next planning of
+/// that workspace that reads the graph, and the guard [`after_batches`]
+/// returns removes a hook no planning ran; a fault holds while the guard
+/// [`fail_graph`] returns lives.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod rewrite_preview_hooks {
+    use super::Workspace;
+    use crate::error::{ChanError, Result};
+    use crate::graph::GraphSnapshot;
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Hook = Box<dyn FnOnce(&GraphSnapshot<'_>) + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+    static FAULTS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no planning ran it.
+    pub struct HookGuard(PathBuf);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Lifts its fault.
+    pub struct FaultGuard(PathBuf);
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once in the next planning of `workspace` that reads the
+    /// graph, after its last batch and inside its read transaction, handed
+    /// the snapshot its batches read.
+    pub fn after_batches(
+        workspace: &Workspace,
+        hook: impl FnOnce(&GraphSnapshot<'_>) + Send + 'static,
+    ) -> HookGuard {
+        let key = workspace.paths.graph_dir.clone();
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        HookGuard(key)
+    }
+
+    /// Fail every graph batch of every planning of `workspace` with
+    /// [`ChanError::Graph`] before its query, while the guard lives.
+    pub fn fail_graph(workspace: &Workspace) -> FaultGuard {
+        let key = workspace.paths.graph_dir.clone();
+        FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone());
+        FaultGuard(key)
+    }
+
+    pub(super) fn before_batch(workspace: &Workspace) -> Result<()> {
+        let failed = FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&workspace.paths.graph_dir);
+        if failed {
+            return Err(ChanError::Graph(
+                "injected link planning graph failure".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(workspace: &Workspace, snapshot: &GraphSnapshot<'_>) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&workspace.paths.graph_dir);
+        if let Some(hook) = hook {
+            hook(snapshot);
         }
     }
 }
@@ -4671,6 +5003,155 @@ impl Workspace {
             log.clone(),
             renamed.iter().flat_map(|plan| plan.moved_files()),
         )
+    }
+
+    /// Plan the link rewrite of a move before any of its renames, and answer
+    /// it ([`RewritePreview`]). `plans` are the move's plans, in the order
+    /// they will be renamed, recorded nowhere. In this order:
+    ///
+    /// - the rename log and its revision are read together under the log's
+    ///   mutex (a poisoned one taken as it is), and the mutex is let go;
+    /// - the keys are every old path of the log as read and of the plans'
+    ///   pairs, with the stems of the `.md` pairs: the keys a
+    ///   [`RewritePlan`] recorded from that log and those plans asks the
+    ///   graph about;
+    /// - where there is a key, the graph's link edges into the keys are read
+    ///   in one snapshot ([`GraphView::snapshot`]), one reader checkout and
+    ///   one read transaction, in batches of at most 500 keys, `cancelled`
+    ///   asked before each (a yes is [`ChanError::Cancelled`]); a graph that
+    ///   cannot be opened, a checkout that times out or a batch that fails is
+    ///   the error, and no part of the listing is answered;
+    /// - the candidates are the source of each edge, taken through the log as
+    ///   read (one lookup, the source itself where the log maps none), each
+    ///   file a plan moves, at its old path, and each path the log as read
+    ///   maps an old name to (a destination), merged by that path, their path
+    ///   at planning; one whose path at planning and planned path (its path
+    ///   at planning through every plan's pairs) are both not a note the
+    ///   graph indexes (`.md`, `.txt`) is left out;
+    /// - a candidate is live where it is no moved file and `live` answers
+    ///   true for its path at planning; a moved file never is, since the move
+    ///   removes the session at its old path;
+    /// - a destination that is nothing else, in planned-path order, is kept
+    ///   where it is live or where a look at its path finds a regular file,
+    ///   the look's judgment let go at once, `cancelled` asked before each
+    ///   look; no entry, a folder or a special file leaves it out, and a look
+    ///   that fails keeps it, for its visit to refuse.
+    ///
+    /// A destination is decided by the disk and `live` alone and reads no
+    /// graph state: a rename is recorded without telling the graph, and a
+    /// forget of its source leaves a former occupant's row at its
+    /// destination, so what the graph holds at a destination or at an old
+    /// name of it proves nothing. `live` is the caller's, since this crate
+    /// sees no sessions. It changes nothing: no file, no graph row, neither
+    /// the log nor its revision. Its cost is one graph statement per 500 keys,
+    /// all on the one checkout, which waits at most 2 s, then one look per
+    /// destination that is nothing else and not live.
+    pub fn preview_rewrite(
+        &self,
+        plans: &[RenamePlan],
+        live: &dyn Fn(&str) -> bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RewritePreview> {
+        let (log, revision) = {
+            let log = self
+                .rename_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                log.clone(),
+                self.rename_log_revision.load(Ordering::Acquire),
+            )
+        };
+        let items: Vec<PlannedItem> = plans
+            .iter()
+            .map(|plan| PlannedItem {
+                from: plan.from.clone(),
+                to: plan.to.clone(),
+                pairs: plan.renamed.clone(),
+            })
+            .collect();
+
+        // The keys of the plan `record_renames` would answer for these plans
+        // over the log as read.
+        let mut effective = log.clone();
+        for (old, new) in items.iter().flat_map(|item| &item.pairs) {
+            redirect(&mut effective, old, new);
+        }
+        let mut keys: Vec<String> = RewritePlan::new(effective, std::iter::empty())
+            .augmented
+            .into_keys()
+            .collect();
+        keys.sort();
+
+        let mut reached: std::collections::BTreeMap<String, PlannedCandidate> =
+            std::collections::BTreeMap::new();
+        if !keys.is_empty() {
+            let edges = self.graph()?.snapshot(|snapshot| {
+                let mut edges = Vec::new();
+                for batch in keys.chunks(REWRITE_KEYS_PER_QUERY) {
+                    if cancelled() {
+                        return Err(ChanError::Cancelled);
+                    }
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    rewrite_preview_hooks::before_batch(self)?;
+                    edges.extend(snapshot.edges_to(batch, &[crate::graph::EdgeKind::Link])?);
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                rewrite_preview_hooks::run(self, snapshot);
+                Ok(edges)
+            })?;
+            for edge in edges {
+                let now = log.get(&edge.src).cloned().unwrap_or(edge.src);
+                reached.entry(now).or_default().backlink = true;
+            }
+        }
+        for (index, plan) in plans.iter().enumerate() {
+            for (old, _) in plan.moved_files() {
+                reached.entry(old.clone()).or_default().moved.push(index);
+            }
+        }
+        for destination in log.values() {
+            reached.entry(destination.clone()).or_default().destination = true;
+        }
+
+        let planned = pair_moves(&items);
+        let mut ordered: Vec<(String, PlannedCandidate)> = Vec::new();
+        for (now, mut candidate) in reached {
+            let planned_path = moved_path(&planned, &now).to_owned();
+            if !fs_ops::is_indexable_text(&now) && !fs_ops::is_indexable_text(&planned_path) {
+                continue;
+            }
+            candidate.live = candidate.moved.is_empty() && live(&now);
+            candidate.now = now;
+            ordered.push((planned_path, candidate));
+        }
+        ordered.sort_by(|(a_planned, a), (b_planned, b)| {
+            a_planned.cmp(b_planned).then_with(|| a.now.cmp(&b.now))
+        });
+
+        let mut candidates = Vec::with_capacity(ordered.len());
+        for (_, candidate) in ordered {
+            if candidate.only_destination() && !candidate.live {
+                if cancelled() {
+                    return Err(ChanError::Cancelled);
+                }
+                let present = match self.fs.judge_name(&candidate.now) {
+                    Ok((_, crate::rooted_fs::Judged::File(_))) => true,
+                    Ok(_) => false,
+                    Err(_) => true,
+                };
+                if !present {
+                    continue;
+                }
+            }
+            candidates.push(candidate);
+        }
+        Ok(RewritePreview {
+            revision,
+            log_revision: Arc::clone(&self.rename_log_revision),
+            items,
+            candidates,
+        })
     }
 
     /// The files a link rewrite of `plan` visits ([`RewriteCandidates`]):
@@ -14645,9 +15126,10 @@ mod tests {
         (memory, disk)
     }
 
-    /// A rewrite plan and its candidates are owned values a thread can send
-    /// and share, and a step's answer one it can send: a plan recorded on one
-    /// thread lists and rewrites its candidates on another.
+    /// A rewrite plan, its candidates, a rewrite preview and its targets are
+    /// owned values a thread can send and share, and a step's answer and a
+    /// rename reservation ones it can send: a plan recorded on one thread
+    /// lists and rewrites its candidates on another.
     #[test]
     fn a_rewrite_plan_recorded_on_one_thread_rewrites_on_another() {
         fn sendable<T: Send + Sync + 'static>() {}
@@ -14655,6 +15137,9 @@ mod tests {
         sendable::<RewritePlan>();
         sendable::<RewriteCandidates>();
         sendable_alone::<RewriteStep>();
+        sendable::<RewritePreview>();
+        sendable::<RewriteTarget>();
+        sendable_alone::<RenameReservation>();
 
         let (_cfg, root, workspace) = fixture();
         plant(
@@ -14980,6 +15465,420 @@ mod tests {
                 paths: vec!["dest/a.md".into(), "live.md".into()],
                 complete: false
             }
+        );
+    }
+
+    /// `(planning path, planned path, live)` rows, owned, to compare with
+    /// [`RewritePreview::listed`].
+    fn preview_rows(rows: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
+        rows.iter()
+            .map(|(now, planned, live)| (now.to_string(), planned.to_string(), *live))
+            .collect()
+    }
+
+    /// Each target's `(path, planned_at, is_live)`, in its order.
+    fn target_rows(targets: Vec<RewriteTarget>) -> Vec<(String, String, bool)> {
+        targets
+            .into_iter()
+            .map(|target| {
+                (
+                    target.path().to_string(),
+                    target.planned_at().to_string(),
+                    target.is_live(),
+                )
+            })
+            .collect()
+    }
+
+    /// A preview's `stands` reserves the publication where the rename log's
+    /// revision is the even one it read, and the revision is then odd; while
+    /// that reservation is held a fresh preview reads the odd revision and
+    /// does not stand, also once the reservation is dropped; dropping it
+    /// makes the revision the read one plus two, and the first preview then
+    /// stands no more; a preview followed by a one-call rename, which moves
+    /// the revision by two, does not stand, and one taken after it does.
+    #[test]
+    fn a_preview_stands_only_at_the_even_revision_it_read() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# a\n"), ("x.md", b"# x\n")]);
+        let plans = [workspace
+            .plan_rename("a.md", "b.md", None, &never_cancelled)
+            .unwrap()];
+        let preview = || {
+            workspace
+                .preview_rewrite(&plans, &|_| false, &never_cancelled)
+                .unwrap()
+        };
+        let revision = || workspace.rename_log_revision.load(Ordering::Acquire);
+        let read = revision();
+        assert_eq!(read, 0);
+
+        let first = preview();
+        let reservation = first.stands();
+        let reserved = revision();
+        let while_held = preview();
+        assert!(
+            reservation.is_some(),
+            "a preview at the even revision it read did not stand"
+        );
+        assert_eq!(reserved, read + 1, "a reservation left the revision even");
+        assert!(
+            while_held.stands().is_none(),
+            "a preview read while a reservation was held stood"
+        );
+
+        drop(reservation);
+        assert_eq!(
+            revision(),
+            read + 2,
+            "dropping the reservation did not move the revision to the next even one"
+        );
+        assert!(
+            first.stands().is_none(),
+            "a preview stood a second time once its reservation was finished"
+        );
+        assert!(
+            while_held.stands().is_none(),
+            "a preview read while a reservation was held stood once it was dropped"
+        );
+        assert_eq!(revision(), read + 2);
+
+        let before_rename = preview();
+        workspace.rename_with_link_rewrite("x.md", "y.md").unwrap();
+        assert_eq!(revision(), read + 4);
+        assert!(
+            before_rename.stands().is_none(),
+            "a preview stood after a one-call rename changed the log"
+        );
+        let after_rename = preview().stands();
+        assert!(after_rename.is_some());
+        drop(after_rename);
+        assert_eq!(revision(), read + 6);
+    }
+
+    /// A preview lists, each once at its path at planning: a backlink by a
+    /// markdown link and one by a wiki stem; a backlink an earlier recorded
+    /// rename moved, at its current path, which the log also names as a
+    /// destination; and the moved file, at its old path, planned at its new
+    /// one and never live though `live` takes its old path. A destination
+    /// that is not a note is not listed.
+    #[test]
+    fn a_preview_lists_backlinks_and_moved_sources_once_at_their_current_paths() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["u", "archive"],
+            &[
+                ("t.md", b"# T\n"),
+                ("n.md", b"see [t](t.md)\n"),
+                ("w.md", b"see [[t]]\n"),
+                ("a.md", b"see [t](t.md)\n"),
+                ("old.png", b"\x89PNG\r\n\x1a\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        record_rename(&workspace, "a.md", "archive/a.md");
+        record_rename(&workspace, "old.png", "pic.png");
+        let plans = [workspace
+            .plan_rename("t.md", "u/t.md", None, &never_cancelled)
+            .unwrap()];
+
+        let preview = workspace
+            .preview_rewrite(
+                &plans,
+                &|path| path == "n.md" || path == "t.md",
+                &never_cancelled,
+            )
+            .unwrap();
+        assert_eq!(
+            preview.listed(),
+            preview_rows(&[
+                ("archive/a.md", "archive/a.md", false),
+                ("n.md", "n.md", true),
+                ("t.md", "u/t.md", false),
+                ("w.md", "w.md", false),
+            ])
+        );
+    }
+
+    /// A destination the rename log names is a candidate where a regular
+    /// file or a live session is at it, whatever the graph holds: (a) a
+    /// renamed backlink whose old name was forgotten and whose new name was
+    /// never indexed; (b) the same with an unrelated note indexed at the old
+    /// name; (c) a destination whose former occupant's row the graph keeps
+    /// with no edge. With no file at it, it is a candidate only where `live`
+    /// takes it.
+    #[test]
+    fn a_preview_takes_each_live_destination_whatever_the_graph_holds() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["u"],
+            &[("t.md", b"# T\n"), ("b.md", b"see [t](t.md)\n")],
+        );
+        workspace.reindex(None).unwrap();
+        record_rename(&workspace, "b.md", "y.md");
+        workspace.forget_file("b.md").unwrap();
+        let graph = workspace.graph().unwrap();
+        assert_eq!(
+            (
+                graph.node_kind("b.md").unwrap(),
+                graph.node_kind("y.md").unwrap()
+            ),
+            (None, None)
+        );
+        let plans = [workspace
+            .plan_rename("t.md", "u/t.md", None, &never_cancelled)
+            .unwrap()];
+        let listed = |live: &dyn Fn(&str) -> bool| {
+            workspace
+                .preview_rewrite(&plans, live, &never_cancelled)
+                .unwrap()
+                .listed()
+        };
+        let with_y = preview_rows(&[("t.md", "u/t.md", false), ("y.md", "y.md", false)]);
+        assert_eq!(
+            listed(&|_| false),
+            with_y,
+            "(a) a destination the graph holds under no name was left out"
+        );
+
+        plant(root.path(), &[], &[("b.md", b"# B\n")]);
+        workspace.index_file("b.md").unwrap();
+        assert_eq!(
+            (
+                graph.node_kind("b.md").unwrap(),
+                graph.node_kind("y.md").unwrap()
+            ),
+            (Some(crate::graph::NodeKind::File), None)
+        );
+        assert_eq!(
+            listed(&|_| false),
+            with_y,
+            "(b) a destination was left out where the graph holds a node at its old name"
+        );
+
+        std::fs::remove_file(root.path().join("y.md")).unwrap();
+        assert_eq!(
+            listed(&|_| false),
+            preview_rows(&[("t.md", "u/t.md", false)]),
+            "a destination with no file and no session was listed"
+        );
+        assert_eq!(
+            listed(&|path| path == "y.md"),
+            preview_rows(&[("t.md", "u/t.md", false), ("y.md", "y.md", true)]),
+            "a live destination with no file was left out"
+        );
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["u"],
+            &[
+                ("t.md", b"# T\n"),
+                ("b.md", b"see [t](t.md)\n"),
+                ("y.md", b"# Y\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        std::fs::remove_file(root.path().join("y.md")).unwrap();
+        record_rename(&workspace, "b.md", "y.md");
+        workspace.forget_file("b.md").unwrap();
+        let graph = workspace.graph().unwrap();
+        assert_eq!(
+            graph.node_kind("y.md").unwrap(),
+            Some(crate::graph::NodeKind::File)
+        );
+        assert_eq!(
+            graph
+                .edges_to(&["t.md".to_string()], &[crate::graph::EdgeKind::Link])
+                .unwrap(),
+            []
+        );
+        let plans = [workspace
+            .plan_rename("t.md", "u/t.md", None, &never_cancelled)
+            .unwrap()];
+        let preview = workspace
+            .preview_rewrite(&plans, &|_| false, &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            preview.listed(),
+            preview_rows(&[("t.md", "u/t.md", false), ("y.md", "y.md", false)]),
+            "(c) a destination was left out where the graph keeps a row at it"
+        );
+    }
+
+    /// Every graph batch of a preview and its step after them read one
+    /// snapshot: a link committed at that step, by the graph's writer, is not
+    /// seen by the step's own read through the planning's snapshot nor
+    /// listed, and an observer opened afterwards finds it.
+    #[test]
+    fn a_preview_reads_every_batch_and_its_seam_in_one_snapshot() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["u"],
+            &[("t.md", b"# T\n"), ("n.md", b"see [t](t.md)\n")],
+        );
+        workspace.reindex(None).unwrap();
+        plant(root.path(), &[], &[("y.md", b"see [t](t.md)\n")]);
+        let plans = [workspace
+            .plan_rename("t.md", "u/t.md", None, &never_cancelled)
+            .unwrap()];
+        let target = ["t.md".to_string()];
+        let link = crate::graph::EdgeKind::Link;
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let hook = rewrite_preview_hooks::after_batches(&workspace, {
+            let workspace = Arc::clone(&workspace);
+            let seen = Arc::clone(&seen);
+            let target = target.clone();
+            move |snapshot| {
+                let edge = crate::graph::Edge {
+                    src: "y.md".to_string(),
+                    dst: "t.md".to_string(),
+                    kind: link,
+                    anchor: None,
+                };
+                workspace
+                    .graph()
+                    .unwrap()
+                    .replace_file(FileRecord {
+                        rel: "y.md",
+                        title: None,
+                        mtime: Some(1),
+                        size: Some(1),
+                        node_kind: crate::graph::NodeKind::File,
+                        outgoing: &[edge],
+                        headings: &[],
+                        emails: None,
+                        aliases: None,
+                    })
+                    .unwrap();
+                let sources: Vec<String> = snapshot
+                    .edges_to(&target, &[link])
+                    .unwrap()
+                    .into_iter()
+                    .map(|edge| edge.src)
+                    .collect();
+                *seen.lock().unwrap() = Some(sources);
+            }
+        });
+
+        let preview = workspace
+            .preview_rewrite(&plans, &|_| false, &never_cancelled)
+            .unwrap();
+        drop(hook);
+        let observed: Vec<String> = crate::graph::GraphObserver::open(&workspace.paths.graph_db)
+            .unwrap()
+            .edges_to(&target, &[link])
+            .unwrap()
+            .into_iter()
+            .map(|edge| edge.src)
+            .collect();
+
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            Some(vec!["n.md".to_string()]),
+            "the step after the batches read a commit made after they read"
+        );
+        assert_eq!(
+            preview.listed(),
+            preview_rows(&[("n.md", "n.md", false), ("t.md", "u/t.md", false)])
+        );
+        assert_eq!(observed, ["n.md", "y.md"]);
+    }
+
+    /// A cancel that answers yes ends a preview as `Cancelled`; a graph
+    /// fault fails it with the graph's error, and once the fault is lifted
+    /// it answers; a graph whose `edges` table was dropped through a second
+    /// connection fails it. No part of a listing is answered.
+    #[test]
+    fn a_preview_fails_on_a_cancel_and_on_a_graph_it_cannot_read() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["u"],
+            &[("t.md", b"# T\n"), ("n.md", b"see [t](t.md)\n")],
+        );
+        workspace.reindex(None).unwrap();
+        let plans = [workspace
+            .plan_rename("t.md", "u/t.md", None, &never_cancelled)
+            .unwrap()];
+        let preview =
+            |cancelled: &dyn Fn() -> bool| workspace.preview_rewrite(&plans, &|_| false, cancelled);
+
+        let cancelled = preview(&|| true);
+        assert!(
+            matches!(cancelled, Err(ChanError::Cancelled)),
+            "{cancelled:?}"
+        );
+
+        let fault = rewrite_preview_hooks::fail_graph(&workspace);
+        let faulted = preview(&never_cancelled);
+        assert!(
+            matches!(faulted, Err(ChanError::Graph(_))),
+            "a preview whose graph batch failed answered: {faulted:?}"
+        );
+        drop(fault);
+        let lifted = preview(&never_cancelled).unwrap();
+        assert_eq!(
+            lifted.listed(),
+            preview_rows(&[("n.md", "n.md", false), ("t.md", "u/t.md", false)])
+        );
+
+        let graph = rusqlite::Connection::open(&workspace.paths.graph_db).unwrap();
+        graph.execute("DROP TABLE edges", []).unwrap();
+        drop(graph);
+        let unreadable = preview(&never_cancelled);
+        assert!(
+            unreadable.is_err(),
+            "a preview of an unreadable graph answered: {unreadable:?}"
+        );
+    }
+
+    /// A preview's projection counts a moved file only where its item
+    /// renamed and takes paths through the renamed items alone: with only
+    /// the first of three planned items renamed, its moved file is at its
+    /// new path, a backlink whose own item did not rename stays at its old
+    /// path, and a file only the unrenamed items moved is not listed; with
+    /// all three renamed every moved file is at its new path.
+    #[test]
+    fn a_preview_projects_through_the_renames_that_recorded() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["d"],
+            &[
+                ("t.md", b"# T\n"),
+                ("n.md", b"see [t](t.md)\n"),
+                ("s.md", b"# S\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        let plans =
+            [("t.md", "d/t.md"), ("n.md", "d/n.md"), ("s.md", "d/s.md")].map(|(from, to)| {
+                workspace
+                    .plan_rename(from, to, None, &never_cancelled)
+                    .unwrap()
+            });
+        let preview = || {
+            workspace
+                .preview_rewrite(&plans, &|_| false, &never_cancelled)
+                .unwrap()
+        };
+
+        assert_eq!(
+            target_rows(preview().project(&[&plans[0]])),
+            preview_rows(&[("d/t.md", "t.md", false), ("n.md", "n.md", false)]),
+            "a projection went through an item that did not rename"
+        );
+        assert_eq!(
+            target_rows(preview().project(&plans.iter().collect::<Vec<_>>())),
+            preview_rows(&[
+                ("d/n.md", "n.md", false),
+                ("d/s.md", "s.md", false),
+                ("d/t.md", "t.md", false),
+            ])
         );
     }
 
