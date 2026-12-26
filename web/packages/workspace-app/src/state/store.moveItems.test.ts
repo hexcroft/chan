@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// What a move's answer says moved, as the file browser's tabs act on it. A 200 may name each top-level item that moved in `items`: where it went and the intent the server recorded, or none. A tab no pump holds follows an item that moved, whatever was recorded; a pumped tab moves only with an item that moved with no intent recorded, and otherwise looks its document up at the path it dialed, attach-only, until the server proves where it went. A list the page cannot check against its request says nothing, for every tab of the request: no tab moves, a pumped tab looks its document up, and a tab no pump holds is asked about at the move's end. An answer with no list is a server's that names none: a tab no pump holds takes its mapping and a pumped tab only looks. A no-op, a skip and a refusal the server answers before any rename moved nothing: no tab moves and nothing is asked of a tab that put nothing off while the move was out. Through the real tab, store, registry and sync modules, with every request answered by hand.
+// What a move's answer says moved, as the file browser's tabs act on it. A 200 may name each top-level item that moved in `items`: where it went and the intent the server recorded, or none. A tab no pump holds follows an item that moved, whatever was recorded; a pumped tab moves only with an item that moved with no intent recorded, and otherwise looks its document up at the path it dialed, attach-only, until the server proves where it went. A list the page cannot check against its request says nothing, for every tab of the request: no tab moves, a pumped tab looks its document up, and a tab no pump holds is asked about at the move's end. An answer with no list is a server's that names none: a tab no pump holds takes its mapping and a pumped tab only looks. A no-op, a skip and a refusal the server answers before any rename moved nothing: no tab moves and nothing is asked of a tab that put nothing off while the move was out. A failed move that may have moved something lists the tree once, as a lost answer does, and a refusal or a failed copy lists nothing. Through the real tab, store, registry and sync modules, with every request answered by hand.
 
 import { vi } from "vitest";
 
@@ -26,7 +26,7 @@ import { setSocketFactory } from "../api/transport";
 import type { FileResponse, MoveResponse, TransferResponse } from "../api/types";
 import { readCaret } from "./caretIndex";
 import { setNotifyHandler } from "./notify.svelte";
-import { fbClipboardPaste, fbClipboardSet, fileOps, ui } from "./store.svelte";
+import { fbClipboardPaste, fbClipboardSet, fileOps, tree, ui } from "./store.svelte";
 import { hubFor, pumpBindingOf, pumpFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
 import { ATTACH_RETRY_MIN_MS } from "./replica/pump";
 import {
@@ -240,6 +240,14 @@ const lookup = (path: string) => ({ path, named: true, sent: [] });
 function moved(from: string, to: string, done: boolean): Record<string, unknown> {
   return { type: "moved", from, to, epoch: L1, intent_id: X, done };
 }
+
+/// How many listings of the whole tree were asked after the first `from` calls of `api.list`.
+function rootListingsSince(from: number): number {
+  return vi.mocked(api.list).mock.calls.slice(from).filter(([dir]) => dir === "").length;
+}
+
+/// A folder at `path`, as a listing names it.
+const folder = (path: string) => ({ path, is_dir: true, mtime: null, size: 0 });
 
 /// What a pumped tab shows of its pump: where it is, what stopped it, whether its file reads missing or is being checked, the follow it is in, and its text.
 function pumpOf(id: string) {
@@ -510,6 +518,49 @@ describe("/api/move: an outcome the page cannot know", () => {
       gets: 0,
     });
   });
+
+  const RECOVERING = new ApiError(500, "move recovery pending", { error: "move recovery pending", code: "move_recovery_pending" });
+  test.each([
+    ["a 500 the server answers while a move is being recovered", RECOVERING, "move failed: move recovery pending"],
+    ["another status", new ApiError(502, "bad gateway"), "move failed: bad gateway"],
+    ["a lost answer", new TypeError("Failed to fetch"), "move failed: Failed to fetch"],
+    ["no answer in time (control)", new UncertainOutcomeError("POST", "/api/move", 10_000), "move may have completed: no answer within 10 s"],
+  ] as const)("%s: the tree is listed once, with nothing listed while the move was out, and shows what the server holds", async (_what, failure, status) => {
+    tree.entries = [];
+    const listed = vi.mocked(api.list).mock.calls.length;
+    const move = await sendMove("notes", "archive");
+    const during = rootListingsSince(listed);
+    vi.mocked(api.list).mockResolvedValue([folder("archive")]);
+    await move.fail(failure);
+
+    expect({ during, refreshes: rootListingsSince(listed), tree: tree.entries.map((e) => e.path), line: ui.status }).toEqual({
+      during: 0, refreshes: 1, tree: ["archive"], line: status,
+    });
+  });
+
+  test("a lost answer whose listing then fails: the move ends with its own words, and the tree says its listing failed", async () => {
+    tree.entries = [];
+    const listed = vi.mocked(api.list).mock.calls.length;
+    const move = await sendMove("notes", "archive");
+    vi.mocked(api.list).mockRejectedValue(new Error("busy"));
+    await move.fail(new TypeError("Failed to fetch"));
+
+    expect({ refreshes: rootListingsSince(listed), error: tree.error, line: ui.status }).toEqual({
+      refreshes: 1, error: "busy", line: "move failed: Failed to fetch",
+    });
+  });
+
+  test.each([
+    ["a 409", new ApiError(409, "destination exists: archive")],
+    ["a 503", new ApiError(503, "path busy")],
+  ] as const)("a refusal the server answers before any rename, %s: the tree is not listed again (control)", async (_what, failure) => {
+    tree.entries = [];
+    const listed = vi.mocked(api.list).mock.calls.length;
+    const move = await sendMove("notes", "archive");
+    await move.fail(failure);
+
+    expect(rootListingsSince(listed)).toBe(0);
+  });
 });
 
 describe("/api/fs/transfer", () => {
@@ -578,6 +629,49 @@ describe("/api/fs/transfer", () => {
       dials: [lookup("notes/p.md")],
       gets: 0,
     });
+  });
+
+  test.each([
+    ["a 500", new ApiError(500, "no space left on device"), "move failed: no space left on device"],
+    ["a lost answer", new TypeError("Failed to fetch"), "move failed: Failed to fetch"],
+    ["no answer in time (control)", new UncertainOutcomeError("POST", "/api/fs/transfer", 10_000), "move may have completed: no answer within 10 s"],
+  ] as const)("a move that failed with %s: the tree is listed once, with nothing listed while the move was out, and shows what the server holds", async (_what, failure, status) => {
+    tree.entries = [];
+    const listed = vi.mocked(api.list).mock.calls.length;
+    const move = await sendTransfer(["notes/a.md", "notes/b.md"], "out");
+    const during = rootListingsSince(listed);
+    vi.mocked(api.list).mockResolvedValue([folder("out")]);
+    await move.fail(failure);
+
+    expect({ during, refreshes: rootListingsSince(listed), tree: tree.entries.map((e) => e.path), line: ui.status }).toEqual({
+      during: 0, refreshes: 1, tree: ["out"], line: status,
+    });
+  });
+
+  test("a move that failed with a lost answer, whose listing then fails: the move ends with its own words, and the tree says its listing failed", async () => {
+    tree.entries = [];
+    const listed = vi.mocked(api.list).mock.calls.length;
+    const move = await sendTransfer(["notes/a.md"], "out");
+    vi.mocked(api.list).mockRejectedValue(new Error("busy"));
+    await move.fail(new TypeError("Failed to fetch"));
+
+    expect({ refreshes: rootListingsSince(listed), error: tree.error, line: ui.status }).toEqual({
+      refreshes: 1, error: "busy", line: "move failed: Failed to fetch",
+    });
+  });
+
+  // A guard: a copy that failed moved nothing, so nothing is listed for it.
+  test("a copy that failed with a 500: the tree is not listed again (control)", async () => {
+    tree.entries = [];
+    fbClipboardSet("copy", ["notes/a.md"]);
+    const done = fbClipboardPaste("out");
+    await settle();
+    const listed = vi.mocked(api.list).mock.calls.length;
+    transfers.at(-1)!.fail(new ApiError(500, "no space left on device"));
+    await done;
+    await settle();
+
+    expect(rootListingsSince(listed)).toBe(0);
   });
 
   const MOVED = [{ from: "notes/a.md", to: "out/a.md" }, { from: "notes/b.md", to: "out/b.md" }];

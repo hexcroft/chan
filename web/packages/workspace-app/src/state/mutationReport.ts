@@ -30,7 +30,8 @@ export function reportUncertainOutcome(
   return uncertainOutcomeText(action, err);
 }
 
-function runRefresh(refresh: () => unknown): void {
+/// Runs `refresh` at once and lets nothing it throws or rejects with reach the caller: a refresh that fails leaves a stale view, never a failure of the request it follows.
+export function runRefresh(refresh: () => unknown): void {
   try {
     void Promise.resolve(refresh()).catch((e) => {
       console.warn("[chan] refresh after an uncertain mutation failed", e);

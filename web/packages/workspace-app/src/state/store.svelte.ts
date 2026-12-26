@@ -233,7 +233,7 @@ import {
 import { cancelPageWidthPersist, hydratePageWidthFromPrefs } from "./pageWidth.svelte";
 import { fbWatchResyncAll } from "./fbWatch.svelte";
 import { drafts, noteDraftBorn, onDraftsListed, refreshDrafts } from "./drafts.svelte";
-import { reportUncertainOutcome, uncertainOutcomeText, unreadMoveText } from "./mutationReport";
+import { reportUncertainOutcome, runRefresh, uncertainOutcomeText, unreadMoveText } from "./mutationReport";
 // `workspace` + the draft-path helpers live in a side-effect-free leaf
 // module so `tabs.svelte.ts` can read `draftsDir()` without dragging in
 // store's eager draft-promotion-sink registration (init-order cycle).
@@ -7287,7 +7287,12 @@ async function performMove(
     }
   } catch (e) {
     // A refusal the server answers before any rename moved nothing; any other failure may have come after it.
-    if (!answered) answerOwnMove(move, path, readMoveRefusal(e));
+    if (!answered) {
+      const refusal = readMoveRefusal(e);
+      answerOwnMove(move, path, refusal);
+      // The rename may have landed with no answer to say so: the tree is listed once, to show what the server holds, as a lost answer's report lists it itself.
+      if (refusal.kind === "unknown" && !isUncertainOutcome(e)) runRefresh(settleChanged);
+    }
     ui.status =
       reportUncertainOutcome(action, e, settleChanged) ?? `${failed}: ${(e as Error).message}`;
   } finally {
@@ -7407,6 +7412,8 @@ async function performTransferInto(
     } catch (err) {
       // A transfer that failed may have moved the items before the one that failed, and its answer names none.
       for (const source of movingSources) answerOwnMove(move, source, { kind: "unknown" });
+      // Items may have moved with no answer to say which: the tree is listed once, to show what the server holds, as a lost answer's report lists it itself.
+      if (op === "move" && !isUncertainOutcome(err)) runRefresh(settleChanged);
       ui.status =
         reportUncertainOutcome(action, err, settleChanged) ?? `${label}: ${(err as Error).message}`;
       return [];
