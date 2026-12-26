@@ -594,9 +594,9 @@ impl Call {
     /// whose call failed without telling is unrecorded; a commit that left
     /// nothing at the name, a failed look or stage is the workspace's error
     /// as chan-llm converts it; a job of the write that did not return is
-    /// its words. The lane's refusals, a freeze and a deadline missed are
-    /// busy; a cancel flag read before the issue point, or at it, is
-    /// cancelled. Its refusal is boxed, since a [`HostedTextError`] is large
+    /// its words. The lane's refusals, a freeze (one the publication's
+    /// admission met included) and a deadline missed are busy; a cancel
+    /// flag read before the issue point, or at it, is cancelled. Its refusal is boxed, since a [`HostedTextError`] is large
     /// to return by value.
     fn disk_answer(
         &self,
@@ -2986,21 +2986,22 @@ mod tests {
     /// whatever its call's cancel flag says once its issue point passed (the
     /// test sets it right there): the written file's time where the one
     /// look after the publication held the file the write made and that
-    /// file holds the body; no time where another file was renamed over the
-    /// name before that look, where another file held the name at the look
-    /// and the written one was put back right after it, or where the file
-    /// was rewritten in place with other bytes of the same length and its
-    /// time put back; unflushed with no base where the name was gone at the
-    /// look or the folder's sync failed; unrecorded where the publication
-    /// call itself failed. A write to a missing path creates only: a file
-    /// another writer makes, and a page attaches to, while the write is held
-    /// before its first admission, is kept and answered as the write
-    /// conflict, whether it holds other text or the write's own, the
-    /// session's text and the file as that writer left them. So is a
+    /// file holds the body, never the time of another file at the name
+    /// right after that look; no time where another file was renamed over
+    /// the name before that look, where another file held the name at the
+    /// look and the written one was put back right after it, or where the
+    /// file was rewritten in place with other bytes of the same length and
+    /// its time put back; unflushed with no base where the name was gone at
+    /// the look or the folder's sync failed; unrecorded where the
+    /// publication call itself failed. A write to a missing path creates
+    /// only: a file another writer makes, and a page attaches to, while the
+    /// write is held before its first admission, is kept and answered as
+    /// the write conflict, whether it holds other text or the write's own,
+    /// the session's text and the file as that writer left them. So is a
     /// drawing another writer makes there and a canvas attaches to, whether
-    /// it holds other elements or the write's own scene: the scene, its
-    /// version and the file as that writer left them, the canvas hearing
-    /// nothing.
+    /// it holds other elements or the write's own scene, the write sent on
+    /// to the drawing's scene job, which refuses it: the scene, its version
+    /// and the file as that writer left them, the canvas hearing nothing.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_disk_writes_report_their_publication() {
@@ -3009,7 +3010,9 @@ mod tests {
         let notes = fx.root.path().join("notes");
         std::fs::create_dir(&notes).unwrap();
         let folder = durability_hooks::node(&notes).unwrap();
-        for leaf in ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md"] {
+        for leaf in [
+            "a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md", "h.md",
+        ] {
             std::fs::write(notes.join(leaf), "old\n").unwrap();
         }
         std::fs::write(fx.root.path().join("other.md"), "other\n").unwrap();
@@ -3058,6 +3061,53 @@ mod tests {
         let (swapped, reached_c) = reported(&fx, "c.md", body, theirs_at_look).await;
         drop(put_back);
 
+        // Right after the one look, the folder is swapped for one whose
+        // h.md is another file B of its own time: the name holds B, and the
+        // written file A, which the look's handle keeps, is left as it was,
+        // its change time unmoved, as a rename over A itself would move it.
+        // The folder is swapped back once the write answered.
+        let (aside, other_folder) = (
+            fx.root.path().join("notes.a"),
+            fx.root.path().join("notes.b"),
+        );
+        std::fs::create_dir(&other_folder).unwrap();
+        std::fs::write(other_folder.join("h.md"), "late\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(other_folder.join("h.md"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+            .unwrap();
+        let swap = chan_workspace::written_look_hooks::after_look(
+            &fx.workspace.root().join("notes/h.md"),
+            {
+                let (notes, aside, other_folder) =
+                    (notes.clone(), aside.clone(), other_folder.clone());
+                move || {
+                    std::fs::rename(&notes, &aside).unwrap();
+                    std::fs::rename(&other_folder, &notes).unwrap();
+                }
+            },
+        );
+        let (after_look, reached_h) = reported(&fx, "h.md", body, |_| Ok(())).await;
+        drop(swap);
+        let at_the_name = (
+            std::fs::read_to_string(path("h.md")).ok(),
+            fx.mtime_ns("notes/h.md"),
+        );
+        std::fs::rename(&notes, &other_folder).unwrap();
+        std::fs::rename(&aside, &notes).unwrap();
+        let written_time = fx.mtime_ns("notes/h.md");
+        assert!(
+            at_the_name.0.as_deref() == Some("late\n") && at_the_name.1 != written_time,
+            "fixture: the name held B, of another time than A's, once the write answered: \
+             {at_the_name:?}, A's time {written_time}"
+        );
+        let held_time = answer(&Ok(HostedWritten {
+            mtime_ns: Some(written_time),
+            applied_base: None,
+        }));
+
         let in_place = after_publication(folder, "d.md", {
             let target = path("d.md");
             move || {
@@ -3102,6 +3152,12 @@ mod tests {
                     read("c.md")
                 ),
                 (
+                    "another file at the name after the look",
+                    after_look,
+                    reached_h,
+                    read("h.md")
+                ),
+                (
                     "rewritten in place, its time put back",
                     rewritten,
                     reached_d,
@@ -3137,6 +3193,12 @@ mod tests {
                 (
                     "another file at the look, put back after",
                     untimed.clone(),
+                    true,
+                    Some(body.to_owned())
+                ),
+                (
+                    "another file at the name after the look",
+                    held_time,
                     true,
                     Some(body.to_owned())
                 ),
@@ -3241,6 +3303,11 @@ mod tests {
                     let _ = released.recv_timeout(BOUND);
                 }),
             );
+            let job_ran = Arc::new(AtomicBool::new(false));
+            holds::SCENE_JOB.set(fx.root.path(), rel, {
+                let job_ran = Arc::clone(&job_ran);
+                move || job_ran.store(true, Ordering::SeqCst)
+            });
             let writing = tokio::spawn({
                 let (fx, ours) = (Arc::clone(&fx), ours.clone());
                 async move { fx.write(rel, &ours, None, None).await }
@@ -3262,6 +3329,7 @@ mod tests {
             scenes.push((
                 label,
                 answer(&written),
+                job_ran.load(Ordering::SeqCst),
                 scene_kept(&fx, &session, rel) == before,
                 fx.mtime_ns(rel) == mtime,
                 heard(&mut frames),
@@ -3269,13 +3337,13 @@ mod tests {
             let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
                 current_mtime_ns: Some(mtime),
             }));
-            owed_scenes.push((label, answer(&conflict), true, true, vec![]));
+            owed_scenes.push((label, answer(&conflict), true, true, true, vec![]));
         }
         assert_eq!(
             scenes, owed_scenes,
             "a create-only write, another writer's drawing and a canvas at its path meanwhile: \
-             (the answer, the scene, its version and the file as they were, the file's time \
-             as it was, the canvas's frames)"
+             (the answer, the write sent to the drawing's scene job, the scene, its version \
+             and the file as they were, the file's time as it was, the canvas's frames)"
         );
     }
 
@@ -3284,15 +3352,18 @@ mod tests {
     /// removed, still registered, is evicted and the write lands create-only
     /// with no `$mcp` update sent or recorded; a history retiring with no
     /// file at its name is retired and the write lands create-only, and a
-    /// file another writer puts at the name before the commit is kept and
-    /// answered as the write conflict. A write whose session a close takes
-    /// at each of its dispatches, a page attaching again between them, is
-    /// busy once they run out, nothing applied.
+    /// file another writer puts at the name before the commit, or before
+    /// the admission's own look at the name, is kept and answered as the
+    /// write conflict; a freeze that admission finds is busy at once, even
+    /// once it is let go before the write reads it. A write whose session a
+    /// close takes at each of its dispatches, a page attaching again between
+    /// them, is busy once they run out, nothing applied.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_writes_take_a_removed_session_and_a_gone_history_to_the_disk_path() {
         let fx = Arc::new(fixture());
         a_removed_session_is_evicted_for_the_disk_path(&fx).await;
         a_gone_history_is_retired_for_the_disk_path(&fx).await;
+        a_gone_history_meets_its_admission(&fx).await;
         sessions_closed_at_every_dispatch_answer_busy(&fx).await;
     }
 
@@ -3398,6 +3469,105 @@ mod tests {
         );
     }
 
+    /// How many times the next hosted write of `rel` is judged again, at the
+    /// hook a classic write is judged again at.
+    fn judged_again(fx: &Fixture, rel: &str) -> Arc<AtomicUsize> {
+        let judged = Arc::new(AtomicUsize::new(0));
+        crate::routes::judged_again_hold::set(
+            fx.workspace.root(),
+            rel,
+            Box::new({
+                let judged = Arc::clone(&judged);
+                move || {
+                    judged.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+        judged
+    }
+
+    /// A history retiring with no file at its name, whose disk-path
+    /// admission meets what the look at its history did not: a file another
+    /// writer puts at the name before the admission's preparation looks
+    /// there is kept, and the write, which creates only there, is the write
+    /// conflict, naming no time, since that look reads none; a freeze the
+    /// preparation finds, let go before the write reads what its admission
+    /// answered, is busy at once, nothing written and the write not judged
+    /// again.
+    async fn a_gone_history_meets_its_admission(fx: &Fixture) {
+        use crate::doc_sessions::job_holds;
+        let docs = &fx.state.doc_sessions;
+        let root = fx.workspace.root();
+
+        docs.test_retiring("g3.md");
+        job_holds::DESTINATION.set(root, "g3.md", {
+            let path = fx.root.path().join("g3.md");
+            move || std::fs::write(path, "theirs\n").unwrap()
+        });
+        let judged_g3 = judged_again(fx, "g3.md");
+        let made_meanwhile = fx.write("g3.md", "new\n", None, None).await;
+
+        docs.test_retiring("g4.md");
+        let (freeze, steps) = (Arc::new(Mutex::new(None)), Arc::new(AtomicUsize::new(0)));
+        job_holds::DESTINATION.set(root, "g4.md", {
+            let (docs, freeze, steps) = (Arc::clone(docs), Arc::clone(&freeze), Arc::clone(&steps));
+            move || {
+                *freeze.lock().unwrap() = Some(docs.freeze());
+                steps.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        job_holds::ADMITTED.set(root, "g4.md", {
+            let (freeze, steps) = (Arc::clone(&freeze), Arc::clone(&steps));
+            move || {
+                if freeze.lock().unwrap().take().is_some() {
+                    steps.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let judged_g4 = judged_again(fx, "g4.md");
+        let frozen_meanwhile = fx.write("g4.md", "new\n", None, None).await;
+
+        let conflict = answer(&Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: None,
+        })));
+        assert_eq!(
+            [
+                (
+                    "a file put at the name before the admission's look",
+                    answer(&made_meanwhile),
+                    file_of(fx, "g3.md").0,
+                    judged_g3.load(Ordering::SeqCst),
+                ),
+                (
+                    "a freeze the admission found, let go before its answer is read",
+                    answer(&frozen_meanwhile),
+                    file_of(fx, "g4.md").0,
+                    judged_g4.load(Ordering::SeqCst),
+                ),
+            ],
+            [
+                (
+                    "a file put at the name before the admission's look",
+                    conflict,
+                    Some("theirs\n".to_owned()),
+                    0
+                ),
+                (
+                    "a freeze the admission found, let go before its answer is read",
+                    busy(),
+                    None,
+                    0
+                ),
+            ],
+            "a gone history's admission: (the answer, the file, the times judged again)"
+        );
+        assert_eq!(
+            steps.load(Ordering::SeqCst),
+            2,
+            "fixture: the freeze was taken in the preparation and let go after the admission"
+        );
+    }
+
     /// Close the session a pass selects, at the hold between its selection
     /// and its admission, for each pass from this one on.
     fn close_each_selected(
@@ -3476,6 +3646,179 @@ mod tests {
             ),
             "a session closed at every dispatch: (the answer, the sessions closed, the pages \
              attached again, the file, the store's `$mcp` records)"
+        );
+    }
+
+    /// A call's closed answer, as `{:?}` prints it.
+    fn closed() -> String {
+        format!("{:?}", Err::<(), _>(HostedTextError::Closed))
+    }
+
+    /// A read's answer with its page left out, as `{:?}` prints it.
+    fn read_answer(read: Result<HostedPage, HostedTextError>) -> String {
+        format!("{:?}", read.map(|_| ()))
+    }
+
+    /// A read and a write of a tenant whose state is gone: each closed,
+    /// before anything of the workspace is looked at.
+    async fn calls_of_a_gone_state() -> Arm {
+        let Fixture {
+            _cfg,
+            root,
+            state,
+            workspace,
+            adapter,
+        } = fixture();
+        std::fs::write(root.path().join("a.md"), "kept\n").unwrap();
+        let file = || {
+            let text = std::fs::read_to_string(root.path().join("a.md")).ok();
+            (
+                text,
+                workspace.stat("a.md").ok().and_then(|stat| stat.mtime_ns),
+            )
+        };
+        let kept = file();
+        let alone = Arc::strong_count(&state) == 1;
+        drop(state);
+        let cancel = || Arc::new(AtomicBool::new(false));
+        let read = adapter.read("a.md".to_owned(), 0, None, cancel()).await;
+        let written = adapter
+            .write("a.md".to_owned(), "new\n".to_owned(), None, None, cancel())
+            .await;
+        arm(
+            "a gone state",
+            (
+                alone,
+                read_answer(read),
+                answer(&written),
+                file(),
+                holds::cold_reads(root.path(), "a.md"),
+                crate::doc_sessions::job_holds::inventories(workspace.root()),
+            ),
+            (true, closed(), closed(), kept, 0, 0),
+        )
+    }
+
+    /// A read and a write while a reset or an import would hold the
+    /// tenant's workspace cell: each busy at once, before any admission of
+    /// the gate or any look at the workspace.
+    async fn calls_while_the_cell_is_held() -> Arm {
+        let fx = fixture();
+        fx.put("a.md", "kept\n");
+        let kept = file_of(&fx, "a.md");
+        let cell = fx.state.workspace_cell.write().await;
+        let read = fx.read("a.md", 0).await;
+        let written = fx.write("a.md", "new\n", None, None).await;
+        drop(cell);
+        arm(
+            "a held cell",
+            (
+                read_answer(read),
+                answer(&written),
+                file_of(&fx, "a.md"),
+                fx.cold_reads("a.md"),
+                crate::doc_sessions::job_holds::inventories(fx.workspace.root()),
+                fx.state.gate.test_attempts(),
+            ),
+            (busy(), busy(), kept, 0, 0, 0),
+        )
+    }
+
+    /// A read and a write while the gate is closed, as a reset's or an
+    /// import's root fence closes it: each busy at its admission, the read
+    /// reading no file, the write writing none and leaving nothing in the
+    /// folder or the store, and nothing holding the path.
+    async fn calls_through_a_closed_gate() -> Arm {
+        let fx = fixture();
+        fx.put("a.md", "kept\n");
+        let (kept, store) = (file_of(&fx, "a.md"), fx.store());
+        fx.state.gate.test_close();
+        let read = fx.read("a.md", 0).await;
+        let written = fx.write("a.md", "new\n", None, None).await;
+        arm(
+            "a closed gate",
+            (
+                read_answer(read),
+                answer(&written),
+                file_of(&fx, "a.md"),
+                fx.cold_reads("a.md"),
+                fx.store() == store,
+                temporaries(fx.root.path()),
+                fx.state.gate.test_users("a.md"),
+            ),
+            (busy(), busy(), kept, 0, true, vec![], 0),
+        )
+    }
+
+    /// A write whose session a close takes once the write's lookup selected
+    /// it: judged again, at the hook a classic write is judged again at, it
+    /// finds no session and no stored history, and lands on the disk path,
+    /// answered with its written file's time and no base, with no `$mcp`
+    /// update sent or recorded.
+    async fn a_session_closed_after_its_lookup() -> Arm {
+        let fx = Arc::new(fixture());
+        fx.put("x.md", "x\n");
+        let mut page = Page::attach(&fx, "x.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        holds::SELECTED.set(fx.root.path(), "x.md", move || session.test_close());
+        let judged = Arc::new(AtomicUsize::new(0));
+        crate::routes::judged_again_hold::set(
+            fx.workspace.root(),
+            "x.md",
+            Box::new({
+                let judged = Arc::clone(&judged);
+                move || {
+                    judged.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+        let written = fx.write("x.md", "y\n", None, None).await;
+        let (text, mtime_ns) = file_of(&fx, "x.md");
+        let landed = answer(&Ok(HostedWritten {
+            mtime_ns,
+            applied_base: None,
+        }));
+        let updates = page
+            .frames()
+            .iter()
+            .filter(|frame| frame["type"] == "updates")
+            .count();
+        arm(
+            "a session a close took after its lookup",
+            (
+                answer(&written),
+                judged.load(Ordering::SeqCst),
+                text,
+                updates,
+                mcp_records(&fx),
+            ),
+            (landed, 1, Some("y\n".to_owned()), 0, 0),
+        )
+    }
+
+    /// A hosted call answers by the tenant's state: closed where the
+    /// tenant's state is gone and busy where its workspace cell is held,
+    /// neither reaching the history index, the gate or the file; busy where
+    /// the gate is closed, the read reading no file and the write writing
+    /// nothing. A write whose session a close takes after its lookup is
+    /// judged again and lands on the disk path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_calls_answer_closed_and_busy_by_state() {
+        let arms = vec![
+            calls_of_a_gone_state().await,
+            calls_while_the_cell_is_held().await,
+            calls_through_a_closed_gate().await,
+            a_session_closed_after_its_lookup().await,
+        ];
+        let (seen, owed): (Vec<_>, Vec<_>) = arms.into_iter().unzip();
+        assert_eq!(
+            seen, owed,
+            "each arm: (a gone state, a held cell) the read's and the write's answers, the \
+             file, the cold reads, the inventories begun, and for a held cell the gate's \
+             attempts; (a closed gate) the answers, the file, the cold reads, the store as it \
+             was, the temporaries left, the path's holders and waiters; (a session closed \
+             after its lookup) the answer, the times judged again, the file, the page's \
+             updates frames, the store's `$mcp` records"
         );
     }
 
@@ -3980,8 +4323,8 @@ mod tests {
     /// before its scene job, leaves the scene, its version, the file and the
     /// canvas's frames, its task answering cancelled whatever the time, since
     /// its job reads the flag before the deadline; a cold file's, held at its
-    /// commit's handover or, on Unix, in its commit job before the issue
-    /// point reads the flag, leaves the file and no write temporary.
+    /// commit's handover or in its commit job before the issue point reads
+    /// the flag, leaves the file and no write temporary.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_hosted_write_before_issue_applies_nothing() {
         let fx = Arc::new(fixture());
@@ -4039,12 +4382,9 @@ mod tests {
         let label = "a cold file at its commit's handover";
         let hold = crate::routes::commit_handover_hold::set;
         seen.push(cold_parked(&fx, label, "h.md", hold).await);
-        #[cfg(unix)]
-        {
-            let label = "a cold file in its commit job";
-            let hold = crate::routes::issue_point_hold::set_before;
-            seen.push(cold_parked(&fx, label, "i.md", hold).await);
-        }
+        let label = "a cold file in its commit job";
+        let hold = crate::routes::issue_point_hold::set_before;
+        seen.push(cold_parked(&fx, label, "i.md", hold).await);
 
         let owed: Vec<Parked> = seen
             .iter()
@@ -4064,9 +4404,8 @@ mod tests {
     /// A hosted write whose call is dropped once its issue point passed,
     /// its flag set as a dropped request sets it, lands and lets its path
     /// go: a document's, held at its commit with its step done, is one
-    /// `$mcp` update to the page, flushed to the file; a cold file's, on
-    /// Unix, held in its commit job right after its issue point, writes its
-    /// bytes.
+    /// `$mcp` update to the page, flushed to the file; a cold file's, held in
+    /// its commit job right after its issue point, writes its bytes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_hosted_write_after_issue_lands() {
         let fx = Arc::new(fixture());
@@ -4098,22 +4437,19 @@ mod tests {
              frames, the file)"
         );
 
-        #[cfg(unix)]
-        {
-            fx.put("k.md", "cold\n");
-            let (step, reached, release) = held_step();
-            crate::routes::issue_point_hold::set(fx.workspace.root(), "k.md", step);
-            let (cancel, writing) = spawn_write(&fx, "k.md", "new\n", None);
-            let (at, waiting) = cancel_parked(reached, writing, &cancel).await;
-            let _ = release.send(());
-            let users = let_go(&fx, "k.md").await;
-            assert_eq!(
-                (at, waiting, users, fx.text("k.md")),
-                (None, true, 0, "new\n".to_owned()),
-                "a cold write dropped past its issue point: (where it parked, its call still \
-                 waiting when dropped, the path's holders and waiters once let go, the file)"
-            );
-        }
+        fx.put("k.md", "cold\n");
+        let (step, reached, release) = held_step();
+        crate::routes::issue_point_hold::set(fx.workspace.root(), "k.md", step);
+        let (cancel, writing) = spawn_write(&fx, "k.md", "new\n", None);
+        let (at, waiting) = cancel_parked(reached, writing, &cancel).await;
+        let _ = release.send(());
+        let users = let_go(&fx, "k.md").await;
+        assert_eq!(
+            (at, waiting, users, fx.text("k.md")),
+            (None, true, 0, "new\n".to_owned()),
+            "a cold write dropped past its issue point: (where it parked, its call still \
+             waiting when dropped, the path's holders and waiters once let go, the file)"
+        );
     }
 
     /// How long past its deadline a hosted call held past it may take to
@@ -4426,7 +4762,7 @@ mod tests {
     /// cutoff the admission was given: busy by the cutoff, nothing admitted.
     /// Let go, that one inventory ends and nothing holds the path.
     async fn a_disk_paths_inventory_held_past_the_cutoff() -> Arm {
-        use crate::doc_sessions::job_holds;
+        use crate::doc_sessions::{job_holds, DiskAdmission};
         use crate::path_gate::{self, Refused};
         let fx = Arc::new(fixture());
         fx.put("d.md", "cold\n");
@@ -4451,7 +4787,7 @@ mod tests {
                     )
                     .await;
                 match admitted {
-                    Ok(admitted) => Ok(admitted.is_some()),
+                    Ok(admitted) => Ok(matches!(admitted, DiskAdmission::Writer(_))),
                     Err(Refused::Busy) => Err(HostedTextError::Busy),
                     Err(Refused::Failed(error)) => Err(super::other(error)),
                 }
@@ -4557,8 +4893,8 @@ mod tests {
     /// and a write that names nothing, which the session merges under its
     /// io lock: with that lock held by the test past the write's deadline
     /// and the write parked at it (`io lock`), or with the merge's job held
-    /// in its work past it (`merge`), busy by the deadline. Let go, nothing is applied, recorded
-    /// or flushed, and the page hears nothing.
+    /// in its work past it (`merge`), busy by the deadline. Let go, nothing
+    /// is applied, recorded or flushed, and the page hears nothing.
     async fn a_merge_held_past_the_deadline(at_the_lock: bool) -> Arm {
         use crate::doc_sessions::StoreGate;
         let label = if at_the_lock {
@@ -4885,8 +5221,7 @@ mod tests {
     /// A cold write's commit job held before its issue point reads the
     /// call's flag and deadline until the deadline has passed, as a job the
     /// pool starts late: busy, nothing written and no write temporary left.
-    #[cfg(unix)]
-    async fn a_commit_job_past_the_deadline() -> Option<Arm> {
+    async fn a_commit_job_past_the_deadline() -> Arm {
         let fx = Arc::new(fixture());
         fx.put("j.md", "cold\n");
         let (step, reached, release) = held_step();
@@ -4902,7 +5237,7 @@ mod tests {
         let _ = release.send(());
         let written = tokio::time::timeout(BOUND, writing).await.ok().map(ended);
         let users = let_go(&fx, "j.md").await;
-        Some(arm(
+        arm(
             "a commit job",
             (
                 parked,
@@ -4912,13 +5247,7 @@ mod tests {
                 temporaries(fx.root.path()),
             ),
             (true, Some(busy()), 0, "cold\n".to_owned(), vec![]),
-        ))
-    }
-
-    /// No commit job hold off Unix.
-    #[cfg(not(unix))]
-    async fn a_commit_job_past_the_deadline() -> Option<Arm> {
-        None
+        )
     }
 
     /// A hosted call holds its workspace weak and binds its admissions to the
@@ -4936,11 +5265,11 @@ mod tests {
     /// job, each held past it, are busy by the deadline, and once let go
     /// issue nothing; a disk-path commit job that meets the deadline at its
     /// issue point, and a merge that meets it where it would settle a
-    /// standing intent or begin its job, are busy too, nothing begun. A drawing's job and its
-    /// call take the write's issue in either order: a job held between its
-    /// read of the deadline and its take of the issue finds it given up and
-    /// takes nothing, and a call whose job took it waits past its deadline
-    /// for the take and answers written.
+    /// standing intent or begin its job, are busy too, nothing begun. A
+    /// drawing's job and its call take the write's issue in either order: a
+    /// job held between its read of the deadline and its take of the issue
+    /// finds it given up and takes nothing, and a call whose job took it
+    /// waits past its deadline for the take and answers written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_calls_bind_one_generation_and_bound_their_waits() {
         let arms = vec![
@@ -4963,9 +5292,9 @@ mod tests {
             a_scene_issue_held_past_the_deadline().await,
             a_folder_look_held_past_the_deadline().await,
             a_cold_read_held_past_the_deadline().await,
+            a_commit_job_past_the_deadline().await,
         ];
-        let late = a_commit_job_past_the_deadline().await;
-        let (seen, owed): (Vec<_>, Vec<_>) = arms.into_iter().chain(late).unzip();
+        let (seen, owed): (Vec<_>, Vec<_>) = arms.into_iter().unzip();
         assert_eq!(
             seen, owed,
             "each arm: (a swap) parked, the swap's status, the read's and the write's answers, \
@@ -5005,10 +5334,14 @@ mod tests {
     /// body that changes the field a canvas changed, a time other than the
     /// session's token, and a file another program rewrote before the
     /// session met it are each the write conflict naming that token; a base
-    /// is stale with none to name; editors a close holds frozen are busy;
-    /// and a body that is no scene is chan-llm's tool error. In each refusal
-    /// the scene, its version, the file and the canvas's frames are as they
-    /// were.
+    /// is stale with none to name; editors a close holds frozen are busy; a
+    /// body that is no scene is chan-llm's tool error, and one past the
+    /// session's budget its too-large error, naming a scene; a scene job
+    /// that panics, before its issue point or past it, is the job's failure
+    /// in its words; and, on Unix, a look at the path that fails (a folder
+    /// on the way that is a file) is the workspace's error as chan-llm
+    /// converts it. In each refusal the scene, its version, the file and the
+    /// canvas's frames are as they were.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_drawing_writes_judge_the_file_and_merge_dirty_scenes() {
         let fx = fixture();
@@ -5149,10 +5482,105 @@ mod tests {
         seen.push((refused.0, tool.to_string(), refused.2, refused.3));
         owed.push((label, true.to_string(), true, vec![]));
 
+        fx.put("large.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (large, mut frames) = canvas(&fx, "large.excalidraw").await;
+        let label = "a scene past the session's budget";
+        let mut padded = element("p", 1, 6, "a2");
+        let limit = chan_workspace::TEXT_WRITE_LIMIT;
+        padded["customData"] = json!({ "pad": "p".repeat(limit as usize) });
+        let large_body = scene_of(&[x.clone(), padded]);
+        let refused =
+            drawing_refused(&fx, &large, &mut frames, label, &large_body, None, None).await;
+        let too_large = refused
+            .1
+            .starts_with("Err(Other(WriteTooLarge { kind: \"scene\", size: ")
+            && refused.1.ends_with(&format!(", limit: {limit} }}))"));
+        let answered = if too_large {
+            "the scene's too-large error".to_owned()
+        } else {
+            refused.1
+        };
+        seen.push((refused.0, answered, refused.2, refused.3));
+        owed.push((
+            label,
+            "the scene's too-large error".to_owned(),
+            true,
+            vec![],
+        ));
+
+        for (label, rel, hold) in [
+            (
+                "a scene job that panics before its issue",
+                "early.excalidraw",
+                &holds::SCENE_TURN,
+            ),
+            (
+                "a scene job that panics past its issue",
+                "late.excalidraw",
+                &holds::SCENE_ISSUED,
+            ),
+        ] {
+            fx.put(rel, &scene_of(std::slice::from_ref(&x)));
+            let (panicking, mut frames) = canvas(&fx, rel).await;
+            hold.set(fx.root.path(), rel, || panic!("a test's scene job panics"));
+            let refused =
+                drawing_refused(&fx, &panicking, &mut frames, label, &body, None, None).await;
+            let core = refused
+                .1
+                .starts_with("Err(Other(Core(\"mcp drawing write task panicked: ");
+            let answered = if core {
+                "the job's failure in its words".to_owned()
+            } else {
+                refused.1
+            };
+            seen.push((refused.0, answered, refused.2, refused.3));
+            owed.push((
+                label,
+                "the job's failure in its words".to_owned(),
+                true,
+                vec![],
+            ));
+        }
+
+        // A look that fails: the drawing's folder is a file when the job
+        // looks, and is put back once the write answered.
+        #[cfg(unix)]
+        {
+            let rel = "fold/look.excalidraw";
+            std::fs::create_dir(fx.root.path().join("fold")).unwrap();
+            fx.put(rel, &scene_of(std::slice::from_ref(&x)));
+            let (looked, mut frames) = canvas(&fx, rel).await;
+            let label = "a look at the path that fails";
+            let before = scene_kept(&fx, looked.session(), rel);
+            let (folder, aside) = (
+                fx.root.path().join("fold"),
+                fx.root.path().join("fold.aside"),
+            );
+            holds::SCENE_LOOK.set(fx.root.path(), rel, {
+                let (folder, aside) = (folder.clone(), aside.clone());
+                move || {
+                    std::fs::rename(&folder, &aside).unwrap();
+                    std::fs::write(&folder, "a file\n").unwrap();
+                }
+            });
+            let written = fx.write(rel, &body, None, None).await;
+            let failed = fx.workspace.classify_workspace_path(rel).map(|_| ());
+            std::fs::remove_file(&folder).unwrap();
+            std::fs::rename(&aside, &folder).unwrap();
+            let unchanged = scene_kept(&fx, looked.session(), rel) == before;
+            seen.push((label, answer(&written), unchanged, heard(&mut frames)));
+            let owed_error = match failed {
+                Err(error) => answer(&Err(super::other(error))),
+                Ok(()) => "the look at a folder that is a file did not fail".to_owned(),
+            };
+            owed.push((label, owed_error, true, vec![]));
+        }
+
         assert_eq!(
             seen, owed,
-            "a refused drawing write: (the answer, or for a body that is no scene whether it \
-             is the tool error, scene, version and file as they were, the canvas's frames)"
+            "a refused drawing write: (the answer, or for a body that is no scene, one past \
+             the budget or a job that panics whether it is the tool error, the too-large error \
+             or the job's failure, scene, version and file as they were, the canvas's frames)"
         );
     }
 }

@@ -450,6 +450,22 @@ impl DiskWriter {
     }
 }
 
+/// What a disk-path write's admission to its path answers where nothing
+/// refused it with an error ([`DocRegistry::disk_writer`]).
+pub(crate) enum DiskAdmission {
+    /// The path is the disk path's: the publication runs under this lock.
+    Writer(DiskWriter),
+    /// A live session that is not removed holds the path, or a stored
+    /// history does: nothing was taken, and a session answers for the
+    /// write.
+    Session,
+    /// The registry's editors were found frozen before a removed session
+    /// was evicted or a history proved gone was retired, at the admission's
+    /// own look or by the destination's preparation, which leaves what
+    /// [`Destination::Frozen`] says: nothing was published.
+    Frozen,
+}
+
 /// What an upload is admitted to at its path ([`DocRegistry::upload_writer`]).
 pub(crate) enum UploadWriter {
     /// No session holds the path and no history is stored for it: the
@@ -661,11 +677,13 @@ struct PushHooks {
     /// and its deadline, so it runs to its end without waiting for anything.
     before_equal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Told where the next whole-text write that merges is about to wait
-    /// for the io lock.
+    /// for the io lock, in [`DocSession::replace_document`]: an upload,
+    /// which takes the io lock before it merges, never tells it.
     merge_io_wait: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Holds the next whole-text write that merges once it holds the io
     /// lock, before it reads its deadline to settle a standing intent or to
-    /// begin its merge's job.
+    /// begin its merge's job. An upload's merge is held here too, though it
+    /// settled before it merges and has no deadline to read.
     before_merge: Mutex<Option<RecordGate>>,
 }
 
@@ -6070,6 +6088,7 @@ impl DocSession {
 
     /// Hear where this session's next whole-text write that merges is about
     /// to wait for the io lock: with the lock held, it has parked there.
+    /// Only [`Self::replace_document`] tells it, never an upload's merge.
     #[cfg(test)]
     pub(crate) fn test_on_next_merge_io_wait(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (told, heard) = tokio::sync::oneshot::channel();
@@ -6084,7 +6103,8 @@ impl DocSession {
     /// Hold this session's next whole-text write that merges at its gate
     /// once it holds the io lock, before it reads its deadline to settle a
     /// standing intent or to begin its merge's job: the caller can let the
-    /// deadline pass there.
+    /// deadline pass there. An upload's merge is held there too, though it
+    /// settled before it merges and has no deadline to read.
     #[cfg(test)]
     pub(crate) fn test_hold_next_merge(&self, gate: RecordGate) {
         *self
@@ -6096,7 +6116,8 @@ impl DocSession {
 
     /// Put in this session's slot an outstanding intent of its head, noted
     /// maybe published, as a flush whose writer answered `Unknown` leaves
-    /// it, its state saying so.
+    /// it, its state saying so. Only the slot and the state are set: the
+    /// store holds no record of the intent, which such a flush leaves there.
     #[cfg(test)]
     pub(crate) fn test_leave_a_maybe_published_intent(&self) {
         let (intent, text, baseline) = {
@@ -7428,9 +7449,11 @@ impl DocSession {
     /// authority. Runs under the io lock's guard `io`, which the caller took
     /// and gets back with the text or the refusal, so that no flush,
     /// reconcile or settlement moves the file, the baseline or an intent
-    /// until the caller lets it go; an error lets it go here. Answers the
-    /// text to record and what it was merged from, or the refusal; nothing
-    /// of the session changes here but what a settlement changes.
+    /// until the caller lets it go. An error lets it go here, or with the
+    /// merge's job where the wait for that job ended first, which lets it
+    /// go once its merge is done (step 3). Answers the text to record and
+    /// what it was merged from, or the refusal; nothing of the session
+    /// changes here but what a settlement changes.
     ///
     /// 1. A standing flush intent is settled first ([`settle_first`]), unless
     ///    `issue`'s deadline has passed, which is
@@ -12415,9 +12438,10 @@ pub(crate) mod attach_loads {
 }
 
 /// Steps a test runs inside the jobs on the blocking pool that a hosted
-/// call waits for before it issues anything, keyed by the workspace root and
-/// the path the job is for, and how many inventories of the history index
-/// each workspace's registry began.
+/// call waits for before it issues anything, and at the end of the disk
+/// path's admission, keyed by the workspace root and the path the job or
+/// the admission is for, and how many inventories of the history index each
+/// workspace's registry began.
 #[cfg(test)]
 pub(crate) mod job_holds {
     use std::collections::BTreeMap;
@@ -12469,6 +12493,15 @@ pub(crate) mod job_holds {
     /// In the job of a disk-path write's look at the folders above its path,
     /// before it looks.
     pub(crate) static FOLDERS: Hold = Hold::new();
+    /// In the job of a destination's preparation
+    /// ([`super::DocRegistry::prepare_destination`]), before it looks at the
+    /// path.
+    pub(crate) static DESTINATION: Hold = Hold::new();
+    /// In the disk path's admission ([`super::DocRegistry::disk_writer`]),
+    /// once a removed session's eviction or a gone history's retirement has
+    /// answered with no error and before the admission answers, on the
+    /// admission's own task: a step there must not wait.
+    pub(crate) static ADMITTED: Hold = Hold::new();
 
     static INVENTORIES: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
@@ -12929,6 +12962,8 @@ impl DocRegistry {
         self.ensure_inventory(workspace).await;
         let (ws, at) = (Arc::clone(workspace), path.to_owned());
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            job_holds::DESTINATION.run(ws.root(), &at);
             if !matches!(
                 recovery::classify_recorded_file(&ws, &at)?,
                 WorkspacePath::Missing
@@ -13356,6 +13391,15 @@ impl DocRegistry {
     /// the admission is let go as busy where it is of another generation
     /// ([`in_generation`]). A route passes neither.
     ///
+    /// Answers the path's lock ([`DiskAdmission::Writer`]) where no session
+    /// and no stored history holds the path, or once a removed session is
+    /// evicted or a history proved gone is retired; a session's
+    /// ([`DiskAdmission::Session`]) where one of those holds it; and the
+    /// freeze ([`DiskAdmission::Frozen`]) where the registry's editors were
+    /// found frozen before that eviction or retirement. A file found at the
+    /// name of a history proved gone is the error
+    /// [`ChanError::PathAlreadyExists`] ([`Self::prepare_destination`]).
+    ///
     /// The eviction of a removed session or the retirement of a history
     /// proved gone is not cut by the cutoff, nor by a hosted call's cancel
     /// flag, which the write reads only later, at its handover and its issue
@@ -13374,7 +13418,7 @@ impl DocRegistry {
         folder: &str,
         cutoff: Option<tokio::time::Instant>,
         generation: Option<u64>,
-    ) -> Result<Option<DiskWriter>, Refused<ChanError>> {
+    ) -> Result<DiskAdmission, Refused<ChanError>> {
         by_cutoff(cutoff, self.ensure_inventory(workspace))
             .await
             .map_err(|Busy| Refused::Busy)?;
@@ -13389,7 +13433,7 @@ impl DocRegistry {
         let hold = PathHold { lease, _pin: pin };
         let retired = match self.pin_writer(path) {
             Some(writer) if writer.session.is_removed() => Some(writer),
-            Some(_) => return Ok(None),
+            Some(_) => return Ok(DiskAdmission::Session),
             None => None,
         };
         if retired.is_none() {
@@ -13397,9 +13441,9 @@ impl DocRegistry {
                 .await
                 .map_err(|Busy| Refused::Busy)?;
             match history.map_err(Refused::Failed)? {
-                HttpHistory::Stored => return Ok(None),
+                HttpHistory::Stored => return Ok(DiskAdmission::Session),
                 HttpHistory::None => {
-                    return Ok(Some(DiskWriter {
+                    return Ok(DiskAdmission::Writer(DiskWriter {
                         _hold: hold,
                         create_only: false,
                     }));
@@ -13407,13 +13451,16 @@ impl DocRegistry {
                 HttpHistory::Gone => {}
             }
         }
-        let (docs, ws, path) = (Arc::clone(self), Arc::clone(workspace), path.to_owned());
-        tokio::spawn(path_gate::carry(async move {
-            docs.retired_writer(&ws, &path, retired, hold).await
+        let (docs, ws, at) = (Arc::clone(self), Arc::clone(workspace), path.to_owned());
+        let admitted = tokio::spawn(path_gate::carry(async move {
+            docs.retired_writer(&ws, &at, retired, hold).await
         }))
         .await
         .map_err(|e| Refused::Failed(ChanError::Io(e.to_string())))?
-        .map_err(Refused::Failed)
+        .map_err(Refused::Failed)?;
+        #[cfg(test)]
+        job_holds::ADMITTED.run(workspace.root(), path);
+        Ok(admitted.map_or(DiskAdmission::Frozen, DiskAdmission::Writer))
     }
 
     /// The end of an admission to a path whose session is removed
@@ -34803,29 +34850,14 @@ mod tests {
 
         /// Put in `session`'s slot an outstanding intent of its head, noted
         /// maybe published, as a flush whose writer answered `Unknown` leaves
-        /// it, its state saying so, and answer the intent.
+        /// it, its state saying so
+        /// ([`DocSession::test_leave_a_maybe_published_intent`]), and answer
+        /// the intent.
         pub(super) fn with_a_maybe_published_intent(session: &DocSession) -> journal::Intent {
-            let (intent, text, baseline) = {
-                let st = session.lock_state();
-                (
-                    journal::Intent::of(st.image.version, &st.text),
-                    st.text.clone(),
-                    st.baseline.content.clone(),
-                )
-            };
-            session
-                .record_slot
-                .try_lock()
-                .expect("the slot is free")
-                .intent = Some(Box::new(SlotIntent {
-                intent: intent.clone(),
-                bytes: Arc::from(text.as_str()),
-                overwrite: false,
-                over: Over::Baseline(baseline),
-                note: IntentNote::MaybePublished,
-            }));
-            session.lock_state().intent_outstanding = true;
-            intent
+            session.test_leave_a_maybe_published_intent();
+            let slot = session.record_slot.try_lock().expect("the slot is free");
+            let held = slot.intent.as_ref().expect("an intent was just left");
+            held.intent.clone()
         }
 
         /// The outstanding intent `session`'s slot holds, with its note, and

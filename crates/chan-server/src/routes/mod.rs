@@ -308,6 +308,8 @@ pub(crate) use extensions::loggable_uri;
 pub use extensions::{
     api_extensions, extension_response_policy, proxy_extension, proxy_extension_root,
 };
+#[cfg(all(test, unix))]
+pub(crate) use files::create_plan_hold;
 pub(crate) use files::{
     admit_create, editors_closing, editors_frozen_response, held_preconditions, session_path,
     upload_leaf_filename, write_hosted_text, write_session_under, DiskWrite, DiskWriteError,
@@ -318,9 +320,7 @@ pub use files::{
     api_resolve_session_conflict, api_upload_file, api_write_file,
 };
 #[cfg(test)]
-pub(crate) use files::{commit_handover_hold, judged_again_hold};
-#[cfg(all(test, unix))]
-pub(crate) use files::{create_plan_hold, issue_point_hold};
+pub(crate) use files::{commit_handover_hold, issue_point_hold, judged_again_hold};
 pub use fs_graph::{api_fs_graph, build_fs_graph, FsGraphResponse, FsGraphScope};
 pub use graph::{
     api_backlinks, api_graph, api_headings, api_language_graph, api_link_targets, api_links,

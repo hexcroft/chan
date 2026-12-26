@@ -2920,8 +2920,9 @@ pub(crate) enum DiskWrite {
     /// arriving: the write is refused, and the session answers for it.
     SessionTook,
     /// A close of the tenant's editors was under way at the commit
-    /// ([`editors_closing`]): nothing was written, and the write is safe to
-    /// send again once the workspace is open.
+    /// ([`editors_closing`]), or, for a hosted write, its publication's
+    /// admission found the registry's editors frozen: nothing was written,
+    /// and the write is safe to send again once the workspace is open.
     Frozen,
     /// The path gate did not admit the write in time: its stage, before
     /// anything was made, or its publication, at none of its admissions,
@@ -4113,11 +4114,13 @@ pub(crate) mod commit_handover_hold {
     }
 }
 
-/// Runs a test's step in a hosted disk-path write's commit job at its issue
-/// point, on the job's own thread: before the point reads the call's cancel
-/// flag and deadline, once the freeze was looked at, or right after it read
-/// them, before anything is reserved or published. The test can set the
-/// flag, drop the call there or wait for a step of its own.
+/// Runs a test's step in a disk-path write's commit job at a hosted write's
+/// issue point, on the job's own thread: before the point reads the call's
+/// cancel flag and deadline, once the freeze was looked at, or right after
+/// it read them, before anything is reserved or published. A classic write
+/// has no issue point and runs both steps at the same place, one after the
+/// other. The test can set the flag, drop the call there or wait for a step
+/// of its own.
 #[cfg(test)]
 pub(crate) mod issue_point_hold {
     use std::collections::HashMap;
@@ -4131,9 +4134,10 @@ pub(crate) mod issue_point_hold {
     static BEFORE: Steps = LazyLock::new(Default::default);
     static STEPS: Steps = LazyLock::new(Default::default);
 
-    /// Run `step` in the next hosted disk-path write of `rel` under `root`,
-    /// before its issue point reads the flag and the deadline.
-    #[cfg(unix)]
+    /// Run `step` in the commit job of the next disk-path write of `rel`
+    /// under `root`, once the freeze was looked at: a hosted write's before
+    /// its issue point reads the flag and the deadline, and a classic
+    /// write's there too.
     pub(crate) fn set_before(root: &Path, rel: &str, step: Step) {
         BEFORE
             .lock()
@@ -4141,9 +4145,9 @@ pub(crate) mod issue_point_hold {
             .insert(super::hold_key(root, rel), step);
     }
 
-    /// Run `step` in the next hosted disk-path write of `rel` under `root`,
-    /// once its issue point has passed.
-    #[cfg(unix)]
+    /// Run `step` in the commit job of the next disk-path write of `rel`
+    /// under `root`: a hosted write's once its issue point has passed, and a
+    /// classic write's at the same place.
     pub(crate) fn set(root: &Path, rel: &str, step: Step) {
         STEPS
             .lock()
@@ -4897,7 +4901,16 @@ fn open_text_stage(
 /// ([`DocRegistry::disk_writer`](crate::doc_sessions::DocRegistry::disk_writer)),
 /// up to [`DISK_WRITE_ADMISSIONS`] times, each a fresh admission with its
 /// own wait, the staged body kept between them, a hosted write's each by its
-/// call's deadline and in its generation. Each wait is raced against
+/// call's deadline and in its generation. An admission that finds a session
+/// or a stored history at the path ends the write for a session to answer
+/// ([`DiskWrite::SessionTook`], or frozen where a close of the editors is
+/// under way). One that found the registry's editors frozen ends a hosted
+/// write as frozen at once, whatever the freeze is by then, as the lookup of
+/// its session answers a freeze, and a classic write as a session's. A file
+/// its look found at the name of a history proved gone, where the
+/// publication would create only, is for a hosted write the create-only
+/// refusal, the write conflict, naming no time since that look reads none,
+/// and for a classic write that error. Each wait is raced against
 /// `request` going, which is seen first where both are ready, and the
 /// request, and a hosted call's cancel flag, is looked at once more after
 /// the admission, just before the commit is handed to the blocking pool: a
@@ -4914,19 +4927,24 @@ fn open_text_stage(
 /// back the folders it made with its temporary still in one of them. A job
 /// the pool starts past the deadline, or whose looks before its issue point
 /// (the staged folder's, the writable target's, the judgment's read of the
-/// file) end past it, reads the deadline there and publishes nothing, so
-/// the write answers busy as late as those took. A commit the pool
-/// does not run, on a runtime that has begun its shutdown, lets the
-/// admission go and gives the body back, and the write lets the body go
-/// before it ends. A write that is not committed has its staged body removed
-/// before it ends ([`remove_staged`]): on the blocking pool, or by the
-/// write's own thread where a stopping runtime refuses that.
+/// file) end past it, still answers what those decide before that point,
+/// as late as they took: the file already holding the body (unchanged,
+/// nothing written), a refusal of the write (its conflict, its size, a
+/// look that failed) or a close of the editors (frozen). A write they let
+/// through reads the deadline at its issue point and publishes nothing,
+/// answering busy. A commit the pool does not run, on a runtime that has
+/// begun its shutdown, lets the admission go and gives the body back, and
+/// the write lets the body go before it ends. A write that is not committed
+/// has its staged body removed before it ends ([`remove_staged`]): on the
+/// blocking pool, or by the write's own thread where a stopping runtime
+/// refuses that.
 async fn publish_text(
     state: &Arc<AppState>,
     stage: TextStage,
     staged: StagedText,
     request: RequestGone,
 ) -> Result<DiskWrite, DiskWriteError> {
+    use crate::doc_sessions::DiskAdmission;
     let (cutoff, generation) = (stage.cutoff(None), stage.generation());
     let TextStage {
         workspace,
@@ -4951,8 +4969,12 @@ async fn publish_text(
             return Ok(DiskWrite::Abandoned);
         };
         match admitted {
-            Ok(Some(path_lock)) => break path_lock,
-            Ok(None) => {
+            Ok(DiskAdmission::Writer(path_lock)) => break path_lock,
+            Ok(DiskAdmission::Frozen) if hosted.is_some() => {
+                remove_staged(staged).await;
+                return Ok(DiskWrite::Frozen);
+            }
+            Ok(DiskAdmission::Session | DiskAdmission::Frozen) => {
                 let ended = if editors_closing(state) {
                     DiskWrite::Frozen
                 } else {
@@ -4965,6 +4987,15 @@ async fn publish_text(
             Err(crate::path_gate::Refused::Busy) => {
                 remove_staged(staged).await;
                 return Ok(DiskWrite::Busy);
+            }
+            Err(crate::path_gate::Refused::Failed(
+                chan_workspace::ChanError::PathAlreadyExists(_),
+            )) if hosted.is_some() => {
+                remove_staged(staged).await;
+                let refused = chan_workspace::ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                };
+                return Err(DiskWriteError::Stage(refused));
             }
             Err(crate::path_gate::Refused::Failed(error)) => {
                 remove_staged(staged).await;
