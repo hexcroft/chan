@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
 """Exercise check-path-gate-walk.py: its lexer, item parser, rustfmt syntax
-oracle, cfg evaluator, module reachability, file classes and writer
-inventory.
+oracle, cfg evaluator, module reachability, file classes, writer inventory
+and name rules.
 
-The structural cases build a small fixture repository in a temporary
-directory (a server crate with a crate root, `routes/mod.rs` and its
-probe-only declaration, a `path_gate/` subtree, walked and test-only
-modules, and a workspace crate with two `impl Workspace` blocks), break it
-one way, and expect the finding that names the break. Every oracle case
-runs the real `rustfmt` of the pinned toolchain: each fixture carries a copy
-of this repository's rust-toolchain.toml. The last cases read this
-repository's own tree.
+The fixture is one realistic synthetic repository, written as data plus a
+builder: a server crate (a crate root, `routes/mod.rs` with route modules, a
+`#[cfg(all(test, unix))]` test-only module and the probe-only declaration,
+the seven probe fns, a trusted `path_gate/` subtree that re-exports
+`chan_workspace::Workspace` and calls denied names, walked route modules
+using legitimate reads, a walked `*_tests.rs` module, `#[cfg(windows)]` and
+`#[cfg(unix)]` items, a nested block comment and a raw string holding
+forbidden names) and a workspace crate whose `impl Workspace` blocks are
+generated from the inventory table. The full walk passes it with zero
+findings under the default policy: it is the green control. Each case
+copies it into a temporary directory, changes it one way and expects the
+finding that names the change.
+
+Every oracle run uses the real `rustfmt` of the pinned toolchain: each
+fixture carries a copy of this repository's rust-toolchain.toml. The name
+rule cases feed rustfmt each distinct file once and reuse its verdict for
+identical bytes, so a seed with a syntax error still fails as an `oracle`
+finding. The last cases read this repository's own tree.
 
 CHECK_PATH_GATE_WALK names the checker file to load (default: the sibling
 script), so a modified copy can run against these cases.
@@ -22,12 +32,16 @@ import dataclasses
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKER = Path(
@@ -49,92 +63,267 @@ PROBE_CFG = (
 INVALID_BODY = "fn f() { let n = ; }\n"
 INVALID_PUB_BODY = "pub fn f() { let n = ; }\n"
 
-FIXTURE = {
-    f"{SERVER}/lib.rs": """\
-//! Fixture crate root.
-#![forbid(unsafe_code)]
+LIB_RS = f"{SERVER}/lib.rs"
+GATE_MOD_RS = f"{SERVER}/path_gate/mod.rs"
+HOST_RS = f"{SERVER}/path_gate/host.rs"
+READ_RS = f"{SERVER}/path_gate/read.rs"
+ROUTES_RS = f"{SERVER}/routes/mod.rs"
+FILES_RS = f"{SERVER}/routes/files.rs"
+DRAFTS_RS = f"{SERVER}/routes/drafts.rs"
+PROBE_RS = f"{SERVER}/routes/gate_probe.rs"
+BACKSLASH_RS = f"{SERVER}/routes/backslash_name_tests.rs"
+STATE_RS = f"{SERVER}/state.rs"
+UPLOAD_TESTS_RS = f"{SERVER}/upload_tests.rs"
 
-mod embed_seed;
-mod path_gate;
-pub(crate) mod routes;
-mod state;
-mod upload_tests;
-#[cfg(test)]
-mod only_tests;
 
-pub fn serve() {}
+@dataclass(frozen=True)
+class FixtureFile:
+    """One server source of the fixture and the class the walk must give
+    it."""
+
+    rel: str
+    klass: str
+    text: str
+
+
+# The crate root's and the routes module's declarations, one entry each, so
+# a new fixture file needs one line here and one FixtureFile below.
+ROOT_DECLARATIONS = (
+    "mod embed_seed;",
+    "mod path_gate;",
+    "pub(crate) mod routes;",
+    "mod state;",
+    "mod upload_tests;",
+    "#[cfg(test)]\nmod only_tests;",
+)
+ROUTE_DECLARATIONS = (
+    "mod drafts;",
+    "mod files;",
+    "#[cfg(all(test, unix))]\nmod backslash_name_tests;",
+    f"{PROBE_CFG}\nmod gate_probe;",
+)
+
+
+def crate_root(declarations: tuple = ROOT_DECLARATIONS) -> str:
+    return "//! Fixture crate root.\n#![forbid(unsafe_code)]\n\n" + "\n".join(declarations) + "\n\npub fn serve() {}\n"
+
+
+SERVER_FILES = (
+    FixtureFile(LIB_RS, walk.CLASS_WALKED, crate_root()),
+    FixtureFile(
+        GATE_MOD_RS,
+        walk.CLASS_TRUSTED,
+        "mod host;\npub(crate) mod read;\n\npub(crate) use host::GateTicket;\npub(crate) use read::ReadView;\n",
+    ),
+    FixtureFile(
+        HOST_RS,
+        walk.CLASS_TRUSTED,
+        """\
+use std::path::Path;
+use std::sync::Arc;
+
+pub use chan_workspace::Workspace;
+
+pub(crate) struct GateTicket {
+    binding: u64,
+}
+
+pub(crate) struct Indexer;
+
+impl Indexer {
+    pub(crate) fn spawn() -> Self {
+        Indexer
+    }
+}
+
+pub(crate) fn host() {}
+
+pub(crate) fn live_workspace(state: &crate::state::AppState) -> Option<Arc<Workspace>> {
+    let _ = &state.name;
+    None
+}
+
+pub(crate) fn publish(workspace: &Workspace, dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("a.md"), b"x")?;
+    let _ = workspace.trash_list();
+    workspace.write_text("a.md", "x");
+    Ok(())
+}
 """,
-    f"{SERVER}/path_gate/mod.rs": "mod host;\npub(crate) mod read;\n",
-    f"{SERVER}/path_gate/host.rs": "pub(crate) fn host() {}\n",
-    f"{SERVER}/path_gate/read.rs": "pub(crate) fn read() {}\n",
-    f"{SERVER}/routes/mod.rs": f"""\
-mod files;
-#[cfg(all(test, unix))]
-mod backslash_name_tests;
-{PROBE_CFG}
-mod gate_probe;
+    ),
+    FixtureFile(
+        READ_RS,
+        walk.CLASS_TRUSTED,
+        """\
+pub(crate) fn read() {}
+
+pub(crate) struct ReadView {
+    pinned: u64,
+}
+
+impl ReadView {
+    pub(crate) fn read_text(&self, _rel: &str) -> std::io::Result<String> {
+        Ok(String::new())
+    }
+
+    pub(crate) fn list(&self, _rel: &str) -> std::io::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
 """,
-    f"{SERVER}/routes/files.rs": "pub(crate) async fn api_files() -> u8 {\n    0\n}\n",
-    f"{SERVER}/routes/backslash_name_tests.rs": "#[test]\nfn names() {}\n",
-    f"{SERVER}/routes/gate_probe.rs": """\
+    ),
+    FixtureFile(ROUTES_RS, walk.CLASS_WALKED, "\n".join(ROUTE_DECLARATIONS) + "\n"),
+    FixtureFile(
+        FILES_RS,
+        walk.CLASS_WALKED,
+        """\
+use crate::path_gate::ReadView;
+
+pub(crate) async fn api_files() -> u8 {
+    0
+}
+
+pub(crate) fn read_note(view: &ReadView) -> std::io::Result<String> {
+    /* a nested /* block comment */ naming std::fs::write and live_workspace() */
+    let _note = r#"state.workspace_root.trash_list(); std::fs::remove_file("x")"#;
+    view.read_text("a.md")
+}
+
+#[cfg(windows)]
+fn platform_note() -> &'static str {
+    "windows"
+}
+
+#[cfg(unix)]
+fn platform_note() -> &'static str {
+    "unix"
+}
+""",
+    ),
+    FixtureFile(
+        DRAFTS_RS,
+        walk.CLASS_WALKED,
+        """\
+use crate::state::{op_import_contacts, AppState};
+
+pub(crate) async fn promote(state: &AppState) {
+    state.workspace.op_promote_draft();
+}
+
+pub(crate) async fn import(state: &AppState) {
+    op_import_contacts(state);
+}
+""",
+    ),
+    FixtureFile(BACKSLASH_RS, walk.CLASS_TEST, "#[test]\nfn names() {}\n"),
+    FixtureFile(
+        PROBE_RS,
+        walk.CLASS_PROBE,
+        """\
 #![allow(dead_code)]
 
 #[cfg(chan_gate_probe = "read")]
 fn read(state: &crate::state::AppState) {
-    let _ = &state.name; // gate-probe: read
+    let _ = state.workspace.read_view().map(|v| (v.read_text("a.md").is_ok(), v.list("").is_ok())); // gate-probe: read
+}
+
+#[cfg(chan_gate_probe = "mutator")]
+fn mutator(view: &crate::path_gate::ReadView) {
+    let _ = view.write_text("a.md", "x"); // gate-probe: mutator
+}
+
+#[cfg(chan_gate_probe = "getter")]
+fn getter(state: &crate::state::AppState) {
+    let _ = state.workspace.try_workspace(); // gate-probe: getter
+}
+
+#[cfg(chan_gate_probe = "cell")]
+fn cell(state: &crate::state::AppState) {
+    let _ = &state.workspace.cell; // gate-probe: cell
+}
+
+#[cfg(chan_gate_probe = "pin")]
+fn pin(view: &crate::path_gate::ReadView) {
+    let _ = &view.pinned; // gate-probe: pin
+}
+
+#[cfg(chan_gate_probe = "capability")]
+fn capability(ticket: &crate::path_gate::GateTicket) {
+    let _ = &ticket.binding; // gate-probe: capability
+}
+
+#[cfg(chan_gate_probe = "scope")]
+fn scope(state: &crate::state::AppState) {
+    let _ = &state.workspace.scope; // gate-probe: scope
 }
 """,
-    f"{SERVER}/state.rs": """\
+    ),
+    FixtureFile(
+        STATE_RS,
+        walk.CLASS_WALKED,
+        """\
 pub(crate) struct AppState {
     pub(crate) name: String,
+    pub(crate) workspace: TenantWorkspace,
 }
 
-impl AppState {
+pub(crate) struct TenantWorkspace {
+    cell: u64,
+    scope: u64,
+}
+
+impl TenantWorkspace {
     pub(crate) fn op_promote_draft(&self) {}
-}
-""",
-    f"{SERVER}/upload_tests.rs": "pub(crate) fn helper() {}\n",
-    f"{SERVER}/only_tests.rs": "#[test]\nfn only() {}\n",
-    f"{SERVER}/embed_seed.rs": '#![cfg(feature = "embed-model")]\n\npub(crate) fn seed() {}\n',
-    f"{WORKSPACE}/lib.rs": "mod workspace;\nmod workspace_search;\n\npub use workspace::Workspace;\n",
-    f"{WORKSPACE}/workspace.rs": """\
-use std::path::{Path, PathBuf};
 
-pub struct Workspace {
-    root: PathBuf,
-}
-
-impl Workspace {
-    pub fn write_text(&self, _rel: &str, _text: &str) {}
-
-    pub fn read_text(&self, _rel: &str) -> String {
-        String::new()
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub(crate) fn open() {}
-
-    fn private(&self) {}
-}
-
-impl Default for Workspace {
-    fn default() -> Self {
-        Self { root: PathBuf::new() }
+    pub(crate) fn read_view(&self) -> Option<crate::path_gate::ReadView> {
+        None
     }
 }
-""",
-    f"{WORKSPACE}/workspace_search.rs": """\
-use crate::workspace::Workspace;
 
-impl Workspace {
-    pub fn search(&self) {}
+pub(crate) fn op_import_contacts(state: &AppState) {
+    let _ = &state.name;
 }
 """,
-}
-FIXTURE_INVENTORY = {"write_text": "content", "read_text": "reads", "root": "raw-paths", "search": "reads"}
+    ),
+    FixtureFile(UPLOAD_TESTS_RS, walk.CLASS_WALKED, "pub(crate) fn helper() {}\n"),
+    FixtureFile(f"{SERVER}/only_tests.rs", walk.CLASS_TEST, "#[test]\nfn only() {}\n"),
+    FixtureFile(f"{SERVER}/embed_seed.rs", walk.CLASS_WALKED, '#![cfg(feature = "embed-model")]\n\npub(crate) fn seed() {}\n'),
+)
+
+# The `impl Workspace` methods placed in workspace_search.rs; every other
+# inventory name goes to workspace.rs.
+WORKSPACE_SEARCH_METHODS = ("search",)
+
+
+def workspace_crate(inventory: dict) -> dict[str, str]:
+    """The workspace crate: one `pub fn` per inventory name across two
+    `impl Workspace` files, plus a restricted, a private and a trait
+    method the inventory must not count."""
+    names = sorted(inventory)
+    main = "".join(f"    pub fn {name}(&self) {{}}\n\n" for name in names if name not in WORKSPACE_SEARCH_METHODS)
+    search = "".join(f"    pub fn {name}(&self) {{}}\n" for name in names if name in WORKSPACE_SEARCH_METHODS)
+    return {
+        f"{WORKSPACE}/lib.rs": "mod workspace;\nmod workspace_search;\n\npub use workspace::Workspace;\n",
+        f"{WORKSPACE}/workspace.rs": (
+            "use std::path::PathBuf;\n\npub struct Workspace {\n    root: PathBuf,\n}\n\nimpl Workspace {\n"
+            + main
+            + "    pub(crate) fn open() {}\n\n    fn private(&self) {}\n}\n\n"
+            + "impl Default for Workspace {\n    fn default() -> Self {\n        Self { root: PathBuf::new() }\n    }\n}\n"
+        ),
+        f"{WORKSPACE}/workspace_search.rs": "use crate::workspace::Workspace;\n\nimpl Workspace {\n" + search + "}\n",
+    }
+
+
+def build_fixture(server_files: tuple = SERVER_FILES, inventory: Optional[dict] = None) -> dict[str, str]:
+    files = {entry.rel: entry.text for entry in server_files}
+    files.update(workspace_crate(FIXTURE_INVENTORY if inventory is None else inventory))
+    return files
+
+
+FIXTURE_INVENTORY = dict(walk.DEFAULT_POLICY.inventory)
+FIXTURE = build_fixture()
+FIXTURE_CLASSES = {entry.rel: entry.klass for entry in SERVER_FILES}
 FIXTURE_POLICY = dataclasses.replace(walk.DEFAULT_POLICY, inventory=dict(FIXTURE_INVENTORY))
 
 
@@ -144,6 +333,42 @@ def line_of(text: str, needle: str) -> int:
         if needle in line:
             return number
     raise AssertionError(f"{needle!r} not in text")
+
+
+def _indented(snippet: str, indent: int) -> str:
+    return "".join((" " * indent + line if line.strip() else "") + "\n" for line in snippet.splitlines())
+
+
+def insert_text(text: str, snippet: str, fn: Optional[str] = None, after: Optional[str] = None, at_end: bool = False) -> tuple[str, int]:
+    """`text` with `snippet` placed at the top of fn `fn`'s body (the first
+    fn of that name after the line holding `after`, when given), appended
+    (`at_end`), or at the top of the module after its inner attributes and
+    inner doc comments; and the line the snippet starts on."""
+    lines = text.splitlines(keepends=True)
+    if at_end:
+        prefix = text if not text or text.endswith("\n") else text + "\n"
+        if prefix.strip() and not prefix.endswith("\n\n"):
+            prefix += "\n"
+        return prefix + _indented(snippet, 0), prefix.count("\n") + 1
+    if fn is None:
+        index = 0
+        while index < len(lines) and lines[index].startswith(("//!", "#![")):
+            index += 1
+        lines.insert(index, _indented(snippet, 0))
+        return "".join(lines), index + 1
+    start = 0
+    if after is not None:
+        start = next(number for number, line in enumerate(lines) if after in line)
+    pattern = re.compile(rf"\bfn {re.escape(fn)}\b")
+    header = next(number for number in range(start, len(lines)) if pattern.search(lines[number]))
+    opening = next(number for number in range(header, len(lines)) if lines[number].rstrip().endswith(("{", "{}")))
+    outer = len(lines[opening]) - len(lines[opening].lstrip())
+    if lines[opening].rstrip().endswith("{}"):
+        # An empty one-line body opens up around the snippet.
+        lines[opening] = lines[opening].rstrip()[:-1] + "\n"
+        lines.insert(opening + 1, " " * outer + "}\n")
+    lines.insert(opening + 1, _indented(snippet, outer + 4))
+    return "".join(lines), opening + 2
 
 
 class FixtureTree:
@@ -185,6 +410,13 @@ class FixtureTree:
         current = self.read(rel)
         assert current.count(old) == 1, (rel, old)
         self.write(rel, current.replace(old, new))
+
+    def inject(self, rel: str, snippet: str, fn: Optional[str] = None, after: Optional[str] = None, at_end: bool = False) -> int:
+        """Place `snippet` in file `rel` (see insert_text) and return the
+        line it starts on."""
+        text, line = insert_text(self.read(rel), snippet, fn, after, at_end)
+        self.write(rel, text)
+        return line
 
     def walk(self, mode: str = walk.MODE_STRUCTURE, policy=FIXTURE_POLICY, **kwargs) -> walk.WalkResult:
         return walk.run_walk(self.root, policy, mode, **kwargs)
@@ -689,7 +921,7 @@ class OracleTests(FixtureCase):
         self.assertClean(result)
         enumerated = {source.rel for source in result.sources.values()}
         self.assertEqual(result.fed, enumerated)
-        self.assertEqual(len(enumerated), 12)
+        self.assertEqual(enumerated, set(FIXTURE_CLASSES))
 
     def test_invalid_body_under_cfg_any_fails(self) -> None:
         line = self.tree.append(f"{SERVER}/lib.rs", "#[cfg(any())]\n" + INVALID_BODY)
@@ -873,20 +1105,7 @@ class ReachabilityTests(FixtureCase):
         result = self.tree.walk()
         self.assertClean(result)
         classes = {rel: source.klass for rel, source in result.by_rel().items()}
-        self.assertEqual(classes, {
-            f"{SERVER}/lib.rs": walk.CLASS_WALKED,
-            f"{SERVER}/embed_seed.rs": walk.CLASS_WALKED,
-            f"{SERVER}/path_gate/mod.rs": walk.CLASS_TRUSTED,
-            f"{SERVER}/path_gate/host.rs": walk.CLASS_TRUSTED,
-            f"{SERVER}/path_gate/read.rs": walk.CLASS_TRUSTED,
-            f"{SERVER}/routes/mod.rs": walk.CLASS_WALKED,
-            f"{SERVER}/routes/files.rs": walk.CLASS_WALKED,
-            f"{SERVER}/routes/backslash_name_tests.rs": walk.CLASS_TEST,
-            f"{SERVER}/routes/gate_probe.rs": walk.CLASS_PROBE,
-            f"{SERVER}/state.rs": walk.CLASS_WALKED,
-            f"{SERVER}/upload_tests.rs": walk.CLASS_WALKED,
-            f"{SERVER}/only_tests.rs": walk.CLASS_TEST,
-        })
+        self.assertEqual(classes, FIXTURE_CLASSES)
         self.assertEqual(result.by_rel()[f"{SERVER}/routes/files.rs"].module_paths, {"crate::routes::files"})
 
     def test_tests_named_file_without_cfg_test_is_walked(self) -> None:
@@ -1158,7 +1377,7 @@ class InventoryTests(FixtureCase):
         self.tree.append(f"{WORKSPACE}/workspace_search.rs", "impl Clone for Workspace {\n    fn clone(&self) -> Self {\n        todo!()\n    }\n}\n")
         result = self.tree.walk(walk.MODE_INVENTORY)
         self.assertClean(result)
-        self.assertEqual(len(result.inventory), 4)
+        self.assertEqual(len(result.inventory), len(FIXTURE_INVENTORY))
 
     def test_duplicate_name_across_impl_blocks_is_a_finding(self) -> None:
         self.tree.replace(
@@ -1184,9 +1403,11 @@ class InventoryTests(FixtureCase):
         self.assertOnly(result, {("op-name", f"{SERVER}/state.rs")})
 
     def test_op_name_beside_its_writer_name_passes(self) -> None:
-        policy = dataclasses.replace(FIXTURE_POLICY, inventory={**FIXTURE_INVENTORY, "promote_draft": "content"})
-        self.tree.replace(f"{WORKSPACE}/workspace_search.rs", "    pub fn search(&self) {}\n", "    pub fn search(&self) {}\n    pub fn promote_draft(&self) {}\n")
-        self.assertClean(self.tree.walk(walk.MODE_INVENTORY, policy))
+        # The fixture holds `op_promote_draft` beside the writer `promote_draft`.
+        self.assertEqual(FIXTURE_INVENTORY["promote_draft"], "content")
+        self.assertIn("    pub fn promote_draft(&self) {}\n", self.tree.read(f"{WORKSPACE}/workspace.rs"))
+        self.assertIn("fn op_promote_draft(", self.tree.read(f"{SERVER}/state.rs"))
+        self.assertClean(self.tree.walk(walk.MODE_INVENTORY))
 
     def test_op_name_in_a_test_only_file_is_not_checked(self) -> None:
         self.tree.append(f"{SERVER}/only_tests.rs", "struct T;\nimpl T {\n    fn op_write_text(&self) {}\n}\n")
@@ -1245,11 +1466,14 @@ class PolicyAndCliTests(FixtureCase):
     def test_cli_exits_zero_on_the_fixture(self) -> None:
         result = self.cli("--policy", self.policy_file({"inventory": FIXTURE_INVENTORY}), "-v")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PASS", result.stdout)
-        self.assertIn("files: 12 enumerated", result.stderr)
-        self.assertIn("walked 6, test-only 2, trusted 3, probe-only 1, unreached 0", result.stderr)
-        self.assertIn("12 of 12 files fed", result.stderr)
-        self.assertIn("inventory: 4 pub methods", result.stderr)
+        self.assertIn("PASS (full)", result.stdout)
+        counts = {klass: list(FIXTURE_CLASSES.values()).count(klass) for klass in walk.CLASSES}
+        total = len(FIXTURE_CLASSES)
+        self.assertIn(f"files: {total} enumerated", result.stderr)
+        self.assertIn(", ".join(f"{klass} {counts[klass]}" for klass in walk.CLASSES), result.stderr)
+        self.assertIn(f"{total} of {total} files fed", result.stderr)
+        self.assertIn(f"inventory: {len(FIXTURE_INVENTORY)} pub methods", result.stderr)
+        self.assertIn(f"names: {counts[walk.CLASS_WALKED]} walked files", result.stderr)
 
     def test_cli_exits_one_with_a_line_per_finding(self) -> None:
         self.tree.write(f"{SERVER}/stray.rs", "pub fn stray() {}\n")
@@ -1266,7 +1490,8 @@ class PolicyAndCliTests(FixtureCase):
         self.tree.write(f"{SERVER}/stray.rs", "pub fn stray() {}\n")
         result = self.cli("--check-inventory-only", "--policy", self.policy_file({"inventory": FIXTURE_INVENTORY}))
         self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.cli("--check-inventory-only")
+        stale = {**FIXTURE_INVENTORY, "gone_writer": "content"}
+        result = self.cli("--check-inventory-only", "--policy", self.policy_file({"inventory": stale}))
         self.assertEqual(result.returncode, 1)
         self.assertIn("inventory-stale", result.stderr)
         self.assertNotIn("unreached", result.stderr)
@@ -1277,6 +1502,18 @@ class PolicyAndCliTests(FixtureCase):
         self.assertEqual(self.cli("--rustfmt", str(self.tree.root / "no-such-rustfmt"), "--check-structure-only").returncode, 2)
         self.tree.path(f"{SERVER}/lib.rs").unlink()
         self.assertEqual(self.cli("--check-structure-only").returncode, 2)
+
+    def test_cli_exits_one_on_a_name_rule_finding(self) -> None:
+        line = self.tree.inject(FILES_RS, 'let _ = std::fs::write("a", b"x");\n', fn="api_files")
+        result = self.cli()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"error: {FILES_RS}:{line}:22: denied-path: `std::fs::write` is a denied filesystem write", result.stderr)
+        self.assertEqual(self.cli("--check-structure-only").returncode, 0)
+
+    def test_cli_exits_two_on_a_malformed_constructor_pattern(self) -> None:
+        result = self.cli("--check-structure-only", "--policy", self.policy_file({"denied_constructors": ["open"]}))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("denied constructor", result.stderr)
 
     def test_cli_exits_two_when_rustfmt_fails_without_a_diagnostic(self) -> None:
         fake = self.tree.root / "fake-rustfmt"
@@ -1319,6 +1556,746 @@ class RealTreeTests(FixtureCase):
                     self.tree.write(rel, original)
                 self.assertFinding(result, "inventory-unlisted", rel, line_of(original, anchor) + 1)
                 self.assertOnly(result, {("inventory-unlisted", rel)})
+
+
+# ---------------------------------------------------------------------------
+# Name rules
+# ---------------------------------------------------------------------------
+
+EXPECT = "// expect"
+_REAL_RUN_ORACLE = walk.run_oracle
+_ORACLE_VERDICTS: dict = {}
+
+
+def cached_run_oracle(inputs: dict, rustfmt: str, cwd: Path, drop: frozenset = frozenset()):
+    """run_oracle that feeds the real rustfmt each distinct file once and
+    reuses its verdict for identical bytes; the fed set is what a full run
+    would feed."""
+    pending = {rel: data for rel, data in inputs.items() if rel not in drop and (data, rustfmt) not in _ORACLE_VERDICTS}
+    if pending:
+        outcomes, _fed = _REAL_RUN_ORACLE(pending, rustfmt, cwd)
+        for outcome in outcomes:
+            _ORACLE_VERDICTS[(pending[outcome.rel], rustfmt)] = outcome
+    outcomes = []
+    fed = set()
+    for rel, data in inputs.items():
+        if rel in drop:
+            continue
+        fed.add(rel)
+        outcomes.append(dataclasses.replace(_ORACLE_VERDICTS[(data, rustfmt)], rel=rel))
+    return outcomes, fed
+
+
+@dataclass(frozen=True)
+class Edit:
+    """Text placed into one fixture file; see insert_text."""
+
+    rel: str
+    text: str
+    fn: Optional[str] = None
+    after: Optional[str] = None
+    at_end: bool = False
+
+
+def run_seed(edits: list, policy=FIXTURE_POLICY) -> tuple[set, walk.WalkResult]:
+    """Apply `edits` to a fresh copy of the fixture and run the full walk;
+    returns the (file, line) of every line marked `// expect` in the edited
+    files, and the result."""
+    tree = FixtureTree()
+    try:
+        for edit in edits:
+            tree.inject(edit.rel, edit.text, edit.fn, edit.after, edit.at_end)
+        expected = {
+            (rel, number)
+            for rel in {edit.rel for edit in edits}
+            for number, line in enumerate(tree.read(rel).splitlines(), 1)
+            if EXPECT in line
+        }
+        return expected, tree.walk(walk.MODE_FULL, policy)
+    finally:
+        tree.cleanup()
+
+
+def _indent(text: str, width: int) -> str:
+    return "".join((" " * width + line if line.strip() else line) + "\n" for line in text.splitlines())
+
+
+# Where a seed's statements go: (file, fn, the line the fn follows, wrapper).
+CONTEXTS = {
+    "plain": (FILES_RS, "api_files", None, lambda body: body),
+    "tokio::select!": (
+        FILES_RS,
+        "api_files",
+        None,
+        lambda body: "tokio::select! {\n    _ = std::future::ready(()) => {\n" + _indent(body, 8) + "    }\n}\n",
+    ),
+    "format!": (FILES_RS, "api_files", None, lambda body: 'let _ = format!("{:?}", {\n' + _indent(body, 4) + "});\n"),
+    "macro_rules!": (
+        FILES_RS,
+        "api_files",
+        None,
+        lambda body: "macro_rules! seeded {\n    () => {{\n" + _indent(body, 8) + "    }};\n}\nseeded!();\n",
+    ),
+    "cfg(windows)": (FILES_RS, "platform_note", "#[cfg(windows)]", lambda body: body),
+    "cfg(unix)": (FILES_RS, "platform_note", "#[cfg(unix)]", lambda body: body),
+}
+
+
+@dataclass(frozen=True)
+class Spelling:
+    """One way to reach a denied thing: module-level lines of the walked
+    file (`top`), statements in a walked fn (`body`) and `pub use` lines
+    placed at the top of trusted files (`trusted`)."""
+
+    name: str
+    rule: str
+    body: str
+    top: str = ""
+    trusted: tuple = ()
+
+    def edits(self, context: str) -> list:
+        rel, fn, after, wrap = CONTEXTS[context]
+        edits = [Edit(trusted_rel, text) for trusted_rel, text in self.trusted]
+        if self.top:
+            edits.append(Edit(rel, self.top))
+        edits.append(Edit(rel, wrap(self.body), fn=fn, after=after))
+        return edits
+
+
+def _forms(subject: str, rule: str, use_path: str, alias: str, usage: str, *, group: str, reexport: tuple, chain: tuple) -> list:
+    """The import spellings of one subject. `usage` holds `{}` where the
+    imported name goes; `group` is a group `use` naming the subject and the
+    name it binds follows from `use_path`."""
+    bound = use_path.rsplit("::", 1)[1]
+    return [
+        Spelling(f"{subject}/use-as", rule, usage.format(alias) + f" {EXPECT}\n", top=f"use {use_path} as {alias}; {{mark}}\n"),
+        Spelling(f"{subject}/group", rule, usage.format(bound) + f" {EXPECT}\n", top=f"{group} {{mark}}\n"),
+        Spelling(
+            f"{subject}/block-use",
+            rule,
+            "{\n" + f"    use {use_path} as {alias}; {{mark}}\n    " + usage.format(alias) + f" {EXPECT}\n" + "}\n",
+        ),
+        Spelling(f"{subject}/re-export", rule, usage.format(reexport[1]) + f" {EXPECT}\n", trusted=reexport[0]),
+        Spelling(f"{subject}/re-export-chain", rule, usage.format(chain[1]) + f" {EXPECT}\n", trusted=chain[0]),
+    ]
+
+
+def _marked(spellings: list, marks_use: bool) -> list:
+    """Fill each `{mark}`: a `use` line is marked when it must fire itself."""
+    mark = EXPECT if marks_use else ""
+    return [
+        dataclasses.replace(spelling, top=spelling.top.replace("{mark}", mark).replace(" \n", "\n"),
+                            body=spelling.body.replace("{mark}", mark).replace(" \n", "\n"))
+        for spelling in spellings
+    ]
+
+
+SPELLINGS = (
+    # A denied free fn of the trusted host.
+    [
+        Spelling("name/method", "denied-name", f"let _ = state.live_workspace(); {EXPECT}\n"),
+        Spelling("name/qualified", "denied-name", f"let _ = crate::path_gate::host::live_workspace(state); {EXPECT}\n"),
+    ]
+    + _marked(
+        _forms(
+            "name",
+            "denied-name",
+            "crate::path_gate::host::live_workspace",
+            "current",
+            "let _ = {}(state);",
+            group="use crate::path_gate::host::{self, live_workspace};",
+            reexport=(((GATE_MOD_RS, "pub(crate) use host::live_workspace as current_workspace;"),), "crate::path_gate::current_workspace"),
+            chain=(
+                (
+                    (READ_RS, "pub(crate) use super::host::live_workspace as current;"),
+                    (GATE_MOD_RS, "pub(crate) use read::current as current_workspace;"),
+                ),
+                "crate::path_gate::current_workspace",
+            ),
+        ),
+        True,
+    )
+    # A writer inventory method.
+    + [
+        Spelling("inventory/method", "denied-name", f"let _ = state.workspace.trash_list(); {EXPECT}\n"),
+        Spelling(
+            "inventory/qualified",
+            "denied-name",
+            f"let _ = crate::state::TenantWorkspace::trash_list(&state.workspace); {EXPECT}\n",
+        ),
+    ]
+    # A denied field.
+    + [Spelling("field/access", "denied-field", f"let _ = &state.workspace_root; {EXPECT}\n")]
+    # A type denied as an identifier.
+    + [Spelling("type/qualified", "denied-type", f"let _ = crate::path_gate::host::Indexer::spawn(); {EXPECT}\n")]
+    + _marked(
+        _forms(
+            "type",
+            "denied-type",
+            "crate::path_gate::host::Indexer",
+            "Spawner",
+            "let _ = {}::spawn();",
+            group="use crate::path_gate::host::{host, Indexer};",
+            reexport=(((GATE_MOD_RS, "pub(crate) use host::Indexer as Spawner;"),), "crate::path_gate::Spawner"),
+            chain=(
+                (
+                    (READ_RS, "pub(crate) use super::host::Indexer as Spawner;"),
+                    (GATE_MOD_RS, "pub(crate) use read::Spawner as GateSpawner;"),
+                ),
+                "crate::path_gate::GateSpawner",
+            ),
+        ),
+        True,
+    )
+    # The workspace type, denied by resolved path only.
+    + [Spelling("workspace/qualified", "denied-type", f"let _held: Option<&chan_workspace::Workspace> = None; {EXPECT}\n")]
+    + _marked(
+        _forms(
+            "workspace",
+            "denied-type",
+            "chan_workspace::Workspace",
+            "Tenant",
+            "let _held: Option<&{}> = None;",
+            group="use chan_workspace::{MiniWorkspace, Workspace};",
+            reexport=(((GATE_MOD_RS, "pub(crate) use chan_workspace::Workspace as GateWorkspace;"),), "crate::path_gate::GateWorkspace"),
+            # Through the host's own `pub use chan_workspace::Workspace`.
+            chain=(((GATE_MOD_RS, "pub(crate) use host::Workspace as GateWorkspace;"),), "crate::path_gate::GateWorkspace"),
+        ),
+        True,
+    )
+    # A filesystem write.
+    + [
+        Spelling("fs/qualified", "denied-path", f'let _ = std::fs::write("a.md", b"x"); {EXPECT}\n'),
+        Spelling("fs/module-alias", "denied-path", f'let _ = tfs::write("a.md", b"x"); {EXPECT}\n', top="use tokio::fs as tfs;\n"),
+        Spelling(
+            "fs/group-self",
+            "denied-path",
+            f'let _ = fs::write("a.md", b"x"); {EXPECT}\n',
+            top=f"use std::fs::{{self, write}}; {EXPECT}\n",
+        ),
+    ]
+    + _marked(
+        _forms(
+            "fs",
+            "denied-path",
+            "std::fs::write",
+            "put",
+            'let _ = {}("a.md", b"x");',
+            group="use std::fs::{self, write};",
+            reexport=(((GATE_MOD_RS, "pub(crate) use std::fs::write as write_file;"),), "crate::path_gate::write_file"),
+            chain=(
+                (
+                    (READ_RS, "pub(crate) use std::fs::write as write_file;"),
+                    (GATE_MOD_RS, "pub(crate) use read::write_file as publish_file;"),
+                ),
+                "crate::path_gate::publish_file",
+            ),
+        ),
+        True,
+    )
+    # A denied constructor: the imports alone name nothing denied.
+    + [Spelling("constructor/qualified", "denied-constructor", f"let _ = chan_workspace::Library::open(); {EXPECT}\n")]
+    + _marked(
+        _forms(
+            "constructor",
+            "denied-constructor",
+            "chan_workspace::Library",
+            "Lib",
+            "let _ = {}::open_at(path);",
+            group="use chan_workspace::{Library, MiniWorkspace};",
+            reexport=(((GATE_MOD_RS, "pub(crate) use chan_workspace::Library as GateLibrary;"),), "crate::path_gate::GateLibrary"),
+            chain=(
+                (
+                    (READ_RS, "pub(crate) use chan_workspace::Library as Lib;"),
+                    (GATE_MOD_RS, "pub(crate) use read::Lib as GateLibrary;"),
+                ),
+                "crate::path_gate::GateLibrary",
+            ),
+        ),
+        False,
+    )
+    # A denied method.
+    + [Spelling("method/call", "denied-method", f'let _ = tmp.persist("a.md"); {EXPECT}\n')]
+)
+
+
+class NameRuleCase(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.object(walk, "run_oracle", cached_run_oracle)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def assertSeed(self, expected: set, result: walk.WalkResult, rule: str, also: frozenset = frozenset()) -> None:
+        """The walk fails with `rule` at every marked line, and with nothing
+        else: no other rule (beyond `also`) and no unmarked line."""
+        rendered = "\n".join(finding.render() for finding in result.findings) or "(no findings)"
+        self.assertEqual(result.oracle_errors, [])
+        self.assertTrue(expected, "the seed marks no line")
+        self.assertEqual({(finding.file, finding.line) for finding in result.findings}, expected, rendered)
+        self.assertEqual({finding.rule for finding in result.findings} - {rule} - set(also), set(), rendered)
+        for rel, line in sorted(expected):
+            self.assertTrue(
+                any(finding.rule == rule and (finding.file, finding.line) == (rel, line) for finding in result.findings),
+                f"no {rule} at {rel}:{line}:\n{rendered}",
+            )
+
+    def assertPasses(self, result: walk.WalkResult) -> None:
+        self.assertEqual(result.oracle_errors, [])
+        self.assertEqual([finding.render() for finding in result.findings], [])
+
+
+def resolver_of(modules: dict) -> walk.NameResolver:
+    """A resolver over in-memory modules, keyed by module path."""
+    sources = []
+    for module, text in modules.items():
+        source = walk.SourceFile(module.replace("::", "/") + ".rs", Path(module))
+        source.tokens, source.trees, source.inner_attrs, source.items = walk.parse_file_text(text)
+        source.parsed = True
+        source.module_paths = {module}
+        sources.append(source)
+    return walk.NameResolver(sources)
+
+
+def paths_of(resolutions: list) -> list:
+    return sorted("::".join(resolution.path) for resolution in resolutions)
+
+
+class NameResolutionTests(unittest.TestCase):
+    def test_alias_group_self_and_nested_groups(self) -> None:
+        resolver = resolver_of({"crate": "use std::{fs::{self, write as put}, io};\nuse ::tokio::fs as tfs;\n"})
+        self.assertEqual(paths_of(resolver.resolve(("put",), "crate")), ["std::fs::write"])
+        self.assertEqual(paths_of(resolver.resolve(("fs", "write"), "crate")), ["std::fs::write"])
+        self.assertEqual(paths_of(resolver.resolve(("io",), "crate")), ["std::io"])
+        self.assertEqual(paths_of(resolver.resolve(("tfs", "write"), "crate")), ["tokio::fs::write"])
+        found = resolver.resolve(("put",), "crate")[0]
+        self.assertTrue(found.imported)
+        self.assertEqual([link.text for link in found.chain], ["use std::fs::write as put"])
+
+    def test_unbound_names_are_extern_roots_and_not_imported(self) -> None:
+        resolver = resolver_of({"crate": "use std::fs::write as _;\n"})
+        found = resolver.resolve(("write",), "crate")
+        self.assertEqual(paths_of(found), ["write"])
+        self.assertFalse(found[0].imported)
+        self.assertEqual(paths_of(resolver.resolve(("std", "fs", "write"), "crate")), ["std::fs::write"])
+
+    def test_crate_self_and_super_paths(self) -> None:
+        resolver = resolver_of({
+            "crate": "mod a;\n",
+            "crate::a": "mod b;\nmod c;\n",
+            "crate::a::c": "pub(crate) fn x() {}\n",
+            "crate::a::b": "use super::c::x as y;\nuse self::z as w;\nfn z() {}\n",
+        })
+        self.assertEqual(paths_of(resolver.resolve(("y",), "crate::a::b")), ["crate::a::c::x"])
+        self.assertEqual(paths_of(resolver.resolve(("w",), "crate::a::b")), ["crate::a::b::z"])
+        self.assertEqual(paths_of(resolver.resolve(("crate", "a", "c", "x"), "crate::a::b")), ["crate::a::c::x"])
+        self.assertEqual(paths_of(resolver.resolve(("super", "super", "super", "q"), "crate::a::b")), ["super::super::super::q"])
+
+    def test_re_export_chain_is_followed_and_recorded(self) -> None:
+        resolver = resolver_of({
+            "crate": "mod gate;\nmod route;\n",
+            "crate::gate": "mod host;\nmod read;\npub(crate) use read::current as current_workspace;\n",
+            "crate::gate::read": "pub(crate) use super::host::live as current;\n",
+            "crate::gate::host": "pub(crate) fn live() {}\n",
+            "crate::route": "use crate::gate::current_workspace as cw;\n",
+        })
+        (found,) = resolver.resolve(("cw",), "crate::route")
+        self.assertEqual("::".join(found.path), "crate::gate::host::live")
+        self.assertEqual(
+            [link.text for link in found.chain],
+            [
+                "use crate::gate::current_workspace as cw",
+                "use read::current as current_workspace",
+                "use super::host::live as current",
+            ],
+        )
+
+    def test_import_cycle_terminates(self) -> None:
+        resolver = resolver_of({
+            "crate": "mod a;\nmod b;\n",
+            "crate::a": "pub use super::b::x;\n",
+            "crate::b": "pub use super::a::x;\n",
+        })
+        found = resolver.resolve(("crate", "a", "x"), "crate")
+        self.assertTrue(found)
+        self.assertTrue(all(resolution.path[-1] == "x" for resolution in found))
+
+    def test_crate_glob_resolves_only_names_its_target_holds(self) -> None:
+        resolver = resolver_of({
+            "crate": "mod m;\nmod n;\n",
+            "crate::m": "pub(crate) fn f() {}\npub(crate) use std::fs::write;\n",
+            "crate::n": "use super::m::*;\nenum E {\n    A,\n}\nuse E::*;\n",
+        })
+        self.assertEqual(paths_of(r for r in resolver.resolve(("f",), "crate::n") if r.imported), ["crate::m::f"])
+        self.assertEqual(paths_of(r for r in resolver.resolve(("write",), "crate::n") if r.imported), ["std::fs::write"])
+        self.assertEqual(paths_of(r for r in resolver.resolve(("A",), "crate::n") if r.imported), ["crate::n::E::A"])
+        self.assertEqual([r for r in resolver.resolve(("g",), "crate::n") if r.imported], [])
+
+    def test_extern_glob_adds_a_candidate(self) -> None:
+        resolver = resolver_of({"crate": "use std::os::unix::fs::*;\n"})
+        self.assertEqual(paths_of(resolver.resolve(("symlink",), "crate")), ["std::os::unix::fs::symlink", "symlink"])
+
+    def test_block_scope_shadows_the_module(self) -> None:
+        resolver = resolver_of({"crate": "use std::io::stdout as put;\n"})
+        block = walk.Scope()
+        leaves = walk.parse_file_text("use std::fs::write as put;\n")[3][0].use_leaves
+        walk.bind_leaves(block, leaves, "x.rs", "crate", (block,))
+        self.assertEqual(paths_of(resolver.resolve(("put",), "crate", (block,))), ["std::fs::write"])
+        self.assertEqual(paths_of(resolver.resolve(("put",), "crate")), ["std::io::stdout"])
+
+    def test_extern_crate_rename_and_type_alias(self) -> None:
+        resolver = resolver_of({"crate": "extern crate std as stdlib;\ntype Opts = std::fs::OpenOptions;\n"})
+        self.assertEqual(paths_of(resolver.resolve(("stdlib", "fs", "write"), "crate")), ["std::fs::write"])
+        self.assertEqual(paths_of(resolver.resolve(("Opts", "new"), "crate")), ["std::fs::OpenOptions::new"])
+
+
+class NameRuleSpellingTests(NameRuleCase):
+    def test_every_spelling_in_every_context_fails(self) -> None:
+        count = 0
+        for spelling in SPELLINGS:
+            for context in CONTEXTS:
+                with self.subTest(spelling=spelling.name, context=context):
+                    count += 1
+                    expected, result = run_seed(spelling.edits(context))
+                    self.assertSeed(expected, result, spelling.rule)
+        self.assertEqual(count, len(SPELLINGS) * len(CONTEXTS))
+
+    def test_spellings_cover_each_rule_and_import_form(self) -> None:
+        names = {spelling.name for spelling in SPELLINGS}
+        self.assertEqual(len(names), len(SPELLINGS))
+        for subject in ("name", "type", "workspace", "fs", "constructor"):
+            for form in ("qualified", "use-as", "group", "block-use", "re-export", "re-export-chain"):
+                self.assertIn(f"{subject}/{form}", names)
+        for name in ("name/method", "inventory/method", "inventory/qualified", "field/access", "method/call"):
+            self.assertIn(name, names)
+
+    def test_a_finding_names_the_chain_it_resolved_through(self) -> None:
+        spelling = next(spelling for spelling in SPELLINGS if spelling.name == "fs/re-export-chain")
+        _expected, result = run_seed(spelling.edits("plain"))
+        (finding,) = result.findings
+        self.assertIn("resolves to `std::fs::write`", finding.message)
+        self.assertIn("use read::write_file as publish_file", finding.message)
+        self.assertIn("use std::fs::write as write_file", finding.message)
+        self.assertIn(READ_RS, finding.message)
+
+
+def _member_seeds() -> list:
+    """One seed per entry of every name table, in its plainest spelling:
+    (label, rule, other rules allowed, edits)."""
+    policy = walk.DEFAULT_POLICY
+    tables = walk.name_tables(policy)
+    seeds = []
+    for name in policy.denied_names:
+        seeds.append((f"name {name}", "denied-name", (), [Edit(FILES_RS, f"let _ = crate::path_gate::host::{name}(state); {EXPECT}\n", fn="api_files")]))
+    for name, klass in sorted(policy.inventory.items()):
+        if klass != "reads":
+            seeds.append((f"inventory {name}", "denied-name", (), [Edit(FILES_RS, f"let _ = state.workspace.{name}(); {EXPECT}\n", fn="api_files")]))
+    for name in policy.denied_fields:
+        seeds.append((f"field {name}", "denied-field", (), [Edit(FILES_RS, f"let _ = &state.{name}; {EXPECT}\n", fn="api_files")]))
+    for name in policy.denied_types:
+        seeds.append((f"type {name}", "denied-type", (), [Edit(FILES_RS, f"let _held: Option<&{name}> = None; {EXPECT}\n", fn="api_files")]))
+    for path in policy.denied_type_paths:
+        seeds.append((f"type path {path}", "denied-type", (), [Edit(FILES_RS, f"let _held: Option<&{path}> = None; {EXPECT}\n", fn="api_files")]))
+    for path in policy.denied_paths:
+        last = path.rsplit("::", 1)[1]
+        also = ("denied-name",) if last in tables.names else ()
+        seeds.append((f"path {path}", "denied-path", also, [Edit(FILES_RS, f"let _ = {path}; {EXPECT}\n", fn="api_files")]))
+    for pattern in policy.denied_constructors:
+        call = pattern.replace("*", "existing")
+        seeds.append((f"constructor {pattern}", "denied-constructor", (), [Edit(FILES_RS, f"let _ = chan_workspace::{call}(); {EXPECT}\n", fn="api_files")]))
+    for name in policy.denied_methods:
+        seeds.append((f"method {name}", "denied-method", (), [Edit(FILES_RS, f"let _ = tmp.{name}(); {EXPECT}\n", fn="api_files")]))
+    for prefix in policy.denied_globs:
+        seeds.append((f"glob {prefix}", "denied-glob", (), [Edit(FILES_RS, f"use {prefix}::*; {EXPECT}\n")]))
+    return seeds
+
+
+GATE_FORMS = {
+    "field": Edit(FILES_RS, "struct Held {\n    ticket: Option<{}>, // expect\n}\n", at_end=True),
+    "static": Edit(FILES_RS, "static HELD: std::sync::Mutex<Option<{}>> = std::sync::Mutex::new(None); // expect\n", at_end=True),
+    "const": Edit(FILES_RS, "const HELD: Option<{}> = None; // expect\n", at_end=True),
+    "collection element": Edit(FILES_RS, "let _held: Vec<{}> = Vec::new(); // expect\n", fn="api_files"),
+}
+# More places a gate type is stored, for one gate type.
+GATE_SHAPES = {
+    "tuple struct field": Edit(FILES_RS, "struct Held(GateTicket); // expect\n", at_end=True),
+    "union field": Edit(FILES_RS, "union Held {\n    ticket: std::mem::ManuallyDrop<GateTicket>, // expect\n}\n", at_end=True),
+    "enum tuple variant": Edit(FILES_RS, "enum Held {\n    Ticket(GateTicket), // expect\n}\n", at_end=True),
+    "enum struct variant": Edit(FILES_RS, "enum Held {\n    Ticket { ticket: GateTicket }, // expect\n}\n", at_end=True),
+    "associated const": Edit(FILES_RS, "struct Holder;\n\nimpl Holder {\n    const HELD: Option<GateTicket> = None; // expect\n}\n", at_end=True),
+    "thread_local static": Edit(
+        FILES_RS,
+        "thread_local! {\n    static HELD: std::cell::RefCell<Option<GateTicket>> = const { std::cell::RefCell::new(None) }; // expect\n}\n",
+        at_end=True,
+    ),
+    "lazy_static static ref": Edit(
+        FILES_RS,
+        "lazy_static::lazy_static! {\n    static ref HELD: std::sync::Mutex<Option<GateTicket>> = std::sync::Mutex::new(None); // expect\n}\n",
+        at_end=True,
+    ),
+    "struct inside a body": Edit(FILES_RS, "struct Held {\n    ticket: GateTicket, // expect\n}\n", fn="api_files"),
+    "nested collection": Edit(FILES_RS, "let _held: Vec<Option<Box<GateTicket>>> = Vec::new(); // expect\n", fn="api_files"),
+    "map value": Edit(FILES_RS, "let _held: std::collections::HashMap<String, GateTicket> = todo!(); // expect\n", fn="api_files"),
+    "map key": Edit(FILES_RS, "let _held: BTreeMap<GateTicket, u8> = todo!(); // expect\n", fn="api_files"),
+    "array": Edit(FILES_RS, "let _held: [GateTicket; 2] = todo!(); // expect\n", fn="api_files"),
+    "slice parameter": Edit(FILES_RS, "fn hold(_tickets: &[GateTicket]) {} // expect\n", at_end=True),
+    "turbofish": Edit(FILES_RS, "let _held = Vec::<GateTicket>::new(); // expect\n", fn="api_files"),
+    "return type": Edit(FILES_RS, "fn hold() -> Vec<GateTicket> { // expect\n    Vec::new()\n}\n", at_end=True),
+    "vec! literal": Edit(FILES_RS, "let _held = vec![GateTicket::default()]; // expect\n", fn="api_files"),
+}
+GATE_SHAPES.update(
+    {
+        f"{name} element": Edit(FILES_RS, f"let _held: {name}<GateTicket> = todo!(); // expect\n", fn="api_files")
+        for name in ("VecDeque", "HashSet", "BTreeSet", "BinaryHeap", "LinkedList", "SmallVec")
+    }
+)
+
+
+class NameRuleSeedTests(NameRuleCase):
+    def test_every_table_entry_fails_in_its_plainest_spelling(self) -> None:
+        seeds = _member_seeds()
+        policy = walk.DEFAULT_POLICY
+        non_reads = sum(1 for klass in policy.inventory.values() if klass != "reads")
+        self.assertEqual(
+            len(seeds),
+            len(policy.denied_names) + non_reads + len(policy.denied_fields) + len(policy.denied_types)
+            + len(policy.denied_type_paths) + len(policy.denied_paths) + len(policy.denied_constructors)
+            + len(policy.denied_methods) + len(policy.denied_globs),
+        )
+        for label, rule, also, edits in seeds:
+            with self.subTest(entry=label):
+                expected, result = run_seed(edits)
+                self.assertSeed(expected, result, rule, frozenset(also))
+
+    def test_denied_globs(self) -> None:
+        for path in ("std::fs", "tokio::fs", "chan_workspace", "chan_workspace::fs_ops", "crate::path_gate", "crate::path_gate::host"):
+            with self.subTest(glob=path):
+                expected, result = run_seed([Edit(FILES_RS, f"use {path}::*; {EXPECT}\n")])
+                self.assertSeed(expected, result, "denied-glob")
+
+    def test_glob_through_an_alias_is_denied(self) -> None:
+        expected, result = run_seed([Edit(FILES_RS, f"use std::fs as filesystem;\nuse filesystem::*; {EXPECT}\n")])
+        self.assertSeed(expected, result, "denied-glob")
+
+    def test_forbidden_call_in_a_walked_tests_named_module(self) -> None:
+        expected, result = run_seed([Edit(UPLOAD_TESTS_RS, f"let _ = crate::path_gate::host::live_workspace(state); {EXPECT}\n", fn="helper")])
+        self.assertSeed(expected, result, "denied-name")
+
+    def test_file_create_new_and_options_from_std_and_tokio(self) -> None:
+        count = 0
+        for root in ("std::fs", "tokio::fs"):
+            for name, args in (("create_new", '"a.md"'), ("options", "")):
+                spellings = {
+                    "call": [Edit(FILES_RS, f"let _ = {root}::File::{name}({args}); {EXPECT}\n", fn="api_files")],
+                    "qualified path": [Edit(FILES_RS, f"let _open = {root}::File::{name}; {EXPECT}\n", fn="api_files")],
+                    "use import": [
+                        Edit(FILES_RS, f"use {root}::File;\n"),
+                        Edit(FILES_RS, f"let _ = File::{name}({args}); {EXPECT}\n", fn="api_files"),
+                    ],
+                }
+                for spelling, edits in spellings.items():
+                    with self.subTest(root=root, fn=name, spelling=spelling):
+                        count += 1
+                        expected, result = run_seed(edits)
+                        self.assertSeed(expected, result, "denied-path")
+        self.assertEqual(count, 12)
+
+    def test_trash_list_on_a_workspace_receiver_in_a_route(self) -> None:
+        expected, result = run_seed([Edit(DRAFTS_RS, f"let _ = state.workspace.trash_list(); {EXPECT}\n", fn="promote")])
+        self.assertSeed(expected, result, "denied-name")
+
+    def test_permission_link_tempfile_and_directory_builder_writes(self) -> None:
+        seeds = {
+            "std set_permissions": ("denied-path", 'let _ = std::fs::set_permissions("a.md", perms);'),
+            "tokio set_permissions": ("denied-path", 'let _ = tokio::fs::set_permissions("a.md", perms);'),
+            "file set_permissions": ("denied-method", "let _ = file.set_permissions(perms);"),
+            "unix symlink": ("denied-path", 'let _ = std::os::unix::fs::symlink("a", "b");'),
+            "tokio symlink": ("denied-path", 'let _ = tokio::fs::symlink("a", "b");'),
+            "soft_link": ("denied-path", 'let _ = std::fs::soft_link("a", "b");'),
+            "NamedTempFile::new_in": ("denied-path", "let _ = tempfile::NamedTempFile::new_in(dir);"),
+            "tempdir_in": ("denied-path", "let _ = tempfile::tempdir_in(dir);"),
+            "DirBuilder create": ("denied-path", "let _ = std::fs::DirBuilder::new().recursive(true).create(dir);"),
+        }
+        for label, (rule, statement) in seeds.items():
+            with self.subTest(seed=label):
+                expected, result = run_seed([Edit(FILES_RS, f"{statement} {EXPECT}\n", fn="api_files")])
+                self.assertSeed(expected, result, rule)
+
+    def test_each_gate_type_stored_as_a_field_static_const_and_element(self) -> None:
+        count = 0
+        for gate in walk.DEFAULT_POLICY.gate_types:
+            for form, edit in GATE_FORMS.items():
+                with self.subTest(gate=gate, form=form):
+                    count += 1
+                    expected, result = run_seed([dataclasses.replace(edit, text=edit.text.replace("{}", gate))])
+                    self.assertSeed(expected, result, "stored-gate-type")
+        self.assertEqual(count, 20)
+
+    def test_gate_type_storage_shapes(self) -> None:
+        for shape, edit in GATE_SHAPES.items():
+            with self.subTest(shape=shape):
+                expected, result = run_seed([edit])
+                self.assertSeed(expected, result, "stored-gate-type")
+
+    def test_crate_glob_fallback_reaches_a_re_export(self) -> None:
+        expected, result = run_seed([
+            Edit(ROUTES_RS, f"pub(crate) use crate::path_gate::host::live_workspace as current; {EXPECT}\n"),
+            Edit(FILES_RS, "use super::*;\n"),
+            Edit(FILES_RS, f"let _ = current(state); {EXPECT}\n", fn="api_files"),
+        ])
+        self.assertSeed(expected, result, "denied-name")
+        self.assertEqual({finding.file for finding in result.findings}, {ROUTES_RS, FILES_RS})
+
+    def test_extern_glob_fallback_reaches_a_denied_path(self) -> None:
+        expected, result = run_seed([
+            Edit(FILES_RS, "use std::os::unix::fs::*;\n"),
+            Edit(FILES_RS, f'let _ = symlink("a", "b"); {EXPECT}\n', fn="api_files"),
+        ])
+        self.assertSeed(expected, result, "denied-path")
+
+    def test_type_alias_of_a_denied_path(self) -> None:
+        expected, result = run_seed([
+            Edit(FILES_RS, f"type Opener = std::fs::File;\ntype Options = std::fs::OpenOptions; {EXPECT}\n"),
+            Edit(FILES_RS, f'let _ = Opener::create("a.md"); {EXPECT}\nlet _ = Options::new(); {EXPECT}\n', fn="api_files"),
+        ])
+        self.assertSeed(expected, result, "denied-path")
+
+    def test_dollar_crate_paths_in_a_macro_body(self) -> None:
+        expected, result = run_seed([
+            Edit(
+                FILES_RS,
+                "macro_rules! current {\n    () => {{\n"
+                f"        use $crate::path_gate::host::live_workspace as current; {EXPECT}\n"
+                f"        let _ = $crate::path_gate::host::live_workspace(state); {EXPECT}\n"
+                "    }};\n}\n",
+                at_end=True,
+            ),
+        ])
+        self.assertSeed(expected, result, "denied-name")
+
+    def test_qualified_self_type_path(self) -> None:
+        expected, result = run_seed([Edit(FILES_RS, f"let _ = <Holder as Sweep>::trash_list(&holder); {EXPECT}\n", fn="api_files")])
+        self.assertSeed(expected, result, "denied-name")
+
+    def test_type_inside_a_turbofish(self) -> None:
+        expected, result = run_seed([Edit(FILES_RS, f"let _ = Vec::<Indexer>::new(); {EXPECT}\n", fn="api_files")])
+        self.assertSeed(expected, result, "denied-type")
+
+    def test_impl_header_and_trait_default_body(self) -> None:
+        expected, result = run_seed([
+            Edit(FILES_RS, f"struct Holder;\n\nimpl From<Indexer> for Holder {{ {EXPECT}\n    fn from(_: Indexer) -> Self {{ {EXPECT}\n        Holder\n    }}\n}}\n", at_end=True),
+        ])
+        self.assertSeed(expected, result, "denied-type")
+        expected, result = run_seed([
+            Edit(FILES_RS, f"trait Sweep {{\n    fn sweep(&self) {{\n        let _ = std::fs::remove_file(\"a\"); {EXPECT}\n    }}\n}}\n", at_end=True),
+        ])
+        self.assertSeed(expected, result, "denied-path")
+
+    def test_inline_module_has_its_own_scope(self) -> None:
+        expected, result = run_seed([
+            Edit(
+                FILES_RS,
+                f"mod inner {{\n    use std::fs::write as put; {EXPECT}\n\n    pub(crate) fn store() {{\n"
+                f'        let _ = put("a", b"x"); {EXPECT}\n    }}\n}}\n',
+                at_end=True,
+            ),
+        ])
+        self.assertSeed(expected, result, "denied-path")
+
+    def test_statement_cfg_is_not_evaluated(self) -> None:
+        expected, result = run_seed([Edit(FILES_RS, f'#[cfg(test)]\nlet _ = std::fs::write("a", b"x"); {EXPECT}\n', fn="api_files")])
+        self.assertSeed(expected, result, "denied-path")
+
+    def test_unreadable_body_use_is_a_finding(self) -> None:
+        expected, result = run_seed([
+            Edit(FILES_RS, f"macro_rules! imports {{\n    ($p:path) => {{\n        use $p; {EXPECT}\n    }};\n}}\n", at_end=True),
+        ])
+        self.assertSeed(expected, result, "name-scope")
+
+
+PASSING_SEEDS = {
+    "a read through the view": [Edit(FILES_RS, 'let _ = view.read_text("b.md");\n', fn="read_note")],
+    "op_promote_draft on the tenant workspace": [Edit(DRAFTS_RS, "state.workspace.op_promote_draft();\n", fn="promote")],
+    "op_import_contacts": [Edit(DRAFTS_RS, "op_import_contacts(state);\n", fn="import")],
+    "every read-class name as a method": [
+        Edit(FILES_RS, "".join(f"let _ = view.{name}();\n" for name, klass in sorted(FIXTURE_INVENTORY.items()) if klass == "reads"), fn="read_note")
+    ],
+    "the probe-only module": [
+        Edit(PROBE_RS, 'let _ = state.workspace.trash_list();\nlet _ = std::fs::write("a", b"x");\nlet _ = &state.workspace_root;\n', fn="getter")
+    ],
+    "a cfg(all(test, unix)) module": [
+        Edit(BACKSLASH_RS, 'let _ = crate::path_gate::host::live_workspace(state);\nlet _ = std::fs::write("a", b"x");\n', fn="names")
+    ],
+    "an inline cfg(test) module": [
+        Edit(
+            FILES_RS,
+            "#[cfg(test)]\nmod tests {\n    use std::fs::*;\n\n    #[test]\n    fn writes() {\n"
+            '        let _ = write("a", b"x");\n        let _ = crate::path_gate::host::Indexer::spawn();\n'
+            "        let _held: Vec<crate::path_gate::GateTicket> = Vec::new();\n    }\n}\n",
+            at_end=True,
+        )
+    ],
+    "comments and literals": [
+        Edit(
+            FILES_RS,
+            '/* outer /* inner std::fs::write("a", b"x") */ state.workspace_root */\n'
+            'let _ = r##"live_workspace(state); Indexer::spawn(); use std::fs::*;"##;\n'
+            "let _ = b\"trash_list\";\nlet _ = 'x';\n// std::fs::remove_file(\"a\"); GateTicket\n",
+            fn="api_files",
+        )
+    ],
+    "the trusted subtree": [
+        Edit(HOST_RS, "let _ = std::fs::remove_file(dir);\nlet _ = Indexer::spawn();\nlet _ = &state.workspace_cell;\n", fn="publish"),
+        Edit(HOST_RS, "use std::fs::*;\n"),
+    ],
+    "a borrowed gate ticket": [
+        Edit(
+            FILES_RS,
+            "fn borrow(ticket: &GateTicket) -> Option<&GateTicket> {\n    let held: Option<&GateTicket> = Some(ticket);\n    held\n}\n",
+            at_end=True,
+        )
+    ],
+    "a local helper named like a writer": [
+        Edit(FILES_RS, "fn trash_list() -> u8 {\n    0\n}\n", at_end=True),
+        Edit(FILES_RS, "let _ = trash_list();\n", fn="api_files"),
+    ],
+    "a local type named Workspace": [Edit(FILES_RS, "struct Workspace;\n\nfn local() -> Option<Workspace> {\n    None\n}\n", at_end=True)],
+    "a precise-capture bound": [
+        Edit(FILES_RS, "fn capture<'a>(value: &'a u8) -> impl Sized + use<'a> {\n    value\n}\n", at_end=True)
+    ],
+    "a glob over another module": [
+        Edit(FILES_RS, "use std::collections::*;\n"),
+        Edit(FILES_RS, "fn trash_list() -> u8 {\n    0\n}\n", at_end=True),
+        Edit(FILES_RS, "let _ = HashMap::<u8, u8>::new();\nlet _ = trash_list();\n", fn="api_files"),
+    ],
+}
+
+
+class NameRulePassingTests(NameRuleCase):
+    def test_green_control(self) -> None:
+        result = run_seed([])[1]
+        self.assertPasses(result)
+        self.assertEqual({source.rel: source.klass for source in result.sources.values()}, FIXTURE_CLASSES)
+
+    def test_passing_seeds(self) -> None:
+        for label, edits in PASSING_SEEDS.items():
+            with self.subTest(seed=label):
+                expected, result = run_seed(edits)
+                self.assertEqual(expected, set())
+                self.assertPasses(result)
+
+    def test_collision_names_leave_the_outright_denial(self) -> None:
+        policy = dataclasses.replace(FIXTURE_POLICY, collision_names=["trash_list"])
+        _expected, result = run_seed([Edit(FILES_RS, "let _ = state.workspace.trash_list();\n", fn="api_files")], policy)
+        self.assertPasses(result)
+
+    def test_name_rules_run_only_in_the_full_walk(self) -> None:
+        tree = FixtureTree()
+        self.addCleanup(tree.cleanup)
+        tree.inject(FILES_RS, 'let _ = std::fs::write("a", b"x");\n', fn="api_files")
+        for mode in (walk.MODE_STRUCTURE, walk.MODE_INVENTORY):
+            with self.subTest(mode=mode):
+                self.assertPasses(tree.walk(mode))
+        self.assertEqual({finding.rule for finding in tree.walk(walk.MODE_FULL).findings}, {"denied-path"})
 
 
 if __name__ == "__main__":

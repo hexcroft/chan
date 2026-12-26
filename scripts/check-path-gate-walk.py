@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Walk the chan-server sources and check the path gate's structural rules.
+"""Walk the chan-server sources and check the path gate's structural and name
+rules.
 
 The walk reads every Rust file of the server crate without compiling it:
 
@@ -57,6 +58,44 @@ The walk reads every Rust file of the server crate without compiling it:
   and no `op_*` fn of an impl in a walked or trusted server file may share
   a name with the inventory. `pub(crate)` and narrower are not part of the
   public surface and are not counted.
+- The name rules read every walked item: an item of a walked file compiled
+  in at least one production configuration, after its own `cfg` and those
+  of the inline modules around it (so `#[cfg(test)] mod tests` is not
+  read, while `#[cfg(windows)]` and `#[cfg(unix)]` items are). Each item's
+  whole token stream is read: signature, body, every macro invocation's
+  tokens and local `macro_rules!` bodies. A statement-level `cfg` inside a
+  body is not evaluated, so every statement is read, which only widens the
+  check. String, char and comment text is never a name. Trusted, test-only
+  and probe-only files are not read, but their `use` items still resolve
+  names.
+- Name resolution: each module (file or inline `mod`) and each delimited
+  group holding a `use` declaration (a block scope, covering the group and
+  the groups inside it) binds names through its `use` leaves (groups,
+  `self`, `super`, `crate`, `::`, `as` aliases; `as _` binds nothing),
+  extern crate renames and plain-path type aliases. A path's first segment
+  resolves in the innermost block, then the module, then as an extern
+  crate root. A crate-internal path descends child modules and follows each
+  module's bindings, `pub use` re-exports included, transitively and with
+  a cycle guard. A glob adds a candidate for a name its scope does not bind
+  (a crate module or enum only when it holds the name); a path may so have
+  several candidates, and a rule fires when any candidate is denied. A
+  finding through an import names the chain it resolved through.
+- Denied in walked items, each from a policy table: a denied name (the
+  policy's list plus every writer inventory name not classed `reads` and
+  not a collision name) as a method call, as the last segment of a
+  multi-segment path or `use` leaf, or as a one-segment call that resolves
+  through an import (`denied-name`); a denied field as `.name` not followed
+  by `(` or `::` (`denied-field`); a denied type as any identifier, and
+  `chan_workspace::Workspace` by resolved path (`denied-type`); a
+  filesystem write by resolved path, an entry covering the paths under it
+  (`denied-path`); `Library::open` and `Library::open_*`
+  (`denied-constructor`); the methods `.persist`, `.persist_noclobber` and
+  `.set_permissions` (`denied-method`); a glob over `std::fs`, `tokio::fs`,
+  `chan_workspace` or `crate::path_gate` (`denied-glob`); a gate type in a
+  field of a struct, union or enum, in the type of a `static` or `const`,
+  in a collection type's generic arguments at any depth or inside `[..]`
+  (`stored-gate-type`); and a body `use` that cannot be read
+  (`name-scope`).
 
 Usage:
 
@@ -78,6 +117,9 @@ Usage:
                    still parsed for its `op_*` names)
   -v               per-pass counts and timings on stderr
 
+With neither flag the walk runs the structural checks, the writer
+inventory and the name rules.
+
 The policy file is one JSON object; each key replaces the default field of
 the same name and any other key is refused:
 
@@ -85,8 +127,11 @@ the same name and any other key is refused:
   probe_parent_module, probe_module: strings (paths are
       repository-relative with `/`)
   target_oses: list of strings; feature_sets: list of lists of strings
-  probe_values, denied_names, denied_fields, denied_types, denied_paths,
-      collision_names: lists of strings
+  probe_values, denied_names, denied_fields, denied_types,
+      denied_type_paths, denied_paths, denied_constructors, denied_methods,
+      denied_globs, gate_types, collection_types, collision_names: lists of
+      strings (paths spelled `a::b`, constructors `Type::name` or
+      `Type::name*`)
   inventory: object mapping a method name to its class, one of content,
       sidecar, settings, derived, recovery, handles, raw-paths,
       maintenance, plans, reads
@@ -106,6 +151,7 @@ import argparse
 import concurrent.futures
 import dataclasses
 import gc
+import itertools
 import json
 import os
 import re
@@ -2506,6 +2552,773 @@ def op_name_findings(
 
 
 # ---------------------------------------------------------------------------
+# Name rules
+# ---------------------------------------------------------------------------
+
+# Keywords that can be path segments.
+_PATH_KEYWORDS = frozenset({"self", "super", "crate", "Self"})
+# The head of a path that follows `<T as Trait>`: it names no module.
+_QUALIFIED = "<qualified>"
+_SCOPE_SERIAL = itertools.count()
+
+
+@dataclass(frozen=True)
+class ImportLink:
+    """One `use` leaf, extern crate rename or type alias a path went
+    through."""
+
+    rel: str
+    line: int
+    text: str
+
+    def render(self) -> str:
+        return f"`{self.text}` ({self.rel}:{self.line})"
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """One candidate meaning of a path. Crate-internal paths start with
+    `crate`, extern ones with the crate's name; `chain` holds the links it
+    went through and `imported` whether an import or a glob named it."""
+
+    path: tuple
+    chain: tuple = ()
+    imported: bool = False
+
+
+@dataclass(eq=False)
+class Binding:
+    """A name one `use` leaf (or alias) brings into a scope: the path it
+    names as written, resolved where the `use` sits."""
+
+    target: tuple
+    link: ImportLink
+    module: str
+    blocks: tuple
+
+
+@dataclass(eq=False)
+class Scope:
+    """The names of one module or block: bindings by name, globs and, for a
+    module, the names of its own items."""
+
+    names: dict = field(default_factory=dict)
+    globs: list = field(default_factory=list)
+    items: set = field(default_factory=set)
+    serial: int = field(default_factory=lambda: next(_SCOPE_SERIAL))
+
+
+def _path_display(path: tuple) -> str:
+    if path and path[0] == "::":
+        return "::" + "::".join(path[1:])
+    return "::".join(path)
+
+
+def use_target(leaf: UseLeaf) -> tuple:
+    """The path a `use` leaf names: a group's trailing `self` names its
+    parent."""
+    path = leaf.path
+    if not leaf.glob and len(path) > 1 and path[-1] == "self":
+        path = path[:-1]
+    return path
+
+
+def bind_leaves(scope: Scope, leaves: Iterable[UseLeaf], rel: str, module: str, blocks: tuple) -> None:
+    for leaf in leaves:
+        target = use_target(leaf)
+        text = _path_display(leaf.path) + ("::*" if leaf.glob else "")
+        if leaf.alias is not None:
+            text += f" as {leaf.alias}"
+        binding = Binding(target, ImportLink(rel, leaf.line, f"use {text}"), module, blocks)
+        if leaf.glob:
+            scope.globs.append(binding)
+            continue
+        name = leaf.alias if leaf.alias is not None else target[-1]
+        # `as _` imports nothing nameable.
+        if name in ("_", "::", "self", "super", "crate"):
+            continue
+        scope.names.setdefault(name, []).append(binding)
+
+
+def _unique(resolutions: Iterable[Resolution]) -> list[Resolution]:
+    seen: set = set()
+    out: list[Resolution] = []
+    for resolution in resolutions:
+        key = (resolution.path, resolution.chain)
+        if key not in seen:
+            seen.add(key)
+            out.append(resolution)
+    return out
+
+
+class NameResolver:
+    """Resolves paths through the `use` items, extern crate renames and
+    plain-path type aliases of every reached module, whatever its class, so
+    a re-export in a trusted or test-only module is followed too. A name no
+    scope binds is an extern crate root; a glob adds its target as a further
+    candidate, so a path may have several meanings."""
+
+    def __init__(self, sources: Iterable[SourceFile]) -> None:
+        self.modules: dict[str, Scope] = {}
+        self.variants: dict[str, frozenset] = {}
+        self._memo: dict = {}
+        for source in sources:
+            if source.parsed:
+                for module in sorted(source.module_paths):
+                    self._add_module(source.rel, module, source.items)
+
+    def _add_module(self, rel: str, module: str, items: list[Item]) -> None:
+        scope = self.modules.setdefault(module, Scope())
+        for item in items:
+            kind = item.kind
+            if kind == "use":
+                bind_leaves(scope, item.use_leaves, rel, module, ())
+            elif kind == "extern_crate":
+                name = item.rename or item.name
+                if name != "_" and item.name != "self":
+                    text = f"extern crate {item.name}" + (f" as {item.rename}" if item.rename else "")
+                    scope.names.setdefault(name, []).append(
+                        Binding(("::", item.name), ImportLink(rel, item.line, text), module, ())
+                    )
+            elif kind == "extern_block":
+                scope.items.update(child.name for child in item.items if child.name)
+            elif kind in ("impl", "macro_call", "macro_rules"):
+                continue
+            elif item.name:
+                scope.items.add(item.name)
+            if kind == "type" and not item.generics:
+                # A plain-path alias renames like `use .. as`.
+                target = _plain_path(item.ty)
+                if target is not None:
+                    text = f"type {item.name} = {_path_display(target)}"
+                    scope.names.setdefault(item.name, []).append(
+                        Binding(target, ImportLink(rel, item.line, text), module, ())
+                    )
+            elif kind == "enum":
+                self.variants[f"{module}::{item.name}"] = frozenset(variant.name for variant in item.variants)
+            elif kind == "mod" and item.inline:
+                self._add_module(rel, f"{module}::{item.name}", item.items)
+
+    def maybe_imported(self, name: str, module: str, blocks: tuple) -> bool:
+        """Whether some scope could resolve a one-segment `name` through an
+        import or a glob."""
+        for scope in blocks:
+            if scope.globs or name in scope.names:
+                return True
+        scope = self.modules.get(module)
+        return scope is not None and (bool(scope.globs) or name in scope.names)
+
+    def resolve(self, segments: tuple, module: str, blocks: tuple = ()) -> list[Resolution]:
+        key = (segments, module, tuple(scope.serial for scope in blocks))
+        found = self._memo.get(key)
+        if found is None:
+            found = _unique(self._resolve(segments, module, blocks, frozenset()))
+            self._memo[key] = found
+        return found
+
+    def _resolve(self, segments: tuple, module: str, blocks: tuple, visiting: frozenset) -> list[Resolution]:
+        head = segments[0]
+        if head == "::":
+            return [Resolution(segments[1:])] if len(segments) > 1 else []
+        if head in ("crate", "self", "super"):
+            base, rest = _anchored(segments, module)
+            if base is None:
+                return [Resolution(segments)]
+            return self._in_crate(base, rest, visiting)
+        if head == _QUALIFIED or head == "Self" or head.startswith("$"):
+            return [Resolution(segments)]
+        results: list[Resolution] = []
+        rest = segments[1:]
+        for scope in reversed(blocks):
+            found = self._named(scope, head, rest, visiting)
+            if found is not None:
+                return results + found
+            results.extend(self._through_globs(scope, segments, visiting))
+        scope = self.modules.get(module)
+        if scope is not None:
+            found = self._named(scope, head, rest, visiting)
+            if found is not None:
+                return results + found
+            if head in scope.items:
+                return results + self._in_crate(tuple(module.split("::")), segments, visiting)
+            results.extend(self._through_globs(scope, segments, visiting))
+        results.append(Resolution(segments))
+        return results
+
+    def _named(self, scope: Scope, head: str, rest: tuple, visiting: frozenset) -> Optional[list[Resolution]]:
+        """What `head` means through the bindings of `scope`, or None when
+        it binds nothing there (or only bindings already being followed)."""
+        bindings = [binding for binding in scope.names.get(head, ()) if binding not in visiting]
+        if not bindings:
+            return None
+        out: list[Resolution] = []
+        for binding in bindings:
+            inner = visiting | {binding}
+            for found in self._resolve(binding.target + rest, binding.module, binding.blocks, inner):
+                out.append(Resolution(found.path, (binding.link,) + found.chain, True))
+        return out
+
+    def _in_crate(self, base: tuple, rest: tuple, visiting: frozenset) -> list[Resolution]:
+        """A crate-internal path: descend through child modules, then look
+        the next segment up among the module's bindings, items and globs. A
+        segment no module defines stays as written, so its text still counts."""
+        current = base
+        for index, segment in enumerate(rest):
+            key = "::".join(current)
+            scope = self.modules.get(key)
+            if scope is None:
+                return [Resolution(current + rest[index:])]
+            if f"{key}::{segment}" in self.modules:
+                current = current + (segment,)
+                continue
+            return self._member(scope, current, rest[index:], visiting, strict=False)
+        return [Resolution(current)]
+
+    def _member(self, scope: Scope, base: tuple, rest: tuple, visiting: frozenset, strict: bool) -> list[Resolution]:
+        found = self._named(scope, rest[0], rest[1:], visiting)
+        if found is not None:
+            return found
+        if rest[0] in scope.items:
+            return [Resolution(base + rest)]
+        globbed = self._through_globs(scope, rest, visiting)
+        if globbed or strict:
+            return globbed
+        return [Resolution(base + rest)]
+
+    def _through_globs(self, scope: Scope, segments: tuple, visiting: frozenset) -> list[Resolution]:
+        out: list[Resolution] = []
+        for glob in scope.globs:
+            if glob in visiting:
+                continue
+            inner = visiting | {glob}
+            for target in self._resolve(glob.target, glob.module, glob.blocks, inner):
+                for found in self._glob_member(target.path, segments, inner):
+                    out.append(Resolution(found.path, (glob.link,) + target.chain + found.chain, True))
+        return out
+
+    def _glob_member(self, target: tuple, segments: tuple, visiting: frozenset) -> list[Resolution]:
+        """`segments` looked up in a glob's target. A crate module or enum
+        that does not hold the name yields nothing, so a glob does not give
+        every unbound name a meaning; an extern target's contents are
+        unknown, so the name is taken to be there."""
+        if not target or target[0] != "crate":
+            return [Resolution(target + segments)]
+        key = "::".join(target)
+        scope = self.modules.get(key)
+        if scope is not None:
+            if f"{key}::{segments[0]}" in self.modules:
+                return self._in_crate(target, segments, visiting)
+            return self._member(scope, target, segments, visiting, strict=True)
+        if segments[0] in self.variants.get(key, ()):
+            return [Resolution(target + segments)]
+        return []
+
+
+def _anchored(segments: tuple, module: str) -> tuple[Optional[tuple], tuple]:
+    """The module a `crate`, `self` or `super` path starts from and the
+    segments after it; None when `super` climbs above the crate root."""
+    if segments[0] == "crate":
+        return ("crate",), segments[1:]
+    base = tuple(module.split("::"))
+    index = 1 if segments[0] == "self" else 0
+    while index < len(segments) and segments[index] == "super":
+        if len(base) == 1:
+            return None, segments
+        base = base[:-1]
+        index += 1
+    return base, segments[index:]
+
+
+def _plain_path(trees: list) -> Optional[tuple]:
+    """The segments of `trees` when it is exactly a path, a leading `::`
+    allowed."""
+    if trees and _is_punct(trees[0], "::"):
+        text = _path_text(trees[1:])
+        return None if text is None else ("::",) + tuple(text.split("::"))
+    text = _path_text(trees)
+    return None if text is None else tuple(text.split("::"))
+
+
+def _segment_name(tree: object) -> Optional[str]:
+    """The name a token gives as a path segment, else None."""
+    if isinstance(tree, Token):
+        if tree.kind == RAW_IDENT:
+            return tree.text[2:]
+        if tree.kind == IDENT and (tree.text in _PATH_KEYWORDS or (tree.text not in KEYWORDS and tree.text != "_")):
+            return tree.text
+    return None
+
+
+def _angle_end(trees: list, start: int) -> int:
+    """The index just past the `>` closing the `<` at `start`, or the end of
+    `trees` when it never closes at this level."""
+    depth = 0
+    for position in range(start, len(trees)):
+        tree = trees[position]
+        if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in _ANGLE_DELTA:
+            depth += _ANGLE_DELTA[tree.text]
+            if depth <= 0:
+                return position + 1
+    return len(trees)
+
+
+def _use_declarations(trees: list) -> list[tuple[int, int, Optional[list], Optional[ParseError]]]:
+    """Each `use` declaration among `trees` as (start, end, leaves, error):
+    the trees from `use` through its `;`, and its leaves or why they cannot
+    be read. `use<..>` is a precise-capture bound, not a declaration."""
+    found: list[tuple[int, int, Optional[list], Optional[ParseError]]] = []
+    count = len(trees)
+    index = 0
+    while index < count:
+        tree = trees[index]
+        if not _is_kw(tree, "use") or (index + 1 < count and _is_punct(trees[index + 1], "<")):
+            index += 1
+            continue
+        end = index + 1
+        while end < count and not _is_punct(trees[end], ";"):
+            end += 1
+        raw = trees[index + 1 : end]
+        # `$crate` in a macro body is the crate root.
+        body = [
+            part
+            for position, part in enumerate(raw)
+            if not (_is_punct(part, "$") and position + 1 < len(raw) and _is_kw(raw[position + 1], "crate"))
+        ]
+        leaves: Optional[list] = None
+        error: Optional[ParseError] = None
+        try:
+            if not body:
+                raise ParseError("empty `use`", tree.line, tree.col)
+            leaves = _UseTree(body, tree).parse()
+        except ParseError as caught:
+            error = caught
+        found.append((index, min(end + 1, count), leaves, error))
+        index = end + 1
+    return found
+
+
+def _item_fields(trees: list, index: int) -> Optional[tuple[str, Group]]:
+    """For `struct`, `enum` or `union` at `index`, its name and the group
+    holding its fields or variants; None when no such item starts there."""
+    position = index + 1
+    if position < len(trees) and _is_punct(trees[position], "$"):
+        position += 1
+    name = _name_of(trees[position]) if position < len(trees) else None
+    if name is None:
+        return None
+    depth = 0
+    after_where = False
+    for tree in trees[position + 1 :]:
+        if isinstance(tree, Group):
+            if depth == 0 and (tree.delim == "{" or (tree.delim == "(" and not after_where)):
+                return name, tree
+        elif tree.kind == PUNCT:
+            if tree.text in _ANGLE_DELTA:
+                depth = max(0, depth + _ANGLE_DELTA[tree.text])
+            elif tree.text == ";" and depth == 0:
+                return None
+        elif _is_kw(tree, "where") and depth == 0:
+            after_where = True
+    return None
+
+
+def _declared_type(trees: list, index: int) -> Optional[tuple[str, list]]:
+    """For `static` or `const` at `index`, the declared name and type trees;
+    None for `const fn`, `*const T` and the like. `static ref` is the
+    lazily initialized static of the `lazy_static!` macro."""
+    position = index + 1
+    if position < len(trees) and (_is_kw(trees[position], "mut") or _is_kw(trees[position], "ref")):
+        position += 1
+    if position + 1 >= len(trees) or not _is_punct(trees[position + 1], ":"):
+        return None
+    name = "_" if _is_kw(trees[position], "_") else _name_of(trees[position])
+    if name is None:
+        return None
+    ty: list = []
+    depth = 0
+    for tree in trees[position + 2 :]:
+        if isinstance(tree, Token) and tree.kind == PUNCT:
+            if tree.text in _ANGLE_DELTA:
+                depth += _ANGLE_DELTA[tree.text]
+                if depth < 0:
+                    break
+            elif depth == 0 and tree.text in ("=", ";", ","):
+                break
+        ty.append(tree)
+    return name, ty
+
+
+@dataclass(frozen=True)
+class NameTables:
+    """The policy's name tables in the shapes the scan reads."""
+
+    names: dict
+    fields: frozenset
+    types: frozenset
+    type_paths: tuple
+    paths: tuple
+    constructors: tuple
+    methods: frozenset
+    globs: tuple
+    gate_types: frozenset
+    collections: frozenset
+
+
+_CONSTRUCTOR_PATTERN = re.compile(r"^(?P<owner>[A-Za-z_]\w*)::(?P<name>[A-Za-z_]\w*)(?P<prefix>\*?)$")
+
+
+def name_tables(policy: "PolicyConfig") -> NameTables:
+    """Raises PolicyError for a constructor pattern that is not `Type::name`
+    or `Type::name*`."""
+    names: dict[str, str] = {name: "is denied in walked code" for name in policy.denied_names}
+    collisions = set(policy.collision_names)
+    for name, klass in sorted(policy.inventory.items()):
+        if klass != "reads" and name not in collisions:
+            names.setdefault(name, f"is a writer inventory name ({klass}) and is denied in walked code")
+    constructors = []
+    for pattern in policy.denied_constructors:
+        match = _CONSTRUCTOR_PATTERN.match(pattern)
+        if match is None:
+            raise PolicyError(f"denied constructor {pattern!r} is not `Type::name` or `Type::name*`")
+        constructors.append((match.group("owner"), match.group("name"), bool(match.group("prefix"))))
+
+    def paths(entries: Iterable[str]) -> tuple:
+        return tuple(tuple(entry.split("::")) for entry in entries)
+
+    return NameTables(
+        names=names,
+        fields=frozenset(policy.denied_fields),
+        types=frozenset(policy.denied_types),
+        type_paths=paths(policy.denied_type_paths),
+        paths=paths(policy.denied_paths),
+        constructors=tuple(constructors),
+        methods=frozenset(policy.denied_methods),
+        globs=paths(policy.denied_globs),
+        gate_types=frozenset(policy.gate_types),
+        collections=frozenset(policy.collection_types),
+    )
+
+
+def _prefix_in(path: tuple, prefixes: tuple) -> Optional[tuple]:
+    for prefix in prefixes:
+        if path[: len(prefix)] == prefix:
+            return prefix
+    return None
+
+
+def _constructor_in(path: tuple, constructors: tuple) -> Optional[str]:
+    if len(path) < 2:
+        return None
+    owner, name = path[-2], path[-1]
+    for type_name, fn_name, prefix in constructors:
+        if owner == type_name and (name.startswith(fn_name) if prefix else name == fn_name):
+            return f"{type_name}::{fn_name}{'*' if prefix else ''}"
+    return None
+
+
+class NameScan:
+    """The name rules over the walked items of one file."""
+
+    def __init__(self, tables: NameTables, resolver: NameResolver, rel: str, findings: list[Finding]) -> None:
+        self.tables = tables
+        self.resolver = resolver
+        self.rel = rel
+        self.findings = findings
+        self.reported: set = set()
+        self.items = 0
+        self.paths = 0
+
+    def report(self, rule: str, line: int, col: int, message: str) -> None:
+        key = (rule, line, col)
+        if key not in self.reported:
+            self.reported.add(key)
+            self.findings.append(Finding(rule, self.rel, line, col, message))
+
+    def scan_items(self, items: list[Item], module: str, configs: frozenset) -> None:
+        """Every item compiled in at least one of `configs`, which already
+        hold only the configurations its enclosing modules are in."""
+        for item in items:
+            active = _active_in(item.attrs, configs)
+            if not active:
+                continue
+            kind = item.kind
+            if kind == "mod":
+                if item.inline:
+                    inner = _active_in(item.inner_attrs, active)
+                    if inner:
+                        self.scan_items(item.items, f"{module}::{item.name}", inner)
+                continue
+            self.items += 1
+            if kind in ("impl", "trait", "extern_block"):
+                header = [tree for tree in item.tokens if tree is not item.body]
+                self.scan_trees(header, module, ())
+                self.gate_storage(header)
+                inner = _active_in(item.inner_attrs, active)
+                if inner:
+                    self.scan_items(item.items, module, inner)
+            elif kind == "use":
+                self.check_use(item.use_leaves, item.tokens, module, ())
+            else:
+                self.scan_trees(item.tokens, module, ())
+                self.gate_storage(item.tokens)
+
+    # Names.
+
+    def scan_trees(self, trees: list, module: str, blocks: tuple) -> None:
+        """Every path, member access and `use` among `trees`, recursing into
+        groups. Each group with a `use` declaration opens a block scope that
+        covers the whole group and the groups inside it."""
+        declarations = _use_declarations(trees)
+        skip: dict[int, int] = {}
+        if declarations:
+            scope = Scope()
+            blocks = blocks + (scope,)
+            for start, end, leaves, error in declarations:
+                skip[start] = end
+                if error is not None:
+                    self.report("name-scope", error.line, error.col, f"cannot read this `use`: {error.message}")
+                else:
+                    bind_leaves(scope, leaves, self.rel, module, blocks)
+            for start, end, leaves, error in declarations:
+                if leaves is not None:
+                    self.check_use(leaves, trees[start:end], module, blocks)
+        count = len(trees)
+        index = 0
+        while index < count:
+            end = skip.get(index)
+            if end is not None:
+                index = end
+                continue
+            tree = trees[index]
+            if isinstance(tree, Group):
+                self.scan_trees(tree.children, module, blocks)
+                index += 1
+            elif tree.kind in (IDENT, RAW_IDENT) or (tree.kind == PUNCT and tree.text in ("::", "$")):
+                index = self._path_at(trees, index, module, blocks)
+            else:
+                index += 1
+
+    def _path_at(self, trees: list, index: int, module: str, blocks: tuple) -> int:
+        """Check the member access or path starting at `index`; returns the
+        index after it."""
+        tables = self.tables
+        count = len(trees)
+        tree = trees[index]
+        previous = trees[index - 1] if index else None
+        following = trees[index + 1] if index + 1 < count else None
+        if tree.kind != PUNCT and _is_punct(previous, "."):
+            name = ident_name(tree)
+            self._type_ident(tree)
+            if _is_group(following, "(") or _is_punct(following, "::"):
+                if name in tables.names:
+                    self.report("denied-name", tree.line, tree.col, f"method call `.{name}(..)`: `{name}` {tables.names[name]}")
+                if name in tables.methods:
+                    self.report("denied-method", tree.line, tree.col, f"method call `.{name}(..)` is denied in walked code")
+            elif name in tables.fields:
+                self.report("denied-field", tree.line, tree.col, f"field `.{name}` is denied in walked code")
+            return index + 1
+        segments: list[str] = []
+        tokens: list[Token] = []
+        if tree.kind == PUNCT:
+            name = _segment_name(following)
+            if name is None:
+                return index + 1
+            if tree.text == "$":
+                segments.append("crate" if name == "crate" else f"${name}")
+            elif isinstance(previous, Token) and previous.kind == PUNCT and previous.text in (">", ">>"):
+                segments.extend((_QUALIFIED, name))
+            else:
+                segments.extend(("::", name))
+            tokens.append(following)
+            position = index + 2
+        else:
+            name = _segment_name(tree)
+            if name is None:
+                return index + 1
+            segments.append(name)
+            tokens.append(tree)
+            position = index + 1
+        while position < count and _is_punct(trees[position], "::"):
+            nxt = trees[position + 1] if position + 1 < count else None
+            if _is_punct(nxt, "<"):
+                end = _angle_end(trees, position + 1)
+                self.scan_trees(trees[position + 2 : end], module, blocks)
+                position = end
+                continue
+            name = _segment_name(nxt)
+            if name is None:
+                break
+            segments.append(name)
+            tokens.append(nxt)
+            position += 2
+        for token in tokens:
+            self._type_ident(token)
+        call = position < count and _is_group(trees[position], "(")
+        last = tokens[-1]
+        self.check_path(tuple(segments), last.line, last.col, call, module, blocks, len(segments) > 1)
+        return position
+
+    def _type_ident(self, token: Token) -> None:
+        name = ident_name(token)
+        if name in self.tables.types:
+            self.report("denied-type", token.line, token.col, f"type `{name}` is denied in walked code")
+
+    def check_use(self, leaves: list[UseLeaf], tokens: list, module: str, blocks: tuple) -> None:
+        for token in iter_tokens(tokens):
+            if token.kind in (IDENT, RAW_IDENT):
+                self._type_ident(token)
+        for leaf in leaves:
+            target = use_target(leaf)
+            if not leaf.glob:
+                self.check_path(target, leaf.line, leaf.col, True, module, blocks, True)
+                continue
+            text = _path_display(target)
+            for resolution in self.resolver.resolve(target, module, blocks):
+                prefix = _prefix_in(resolution.path, self.tables.globs)
+                if prefix is not None:
+                    self.report(
+                        "denied-glob",
+                        leaf.line,
+                        leaf.col,
+                        f"glob import of `{text}`{self._via(text, resolution)}: a glob over "
+                        f"`{'::'.join(prefix)}` or anything under it is denied in walked code",
+                    )
+
+    def check_path(
+        self, segments: tuple, line: int, col: int, call: bool, module: str, blocks: tuple, multi: bool
+    ) -> None:
+        """The literal checks of a path, then its resolved candidates. A
+        one-segment path counts only through an import, and as a denied name
+        only when it is called."""
+        tables = self.tables
+        self.paths += 1
+        real = tuple(segment for segment in segments if segment not in ("::", _QUALIFIED))
+        text = _path_display(segments)
+        if multi:
+            if real[-1] in tables.names:
+                self.report("denied-name", line, col, f"`{text}`: `{real[-1]}` {tables.names[real[-1]]}")
+            literal_constructor = _constructor_in(real, tables.constructors)
+            if literal_constructor is not None:
+                self.report("denied-constructor", line, col, f"`{text}` calls the denied constructor `{literal_constructor}`")
+        elif not self.resolver.maybe_imported(segments[0], module, blocks):
+            return
+        if segments[0] == _QUALIFIED:
+            return
+        literal_type = any(segment in tables.types for segment in real)
+        for resolution in self.resolver.resolve(segments, module, blocks):
+            if not multi and not resolution.imported:
+                continue
+            path = resolution.path
+            if not path:
+                continue
+            via = self._via(text, resolution)
+            prefix = _prefix_in(path, tables.paths)
+            if prefix is not None:
+                self.report("denied-path", line, col, _denial(text, via, path, prefix, "filesystem write"))
+            prefix = _prefix_in(path, tables.type_paths)
+            if prefix is not None:
+                self.report("denied-type", line, col, _denial(text, via, path, prefix, "type"))
+            if not literal_type:
+                named = next((segment for segment in path if segment in tables.types), None)
+                if named is not None:
+                    self.report("denied-type", line, col, f"`{text}`{via}, which names the denied type `{named}`")
+            if (multi or call) and path[-1] in tables.names:
+                self.report("denied-name", line, col, f"`{text}`{via}; `{path[-1]}` {tables.names[path[-1]]}")
+            constructor = _constructor_in(path, tables.constructors)
+            if constructor is not None:
+                self.report("denied-constructor", line, col, f"`{text}`{via}, a call of the denied constructor `{constructor}`")
+
+    @staticmethod
+    def _via(text: str, resolution: Resolution) -> str:
+        resolved = _path_display(resolution.path)
+        if not resolution.chain and resolved == text:
+            return ""
+        links = ", then ".join(link.render() for link in resolution.chain)
+        return f" resolves to `{resolved}`" + (f" through {links}" if links else "")
+
+    # Gate types.
+
+    def gate_storage(self, trees: list) -> None:
+        """A gate type in a field of a struct, union or enum, in the type of
+        a `static` or `const`, in a collection's generic arguments at any
+        depth, or inside `[..]` (an array or slice element; an attribute's
+        brackets count too, which only widens the check), anywhere in
+        `trees`."""
+        tables = self.tables
+        for index, tree in enumerate(trees):
+            if isinstance(tree, Group):
+                if tree.delim == "[":
+                    self._gate_idents(tree.children, "as an array or slice element")
+                self.gate_storage(tree.children)
+                continue
+            if tree.kind != IDENT:
+                continue
+            word = tree.text
+            if word in ("struct", "enum", "union"):
+                fields = _item_fields(trees, index)
+                if fields is not None:
+                    self._gate_idents(fields[1].children, f"in a field of `{fields[0]}`")
+            elif word in ("static", "const"):
+                declared = _declared_type(trees, index)
+                if declared is not None:
+                    self._gate_idents(declared[1], f"in the type of {word} `{declared[0]}`")
+            elif word in tables.collections:
+                position = index + 1
+                if position < len(trees) and _is_punct(trees[position], "::"):
+                    position += 1
+                if position < len(trees) and _is_punct(trees[position], "<"):
+                    self._gate_idents(trees[position + 1 : _angle_end(trees, position)], f"as an element of `{word}`")
+
+    def _gate_idents(self, trees: list, context: str) -> None:
+        for token in iter_tokens(trees):
+            if token.kind in (IDENT, RAW_IDENT) and ident_name(token) in self.tables.gate_types:
+                self.report(
+                    "stored-gate-type",
+                    token.line,
+                    token.col,
+                    f"gate type `{ident_name(token)}` is stored {context}; it may only be borrowed",
+                )
+
+
+def _denial(text: str, via: str, path: tuple, prefix: tuple, what: str) -> str:
+    """The message for a path that is, or lies under, a denied entry."""
+    entry = "::".join(prefix)
+    if not via:
+        return f"`{text}` is a denied {what}" if text == entry else f"`{text}` is under the denied {what} `{entry}`"
+    if path == prefix:
+        return f"`{text}`{via}, a denied {what}"
+    return f"`{text}`{via}, under the denied {what} `{entry}`"
+
+
+def _active_in(attrs: list[Attribute], configs: frozenset) -> frozenset:
+    """The configurations among `configs` under which `attrs` hold."""
+    if not any(attr.path in ("cfg", "cfg_attr") for attr in attrs):
+        return configs
+    return frozenset(config for config in configs if attrs_active(attrs, config))
+
+
+def name_rule_findings(sources: Iterable[SourceFile], policy: "PolicyConfig") -> tuple[list[Finding], str]:
+    """The name rules over every walked file, with a one-line summary."""
+    sources = list(sources)
+    tables = name_tables(policy)
+    resolver = NameResolver(sources)
+    findings: list[Finding] = []
+    files = items = paths = 0
+    for source in sorted(sources, key=lambda source: source.rel):
+        if source.klass != CLASS_WALKED or not source.parsed:
+            continue
+        files += 1
+        scan = NameScan(tables, resolver, source.rel, findings)
+        configs = frozenset(source.prod_configs)
+        for module in sorted(source.module_paths):
+            scan.scan_items(source.items, module, configs)
+        items += scan.items
+        paths += scan.paths
+    summary = f"{files} walked files, {items} items, {paths} paths, {len(resolver.modules)} module scopes"
+    return findings, summary
+
+
+# ---------------------------------------------------------------------------
 # Policy
 # ---------------------------------------------------------------------------
 
@@ -2599,6 +3412,67 @@ TARGET_OSES = ("linux", "macos", "windows")
 FEATURE_SETS = ((), ("embeddings",), ("embeddings", "embed-model"))
 PROBE_VALUES = ("read", "mutator", "getter", "cell", "pin", "capability", "scope")
 
+# Name tables. Walked code may not call or name the host's raw workspace
+# getters or the library's workspace openers; every writer inventory name
+# not classed `reads` joins this list unless it is a collision name.
+DENIED_NAMES = ("live_workspace", "live_workspace_by_key", "open_workspace", "reset_workspace")
+# Fields that hold the raw workspace root or cell, the unserve scope, the
+# workspace spine and the reports owner.
+DENIED_FIELDS = ("workspace_root", "workspace_cell", "unserve", "spine", "reports")
+# Types denied as any identifier. `WorkspaceCellHandle::workspace`,
+# `Workspace::open`, `Indexer::spawn`, `PathGate::new` and the registry
+# constructors are covered by their types.
+DENIED_TYPES = (
+    "UnserveScope", "StandaloneEditors", "WorkspaceCellHandle", "WorkspaceCell", "WorkspaceCellLock",
+    "GraphView", "ListedFiles", "IndexScopePolicy", "BoundedFileReader", "DraftPin", "DraftLifecycle",
+    "DraftFiles", "DraftRef", "StagedWrite", "SidecarStore", "Indexer", "DocRegistry", "SceneRegistry",
+    "PathGate", "Lease",
+)
+# Types denied only by resolved path, since other crates' types share the
+# bare name; chan-workspace exports it at its root and from its public
+# `workspace` module.
+DENIED_TYPE_PATHS = ("chan_workspace::Workspace", "chan_workspace::workspace::Workspace")
+# `Type::name` or `Type::name*`, matched against a path's last two segments
+# as written and as resolved.
+DENIED_CONSTRUCTORS = ("Library::open", "Library::open_*")
+_FS_WRITE_FNS = (
+    "write", "rename", "remove_file", "remove_dir", "remove_dir_all", "create_dir", "create_dir_all",
+    "copy", "hard_link", "set_permissions", "soft_link", "symlink", "symlink_file", "symlink_dir",
+)
+# Filesystem writes by resolved path; an entry also denies every path under
+# it, so a type entry denies its associated fns.
+DENIED_PATHS = (
+    tuple(f"{root}::{name}" for root in ("std::fs", "tokio::fs") for name in _FS_WRITE_FNS)
+    + ("std::os::unix::fs::symlink", "std::os::windows::fs::symlink_file", "std::os::windows::fs::symlink_dir")
+    + tuple(f"{root}::{name}" for root in ("std::fs", "tokio::fs") for name in ("OpenOptions", "DirBuilder"))
+    # The `File` associated fns that open for writing without naming
+    # `OpenOptions`, and its permissions setter called by path.
+    + tuple(
+        f"{root}::File::{name}"
+        for root in ("std::fs", "tokio::fs")
+        for name in ("create", "create_new", "options", "set_permissions")
+    )
+    # tempfile's directory-bound creates and its persists called by path.
+    + ("tempfile::NamedTempFile::new_in", "tempfile::tempdir_in", "tempfile::TempDir::new_in")
+    + tuple(
+        f"tempfile::{owner}::{name}"
+        for owner in ("NamedTempFile", "TempPath")
+        for name in ("persist", "persist_noclobber")
+    )
+    # chan-workspace's publication helpers.
+    + ("chan_workspace::fs_ops::atomic_write", "chan_workspace::fs_ops::persist_tempfile")
+)
+# Methods denied by name on any receiver: tempfile's persists and the file
+# permissions setter.
+DENIED_METHODS = ("persist", "persist_noclobber", "set_permissions")
+# A glob over any of these, or anything under them, is denied.
+DENIED_GLOBS = ("std::fs", "tokio::fs", "chan_workspace", "crate::path_gate")
+# Gate types walked code may borrow but never store.
+GATE_TYPES = ("GateTicket", "RowContext", "TicketSlot", "Admit", "Assembly")
+COLLECTION_TYPES = (
+    "Vec", "VecDeque", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "BinaryHeap", "LinkedList", "SmallVec",
+)
+
 
 @dataclass(frozen=True)
 class CollisionSite:
@@ -2664,10 +3538,17 @@ class PolicyConfig:
     probe_module: str = "gate_probe"
     probe_values: list = field(default_factory=lambda: list(PROBE_VALUES))
     inventory: dict = field(default_factory=_default_inventory)
-    denied_names: list = field(default_factory=list)
-    denied_fields: list = field(default_factory=list)
-    denied_types: list = field(default_factory=list)
-    denied_paths: list = field(default_factory=list)
+    denied_names: list = field(default_factory=lambda: list(DENIED_NAMES))
+    denied_fields: list = field(default_factory=lambda: list(DENIED_FIELDS))
+    denied_types: list = field(default_factory=lambda: list(DENIED_TYPES))
+    denied_type_paths: list = field(default_factory=lambda: list(DENIED_TYPE_PATHS))
+    denied_paths: list = field(default_factory=lambda: list(DENIED_PATHS))
+    denied_constructors: list = field(default_factory=lambda: list(DENIED_CONSTRUCTORS))
+    denied_methods: list = field(default_factory=lambda: list(DENIED_METHODS))
+    denied_globs: list = field(default_factory=lambda: list(DENIED_GLOBS))
+    gate_types: list = field(default_factory=lambda: list(GATE_TYPES))
+    collection_types: list = field(default_factory=lambda: list(COLLECTION_TYPES))
+    # Inventory names other types share; they leave the outright denial.
     collision_names: list = field(default_factory=list)
     collision_sites: list = field(default_factory=list)
     output_exceptions: list = field(default_factory=list)
@@ -2694,7 +3575,13 @@ _POLICY_FIELD_KINDS: dict[str, object] = {
     "denied_names": "list[str]",
     "denied_fields": "list[str]",
     "denied_types": "list[str]",
+    "denied_type_paths": "list[str]",
     "denied_paths": "list[str]",
+    "denied_constructors": "list[str]",
+    "denied_methods": "list[str]",
+    "denied_globs": "list[str]",
+    "gate_types": "list[str]",
+    "collection_types": "list[str]",
     "collision_names": "list[str]",
     "collision_sites": CollisionSite,
     "output_exceptions": OutputException,
@@ -2901,6 +3788,12 @@ def _walk(root: Path, policy: PolicyConfig, mode: str, rustfmt: str, oracle_drop
             )
         )
 
+    if mode == MODE_FULL:
+        clock = time.perf_counter()
+        name_findings, summary = name_rule_findings(sources.values(), policy)
+        findings.extend(name_findings)
+        stats.append(("names", f"{summary} ({time.perf_counter() - clock:.2f} s)"))
+
     unique = sorted(set(findings), key=Finding.sort_key)
     return WalkResult(unique, oracle_errors, sources, inventory, stats, fed)
 
@@ -2908,7 +3801,7 @@ def _walk(root: Path, policy: PolicyConfig, mode: str, rustfmt: str, oracle_drop
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="check-path-gate-walk.py",
-        description="Walk the chan-server sources and check the path gate's structural rules.",
+        description="Walk the chan-server sources and check the path gate's structural and name rules.",
     )
     parser.add_argument("--root", type=Path, default=SCRIPT_ROOT, help="repository root to walk")
     parser.add_argument("--policy", type=Path, help="JSON object overriding default policy fields")
@@ -2926,6 +3819,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         mode = MODE_FULL
     try:
         policy = load_policy(args.policy) if args.policy else DEFAULT_POLICY
+        name_tables(policy)
         result = run_walk(args.root, policy, mode, args.rustfmt)
     except (PolicyError, CannotRun) as error:
         print(f"error: {error}", file=sys.stderr)
