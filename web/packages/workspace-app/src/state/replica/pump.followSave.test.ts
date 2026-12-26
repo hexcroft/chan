@@ -21,9 +21,11 @@ import {
   rig,
   saveTyping,
   settle,
+  snapshot,
   type,
   type Rig,
 } from "../../__tests__/replicaPump";
+import type { PushFrame } from "./wire";
 
 const A = "n.md";
 const B = "docs/b.md";
@@ -192,5 +194,60 @@ describe("a Save whose own reply read the error of its forced flush, with a word
     await settle();
 
     expect({ result: await saving, following: t.pump.following()?.phase }).toEqual({ result: "unknown", following: "old-path" });
+  });
+});
+
+describe("a Save whose own reply read the error of its forced flush, with a stop behind it", () => {
+  /// A live socket, a Save carrying `b`, and its reply: the resume with its own disk state, then what `rest` gives for the push the Save carried. The Save's answer, and what the pump reads after it.
+  async function savedThen(rest: (pushed: PushFrame) => unknown[]) {
+    const t = rig();
+    live(t);
+    const saving = saveTyping(t, "b");
+    const p = t.net.sync.body.push!;
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), ...rest(p)]);
+    await settle();
+    const reading = t.pump.reading();
+    return { result: await saving, stop: reading.stop, unverified: reading.unverified, flushError: reading.flushError };
+  }
+
+  it.each([
+    ["a done:true on the live attachment", moved(A, B, true), { stop: "moved", unverified: true }],
+    ["a moved with no fields", { type: "moved" }, { stop: "moved", unverified: true }],
+    ["the server's move-unverified", errorFrame("move-unverified", "The move could not be verified."), { stop: "moved", unverified: true }],
+    ["the server's version-overflow", errorFrame("version-overflow"), { stop: "version-overflow", unverified: false }],
+  ])("answers flush-error when %s stops the load behind it, the stop kept", async (_what, behind, stopped) => {
+    expect(await savedThen((p) => [echo(p), pushOk(2), flushFrame(true, "EIO"), behind])).toEqual({ result: "flush-error", ...stopped, flushError: "EIO" });
+  });
+
+  // Green at both: with no error of the Save's own forced flush read, the stop answers.
+  it("answers stopped when a move nothing proves stops the load behind a clean forced flush", async () => {
+    expect(await savedThen((p) => [echo(p), pushOk(2), flushFrame(false), moved(A, B, true)])).toEqual({ result: "stopped", stop: "moved", unverified: true, flushError: null });
+  });
+
+  // Green at both: an error the server restates after the resume's own disk state, ahead of the push's reply, is the disk's state, not this Save's flush.
+  it("answers stopped when the only error was restated ahead of the push's reply and a move nothing proves stops the load", async () => {
+    expect(await savedThen((p) => [flushFrame(true, "EIO"), echo(p), pushOk(2), moved(A, B, true)])).toEqual({ result: "stopped", stop: "moved", unverified: true, flushError: "EIO" });
+  });
+
+  // Green at both: the disk state an answer carries is no flush of this Save, whether a resume's own state or a snapshot with the error the server restates after it.
+  it.each([
+    ["an error in the resume's own disk state", [hello(), resume(1), { type: "conflict", active: false }, flushFrame(true, "EIO"), moved(A, B, true)]],
+    ["the error restated after a snapshot", [hello(), snapshot("a", 1, "gap", 0), flushFrame(true, "EIO"), moved(A, B, true)]],
+  ])("answers stopped when a Save carrying nothing reads %s and a move nothing proves stops the load", async (_what, frames) => {
+    const t = rig();
+    live(t);
+    const saving = t.pump.save();
+    reply(t.net.sync, frames);
+    await settle();
+
+    expect({ result: await saving, stop: t.pump.reading().stop, unverified: t.pump.reading().unverified }).toEqual({ result: "stopped", stop: "moved", unverified: true });
+  });
+
+  // Green at both: a failed push suppresses the forced flush, so a flush error read after it is no answer of this Save's flush.
+  it.each([
+    ["nothing", [], "record-failed", null],
+    ["a move nothing proves", [moved(A, B, true)], "stopped", "moved"],
+  ] as const)("answers as a failed push does when a flush with an error follows the push-failed and %s comes behind it", async (_what, behind, result, stop) => {
+    expect(await savedThen(() => [pushFailed(1, "quota"), flushFrame(true, "EIO"), ...behind])).toMatchObject({ result, stop });
   });
 });

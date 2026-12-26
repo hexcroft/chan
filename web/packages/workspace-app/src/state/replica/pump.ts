@@ -2155,12 +2155,13 @@ class Pump implements ReplicaPump {
 
   /// A Save's result comes from its own exchange alone: settled local work and its distinct final flush, clean, or dirty with no error, which only says something newer may be on its way to disk. A reply short of that final flush is unknown.
   #verdict(ex: Exchange, ending: Ending): SaveResult {
+    const final = ex.final;
+    // The error of the Save's own forced flush answers it ahead of any stop: a terminal read behind that flush (a stop frame, a move nothing proves) halts the load, but the write the Save asked for failed all the same. A failed push suppresses that flush, so a Save whose push failed answers the stop, else the record failure, whatever flush follows. Neither a resume's or snapshot's own disk state nor an error the server restates is ever `final` (`#flushIn`).
+    if (!ex.pushFailed && final?.error !== undefined) return "flush-error";
     const halted = this.#haltVerdict();
     if (halted !== null) return halted;
     if (ending === "refused") return "refused";
     if (ex.pushFailed) return "record-failed";
-    const final = ex.final;
-    if (final?.error !== undefined) return "flush-error";
     if (this.#serverTooLarge) return "blocked";
     if (ending !== "complete" || !this.#whole(ex) || final === null) return "unknown";
     const r = this.#host.replica();
