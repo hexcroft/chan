@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The recovery copy of a pumped tab whose pump follows its file to a new path. In the turn the tab moves there, its copy is written at the new path's key, in the history it had, at its next generation, naming the old path's key at that key's generation, and read back; only then does the old key go. A write that does not read back keeps the old key and says so, a removal that fails is tried again at the next write, a doubt writes under its own id and removes nothing, a return to the path the tab left writes its key again without naming it as its own predecessor, and a listener of the store's step that closes or moves the tab ends the turn there. A folder's documents each keep their own copy. A load the move leaves clean keeps none.
+// The recovery copy of a pumped tab whose pump follows its file to a new path. In the turn the tab moves there, its copy is written at the new path's key, in the history it had, at its next generation, naming the old path's key at that key's generation, and read back; only then does the old key go. A write that does not read back keeps the old key and says so, a removal that fails is tried again at the next write, a doubt writes under its own id and removes nothing, a return to the path the tab left writes its key again without naming it as its own predecessor, and a listener of the store's step that closes or moves the tab ends the turn there. A folder's documents each keep their own copy. A store that fails at the tab's caret, which moves in the same turn, costs the move only the caret. A load the move leaves clean keeps none.
 //
 // Each page is loaded through `openPage` with replica sync on (`pumpedPage`): the real tab, registry, offers, sync module and pump, over one FakeLockManager and the jsdom localStorage, watched through `watchStorage`. The document socket is a fake behind the transport's factory. Fake timers keep the copy's debounce from running unasked, so what is stored right after the probe's answer is what that turn stored.
 
@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { FakeLockManager } from "../__tests__/fakeLocks";
 import { copyIdOf, DISK, fileAnswer, hubOf, PATH, pumpedPage, TAB, tabOf, typeText } from "../__tests__/pumpedPage";
-import { closePages, copyPath, freeze, openPage, recoveryKeys, settle, stored, watchStorage, type Page, type StorageWatch } from "../__tests__/recoveryHarness";
+import { closePages, copyPath, freeze, openPage, recoveryKeys, ROOT, settle, stored, watchStorage, type Page, type StorageWatch } from "../__tests__/recoveryHarness";
 import { echo, hello, L1, snapshot } from "../__tests__/replicaPump";
 import type { DocSocket } from "../__tests__/replicaSync";
 import { copyKey, parseCopyKey } from "./recoveryCodec";
@@ -281,6 +281,76 @@ describe("a pumped tab its pump follows to a new path", () => {
       path: PATH,
       keys: [t.old],
       copy: { kind: "replica", part: PATH, history: leaving.history, gen: leaving.gen + 1, preds: [{ key: t.next, gen: leaving.gen }], lock: true },
+    });
+  });
+});
+
+// The tab's caret moves in the same turn, ahead of its path and copy, and is the one thing a failing store may cost it.
+describe("a pumped tab its pump follows to a new path while the store fails at its caret", () => {
+  /// The caret store's keys: the caret kept for each file, and the key its probe writes to learn whether the store takes a write.
+  const caretStore = (key: string): boolean => key.startsWith("chan:caret-index") || key === "__chan_caret_index_probe__";
+  /// The caret kept for each file alone.
+  const caretEntry = (key: string): boolean => key.startsWith("chan:caret-index");
+  const full = () => new DOMException("the store is full", "QuotaExceededError");
+  const denied = () => new DOMException("the store is unavailable", "SecurityError");
+
+  /// Keeps the caret `from`-`to` for `path` in the store, under the key and in the form the page writes it.
+  function keepCaret(path: string, from: number, to: number): void {
+    localStorage.setItem(`chan:caret-index:${ROOT}:${path}`, JSON.stringify({ from, to, updatedAt: Date.now(), path }));
+  }
+
+  /// Makes `method` of the store throw what `fault` gives for each key `at` names, and act as ever for any other key; the spy ends it.
+  function failAt(method: "setItem" | "getItem" | "removeItem", at: (key: string) => boolean, fault: () => unknown): { mockRestore(): void } {
+    const real: (this: Storage, ...args: string[]) => unknown = Storage.prototype[method];
+    return vi.spyOn(Storage.prototype, method).mockImplementation(function (this: Storage, ...args: string[]) {
+      if (at(args[0]!)) throw fault();
+      return real.apply(this, args);
+    } as never);
+  }
+
+  type Fault = () => { mockRestore(): void }[];
+  test.each<[string, "waiting" | "kept", Fault, { from: number; to: number } | null]>([
+    ["full, its probe and every write refused, with a write still waiting at the old path", "waiting", () => [failAt("setItem", caretStore, full)], null],
+    ["refusing a read of the caret kept at the old path", "kept", () => [failAt("getItem", caretEntry, denied)], null],
+    ["refusing the removal of the old path's caret, with a write still waiting there", "waiting", () => [failAt("removeItem", caretEntry, denied)], { from: 3, to: 4 }],
+    ["full at the new path's caret, whose sweep for room cannot read the store", "waiting", () => [failAt("setItem", caretEntry, full), failAt("getItem", caretEntry, denied)], null],
+    ["that takes every write, with a write still waiting at the old path (control)", "waiting", () => [], { from: 3, to: 4 }],
+  ])("a store %s: the tab moves, its copy is stored at the new path in that turn, and the old path's caret never comes back", async (_what, kept, fault, moved) => {
+    const t = await probing();
+    const caret = await import("./caretIndex");
+    // Another file's caret, which a sweep of the store reads.
+    keepCaret("notes/c.md", 1, 1);
+    if (kept === "waiting") caret.recordCaret(PATH, 3, 4);
+    else keepCaret(PATH, 3, 4);
+    const before = copyAt(t.old)!;
+    const faults = fault();
+    let thrown: unknown = null;
+    try {
+      t.probe.deliver(hello(), echo(t.pushed));
+    } catch (e) {
+      thrown = e;
+    }
+    const inTurn = {
+      thrown,
+      path: tabOf(t.p).path,
+      keys: recoveryKeys(),
+      copy: copyAt(t.next),
+      pushed: t.probe.pushes().map((p) => p.updates.map((u) => u.seq)),
+    };
+    // The store takes writes again, as one does once room is made: a timer left armed at the old path would write there now.
+    for (const f of faults) f.mockRestore();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle(t.p);
+
+    expect({ inTurn, caret: { old: caret.readCaret(PATH), moved: caret.readCaret(B) } }).toEqual({
+      inTurn: {
+        thrown: null,
+        path: B,
+        keys: [t.next],
+        copy: { kind: "replica", part: B, history: before.history, gen: before.gen + 1, preds: [{ key: t.old, gen: before.gen }], lock: true },
+        pushed: [[2]],
+      },
+      caret: { old: null, moved },
     });
   });
 });

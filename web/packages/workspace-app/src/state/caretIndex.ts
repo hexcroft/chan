@@ -114,7 +114,8 @@ function writeCaret(
     localStorage.setItem(key, JSON.stringify(entry));
   } catch (e) {
     // Quota exceeded or other storage error. Prune-then-retry once; throwing
-    // in the editor selection path is worse than losing a caret.
+    // in the editor selection path or a tab's move is worse than losing a
+    // caret.
     pruneCaretIndex();
     writesSincePrune = 0;
     try {
@@ -135,7 +136,13 @@ function writeCaret(
 export function readCaret(path: string): { from: number; to: number } | null {
   const key = caretKey(path);
   if (key === null || !isStorageAvailable(STORAGE_PROBE_KEY)) return null;
-  const raw = localStorage.getItem(key);
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(key);
+  } catch {
+    // A store that takes a write and refuses a read has no caret to give: the file opens at top, and a tab that moves goes on moving.
+    return null;
+  }
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<CaretIndexEntry>;
@@ -145,13 +152,22 @@ export function readCaret(path: string): { from: number; to: number } | null {
       typeof parsed?.path !== "string" ||
       parsed.path !== path
     ) {
-      localStorage.removeItem(key);
+      dropCaret(key);
       return null;
     }
     return { from: parsed.from, to: parsed.to };
   } catch {
-    localStorage.removeItem(key);
+    dropCaret(key);
     return null;
+  }
+}
+
+/// Removes the entry at `key` where the store lets it. One the store will not remove stays, a caret lost to the file it was kept for, which fails neither the open that read it nor the move that leaves it.
+function dropCaret(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch (e) {
+    console.warn("[chan] caretIndex: storage remove failed", e);
   }
 }
 
@@ -187,14 +203,18 @@ export function clearCaretsUnder(path: string): void {
 }
 
 /// Moves the caret of the one file at `from` to `to`, for a tab that follows its file there. A write still debounced for `from` is cancelled, so its timer cannot bring `from`'s entry back, and its position, else the one stored for `from`, goes to `to`'s key, unless a write is pending there or `keepTo` says another open tab is at `to`, whose caret stays. Nothing under `from` moves: each file of a folder moves its own, and a caret no open tab follows stays where it is, since nothing can tell whether a file at its path now is the one it was kept for.
+///
+/// It runs inside a tab's move, ahead of the move's path and recovery copy, so nothing the store throws leaves it: a store that is full, refuses a read or will not remove loses the caret, never the move.
 export function rekeyCaret(from: string, to: string, keepTo = false): void {
   const fromKey = caretKey(from);
   const toKey = caretKey(to);
-  if (fromKey === null || toKey === null || !isStorageAvailable(STORAGE_PROBE_KEY)) return;
+  if (fromKey === null || toKey === null) return;
   const pending = pendingWrites.get(fromKey);
-  const pos = pending === undefined ? readCaret(from) : { from: pending.from, to: pending.to };
+  // Whatever the store says: a store that is full now may take the timer's write later, which would put `from`'s entry back after the tab left it.
   cancelPending(fromKey);
-  localStorage.removeItem(fromKey);
+  if (!isStorageAvailable(STORAGE_PROBE_KEY)) return;
+  const pos = pending === undefined ? readCaret(from) : { from: pending.from, to: pending.to };
+  dropCaret(fromKey);
   if (pos === null || keepTo || pendingWrites.has(toKey)) return;
   writeCaret(toKey, to, pos.from, pos.to);
 }
@@ -202,9 +222,20 @@ export function rekeyCaret(from: string, to: string, keepTo = false): void {
 /// Eviction sweep over this store's prefix only (never touches the editor
 /// buffer store). Runs at app load and on a
 /// quota-exceeded write retry. Two passes: TTL, then oldest-first size cap.
-/// Returns the number of evicted entries.
+/// Returns the number of evicted entries. A store that fails partway keeps
+/// what the sweep had not reached and answers 0: the sweep runs from a caret
+/// write, which throws to no one, a tab's move included.
 export function pruneCaretIndex(): number {
   if (!isStorageAvailable(STORAGE_PROBE_KEY)) return 0;
+  try {
+    return sweepCaretIndex();
+  } catch (e) {
+    console.warn("[chan] caretIndex: storage sweep failed", e);
+    return 0;
+  }
+}
+
+function sweepCaretIndex(): number {
   const now = Date.now();
   const entries: Array<{ key: string; updatedAt: number; bytes: number }> = [];
   for (let i = 0; i < localStorage.length; i++) {
