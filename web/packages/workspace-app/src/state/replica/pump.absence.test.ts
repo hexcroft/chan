@@ -311,6 +311,26 @@ describe("an absence check over the sync route", () => {
     });
   });
 
+  it("on the page's word while that route leads, asks over it at once: one GET and one exchange, whose refusal marks the file missing", async () => {
+    const t = syncRig();
+    t.pump.start();
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    const syncs = t.net.syncs.length;
+    t.pump.absenceHint();
+    await probed(t, "absent");
+    const afterGet = { said: said(t), syncs: t.net.syncs.length - syncs };
+    reply(t.net.sync, [hello(), errorFrame("attach-failed")]);
+    await settle();
+
+    expect({ afterGet, said: said(t), probes: t.host.probes.length, syncs: t.net.syncs.length - syncs }).toEqual({
+      afterGet: { said: CHECKING, syncs: 1 },
+      said: MISSING,
+      probes: 1,
+      syncs: 1,
+    });
+  });
+
   it("ends where the attach after a GET that found the file there resumes at the address, with no second GET", async () => {
     const t = await removedOverSync();
     await probed(t, "present");

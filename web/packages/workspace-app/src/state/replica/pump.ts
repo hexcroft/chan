@@ -721,7 +721,8 @@ class Pump implements ReplicaPump {
     this.#continue(null, () => {
       if (this.#isHalted() || this.#follow !== null) return;
       const check = this.#check;
-      if (check === null) this.#beginCheck("none", "ws");
+      // The word comes over no transport: the check asks first over the one that leads, so the fresh attach a 404 entitles needs no switch of route.
+      if (check === null) this.#beginCheck("none", this.#syncLed ? "http" : "ws");
       else if (check.stage === "deferred") this.#checkCycle();
     });
   }
