@@ -33,11 +33,12 @@
 //! session takes (none and no stored history, a removed session's, a history
 //! proved gone) is written on the disk path, with no lineage: a base is
 //! stale there, a time is judged against the file, and a write that names
-//! neither over an empty path creates only. A live drawing's path answers
-//! busy.
+//! neither over an empty path creates only. A live drawing takes the write
+//! as its scene, judged against the file the session last wrote or read
+//! and merged into edits it holds unwritten, with no lineage either.
 
 use std::future::Future;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -48,15 +49,17 @@ use chan_workspace::{ChanError, ColdTextRead, Published, Workspace, WorkspacePat
 use tokio::time::Instant;
 
 use crate::doc_sessions::{
-    classify_cold, AttachError, ColdAuthority, DocRead, DocSession, HttpReplaceOutcome, Issue,
-    PathHold, MCP_CLIENT,
+    classify_cold, in_generation, AttachError, ColdAuthority, DocRead, DocSession,
+    HttpReplaceOutcome, Issue, PathHold, MCP_CLIENT,
 };
-use crate::path_gate;
+use crate::path_gate::{self, Op};
 use crate::routes::{
     editors_closing, held_preconditions, write_hosted_text, write_session_under, DiskWrite,
     DiskWriteError, FolderLookFailed, HostedIssue, SessionWrite, WriteLease,
     SESSION_WRITE_DISPATCHES,
 };
+use crate::scene_sessions::scene::SceneError;
+use crate::scene_sessions::{flush_session_under as flush_scene_session_under, SceneSession};
 use crate::self_writes::{AuthorClaims, WritePreconditions};
 use crate::state::{AppState, StateAccessError};
 
@@ -256,7 +259,12 @@ impl Call {
             create_only: false,
         });
         let written = crate::routes::run_to_end("mcp write", async move {
-            self.dispatch(&content, claims, &cancel).await
+            let written = self.dispatch(&content, claims, &cancel).await;
+            #[cfg(test)]
+            holds::note_answer(&self.state.workspace_root, &self.key, &written);
+            #[cfg(test)]
+            holds::ENDED.run(&self.state.workspace_root, &self.key);
+            written
         })
         .await;
         written.unwrap_or(Err(HostedTextError::Unrecorded))
@@ -267,9 +275,10 @@ impl Call {
     /// history by the call's deadline in its generation
     /// ([`crate::doc_sessions::DocRegistry::http_writer`]), and written
     /// through under one admission of the path ([`Self::session_write`]);
-    /// else, where no session takes the path (none and no stored history, a
-    /// removed session's, or a history proved gone), to the disk path
-    /// ([`Self::disk_write`]). A live drawing's path answers busy. A pass a
+    /// else to the live drawing that holds the path, not removed
+    /// ([`Self::drawing_write`]); else, where no session takes the path
+    /// (none and no stored history, a removed session's, or a history
+    /// proved gone), to the disk path ([`Self::disk_write`]). A pass a
     /// session closed under, or whose disk path found a session at the
     /// path, dispatches the write again, with its claims, at most
     /// [`SESSION_WRITE_DISPATCHES`] times, then busy; so is a close of the
@@ -334,8 +343,14 @@ impl Call {
                 continue;
             }
             let drawing = self.state.scene_sessions.get(&self.key);
-            if drawing.is_some_and(|session| session.diverts_http_write()) {
-                return Err(HostedTextError::Busy);
+            if let Some(drawing) = drawing.filter(|session| session.diverts_http_write()) {
+                let written = self
+                    .drawing_write(&workspace, &drawing, content, claims.as_ref(), cancel)
+                    .await?;
+                if let Some(written) = written {
+                    return Ok(written);
+                }
+                continue;
             }
             let written = self
                 .disk_write(workspace, content, &mut claims, cancel)
@@ -345,6 +360,124 @@ impl Call {
             }
         }
         Err(HostedTextError::Busy)
+    }
+
+    /// The write through `session`, the live drawing at the path, as one
+    /// issue of the call's ([`SceneSession::apply_hosted`]). A drawing holds
+    /// no lineage, so a base the write names is stale, with none to name,
+    /// before anything is issued ([`stale_without_lineage`]). Otherwise the
+    /// path is admitted for the write by the call's deadline in its
+    /// generation, and under that one admission the session takes the body on
+    /// the blocking pool ([`DrawingJob::run`]) and its forced flush writes
+    /// the file ([`flush_scene_session_under`]), so no other write through
+    /// the gate comes between the look at the file, the take and the flush.
+    /// Another program's write of the file in between is not excluded: the
+    /// flush writes only over the file of the session's token and meets any
+    /// other as a change on disk.
+    ///
+    /// A time the write names other than the session's token, a file at the
+    /// path that is not the one the session last wrote or read, a write that
+    /// creates only (it found the path empty, so the session's file was made
+    /// since, one holding the write's own scene included) and a merge into
+    /// edits the session holds unwritten that it cannot make are the write
+    /// conflict, naming the session's token; a session in conflict is the
+    /// write conflict too, naming the time of the conflict's disk side. The
+    /// session's edits are never replaced unseen, and a file made meanwhile
+    /// is kept. A body that is no scene is chan-llm's tool error, and one
+    /// taken past the session's budget its too-large error. A freeze of the
+    /// editors, a deadline passed and a cancel flag read at the job's issue
+    /// point are busy, busy and cancelled, nothing taken. A body taken whose
+    /// forced flush did not land is unflushed; one that did is written;
+    /// neither names a time or a base, which a drawing serves neither of.
+    /// `None` where a close took the session or it turned removed, nothing
+    /// taken, for the next pass.
+    async fn drawing_write(
+        &self,
+        workspace: &Arc<Workspace>,
+        session: &Arc<SceneSession>,
+        content: &str,
+        claims: Option<&AuthorClaims>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<HostedWritten>, HostedTextError> {
+        if let Some(stale) = stale_without_lineage(claims) {
+            return Err(stale);
+        }
+        let (mtime_ns, create_only) = match claims {
+            Some(AuthorClaims::Hosted {
+                mtime_ns,
+                create_only,
+                ..
+            }) => (*mtime_ns, *create_only),
+            None => (None, false),
+        };
+        let lease = self
+            .state
+            .gate
+            .admit(Op::Write, vec![self.key.clone()], Some(self.deadline))
+            .await
+            .and_then(|lease| in_generation(lease, Some(self.generation)))
+            .map_err(|path_gate::Busy| HostedTextError::Busy)?;
+        let live = self.state.scene_sessions.get(&self.key);
+        if !live.is_some_and(|live| Arc::ptr_eq(session, &live)) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        holds::SCENE_JOB
+            .run_on_pool(&self.state.workspace_root, &self.key)
+            .await;
+        let job = DrawingJob {
+            state: Arc::clone(&self.state),
+            workspace: Arc::clone(workspace),
+            session: Arc::clone(session),
+            body: content.to_owned(),
+            mtime_ns,
+            create_only,
+            cancel: Arc::clone(cancel),
+            deadline: self.deadline,
+            cover: lease.share(),
+        };
+        let taken = crate::routes::run_blocking("mcp drawing write", move || job.run()).await;
+        let outcome = match taken {
+            Ok(DrawingTake::Taken(Ok(outcome))) => outcome,
+            Ok(DrawingTake::Taken(Err(error @ SceneError::Invalid(_)))) => {
+                return Err(HostedTextError::Other(LlmError::Tool(error.to_string())));
+            }
+            Ok(DrawingTake::Taken(Err(SceneError::TooLarge { bytes, limit }))) => {
+                return Err(HostedTextError::Other(LlmError::WriteTooLarge {
+                    kind: "scene".to_owned(),
+                    size: bytes,
+                    limit,
+                }));
+            }
+            Ok(DrawingTake::Look(error)) => return Err(other(error)),
+            Ok(DrawingTake::Cancelled) => return Err(HostedTextError::Cancelled),
+            Ok(DrawingTake::Late) => return Err(HostedTextError::Busy),
+            Err(failed) => return Err(HostedTextError::Other(LlmError::Core(failed.words()))),
+        };
+        match outcome {
+            HttpReplaceOutcome::Applied { .. } => {
+                let flushed =
+                    flush_scene_session_under(session, workspace, &self.state.self_writes, lease)
+                        .await;
+                if !flushed {
+                    return Err(HostedTextError::Unflushed { applied_base: None });
+                }
+                Ok(Some(HostedWritten {
+                    mtime_ns: None,
+                    applied_base: None,
+                }))
+            }
+            HttpReplaceOutcome::Stale { disk_mtime_ns, .. }
+            | HttpReplaceOutcome::PreconditionRequired { disk_mtime_ns, .. }
+            | HttpReplaceOutcome::Conflicted { disk_mtime_ns, .. }
+            | HttpReplaceOutcome::FileAtPath { disk_mtime_ns, .. } => {
+                Err(HostedTextError::Other(LlmError::WriteConflict {
+                    current_mtime_ns: disk_mtime_ns,
+                }))
+            }
+            HttpReplaceOutcome::Frozen => Err(HostedTextError::Busy),
+            HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed => Ok(None),
+        }
     }
 
     /// The write on the disk path, where no document session takes the path
@@ -713,6 +846,69 @@ impl ColdJob {
     }
 }
 
+/// A hosted write's work through a live drawing on the blocking pool, under
+/// a share of the write's admission of the path ([`Call::drawing_write`]).
+struct DrawingJob {
+    state: Arc<AppState>,
+    workspace: Arc<Workspace>,
+    session: Arc<SceneSession>,
+    body: String,
+    /// The file time the write names, where it names one.
+    mtime_ns: Option<i64>,
+    /// Whether the write creates only: it named neither a base nor a time
+    /// and found the path empty.
+    create_only: bool,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    /// The share of the admission the look at the file and the take run
+    /// under.
+    cover: path_gate::Lease,
+}
+
+/// What a drawing's job came to ([`DrawingJob::run`]).
+enum DrawingTake {
+    /// The look at the path failed.
+    Look(ChanError),
+    /// The call's flag was set at the issue point: nothing taken.
+    Cancelled,
+    /// The call's deadline had passed at the issue point: nothing taken.
+    Late,
+    /// The session's answer to the body.
+    Taken(Result<HttpReplaceOutcome, SceneError>),
+}
+
+impl DrawingJob {
+    /// Look at the path, then, at the write's issue point, read the call's
+    /// flag and then its deadline immediately before the session takes the
+    /// body judged against what the look found and the write's claims
+    /// ([`SceneSession::apply_hosted`]): a set flag is cancelled whatever
+    /// the time, and a deadline passed is late, nothing taken either way.
+    /// Past that point the take runs whatever the call does.
+    fn run(self) -> DrawingTake {
+        let _cover = self.cover;
+        let looked = match self.workspace.classify_workspace_path(&self.session.path) {
+            Ok(WorkspacePath::Regular(stat)) => Some(stat),
+            Ok(_) => None,
+            Err(error) => return DrawingTake::Look(error),
+        };
+        if self.cancel.load(Ordering::SeqCst) {
+            return DrawingTake::Cancelled;
+        }
+        if Instant::now() >= self.deadline {
+            return DrawingTake::Late;
+        }
+        let editors = self.state.scene_sessions.freezes();
+        let taken = self.session.apply_hosted(
+            &self.body,
+            self.mtime_ns,
+            self.create_only,
+            looked.as_ref(),
+            editors,
+        );
+        DrawingTake::Taken(taken)
+    }
+}
+
 /// A page as a surface cut it, before it leaves the adapter
 /// ([`Self::page`]).
 struct Served {
@@ -771,10 +967,10 @@ fn decoded(base: HostedBase) -> Option<HostedBase> {
 }
 
 /// What a write naming a base answers on a surface with no lineage (a file
-/// on the disk path): a base names the lineage of a document session's
-/// history, which such a surface cannot hold, so a supplied one is stale
-/// there, with no base to name, before anything is issued. None where the
-/// write names no base.
+/// on the disk path, a live drawing): a base names the lineage of a
+/// document session's history, which such a surface cannot hold, so a
+/// supplied one is stale there, with no base to name, before anything is
+/// issued. None where the write names no base.
 fn stale_without_lineage(claims: Option<&AuthorClaims>) -> Option<HostedTextError> {
     match claims {
         Some(AuthorClaims::Hosted { base: Some(_), .. }) => {
@@ -790,12 +986,15 @@ fn other(error: ChanError) -> HostedTextError {
 }
 
 /// Steps a test runs at named points of the next hosted call of one path
-/// under one workspace root, and how many cold reads reached the disk.
+/// under one workspace root, how many cold reads reached the disk, and what
+/// a write's task answered.
 #[cfg(test)]
 mod holds {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
+
+    use chan_llm::mcp::{HostedTextError, HostedWritten};
 
     type Key = (PathBuf, String);
     type Step = Box<dyn FnOnce() + Send>;
@@ -853,6 +1052,13 @@ mod holds {
     /// session it writes through and before the write is admitted to the
     /// path, so no key of the path is held.
     pub(super) static SELECTED: Hold = Hold::new();
+    /// In a write's own task, once its dispatch has returned and let go of
+    /// what it held, before the task ends.
+    pub(super) static ENDED: Hold = Hold::new();
+    /// In a write through a live drawing, once the path is admitted and
+    /// the session is still the one at the path, before its scene job is
+    /// handed to the blocking pool.
+    pub(super) static SCENE_JOB: Hold = Hold::new();
     /// In a cold read's job, before it reads the call's deadline.
     pub(super) static COLD_JOB: Hold = Hold::new();
     /// In a cold read's job, once `read_cold_text` admitted the file and
@@ -860,6 +1066,31 @@ mod holds {
     pub(super) static COLD_READ: Hold = Hold::new();
 
     static COLD_READS: Mutex<BTreeMap<Key, usize>> = Mutex::new(BTreeMap::new());
+    static ANSWERS: Mutex<BTreeMap<Key, String>> = Mutex::new(BTreeMap::new());
+
+    /// Keep what the task of a hosted write of `rel` under `root` answered,
+    /// in place of an earlier write's, for a test whose call was dropped
+    /// before the answer came.
+    pub(super) fn note_answer(
+        root: &Path,
+        rel: &str,
+        written: &Result<HostedWritten, HostedTextError>,
+    ) {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key(root, rel), format!("{written:?}"));
+    }
+
+    /// What the task of the last hosted write of `rel` under `root` that
+    /// ended answered, as `{:?}` prints it.
+    pub(super) fn answered(root: &Path, rel: &str) -> Option<String> {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key(root, rel))
+            .cloned()
+    }
 
     /// Count a cold read's job of `rel` under `root` that reached
     /// `read_cold_text`.
@@ -900,6 +1131,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::task::JoinHandle;
 
     use super::{holds, HostedAdapter, HOSTED_ISSUE_WAIT, UNSETTLED};
     use crate::doc_sessions::changes::{ChangeSetJson, Section, UpdateJson};
@@ -908,6 +1140,7 @@ mod tests {
     };
     use crate::routes::doc::WireUpdate;
     use crate::routes::SESSION_WRITE_DISPATCHES;
+    use crate::scene_sessions::{SceneAttachHandle, SceneSession};
     use crate::state::AppState;
 
     /// How long a test waits for a step it expects.
@@ -2671,7 +2904,11 @@ mod tests {
     /// another writer makes, and a page attaches to, while the write is held
     /// before its first admission, is kept and answered as the write
     /// conflict, whether it holds other text or the write's own, the
-    /// session's text and the file as that writer left them.
+    /// session's text and the file as that writer left them. So is a
+    /// drawing another writer makes there and a canvas attaches to, whether
+    /// it holds other elements or the write's own scene: the scene, its
+    /// version and the file as that writer left them, the canvas hearing
+    /// nothing.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_disk_writes_report_their_publication() {
@@ -2895,6 +3132,59 @@ mod tests {
             "a create-only write, another writer's file and a page at its path meanwhile: \
              (the answer, the session's text, the file, the page's frames)"
         );
+
+        let ours = drawing(&["w"]);
+        let (mut scenes, mut owed_scenes) = (Vec::new(), Vec::new());
+        for (label, rel, theirs) in [
+            ("other elements", "new1.excalidraw", drawing(&["t"])),
+            ("the write's own scene", "new2.excalidraw", ours.clone()),
+        ] {
+            let (reached_tx, reached) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            crate::routes::create_plan_hold::set(
+                fx.workspace.root(),
+                rel,
+                Box::new(move || {
+                    let _ = reached_tx.send(());
+                    let _ = released.recv_timeout(BOUND);
+                }),
+            );
+            let writing = tokio::spawn({
+                let (fx, ours) = (Arc::clone(&fx), ours.clone());
+                async move { fx.write(rel, &ours, None, None).await }
+            });
+            tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("the write is held before its first admission")
+                .unwrap();
+            fx.put(rel, &theirs);
+            let mtime = fx.mtime_ns(rel);
+            let (scene, mut frames) = canvas(&fx, rel).await;
+            let session = Arc::clone(scene.session());
+            let before = scene_kept(&fx, &session, rel);
+            release.send(()).unwrap();
+            let written = tokio::time::timeout(BOUND, writing)
+                .await
+                .expect("the write ends once let go")
+                .unwrap();
+            scenes.push((
+                label,
+                answer(&written),
+                scene_kept(&fx, &session, rel) == before,
+                fx.mtime_ns(rel) == mtime,
+                heard(&mut frames),
+            ));
+            let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
+                current_mtime_ns: Some(mtime),
+            }));
+            owed_scenes.push((label, answer(&conflict), true, true, vec![]));
+        }
+        assert_eq!(
+            scenes, owed_scenes,
+            "a create-only write, another writer's drawing and a canvas at its path meanwhile: \
+             (the answer, the scene, its version and the file as they were, the file's time \
+             as it was, the canvas's frames)"
+        );
     }
 
     /// A hosted write goes to the disk path where no document session takes
@@ -3094,6 +3384,824 @@ mod tests {
             ),
             "a session closed at every dispatch: (the answer, the sessions closed, the pages \
              attached again, the file, the store's `$mcp` records)"
+        );
+    }
+
+    /// A base no history holds: the key's, and nothing else of a session's.
+    fn unlinked(rel: &str) -> HostedBase {
+        base(rel, "0".repeat(32), 0, None)
+    }
+
+    /// An element of a drawing, as a canvas sends one.
+    fn element(id: &str, version: u64, nonce: u64, index: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "rectangle",
+            "version": version,
+            "versionNonce": nonce,
+            "index": index,
+            "isDeleted": false,
+        })
+    }
+
+    /// A drawing's file of `elements`.
+    fn scene_of(elements: &[Value]) -> String {
+        json!({
+            "type": "excalidraw",
+            "version": 2,
+            "source": "t",
+            "elements": elements,
+            "appState": {},
+            "files": {},
+        })
+        .to_string()
+    }
+
+    /// The ids of the elements a drawing's text holds, the deleted ones left
+    /// out.
+    fn drawn(text: &str) -> Vec<String> {
+        let scene: Value = serde_json::from_str(text).unwrap();
+        scene["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|element| element["isDeleted"] != json!(true))
+            .map(|element| element["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The strings `items` names, as a test compares ids and frame types.
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    /// A canvas attached to the drawing at `rel`, its first frames taken.
+    async fn canvas(fx: &Fixture, rel: &str) -> (SceneAttachHandle, UnboundedReceiver<String>) {
+        let mut handle = fx
+            .state
+            .scene_sessions
+            .attach(&fx.workspace, rel, "w")
+            .await
+            .unwrap();
+        let mut frames = handle.take_frames();
+        heard(&mut frames);
+        (handle, frames)
+    }
+
+    /// The types of the frames `frames` holds now.
+    fn heard(frames: &mut UnboundedReceiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| frames.try_recv().ok())
+            .map(|frame| {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                frame["type"].as_str().unwrap_or_default().to_owned()
+            })
+            .collect()
+    }
+
+    /// The types of `frames`.
+    fn types_of(frames: &[Value]) -> Vec<String> {
+        frames
+            .iter()
+            .map(|frame| frame["type"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// A drawing session's version and scene, and its file's text.
+    fn scene_kept(fx: &Fixture, session: &SceneSession, rel: &str) -> (u64, String, String) {
+        let view = session.http_read_view();
+        (view.authority_version, view.content, fx.text(rel))
+    }
+
+    /// The names of the write temporaries in `dir`.
+    fn temporaries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+            .filter(|name| chan_workspace::fs_ops::is_atomic_write_temp_name(name))
+            .collect()
+    }
+
+    /// A base names the history of a document session, which neither a
+    /// live drawing nor a cold file with no history holds: a write naming
+    /// one beside the time each holds is stale with no base to name, before
+    /// anything is issued, the scene, its version, the file and the
+    /// canvas's frames as they were. Without a base the cold write lands on
+    /// the disk path, answered with its written file's time and no base. To
+    /// a missing path it creates only: a file another writer puts at the
+    /// name while the write is held at its commit's handover is kept, and
+    /// the write is the write conflict naming that file's time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_write_refuses_a_base_without_lineage_before_issue() {
+        let fx = fixture();
+        let stale = answer(&Err(HostedTextError::Stale { current_base: None }));
+
+        fx.put("g.excalidraw", &drawing(&["x"]));
+        let (scene, mut frames) = canvas(&fx, "g.excalidraw").await;
+        let session = Arc::clone(scene.session());
+        let before = scene_kept(&fx, &session, "g.excalidraw");
+        let written = fx
+            .write(
+                "g.excalidraw",
+                &drawing(&["x", "y"]),
+                Some(unlinked("g.excalidraw")),
+                session.token(),
+            )
+            .await;
+        let drawing_arm = (
+            answer(&written),
+            scene_kept(&fx, &session, "g.excalidraw") == before,
+            heard(&mut frames),
+        );
+
+        fx.put("c.md", "cold\n");
+        let mtime = fx.mtime_ns("c.md");
+        let written = fx
+            .write("c.md", "new\n", Some(unlinked("c.md")), Some(mtime))
+            .await;
+        let cold_arm = (
+            answer(&written),
+            fx.text("c.md"),
+            fx.mtime_ns("c.md") == mtime,
+        );
+        let written = fx.write("c.md", "new\n", None, Some(mtime)).await;
+        let timed = answer(&Ok(HostedWritten {
+            mtime_ns: Some(fx.mtime_ns("c.md")),
+            applied_base: None,
+        }));
+        let landed_arm = (answer(&written), fx.text("c.md"));
+
+        crate::routes::commit_handover_hold::set(
+            fx.workspace.root(),
+            "n.md",
+            Box::new({
+                let path = fx.root.path().join("n.md");
+                move || std::fs::write(path, "theirs\n").unwrap()
+            }),
+        );
+        let written = fx.write("n.md", "new\n", None, None).await;
+        let (theirs, theirs_mtime_ns) = file_of(&fx, "n.md");
+        let conflict = answer(&Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: theirs_mtime_ns,
+        })));
+        assert_eq!(
+            (
+                drawing_arm,
+                cold_arm,
+                landed_arm,
+                (answer(&written), theirs)
+            ),
+            (
+                (stale.clone(), true, vec![]),
+                (stale, "cold\n".to_owned(), true),
+                (timed, "new\n".to_owned()),
+                (conflict, Some("theirs\n".to_owned())),
+            ),
+            "(a drawing given a base: the answer, scene and file as they were, the canvas's \
+             frames), (a cold file given a base: the answer, the file, its time as it was), \
+             (the cold file given its time alone: the answer, the file), (a missing path \
+             another writer's file reaches before the commit: the answer, the file)"
+        );
+    }
+
+    /// What a hosted write reports where it did not end written: a document
+    /// write whose forced flush fails is unflushed with the base it was
+    /// accepted at, the session holding its text over the file; a drawing's,
+    /// on Unix with its folder read-only, is unflushed with no base, the
+    /// scene holding the body over the file; a write whose session's record
+    /// slot a page's push holds past the write's deadline is busy, nothing
+    /// applied; and one whose step's append to the store fails is
+    /// unrecorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_write_reports_unflushed_and_unrecorded() {
+        let fx = Arc::new(fixture());
+        a_document_flush_that_fails_is_unflushed(&fx).await;
+        #[cfg(unix)]
+        a_drawing_flush_that_fails_is_unflushed(&fx).await;
+        a_slot_held_past_the_deadline_is_busy(&fx).await;
+        a_failed_append_is_unrecorded(&fx).await;
+    }
+
+    /// A document's forced flush that fails after the write was accepted:
+    /// the fault puts a folder at the file's name, which the flush cannot
+    /// replace.
+    async fn a_document_flush_that_fails_is_unflushed(fx: &Fixture) {
+        fx.put("u.md", "one\n");
+        let page = Page::attach(fx, "u.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        let read = fx.base("u.md").await;
+        session.test_fail_after_preflight();
+        let written = fx.write("u.md", "ONE\n", Some(read.clone()), None).await;
+        let unflushed = Err(HostedTextError::Unflushed {
+            applied_base: Some(HostedBase {
+                version: read.version + 1,
+                ..read
+            }),
+        });
+        assert_eq!(
+            (
+                answer(&written),
+                session.http_read_view().content,
+                file_of(fx, "u.md").0
+            ),
+            (answer(&unflushed), "ONE\n".to_owned(), None),
+            "a document's failed flush: (the answer, the head, the text at the file's name)"
+        );
+    }
+
+    /// A drawing's forced flush that fails after the scene took the body:
+    /// the folder is read-only, which the flush's preflight refuses.
+    #[cfg(unix)]
+    async fn a_drawing_flush_that_fails_is_unflushed(fx: &Fixture) {
+        use std::os::unix::fs::PermissionsExt;
+        fx.put("u.excalidraw", &drawing(&["x"]));
+        let (scene, _frames) = canvas(fx, "u.excalidraw").await;
+        let file = fx.text("u.excalidraw");
+        let permissions = std::fs::metadata(fx.root.path()).unwrap().permissions();
+        std::fs::set_permissions(fx.root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let written = fx
+            .write("u.excalidraw", &drawing(&["x", "y"]), None, None)
+            .await;
+        std::fs::set_permissions(fx.root.path(), permissions).unwrap();
+        assert_eq!(
+            (
+                answer(&written),
+                drawn(&scene.session().http_read_view().content),
+                fx.text("u.excalidraw") == file
+            ),
+            (
+                answer(&Err(HostedTextError::Unflushed { applied_base: None })),
+                owned(&["x", "y"]),
+                true
+            ),
+            "a drawing's failed flush: (the answer, the scene's elements, the file as it was)"
+        );
+    }
+
+    /// How many `$mcp` updates `frames` carry.
+    fn mcp_updates(frames: &[Value]) -> usize {
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == "updates")
+            .flat_map(|frame| frame["updates"].as_array().cloned().unwrap_or_default())
+            .filter(|update| update["clientID"] == MCP_CLIENT)
+            .count()
+    }
+
+    /// A write that waits for its session's record slot, which a page's
+    /// push holds at its commit, past the write's deadline, shortened for
+    /// the test: busy, nothing applied, recorded or sent.
+    async fn a_slot_held_past_the_deadline_is_busy(fx: &Arc<Fixture>) {
+        fx.put("s.md", "one\n");
+        let mut page = Page::attach(fx, "s.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        let read = fx.base("s.md").await;
+        let (entered, at_commit) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        session.test_hold_next_push_commit(RecordGate {
+            entered,
+            release: released,
+        });
+        let pushing = tokio::spawn({
+            let fx = Arc::clone(fx);
+            async move {
+                page.push(&fx, 0, 3, 4, "!").await;
+                page
+            }
+        });
+        tokio::time::timeout(BOUND, at_commit)
+            .await
+            .expect("the push reaches its commit")
+            .expect("the push is held at its commit");
+        let docs = &fx.state.doc_sessions;
+        let length = docs.write_deadline_length();
+        let records = mcp_records(fx);
+        docs.test_set_push_deadline(Duration::from_millis(50));
+        let written = fx.write("s.md", "ONE\n", Some(read), None).await;
+        docs.test_set_push_deadline(length);
+        release.send(()).expect("the push waits at its commit");
+        let mut page = tokio::time::timeout(BOUND, pushing)
+            .await
+            .expect("the push ends once let go")
+            .unwrap();
+        assert_eq!(
+            (
+                answer(&written),
+                session.http_read_view().content,
+                mcp_records(fx) == records,
+                mcp_updates(&page.frames())
+            ),
+            (
+                answer(&Err(HostedTextError::Busy)),
+                "one!\n".to_owned(),
+                true,
+                0
+            ),
+            "a slot held past the write's deadline: (the answer, the head, the store's `$mcp` \
+             records as they were, the page's `$mcp` updates)"
+        );
+    }
+
+    /// A write whose step's append to the session's journal fails once the
+    /// step was issued: a page's two pushes first record the session and
+    /// start its journal, so the write's step is an append to it.
+    async fn a_failed_append_is_unrecorded(fx: &Fixture) {
+        use chan_workspace::sidecar_store::stages::{observe, Stage};
+        fx.put("f.md", "one\n");
+        let mut page = Page::attach(fx, "f.md", None).await;
+        page.push(fx, 0, 3, 4, "!").await;
+        page.push(fx, 1, 4, 5, "?").await;
+        page.frames();
+        let session = Arc::clone(page.handle.session());
+        let read = fx.base("f.md").await;
+        let store = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let failing = observe({
+            let fired = Arc::clone(&fired);
+            move |at, named, stage| {
+                if at == store.as_path()
+                    && named == "v1/documents/f.md.journal"
+                    && stage == Stage::AppendSync
+                {
+                    fired.fetch_add(1, Ordering::SeqCst);
+                    return Err(std::io::Error::other("injected append failure"));
+                }
+                Ok(())
+            }
+        });
+        let written = fx.write("f.md", "ONE\n", Some(read), None).await;
+        drop(failing);
+        assert_eq!(
+            (
+                answer(&written),
+                fired.load(Ordering::SeqCst),
+                session.http_read_view().content
+            ),
+            (
+                answer(&Err(HostedTextError::Unrecorded)),
+                1,
+                "one!?\n".to_owned()
+            ),
+            "a failed append: (the answer, the faults reached, the head)"
+        );
+    }
+
+    /// A hosted write of `content` over `rel` naming `base`, run as a task
+    /// of its own with a cancel flag of its own: the flag, and the task,
+    /// whose abort drops the call.
+    fn spawn_write(
+        fx: &Arc<Fixture>,
+        rel: &str,
+        content: &str,
+        base: Option<HostedBase>,
+    ) -> (
+        Arc<AtomicBool>,
+        JoinHandle<Result<HostedWritten, HostedTextError>>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let writing = tokio::spawn({
+            let (fx, rel, content) = (Arc::clone(fx), rel.to_owned(), content.to_owned());
+            let cancel = Arc::clone(&cancel);
+            async move { fx.adapter.write(rel, content, base, None, cancel).await }
+        });
+        (cancel, writing)
+    }
+
+    /// Once the write `writing` is parked at the hold `reached` tells of,
+    /// set its call's flag `cancel`, as a dropped request sets it, and drop
+    /// the call: none and whether the call was still waiting then, or what
+    /// the write answered where it ended before it parked.
+    async fn cancel_parked(
+        reached: tokio::sync::oneshot::Receiver<()>,
+        mut writing: JoinHandle<Result<HostedWritten, HostedTextError>>,
+        cancel: &AtomicBool,
+    ) -> (Option<String>, bool) {
+        let ended = tokio::time::timeout(BOUND, async {
+            tokio::select! {
+                at = reached => {
+                    at.expect("the hold tells the write reached it");
+                    None
+                }
+                ended = &mut writing => Some(answer(&ended.unwrap())),
+            }
+        })
+        .await
+        .expect("the write parks at its hold or ends");
+        if ended.is_some() {
+            return (ended, false);
+        }
+        cancel.store(true, Ordering::SeqCst);
+        writing.abort();
+        let waiting = writing.await.is_err_and(|error| error.is_cancelled());
+        (None, waiting)
+    }
+
+    /// Tell `ended` when the task of the next hosted write of `rel` ends.
+    fn on_end(fx: &Fixture, rel: &str) -> tokio::sync::oneshot::Receiver<()> {
+        let (end, ended) = tokio::sync::oneshot::channel();
+        holds::ENDED.set(fx.root.path(), rel, move || {
+            let _ = end.send(());
+        });
+        ended
+    }
+
+    /// How many holders and waiters `rel`'s key has once the write's task
+    /// `ended` tells of has ended.
+    async fn users_once_ended(
+        fx: &Fixture,
+        rel: &str,
+        ended: tokio::sync::oneshot::Receiver<()>,
+    ) -> usize {
+        tokio::time::timeout(BOUND, ended)
+            .await
+            .expect("the write's task ends")
+            .expect("the write's task tells its end");
+        fx.state.gate.test_users(rel)
+    }
+
+    /// How many holders and waiters `rel`'s key has once the write that
+    /// held it let it go.
+    async fn let_go(fx: &Fixture, rel: &str) -> usize {
+        let key = tokio::time::timeout(BOUND, fx.state.gate.test_hold_key(rel))
+            .await
+            .expect("the write lets its path go");
+        drop(key);
+        fx.state.gate.test_users(rel)
+    }
+
+    /// A step for a hold on the blocking pool that tells the test it runs
+    /// and waits for the test's release.
+    fn held_step() -> (
+        Box<dyn FnOnce() + Send>,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let step = Box::new(move || {
+            let _ = reached_tx.send(());
+            let _ = released.recv_timeout(BOUND);
+        });
+        (step, reached, release)
+    }
+
+    /// One arm of a write parked at its issue point: where it parked, whether
+    /// its call was still waiting when dropped, its path's holders and
+    /// waiters once its task ended, whether what it writes to is as it was,
+    /// and what it left behind (the frames a page heard, or the write
+    /// temporaries in the file's folder).
+    type Parked = (&'static str, Option<String>, bool, usize, bool, Vec<String>);
+
+    /// A cold file's write parked at the hold `hold` sets, its call's flag
+    /// set there, the call dropped and then let go, as an arm of
+    /// [`Parked`].
+    async fn cold_parked(
+        fx: &Arc<Fixture>,
+        label: &'static str,
+        rel: &str,
+        hold: fn(&Path, &str, Box<dyn FnOnce() + Send>),
+    ) -> Parked {
+        fx.put(rel, "cold\n");
+        let before = (fx.text(rel), fx.mtime_ns(rel));
+        let (step, reached, release) = held_step();
+        hold(fx.workspace.root(), rel, step);
+        let ended = on_end(fx, rel);
+        let (cancel, writing) = spawn_write(fx, rel, "new\n", None);
+        let (at, waiting) = cancel_parked(reached, writing, &cancel).await;
+        let _ = release.send(());
+        let users = users_once_ended(fx, rel, ended).await;
+        let unchanged = (fx.text(rel), fx.mtime_ns(rel)) == before;
+        (
+            label,
+            at,
+            waiting,
+            users,
+            unchanged,
+            temporaries(fx.root.path()),
+        )
+    }
+
+    /// A hosted write parked at its issue point, its call's flag set there,
+    /// the call dropped and then let go, issues nothing and lets its path go:
+    /// a document's, held with its step ready under the slot, leaves the
+    /// session's version, its record, the file and the page's frames as they
+    /// were, and the slot free for the page's next push; a drawing's, held
+    /// before its scene job, leaves the scene, its version, the file and the
+    /// canvas's frames, its task answering cancelled whatever the time, since
+    /// its job reads the flag before the deadline; a cold file's, held at its
+    /// commit's handover or, on Unix, in its commit job before the issue
+    /// point reads the flag, leaves the file and no write temporary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_hosted_write_before_issue_applies_nothing() {
+        let fx = Arc::new(fixture());
+        let mut seen: Vec<Parked> = Vec::new();
+
+        fx.put("a.md", "one\n");
+        let mut page = Page::attach(&fx, "a.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        let read = fx.base("a.md").await;
+        let before = kept(&fx, &session, "a.md");
+        let (entered, at_issue) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        session.test_hold_next_write_before_issue(RecordGate {
+            entered,
+            release: released,
+        });
+        let ended = on_end(&fx, "a.md");
+        let (cancel, writing) = spawn_write(&fx, "a.md", "ONE\n", Some(read));
+        let (at, waiting) = cancel_parked(at_issue, writing, &cancel).await;
+        let _ = release.send(());
+        let users = users_once_ended(&fx, "a.md", ended).await;
+        let unchanged = kept(&fx, &session, "a.md") == before;
+        seen.push((
+            "a document",
+            at,
+            waiting,
+            users,
+            unchanged,
+            types_of(&page.frames()),
+        ));
+        page.push(&fx, 0, 3, 4, "!").await;
+
+        fx.put("g.excalidraw", &drawing(&["x"]));
+        let (scene, mut frames) = canvas(&fx, "g.excalidraw").await;
+        let session = Arc::clone(scene.session());
+        let before = scene_kept(&fx, &session, "g.excalidraw");
+        let (step, reached, release) = held_step();
+        holds::SCENE_JOB.set(fx.root.path(), "g.excalidraw", step);
+        let ended = on_end(&fx, "g.excalidraw");
+        let (cancel, writing) = spawn_write(&fx, "g.excalidraw", &drawing(&["x", "y"]), None);
+        let (at, waiting) = cancel_parked(reached, writing, &cancel).await;
+        let _ = release.send(());
+        let users = users_once_ended(&fx, "g.excalidraw", ended).await;
+        let unchanged = scene_kept(&fx, &session, "g.excalidraw") == before;
+        let drawing_answered = holds::answered(fx.root.path(), "g.excalidraw");
+        seen.push((
+            "a drawing",
+            at,
+            waiting,
+            users,
+            unchanged,
+            heard(&mut frames),
+        ));
+
+        let label = "a cold file at its commit's handover";
+        let hold = crate::routes::commit_handover_hold::set;
+        seen.push(cold_parked(&fx, label, "h.md", hold).await);
+        #[cfg(unix)]
+        {
+            let label = "a cold file in its commit job";
+            let hold = crate::routes::issue_point_hold::set_before;
+            seen.push(cold_parked(&fx, label, "i.md", hold).await);
+        }
+
+        let owed: Vec<Parked> = seen
+            .iter()
+            .map(|(label, ..)| (*label, None, true, 0, true, vec![]))
+            .collect();
+        let cancelled = answer(&Err(HostedTextError::Cancelled));
+        assert_eq!(
+            (seen, drawing_answered),
+            (owed, Some(cancelled)),
+            "a write cancelled at its issue point: (where it parked, its call still waiting \
+             when dropped, the path's holders and waiters once its task ended, what it writes \
+             to as it was, the frames heard or the temporaries left), and what the drawing's \
+             task answered"
+        );
+    }
+
+    /// A hosted write whose call is dropped once its issue point passed,
+    /// its flag set as a dropped request sets it, lands and lets its path
+    /// go: a document's, held at its commit with its step done, is one
+    /// `$mcp` update to the page, flushed to the file; a cold file's, on
+    /// Unix, held in its commit job right after its issue point, writes its
+    /// bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_hosted_write_after_issue_lands() {
+        let fx = Arc::new(fixture());
+        fx.put("l.md", "one\n");
+        let mut page = Page::attach(&fx, "l.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        let read = fx.base("l.md").await;
+        let (entered, at_commit) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        session.test_hold_next_push_commit(RecordGate {
+            entered,
+            release: released,
+        });
+        let (cancel, writing) = spawn_write(&fx, "l.md", "ONE\n", Some(read));
+        let (at, waiting) = cancel_parked(at_commit, writing, &cancel).await;
+        let _ = release.send(());
+        let users = let_go(&fx, "l.md").await;
+        assert_eq!(
+            (at, waiting, users, kinds(&page.frames()), fx.text("l.md")),
+            (
+                None,
+                true,
+                0,
+                vec![frame("updates", 0, &[(MCP_CLIENT, false)]), flushed()],
+                "ONE\n".to_owned()
+            ),
+            "a document's write dropped at its commit: (where it parked, its call still \
+             waiting when dropped, the path's holders and waiters once let go, the page's \
+             frames, the file)"
+        );
+
+        #[cfg(unix)]
+        {
+            fx.put("k.md", "cold\n");
+            let (step, reached, release) = held_step();
+            crate::routes::issue_point_hold::set(fx.workspace.root(), "k.md", step);
+            let (cancel, writing) = spawn_write(&fx, "k.md", "new\n", None);
+            let (at, waiting) = cancel_parked(reached, writing, &cancel).await;
+            let _ = release.send(());
+            let users = let_go(&fx, "k.md").await;
+            assert_eq!(
+                (at, waiting, users, fx.text("k.md")),
+                (None, true, 0, "new\n".to_owned()),
+                "a cold write dropped past its issue point: (where it parked, its call still \
+                 waiting when dropped, the path's holders and waiters once let go, the file)"
+            );
+        }
+    }
+
+    /// One refused arm of a drawing's write: what it answered, whether the
+    /// scene, its version and the file are as they were, and the frames
+    /// the canvas heard.
+    type Refused = (&'static str, String, bool, Vec<String>);
+
+    /// What a hosted write of `body` over the drawing `canvas` is attached
+    /// to, naming `base` and `mtime_ns`, answers, as a refused arm.
+    async fn drawing_refused(
+        fx: &Fixture,
+        canvas: &SceneAttachHandle,
+        frames: &mut UnboundedReceiver<String>,
+        label: &'static str,
+        body: &str,
+        base: Option<HostedBase>,
+        mtime_ns: Option<i64>,
+    ) -> Refused {
+        let rel = canvas.session().path.clone();
+        let before = scene_kept(fx, canvas.session(), &rel);
+        let written = fx.write(&rel, body, base, mtime_ns).await;
+        let unchanged = scene_kept(fx, canvas.session(), &rel) == before;
+        (label, answer(&written), unchanged, heard(frames))
+    }
+
+    /// A hosted write over a live drawing takes the body as the drawing's
+    /// file stands: a clean session takes it as one scene update and writes
+    /// it, answered with no time and no base; a dirty one merges it with the
+    /// element a canvas pushed, keeping both in the scene and the file. A
+    /// body that changes the field a canvas changed, a time other than the
+    /// session's token, and a file another program rewrote before the
+    /// session met it are each the write conflict naming that token; a base
+    /// is stale with none to name; editors a close holds frozen are busy;
+    /// and a body that is no scene is chan-llm's tool error. In each refusal
+    /// the scene, its version, the file and the canvas's frames are as they
+    /// were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_drawing_writes_judge_the_file_and_merge_dirty_scenes() {
+        let fx = fixture();
+        let x = element("x", 1, 1, "a1");
+        let (y, z) = (element("y", 1, 2, "a2"), element("z", 1, 3, "a3"));
+        let untimed = answer(&Ok(HostedWritten {
+            mtime_ns: None,
+            applied_base: None,
+        }));
+
+        fx.put("clean.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (clean, mut clean_frames) = canvas(&fx, "clean.excalidraw").await;
+        let body = scene_of(&[x.clone(), y.clone()]);
+        let written = fx.write("clean.excalidraw", &body, None, None).await;
+        let view = clean.session().http_read_view().content;
+        let file = fx.text("clean.excalidraw");
+        let clean_arm = (
+            answer(&written),
+            drawn(&view),
+            drawn(&file),
+            file == view,
+            heard(&mut clean_frames),
+        );
+
+        fx.put("dirty.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (dirty, mut dirty_frames) = canvas(&fx, "dirty.excalidraw").await;
+        dirty.push(vec![y.clone()], None, None).unwrap();
+        heard(&mut dirty_frames);
+        assert!(
+            dirty.session().test_durable().3,
+            "fixture: the canvas's element is unflushed"
+        );
+        let body = scene_of(&[x.clone(), z.clone()]);
+        let written = fx.write("dirty.excalidraw", &body, None, None).await;
+        let view = dirty.session().http_read_view().content;
+        let file = fx.text("dirty.excalidraw");
+        let dirty_arm = (
+            answer(&written),
+            drawn(&view),
+            drawn(&file),
+            file == view,
+            heard(&mut dirty_frames),
+        );
+        assert_eq!(
+            (clean_arm, dirty_arm),
+            (
+                (
+                    untimed.clone(),
+                    owned(&["x", "y"]),
+                    owned(&["x", "y"]),
+                    true,
+                    owned(&["update", "flush"])
+                ),
+                (
+                    untimed,
+                    owned(&["x", "y", "z"]),
+                    owned(&["x", "y", "z"]),
+                    true,
+                    owned(&["update", "flush"])
+                ),
+            ),
+            "(a clean drawing, a dirty one): (the answer, the scene's elements, the file's, \
+             the file holds the scene, the canvas's frames)"
+        );
+
+        let angled = |mut element: Value, angle: u64| {
+            element["angle"] = json!(angle);
+            element
+        };
+        let (mut seen, mut owed) = (Vec::new(), Vec::new());
+        let conflict = |token: Option<i64>| {
+            answer(&Err(HostedTextError::Other(LlmError::WriteConflict {
+                current_mtime_ns: token,
+            })))
+        };
+
+        fx.put("same.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (same, mut frames) = canvas(&fx, "same.excalidraw").await;
+        same.push(vec![angled(element("x", 2, 4, "a1"), 10)], None, None)
+            .unwrap();
+        heard(&mut frames);
+        let label = "a body changing the field a canvas changed";
+        let body = scene_of(&[angled(x.clone(), 20)]);
+        seen.push(drawing_refused(&fx, &same, &mut frames, label, &body, None, None).await);
+        owed.push((label, conflict(same.session().token()), true, vec![]));
+
+        let body = scene_of(&[x.clone(), y.clone()]);
+        fx.put("timed.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (timed, mut frames) = canvas(&fx, "timed.excalidraw").await;
+        let token = timed.session().token();
+        let label = "a time other than the session's token";
+        let other_time = token.map(|token| token + 1);
+        seen.push(drawing_refused(&fx, &timed, &mut frames, label, &body, None, other_time).await);
+        owed.push((label, conflict(token), true, vec![]));
+
+        fx.put("theirs.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (theirs, mut frames) = canvas(&fx, "theirs.excalidraw").await;
+        fx.put(
+            "theirs.excalidraw",
+            &scene_of(&[x.clone(), element("w", 1, 5, "a2")]),
+        );
+        let label = "a file another program rewrote";
+        seen.push(drawing_refused(&fx, &theirs, &mut frames, label, &body, None, None).await);
+        owed.push((label, conflict(theirs.session().token()), true, vec![]));
+
+        fx.put("based.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (based, mut frames) = canvas(&fx, "based.excalidraw").await;
+        let label = "a base";
+        let base = Some(unlinked("based.excalidraw"));
+        seen.push(drawing_refused(&fx, &based, &mut frames, label, &body, base, None).await);
+        let stale = Err(HostedTextError::Stale { current_base: None });
+        owed.push((label, answer(&stale), true, vec![]));
+
+        fx.put("frozen.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (frozen, mut frames) = canvas(&fx, "frozen.excalidraw").await;
+        let label = "editors frozen";
+        let freeze = fx.state.scene_sessions.freeze();
+        seen.push(drawing_refused(&fx, &frozen, &mut frames, label, &body, None, None).await);
+        drop(freeze);
+        owed.push((label, answer(&Err(HostedTextError::Busy)), true, vec![]));
+
+        fx.put("invalid.excalidraw", &scene_of(std::slice::from_ref(&x)));
+        let (invalid, mut frames) = canvas(&fx, "invalid.excalidraw").await;
+        let label = "a body that is no scene";
+        let refused = drawing_refused(
+            &fx,
+            &invalid,
+            &mut frames,
+            label,
+            "{not a scene",
+            None,
+            None,
+        )
+        .await;
+        let tool = refused
+            .1
+            .starts_with("Err(Other(Tool(\"invalid excalidraw scene");
+        seen.push((refused.0, tool.to_string(), refused.2, refused.3));
+        owed.push((label, true.to_string(), true, vec![]));
+
+        assert_eq!(
+            seen, owed,
+            "a refused drawing write: (the answer, or for a body that is no scene whether it \
+             is the tool error, scene, version and file as they were, the canvas's frames)"
         );
     }
 }

@@ -4109,10 +4109,11 @@ pub(crate) mod commit_handover_hold {
     }
 }
 
-/// Runs a test's step in a hosted disk-path write's commit job right after
-/// its issue point read the call's cancel flag and deadline, and before
-/// anything is reserved or published, on the job's own thread, so the test
-/// can drop the call there or wait for a step of its own.
+/// Runs a test's step in a hosted disk-path write's commit job at its issue
+/// point, on the job's own thread: before the point reads the call's cancel
+/// flag and deadline, once the freeze was looked at, or right after it read
+/// them, before anything is reserved or published. The test can set the
+/// flag, drop the call there or wait for a step of its own.
 #[cfg(test)]
 pub(crate) mod issue_point_hold {
     use std::collections::HashMap;
@@ -4121,8 +4122,20 @@ pub(crate) mod issue_point_hold {
 
     type Key = (PathBuf, String);
     type Step = Box<dyn FnOnce() + Send>;
+    type Steps = LazyLock<Mutex<HashMap<Key, Step>>>;
 
-    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+    static BEFORE: Steps = LazyLock::new(Default::default);
+    static STEPS: Steps = LazyLock::new(Default::default);
+
+    /// Run `step` in the next hosted disk-path write of `rel` under `root`,
+    /// before its issue point reads the flag and the deadline.
+    #[cfg(unix)]
+    pub(crate) fn set_before(root: &Path, rel: &str, step: Step) {
+        BEFORE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
 
     /// Run `step` in the next hosted disk-path write of `rel` under `root`,
     /// once its issue point has passed.
@@ -4134,8 +4147,16 @@ pub(crate) mod issue_point_hold {
             .insert(super::hold_key(root, rel), step);
     }
 
+    pub(super) fn run_before(root: &Path, rel: &str) {
+        take_and_run(&BEFORE, root, rel);
+    }
+
     pub(super) fn run(root: &Path, rel: &str) {
-        let step = STEPS
+        take_and_run(&STEPS, root, rel);
+    }
+
+    fn take_and_run(steps: &Steps, root: &Path, rel: &str) {
+        let step = steps
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&super::hold_key(root, rel));
@@ -4985,6 +5006,8 @@ async fn publish_text(
         if editors_closing(&state) {
             return Ok(DiskWrite::Frozen);
         }
+        #[cfg(test)]
+        issue_point_hold::run_before(workspace.root(), &path);
         // A hosted write's issue point: its call's flag and deadline, read
         // once more before anything is reserved or published. Past it the
         // write publishes whatever its call does.

@@ -635,6 +635,9 @@ struct PushHooks {
     /// Holds the next whole-text write once its first judgment and its diff
     /// are done and before it waits for the slot.
     before_slot: Mutex<Option<RecordGate>>,
+    /// Holds the next whole-text write whose step is ready, with the slot
+    /// held, before its issue point reads its flag and its deadline.
+    before_issue: Mutex<Option<RecordGate>>,
 }
 
 #[cfg(test)]
@@ -665,6 +668,18 @@ impl PushHooks {
     async fn wait_before_slot(&self) {
         let gate = self
             .before_slot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    async fn wait_before_issue(&self) {
+        let gate = self
+            .before_issue
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
@@ -5961,6 +5976,18 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
     }
 
+    /// Hold this session's next whole-text write at its gate once its step
+    /// is ready under the slot, before its issue point: the caller can set
+    /// the write's flag and drop its wait there.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_write_before_issue(&self, gate: RecordGate) {
+        *self
+            .push_hooks
+            .before_issue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
     /// Call `hook` with this session's path where its next push or
     /// whole-text write lets go of the slot: once `SlotHeld`'s own drop has
     /// run and before the guard is released, whichever way it ends.
@@ -6902,6 +6929,8 @@ impl DocSession {
             }
         };
         let version = job.version;
+        #[cfg(test)]
+        self.push_hooks.wait_before_issue().await;
         // The issue point: past it the step is the store's to hold.
         issue.point()?;
         let end = job.landed().await;
