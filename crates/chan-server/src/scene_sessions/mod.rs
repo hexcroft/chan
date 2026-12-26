@@ -1496,7 +1496,7 @@ impl SceneSession {
         judged: Option<&FileStat>,
         editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, SceneError> {
-        self.take_judged(body, judged, None, false, editors)
+        self.take_judged(body, Scene::parse(body), judged, None, false, editors)
     }
 
     /// Take a hosted MCP write's body as the scene, under the write's
@@ -1512,16 +1512,18 @@ impl SceneSession {
     /// [`HttpReplaceOutcome::FileAtPath`], whatever scene the body holds. No
     /// precondition of a classic write is used: a hosted read serves a
     /// drawing no version and no token, so a changed scene could never meet
-    /// one. Blocking: the caller runs it on the pool.
+    /// one. `incoming` is the body's parse, which the caller makes before
+    /// its issue point. Blocking: the caller runs it on the pool.
     pub(crate) fn apply_hosted(
         &self,
         body: &str,
+        incoming: Result<Scene, SceneError>,
         mtime_ns: Option<i64>,
         create_only: bool,
         looked: Option<&FileStat>,
         editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, SceneError> {
-        self.take_judged(body, looked, mtime_ns, create_only, editors)
+        self.take_judged(body, incoming, looked, mtime_ns, create_only, editors)
     }
 
     /// Take `body` as the scene once the file `judged` and the time
@@ -1529,16 +1531,16 @@ impl SceneSession {
     /// last wrote or read, and never where the take may only create the
     /// file (`create_only`). Its callers run it under a lease on the path.
     ///
-    /// In order: the body is parsed before the state lock is taken, as
-    /// [`Self::apply_http_replace`] parses one; under it, frozen editors, a
-    /// close, the removed state and a conflict each refuse as they refuse a
-    /// whole-scene write; then a body that is no scene; then a take that may
-    /// only create the file is [`HttpReplaceOutcome::FileAtPath`], naming the
-    /// session's token: a session holds the path, so there is nothing left to
-    /// create, and this comes before any body is taken, one equal to the
-    /// scene included; then a judged file that is not the one the session
-    /// last wrote or read, its time and size those of the session's token, or
-    /// a claimed time other than that token, is
+    /// In order: `incoming`, the body's parse, is made before the state lock
+    /// is taken, as [`Self::apply_http_replace`] parses one; under it, frozen
+    /// editors, a close, the removed state and a conflict each refuse as they
+    /// refuse a whole-scene write; then a body that is no scene; then a take
+    /// that may only create the file is [`HttpReplaceOutcome::FileAtPath`],
+    /// naming the session's token: a session holds the path, so there is
+    /// nothing left to create, and this comes before any body is taken, one
+    /// equal to the scene included; then a judged file that is not the one
+    /// the session last wrote or read, its time and size those of the
+    /// session's token, or a claimed time other than that token, is
     /// [`HttpReplaceOutcome::Stale`], and so is any file where the session
     /// holds no token. A session that holds nothing its file lacks takes the
     /// body as a whole-scene write takes it. A dirty session merges the body
@@ -1555,12 +1557,12 @@ impl SceneSession {
     fn take_judged(
         &self,
         body: &str,
+        incoming: Result<Scene, SceneError>,
         judged: Option<&FileStat>,
         claimed: Option<i64>,
         create_only: bool,
         editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, SceneError> {
-        let incoming = Scene::parse(body);
         let mut st = self.lock_state();
         if editors.held() {
             return Ok(HttpReplaceOutcome::Frozen);

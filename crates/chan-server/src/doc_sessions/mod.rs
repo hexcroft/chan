@@ -406,6 +406,22 @@ pub(crate) fn in_generation(lease: Lease, generation: Option<u64>) -> Result<Lea
     }
 }
 
+/// `wait`, ended by `cutoff`, a hosted call's issue deadline, where there is
+/// one: [`Busy`] past it, `wait` dropped, so only a wait whose drop leaves
+/// nothing done is passed here. With none, `wait` runs to its end, as a
+/// route's waits do.
+async fn by_cutoff<T>(
+    cutoff: Option<tokio::time::Instant>,
+    wait: impl std::future::Future<Output = T>,
+) -> Result<T, Busy> {
+    match cutoff {
+        Some(cutoff) => tokio::time::timeout_at(cutoff, wait)
+            .await
+            .map_err(|_| Busy),
+        None => Ok(wait.await),
+    }
+}
+
 /// A classic writer needs the same session through its flush. It has no
 /// attachment and sends no detach event when it releases the session.
 pub(crate) struct DocWriter {
@@ -542,7 +558,9 @@ pub struct DocRegistry {
     gate: Arc<PathGate>,
     histories: lineage::index::Index,
     started: u64,
-    inventoried: tokio::sync::OnceCell<()>,
+    /// Set once the history index's inventory has run for this registry
+    /// ([`Self::ensure_inventory`]); shared with the task that runs it.
+    inventoried: Arc<tokio::sync::OnceCell<()>>,
     /// What the loads of recovery records recovered as a conflict or a
     /// draft, and the files they set aside, for the person to be told.
     /// Shared with each load's blocking job, which tells of its drafts and
@@ -638,6 +656,10 @@ struct PushHooks {
     /// Holds the next whole-text write whose step is ready, with the slot
     /// held, before its issue point reads its flag and its deadline.
     before_issue: Mutex<Option<RecordGate>>,
+    /// Called where the next whole-text write is about to take an equal
+    /// text, under the state lock and before its issue point reads its flag
+    /// and its deadline, so it runs to its end without waiting for anything.
+    before_equal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(test)]
@@ -686,6 +708,17 @@ impl PushHooks {
         if let Some(gate) = gate {
             let _ = gate.entered.send(());
             let _ = gate.release.await;
+        }
+    }
+
+    fn before_equal(&self) {
+        let hook = self
+            .before_equal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -3778,7 +3811,7 @@ pub(crate) struct RefusedView {
 /// stops it before then ([`DocSession::replace_document`]). A route's write
 /// is never cancelled, and of its waits only the record slot's and the
 /// slot's repair end by a deadline, the record deadline; its io lock, its
-/// looks at the file and its diff wait as long as they take
+/// merge's job, its looks at the file and its diff wait as long as they take
 /// ([`Issue::unbounded`]). A hosted call's carries its request's flag and
 /// the call's issue deadline, by which each of those waits ends too.
 #[derive(Clone, Copy)]
@@ -3788,9 +3821,12 @@ pub(crate) struct Issue<'a> {
     /// nothing stored, fanned or written.
     pub(crate) cancel: &'a AtomicBool,
     /// What every wait of the write before its issue point ends by (its io
-    /// lock, its looks at the file, its diff, the record slot and the slot's
-    /// repair), each answering [`HttpWriteError::Unrecorded`] with `issued`
-    /// false, and what the issue point reads again with the flag.
+    /// lock, its merge's job, its looks at the file, its diff, the record
+    /// slot and the slot's repair), each answering
+    /// [`HttpWriteError::Unrecorded`] with `issued` false, and what the issue
+    /// point reads again with the flag. A settlement of the session's own
+    /// standing intent, which a merge runs first, is begun only before it
+    /// and runs to its end ([`DocSession::merge_whole_text`]).
     pub(crate) deadline: Option<Instant>,
 }
 
@@ -5988,6 +6024,19 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
     }
 
+    /// Call `hook` where this session's next whole-text write is about to
+    /// take an equal text, under the state lock and before its issue point:
+    /// the caller can set the write's flag there. `hook` must not take the
+    /// session's state lock.
+    #[cfg(test)]
+    pub(crate) fn test_on_next_equal_acceptance(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .push_hooks
+            .before_equal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
+    }
+
     /// Call `hook` with this session's path where its next push or
     /// whole-text write lets go of the slot: once `SlotHeld`'s own drop has
     /// run and before the guard is released, whichever way it ends.
@@ -6682,10 +6731,13 @@ impl DocSession {
     /// slot.
     ///
     /// `issue` bounds what happens before the step is issued: each wait
-    /// before then (the io lock of a merge, a look at the file, the diff, the
-    /// record slot, the slot's repair) ends by its deadline as well as the
-    /// record deadline, and one that does not is
-    /// [`HttpWriteError::Unrecorded`] with nothing issued. Its flag and its
+    /// before then (the io lock of a merge and the merge's job, a look at the
+    /// file, the diff, the record slot, the slot's repair) ends by its
+    /// deadline as well as the record deadline, and one that does not is
+    /// [`HttpWriteError::Unrecorded`] with nothing issued. A settlement of
+    /// the session's standing intent, which a merge runs first, is begun
+    /// only before the deadline and then runs to its end
+    /// ([`Self::merge_whole_text`]). Its flag and its
     /// deadline are read again at the issue point, immediately before an
     /// equal text is taken at 3 (whose forced flush writes a head left dirty)
     /// and immediately before the step's job, 4: a set flag is
@@ -6742,7 +6794,7 @@ impl DocSession {
                 return Err(unissued("the io lock was not free by the issue deadline"));
             };
             let (answer, io) = self
-                .merge_whole_text(workspace, self_writes, new_text, editors, io)
+                .merge_whole_text(workspace, self_writes, new_text, editors, io, issue)
                 .await;
             match answer? {
                 WholeTextMerge::Refused {
@@ -6762,7 +6814,7 @@ impl DocSession {
                         return Ok(Self::refused(&st, stale_outcome(&st)));
                     }
                     merged = text;
-                    (merged.as_str(), Some(WriteProof::Merged(base)), Some(io))
+                    (merged.as_str(), Some(WriteProof::Merged(base)), io)
                 }
             }
         } else if looks_at_the_file(persisted) {
@@ -6889,6 +6941,8 @@ impl DocSession {
                 return Ok(Self::refused(&st, stale_outcome(&st)));
             }
             if !changed {
+                #[cfg(test)]
+                self.push_hooks.before_equal();
                 // The issue point of an equal text: its forced flush writes
                 // a head left dirty.
                 issue.point()?;
@@ -7279,7 +7333,15 @@ impl DocSession {
     /// the text to record and what it was merged from, or the refusal;
     /// nothing of the session changes here but what a settlement changes.
     ///
-    /// 1. A standing flush intent is settled first ([`settle_first`]).
+    /// 1. A standing flush intent is settled first ([`settle_first`]), unless
+    ///    `issue`'s deadline has passed, which is
+    ///    [`HttpWriteError::Unrecorded`] with nothing issued, nothing settled.
+    ///    A settlement begun is the session's own work, never this write's,
+    ///    and runs to its end, its waits for the record slot and its own
+    ///    steps not cut by the deadline: cut, it could leave its step taken
+    ///    and not settled. A write that waits behind one can so answer past
+    ///    its deadline by as long as that takes, nothing of it issued, since
+    ///    every wait after it ends by the deadline.
     /// 2. Under the state lock, the session's lifecycle refuses the write as
     ///    it refuses every whole-text write ([`Self::lifecycle_refusal`]). An
     ///    intent that still stands (its publication unknown, or published
@@ -7293,7 +7355,11 @@ impl DocSession {
     ///    a disk fold's are. Overlapping edits, no usable common base or a
     ///    merge past its budget refuse the write as stale, and its text is
     ///    never taken as the file's. A merged text over the write limit read
-    ///    with the base is too large.
+    ///    with the base is too large. The wait for the job ends by `issue`'s
+    ///    deadline ([`Self::off_lock_held_by`]): past it, unrecorded with
+    ///    nothing issued, the guard gone with the job, which lets the lock go
+    ///    once its merge is done and its text unread. The guard comes back
+    ///    in every other answer.
     async fn merge_whole_text(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -7301,12 +7367,18 @@ impl DocSession {
         incoming: &str,
         editors: &Freezes,
         mut io: IoGuard,
-    ) -> (Result<WholeTextMerge, HttpWriteError>, IoGuard) {
+        issue: Issue<'_>,
+    ) -> (Result<WholeTextMerge, HttpWriteError>, Option<IoGuard>) {
         let mut settled = Settle::Gone;
         if self.lock_state().intent_outstanding
             && !editors.held()
             && !self.closed.load(Ordering::SeqCst)
         {
+            if issue.missed() {
+                let missed =
+                    NotRecorded::new("the issue deadline passed before the settlement", None);
+                return (Err(self.unissued(missed)), Some(io));
+            }
             (settled, io) = settle_first(self, workspace, self_writes, io).await;
         }
         let (base, authority, baseline, limit) = {
@@ -7317,15 +7389,16 @@ impl DocSession {
                 None => None,
             };
             if let Some(outcome) = refused {
-                return (Ok(WholeTextMerge::refused(&st, outcome)), io);
+                return (Ok(WholeTextMerge::refused(&st, outcome)), Some(io));
             }
             let base = MergeBase::of(&st);
             if incoming == st.text {
                 let text = st.text.clone();
-                return (Ok(WholeTextMerge::Merged { text, base }), io);
+                return (Ok(WholeTextMerge::Merged { text, base }), Some(io));
             }
             if !file_proved(&st) {
-                return (Ok(WholeTextMerge::refused(&st, stale_outcome(&st))), io);
+                let refused = WholeTextMerge::refused(&st, stale_outcome(&st));
+                return (Ok(refused), Some(io));
             }
             (
                 base,
@@ -7335,23 +7408,28 @@ impl DocSession {
             )
         };
         let incoming = incoming.to_owned();
-        let (merged, io) = self
-            .off_lock_held(io, move || {
-                merge_text_snapshots(&baseline, &authority, &incoming, DiffBudget::OffLock)
-                    .map(normalize_lf)
-            })
-            .await;
+        let merge = move || {
+            merge_text_snapshots(&baseline, &authority, &incoming, DiffBudget::OffLock)
+                .map(normalize_lf)
+        };
+        let Some((merged, io)) = self.off_lock_held_by(io, issue, merge).await else {
+            let missed = NotRecorded::new("the merge did not end by the issue deadline", None);
+            return (Err(self.unissued(missed)), None);
+        };
         // A job that failed merged nothing, as a merge with no result.
         let Some(text) = merged.flatten() else {
             let st = self.lock_state();
-            return (Ok(WholeTextMerge::refused(&st, stale_outcome(&st))), io);
+            return (
+                Ok(WholeTextMerge::refused(&st, stale_outcome(&st))),
+                Some(io),
+            );
         };
         if text.len() as u64 > limit {
             let bytes = text.len() as u64;
             let too_large = ApplyError::DocTooLarge { bytes, limit };
-            return (Err(HttpWriteError::Apply(too_large)), io);
+            return (Err(HttpWriteError::Apply(too_large)), Some(io));
         }
-        (Ok(WholeTextMerge::Merged { text, base }), io)
+        (Ok(WholeTextMerge::Merged { text, base }), Some(io))
     }
 
     /// Take a replacing upload of this session's file: its `body`, staged
@@ -7475,7 +7553,14 @@ impl DocSession {
             return UploadEnd::Refused(UploadRefusal::Moved);
         }
         let (answer, io) = self
-            .merge_whole_text(workspace, self_writes, &incoming, editors, io)
+            .merge_whole_text(
+                workspace,
+                self_writes,
+                &incoming,
+                editors,
+                io,
+                Issue::unbounded(),
+            )
             .await;
         let (text, base) = match answer {
             Ok(WholeTextMerge::Merged { text, base }) => (Arc::<str>::from(text), base),
@@ -7488,6 +7573,11 @@ impl DocSession {
             Err(HttpWriteError::Unrecorded { .. } | HttpWriteError::Cancelled) => {
                 return UploadEnd::Refused(UploadRefusal::Unrecorded);
             }
+        };
+        // Only a merge past an issue deadline answers no guard, and an
+        // upload's merge has none.
+        let Some(io) = io else {
+            return UploadEnd::Failed;
         };
         // Off every lock but the io lock: the update that makes the text,
         // where it is not the head's, and the guarded intent, which hashes
@@ -7889,6 +7979,39 @@ impl DocSession {
         io: IoGuard,
         job: impl FnOnce() -> T + Send + 'static,
     ) -> (Option<T>, IoGuard) {
+        let (ran, cover) = self.spawn_off_lock(io, job);
+        match ran.await {
+            Ok((out, io)) => (Some(out), io),
+            Err(_) => (None, self.lock_io(cover).await),
+        }
+    }
+
+    /// [`Self::off_lock_held`] for a whole-text write, its wait for the job,
+    /// and for the lock again after a job that failed, ended by `issue`'s
+    /// deadline where it has one: past it, none. The job keeps the guard
+    /// until its work is done and lets it go with its value unread, so
+    /// nothing it computed is used and the lock is never let go under it.
+    async fn off_lock_held_by<T: Send + 'static>(
+        &self,
+        io: IoGuard,
+        issue: Issue<'_>,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<(Option<T>, IoGuard)> {
+        let (ran, cover) = self.spawn_off_lock(io, job);
+        match issue.wait(ran).await? {
+            Ok((out, io)) => Some((Some(out), io)),
+            Err(_) => issue.wait(self.lock_io(cover)).await.map(|io| (None, io)),
+        }
+    }
+
+    /// `job` on the blocking pool, owning the guard `io`, which it answers
+    /// back with its value, and a share of the lease `io` holds the lock
+    /// under, to take the lock again where the job does not return.
+    fn spawn_off_lock<T: Send + 'static>(
+        &self,
+        io: IoGuard,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> (tokio::task::JoinHandle<(T, IoGuard)>, Lease) {
         #[cfg(test)]
         let gate = self
             .off_lock_gate
@@ -7907,12 +8030,8 @@ impl DocSession {
                 gate.landed();
             }
             (out, io)
-        })
-        .await;
-        match ran {
-            Ok((out, io)) => (Some(out), io),
-            Err(_) => (None, self.lock_io(cover).await),
-        }
+        });
+        (ran, cover)
     }
 
     #[cfg(test)]
@@ -12193,6 +12312,83 @@ pub(crate) mod attach_loads {
     }
 }
 
+/// Steps a test runs inside the jobs on the blocking pool that a hosted
+/// call waits for before it issues anything, keyed by the workspace root and
+/// the path the job is for, and how many inventories of the history index
+/// each workspace's registry began.
+#[cfg(test)]
+pub(crate) mod job_holds {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    /// A point of a registry's job a test can run a step at.
+    pub(crate) struct Hold(Mutex<BTreeMap<Key, Step>>);
+
+    impl Hold {
+        const fn new() -> Self {
+            Self(Mutex::new(BTreeMap::new()))
+        }
+
+        /// Run `step` at this point of the next job for `rel` under `root`.
+        pub(crate) fn set(&self, root: &Path, rel: &str, step: impl FnOnce() + Send + 'static) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((root.to_path_buf(), rel.to_owned()), Box::new(step));
+        }
+
+        /// Run the step set for `rel` under `root`, if any, on this thread.
+        pub(crate) fn run(&self, root: &Path, rel: &str) {
+            let step = self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&(root.to_path_buf(), rel.to_owned()));
+            if let Some(step) = step {
+                step();
+            }
+        }
+    }
+
+    /// In the inventory's job, before it scans the store; its path is the
+    /// empty one.
+    pub(crate) static INVENTORY: Hold = Hold::new();
+    /// In the job of a lookup of a path's history
+    /// ([`super::DocRegistry::http_writer`], [`super::DocRegistry::disk_writer`]),
+    /// before it looks.
+    pub(crate) static HISTORY: Hold = Hold::new();
+    /// In a detached load's job ([`super::DocRegistry::http_writer`]), before
+    /// it reads its deadline.
+    pub(crate) static LOAD: Hold = Hold::new();
+    /// In the job of a disk-path write's look at the folders above its path,
+    /// before it looks.
+    pub(crate) static FOLDERS: Hold = Hold::new();
+
+    static INVENTORIES: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn note_inventory(root: &Path) {
+        *INVENTORIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(root.to_path_buf())
+            .or_default() += 1;
+    }
+
+    /// How many inventories a registry over the workspace at `root` began.
+    pub(crate) fn inventories(root: &Path) -> usize {
+        INVENTORIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(root)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 /// The notices of the files a load set aside.
 fn set_aside_notices(aside: &[recovery::UnusableRecord]) -> Vec<KeptNotice> {
     aside
@@ -12796,19 +12992,42 @@ impl DocRegistry {
         .await
     }
 
+    /// Run the history index's inventory for this registry, once, and wait
+    /// for it to end. The inventory runs in a task of its own, never in its
+    /// caller's future: a caller that stops waiting (a hosted call past its
+    /// deadline, [`Self::http_writer`]) leaves it running, and a later
+    /// caller waits for that same inventory rather than beginning another,
+    /// so one inventory runs per registry however many waits end early.
     pub(crate) async fn ensure_inventory(&self, workspace: &Arc<Workspace>) {
-        self.inventoried
-            .get_or_init(|| async {
-                let index = self.histories.clone();
-                let ws = Arc::clone(workspace);
-                if !matches!(
-                    tokio::task::spawn_blocking(move || index.inventory(&ws)).await,
-                    Ok(Ok(()))
-                ) {
+        if self.inventoried.initialized() {
+            return;
+        }
+        let (cell, index, ws) = (
+            Arc::clone(&self.inventoried),
+            self.histories.clone(),
+            Arc::clone(workspace),
+        );
+        let inventory = tokio::spawn(async move {
+            cell.get_or_init(|| async move {
+                let scanned = tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    {
+                        job_holds::note_inventory(ws.root());
+                        job_holds::INVENTORY.run(ws.root(), "");
+                    }
+                    index.inventory(&ws)
+                })
+                .await;
+                if !matches!(scanned, Ok(Ok(()))) {
                     tracing::warn!("document history inventory incomplete");
                 }
             })
             .await;
+        });
+        // A task that did not return (a stopping runtime cancelled it) leaves
+        // the cell unset for the next caller, and an index with no complete
+        // inventory answers every path as persisted.
+        let _ = inventory.await;
     }
 
     /// Admit `op` to `path` with the path's history pin, which a prefix
@@ -12863,6 +13082,8 @@ impl DocRegistry {
         let retiring = self.histories.retiring(path);
         let (ws, path) = (Arc::clone(workspace), path.to_owned());
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            job_holds::HISTORY.run(ws.root(), &path);
             if recovery::marked(&ws, &path) {
                 return Ok(HttpHistory::Stored);
             }
@@ -12898,11 +13119,17 @@ impl DocRegistry {
     /// final admission checks the sidecars under the path guard regardless.
     ///
     /// A hosted call passes its issue deadline as `cutoff` and the
-    /// `generation` it took its workspace in: each admission ends by the
-    /// cutoff and is let go where it is of another generation
-    /// ([`in_generation`]), and a detached load reads the cutoff before it
-    /// loads anything ([`Self::load_guarded`]), each answering
-    /// [`AttachError::Busy`]. A route passes neither.
+    /// `generation` it took its workspace in: the wait for the history
+    /// index's inventory, each admission and each look at the path's history
+    /// end by the cutoff, each admission is let go where it is of another
+    /// generation ([`in_generation`]), and a detached load reads the cutoff
+    /// before it loads anything ([`Self::load_guarded`]), each answering
+    /// [`AttachError::Busy`]. A wait the cutoff ends leaves nothing done: the
+    /// inventory goes on in its own task for the next caller
+    /// ([`Self::ensure_inventory`]), and a look's job only reads. Whether the
+    /// path's recovery is marked is read from memory ([`recovery::marked`]),
+    /// with nothing to wait for. A route passes neither, and waits as long as
+    /// each of those takes.
     pub(crate) async fn http_writer(
         &self,
         workspace: &Arc<Workspace>,
@@ -12914,7 +13141,9 @@ impl DocRegistry {
         if let Some(writer) = self.pin_writer(path) {
             return Ok(Some(writer));
         }
-        self.ensure_inventory(workspace).await;
+        by_cutoff(cutoff, self.ensure_inventory(workspace))
+            .await
+            .map_err(|Busy| AttachError::Busy)?;
         if cutoff.is_some_and(|cutoff| tokio::time::Instant::now() >= cutoff) {
             return Err(AttachError::Busy);
         }
@@ -12930,10 +13159,10 @@ impl DocRegistry {
             if let Some(writer) = self.pin_writer(path) {
                 return Ok(Some(writer));
             }
-            if !matches!(
-                self.http_history(workspace, path).await?,
-                HttpHistory::Stored
-            ) {
+            let history = by_cutoff(cutoff, self.http_history(workspace, path))
+                .await
+                .map_err(|Busy| AttachError::Busy)?;
+            if !matches!(history?, HttpHistory::Stored) {
                 return Ok(None);
             }
             if self.freezes.held() {
@@ -13009,9 +13238,23 @@ impl DocRegistry {
     /// [`Self::admit_pinned`] does: a publication is ordered with a create,
     /// a write or a take-back of a folder in that folder. A hosted write
     /// passes its issue deadline as `cutoff` and the `generation` it took its
-    /// workspace in: the admission ends by the cutoff, and is let go as busy
-    /// where it is of another generation ([`in_generation`]). A route passes
-    /// neither.
+    /// workspace in: the wait for the history index's inventory, the
+    /// admission and the look at the path's history end by the cutoff, as
+    /// busy, none of them leaving anything done ([`Self::http_writer`]), and
+    /// the admission is let go as busy where it is of another generation
+    /// ([`in_generation`]). A route passes neither.
+    ///
+    /// The eviction of a removed session or the retirement of a history
+    /// proved gone is not cut by the cutoff, nor by a hosted call's cancel
+    /// flag, which the write reads only later, at its handover and its issue
+    /// point: once begun it runs to its end in its own task, which owns the
+    /// admission. A hosted write can so answer past its deadline by as long
+    /// as that takes. One that ends after its caller stopped waiting has
+    /// evicted a session whose file is gone, or retired a history whose file
+    /// is gone, as the next write or attach of the path would: the path's
+    /// own settling, which writes nothing of the caller's body, since only
+    /// the publication after this admission does, and that publication reads
+    /// the caller's flag and deadline before anything is published.
     pub(crate) async fn disk_writer(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -13020,7 +13263,9 @@ impl DocRegistry {
         cutoff: Option<tokio::time::Instant>,
         generation: Option<u64>,
     ) -> Result<Option<DiskWriter>, Refused<ChanError>> {
-        self.ensure_inventory(workspace).await;
+        by_cutoff(cutoff, self.ensure_inventory(workspace))
+            .await
+            .map_err(|Busy| Refused::Busy)?;
         let plan = || Ok::<_, std::convert::Infallible>(vec![folder.to_owned(), path.to_owned()]);
         let pin = |_: &[String]| Ok(self.histories.try_pin(path));
         let (lease, pin) = match self.gate.admit_fenced(Op::Write, cutoff, plan, pin).await {
@@ -13036,11 +13281,10 @@ impl DocRegistry {
             None => None,
         };
         if retired.is_none() {
-            match self
-                .http_history(workspace, path)
+            let history = by_cutoff(cutoff, self.http_history(workspace, path))
                 .await
-                .map_err(Refused::Failed)?
-            {
+                .map_err(|Busy| Refused::Busy)?;
+            match history.map_err(Refused::Failed)? {
                 HttpHistory::Stored => return Ok(None),
                 HttpHistory::None => {
                     return Ok(Some(DiskWriter {
@@ -13252,6 +13496,8 @@ impl DocRegistry {
         let notices = Arc::clone(&self.notices);
         let index = self.histories.clone();
         let job = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            job_holds::LOAD.run(ws.root(), &at);
             if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 return (guard, Err(AttachError::Busy));
             }

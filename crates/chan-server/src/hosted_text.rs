@@ -10,8 +10,17 @@
 //! generation in one snapshot of the cell without waiting for it, and holds
 //! that workspace weak until it first uses it, so no reset's or import's
 //! drain waits for a call that is parked. Every admission of the call is
-//! checked against that generation, and every wait ends by
-//! [`HOSTED_ISSUE_WAIT`] from the call's start, answering busy.
+//! checked against that generation. A wait before the call issues anything
+//! ends by [`HOSTED_ISSUE_WAIT`] from the call's start, answering busy with
+//! nothing issued, wherever ending it leaves nothing done; the few a cut
+//! could leave half done run on and are named where they wait (a settlement
+//! of a document session's standing intent, and on the disk path the job
+//! that opens the stage, the body's feed, the commit job's looks before its
+//! issue point, and the eviction or retirement before its publication), and
+//! each issue point reads the deadline again, so nothing issues past it. A
+//! disk-path write that published nothing takes back the folders it made
+//! under admissions of their own, bounded by their own waits and of no
+//! generation, after its answer is decided.
 //!
 //! A read serves what holds the path: a live document's text, with its base
 //! and no time; a live drawing's scene view, with neither; and a cold file's
@@ -38,7 +47,7 @@
 //! and merged into edits it holds unwritten, with no lineage either.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -58,14 +67,20 @@ use crate::routes::{
     DiskWriteError, FolderLookFailed, HostedIssue, SessionWrite, WriteLease,
     SESSION_WRITE_DISPATCHES,
 };
-use crate::scene_sessions::scene::SceneError;
+use crate::scene_sessions::scene::{Scene, SceneError};
 use crate::scene_sessions::{flush_session_under as flush_scene_session_under, SceneSession};
 use crate::self_writes::{AuthorClaims, WritePreconditions};
 use crate::state::{AppState, StateAccessError};
 
 /// How long a hosted call may wait before it issues anything, counted from
-/// its start: each of its waits (the gate's admission, a cold read's turn on
-/// the blocking pool) ends by then, and the call answers busy.
+/// its start. Each of its waits that can end without leaving anything done
+/// ends by then and the call answers busy: the cell, each admission, the
+/// inventory of the history index, the look at a path's history, a detached
+/// load, a merge's io lock and its job, the looks at a file, the diff, the
+/// record slot, the disk path's lane and its look at the folders, a scene
+/// job before its issue point and a cold read's job. The few that cannot
+/// run on, as the module's doc names them, and the issue point after them
+/// reads this deadline again.
 pub(crate) const HOSTED_ISSUE_WAIT: Duration = Duration::from_secs(2);
 
 /// What a cold read of a file whose recovery is not settled answers, in
@@ -165,7 +180,8 @@ struct Call {
     generation: u64,
     /// Whether the key may name a base ([`portable`]).
     portable: bool,
-    /// What every wait of the call ends by.
+    /// What the call's waits before it issues anything end by, where ending
+    /// them leaves nothing done ([`HOSTED_ISSUE_WAIT`]).
     deadline: Instant,
 }
 
@@ -371,6 +387,12 @@ impl Call {
     /// the blocking pool ([`DrawingJob::run`]) and its forced flush writes
     /// the file ([`flush_scene_session_under`]), so no other write through
     /// the gate comes between the look at the file, the take and the flush.
+    /// The wait for the job before its issue point (its turn on the pool and
+    /// its look at the file) ends by the call's deadline too: past it the
+    /// call takes the write's issue from the job ([`IssueTurn`]) and answers
+    /// busy, as a job that met the deadline at its issue point answers, and
+    /// the job takes nothing once it gets there. A job that took the issue
+    /// first is waited for to its end, its take answered.
     /// Another program's write of the file in between is not excluded: the
     /// flush writes only over the file of the session's token and meets any
     /// other as a change on disk.
@@ -425,6 +447,7 @@ impl Call {
         holds::SCENE_JOB
             .run_on_pool(&self.state.workspace_root, &self.key)
             .await;
+        let turn = Arc::new(IssueTurn::new());
         let job = DrawingJob {
             state: Arc::clone(&self.state),
             workspace: Arc::clone(workspace),
@@ -434,9 +457,16 @@ impl Call {
             create_only,
             cancel: Arc::clone(cancel),
             deadline: self.deadline,
+            turn: Arc::clone(&turn),
             cover: lease.share(),
         };
-        let taken = crate::routes::run_blocking("mcp drawing write", move || job.run()).await;
+        let taken = crate::routes::run_blocking("mcp drawing write", move || job.run());
+        tokio::pin!(taken);
+        let taken = match tokio::time::timeout_at(self.deadline, &mut taken).await {
+            Ok(taken) => taken,
+            Err(_) if turn.give_up() => Ok(DrawingTake::Late),
+            Err(_) => taken.await,
+        };
         let outcome = match taken {
             Ok(DrawingTake::Taken(Ok(outcome))) => outcome,
             Ok(DrawingTake::Taken(Err(error @ SceneError::Invalid(_)))) => {
@@ -564,9 +594,9 @@ impl Call {
     /// nothing at the name, a failed look or stage is the workspace's error
     /// as chan-llm converts it; a job of the write that did not return is
     /// its words. The lane's refusals, a freeze and a deadline missed are
-    /// busy; a cancel flag read before the issue point is cancelled. Its
-    /// refusal is boxed, since a [`HostedTextError`] is large to return by
-    /// value.
+    /// busy; a cancel flag read before the issue point, or at it, is
+    /// cancelled. Its refusal is boxed, since a [`HostedTextError`] is large
+    /// to return by value.
     fn disk_answer(
         &self,
         written: Result<DiskWrite, DiskWriteError>,
@@ -860,6 +890,9 @@ struct DrawingJob {
     create_only: bool,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
+    /// The write's issue, which the job takes at its issue point unless its
+    /// call gave it up past the deadline first.
+    turn: Arc<IssueTurn>,
     /// The share of the admission the look at the file and the take run
     /// under.
     cover: path_gate::Lease,
@@ -871,21 +904,28 @@ enum DrawingTake {
     Look(ChanError),
     /// The call's flag was set at the issue point: nothing taken.
     Cancelled,
-    /// The call's deadline had passed at the issue point: nothing taken.
+    /// The call's deadline had passed at the issue point, or the call gave
+    /// the issue up past it first: nothing taken.
     Late,
     /// The session's answer to the body.
     Taken(Result<HttpReplaceOutcome, SceneError>),
 }
 
 impl DrawingJob {
-    /// Look at the path, then, at the write's issue point, read the call's
-    /// flag and then its deadline immediately before the session takes the
-    /// body judged against what the look found and the write's claims
-    /// ([`SceneSession::apply_hosted`]): a set flag is cancelled whatever
-    /// the time, and a deadline passed is late, nothing taken either way.
-    /// Past that point the take runs whatever the call does.
+    /// Parse the body and look at the path, then, at the write's issue
+    /// point, read the call's flag, then its deadline, then take the write's
+    /// issue ([`IssueTurn::issue`]), immediately before the session takes
+    /// the parsed body judged against what the look found and the write's
+    /// claims ([`SceneSession::apply_hosted`]): a set flag is cancelled
+    /// whatever the time, and a deadline passed or an issue the call gave
+    /// up first is late, nothing taken either way. The parse comes first so
+    /// that the take past the issue point is as short as it can be. Past
+    /// that point the take runs whatever the call does.
     fn run(self) -> DrawingTake {
         let _cover = self.cover;
+        let incoming = Scene::parse(&self.body);
+        #[cfg(test)]
+        holds::SCENE_LOOK.run(&self.state.workspace_root, &self.session.path);
         let looked = match self.workspace.classify_workspace_path(&self.session.path) {
             Ok(WorkspacePath::Regular(stat)) => Some(stat),
             Ok(_) => None,
@@ -894,18 +934,53 @@ impl DrawingJob {
         if self.cancel.load(Ordering::SeqCst) {
             return DrawingTake::Cancelled;
         }
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.deadline || !self.turn.issue() {
             return DrawingTake::Late;
         }
         let editors = self.state.scene_sessions.freezes();
         let taken = self.session.apply_hosted(
             &self.body,
+            incoming,
             self.mtime_ns,
             self.create_only,
             looked.as_ref(),
             editors,
         );
         DrawingTake::Taken(taken)
+    }
+}
+
+/// Which of a write's job and its call has the write's issue: the job at its
+/// issue point, or the call once its deadline passed with the job not yet
+/// there. Whichever takes it first has it, so a call that gave it up answers
+/// busy for a job that will take nothing, and one that could not give it up
+/// waits for the job's take to end.
+struct IssueTurn(AtomicU8);
+
+impl IssueTurn {
+    const OPEN: u8 = 0;
+    const ISSUED: u8 = 1;
+    const GIVEN_UP: u8 = 2;
+
+    fn new() -> Self {
+        Self(AtomicU8::new(Self::OPEN))
+    }
+
+    /// The job's take at its issue point: false where the call gave the
+    /// issue up first.
+    fn issue(&self) -> bool {
+        self.take(Self::ISSUED)
+    }
+
+    /// The call's take past its deadline: false where the job issued first.
+    fn give_up(&self) -> bool {
+        self.take(Self::GIVEN_UP)
+    }
+
+    fn take(&self, to: u8) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 }
 
@@ -1059,6 +1134,9 @@ mod holds {
     /// the session is still the one at the path, before its scene job is
     /// handed to the blocking pool.
     pub(super) static SCENE_JOB: Hold = Hold::new();
+    /// In a write's scene job on the blocking pool, before its look at the
+    /// path.
+    pub(super) static SCENE_LOOK: Hold = Hold::new();
     /// In a cold read's job, before it reads the call's deadline.
     pub(super) static COLD_JOB: Hold = Hold::new();
     /// In a cold read's job, once `read_cold_text` admitted the file and
@@ -4022,6 +4100,603 @@ mod tests {
                  waiting when dropped, the path's holders and waiters once let go, the file)"
             );
         }
+    }
+
+    /// How long past its deadline a hosted call held past it may take to
+    /// answer. A wait the deadline does not end answers only once the test
+    /// lets its hold go, after this.
+    const PAST_DEADLINE: Duration = Duration::from_secs(1);
+
+    /// An arm of the waits a hosted call binds and bounds: its label and
+    /// what it came to, beside its label and what it owes, each as `{:?}`
+    /// prints it.
+    type Arm = ((&'static str, String), (&'static str, String));
+
+    fn arm<T: std::fmt::Debug>(label: &'static str, seen: T, owed: T) -> Arm {
+        ((label, format!("{seen:?}")), (label, format!("{owed:?}")))
+    }
+
+    /// A call's busy answer, as `{:?}` prints it.
+    fn busy() -> String {
+        format!("{:?}", Err::<(), _>(HostedTextError::Busy))
+    }
+
+    /// What a call run as a task of its own answered, as `{:?}` prints it,
+    /// or that its task did not return.
+    fn ended<T: std::fmt::Debug>(ended: Result<T, tokio::task::JoinError>) -> String {
+        match ended {
+            Ok(answered) => format!("{answered:?}"),
+            Err(error) => format!("the call's task did not return: {error}"),
+        }
+    }
+
+    /// What the call `calling`, started at `start`, answered by its deadline
+    /// and [`PAST_DEADLINE`] past it, as `{:?}` prints it, or none where it
+    /// had not answered by then, with the call still waiting. How long after
+    /// its start its wait ended is printed, for a run that reads it.
+    async fn by_deadline<T: std::fmt::Debug>(
+        label: &str,
+        start: tokio::time::Instant,
+        mut calling: JoinHandle<Result<T, HostedTextError>>,
+    ) -> (
+        Option<String>,
+        Option<JoinHandle<Result<T, HostedTextError>>>,
+    ) {
+        let by = start + HOSTED_ISSUE_WAIT + PAST_DEADLINE;
+        let answered = tokio::time::timeout_at(by, &mut calling).await.ok();
+        eprintln!(
+            "held past its deadline, {label}: the call's wait ended {:?} after its start",
+            start.elapsed()
+        );
+        match answered {
+            Some(answered) => (Some(ended(answered)), None),
+            None => (None, Some(calling)),
+        }
+    }
+
+    /// Whether a call [`by_deadline`] left waiting ended within the test's
+    /// bound, or had ended already.
+    async fn to_its_end<T>(calling: Option<JoinHandle<T>>) -> bool {
+        match calling {
+            Some(calling) => tokio::time::timeout(BOUND, calling).await.is_ok(),
+            None => true,
+        }
+    }
+
+    /// A hosted read of `rel` from its start, run as a task of its own.
+    fn spawn_read(fx: &Arc<Fixture>, rel: &str) -> JoinHandle<Result<HostedPage, HostedTextError>> {
+        let (fx, rel) = (Arc::clone(fx), rel.to_owned());
+        tokio::spawn(async move { fx.read(&rel, 0).await })
+    }
+
+    /// A read and a write parked after their snapshot of the cell, before
+    /// they first use its workspace, while a reset (or an import) of the
+    /// workspace runs to its end, its drain of the old workspace included:
+    /// a parked call holds the workspace weak, so the swap is not held up
+    /// by it. Let go, each is busy, and neither file is changed.
+    async fn calls_parked_through_a_swap(import: bool) -> Arm {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let label = if import { "an import" } else { "a reset" };
+        let cfg = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        std::fs::write(root.path().join("r.md"), "read\n").unwrap();
+        std::fs::write(root.path().join("w.md"), "write\n").unwrap();
+        let state = Arc::new(crate::state::test_support::workspace_app_state(
+            library,
+            root.path().to_path_buf(),
+            workspace,
+        ));
+        let adapter = Arc::new(HostedAdapter::new(Arc::downgrade(&state)));
+        let archive_dir = TempDir::new().unwrap();
+        let archive = import.then(|| {
+            let path = archive_dir.path().join("metadata.tar.zst");
+            let options = chan_workspace::MetadataExportOptions {
+                chan_version: "test".into(),
+            };
+            state
+                .library
+                .export_metadata_archive(&state.workspace_root, &path, options)
+                .unwrap();
+            std::fs::read(path).unwrap()
+        });
+        let (read_step, read_at, read_release) = held_step();
+        let (write_step, write_at, write_release) = held_step();
+        holds::SNAPSHOT.set(&state.workspace_root, "r.md", read_step);
+        holds::SNAPSHOT.set(&state.workspace_root, "w.md", write_step);
+        let reading = tokio::spawn({
+            let adapter = Arc::clone(&adapter);
+            let cancel = Arc::new(AtomicBool::new(false));
+            async move { adapter.read("r.md".to_owned(), 0, None, cancel).await }
+        });
+        let writing = tokio::spawn({
+            let adapter = Arc::clone(&adapter);
+            let cancel = Arc::new(AtomicBool::new(false));
+            async move {
+                let (rel, body) = ("w.md".to_owned(), "new\n".to_owned());
+                adapter.write(rel, body, None, None, cancel).await
+            }
+        });
+        let parked = tokio::time::timeout(BOUND, async {
+            read_at.await.is_ok() && write_at.await.is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        let request = match &archive {
+            Some(archive) => {
+                let mut body = b"--import\r\nContent-Disposition: form-data; name=\"rescan\"\r\n\r\nfalse\r\n--import\r\nContent-Disposition: form-data; name=\"file\"; filename=\"metadata.tar.zst\"\r\n\r\n".to_vec();
+                body.extend_from_slice(archive);
+                body.extend_from_slice(b"\r\n--import--\r\n");
+                Request::post("/import")
+                    .header("content-type", "multipart/form-data; boundary=import")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+            None => Request::post("/reset")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"mode":"workspace"}"#))
+                .unwrap(),
+        };
+        let app = axum::Router::new()
+            .route(
+                "/reset",
+                axum::routing::post(crate::routes::api_storage_reset),
+            )
+            .route(
+                "/import",
+                axum::routing::post(crate::routes::api_metadata_import),
+            )
+            .with_state(Arc::clone(&state));
+        // Within the held calls' own bound, so a swap held up by them is
+        // seen as one that did not end, never as one let go by their end.
+        let swapped =
+            tokio::time::timeout(BOUND / 2, crate::path_gate::top_level(app.oneshot(request)))
+                .await;
+        let status = swapped.ok().map(|answer| answer.unwrap().status());
+        let _ = read_release.send(());
+        let _ = write_release.send(());
+        let read = tokio::time::timeout(BOUND, reading).await.ok().map(ended);
+        let written = tokio::time::timeout(BOUND, writing).await.ok().map(ended);
+        let files = (
+            std::fs::read_to_string(root.path().join("r.md")).unwrap(),
+            std::fs::read_to_string(root.path().join("w.md")).unwrap(),
+        );
+        arm(
+            label,
+            (parked, status, read, written, files),
+            (
+                true,
+                Some(StatusCode::OK),
+                Some(busy()),
+                Some(busy()),
+                ("read\n".to_owned(), "write\n".to_owned()),
+            ),
+        )
+    }
+
+    /// A read and a write whose gate generation advanced after their
+    /// snapshot of the cell, the workspace still alive, are each busy at
+    /// their first admission: the read reads nothing and the write writes
+    /// nothing.
+    async fn calls_of_an_advanced_generation_are_busy() -> Arm {
+        let fx = fixture();
+        fx.put("g.md", "one\n");
+        let advance = || {
+            let gate = Arc::clone(&fx.state.gate);
+            move || gate.test_advance_generation()
+        };
+        holds::SNAPSHOT.set(fx.root.path(), "g.md", advance());
+        let read = fx.read("g.md", 0).await;
+        holds::SNAPSHOT.set(fx.root.path(), "g.md", advance());
+        let written = fx.write("g.md", "two\n", None, None).await;
+        arm(
+            "an advanced generation",
+            (
+                format!("{read:?}"),
+                fx.cold_reads("g.md"),
+                answer(&written),
+                fx.text("g.md"),
+            ),
+            (busy(), 0, busy(), "one\n".to_owned()),
+        )
+    }
+
+    /// A write from a task that runs no operation of the path gate lands:
+    /// the call is an operation of its own.
+    async fn a_write_from_an_unscoped_task_lands() -> Arm {
+        let fx = Arc::new(fixture());
+        fx.put("n.md", "one\n");
+        let written = tokio::spawn({
+            let fx = Arc::clone(&fx);
+            async move { fx.write("n.md", "two\n", None, None).await }
+        })
+        .await;
+        let landed = match written {
+            Ok(Ok(_)) => Ok("landed"),
+            written => Err(ended(written)),
+        };
+        arm(
+            "an unscoped task",
+            (landed, fx.text("n.md")),
+            (Ok("landed"), "two\n".to_owned()),
+        )
+    }
+
+    /// A write of a dirty head's own text, its flag set where its session
+    /// is about to take the equal text, is cancelled: the forced flush that
+    /// would write the head does not run, the file and the dirty head are as
+    /// they were, and no page hears anything.
+    async fn an_equal_body_cancelled_at_its_acceptance() -> Arm {
+        let fx = Arc::new(fixture());
+        fx.put("q.md", "one\n");
+        let mut page = Page::attach(&fx, "q.md", None).await;
+        page.push(&fx, 0, 3, 4, "!").await;
+        page.frames();
+        let session = Arc::clone(page.handle.session());
+        let before = (
+            kept(&fx, &session, "q.md"),
+            session.http_read_view().content,
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        session.test_on_next_equal_acceptance({
+            let cancel = Arc::clone(&cancel);
+            move || cancel.store(true, Ordering::SeqCst)
+        });
+        let written = fx
+            .adapter
+            .write("q.md".to_owned(), "one!\n".to_owned(), None, None, cancel)
+            .await;
+        let after = (
+            kept(&fx, &session, "q.md"),
+            session.http_read_view().content,
+        );
+        arm(
+            "an equal body",
+            (
+                answer(&written),
+                after == before,
+                mcp_updates(&page.frames()),
+            ),
+            (answer(&Err(HostedTextError::Cancelled)), true, 0),
+        )
+    }
+
+    /// The first inventory of a registry's history index held past a
+    /// write's deadline: the write is busy by then, nothing written. A wait
+    /// for the inventory that begins once that write ended, the inventory
+    /// still held, joins it and ends with it, so the registry begins one
+    /// inventory in all; and a write after it lands.
+    async fn an_inventory_held_past_the_deadline() -> Arm {
+        use crate::doc_sessions::job_holds;
+        let fx = Arc::new(fixture());
+        fx.put("v.md", "one\n");
+        let root = fx.workspace.root().to_path_buf();
+        let (step, mut reached, release) = held_step();
+        job_holds::INVENTORY.set(&root, "", step);
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(&fx, "v.md", "two\n", None);
+        let (answered, writing) = by_deadline("an inventory", start, writing).await;
+        let parked = reached.try_recv().is_ok();
+        let joining = tokio::spawn({
+            let fx = Arc::clone(&fx);
+            async move { fx.state.doc_sessions.ensure_inventory(&fx.workspace).await }
+        });
+        let _ = release.send(());
+        let ended = to_its_end(writing).await;
+        let joined = tokio::time::timeout(BOUND, joining).await.is_ok();
+        let file = fx.text("v.md");
+        let later = fx.write("v.md", "three\n", None, None).await.is_ok();
+        arm(
+            "an inventory",
+            (
+                parked,
+                answered,
+                ended,
+                joined,
+                job_holds::inventories(&root),
+                file,
+                later,
+            ),
+            (true, Some(busy()), true, true, 1, "one\n".to_owned(), true),
+        )
+    }
+
+    /// The look at a path's history held past a write's deadline: over a
+    /// stored history, the lookup's, before any load; over a cold file with
+    /// none, the disk path's, under its publication's admission. Busy by
+    /// the deadline; once the look is let go and the write ended, nothing
+    /// is loaded or written, and no write temporary is left.
+    async fn a_history_look_held_past_the_deadline(disk: bool) -> Arm {
+        use crate::doc_sessions::{attach_loads, job_holds};
+        let fx = Arc::new(fixture());
+        let (label, rel) = if disk {
+            ("a disk path's history look", "c.md")
+        } else {
+            ("a lookup's history look", "h.md")
+        };
+        fx.put(rel, "same\n");
+        if !disk {
+            let stat = fx.workspace.stat(rel).unwrap();
+            seed_cold_checkpoint(&fx.workspace, rel, b"same\n", stat.mtime_ns, 7);
+        }
+        let root = fx.workspace.root().to_path_buf();
+        let (step, mut reached, release) = held_step();
+        job_holds::HISTORY.set(&root, rel, step);
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(&fx, rel, "changed\n", None);
+        let (answered, writing) = by_deadline(label, start, writing).await;
+        let parked = reached.try_recv().is_ok();
+        let _ = release.send(());
+        to_its_end(writing).await;
+        let users = let_go(&fx, rel).await;
+        arm(
+            label,
+            (
+                parked,
+                answered,
+                users,
+                attach_loads::begun(&root, rel),
+                fx.state.doc_sessions.get(rel).is_none(),
+                fx.text(rel),
+                temporaries(fx.root.path()),
+            ),
+            (true, Some(busy()), 0, 0, true, "same\n".to_owned(), vec![]),
+        )
+    }
+
+    /// A dormant file's detached load held in its job before the job reads
+    /// the write's deadline, past it: busy by the deadline; let go, the job
+    /// loads nothing, no session is at the path, and the file is as it was.
+    async fn a_detached_load_held_past_the_deadline() -> Arm {
+        use crate::doc_sessions::{attach_loads, job_holds};
+        let fx = Arc::new(fixture());
+        fx.put("l.md", "same\n");
+        let stat = fx.workspace.stat("l.md").unwrap();
+        seed_cold_checkpoint(&fx.workspace, "l.md", b"same\n", stat.mtime_ns, 7);
+        let root = fx.workspace.root().to_path_buf();
+        let (step, mut reached, release) = held_step();
+        job_holds::LOAD.set(&root, "l.md", step);
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(&fx, "l.md", "changed\n", None);
+        let (answered, writing) = by_deadline("a detached load", start, writing).await;
+        let parked = reached.try_recv().is_ok();
+        let _ = release.send(());
+        to_its_end(writing).await;
+        let users = let_go(&fx, "l.md").await;
+        arm(
+            "a detached load",
+            (
+                parked,
+                answered,
+                users,
+                attach_loads::begun(&root, "l.md"),
+                fx.state.doc_sessions.get("l.md").is_none(),
+                fx.text("l.md"),
+            ),
+            (true, Some(busy()), 0, 0, true, "same\n".to_owned()),
+        )
+    }
+
+    /// A session with a stored history, its head dirty with a page's push,
+    /// and a write that names nothing, which the session merges under its
+    /// io lock: with that lock held by the test past the write's deadline
+    /// (`io lock`), or with the merge's job held in its work past it
+    /// (`merge`), busy by the deadline. Let go, nothing is applied, recorded
+    /// or flushed, and the page hears nothing.
+    async fn a_merge_held_past_the_deadline(at_the_lock: bool) -> Arm {
+        use crate::doc_sessions::StoreGate;
+        let label = if at_the_lock {
+            "a merge's io lock"
+        } else {
+            "a merge's job"
+        };
+        let fx = Arc::new(fixture());
+        fx.put("m.md", "one\n");
+        let mut page = Page::attach(&fx, "m.md", None).await;
+        page.push(&fx, 0, 3, 4, "!").await;
+        page.frames();
+        let session = Arc::clone(page.handle.session());
+        let before = kept(&fx, &session, "m.md");
+        let (entered, at_job) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (landed, _landed) = std::sync::mpsc::channel();
+        let io = if at_the_lock {
+            Some(session.test_io_lock().lock().await)
+        } else {
+            session.test_hold_in_next_off_lock_job(StoreGate {
+                entered,
+                release: released,
+                landed,
+            });
+            None
+        };
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(&fx, "m.md", "one!\ntwo\n", None);
+        let (answered, writing) = by_deadline(label, start, writing).await;
+        let parked = io.is_some() || at_job.try_recv().is_ok();
+        drop(io);
+        let _ = release.send(());
+        to_its_end(writing).await;
+        let users = let_go(&fx, "m.md").await;
+        arm(
+            label,
+            (
+                parked,
+                answered,
+                users,
+                kept(&fx, &session, "m.md") == before,
+                mcp_updates(&page.frames()),
+            ),
+            (true, Some(busy()), 0, true, 0),
+        )
+    }
+
+    /// A write over a live drawing whose scene job is held before its look
+    /// at the file past the write's deadline: busy by the deadline, as a
+    /// job that met the deadline at its issue point answers. Let go, the
+    /// job takes nothing: the scene, its version, the file and the canvas's
+    /// frames are as they were.
+    async fn a_scene_look_held_past_the_deadline() -> Arm {
+        let fx = Arc::new(fixture());
+        let rel = "s.excalidraw";
+        fx.put(rel, &drawing(&["x"]));
+        let (scene, mut frames) = canvas(&fx, rel).await;
+        let session = Arc::clone(scene.session());
+        let before = scene_kept(&fx, &session, rel);
+        let (step, mut reached, release) = held_step();
+        holds::SCENE_LOOK.set(fx.root.path(), rel, step);
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(&fx, rel, &drawing(&["x", "y"]), None);
+        let (answered, writing) = by_deadline("a scene job", start, writing).await;
+        let parked = reached.try_recv().is_ok();
+        let _ = release.send(());
+        to_its_end(writing).await;
+        let users = let_go(&fx, rel).await;
+        arm(
+            "a scene job",
+            (
+                parked,
+                answered,
+                users,
+                scene_kept(&fx, &session, rel) == before,
+                heard(&mut frames),
+            ),
+            (true, Some(busy()), 0, true, vec![]),
+        )
+    }
+
+    /// A cold write's look at the folders above its path held past its
+    /// deadline: busy by the deadline; let go, the file is as it was and no
+    /// write temporary is left.
+    async fn a_folder_look_held_past_the_deadline() -> Arm {
+        use crate::doc_sessions::job_holds;
+        let fx = Arc::new(fixture());
+        fx.put("f.md", "cold\n");
+        let (step, mut reached, release) = held_step();
+        job_holds::FOLDERS.set(fx.workspace.root(), "f.md", step);
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(&fx, "f.md", "new\n", None);
+        let (answered, writing) = by_deadline("a folder look", start, writing).await;
+        let parked = reached.try_recv().is_ok();
+        let _ = release.send(());
+        to_its_end(writing).await;
+        let users = let_go(&fx, "f.md").await;
+        arm(
+            "a folder look",
+            (
+                parked,
+                answered,
+                users,
+                fx.text("f.md"),
+                temporaries(fx.root.path()),
+            ),
+            (true, Some(busy()), 0, "cold\n".to_owned(), vec![]),
+        )
+    }
+
+    /// A cold read whose job is held before it reads the call's deadline,
+    /// past it: busy by the deadline; let go, the job reads nothing.
+    async fn a_cold_read_held_past_the_deadline() -> Arm {
+        let fx = Arc::new(fixture());
+        fx.put("r.md", "cold\n");
+        let (step, mut reached, release) = held_step();
+        holds::COLD_JOB.set(fx.root.path(), "r.md", step);
+        let start = tokio::time::Instant::now();
+        let reading = spawn_read(&fx, "r.md");
+        let (answered, reading) = by_deadline("a cold read", start, reading).await;
+        let parked = reached.try_recv().is_ok();
+        let _ = release.send(());
+        to_its_end(reading).await;
+        let users = let_go(&fx, "r.md").await;
+        arm(
+            "a cold read",
+            (parked, answered, users, fx.cold_reads("r.md")),
+            (true, Some(busy()), 0, 0),
+        )
+    }
+
+    /// A cold write's commit job held before its issue point reads the
+    /// call's flag and deadline until the deadline has passed, as a job the
+    /// pool starts late: busy, nothing written and no write temporary left.
+    #[cfg(unix)]
+    async fn a_commit_job_past_the_deadline() -> Option<Arm> {
+        let fx = Arc::new(fixture());
+        fx.put("j.md", "cold\n");
+        let (step, reached, release) = held_step();
+        crate::routes::issue_point_hold::set_before(fx.workspace.root(), "j.md", step);
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(&fx, "j.md", "new\n", None);
+        let parked = tokio::time::timeout(BOUND, reached)
+            .await
+            .is_ok_and(|reached| reached.is_ok());
+        tokio::time::sleep_until(start + HOSTED_ISSUE_WAIT).await;
+        let _ = release.send(());
+        let written = tokio::time::timeout(BOUND, writing).await.ok().map(ended);
+        let users = let_go(&fx, "j.md").await;
+        Some(arm(
+            "a commit job",
+            (
+                parked,
+                written,
+                users,
+                fx.text("j.md"),
+                temporaries(fx.root.path()),
+            ),
+            (true, Some(busy()), 0, "cold\n".to_owned(), vec![]),
+        ))
+    }
+
+    /// No commit job hold off Unix.
+    #[cfg(not(unix))]
+    async fn a_commit_job_past_the_deadline() -> Option<Arm> {
+        None
+    }
+
+    /// A hosted call holds its workspace weak and binds its admissions to the
+    /// gate generation of its snapshot: a read and a write parked between
+    /// that snapshot and their first use of the workspace are busy, nothing
+    /// changed, once a reset or an import ran to its end meanwhile, its
+    /// drain included, and once the generation advanced over the same
+    /// workspace. A write from a task outside any operation of the path gate
+    /// lands, and one of a dirty head's own text whose flag is set where the
+    /// session takes it is cancelled. Every wait of a call before it issues
+    /// anything ends by its deadline: the first inventory of the history
+    /// index, the look at a path's history, a detached load, a merge's io
+    /// lock and its job, a drawing's scene job, a disk-path write's look at
+    /// its folders and a cold read's job, each held past it, are busy by the
+    /// deadline, and once let go issue nothing; a disk-path commit job that
+    /// meets the deadline at its issue point is busy too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_calls_bind_one_generation_and_bound_their_waits() {
+        let arms = vec![
+            calls_parked_through_a_swap(false).await,
+            calls_parked_through_a_swap(true).await,
+            calls_of_an_advanced_generation_are_busy().await,
+            a_write_from_an_unscoped_task_lands().await,
+            an_equal_body_cancelled_at_its_acceptance().await,
+            an_inventory_held_past_the_deadline().await,
+            a_history_look_held_past_the_deadline(false).await,
+            a_history_look_held_past_the_deadline(true).await,
+            a_detached_load_held_past_the_deadline().await,
+            a_merge_held_past_the_deadline(true).await,
+            a_merge_held_past_the_deadline(false).await,
+            a_scene_look_held_past_the_deadline().await,
+            a_folder_look_held_past_the_deadline().await,
+            a_cold_read_held_past_the_deadline().await,
+        ];
+        let late = a_commit_job_past_the_deadline().await;
+        let (seen, owed): (Vec<_>, Vec<_>) = arms.into_iter().chain(late).unzip();
+        assert_eq!(
+            seen, owed,
+            "each arm: (a swap) parked, the swap's status, the read's and the write's answers, \
+             the files; (held past the deadline) parked, the answer by the deadline and its \
+             slack, the path's holders and waiters once let go, what it reads or writes as it \
+             was"
+        );
     }
 
     /// One refused arm of a drawing's write: what it answered, whether the

@@ -2985,13 +2985,16 @@ impl IntoResponse for LaneRefusal {
 }
 
 /// A hosted MCP write sent to the disk path ([`write_hosted_text`]): the
-/// call's issue deadline, by which the wait for the lane's slot and each
-/// admission of the write end, and which its issue point reads again; the
-/// gate generation the call took its workspace in, which each of those
-/// admissions must be of ([`crate::doc_sessions::in_generation`]); the
-/// call's cancel flag, read where a classic write takes its last look at its
-/// request, before the commit's handover, and at the issue point; and the
-/// body, which the written file is read against once it is published.
+/// call's issue deadline, by which the waits before its issue point that
+/// leave nothing done when cut end (the lane's slot, the look at the
+/// folders, each admission of the write and the looks under the
+/// publication's, as [`write_text_to_disk`] names them), and which its issue
+/// point reads again; the gate generation the call took its workspace in,
+/// which each of those admissions must be of
+/// ([`crate::doc_sessions::in_generation`]); the call's cancel flag, read
+/// where a classic write takes its last look at its request, before the
+/// commit's handover, and at the issue point; and the body, which the
+/// written file is read against once it is published.
 #[derive(Clone)]
 pub(crate) struct HostedIssue {
     pub(crate) deadline: tokio::time::Instant,
@@ -3178,10 +3181,11 @@ fn judge_disk_write(
     judge_changed_write(stat, look, preconditions).map(|()| Judged::Write)
 }
 
-/// The disk path's judgment of a body that is not the file's own text:
-/// create-only, then the base hash, then the token. `file` is the file's
-/// digest, read only for a base hash. A write that names a session's version
-/// or object and nothing of the file is create-only here
+/// The disk path's judgment of a body that is not the file's own text: a
+/// server author's claims first ([`judge_disk_claims`]), then create-only,
+/// then the base hash, then the token. `file` is the file's digest, read
+/// only for a base hash. A write that names a session's version or object
+/// and nothing of the file is create-only here
 /// ([`WritePreconditions::creates_only_without_a_session`]).
 fn judge_changed_write<'a>(
     stat: Option<&FileStat>,
@@ -4274,13 +4278,32 @@ const MOVE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
 ///   nothing, or in the unwind of a panic.
 ///
 /// A hosted write's stage carries its call ([`HostedIssue`]): the wait for
-/// the lane's slot and each admission also end by the call's deadline, as
-/// busy, each admission must be of the call's generation, the cancel flag is
-/// read where a classic write takes its last look at its request, before
-/// the commit's handover, and the commit's job reads the flag and the
-/// deadline once more, after its last look at the freeze and before
-/// anything is reserved or published, the write's issue point. A written file is read back against the body on the commit's job,
-/// under the write's admission, for the time it may answer.
+/// the lane's slot, the look at the folders above the path, and the waits of
+/// the publication's admission (the inventory of the history index, the
+/// admission itself and the look at the path's history,
+/// [`DocRegistry::disk_writer`](crate::doc_sessions::DocRegistry::disk_writer))
+/// also end by the call's deadline, as busy, each leaving nothing done; the
+/// admission that opens the stage does too. Each admission of the stage and
+/// the publication must be of the call's generation. The cancel flag is read
+/// where a classic write takes its last look at its request, before the
+/// commit's handover, and the commit's job reads the flag and the deadline
+/// once more, after its last look at the freeze and before anything is
+/// reserved or published, the write's issue point. A written file is read
+/// back against the body on the commit's job, under the write's admission,
+/// for the time it may answer.
+///
+/// Some waits before that issue point are not cut by the deadline, since a
+/// cut could leave work done that nothing would then undo, and the write can
+/// answer past its deadline by as long as they take, nothing published: the
+/// job that opens the stage, which makes the folders the path lacks
+/// ([`open_text`]); the body's feed and sync on the lane ([`feed_text`]);
+/// the commit job's turn on the pool and its looks before its issue point
+/// ([`publish_text`]); and the eviction of a removed session or the
+/// retirement of a gone history under the publication's admission
+/// ([`DocRegistry::disk_writer`](crate::doc_sessions::DocRegistry::disk_writer)).
+/// The take-back of the folders a write that published nothing made runs
+/// after its answer is decided and before it returns, under admissions of
+/// their own, bounded by their own waits and of no generation.
 ///
 /// Answers how the write ended, or how it failed, typed by the step that
 /// failed ([`DiskWriteError`]).
@@ -4296,9 +4319,16 @@ async fn write_text_to_disk(
         Ok(Err(ended)) => return Ok(ended),
         Err(refused) => return Err(DiskWriteError::Lane(refused)),
     };
-    let folders = folders_above("look at a write's folders", &stage.workspace, &stage.path)
-        .await
-        .map_err(DiskWriteError::Look)?;
+    let folders = folders_above("look at a write's folders", &stage.workspace, &stage.path);
+    // A look a hosted call's deadline ends is let go: it makes nothing.
+    let folders = match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, folders).await {
+            Ok(folders) => folders,
+            Err(_) => return Ok(DiskWrite::Busy),
+        },
+        None => folders.await,
+    }
+    .map_err(DiskWriteError::Look)?;
     let (workspace, path) = (Arc::clone(&stage.workspace), stage.path.clone());
     let mut made = Vec::new();
     // The folders this write makes stay provisional until it has ended:
@@ -4543,6 +4573,13 @@ fn write_incomplete() -> Response {
 /// opened, or the job answered that it failed (whether or not it made a
 /// folder first), the hold is handed out in `provisional`, set where `made`
 /// is set, for its caller to keep until the write has ended.
+///
+/// A hosted write's admission here ends by its call's deadline, as busy.
+/// The wait for the opening job does not: the job may be making the folders
+/// the path lacks, which only its answer names for their take-back, so a
+/// write that stopped waiting would leave them behind. A job that ends past
+/// the deadline has published nothing, and the commit reads the deadline
+/// again at its issue point.
 async fn open_text(
     state: &AppState,
     stage: &TextStage,
@@ -4683,6 +4720,13 @@ fn judge_text_now(
 /// [`chan_workspace::ChanError::BodyStalled`], naming the bytes fed; and a
 /// job the lane ended without its value, its lane shut down or a panic, is
 /// [`DiskWrite::LaneEnded`], once a stage the lane never took is removed.
+///
+/// A hosted write's wait for the lane to resume its job, and for the feed
+/// and the sync, is not cut by its call's deadline: a write that stopped
+/// waiting would take back the folders it made while the lane's job may
+/// still hold its temporary in one of them. A feed that ends past the
+/// deadline publishes nothing, since the commit reads the deadline again at
+/// its issue point.
 async fn feed_text(
     state: &AppState,
     stage: &TextStage,
@@ -4864,7 +4908,14 @@ fn open_text_stage(
 /// judges the write whole and publishes it, whatever its request does from
 /// then on; a hosted write's commit reads the flag and the deadline once
 /// more after its last look at the freeze, its issue point, and ends
-/// abandoned or busy there, nothing reserved or published. A commit the pool
+/// abandoned or busy there, nothing reserved or published. The wait for the
+/// commit's job is not cut by that deadline: the job owns the admission and
+/// the staged body until it ends, and a write that stopped waiting would take
+/// back the folders it made with its temporary still in one of them. A job
+/// the pool starts past the deadline, or whose looks before its issue point
+/// (the staged folder's, the writable target's, the judgment's read of the
+/// file) end past it, reads the deadline there and publishes nothing, so
+/// the write answers busy as late as those took. A commit the pool
 /// does not run, on a runtime that has begun its shutdown, lets the
 /// admission go and gives the body back, and the write lets the body go
 /// before it ends. A write that is not committed has its staged body removed
@@ -7002,7 +7053,11 @@ async fn folders_above(
 ) -> Result<chan_workspace::MissingFolders, FolderLookFailed> {
     let looked = run_blocking(label, {
         let (workspace, path) = (Arc::clone(workspace), path.to_owned());
-        move || workspace.missing_folders(&path)
+        move || {
+            #[cfg(test)]
+            crate::doc_sessions::job_holds::FOLDERS.run(workspace.root(), &path);
+            workspace.missing_folders(&path)
+        }
     })
     .await;
     match looked {
