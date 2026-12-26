@@ -1,15 +1,21 @@
 //! In-process MCP server exposed over a local IPC transport.
 //!
 //! External agents connect through `chan __mcp-proxy`, which pipes stdio
-//! through the bridge endpoint. The in-process MCP service borrows the
-//! tenant's workspace through its cell resolver. Each tool reads the cell
-//! as it runs, waiting in async code for any reset or import to install its
-//! replacement, and only then takes a thread of the blocking pool for its
-//! body: no thread of the pool waits for the cell. Requests waiting for the
-//! cell, idle sessions and stalled response writes do not retain the
-//! workspace; a request queued for a thread of the pool holds the workspace
-//! it resolved, as a running body does; a cleared cell answers "workspace is
-//! closed".
+//! through the bridge endpoint. A session reads no request until the tenant
+//! has loaded the recovery records a previous process left and sent its
+//! hosted text adapter ([`crate::hosted_text`]), so no tool touches the
+//! workspace while a path whose text its file lacks could still read as
+//! free. `read_file` and `write_file` answer through that adapter, never
+//! through the workspace resolver: it takes the cell without waiting for it,
+//! so a reset or an import that holds the cell answers them busy. The other
+//! tools borrow the tenant's workspace through its cell resolver. Each reads
+//! the cell as it runs, waiting in async code for any reset or import to
+//! install its replacement, and only then takes a thread of the blocking
+//! pool for its body: no thread of the pool waits for the cell. Requests
+//! waiting for the cell, idle sessions and stalled response writes do not
+//! retain the workspace; a request queued for a thread of the pool holds the
+//! workspace it resolved, as a running body does; a cleared cell answers
+//! "workspace is closed".
 //!
 //! Transport: the bridge reuses the control socket's cross-platform
 //! [`transport`](crate::control_socket::transport) module -- a Unix-domain
@@ -33,7 +39,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chan_llm::mcp::HostedText;
 use rand::RngCore;
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::control_socket::transport;
@@ -319,14 +327,25 @@ impl Drop for BridgeHandle {
         // named pipe has no path node and is reclaimed by the OS.
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
+        #[cfg(test)]
+        readiness::forget(&self.socket_path);
     }
 }
 
-/// Bind the endpoint and spawn an accept loop. Each accepted connection
-/// gets a fresh `chan_llm::mcp::Server` with the tenant workspace resolver.
-/// Only a running tool invokes the resolver, so session admission does not
-/// wait on a workspace swap or retain a workspace snapshot.
-pub fn start<DF, Resolved>(socket_path: PathBuf, workspace_for: DF) -> std::io::Result<BridgeHandle>
+/// Bind the endpoint and spawn an accept loop. Each accepted connection is
+/// a session of its own at once, so the loop never waits for the tenant and
+/// a Windows pipe instance is renewed at each accept. A session reads
+/// nothing of its connection until `ready` holds the tenant's hosted text
+/// adapter ([`ready_text`]), then serves a hosted `chan_llm::mcp::Server`:
+/// `read_file` and `write_file` through that adapter, and the other tools
+/// through the tenant workspace resolver. Only a running tool invokes the
+/// resolver, so session admission does not wait on a workspace swap or
+/// retain a workspace snapshot.
+pub fn start<DF, Resolved>(
+    socket_path: PathBuf,
+    workspace_for: DF,
+    ready: watch::Receiver<Option<Arc<dyn HostedText>>>,
+) -> std::io::Result<BridgeHandle>
 where
     DF: Fn() -> Resolved + Send + Sync + 'static,
     Resolved: std::future::Future<Output = Option<Arc<chan_workspace::Workspace>>> + Send + 'static,
@@ -350,6 +369,8 @@ where
     let accepted = Arc::new(tokio::sync::Semaphore::new(0));
     #[cfg(all(test, unix))]
     let acceptance = accepted.clone();
+    #[cfg(test)]
+    let record = readiness::record(&socket_path);
 
     let accept_loop = tokio::spawn(async move {
         let mut sessions = JoinSet::new();
@@ -369,8 +390,19 @@ where
                 }
             };
             let resolver = workspace_for.clone();
-            let server = chan_llm::mcp::Server::from_async_resolver(move || resolver());
+            let ready = ready.clone();
+            #[cfg(test)]
+            let record = record.clone();
             sessions.spawn(async move {
+                #[cfg(test)]
+                let waiting = readiness::first_look(&record, ready.borrow().is_some());
+                let text = ready_text(ready).await;
+                #[cfg(test)]
+                drop(waiting);
+                let server = match text {
+                    Some(text) => chan_llm::mcp::Server::hosted(move || resolver(), text),
+                    None => return,
+                };
                 let (read, write) = conn.into_split();
                 if let Err(e) = server.serve_io(read, write).await {
                     tracing::debug!("mcp bridge session: {e}");
@@ -388,6 +420,211 @@ where
         accepted,
     })
 }
+
+/// The tenant's hosted text adapter for a session, read from `ready`: the
+/// value it holds now where that is an adapter, whether or not its sender
+/// is still there, else the adapter it holds when the session first wakes
+/// to find one, the latest sent by then. The tenant sends one adapter, once
+/// the recovery records a previous process left are loaded, so no session
+/// reads a request of any tool before then. `None` where the sender dropped
+/// while it held none: the session ends with nothing read.
+async fn ready_text(
+    mut ready: watch::Receiver<Option<Arc<dyn HostedText>>>,
+) -> Option<Arc<dyn HostedText>> {
+    let text = ready.wait_for(Option::is_some).await.ok()?;
+    text.clone()
+}
+
+/// What a test reads of a bridge's sessions, keyed by the bridge's socket
+/// path: how each accepted session first found `ready`, and how many wait
+/// for it now. A tenant's start binds its bridge out of a test's reach, so
+/// the record is found by that path, which a hold of the tenant's recovery
+/// load hands the test.
+#[cfg(test)]
+pub(crate) mod readiness {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+    use tokio::sync::{oneshot, watch};
+
+    use crate::state::AppState;
+
+    /// How an accepted session found `ready` at its first look.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum FirstLook {
+        /// It held no adapter: the session waited.
+        Waited,
+        /// It held the adapter: the session served at once.
+        Immediate,
+    }
+
+    /// A bridge's sessions as a test reads them.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Sessions {
+        /// Each accepted session's first look, in the order they looked.
+        pub(crate) first_looks: Vec<FirstLook>,
+        /// How many sessions wait for `ready` now.
+        pub(crate) waiting: usize,
+    }
+
+    static BRIDGES: LazyLock<Mutex<HashMap<PathBuf, watch::Sender<Sessions>>>> =
+        LazyLock::new(Default::default);
+
+    /// The record of the bridge bound at `socket`, made where there is none.
+    pub(super) fn record(socket: &Path) -> watch::Sender<Sessions> {
+        BRIDGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(socket.to_path_buf())
+            .or_insert_with(|| watch::Sender::new(Sessions::default()))
+            .clone()
+    }
+
+    pub(super) fn forget(socket: &Path) {
+        BRIDGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(socket);
+    }
+
+    /// The sessions of the bridge bound at `socket`, as they change.
+    pub(crate) fn sessions(socket: &Path) -> watch::Receiver<Sessions> {
+        record(socket).subscribe()
+    }
+
+    /// A session's wait for `ready`, counted until it drops.
+    pub(super) struct Waiting(watch::Sender<Sessions>);
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            self.0.send_modify(|sessions| sessions.waiting -= 1);
+        }
+    }
+
+    /// Note a session's first look at `ready`, which found the adapter
+    /// where `found` is true. A session that waits is counted as waiting
+    /// until the answer drops.
+    pub(super) fn first_look(record: &watch::Sender<Sessions>, found: bool) -> Option<Waiting> {
+        if found {
+            record.send_modify(|sessions| sessions.first_looks.push(FirstLook::Immediate));
+            return None;
+        }
+        record.send_modify(|sessions| {
+            sessions.first_looks.push(FirstLook::Waited);
+            sessions.waiting += 1;
+        });
+        Some(Waiting(record.clone()))
+    }
+
+    /// A test's hold of the next recovery load of the tenant over a root.
+    struct LoadHold {
+        /// The bridge endpoint the tenant advertises, noted as it binds.
+        endpoint: Option<PathBuf>,
+        entered: oneshot::Sender<Option<PathBuf>>,
+        release: oneshot::Receiver<()>,
+    }
+
+    static LOAD_HOLDS: LazyLock<Mutex<HashMap<PathBuf, LoadHold>>> =
+        LazyLock::new(Default::default);
+
+    /// Both ends key a root by its canonical path: a test holds a temporary
+    /// directory's path, a workspace its canonical root.
+    fn root_key(root: &Path) -> PathBuf {
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    }
+
+    /// Hold the next recovery load of the tenant over `root` at its start:
+    /// the load sends the tenant's advertised bridge endpoint on the first
+    /// answer and waits until the second is sent or dropped.
+    pub(crate) fn hold_recovery_load(
+        root: &Path,
+    ) -> (oneshot::Receiver<Option<PathBuf>>, oneshot::Sender<()>) {
+        let (entered, at_hold) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let hold = LoadHold {
+            endpoint: None,
+            entered,
+            release: released,
+        };
+        LOAD_HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root_key(root), hold);
+        (at_hold, release)
+    }
+
+    /// Note the bridge endpoint the tenant over `root` advertises, for a
+    /// hold of its recovery load to hand over.
+    pub(crate) fn note_endpoint(root: &Path, endpoint: Option<&Path>) {
+        if let Some(hold) = LOAD_HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&root_key(root))
+        {
+            hold.endpoint = endpoint.map(Path::to_path_buf);
+        }
+    }
+
+    /// Run the hold of the recovery load of the tenant over `root`, where a
+    /// test set one.
+    pub(crate) async fn recovery_load(root: &Path) {
+        let hold = LOAD_HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&root_key(root));
+        if let Some(hold) = hold {
+            let _ = hold.entered.send(hold.endpoint);
+            let _ = hold.release.await;
+        }
+    }
+
+    /// A test's hold of the start of the tenant over a root, before its
+    /// recovery load.
+    struct StartHold {
+        entered: oneshot::Sender<Arc<AppState>>,
+        release: oneshot::Receiver<()>,
+    }
+
+    static START_HOLDS: LazyLock<Mutex<HashMap<PathBuf, StartHold>>> =
+        LazyLock::new(Default::default);
+
+    /// Hold the next start of the tenant over `root` once its state is
+    /// built, before its recovery load: the start sends its state on the
+    /// first answer and waits until the second is sent or dropped.
+    pub(crate) fn hold_recovery_start(
+        root: &Path,
+    ) -> (oneshot::Receiver<Arc<AppState>>, oneshot::Sender<()>) {
+        let (entered, at_hold) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let hold = StartHold {
+            entered,
+            release: released,
+        };
+        START_HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root_key(root), hold);
+        (at_hold, release)
+    }
+
+    /// Run the hold of the start of the tenant over `root`, whose state is
+    /// `state`, where a test set one.
+    pub(crate) async fn recovery_start(root: &Path, state: &Arc<AppState>) {
+        let hold = START_HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&root_key(root));
+        if let Some(hold) = hold {
+            let _ = hold.entered.send(Arc::clone(state));
+            let _ = hold.release.await;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "mcp_bridge_tests.rs"]
+mod hosted_tests;
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -429,6 +666,21 @@ mod tests {
         Ok(dir)
     }
 
+    /// `ready` as a tenant leaves it once its recovery records are loaded:
+    /// holding `text`, its sender gone, which a session reads as it is.
+    fn ready_with(text: Arc<dyn HostedText>) -> watch::Receiver<Option<Arc<dyn HostedText>>> {
+        watch::channel(Some(text)).1
+    }
+
+    /// The hosted text adapter of a tenant whose state is gone, which
+    /// answers every call closed: a test that reads no text through the
+    /// adapter still serves its sessions through one.
+    fn gone_tenant() -> Arc<dyn HostedText> {
+        Arc::new(crate::hosted_text::HostedAdapter::new(
+            std::sync::Weak::new(),
+        ))
+    }
+
     #[tokio::test]
     async fn rejected_fallback_does_not_bind_an_endpoint() {
         let root = private_tempdir().unwrap();
@@ -442,7 +694,7 @@ mod tests {
         assert_eq!(selected, fallback);
         assert_eq!(rejected.len(), 1, "{rejected:?}");
         let socket = selected.join("chan-mcp-refused.sock");
-        let error = match start(socket.clone(), || async { None }) {
+        let error = match start(socket.clone(), || async { None }, ready_with(gone_tenant())) {
             Ok(_) => panic!("bound an MCP endpoint in an unsafe fallback"),
             Err(error) => error,
         };
@@ -460,7 +712,7 @@ mod tests {
         );
         assert!(!chan_shell::control_socket_fallback_dir_at(root.path()).exists());
         let path = xdg.path().join("chan-control-systemd.sock");
-        let _listener = start(path.clone(), || async { None }).unwrap();
+        let _listener = start(path.clone(), || async { None }, ready_with(gone_tenant())).unwrap();
         assert!(path.exists());
     }
 
@@ -470,7 +722,12 @@ mod tests {
         serde_json::from_str(&line).unwrap()
     }
 
-    async fn bridge_call_during_workspace_swap(import: bool) {
+    /// A tenant's bridge while a reset or an import holds the workspace
+    /// cell, held at the swap's session close: a hosted `read_file` answers
+    /// busy at once and takes no workspace; `list_files` enters the
+    /// resolver, waits there for the swap's end and answers then; and a
+    /// `read_file` after the swap serves what the swap's close flushed.
+    async fn hosted_and_resolver_calls_during_workspace_swap(import: bool) {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;
@@ -509,6 +766,7 @@ mod tests {
             let resolver_cell = state.workspace_cell.clone();
             let probe = Arc::new(std::sync::Mutex::new(None));
             let resolver_probe = probe.clone();
+            let adapter = Arc::new(crate::hosted_text::HostedAdapter::new(Arc::downgrade(&state)));
             let bridge = start(pick_socket_path(), move || {
                 if let Some(entered) = resolver_probe.lock().unwrap().take() {
                     let entered: tokio::sync::oneshot::Sender<()> = entered;
@@ -516,7 +774,7 @@ mod tests {
                 }
                 let cell = Arc::clone(&resolver_cell);
                 async move { cell.read().await.as_ref().map(|cell| cell.workspace.clone()) }
-            }).unwrap();
+            }, ready_with(adapter)).unwrap();
             let client = tokio::net::UnixStream::connect(bridge.socket_path()).await.unwrap();
             let (read, mut write) = client.into_split();
             let mut read = BufReader::new(read);
@@ -582,29 +840,61 @@ mod tests {
             let request = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {"name": "read_file", "arguments": {"path": "live.md"}}});
             write.write_all(format!("{request}\n").as_bytes()).await.unwrap();
-            let early_reply = tokio::select! {
-                entered = entry => { entered.unwrap(); None },
-                reply = read_rpc(&mut read) => Some(reply),
+            // The swap holds the cell until the test lets its close go, so
+            // a read that waits for the cell answers only after that: past
+            // the bound the test lets the swap go and takes the answer that
+            // comes then; the assertion shows whether the swap still held
+            // the cell and the old workspace when it came.
+            let busy = {
+                let reading = read_rpc(&mut read);
+                tokio::pin!(reading);
+                match tokio::time::timeout(HANG_GUARD / 4, &mut reading).await {
+                    Ok(busy) => busy,
+                    Err(_) => {
+                        release.send(()).unwrap();
+                        reading.await
+                    }
+                }
             };
+            let swap_holds_the_cell = state.workspace_cell.try_read().is_err();
+            assert_eq!(
+                (
+                    &busy["id"],
+                    &busy["error"]["data"]["code"],
+                    weak.strong_count(),
+                    swap_holds_the_cell,
+                ),
+                (&serde_json::json!(3), &serde_json::json!("path_busy"), 1, true),
+                "the hosted read during the swap: (its id, its answer's code, the old \
+                 workspace's owners, whether the swap still held the cell): {busy}"
+            );
+            let request = serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "list_files", "arguments": {}}});
+            write.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            tokio::select! {
+                entered = entry => entered.unwrap(),
+                reply = read_rpc(&mut read) => panic!("list_files answered during the swap: {reply}"),
+            }
             assert_eq!(weak.strong_count(), 1);
             release.send(()).unwrap();
             let response = swapping.await.unwrap().unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert!(state.try_workspace().is_ok(), "swap left the tenant without a workspace");
-            let first_reply = match early_reply {
-                Some(reply) => reply,
-                None => read_rpc(&mut read).await,
-            };
-            let request = serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            let listed = read_rpc(&mut read).await;
+            let listing = listed["result"]["content"][0]["text"].as_str()
+                .unwrap_or_else(|| panic!("list_files lost the replacement workspace: {listed}"));
+            assert!(
+                listed["id"] == 4 && listing.contains("live.md"),
+                "list_files after the swap: {listed}"
+            );
+            let request = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": {"name": "read_file", "arguments": {"path": "live.md"}}});
             write.write_all(format!("{request}\n").as_bytes()).await.unwrap();
-            let second_reply = read_rpc(&mut read).await;
-            for reply in [&first_reply, &second_reply] {
-                let text = reply["result"]["content"][0]["text"].as_str()
-                    .unwrap_or_else(|| panic!("bridge lost the replacement workspace: {reply}"));
-                let value: serde_json::Value = serde_json::from_str(text).unwrap();
-                assert_eq!(value["content"], "flushed content", "tool bypassed the flush window: {reply}");
-            }
+            let reply = read_rpc(&mut read).await;
+            let text = reply["result"]["content"][0]["text"].as_str()
+                .unwrap_or_else(|| panic!("the hosted read lost the replacement workspace: {reply}"));
+            let value: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(value["content"], "flushed content", "the read bypassed the flush window: {reply}");
             assert_eq!(weak.strong_count(), 0);
             drop(bridge);
             if let Some(cell) = artifacts.workspace_cell.write().await.take() {
@@ -617,13 +907,110 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_reset_flush_waits_for_the_replacement_workspace() {
-        bridge_call_during_workspace_swap(false).await;
+    async fn mcp_reset_answers_hosted_reads_busy_and_waits_resolver_tools() {
+        hosted_and_resolver_calls_during_workspace_swap(false).await;
     }
 
     #[tokio::test]
-    async fn mcp_import_flush_waits_for_the_replacement_workspace() {
-        bridge_call_during_workspace_swap(true).await;
+    async fn mcp_import_answers_hosted_reads_busy_and_waits_resolver_tools() {
+        hosted_and_resolver_calls_during_workspace_swap(true).await;
+    }
+
+    /// A key chan-llm would not take as a base's path (a drive-like name,
+    /// a valid name on Unix) is served by a tenant's bridge on each surface
+    /// with no base and no time: a cold file's bytes, then a live document's
+    /// head. A base supplied with a read or a write is stale there, with no
+    /// base to name, and the write applies nothing; a write naming nothing
+    /// lands, answered with neither a base nor a time.
+    #[tokio::test]
+    async fn hosted_reads_serve_drive_like_unix_names_without_base() {
+        use super::hosted_tests::{Client, Tenant};
+        use serde_json::json;
+        tokio::time::timeout(HANG_GUARD, async {
+            let tenant = Tenant::build(&[("C:notes.md", "cold\n")]).await;
+            let file = || std::fs::read_to_string(tenant.root.path().join("C:notes.md")).unwrap();
+            let mut client = Client::connect(&tenant.socket()).await;
+            client.initialize().await;
+            let other = json!({"path": "notes.md", "epoch": "0".repeat(32), "version": 0,
+                "checkpoint": null});
+            let path = "C:notes.md";
+            let read = json!({"path": path});
+            let read_on_a_base = json!({"path": path, "expected_base": other});
+            let write_on_a_base =
+                json!({"path": path, "content": "based\n", "expected_base": other});
+            let mut seen = Vec::new();
+            seen.push(("cold read", client.call("read_file", read.clone()).await));
+            seen.push((
+                "cold read, a base",
+                client.call("read_file", read_on_a_base.clone()).await,
+            ));
+            seen.push((
+                "cold write, a base",
+                client.call("write_file", write_on_a_base.clone()).await,
+            ));
+            seen.push(("the cold file kept", Ok(json!(file()))));
+            let write = json!({"path": path, "content": "written\n"});
+            seen.push(("cold write", client.call("write_file", write).await));
+            seen.push(("the cold file written", Ok(json!(file()))));
+
+            let workspace = tenant.workspace();
+            let doc = tenant
+                .state()
+                .doc_sessions
+                .attach(&workspace, path, "window", None)
+                .await
+                .unwrap();
+            drop(workspace);
+            doc.session().apply_replace("writer", "live\n").unwrap();
+            let head = || json!(doc.session().http_read_view().content);
+            seen.push(("live read", client.call("read_file", read.clone()).await));
+            seen.push((
+                "live read, a base",
+                client.call("read_file", read_on_a_base).await,
+            ));
+            seen.push((
+                "live write, a base",
+                client.call("write_file", write_on_a_base).await,
+            ));
+            seen.push(("the head kept", Ok(head())));
+            let write = json!({"path": path, "content": "hosted\n"});
+            seen.push(("live write", client.call("write_file", write).await));
+            seen.push(("the head written", Ok(head())));
+
+            let stale = Err(json!({"code": "stale_base", "current_base": null}));
+            let seen: Vec<_> = seen
+                .into_iter()
+                .map(|(arm, answer)| (arm, answer.map_err(|error| error["data"].clone())))
+                .collect();
+            let owed = vec![
+                (
+                    "cold read",
+                    Ok(json!({"path": path, "content": "cold\n", "size": 5})),
+                ),
+                ("cold read, a base", stale.clone()),
+                ("cold write, a base", stale.clone()),
+                ("the cold file kept", Ok(json!("cold\n"))),
+                ("cold write", Ok(json!({"path": path, "bytes_written": 8}))),
+                ("the cold file written", Ok(json!("written\n"))),
+                (
+                    "live read",
+                    Ok(json!({"path": path, "content": "live\n", "size": 5})),
+                ),
+                ("live read, a base", stale.clone()),
+                ("live write, a base", stale),
+                ("the head kept", Ok(json!("live\n"))),
+                ("live write", Ok(json!({"path": path, "bytes_written": 7}))),
+                ("the head written", Ok(json!("hosted\n"))),
+            ];
+            assert_eq!(
+                seen, owed,
+                "each arm: a tool's answer (an error by its data), or the file or the head after it"
+            );
+            drop(doc);
+            tenant.end().await;
+        })
+        .await
+        .expect("the test body did not end within its hang guard");
     }
 
     /// How many times an MCP release pin times its release beside the
@@ -648,9 +1035,11 @@ mod tests {
             library.register_workspace(root.path()).unwrap();
             let cell = Arc::new(std::sync::Mutex::new(None::<Arc<chan_workspace::Workspace>>));
             let bridge_cell = cell.clone();
-            let handle = start(pick_socket_path(), move || {
-                std::future::ready(bridge_cell.lock().unwrap().clone())
-            })
+            let handle = start(
+                pick_socket_path(),
+                move || std::future::ready(bridge_cell.lock().unwrap().clone()),
+                ready_with(gone_tenant()),
+            )
             .unwrap();
             let mut released = Vec::new();
             let mut controls = Vec::new();
@@ -729,9 +1118,11 @@ mod tests {
                 let unreached = library.open_workspace(root.path()).unwrap();
                 let weak = Arc::downgrade(&unreached);
                 let lock_dir = unreached.paths().lock.clone();
-                let handle = start(pick_socket_path(), move || {
-                    std::future::ready(Some(unreached.clone()))
-                })
+                let handle = start(
+                    pick_socket_path(),
+                    move || std::future::ready(Some(unreached.clone())),
+                    ready_with(gone_tenant()),
+                )
                 .unwrap();
                 let unmounted = std::time::Instant::now();
                 drop(handle);
@@ -742,9 +1133,11 @@ mod tests {
                 let workspace = library.open_workspace(root.path()).unwrap();
                 let weak = Arc::downgrade(&workspace);
                 let lock_dir = workspace.paths().lock.clone();
-                let handle = start(pick_socket_path(), move || {
-                    std::future::ready(Some(workspace.clone()))
-                })
+                let handle = start(
+                    pick_socket_path(),
+                    move || std::future::ready(Some(workspace.clone())),
+                    ready_with(gone_tenant()),
+                )
                 .unwrap();
                 let client = tokio::net::UnixStream::connect(handle.socket_path())
                     .await
@@ -797,9 +1190,11 @@ mod tests {
             let lock_dir = workspace.paths().lock.clone();
             let mut hold = chan_llm::mcp::test_hooks::arm_tool_hold(workspace.root().to_path_buf());
             let resolver = weak.clone();
-            let handle = start(pick_socket_path(), move || {
-                std::future::ready(resolver.upgrade())
-            })
+            let handle = start(
+                pick_socket_path(),
+                move || std::future::ready(resolver.upgrade()),
+                ready_with(gone_tenant()),
+            )
             .unwrap();
             let client = tokio::net::UnixStream::connect(handle.socket_path())
                 .await

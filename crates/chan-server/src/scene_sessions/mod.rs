@@ -1483,39 +1483,86 @@ impl SceneSession {
     }
 
     /// Take a replacing upload's body as the scene, under the upload's
-    /// lease on the path. `judged` is the stat of the file the upload judged
-    /// before its body arrived, as a look through that judgment found it
-    /// under the lease: none where the folder the body was staged in is no
-    /// longer the one the path names, or the path no longer names the judged
-    /// file, unwritten. No precondition of a classic write is used: the
-    /// upload names no version, and the judged file stands in for a token.
-    ///
-    /// In order: the body is parsed before the state lock is taken, as
-    /// [`Self::apply_http_replace`] parses one; under it, frozen editors, a
-    /// close, the removed state and a conflict each refuse as they refuse a
-    /// whole-scene write; then a body that is no scene; then a judged file
-    /// that is not the one the session last wrote or read, its time and
-    /// size those of the session's token, is [`HttpReplaceOutcome::Stale`],
-    /// and so is any file where the session holds no token. A session that
-    /// holds nothing its file lacks takes the body as a whole-scene write
-    /// takes it. A dirty session merges the body three ways from its durable
-    /// baseline, the body as the other side, by the rule a fold of the file
-    /// into it follows, within its write budget, and a body the merge cannot
-    /// take or a merge that conflicts takes nothing and is `Stale`; one that
-    /// holds the body's scene already has nothing to merge. The body never
-    /// reaches the file here, so the merge moves the scene alone: the
-    /// baseline, the token and size, the budget and the echo ring stay the
-    /// file's, the session stays dirty, and its own flush makes the merge
-    /// durable. Every attachment is then fenced, as after any whole-scene
-    /// write, and the answer names the version the session holds. Blocking:
-    /// the caller runs it on the pool.
+    /// lease on the path ([`Self::take_judged`]). `judged` is the stat of the
+    /// file the upload judged before its body arrived, as a look through
+    /// that judgment found it under the lease: none where the folder the
+    /// body was staged in is no longer the one the path names, or the path
+    /// no longer names the judged file, unwritten. No precondition of a
+    /// classic write is used: the upload names no version, and the judged
+    /// file stands in for a token. Blocking: the caller runs it on the pool.
     pub(crate) fn apply_upload(
         &self,
         body: &str,
         judged: Option<&FileStat>,
         editors: &Freezes,
     ) -> Result<HttpReplaceOutcome, SceneError> {
-        let incoming = Scene::parse(body);
+        self.take_judged(body, Scene::parse(body), judged, None, false, editors)
+    }
+
+    /// Take a hosted MCP write's body as the scene, under the write's
+    /// admission of the path ([`Self::take_judged`]), as an upload's body is
+    /// taken. `looked` is the stat a look at the path found under that
+    /// admission, none where it found no regular file, and `mtime_ns` the
+    /// file time the write names, where it names one: a time other than the
+    /// session's token is [`HttpReplaceOutcome::Stale`], as a looked file
+    /// that is not the one the session last wrote or read is. `create_only`
+    /// is set where the write found the path empty, so the file this
+    /// session holds was made since: once the session's state and the
+    /// body's parse let it through, such a write is
+    /// [`HttpReplaceOutcome::FileAtPath`], whatever scene the body holds. No
+    /// precondition of a classic write is used: a hosted read serves a
+    /// drawing no version and no token, so a changed scene could never meet
+    /// one. `incoming` is the body's parse, which the caller makes before
+    /// its issue point. Blocking: the caller runs it on the pool.
+    pub(crate) fn apply_hosted(
+        &self,
+        body: &str,
+        incoming: Result<Scene, SceneError>,
+        mtime_ns: Option<i64>,
+        create_only: bool,
+        looked: Option<&FileStat>,
+        editors: &Freezes,
+    ) -> Result<HttpReplaceOutcome, SceneError> {
+        self.take_judged(body, incoming, looked, mtime_ns, create_only, editors)
+    }
+
+    /// Take `body` as the scene once the file `judged` and the time
+    /// `claimed`, where given, show the session's file is still the one it
+    /// last wrote or read, and never where the take may only create the
+    /// file (`create_only`). Its callers run it under a lease on the path.
+    ///
+    /// In order: `incoming`, the body's parse, is made before the state lock
+    /// is taken, as [`Self::apply_http_replace`] parses one; under it, frozen
+    /// editors, a close, the removed state and a conflict each refuse as they
+    /// refuse a whole-scene write; then a body that is no scene; then a take
+    /// that may only create the file is [`HttpReplaceOutcome::FileAtPath`],
+    /// naming the session's token: a session holds the path, so there is
+    /// nothing left to create, and this comes before any body is taken, one
+    /// equal to the scene included; then a judged file that is not the one
+    /// the session last wrote or read, its time and size those of the
+    /// session's token, or a claimed time other than that token, is
+    /// [`HttpReplaceOutcome::Stale`], and so is any file where the session
+    /// holds no token. A session that holds nothing its file lacks takes the
+    /// body as a whole-scene write takes it. A dirty session merges the body
+    /// three ways from its durable baseline, the body as the other side, by
+    /// the rule a fold of the file into it follows, within its write budget,
+    /// and a body the merge cannot take or a merge that conflicts takes
+    /// nothing and is `Stale`, so edits the session holds are never replaced
+    /// unseen; one that holds the body's scene already has nothing to merge.
+    /// The body never reaches the file here, so the merge moves the scene
+    /// alone: the baseline, the token and size, the budget and the echo ring
+    /// stay the file's, the session stays dirty, and its own flush makes the
+    /// merge durable. Every attachment is then fenced, as after any
+    /// whole-scene write, and the answer names the version the session holds.
+    fn take_judged(
+        &self,
+        body: &str,
+        incoming: Result<Scene, SceneError>,
+        judged: Option<&FileStat>,
+        claimed: Option<i64>,
+        create_only: bool,
+        editors: &Freezes,
+    ) -> Result<HttpReplaceOutcome, SceneError> {
         let mut st = self.lock_state();
         if editors.held() {
             return Ok(HttpReplaceOutcome::Frozen);
@@ -1533,6 +1580,12 @@ impl SceneSession {
             });
         }
         let incoming = incoming?;
+        if create_only {
+            return Ok(HttpReplaceOutcome::FileAtPath {
+                current_version: st.version,
+                disk_mtime_ns: st.flushed_mtime_ns,
+            });
+        }
         let stale = |st: &SceneState| HttpReplaceOutcome::Stale {
             current_version: st.version,
             disk_mtime_ns: st.flushed_mtime_ns,
@@ -1542,7 +1595,8 @@ impl SceneSession {
                 && stat.mtime_ns == st.flushed_mtime_ns
                 && st.flushed_size == Some(stat.size)
         });
-        if !written {
+        let claim_holds = claimed.is_none_or(|mtime_ns| st.flushed_mtime_ns == Some(mtime_ns));
+        if !written || !claim_holds {
             return Ok(stale(&st));
         }
         if !st.session_state.is_dirty() {

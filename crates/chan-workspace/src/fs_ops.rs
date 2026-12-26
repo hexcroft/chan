@@ -39,9 +39,9 @@ use walkdir::{DirEntry, WalkDir};
 pub use chan_report::rel_path_text;
 
 use crate::error::{ChanError, Result};
-use crate::file_identity::FileJudgment;
+use crate::file_identity::{FileId, FileJudgment, WrittenFile};
 use crate::vcs::is_vcs_control_path;
-use crate::workspace::WorkspaceGeneration;
+use crate::workspace::{FileStat, WorkspaceGeneration};
 
 #[path = "atomic_write_temp.rs"]
 mod atomic_write_temp;
@@ -1678,6 +1678,64 @@ impl WriteFailure {
     }
 }
 
+/// What a staged commit that reports its publication answers once its
+/// publication call returned success ([`crate::Workspace::commit_staged`],
+/// [`crate::Workspace::commit_staged_create_only`]); every other end is a
+/// [`WriteFailure`].
+#[derive(Debug)]
+pub enum Committed {
+    /// The sync of the file's folder, the root's look and one look at the
+    /// name after the publication passed. `stat` is that look's, read from
+    /// one handle it opened at the name for reading without following a
+    /// link, so no file put at the name between two looks lends its time;
+    /// where that open is refused for the file's permissions alone, the look
+    /// reads the name's metadata without following a link instead, and
+    /// holds no handle. `held` is that handle where it found the file the
+    /// write made: a regular file with the device and inode, length and
+    /// modification time the temporary's own handle read after its last
+    /// sync. A copy into a new file, a look that read no identity, and any
+    /// other file at the name hold none.
+    Written {
+        stat: FileStat,
+        held: Option<WrittenFile>,
+    },
+    /// The publication call returned success, and then the sync of the
+    /// file's folder, the root's look or the look at the name failed with
+    /// `error` (the root's loss first, where the root is lost): the name may
+    /// hold the write's bytes, and nothing here tells whether it does.
+    Unconfirmed { error: ChanError },
+}
+
+/// The failure of a publication ([`publish_in_named_folder`]), saying
+/// beside the write's failure whether the publication call had returned
+/// success: a caller that reads only a [`WriteFailure`] takes a failure
+/// after that call as [`Published::Unknown`], and the reported staged
+/// commit as [`Committed::Unconfirmed`].
+#[derive(Debug)]
+pub(crate) enum PublishFailure {
+    /// A failure before the publication call or of the call itself, with
+    /// whether the name may hold anything of the write.
+    Call(WriteFailure),
+    /// The publication call returned success, and a step after it (the
+    /// folder's sync, the climb above it) failed.
+    AfterCall(ChanError),
+}
+
+impl From<WriteFailure> for PublishFailure {
+    fn from(failure: WriteFailure) -> Self {
+        Self::Call(failure)
+    }
+}
+
+impl From<PublishFailure> for WriteFailure {
+    fn from(failure: PublishFailure) -> Self {
+        match failure {
+            PublishFailure::Call(failure) => failure,
+            PublishFailure::AfterCall(error) => Self::unknown(error),
+        }
+    }
+}
+
 /// How a write's temporary takes its target's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Publication {
@@ -2079,8 +2137,9 @@ impl Ending {
 ///
 /// A failure answers whether the name may hold anything of the write: a
 /// look's failure published nothing, the publication call answers for
-/// itself ([`Publication::publish`]), and every failure after that call
-/// may follow a published name ([`Published::Unknown`]).
+/// itself ([`Publication::publish`]), and a failure after that call
+/// returned success follows a published name
+/// ([`PublishFailure::AfterCall`]).
 #[allow(clippy::too_many_arguments)]
 fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
@@ -2091,7 +2150,7 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     ending: Ending,
     durability: Durability,
     point: &PublishPoint<'_>,
-) -> std::result::Result<bool, WriteFailure> {
+) -> std::result::Result<bool, PublishFailure> {
     (point.step)();
     let named = (point.root_named)(dir)
         .and_then(|root| Ok(root && named_folder(dir, rel, tmp.parent())?.is_some()))
@@ -2104,10 +2163,10 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     durability_hooks::publish(parent, leaf)
         .map_err(|error| WriteFailure::unknown(map_cap_err(error, rel)))?;
     ending.publish(tmp, parent, leaf, rel, durability)?;
-    sync_published_folder(parent).map_err(WriteFailure::unknown)?;
+    sync_published_folder(parent).map_err(PublishFailure::AfterCall)?;
     durability
         .sync_above(parent, rel)
-        .map_err(WriteFailure::unknown)?;
+        .map_err(PublishFailure::AfterCall)?;
     Ok(true)
 }
 
@@ -2600,7 +2659,9 @@ where
     sync_temp(tmp.as_file()).map_err(WriteFailure::none)?;
     let tmp = sink.take_temp();
     let ending = Ending::Publish(publication);
-    if publish_in_named_folder(tmp, dir, folder, rel, leaf, ending, durability, point)? {
+    if publish_in_named_folder(tmp, dir, folder, rel, leaf, ending, durability, point)
+        .map_err(WriteFailure::from)?
+    {
         return Ok(());
     }
     Err(WriteFailure::none(ChanError::WriteConflict {
@@ -2825,6 +2886,28 @@ impl StagedStream {
         point: &PublishPoint<'_>,
     ) -> std::result::Result<bool, WriteFailure> {
         self.commit_reported(dir, Ending::Judged(judgment), Some(text), durability, point)
+            .map(|committed| committed.published())
+            .map_err(WriteFailure::from)
+    }
+
+    /// [`commit_in`](Self::commit_in), answering what it published and,
+    /// beside a failure, whether the publication call had returned success
+    /// ([`commit_reported`](Self::commit_reported)): a publication that
+    /// took the name carries the identity the temporary's own handle read
+    /// after its last sync, before that handle closed for the publication.
+    pub(crate) fn commit_in_reported(
+        self,
+        dir: &cap_std::fs::Dir,
+        publication: Publication,
+        point: &PublishPoint<'_>,
+    ) -> std::result::Result<StagedCommit, PublishFailure> {
+        self.commit_reported(
+            dir,
+            Ending::Publish(publication),
+            None,
+            Durability::Folder,
+            point,
+        )
     }
 
     /// The staged body from its start, at most `limit` bytes, read through
@@ -2872,14 +2955,18 @@ impl StagedStream {
         point: &PublishPoint<'_>,
     ) -> Result<bool> {
         self.commit_reported(dir, ending, None, Durability::Folder, point)
-            .map_err(|failure| failure.error)
+            .map(|committed| committed.published())
+            .map_err(|failure| WriteFailure::from(failure).error)
     }
 
-    /// [`commit_as`](Self::commit_as), answering beside a failure whether
-    /// the name may hold anything of the write: every failure before the
-    /// publication call is [`Published::No`], and the call and what follows
-    /// it answer as [`publish_in_named_folder`] says, `durability` saying
-    /// what is synced after the file's folder. With a `body`, the temporary
+    /// [`commit_as`](Self::commit_as), answering what it published
+    /// ([`StagedCommit`]) and, beside a failure, whether the name may hold
+    /// anything of the write: every failure before the publication call is
+    /// [`Published::No`], and the call and what follows it answer as
+    /// [`publish_in_named_folder`] says, `durability` saying what is synced
+    /// after the file's folder. The temporary's identity is read from its
+    /// own handle once it is synced for the last time, just before the
+    /// publication closes that handle. With a `body`, the temporary
     /// is emptied and `body` written from its start before its mode and
     /// attributes are set and it is synced, so the name takes `body` in
     /// place of what was staged.
@@ -2914,15 +3001,15 @@ impl StagedStream {
         body: Option<&[u8]>,
         durability: Durability,
         point: &PublishPoint<'_>,
-    ) -> std::result::Result<bool, WriteFailure> {
+    ) -> std::result::Result<StagedCommit, PublishFailure> {
         if self.spent {
-            return Err(WriteFailure::none(spent_stage()));
+            return Err(WriteFailure::none(spent_stage()).into());
         }
         // This early look keeps the metadata from being read in a folder
         // the path does not name; the look that decides is the one after
         // the fsync, in `publish_in_named_folder`.
         let Some(named) = self.named_folder_in(dir).map_err(WriteFailure::none)? else {
-            return Ok(false);
+            return Ok(StagedCommit::Unnamed);
         };
         let Self {
             mut tmp,
@@ -2944,7 +3031,7 @@ impl StagedStream {
         };
         if applied.is_some() && preserved.is_none() {
             drop(tmp);
-            return Ok(false);
+            return Ok(StagedCommit::Unnamed);
         }
         if !synced || applied != preserved {
             remove_lost_xattrs_in(tmp.as_file(), applied.as_ref(), preserved.as_ref())
@@ -2952,11 +3039,47 @@ impl StagedStream {
             apply_metadata_in(tmp.as_file(), &rel, preserved);
             sync_temp(tmp.as_file()).map_err(WriteFailure::none)?;
         }
+        // Evidence only: a read that fails proves nothing of the file at the
+        // name and fails nothing of the write.
+        let written = tmp
+            .as_file()
+            .metadata()
+            .and_then(|meta| crate::file_identity::file_of_open(tmp.as_file(), &meta))
+            .ok()
+            .flatten();
         let parent = tmp
             .parent()
             .try_clone()
             .map_err(|e| WriteFailure::none(map_cap_err(e, &rel)))?;
-        publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, durability, point)
+        let published =
+            publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, durability, point)?;
+        Ok(if published {
+            StagedCommit::Published { written }
+        } else {
+            StagedCommit::Unnamed
+        })
+    }
+}
+
+/// What a staged commit's publication did
+/// ([`StagedStream::commit_reported`]).
+pub(crate) enum StagedCommit {
+    /// Nothing was published: the root or the folder the path names was no
+    /// longer the one the temporary was made under, or a temporary given a
+    /// file's mode ahead found no file to replace. The temporary is removed.
+    Unnamed,
+    /// The temporary took its file's name, and the syncs after the
+    /// publication call passed. `written` is the identity the temporary's
+    /// own handle read after its last sync, before the handle closed for the
+    /// publication: what the name holds while nothing else took it. `None`
+    /// where that read failed.
+    Published { written: Option<FileId> },
+}
+
+impl StagedCommit {
+    /// Whether the temporary took its file's name.
+    fn published(&self) -> bool {
+        matches!(self, Self::Published { .. })
     }
 }
 
@@ -3022,9 +3145,16 @@ impl StagedStream {
 
 /// Read into `buf` from `file` at `offset`, by a read that names its offset
 /// and so does not depend on the file's cursor. On Unix it moves no cursor;
-/// on Windows it moves the cursor, which a staged write's publication never
-/// uses and a replacing body sets before it writes ([`replace_content`]).
-fn read_at(file: &cap_std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+/// on Windows it moves the cursor, which no caller reads by afterwards: a
+/// staged write's publication never uses it, a replacing body sets it
+/// before it writes ([`replace_content`]), a written file's check reads by
+/// offset alone ([`WrittenFile::holds`]) and a large text's page is the
+/// last read of its reader ([`crate::LargeTextReader::read_bounded_from`]).
+pub(crate) fn read_at(
+    file: &cap_std::fs::File,
+    buf: &mut [u8],
+    offset: u64,
+) -> std::io::Result<usize> {
     #[cfg(unix)]
     {
         use cap_std::fs::FileExt as _;
@@ -4205,21 +4335,29 @@ mod tests {
                 return;
             }
             let written = if staged {
-                workspace
+                let body = workspace
                     .stage_atomic_stream(name, AtomicWriteKind::Bytes, |sink| {
                         sink.write_chunk(b"new")
                     })
-                    .and_then(|body| workspace.commit_staged(body))
+                    .unwrap();
+                // The published file has the kept mode, which this process
+                // cannot open to read, so the look after the publication
+                // reads the name's metadata and holds no handle.
+                matches!(
+                    workspace.commit_staged(body),
+                    Ok(Committed::Written { held: None, .. })
+                )
             } else {
                 mini.write_atomic_stream(name, AtomicWriteKind::Bytes, |sink| {
                     sink.write_chunk(b"new")
                 })
+                .is_ok()
             };
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             answers.push((
                 name,
-                written.is_ok(),
+                written,
                 format!("{mode:o}"),
                 std::fs::read_to_string(&path).unwrap(),
             ));
@@ -5541,7 +5679,10 @@ mod tests {
         .join()
         .unwrap()
         .unwrap();
-        assert_eq!(committed.size, 3);
+        let Committed::Written { stat, .. } = &committed else {
+            panic!("the commit was not confirmed: {committed:?}");
+        };
+        assert_eq!(stat.size, 3);
         assert_eq!(
             std::fs::read_to_string(root.path().join("notes/a.md")).unwrap(),
             "new"
@@ -5583,8 +5724,9 @@ mod tests {
     /// A staged write committed create-only takes its name only where
     /// nothing has it: a file another program put at the path after the
     /// body was staged keeps its name and its bytes, the commit is the write
-    /// conflict naming that file's time, and no temporary is left. With
-    /// nothing at the path, the same commit publishes the file.
+    /// conflict naming that file's time with nothing published, and no
+    /// temporary is left. With nothing at the path, the same commit
+    /// publishes the file.
     #[test]
     fn a_create_only_commit_keeps_a_file_put_at_its_path_after_staging() {
         let (_cfg, root, workspace) = workspace_fixture();
@@ -5596,7 +5738,10 @@ mod tests {
         std::fs::write(root.path().join("taken.md"), "theirs").unwrap();
         let theirs = workspace.stat("taken.md").unwrap().mtime_ns;
         let refused = match workspace.commit_staged_create_only(staged) {
-            Err(ChanError::WriteConflict { current_mtime_ns }) => Ok(current_mtime_ns),
+            Err(WriteFailure {
+                error: ChanError::WriteConflict { current_mtime_ns },
+                published: Published::No,
+            }) => Ok(current_mtime_ns),
             other => Err(format!("{other:?}")),
         };
         let free = workspace
@@ -5604,10 +5749,10 @@ mod tests {
                 sink.write_chunk(b"mine")
             })
             .unwrap();
-        let created = workspace
-            .commit_staged_create_only(free)
-            .map(|stat| stat.size)
-            .map_err(|error| error.to_string());
+        let created = match workspace.commit_staged_create_only(free) {
+            Ok(Committed::Written { stat, .. }) => Ok(stat.size),
+            other => Err(format!("{other:?}")),
+        };
         assert_eq!(
             (
                 refused,
@@ -5624,6 +5769,279 @@ mod tests {
                 2
             ),
             "(the taken path's commit, its file, the free path's commit, its file, the entries)"
+        );
+    }
+
+    /// A staged commit's one look after its publication keeps the handle of
+    /// the file the write made, with that file's stat, and the file holds
+    /// exactly the written bytes: one byte more, one byte less, or as many
+    /// other bytes are not what it holds.
+    #[test]
+    fn a_staged_commit_keeps_the_written_file_which_holds_only_its_exact_bytes() {
+        let (_cfg, root, workspace) = workspace_fixture();
+        std::fs::write(root.path().join("a.md"), "old").unwrap();
+        let staged = workspace
+            .stage_atomic_stream("a.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"written")
+            })
+            .unwrap();
+        let (stat, held) = match workspace.commit_staged(staged) {
+            Ok(Committed::Written {
+                stat,
+                held: Some(held),
+            }) => (stat, held),
+            other => panic!("the commit kept no written file: {other:?}"),
+        };
+        let bodies: [&[u8]; 4] = [b"written", b"writtenx", b"writte", b"WRITTEN"];
+        assert_eq!(
+            (stat, bodies.map(|body| held.holds(body))),
+            (workspace.stat("a.md").unwrap(), [true, false, false, false]),
+            "(the look's stat, whether the file holds the written bytes, one byte more, \
+             one byte less, as many other bytes)"
+        );
+    }
+
+    /// The written file is held by node, length and modification time, which
+    /// a rewrite in place of equal length with its time put back keeps, so
+    /// only its bytes and its change time tell: such a rewrite before the
+    /// look (at the folder's sync after the publication) leaves other bytes,
+    /// and one after it that writes the written bytes again moves the change
+    /// time. Neither is the written file holding its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_written_file_does_not_hold_bytes_rewritten_in_place_with_their_mtime_put_back() {
+        use super::durability_hooks::{self, Op};
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        /// Write `bytes` over `path` in place, from its start, and put the
+        /// modification time it had back.
+        fn rewrite_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            let modified = std::fs::metadata(path)?.modified()?;
+            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+            file.write_all(bytes)?;
+            file.set_modified(modified)
+        }
+
+        let (_cfg, root, workspace) = workspace_fixture();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        let target = root.path().join("notes/a.md");
+        std::fs::write(&target, "old").unwrap();
+        let stage = || {
+            workspace
+                .stage_atomic_stream("notes/a.md", AtomicWriteKind::Text, |sink| {
+                    sink.write_chunk(b"written")
+                })
+                .unwrap()
+        };
+        let held = |committed: std::result::Result<Committed, WriteFailure>| match committed {
+            Ok(Committed::Written {
+                held: Some(held), ..
+            }) => held,
+            other => panic!("the commit kept no written file: {other:?}"),
+        };
+
+        let staged = stage();
+        let (on, folder) = (
+            std::thread::current().id(),
+            durability_hooks::node(&root.path().join("notes")).unwrap(),
+        );
+        let synced = AtomicBool::new(false);
+        let rewritten = target.clone();
+        let observer = durability_hooks::observe(move |op| match op {
+            Op::SyncDir(dir)
+                if *dir == folder
+                    && std::thread::current().id() == on
+                    && !synced.swap(true, Ordering::SeqCst) =>
+            {
+                rewrite_in_place(&rewritten, b"WRITTEN")
+            }
+            _ => Ok(()),
+        });
+        let before_look = held(workspace.commit_staged(staged));
+        drop(observer);
+        let other_bytes = (
+            before_look.holds(b"written"),
+            std::fs::read_to_string(&target).unwrap(),
+        );
+
+        let staged = stage();
+        let changed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let _hook = crate::rooted_fs::written_look_hooks::after_look(
+            &workspace.root().join("notes/a.md"),
+            {
+                let (target, changed) = (target.clone(), std::sync::Arc::clone(&changed));
+                move || {
+                    let ctime = |path: &Path| {
+                        let meta = std::fs::metadata(path).unwrap();
+                        (meta.ctime(), meta.ctime_nsec())
+                    };
+                    let before = ctime(&target);
+                    crate::workspace::wait_until_writes_are_stamped_after(&target);
+                    rewrite_in_place(&target, b"written").unwrap();
+                    *changed.lock().unwrap() = Some(ctime(&target) != before);
+                }
+            },
+        );
+        let after_look = held(workspace.commit_staged(staged));
+        let same_bytes = (
+            after_look.holds(b"written"),
+            std::fs::read_to_string(&target).unwrap(),
+            *changed.lock().unwrap(),
+        );
+
+        assert_eq!(
+            (other_bytes, same_bytes),
+            (
+                (false, "WRITTEN".to_string()),
+                (false, "written".to_string(), Some(true))
+            ),
+            "((holds before the look's rewrite, the file), (holds after the look's \
+             rewrite of the written bytes, the file, its change time moved))"
+        );
+    }
+
+    /// A file another program renames over the name between the
+    /// publication and the commit's one look (at the folder's sync) is not
+    /// the written file: the commit answers that file's stat, from the one
+    /// handle its look opened, and holds no file, even where the written
+    /// file is put back at the name right after the look.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_commit_holds_no_file_where_another_took_the_name_before_its_look() {
+        use super::durability_hooks::{self, Op};
+
+        let (_cfg, root, workspace) = workspace_fixture();
+        let notes = root.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let (target, aside, theirs) = (
+            notes.join("a.md"),
+            root.path().join("a.aside"),
+            root.path().join("theirs.md"),
+        );
+        std::fs::write(&target, "old").unwrap();
+        std::fs::write(&theirs, "theirs").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&theirs)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3_600))
+            .unwrap();
+        let their_stat = {
+            let meta = std::fs::metadata(&theirs).unwrap();
+            let modified = meta.modified().unwrap();
+            let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+            (meta.len(), i64::try_from(since.as_nanos()).ok())
+        };
+        let staged = workspace
+            .stage_atomic_stream("notes/a.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"written")
+            })
+            .unwrap();
+        let (on, folder) = (
+            std::thread::current().id(),
+            durability_hooks::node(&notes).unwrap(),
+        );
+        let synced = AtomicBool::new(false);
+        let _observer = durability_hooks::observe({
+            let (target, aside, theirs) = (target.clone(), aside.clone(), theirs.clone());
+            move |op| match op {
+                Op::SyncDir(dir)
+                    if *dir == folder
+                        && std::thread::current().id() == on
+                        && !synced.swap(true, Ordering::SeqCst) =>
+                {
+                    std::fs::rename(&target, &aside)?;
+                    std::fs::rename(&theirs, &target)
+                }
+                _ => Ok(()),
+            }
+        });
+        let _hook = crate::rooted_fs::written_look_hooks::after_look(
+            &workspace.root().join("notes/a.md"),
+            {
+                let (target, aside) = (target.clone(), aside.clone());
+                move || std::fs::rename(aside, target).unwrap()
+            },
+        );
+
+        let answer = match workspace.commit_staged(staged) {
+            Ok(Committed::Written { stat, held }) => {
+                Ok(((stat.size, stat.mtime_ns), held.is_some()))
+            }
+            other => Err(format!("{other:?}")),
+        };
+
+        assert_eq!(
+            (answer, std::fs::read_to_string(&target).unwrap()),
+            (Ok((their_stat, false)), "written".to_string()),
+            "((the look's size and time, whether it held a file), the file at the name)"
+        );
+    }
+
+    /// Once the publication call returned success, a failed sync of the
+    /// file's folder is a publication that cannot be confirmed, the file at
+    /// its name; a publication call that fails without telling may have
+    /// left the write at the name, and the commit is that failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_commit_reports_whether_its_publication_call_returned() {
+        use super::durability_hooks::{self, Op};
+
+        let (_cfg, root, workspace) = workspace_fixture();
+        let notes = root.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(notes.join("a.md"), "old").unwrap();
+        let stage = |body: &'static [u8]| {
+            workspace
+                .stage_atomic_stream("notes/a.md", AtomicWriteKind::Text, move |sink| {
+                    sink.write_chunk(body)
+                })
+                .unwrap()
+        };
+        let read = || std::fs::read_to_string(notes.join("a.md")).unwrap();
+
+        let staged = stage(b"synced");
+        let fault = published_dir_sync_faults::fail_next(&notes).unwrap();
+        let unsynced = match workspace.commit_staged(staged) {
+            Ok(Committed::Unconfirmed { error }) => Ok(error.to_string()),
+            other => Err(format!("{other:?}")),
+        };
+        drop(fault);
+        let after_sync = read();
+
+        let staged = stage(b"refused");
+        let (on, folder) = (
+            std::thread::current().id(),
+            durability_hooks::node(&notes).unwrap(),
+        );
+        let failing = durability_hooks::observe(move |op| match op {
+            Op::Publish { dir, .. } if *dir == folder && std::thread::current().id() == on => {
+                Err(std::io::Error::other("injected publication failure"))
+            }
+            _ => Ok(()),
+        });
+        let unpublished = match workspace.commit_staged(staged) {
+            Err(WriteFailure { error, published }) => Ok((error.to_string(), published)),
+            other => Err(format!("{other:?}")),
+        };
+        drop(failing);
+
+        assert!(
+            matches!(&unsynced, Ok(error) if error.contains("injected directory sync failure")),
+            "{unsynced:?}"
+        );
+        assert!(
+            matches!(
+                &unpublished,
+                Ok((error, Published::Unknown)) if error.contains("injected publication failure")
+            ),
+            "{unpublished:?}"
+        );
+        assert_eq!(
+            (after_sync, read()),
+            ("synced".to_string(), "synced".to_string()),
+            "(the file after the unsynced commit, after the failed publication call)"
         );
     }
 

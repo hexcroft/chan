@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use chan_workspace::{Library, WatchEvent, WatchHandle, Workspace};
 use tokio::sync::{broadcast, watch};
@@ -464,6 +464,25 @@ impl AppState {
             return Err(self.empty_cell());
         };
         Ok(cell.workspace.clone())
+    }
+
+    /// Snapshot the current workspace and the gate's generation together,
+    /// under one read guard of the cell, without waiting for a reset writer:
+    /// a busy cell is [`StateAccessError::Busy`] at once. A reset or an
+    /// import holds the cell's writer while it closes the gate into a new
+    /// generation, so the two are of one workspace. The workspace comes back
+    /// weak, never as the strong clone [`Self::try_workspace`] answers: a
+    /// hosted call that holds it while it waits keeps no reset's or import's
+    /// drain from completing, and checks each lease it is admitted to
+    /// against the generation
+    /// ([`Lease::in_generation`](crate::path_gate::Lease::in_generation)),
+    /// so none reaches a workspace swapped in after the snapshot.
+    pub(crate) fn try_workspace_at(&self) -> Result<(Weak<Workspace>, u64), StateAccessError> {
+        let cell = self.try_workspace_cell()?;
+        let Some(cell) = cell.as_ref() else {
+            return Err(self.empty_cell());
+        };
+        Ok((Arc::downgrade(&cell.workspace), self.gate.generation()))
     }
 
     /// Snapshot the live indexer Arc without waiting for a reset writer.

@@ -85,7 +85,11 @@ CHAN_SERVER_WINDOWS_TESTS := \
 	devserver_handoff::tests::instance_socket_names_are_stable_short_and_scoped \
 	devserver_handoff::tests::listener_round_trip_registered_pipe \
 	atomic_file::tests::write_replaces_a_file_open_by_another_handle \
-	atomic_file::tests::write_onto_a_directory_preserves_its_entries_and_cleans_up
+	atomic_file::tests::write_onto_a_directory_preserves_its_entries_and_cleans_up \
+	mcp_bridge::hosted_tests::bridge_serves_no_session_until_ready \
+	mcp_bridge::hosted_tests::tenant_bridge_waits_for_the_recovery_load \
+	mcp_bridge::hosted_tests::hosted_bridge_reads_the_live_head \
+	mcp_bridge::hosted_tests::hosted_inside_character_offsets_answer_as_standalone
 
 # The chan-workspace tests that drive native rename races, file identity
 # and the judged replace, a promotion's rollback, model cache publication

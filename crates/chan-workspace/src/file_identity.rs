@@ -307,6 +307,83 @@ impl FileJudgment {
     }
 }
 
+/// The file a staged commit wrote, held open by the one look the commit
+/// took at the name after its publication ([`crate::Committed::Written`]):
+/// a regular file with the device and inode, the length and the
+/// modification time the write's temporary had after its last sync. The
+/// look opened it for reading without following a link (Unix:
+/// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`; Windows: a read handle that shares
+/// reading, writing and deleting and opens a reparse point itself), so the
+/// handle reads that file whatever holds the name later.
+///
+/// Node, length and modification time cannot tell the written bytes from a
+/// rewrite in place of equal length with its time put back, so only
+/// [`holds`](Self::holds), which reads the bytes, says the file holds what
+/// was written.
+#[derive(Debug)]
+pub struct WrittenFile {
+    id: FileId,
+    file: cap_std::fs::File,
+}
+
+impl WrittenFile {
+    /// Keep `file`, the handle a look at a published name opened, `looked`
+    /// being the identity read from it, where that is the file `written`
+    /// names, unwritten: the same node, length and modification time. Any
+    /// other file, or a look or a temporary with no identity, is `None`.
+    pub(crate) fn of_look(
+        file: cap_std::fs::File,
+        looked: Option<FileId>,
+        written: Option<FileId>,
+    ) -> Option<Self> {
+        let id = looked?;
+        if !written?.same_file_unwritten(&id) {
+            return None;
+        }
+        Some(Self { id, file })
+    }
+
+    /// Whether the file holds exactly `body`. It is read through the kept
+    /// handle from its start, by reads that name their offset, at most one
+    /// byte past `body`'s length: what it holds must have `body`'s length
+    /// and SHA-256, and the handle's identity read after the read, its
+    /// change time included, must still be the one the look read. So a
+    /// rewrite in place since the look, its modification time put back or
+    /// not, and one during this read are not taken for the written bytes.
+    /// A read or a stat that fails answers false. A write in place that
+    /// lands within the same tick of the file system's clock as the change
+    /// before it moves no change time, so one that races this read inside
+    /// that tick and leaves `body`'s bytes is not seen.
+    pub fn holds(&self, body: &[u8]) -> bool {
+        use sha2::{Digest, Sha256};
+        const CHUNK: usize = 64 * 1024;
+        let bound = body.len().saturating_add(1);
+        let mut chunk = vec![0u8; bound.min(CHUNK)];
+        let mut digest = Sha256::new();
+        let mut read = 0;
+        while read < bound {
+            let want = (bound - read).min(chunk.len());
+            let offset = u64::try_from(read).unwrap_or(u64::MAX);
+            match crate::fs_ops::read_at(&self.file, &mut chunk[..want], offset) {
+                Ok(0) => break,
+                Ok(got) => {
+                    digest.update(&chunk[..got]);
+                    read += got;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        read == body.len()
+            && digest.finalize() == Sha256::digest(body)
+            && self
+                .file
+                .metadata()
+                .and_then(|meta| file_of_open(&self.file, &meta))
+                .is_ok_and(|now| now == Some(self.id))
+    }
+}
+
 /// Why the entry at a name is not a file a judgment can be made of.
 #[derive(Debug)]
 pub(crate) enum Unjudged {
@@ -456,6 +533,34 @@ pub(crate) fn file_of_handle(file: &std::fs::File) -> io::Result<Option<FileId>>
     #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
+        Err(unsupported())
+    }
+}
+
+/// The regular file the open handle `file` is, with its marks, `meta` being
+/// the handle's stat just read: on Unix that stat itself, so the identity
+/// and the stat are one `fstat`; on Windows the handle's file information,
+/// read now, which is no identity (`Ok(None)`) where its length or
+/// modification time is not `meta`'s, since the file changed between the
+/// two queries. `Ok(None)` is also a handle of anything else.
+pub(crate) fn file_of_open(
+    file: &cap_std::fs::File,
+    meta: &cap_std::fs::Metadata,
+) -> io::Result<Option<FileId>> {
+    #[cfg(unix)]
+    {
+        let _ = file;
+        Ok(FileId::from_metadata(meta))
+    }
+    #[cfg(windows)]
+    {
+        let modified = meta.modified().ok().map(|time| time.into_std());
+        Ok(windows::file_of(file)?
+            .filter(|id| id.len == meta.len() && id.modified_time() == modified))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
         Err(unsupported())
     }
 }
@@ -659,7 +764,7 @@ mod windows {
         }
     }
 
-    pub(super) fn file_of(file: &std::fs::File) -> io::Result<Option<FileId>> {
+    pub(super) fn file_of(file: &impl AsRawHandle) -> io::Result<Option<FileId>> {
         let info = information(file)?;
         if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Ok(None);

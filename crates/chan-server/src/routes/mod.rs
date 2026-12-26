@@ -102,12 +102,16 @@ pub(crate) struct BlockingTaskFailed {
     error: JoinError,
 }
 
+impl BlockingTaskFailed {
+    /// The words its answer tells the failure in.
+    pub(crate) fn words(&self) -> String {
+        format!("{} task panicked: {}", self.label, self.error)
+    }
+}
+
 impl IntoResponse for BlockingTaskFailed {
     fn into_response(self) -> Response {
-        crate::error::err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("{} task panicked: {}", self.label, self.error),
-        )
+        crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, self.words())
     }
 }
 
@@ -304,8 +308,17 @@ pub(crate) use extensions::loggable_uri;
 pub use extensions::{
     api_extensions, extension_response_policy, proxy_extension, proxy_extension_root,
 };
+#[cfg(all(test, unix))]
+pub(crate) use files::create_plan_hold;
 pub(crate) use files::{
-    admit_create, editors_closing, editors_frozen_response, session_path, upload_leaf_filename,
+    admit_create, editors_closing, editors_frozen_response, held_preconditions, session_path,
+    upload_leaf_filename, write_hosted_text, write_session_under, DiskWrite, DiskWriteError,
+    FolderLookFailed, HostedIssue, SessionWrite, WriteLease, SESSION_WRITE_DISPATCHES,
+};
+#[cfg(test)]
+pub(crate) use files::{
+    after_preflight_hold, commit_answers, commit_handover_hold, issue_point_hold,
+    judged_again_hold, take_back_hold, write_end_hold,
 };
 pub use files::{
     api_create_file, api_delete_file, api_fs_transfer, api_list_files, api_move, api_read_file,
