@@ -8886,13 +8886,14 @@ export function releaseClassicWrites(opId: string): void {
 /// where the token and the loaded text agree again or the user is asked
 /// again: at an accepted write of the tab, at a conflict answered to a write
 /// built under it, at a write a live session took and could not write to the
-/// file (503 `write_unflushed`) whose text and version the tab names, at a
-/// write built under it that was taken (accepted, or held unwritten by a
-/// session) while a rename moved the tab off its path, and at a load, where
-/// it starts and where it ends, so a click made while the tab loads marks
-/// nothing past that load. Past its end the next save names the tab's base,
-/// its hash included. A write that meets no answer and a save that builds no
-/// write leave it, or the next save would name the hash the user chose to
+/// file (503 `write_unflushed`) whose text and version the tab names, at
+/// any outcome of a write built under it that went out while a rename moved
+/// the tab off its path, back to it included (taken, refused, failed or
+/// unanswered), and at a load, where it starts and where it ends, so a click
+/// made while the tab loads marks nothing past that load. Past its end the
+/// next save names the tab's base, its hash included. A write that meets no
+/// answer or fails where the tab still stands, and a save that builds no
+/// write, leave it, or the next save would name the hash the user chose to
 /// write over and be refused for a file nobody changed since the click. It
 /// goes with the adopted token and so outlives a close: a reopened tab
 /// replays that token. An answer to a write built under it ends it also
@@ -9549,14 +9550,20 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
     // writes after it create only until an answer names a time.
     if (namesFileTime({ mtime: currentMtime, mtime_ns: currentMtimeNs })) found.tab.createOnly = false;
   }
+  // The pass the click's save runs or joins, read in the turn it starts, as a person's Save reads it (`saveTabByPerson`).
+  const own = classicSaveIssue(found.tab);
+  const saving = performSave(found.tab, byOp);
+  const issue = classicSaveIssues.get(found.tab.tabLifetimeId) ?? own;
   try {
-    await performSave(found.tab, byOp);
+    await saving;
   } catch (e) {
     // The modal awaits nothing of the click, so a failed write is said on
     // the tab's save line, as a failed autosave is. The write took a turn
-    // or more: the layout may hold another object for the tab by then.
-    const live = tabOfLife(found.tab) ?? found.tab;
-    sayClassicSaveFailure(live, e);
+    // or more, and its failure is said only to the tab whose text it
+    // carried (`tabOfFailedIssue`): a tab moved meanwhile, back to the same
+    // path included, reloaded or closed is told nothing of it.
+    const live = tabOfFailedIssue(found.tab, issue);
+    if (live !== null) sayClassicSaveFailure(live, e);
   }
 }
 
@@ -10365,6 +10372,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     const current = tabOfWrite(live.id, sentOver);
     // Nothing was sent, and the tab is another writer's or another load's now, or a move this page asked for is taking its path away, which writes the text once it ends (`ownMoveHoldsWrite`): it is left as it is.
     if (e instanceof WriteNotAdmittedError) return refusal === "moving" ? "moving" : null;
+    // A request that went out for a tab that no longer stands where it went settles the Overwrite's choice it carried, whatever its outcome: a refusal, a plain failure, a session's unflushed write naming no version, or no answer. That tab's next save names the base its text descends from, at the path it is at now, and the file there decides it, never the choice's token alone.
+    if (current === null) answerOverwrite(overwriting);
     if (
       e instanceof ApiError &&
       (e.status === 409 || e.status === 428) &&
@@ -10437,14 +10446,12 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     // names nothing of the answer.
     if (e instanceof ApiError && e.status === 503 && apiErrorCode(e) === "write_unflushed") {
       const data = e.data as { authority_version?: number | null; authority_epoch?: string | null } | null;
-      // Without a version the tab has no new base and the choice still
-      // applies to its retry.
+      // Without a version the tab has no new base, and where the tab still
+      // stands where the write went the choice applies to its retry.
       if (typeof data?.authority_version !== "number") throw e;
-      if (current === null) {
-        // A moved or reopened tab keeps its own base. Retire the old
-        // choice so its token alone cannot overwrite a file there.
-        answerOverwrite(overwriting);
-      } else if (holdsWhatWasSentOver(current, sentOver) && answerOverwrite(overwriting)) {
+      // A moved or reopened tab keeps its own base, and its choice was
+      // settled above.
+      if (current !== null && holdsWhatWasSentOver(current, sentOver) && answerOverwrite(overwriting)) {
         current.saved = content;
         current.authorityVersion = data.authority_version;
         current.authorityEpoch = data.authority_epoch ?? null;
@@ -13261,7 +13268,7 @@ export async function saveTab(t: Tab, byOp?: string): Promise<void> {
   await performSave(t, byOp, byOp === undefined ? stripBeforePumpedSave : undefined);
 }
 
-/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab whose text it carried: the same life at the path the write went to with no rename followed since (`tabOfIssue`), holding the buffer of the same load and of no resolution's answer since. A tab closed, reopened, moved (back to the same path included), reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
+/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab whose text it carried: the same life at the path the write went to with no rename followed since, holding the buffer of the same load and of no resolution's answer since (`tabOfFailedIssue`). A tab closed, reopened, moved (back to the same path included), reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
 ///
 /// A Save asked for while a classic save of the tab's life runs joins that save and fails with it (`performSave`), so the write it is judged by is the running save's pass (`ClassicSaveIssue`), not the tab as the Save found it: a write sent before a reload fails over the old load's text, whoever asked last.
 export async function saveTabByPerson(t: FileTab): Promise<void> {
@@ -13272,11 +13279,17 @@ export async function saveTabByPerson(t: FileTab): Promise<void> {
   try {
     await saving;
   } catch (e) {
-    const live = tabOfIssue(t, issue);
-    if (live === null) return;
-    if (tabInstalledLoads.get(live.id) !== issue.installed || tabBufferReplacements.get(live.id) !== issue.replaced) return;
-    sayClassicSaveFailure(live, e);
+    const live = tabOfFailedIssue(t, issue);
+    if (live !== null) sayClassicSaveFailure(live, e);
   }
+}
+
+/// The tab of `t`'s life whose save line a failure of the classic save's pass `issue` is said on: one that stands where the pass found it (`tabOfIssue`), holding the buffer of the same load and of no resolution's answer since. A tab reloaded or given the disk's text meanwhile holds other text than the write carried.
+function tabOfFailedIssue(t: FileTab, issue: ClassicSaveIssue): FileTab | null {
+  const live = tabOfIssue(t, issue);
+  if (live === null) return null;
+  if (tabInstalledLoads.get(live.id) !== issue.installed || tabBufferReplacements.get(live.id) !== issue.replaced) return null;
+  return live;
 }
 
 /// The strip of trailing whitespace a person's Save of a pumped tab makes where their setting asks for it, run by the pump's delegate in the turn the pump takes the Save (`DocSaveDelegate`): one edit of the person's that the Save's own exchange carries and flushes. Made any earlier, the pump's own push would send it ahead of the Save, which could then only learn whether it landed.

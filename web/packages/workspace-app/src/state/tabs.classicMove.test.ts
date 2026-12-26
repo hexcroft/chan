@@ -18,7 +18,9 @@ import {
   conflictDialog,
   dismissConflict,
   layout,
+  overwriteConflictedTab,
   registerSavedStatSink,
+  reloadTabFromDisk,
   reopenClosedTab,
   saveTabByPerson,
   scheduleAutosave,
@@ -452,5 +454,74 @@ test("control: with nothing moved, an autosave's failure is said on the save lin
     token: "5000000005",
     stats: [[A, "5000000005", 5]],
     toasts: [],
+  });
+});
+
+describe("an Overwrite's write that fails", () => {
+  /// The tab's Save meets the write conflict and the person chooses Overwrite: its write is out, held, once this returns. `clicked` is what the dialog's click awaits.
+  async function overwriteOut(): Promise<{ clicked: Promise<void> }> {
+    placeDirty();
+    holdWrites = true;
+    await save();
+    writes[0]!.fail(new ApiError(409, "conflict", { code: "write_conflict", current_mtime: 9, current_mtime_ns: "9000000009" }));
+    await settle();
+    expect(conflictDialog.open, "fixture: the conflict is asked").toBe(true);
+    const clicked = overwriteConflictedTab();
+    await settle();
+    expect(written(), "fixture: Overwrite's write is out").toEqual([{ path: A, text: "mine\n" }, { path: A, text: "mine\n" }]);
+    return { clicked };
+  }
+
+  /// The person's next Save, which lands: where it went and the base text it named.
+  async function nextSave(): Promise<{ path: string; base: unknown }> {
+    holdWrites = false;
+    await save();
+    expect(written(), "fixture: the next Save wrote").toHaveLength(3);
+    const call = vi.mocked(api.write).mock.calls[2]!;
+    return { path: call[0], base: call[5] };
+  }
+
+  const UNFLUSHED_NO_VERSION = () => new ApiError(503, "unflushed", { code: "write_unflushed" });
+
+  test.each([
+    ["404", () => new ApiError(404, "not found")],
+    ["500", () => new ApiError(500, "disk on fire")],
+    ["a live session's unflushed write that names no version", UNFLUSHED_NO_VERSION],
+  ] as const)("out while the tab's file moved away and back, with %s: nothing is said on the save line, and the next Save names the base the tab's text descends from", async (_what, failure) => {
+    const { clicked } = await overwriteOut();
+    await moveAwayAndBack();
+    writes[1]!.fail(failure());
+    await clicked;
+    await settle();
+    await realTick();
+    const line = readTab(ID)?.saveError ?? null;
+
+    expect({ line, next: await nextSave(), escaped }).toEqual({ line: null, next: { path: A, base: "base\n" }, escaped: [] });
+  });
+
+  test("out while a Reload gave the tab the file's text, with 500: nothing is said on the save line of the reloaded tab", async () => {
+    const { clicked } = await overwriteOut();
+    vi.mocked(api.readStream).mockImplementationOnce(async (path) => ({ path, content: "theirs\n", mtime: 9, mtime_ns: "9000000009", writable: true }) as FileResponse);
+    await reloadTabFromDisk(ID);
+    await settle();
+    expect(readTab(ID)?.content, "fixture: the Reload installed the file's text").toBe("theirs\n");
+    writes[1]!.fail(new ApiError(500, "disk on fire"));
+    await clicked;
+    await settle();
+
+    expect({ line: readTab(ID)?.saveError ?? null, saved: readTab(ID)?.saved }).toEqual({ line: null, saved: "theirs\n" });
+  });
+
+  test.each([
+    ["500", () => new ApiError(500, "disk on fire"), "the save request failed (disk on fire)"],
+    ["a live session's unflushed write that names no version", UNFLUSHED_NO_VERSION, "the save request failed (unflushed)"],
+  ] as const)("control: with nothing moved, with %s: the save line says so, and the next Save still writes over by the choice's token, naming no base", async (_what, failure, said) => {
+    const { clicked } = await overwriteOut();
+    writes[1]!.fail(failure());
+    await clicked;
+    await settle();
+    const line = readTab(ID)?.saveError ?? null;
+
+    expect({ line, next: await nextSave() }).toEqual({ line: said, next: { path: A, base: undefined } });
   });
 });
