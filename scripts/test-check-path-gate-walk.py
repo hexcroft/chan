@@ -5894,8 +5894,9 @@ class QualifiedPathTests(NameRuleCase):
 class ParenthesizedPathTypeTests(PinCase):
     """A path parameter's type in parentheses, written so or through a type
     alias, is the type it holds, so its fn is a wrapper as with the bare
-    type; and a wrapper called through a parenthesized self type is a
-    wrapper call."""
+    type, as is a generic bounded through a `where` subject in parentheses
+    (a tuple subject bounds no generic); and a wrapper called through a
+    parenthesized self type is a wrapper call."""
 
     def test_a_parenthesized_path_parameter_type_makes_a_wrapper(self) -> None:
         # The text before the fn, its signature after its name, and the
@@ -5939,6 +5940,43 @@ class ParenthesizedPathTypeTests(PinCase):
         _seed, result = run_seed([_tail(body)], adding(FIXTURE_POLICY, "output_exceptions", exception))
         self.assertPasses(result)
         self.assertNotIn((FILES_RS, "run_note", "path"), result.wrappers)
+
+    def test_a_parenthesized_where_subject_makes_a_wrapper(self) -> None:
+        # rustc warns of the parentheses, so the fn allows them.
+        for subject in ("(P)", "((P))"):
+            with self.subTest(subject=subject):
+                def body(mark: str, subject: str = subject) -> list:
+                    header = f" {EXPECT}" if mark == "header" else ""
+                    call = f" {EXPECT}" if mark == "call" else ""
+                    return [_tail(
+                        "#[allow(unused_parens)]\n"
+                        f"fn save_note<P>(path: &P) -> Result<(), String> where {subject}: AsRef<std::path::Path> {{{header}\n"
+                        f"    crate::store::save_toml(path.as_ref(), &0u8){call}\n}}\n"
+                    )]
+
+                self.assertMarked(body("call"), "wrapper-call")
+                listed = adding(FIXTURE_POLICY, "wrapper_calls", walk.WrapperCall(FILES_RS, "save_note", "crate::store::save_toml", "path.as_ref()"))
+                self.assertMarked(body("header"), "wrapper-unlisted", listed)
+                _seed, result = run_seed(body(""), adding(listed, "wrappers", walk.Wrapper(FILES_RS, "save_note", "path")))
+                self.assertPasses(result)
+                self.assertIn((FILES_RS, "save_note", "path"), result.wrappers)
+
+    def test_a_tuple_where_subject_makes_no_path_parameter(self) -> None:
+        # The bound is on the tuple, a type of its own, and no tuple can
+        # implement `AsRef<Path>`; the signature after the fn's name and
+        # the destination as the walk joins it.
+        shapes = {
+            "a pair": ("<P, Q>(path: P, other: Q) where (P, Q)", "(path,other)"),
+            "a one-tuple": ("<P>(path: P) where (P,)", "(path,)"),
+        }
+        for label, (signature, destination) in shapes.items():
+            with self.subTest(shape=label):
+                body = f"fn run_note{signature}: AsRef<std::path::Path> {{\n    let _ = std::fs::remove_file({destination});\n}}\n"
+                exception = walk.OutputException(FILES_RS, "run_note", "std::fs::remove_file", destination, "a seeded output")
+                _seed, result = run_seed([_tail(body)], adding(FIXTURE_POLICY, "output_exceptions", exception))
+                self.assertPasses(result)
+                self.assertNotIn((FILES_RS, "run_note", "path"), result.wrappers)
+                self.assertNotIn((FILES_RS, "run_note", "other"), result.wrappers)
 
     def test_a_wrapper_called_through_a_parenthesized_self_type(self) -> None:
         for depth in (1, 2):
@@ -6453,6 +6491,151 @@ def _listed(policy, *wrappers: str, calls: tuple = (), writes: tuple = ()):
     )
 
 
+class AmbiguousHeadBindsNothingTests(PinCase):
+    """The block of an `if let`, `while let` or `for` head, or of a
+    `match`, is the first block of the head's level, after an operand:
+    rustc admits no struct literal there. A head that may put another block
+    first (control flow, a loop exit, a closure, a block operand, a `>` that
+    may compare) binds nothing, so each use of its pattern's names stays the
+    wrapper's; and the parameters of a closure in a head end before the
+    first block after them. Each case is a fn body after the wrapper's
+    `use`."""
+
+    # A block after the head's statement that names the wrapper and calls
+    # it with a destination.
+    CALL = '    let _ = f(std::path::Path::new("x"), &0u8);\n'
+    SIBLING = f"{{\n    let f = save_toml; {EXPECT}\n" + CALL + "}\n"
+    LOOPED = _indent(SIBLING, 4)
+
+    CONTROL_FLOW = {
+        "a for head holding an if with a continue": (
+            "loop {\n    for save_toml in if false && continue { [0u8; 0] } else { [0u8; 0] } {}\n" + LOOPED + "    break;\n}\n"
+        ),
+        "a for head holding an if with a labeled break": (
+            "'a: loop {\n    for save_toml in if false && break 'a { [0u8; 0] } else { [0u8; 0] } {}\n" + LOOPED + "    break;\n}\n"
+        ),
+        "a for head holding a match on a continue": (
+            "loop {\n    for save_toml in match continue { _ => [0u8; 0] } {}\n" + LOOPED + "    break;\n}\n"
+        ),
+        "a for head holding a match": (
+            f"for save_toml in match false {{ true => [0u8; 0], false => [0u8; 0] }} {{\n    let _ = save_toml; {EXPECT}\n}}\n"
+            + SIBLING
+        ),
+        "a for head holding an if": (
+            f"for save_toml in if false {{ [0u8; 0] }} else {{ [0u8; 0] }} {{\n    let _ = save_toml; {EXPECT}\n}}\n" + SIBLING
+        ),
+        "an if let head holding an if with a continue": (
+            f"loop {{\n    if let Some(save_toml) = if false && continue {{ Some(0u8) }} else {{ None }} {{}} {EXPECT}\n"
+            + LOOPED + "    break;\n}\n"
+        ),
+        "a while let head holding an if with a labeled break": (
+            f"'a: loop {{\n    while let Some(save_toml) = if false && break 'a {{ Some(0u8) }} else {{ None }} {{}} {EXPECT}\n"
+            + LOOPED + "    break;\n}\n"
+        ),
+        "an if let head holding a match on a continue": (
+            f"loop {{\n    if let Some(save_toml) = match continue {{ _ => Some(0u8) }} {{}} {EXPECT}\n" + LOOPED + "    break;\n}\n"
+        ),
+        "an if let head holding a match": (
+            f"if let Some(save_toml) = match false {{ true => Some(0u8), false => None }} {{ {EXPECT}\n"
+            f"    let _ = save_toml; {EXPECT}\n}}\n" + SIBLING
+        ),
+        "a while let head holding an if": (
+            f"while let Some(save_toml) = if false {{ Some(0u8) }} else {{ None }} {{ {EXPECT}\n"
+            f"    let _ = save_toml; {EXPECT}\n}}\n" + SIBLING
+        ),
+    }
+    # `continue` and `break 'a` end an operand, so the block after one is
+    # the head's; one with a value is followed by the head's block too.
+    LOOP_EXITS = {
+        "a continue": "loop {\n    if let save_toml = continue {}\n" + LOOPED + "    break;\n}\n",
+        "a labeled break": "'a: loop {\n    while let save_toml = break 'a {}\n" + LOOPED + "}\n",
+        "a return with a value": f"if let save_toml = return 0u8 {{\n    let f = save_toml; {EXPECT}\n}}\n",
+        "a break with a value": f"let _ = loop {{\n    if let save_toml = break 0u8 {{\n        let f = save_toml; {EXPECT}\n    }}\n}};\n",
+    }
+    CLOSURES = {
+        "a closure returning never in an if let head": "if let save_toml = || -> ! { loop {} } {}\n" + SIBLING,
+        "a closure returning never in a while let head": "while let save_toml = || -> ! { loop {} } {}\n" + SIBLING,
+        "a closure with a return type": f"if let save_toml = |x: u8| -> u8 {{ x }} {{\n    let f = save_toml; {EXPECT}\n}}\n",
+        "a closure with an expression body": f"if let save_toml = |x: u8| x {{\n    let f = save_toml; {EXPECT}\n}}\n",
+    }
+    CLOSURE_PARAMETERS = {
+        "an expression body": "if let _ = |save_toml: u8| save_toml {}\n" + SIBLING,
+        "a body holding a block": f"if let _ = |save_toml: u8| loop {{\n    break save_toml; {EXPECT}\n}} {{}}\n" + SIBLING,
+    }
+    BLOCK_OPERANDS = {
+        "an unsafe block": f"if let Some(save_toml) = unsafe {{ Some(0u8) }} {{ {EXPECT}\n    let _ = save_toml; {EXPECT}\n}}\n",
+        "a const block": f"if let Some(save_toml) = const {{ Some(0u8) }} {{ {EXPECT}\n    let _ = save_toml; {EXPECT}\n}}\n",
+        "a labeled block": (
+            f"if let Some(save_toml) = 'a: {{ break 'a Some(0u8) }} {{ {EXPECT}\n    let _ = save_toml; {EXPECT}\n}}\n"
+        ),
+        "a block opening the head": f"if let Some(save_toml) = {{ Some(0u8) }} {{ {EXPECT}\n    let _ = save_toml; {EXPECT}\n}}\n",
+        "a block after an operator": (
+            f"if let Some(save_toml) = *{{ &Some(0u8) }} {{ {EXPECT}\n    let _ = save_toml; {EXPECT}\n}}\n"
+        ),
+        "an async block": f"match async {{ 0u8 }} {{\n    save_toml => {{ {EXPECT}\n        let _ = save_toml; {EXPECT}\n    }}\n}}\n",
+        "a macro's braces": f"for save_toml in vec! {{ 1u8 }} {{\n    let _ = save_toml; {EXPECT}\n}}\n",
+    }
+    # A `>` that closes no turbofish compares or shifts: the block after it
+    # is an operand that sees the wrapper.
+    COMPARED_BLOCKS = {
+        "a comparison": f"if let save_toml = 1u8 > {{\n    let f = save_toml; {EXPECT}\n" + CALL + "    0u8\n} {}\n",
+        "a shift": f"while let save_toml = 1u8 >> {{\n    let f = save_toml; {EXPECT}\n" + CALL + "    0u8\n} {\n    break;\n}\n",
+        "a comparison after a turbofish": (
+            f"if let save_toml = None::<u8> > {{\n    let f = save_toml; {EXPECT}\n" + CALL + "    None\n} {}\n"
+        ),
+    }
+    FOUND_BLOCKS = {
+        "a for head over an array": "for save_toml in [0u8] {\n    let _ = save_toml;\n}\n",
+        "an if let head calling a method": "if let Some(save_toml) = [0u8].first().copied() {\n    let _ = save_toml;\n}\n",
+        "a match on a local": (
+            "let x = Some(0u8);\nmatch x {\n    Some(save_toml) => {\n        let _ = save_toml;\n    }\n    None => {}\n}\n"
+        ),
+        "a for head ending in a range": "for save_toml in 0u8.. {\n    let _ = save_toml;\n    break;\n}\n",
+        "a match on an await": (
+            "match std::future::ready(Some(0u8)).await {\n    Some(save_toml) => {\n        let _ = save_toml;\n    }\n"
+            "    None => {}\n}\n"
+        ),
+        "a match on a try": "fn tried() -> Option<u8> {\n    match Some(0u8)? {\n        save_toml => Some(save_toml),\n    }\n}\n",
+        "a while let head ending in a turbofish": "while let Some(save_toml) = None::<Vec<u8>> {\n    let _ = save_toml;\n}\n",
+        "a match on a cast to a higher-ranked type": (
+            "match &(|_: &u8| 0u8) as &dyn for<'a> Fn(&'a u8) -> u8 {\n    save_toml => {\n        let _ = save_toml;\n    }\n}\n"
+        ),
+    }
+
+    @staticmethod
+    def seed(text: str) -> list:
+        return [_body(WrapperValueScopeTests.USE + text)]
+
+    def assertWrapperValues(self, cases: dict) -> None:
+        for label, text in cases.items():
+            with self.subTest(form=label):
+                self.assertMarked(self.seed(text), "wrapper-value")
+
+    def test_control_flow_in_a_head_binds_nothing(self) -> None:
+        self.assertWrapperValues(self.CONTROL_FLOW)
+
+    def test_a_loop_exit_in_a_head_binds_nothing(self) -> None:
+        self.assertWrapperValues(self.LOOP_EXITS)
+
+    def test_a_closure_in_a_head_binds_nothing(self) -> None:
+        self.assertWrapperValues(self.CLOSURES)
+
+    def test_a_closure_parameter_in_a_head_ends_before_the_first_block(self) -> None:
+        self.assertWrapperValues(self.CLOSURE_PARAMETERS)
+
+    def test_a_block_operand_in_a_head_binds_nothing(self) -> None:
+        self.assertWrapperValues(self.BLOCK_OPERANDS)
+
+    def test_a_block_after_a_comparison_or_shift_binds_nothing(self) -> None:
+        self.assertWrapperValues(self.COMPARED_BLOCKS)
+
+    def test_a_head_whose_block_follows_an_operand_binds_over_it(self) -> None:
+        for label, text in self.FOUND_BLOCKS.items():
+            with self.subTest(form=label):
+                _seed, result = run_seed(self.seed(text))
+                self.assertPasses(result)
+
+
 class WrapperValueScopeTests(PinCase):
     """A one-segment wrapper name used as a value is a local only where a
     binding of that name is in scope at the use, as rustc scopes it: a
@@ -6630,6 +6813,215 @@ class WrapperValueScopeTests(PinCase):
             with self.subTest(form=label):
                 _seed, result = run_seed(edits)
                 self.assertPasses(result)
+
+
+class UnsureBindingsBindNothingTests(PinCase):
+    """A wrapper name is a local only where the source surely binds it. A
+    `|` in a `match` branch's pattern opens no closure, nor does one whose
+    list would hold a `;` or `=>`. A `let`, `if let`, `while let`, `for`,
+    branch, parameter or struct pattern field under a `cfg` or `cfg_attr`
+    may not exist and binds nothing; no word inside an attribute and no
+    macro's input in a pattern binds either. A name such a form leaves
+    unbound reads as the wrapper there too."""
+
+    USE = WrapperValueScopeTests.USE
+    DISCARD = "macro_rules! discard {\n    ($x:ident) => {\n        _\n    };\n}\n"
+    assertWrapperValues = WrapperValueScopeTests.assertWrapperValues
+
+    def assertLocals(self, cases: dict) -> None:
+        for label, edits in cases.items():
+            with self.subTest(form=label):
+                _seed, result = run_seed(edits)
+                self.assertPasses(result)
+
+    def test_a_pipe_in_a_match_branch_pattern_opens_no_closure(self) -> None:
+        self.assertWrapperValues({
+            "a leading pipe before a branch block that uses the name": [
+                _body(self.USE + f"match 0u8 {{\n    | 0 => {{\n        let f = save_toml; {EXPECT}\n    }}\n    | _ => {{}}\n}}\n")
+            ],
+            "the same with commas": [
+                _body(self.USE + f"match 0u8 {{\n    | 0 => {{\n        let f = save_toml; {EXPECT}\n    }},\n    | _ => {{}},\n}}\n")
+            ],
+            "a leading pipe pattern's name in the next branch's guard": [
+                _body(
+                    self.USE + "match None::<u8> {\n    | Some(save_toml) => {\n        let _ = save_toml;\n    }\n"
+                    f"    | None if {{\n        let f = save_toml; {EXPECT}\n        true\n    }} => {{}}\n    None => {{}}\n}}\n"
+                )
+            ],
+            "the same with commas and a leading pipe or-pattern": [
+                _body(
+                    self.USE + "match None::<u8> {\n    | Some(save_toml @ 0) => {\n        let _ = save_toml;\n    },\n"
+                    f"    | None | Some(_) if {{\n        let f = save_toml; {EXPECT}\n        true\n    }} => {{}},\n    _ => {{}},\n}}\n"
+                )
+            ],
+            "a leading pipe or-pattern before a branch block that uses the name": [
+                _body(self.USE + f"match 0u8 {{\n    | 0 | 1 => {{\n        let f = save_toml; {EXPECT}\n    }}\n    | _ => {{}}\n}}\n")
+            ],
+            "a leading pipe before a guard that holds a pipe": [
+                _body(
+                    self.USE + f"match 0u8 {{\n    | _ if {{\n        let f = save_toml; {EXPECT}\n        true\n    }} | false => {{}}\n"
+                    "    _ => {}\n}\n"
+                )
+            ],
+            "the same in a later branch": [
+                _body(
+                    self.USE + "match 0u8 {\n    0 => {}\n    1 => {},\n"
+                    f"    | _ if {{\n        let f = save_toml; {EXPECT}\n        true\n    }} | false => {{}}\n    _ => {{}}\n}}\n"
+                )
+            ],
+            # The branch before ends with no `,`, so where this one starts
+            # is unsure: no `|` from the `=>` before it opens a closure.
+            "a pipe in the block-like expression before a branch": [
+                _body(
+                    self.USE + "match 0u8 {\n    0 => if let 10.. | 0 = {\n        let save_toml = 0u8;\n        save_toml\n"
+                    f"    }} {{}} else {{}}\n    | _ if {{\n        let f = save_toml; {EXPECT}\n        true\n    }} | false => {{}}\n"
+                    "    _ => {}\n}\n"
+                )
+            ],
+            # A guard with no block: a closure opened there would hold the
+            # use up to the `=>`.
+            "the same with a guard that holds no block": [
+                _body(
+                    self.USE + "match 0u8 {\n    0 => if let 10.. | 0 = {\n        let save_toml = 0u8;\n        save_toml\n"
+                    f"    }} {{}} else {{}}\n    | _ if [save_toml][0](path, &0u8).is_ok() => {{}} {EXPECT}\n"
+                    "    _ => {}\n}\n"
+                )
+            ],
+        })
+
+    def test_a_closure_list_holding_a_semicolon_or_arrow_is_no_closure(self) -> None:
+        self.assertWrapperValues({
+            "a pipe after a range pattern and a later closure": [
+                _body(self.USE + f"if let 10.. | 0 = 0u8 {{}}\nlet f = save_toml; {EXPECT}\nlet _ = |_: u8| ();\n")
+            ],
+            # A head that holds `continue` leaves the checker unsure which
+            # block is the `match` body, so it reads no branch there.
+            "a leading pipe in a match body the checker cannot place": [
+                _body(
+                    self.USE + "loop {\n    match if true && continue {\n        0u8\n    } else {\n        1u8\n    } {\n"
+                    f"        | 0 => {{\n            let f = save_toml; {EXPECT}\n        }}\n        | _ => {{}}\n    }}\n    break;\n}}\n"
+                )
+            ],
+        })
+
+    def test_closures_and_or_patterns_in_match_branches_still_bind(self) -> None:
+        self.assertLocals({
+            "a closure as a branch's expression": [
+                _body(self.USE + "let _h: fn(u8) -> u8 = match true {\n    true => |save_toml| save_toml,\n    false => |x| x,\n};\n")
+            ],
+            "a closure in a branch's block": [
+                _body(self.USE + "match 0u8 {\n    0 => {\n        let _g = |save_toml: u8| save_toml;\n    }\n    _ => {}\n}\n")
+            ],
+            "a closure in a guard": [
+                _body(self.USE + "match Some(0u8) {\n    Some(n) if [n].iter().any(|&save_toml| save_toml > 0) => {}\n    _ => {}\n}\n")
+            ],
+            "an or-pattern's name in its own branch": [
+                _body(
+                    self.USE + "let r: Result<u8, u8> = Ok(0);\nlet _ = match r {\n    Ok(save_toml) | Err(save_toml) => {\n"
+                    "        let f = save_toml;\n        f\n    }\n};\n"
+                )
+            ],
+            "the same after a leading pipe": [
+                _body(
+                    self.USE + "let r: Result<u8, u8> = Ok(0);\nlet _ = match r {\n    | Ok(save_toml) | Err(save_toml) => {\n"
+                    "        let f = save_toml;\n        f\n    }\n};\n"
+                )
+            ],
+        })
+
+    def test_a_binding_under_cfg_or_cfg_attr_binds_nothing(self) -> None:
+        self.assertWrapperValues({
+            "a let under cfg(any())": [_body(self.USE + f"#[cfg(any())]\nlet save_toml = 0u8;\nlet f = save_toml; {EXPECT}\n")],
+            "a let under cfg(test)": [_body(self.USE + f"#[cfg(test)]\nlet save_toml = 0u8;\nlet f = save_toml; {EXPECT}\n")],
+            "a let under cfg(windows)": [_body(self.USE + f"#[cfg(windows)]\nlet save_toml = 0u8;\nlet f = save_toml; {EXPECT}\n")],
+            "a let under a raw cfg": [_body(self.USE + f"#[r#cfg(any())]\nlet save_toml = 0u8;\nlet f = save_toml; {EXPECT}\n")],
+            "a let under a cfg_attr that yields a cfg": [
+                _body(self.USE + f"#[cfg_attr(not(test), cfg(any()))]\nlet save_toml = 0u8;\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a let under a raw cfg_attr": [
+                _body(self.USE + f"#[r#cfg_attr(not(test), cfg(any()))]\nlet save_toml = 0u8;\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a let under a cfg_attr, which the checker does not evaluate": [
+                _body(self.USE + f"#[cfg_attr(test, allow(unused_variables))]\nlet save_toml = 0u8;\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a let under a cfg past another attribute": [
+                _body(self.USE + f"#[cfg(any())]\n#[allow(unused_variables)]\nlet save_toml = 0u8;\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a for pattern under cfg(test)": [
+                _body(self.USE + f"#[cfg(test)]\nfor save_toml in [0u8] {{\n    let f = save_toml; {EXPECT}\n}}\n")
+            ],
+            "an if let pattern under cfg(any())": [
+                _body(self.USE + f"#[cfg(any())]\nif let Some(save_toml) = Some(0u8) {{ {EXPECT}\n    let f = save_toml; {EXPECT}\n}}\n")
+            ],
+            "a labeled while let pattern under cfg(any())": [
+                _body(
+                    self.USE + f"#[cfg(any())]\n'outer: while let Some(save_toml) = None::<u8> {{ {EXPECT}\n"
+                    f"    let f = save_toml; {EXPECT}\n    break 'outer;\n}}\n"
+                )
+            ],
+            "a match branch under cfg(any())": [
+                _body(
+                    self.USE + f"match Some(0u8) {{\n    #[cfg(any())]\n    Some(save_toml) => {{ {EXPECT}\n"
+                    f"        let f = save_toml; {EXPECT}\n    }}\n    _ => {{}}\n}}\n"
+                )
+            ],
+            "a fn parameter under cfg(any())": [
+                _top(self.USE), _tail(f"fn keep(#[cfg(any())] save_toml: u8) -> u8 {{\n    let f = save_toml; {EXPECT}\n    0\n}}\n")
+            ],
+            "a fn parameter under cfg(test)": [
+                _top(self.USE), _tail(f"fn keep(#[cfg(test)] save_toml: u8) -> u8 {{\n    let f = save_toml; {EXPECT}\n    0\n}}\n")
+            ],
+            "a nested fn's parameter under cfg(any())": [
+                _body(self.USE + f"fn inner(#[cfg(any())] save_toml: u8) {{\n    let f = save_toml; {EXPECT}\n}}\n")
+            ],
+            "a closure parameter under cfg(any())": [
+                _body(self.USE + f"let g = |#[cfg(any())] save_toml: u8| {{\n    let f = save_toml; {EXPECT}\n}};\n")
+            ],
+            "a struct pattern field under cfg(any())": [
+                _body(self.USE + f"let Boxed {{ x: _, #[cfg(any())] save_toml }} = Boxed {{ x: 0 }}; {EXPECT}\nlet f = save_toml; {EXPECT}\n")
+            ],
+        })
+
+    def test_the_words_inside_an_attribute_bind_nothing(self) -> None:
+        self.assertWrapperValues({
+            "a struct pattern field's attribute": [
+                _body(self.USE + f"let Boxed {{ #[allow(save_toml)] x }} = Boxed {{ x: 0 }}; {EXPECT}\nlet f = (save_toml, x); {EXPECT}\n")
+            ],
+            "a closure parameter's attribute": [
+                _body(self.USE + f"let g = |#[allow(save_toml)] x: u8| {{ {EXPECT}\n    let f = (save_toml, x); {EXPECT}\n}};\n")
+            ],
+        })
+
+    def test_an_attribute_that_removes_nothing_keeps_the_binding(self) -> None:
+        self.assertLocals({
+            "a let": [_body(self.USE + "#[allow(unused_variables)]\nlet save_toml = 0u8;\nlet f = save_toml;\n")],
+            "a fn parameter": [
+                _top(self.USE), _tail("fn keep(#[allow(unused_variables)] save_toml: u8) -> u8 {\n    let f = save_toml;\n    f\n}\n")
+            ],
+            "a closure parameter": [_body(self.USE + "let _g = |#[allow(unused_variables)] save_toml: u8| save_toml;\n")],
+            "a struct pattern field": [
+                _body(self.USE + "let Boxed { #[allow(unused_variables)] save_toml } = Boxed { save_toml: 0 };\nlet f = save_toml;\n")
+            ],
+        })
+
+    def test_a_macro_in_a_pattern_binds_nothing(self) -> None:
+        self.assertWrapperValues({
+            "a let pattern": [
+                _top(self.DISCARD), _body(self.USE + f"let discard!(save_toml) = 0u8; {EXPECT}\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a for pattern": [
+                _top(self.DISCARD),
+                _body(self.USE + f"for discard!(save_toml) in [0u8] {{ {EXPECT}\n    let f = save_toml; {EXPECT}\n}}\n"),
+            ],
+            "a closure parameter": [
+                _top(self.DISCARD),
+                _body(self.USE + f"let g = |discard!(save_toml): u8| {{ {EXPECT}\n    let f = save_toml; {EXPECT}\n}};\n"),
+            ],
+            "a fn parameter": [
+                _top(self.DISCARD + self.USE),
+                _tail(f"fn keep(discard!(save_toml): u8) -> u8 {{ {EXPECT}\n    let f = save_toml; {EXPECT}\n    0\n}}\n"),
+            ],
+        })
 
 
 class WrapperFixedPointTests(PinCase):
