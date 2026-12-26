@@ -540,7 +540,10 @@ describe("/api/move: an outcome the page cannot know", () => {
     });
   });
 
-  test("another status: the one listing of the tree goes out once the move has ended, with no path still leaving by it", async () => {
+  test.each([
+    ["another status", new ApiError(502, "bad gateway"), "move failed: bad gateway"],
+    ["no answer in time", new UncertainOutcomeError("POST", "/api/move", 10_000), "move may have completed: no answer within 10 s"],
+  ] as const)("%s: the one listing of the tree goes out once the move has ended, with no path still leaving by it", async (_what, failure, status) => {
     tree.entries = [];
     const listed = vi.mocked(api.list).mock.calls.length;
     const move = await sendMove("notes", "archive");
@@ -550,10 +553,10 @@ describe("/api/move: an outcome the page cannot know", () => {
       if (dir === "") leaving.push(leavesByOwnMove(A));
       return [folder("archive")];
     });
-    await move.fail(new ApiError(502, "bad gateway"));
+    await move.fail(failure);
 
     expect({ out, leaving, refreshes: rootListingsSince(listed), tree: tree.entries.map((e) => e.path), line: ui.status }).toEqual({
-      out: true, leaving: [false], refreshes: 1, tree: ["archive"], line: "move failed: bad gateway",
+      out: true, leaving: [false], refreshes: 1, tree: ["archive"], line: status,
     });
   });
 
@@ -743,7 +746,10 @@ describe("/api/fs/transfer", () => {
     });
   });
 
-  test("a move that failed with another status: the one listing of the tree goes out once the move has ended, with no source still leaving by it", async () => {
+  test.each([
+    ["another status", new ApiError(502, "bad gateway"), "move failed: bad gateway"],
+    ["no answer in time", new UncertainOutcomeError("POST", "/api/fs/transfer", 10_000), "move may have completed: no answer within 10 s"],
+  ] as const)("a move that failed with %s: the one listing of the tree goes out once the move has ended, with no source still leaving by it", async (_what, failure, status) => {
     tree.entries = [];
     const listed = vi.mocked(api.list).mock.calls.length;
     const move = await sendTransfer(["notes/a.md", "notes/b.md"], "out");
@@ -753,10 +759,10 @@ describe("/api/fs/transfer", () => {
       if (dir === "") leaving.push(leavesByOwnMove(A));
       return [folder("out")];
     });
-    await move.fail(new ApiError(502, "bad gateway"));
+    await move.fail(failure);
 
     expect({ out, leaving, refreshes: rootListingsSince(listed), tree: tree.entries.map((e) => e.path), line: ui.status }).toEqual({
-      out: true, leaving: [false], refreshes: 1, tree: ["out"], line: "move failed: bad gateway",
+      out: true, leaving: [false], refreshes: 1, tree: ["out"], line: status,
     });
   });
 
@@ -784,6 +790,23 @@ describe("/api/fs/transfer", () => {
     await settle();
 
     expect(rootListingsSince(listed)).toBe(0);
+  });
+
+  // A guard: a copy that got no answer in time may have landed, so the tree is listed once for it, as for a move.
+  test("a copy that got no answer in time: the tree is listed once, and the line says the paste may have completed (control)", async () => {
+    tree.entries = [];
+    fbClipboardSet("copy", ["notes/a.md"]);
+    const done = fbClipboardPaste("out");
+    await settle();
+    const listed = vi.mocked(api.list).mock.calls.length;
+    vi.mocked(api.list).mockResolvedValue([folder("out")]);
+    transfers.at(-1)!.fail(new UncertainOutcomeError("POST", "/api/fs/transfer", 10_000));
+    await done;
+    await settle();
+
+    expect({ refreshes: rootListingsSince(listed), tree: tree.entries.map((e) => e.path), line: ui.status }).toEqual({
+      refreshes: 1, tree: ["out"], line: "paste may have completed: no answer within 10 s",
+    });
   });
 
   const MOVED = [{ from: "notes/a.md", to: "out/a.md" }, { from: "notes/b.md", to: "out/b.md" }];

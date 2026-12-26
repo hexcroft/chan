@@ -7292,11 +7292,12 @@ async function performMove(
     if (!answered) {
       const refusal = readMoveRefusal(e);
       answerOwnMove(move, path, refusal);
-      // The rename may have landed with no answer to say so: the tree is listed once, to show what the server holds, as a lost answer's report lists it itself.
-      relist = refusal.kind === "unknown" && !isUncertainOutcome(e);
+      // The rename may have landed with no answer to say so, or none within the deadline: the tree is listed once, to show what the server holds.
+      relist = refusal.kind === "unknown";
     }
+    // The deadline's sentence, with no listing of its own: the one listing goes out once the move has ended.
     ui.status =
-      reportUncertainOutcome(action, e, settleChanged) ?? `${failed}: ${(e as Error).message}`;
+      reportUncertainOutcome(action, e, null) ?? `${failed}: ${(e as Error).message}`;
   } finally {
     if (movingTimer) clearTimeout(movingTimer);
     if (ui.status === "Moving...") ui.status = null;
@@ -7409,7 +7410,7 @@ async function performTransferInto(
     : [];
   for (const source of movingSources) movingPaths.add(source);
   const move = issueOwnMove(movingSources);
-  // Whether a failure that may have moved items asks for the tree to be listed once the move has ended.
+  // Whether a failure that may have moved or copied items asks for the tree to be listed once the transfer has ended.
   let relist = false;
   try {
     let resp: TransferResponse;
@@ -7418,10 +7419,11 @@ async function performTransferInto(
     } catch (err) {
       // A transfer that failed may have moved the items before the one that failed, and its answer names none.
       for (const source of movingSources) answerOwnMove(move, source, { kind: "unknown" });
-      // Items may have moved with no answer to say which: the tree is listed once, to show what the server holds, as a lost answer's report lists it itself.
-      relist = op === "move" && !isUncertainOutcome(err);
+      // Items may have moved with no answer to say which, and a copy with no answer within the deadline may have landed: the tree is listed once, to show what the server holds.
+      relist = op === "move" || isUncertainOutcome(err);
+      // The deadline's sentence, with no listing of its own: the one listing goes out once the transfer has ended.
       ui.status =
-        reportUncertainOutcome(action, err, settleChanged) ?? `${label}: ${(err as Error).message}`;
+        reportUncertainOutcome(action, err, null) ?? `${label}: ${(err as Error).message}`;
       return [];
     }
     const evidence = op === "move" ? readTransferAnswer(sources, destDir, resp) : null;
