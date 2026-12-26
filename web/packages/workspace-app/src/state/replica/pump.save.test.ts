@@ -246,6 +246,20 @@ describe("a Save's result comes from its own exchange", () => {
     expect(t.pump.reading()).toMatchObject({ flushError: "EIO", recordFailure: null, status: "unsaved" });
   });
 
+  it("is flush-error on a final flush with an error that the session's close ends the reply behind", async () => {
+    const { t, saved, push } = savingPrefix();
+    expect(await answered(t, [hello(), resume(1), ...STATE, echo(push), pushOk(2), flushFrame(true, "EIO"), { type: "closed" }], saved)).toBe("flush-error");
+  });
+
+  // Green at both: a frame read after the flush, the reply going on, makes it no final flush, an error included.
+  it("is unknown on a final flush with an error that a later frame follows in a reply that goes on to its end", async () => {
+    const t = rig();
+    live(t);
+    const saved = t.pump.save();
+    const frames = [hello(), resume(1), ...STATE, flushFrame(true, "EIO"), flushFrame(true, "EIO"), peer(1, { from: 1, insert: "!" }, 1)];
+    expect(await answered(t, frames, saved)).toBe("unknown");
+  });
+
   it("reads only the final flush: an earlier error flush followed by a clean one is saved", async () => {
     const { t, saved, push } = savingPrefix();
     const frames = [hello(), resume(1), ...STATE, flushFrame(true, "EIO"), echo(push), pushOk(2), flushFrame(false)];
@@ -350,6 +364,30 @@ describe("Saves in a row", () => {
     await settle();
     expect(await second).toBe("unproved-concurrent-activity");
     expect(t.net.sockets).toHaveLength(2);
+  });
+
+  it("tells each call once the exchange that answers it goes out, a call that joined the waiting Save included, and tells a Save a frozen pump answers that nothing went", async () => {
+    const t = rig();
+    t.pump.start();
+    type(t, "b");
+    t.net.socket.drop();
+    const first = { sent: false };
+    const joined = { sent: false };
+    void t.pump.save(first);
+    void t.pump.save(joined);
+    const waiting = { first: first.sent, joined: joined.sent, syncs: t.net.syncs.length };
+    reply(t.net.syncs[0], [hello(), resume(1), ...STATE]);
+    await settle();
+    const dispatched = { first: first.sent, joined: joined.sent, syncs: t.net.syncs.length };
+    t.pump.freeze();
+    const frozen = { sent: false };
+    const result = await t.pump.save(frozen);
+
+    expect({ waiting, dispatched, frozen: { sent: frozen.sent, result, syncs: t.net.syncs.length } }).toEqual({
+      waiting: { first: false, joined: false, syncs: 1 },
+      dispatched: { first: true, joined: true, syncs: 2 },
+      frozen: { sent: false, result: "unavailable", syncs: 2 },
+    });
   });
 
   it("reads unsaved, not offline, while its own exchange is out, and saved once it answers", async () => {

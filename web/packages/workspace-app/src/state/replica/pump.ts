@@ -269,6 +269,11 @@ export type SaveResult =
   | "missing"
   | "moving";
 
+/// What a caller of `save` learns of its Save beside the result: `sent` turns true once the exchange that answers the Save goes out, before that answer. A Save answered with nothing sent, held as `moving` or answered before any exchange could go (a frozen, stopped or retired pump, or a name the page does not hold), leaves it false.
+export interface SaveNote {
+  sent: boolean;
+}
+
 export type SettleResult = "settled" | "down" | "abort" | "deadline";
 
 export interface Wake {
@@ -283,8 +288,8 @@ export interface ReplicaPump {
   kick(): void;
   /// Foreground, online, resume or persisted pageshow.
   wake(info: Wake): void;
-  /// A call while an earlier Save waits for dispatch joins it; a call after that Save's exchange went out gets an exchange of its own, after that one. During a follow or an absence check it answers `moving` at once, sending nothing; a Save still waiting when one starts answers so too, and one whose exchange it cuts short answers what that exchange already read of a failure, else unknown.
-  save(): Promise<SaveResult>;
+  /// A call while an earlier Save waits for dispatch joins it; a call after that Save's exchange went out gets an exchange of its own, after that one. During a follow or an absence check it answers `moving` at once, sending nothing; a Save still waiting when one starts answers so too, and one whose exchange it cuts short answers what that exchange already read of a failure, else unknown. `note` is told when the exchange that answers the call goes out (`SaveNote`).
+  save(note?: SaveNote): Promise<SaveResult>;
   reading(): PumpReading;
   /// A read of the path named the disk side its conflict holds now, which can be ahead of the frame that tells the pump of it: while the pump holds a conflict, that side is the one an Overwrite decides over. A read never starts a conflict the pump has not heard.
   heardConflictDisk(disk: ConflictDiskSide): void;
@@ -356,6 +361,8 @@ interface Dial {
 interface SaveRun {
   readonly promise: Promise<SaveResult>;
   resolve(result: SaveResult): void;
+  /// The notes of the calls the Save answers, its joiners' included.
+  readonly notes: SaveNote[];
 }
 
 /// One sync exchange. Its reply answers what the request asked, in order: the attach (a resume, followed by its own flush state, or a snapshot), then the push it carried, then the forced final flush when it asked for one.
@@ -377,7 +384,7 @@ interface Exchange {
   /// A reply to the embedded push, or a reset answer, which skips it.
   pushAnswered: boolean;
   pushFailed: boolean;
-  /// The forced final flush, while it is the last frame read.
+  /// The forced final flush, while it is the last frame read, and through the reading of the frame after it: a terminal there ends the reply with the flush its last answer (`#replied`).
   final: FlushFrame | null;
 }
 
@@ -487,7 +494,7 @@ function saveRun(): SaveRun {
   const promise = new Promise<SaveResult>((done) => {
     resolve = done;
   });
-  return { promise, resolve };
+  return { promise, resolve, notes: [] };
 }
 
 function syncBody(fields: SyncFields, query: AttachQuery, push: PushFrame | null, flush: boolean): SyncBody {
@@ -646,12 +653,16 @@ class Pump implements ReplicaPump {
     });
   }
 
-  save(): Promise<SaveResult> {
+  save(note?: SaveNote): Promise<SaveResult> {
     if (this.#retired) return Promise.resolve("unavailable");
-    if (this.#saveWaiting !== null) return this.#saveWaiting.promise;
+    if (this.#saveWaiting !== null) {
+      if (note !== undefined) this.#saveWaiting.notes.push(note);
+      return this.#saveWaiting.promise;
+    }
     // Where the file is, or whether it is, is being found out: a write now could land at a path the document left, so nothing waits for it either.
     if (this.#placeUnresolved()) return Promise.resolve("moving");
     const run = saveRun();
+    if (note !== undefined) run.notes.push(note);
     this.#saveWaiting = run;
     // Dispatch waits for any exchange in flight; the drive at the end of this transition sends it when none is.
     this.#continue(null, () => this.#host.drainInput());
@@ -2038,6 +2049,8 @@ class Pump implements ReplicaPump {
     };
     ex.timer = this.#clock.setTimeout(() => this.#continue(gen, () => this.#endExchange(ex, "unknown", "backoff")), SYNC_TIMEOUT_MS);
     this.#http = ex;
+    // The Save goes out here, and only here: its answer is this exchange's.
+    for (const note of save?.notes ?? []) note.sent = true;
     if (push !== null) {
       this.#slot = { gen, client: push.updates[0].clientID, upTo: push.updates[push.updates.length - 1].seq };
     }
@@ -2062,9 +2075,9 @@ class Pump implements ReplicaPump {
       if (this.#refusedPush === null) this.#exchangeRefused = null;
       for (const frame of body.frames) {
         if (this.#http !== ex) return;
-        // Only the reply's last frame can be its final flush.
-        ex.final = null;
         this.#frame(ex.conn, frame);
+        // Only the reply's last frame can be its final flush: once a frame after it is read, it is not. A terminal behind it is read while it still stands, so a Save that terminal cuts short answers the error the flush carried.
+        if (!isRecord(frame) || frame.type !== "flush") ex.final = null;
       }
       // The last frame may have ended the exchange as any earlier one could: then nothing of it is read as whole.
       if (this.#http !== ex) return;

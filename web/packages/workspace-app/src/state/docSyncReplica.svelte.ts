@@ -592,10 +592,11 @@ export function replicaSaveOutcome(tab: FileTab): ReplicaSaveOutcome | null {
   return o !== undefined && outcomeStands(tab, o, reading) ? o.shown : null;
 }
 
-function recordOutcome(t: FileTab, pump: ReplicaPump, result: SaveResult): void {
+/// Records what a Save answered as `t`'s outcome; `sent` says whether the Save's own exchange went out.
+function recordOutcome(t: FileTab, pump: ReplicaPump, result: SaveResult, sent: boolean): void {
   const reading = untrack(() => replicaReadingOf(t));
-  // A Save held while the place is found out sent nothing: a cut-short Save's unknown stands over it.
-  if (result === "moving" && outcomes.get(t.tabLifetimeId)?.cut === true) return;
+  // A Save that sent nothing, held while the place is found out or answered before any exchange could go, leaves a cut-short Save's unknown standing: only the answer of a Save that went out replaces it.
+  if (!sent && outcomes.get(t.tabLifetimeId)?.cut === true) return;
   endOutcome(t);
   forgetClosedOutcomes();
   const held = isHeld(result) ? heldReason(result, reading) : null;
@@ -666,13 +667,14 @@ registerLiveSessionKind({
     const pump = pumpOfLife(t);
     if (pump === undefined) return "classic";
     const before = liveTabOfLife(t) ?? t;
-    // A cut-short Save's unknown is ended by the answer of a Save that went out, never by one held at once.
+    // A cut-short Save's unknown is ended by the answer of a Save that went out, never by one held at once or one that could not go.
     if (outcomes.get(before.tabLifetimeId)?.cut !== true) endOutcome(before);
     beforeSave?.();
-    const result = await pump.save();
+    const note = { sent: false };
+    const result = await pump.save(note);
     const live = liveTabOfLife(t);
     if (live === null || !stillServes(pump)) return "held";
-    recordOutcome(live, pump, result);
+    recordOutcome(live, pump, result, note.sent);
     return isHeld(result) ? "held" : result === "unproved-concurrent-activity" ? "unproved" : "saved";
   },
   // A pump lets go only when its hub does: never at a view's leaving or a session's release. A rename takes the tab off the pump's path; the pump finds that at its next turn and stops, so its readers hear of it now.

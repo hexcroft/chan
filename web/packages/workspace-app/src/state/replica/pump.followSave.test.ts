@@ -1,4 +1,4 @@
-// An explicit Save while a pumped document's place is being found out (its pump follows the moved file, or checks whether the file is gone) answers `moving` at once and sends nothing: where a write would land is not known yet. A Save still waiting behind an exchange when a follow starts answers the same way in that turn and is never sent after. A Save whose own exchange the follow cuts short answers what that exchange already read of a failure, and otherwise unknown, never a result the cut itself decides.
+// An explicit Save while a pumped document's place is being found out (its pump follows the moved file, or checks whether the file is gone) answers `moving` at once and sends nothing: where a write would land is not known yet. A Save still waiting behind an exchange when a follow starts answers the same way in that turn and is never sent after. A Save whose own exchange the follow cuts short answers what that exchange already read of a failure, the error of its forced flush read just ahead of the word included, and otherwise unknown, never a result the cut itself decides.
 
 import { describe, expect, it } from "vitest";
 import { ATTACH_RETRY_MIN_MS, createPump, type PumpSocket, type SaveResult } from "./pump";
@@ -146,5 +146,51 @@ describe("controls", () => {
     await settle();
 
     expect({ at: t.host.at, flush: body.flush, result: await saving }).toEqual({ at: { path: B, renames: 1 }, flush: true, result: "saved" });
+  });
+});
+
+describe("a Save whose own reply read the error of its forced flush, with a word behind it that the place is unresolved", () => {
+  /// A live socket, a Save carrying `b`, and its reply in order: the resume with its own disk state, the push's echo and ok, the forced flush's error, then `behind`.
+  async function failedFlushThen(t: Rig, ...behind: unknown[]): Promise<SaveResult> {
+    live(t);
+    const saving = saveTyping(t, "b");
+    const p = t.net.sync.body.push!;
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), echo(p), pushOk(2), flushFrame(true, "EIO"), ...behind]);
+    await settle();
+    return saving;
+  }
+
+  it("answers flush-error when a move behind it starts a follow, the error latched", async () => {
+    const t = rig();
+    const result = await failedFlushThen(t, moved(A, B, false));
+
+    expect({ result, following: t.pump.following()?.phase, error: t.pump.reading().flushError }).toEqual({ result: "flush-error", following: "old-path", error: "EIO" });
+  });
+
+  it("answers flush-error when a removed behind it starts the check", async () => {
+    const t = rig();
+    const result = await failedFlushThen(t, { type: "removed" });
+
+    expect({ result, checking: t.pump.reading().checking }).toEqual({ result: "flush-error", checking: true });
+  });
+
+  // Green at both: with nothing behind it the forced flush is the reply's last frame.
+  it("answers flush-error with nothing behind it", async () => {
+    const t = rig();
+    const result = await failedFlushThen(t);
+
+    expect({ result, following: t.pump.following(), error: t.pump.reading().flushError }).toEqual({ result: "flush-error", following: null, error: "EIO" });
+  });
+
+  // Green at both: an error the server restates ahead of the push's reply is the disk's state, not this Save's flush.
+  it("answers unknown when the only error was restated ahead of the push's reply, and a move behind that reply starts a follow", async () => {
+    const t = rig();
+    live(t);
+    const saving = saveTyping(t, "b");
+    const p = t.net.sync.body.push!;
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), flushFrame(true, "EIO"), echo(p), pushOk(2), moved(A, B, false)]);
+    await settle();
+
+    expect({ result: await saving, following: t.pump.following()?.phase }).toEqual({ result: "unknown", following: "old-path" });
   });
 });

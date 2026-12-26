@@ -289,4 +289,36 @@ describe("a Save while the pump follows the tab's moved file", () => {
     await saveTab(readTab(TAB)!);
     expect(seen()).toEqual({ field: null, outcome: { result: "saved", line: null } });
   });
+
+  test("whose exchange the follow cut short keeps its unknown over a Save after the follow that a frozen pump could not send, until a Save that goes out answers", async () => {
+    await pumped();
+    const late = deferred<SyncReply>();
+    const sync = vi.spyOn(api, "docSync").mockReturnValueOnce(late.promise);
+    const saving = saveTab(readTab(TAB)!);
+    await turns();
+    late.resolve({ status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), moved(PATH, B, false)] } });
+    await saving;
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    lastDocSocket().deliver(hello(), moved(PATH, B, true));
+    await turns();
+    lastDocSocket().deliver(hello(), resume(1, L1));
+    await turns();
+    const unknown = { result: "unknown", line: `Not saved: ${UNKNOWN}` };
+    const followed = { path: readTab(TAB)!.path, ...seen() };
+
+    const pump = pumpFor(TAB)!;
+    pump.freeze();
+    await saveTab(readTab(TAB)!);
+    const frozen = { syncs: sync.mock.calls.length, ...seen() };
+    pump.thaw();
+    await turns();
+    sync.mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(false)] } });
+    await saveTab(readTab(TAB)!);
+
+    expect({ followed, frozen, sent: seen() }).toEqual({
+      followed: { path: B, field: UNKNOWN, outcome: unknown },
+      frozen: { syncs: 1, field: UNKNOWN, outcome: unknown },
+      sent: { field: null, outcome: { result: "saved", line: null } },
+    });
+  });
 });
