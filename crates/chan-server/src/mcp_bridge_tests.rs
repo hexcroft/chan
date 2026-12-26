@@ -22,6 +22,12 @@ use crate::control_socket::transport;
 /// long before this; a step that never comes ends the test red, not hung.
 pub(super) const BOUND: Duration = Duration::from_secs(30);
 
+/// How long a test waits to see a server send nothing where it must send
+/// nothing. A server that should not answer yet and does answers well within
+/// this; one that waits as it should sends nothing at all, so the wait never
+/// ends a green run red.
+const QUIET: Duration = Duration::from_millis(300);
+
 /// A line-framed MCP client of a bridge or of a standalone server.
 pub(super) struct Client {
     read: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
@@ -107,15 +113,20 @@ impl Client {
             Err(_) => "open".to_owned(),
             Ok(Ok(0)) => "ended".to_owned(),
             Ok(Ok(_)) => format!("answered {line}"),
-            Ok(Err(error))
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-                ) =>
-            {
-                "ended".to_owned()
-            }
-            Ok(Err(error)) => format!("failed {error}"),
+            Ok(Err(error)) => failed_read(&error),
+        }
+    }
+
+    /// How the server met the client within `bound`, nothing taken from the
+    /// stream, so the replies are still there to read: `answered` where any
+    /// byte came, `open` where nothing came, else how the connection ended
+    /// with nothing sent, as [`Self::ending`] names it.
+    pub(super) async fn met(&mut self, bound: Duration) -> String {
+        match tokio::time::timeout(bound, self.read.fill_buf()).await {
+            Err(_) => "open".to_owned(),
+            Ok(Ok([])) => "ended".to_owned(),
+            Ok(Ok(_)) => "answered".to_owned(),
+            Ok(Err(error)) => failed_read(&error),
         }
     }
 
@@ -125,6 +136,16 @@ impl Client {
         self.send(&tool_call(id, name, arguments)).await;
         let replies = self.replies(&[id]).await;
         answer(&replies[&id])
+    }
+}
+
+/// What a client's read that failed tells of its connection: a reset or a
+/// broken pipe ended it, which a close over data the server left unread
+/// makes on a Unix socket; any other failure is named.
+fn failed_read(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => "ended".to_owned(),
+        _ => format!("failed {error}"),
     }
 }
 
@@ -365,9 +386,12 @@ async fn send_requests(client: &mut Client) {
     client.send(&tool_call(3, "list_files", json!({}))).await;
 }
 
-/// What a client that sent [`send_requests`] was answered: the server's
-/// name, the page `read_file` served, and what `list_files` answered.
-async fn answered(client: &mut Client) -> (Value, Result<Value, Value>, Result<Value, Value>) {
+/// The answers to [`send_requests`]: the server's name, the page
+/// `read_file` served, and what `list_files` answered.
+type Answers = (Value, Result<Value, Value>, Result<Value, Value>);
+
+/// What a client that sent [`send_requests`] was answered.
+async fn answered(client: &mut Client) -> Answers {
     let replies = client.replies(&[1, 2, 3]).await;
     let page = answer(&replies[&2]).map(|page| page["content"].clone());
     let listed = answer(&replies[&3]).map_err(|error| error["message"].clone());
@@ -376,6 +400,16 @@ async fn answered(client: &mut Client) -> (Value, Result<Value, Value>, Result<V
         page,
         listed,
     )
+}
+
+/// What a client that sent [`send_requests`] was answered, or, where the
+/// server sent nothing, how it met the client ([`Client::met`]): a session
+/// that ends unserved fails the caller's assertion, not a read here.
+async fn answered_or_not(client: &mut Client) -> Result<Answers, String> {
+    match client.met(BOUND).await.as_str() {
+        "answered" => Ok(answered(client).await),
+        met => Err(met.to_owned()),
+    }
 }
 
 fn first_looks(sessions: &watch::Receiver<Sessions>) -> Vec<FirstLook> {
@@ -459,13 +493,14 @@ async fn bridge_serves_no_session_until_ready() {
         send_requests(&mut client).await;
         assert_eq!(
             (
-                answered(&mut client).await,
+                answered_or_not(&mut client).await,
                 probes.counts(),
                 first_looks(&sessions)
             ),
-            (served, (1, 1), vec![FirstLook::Immediate]),
-            "ready before the bridge bound, its sender gone: (what a client was answered, the \
-             adapter's reads and the resolver's calls, the session's first look)"
+            (Ok(served), (1, 1), vec![FirstLook::Immediate]),
+            "ready before the bridge bound, its sender gone: (what a client was answered, or \
+             how its connection ended unanswered, the adapter's reads and the resolver's calls, \
+             the session's first look)"
         );
     })
     .await
@@ -475,8 +510,8 @@ async fn bridge_serves_no_session_until_ready() {
 /// A tenant's bridge is bound before the tenant loads the recovery records
 /// a previous process left, and serves nothing until they are loaded: a
 /// client that connects while the load is held has a session that found no
-/// adapter at its first look, and once the load ends the same client is
-/// answered.
+/// adapter at its first look, its `initialize` is not answered while the
+/// load is held, and once the load ends the same client is answered.
 #[tokio::test]
 async fn tenant_bridge_waits_for_the_recovery_load() {
     tokio::time::timeout(4 * BOUND, async {
@@ -511,10 +546,12 @@ async fn tenant_bridge_waits_for_the_recovery_load() {
             tokio::time::timeout(BOUND, sessions.wait_for(|now| !now.first_looks.is_empty()))
                 .await
                 .map(|now| now.map(|now| now.first_looks.clone()).ok());
+        let met = client.met(QUIET).await;
         assert_eq!(
-            looked,
-            Ok(Some(vec![FirstLook::Waited])),
-            "the first look of the session accepted while the recovery load is held"
+            (looked, met),
+            (Ok(Some(vec![FirstLook::Waited])), "open".to_owned()),
+            "while the recovery load is held: (the first look of the session accepted, how \
+             the server met the client's `initialize`)"
         );
         release.send(()).unwrap();
         let artifacts = building.await.unwrap().unwrap();

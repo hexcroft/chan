@@ -422,11 +422,13 @@ where
 }
 
 /// The tenant's hosted text adapter for a session, read from `ready`: the
-/// value it holds now where that is the adapter, whether or not its sender
-/// is still there, else the first adapter sent. The tenant sends it once
+/// value it holds now where that is an adapter, whether or not its sender
+/// is still there, else the adapter it holds when the session first wakes
+/// to find one, the latest sent by then. The tenant sends one adapter, once
 /// the recovery records a previous process left are loaded, so no session
-/// reads a request of any tool before then. `None` where the sender dropped
-/// while it held none: the session ends with nothing read.
+/// reads a request of any tool before then. `None`
+/// where the sender dropped while it held none: the session ends with
+/// nothing read.
 async fn ready_text(
     mut ready: watch::Receiver<Option<Arc<dyn HostedText>>>,
 ) -> Option<Arc<dyn HostedText>> {
@@ -796,15 +798,32 @@ mod tests {
                 "params": {"name": "read_file", "arguments": {"path": "live.md"}}});
             write.write_all(format!("{request}\n").as_bytes()).await.unwrap();
             // The swap holds the cell until the test lets its close go, so
-            // a read that waited for the cell would answer only after that.
-            let busy = tokio::time::timeout(HANG_GUARD / 4, read_rpc(&mut read))
-                .await
-                .expect("the hosted read waited for the cell the swap holds");
+            // a read that waits for the cell answers only after that: past
+            // the bound the test lets the swap go and takes the answer that
+            // comes then; the assertion shows whether the swap still held
+            // the cell and the old workspace when it came.
+            let busy = {
+                let reading = read_rpc(&mut read);
+                tokio::pin!(reading);
+                match tokio::time::timeout(HANG_GUARD / 4, &mut reading).await {
+                    Ok(busy) => busy,
+                    Err(_) => {
+                        release.send(()).unwrap();
+                        reading.await
+                    }
+                }
+            };
+            let swap_holds_the_cell = state.workspace_cell.try_read().is_err();
             assert_eq!(
-                (&busy["id"], &busy["error"]["data"]["code"], weak.strong_count()),
-                (&serde_json::json!(3), &serde_json::json!("path_busy"), 1),
+                (
+                    &busy["id"],
+                    &busy["error"]["data"]["code"],
+                    weak.strong_count(),
+                    swap_holds_the_cell,
+                ),
+                (&serde_json::json!(3), &serde_json::json!("path_busy"), 1, true),
                 "the hosted read during the swap: (its id, its answer's code, the old \
-                 workspace's owners): {busy}"
+                 workspace's owners, whether the swap still held the cell): {busy}"
             );
             let request = serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": {"name": "list_files", "arguments": {}}});
