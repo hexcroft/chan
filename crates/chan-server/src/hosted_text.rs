@@ -18,12 +18,13 @@
 //! leaves nothing done; the few a cut could leave half done run on and are
 //! named where they wait (a settlement of a document session's standing
 //! intent, and on the disk path the job that opens the stage, the body's
-//! feed, the commit job's turn on the pool and its looks before its issue
-//! point, and the eviction or retirement before its publication), and each
+//! feed, and the eviction or retirement before its publication), and each
 //! issue point reads the deadline again, so nothing issues past it. A
 //! disk-path write that published nothing takes back the folders it made
 //! under admissions of their own, bounded by their own waits and of no
-//! generation, after its answer is decided.
+//! generation, after its answer is decided: where its call stopped waiting
+//! for its commit's job at the deadline, once that job has ended, on a task
+//! of its own.
 //!
 //! A read serves what holds the path: a live document's text, with its base
 //! and no time; a live drawing's scene view, with neither; and a cold file's
@@ -80,10 +81,11 @@ use crate::state::{AppState, StateAccessError};
 /// ends by then and the call answers busy: the cell, each admission, the
 /// inventory of the history index, the look at a path's history, a detached
 /// load, a merge's io lock and its job, the looks at a file, the diff, the
-/// record slot, the disk path's lane and its look at the folders, a scene
-/// job before its issue point and a cold read's job. The few that cannot
-/// end so run on, as the module's doc names them, and the issue point after
-/// them reads this deadline again.
+/// record slot, the disk path's lane, its look at the folders and its
+/// commit job before its issue point, a scene job before its issue point
+/// and a cold read's job. The few that cannot end so run on, as the
+/// module's doc names them, and the issue point after them reads this
+/// deadline again.
 pub(crate) const HOSTED_ISSUE_WAIT: Duration = Duration::from_secs(2);
 
 /// What a cold read of a file whose recovery is not settled answers, in
@@ -522,18 +524,22 @@ impl Call {
 
     /// The write on the disk path, where no document session takes the path
     /// ([`write_hosted_text`]), as one issue of the call's: its deadline,
-    /// generation and cancel flag. No lineage holds the file there, so a
-    /// base it names is stale, with none to name, before anything is issued
-    /// ([`stale_without_lineage`]). A write that names neither a base
-    /// nor a time over a path a look finds empty creates only, and keeps
-    /// that claim for every later pass: a file another writer makes
-    /// meanwhile, one holding the write's own text included, is kept and
-    /// answered as the write conflict, here or by a session that took the
-    /// path since. A time it names is judged against the file before any
-    /// equal body is taken. `None` where a session took the path while the
-    /// body was staged, nothing written, for the next pass to send the write
-    /// to it. No lineage is answered, and a time only for the written file
-    /// that held the body ([`Self::disk_answer`]).
+    /// generation and cancel flag, and a turn of its own by which the commit's
+    /// job and the call take the write's issue ([`IssueTurn`]). No lineage
+    /// holds the file there, so a base it names is stale, with none to name,
+    /// before anything is issued ([`stale_without_lineage`]). A write that
+    /// names neither a base nor a time over a path a look finds empty creates
+    /// only, and keeps that claim for every later pass: a file another writer
+    /// makes meanwhile, one holding the write's own text included, is kept and
+    /// answered as the write conflict, here or by a session that took the path
+    /// since. A publication whose admission finds the path's history gone and
+    /// no file at the name creates only too, for its own pass alone: such a
+    /// file put at the name before its commit is the write conflict there. A
+    /// time it names is judged against the file before any equal body is
+    /// taken. `None` where a session took the path while the body was staged,
+    /// nothing written, for the next pass to send the write to it. No lineage
+    /// is answered, and a time only for the written file that held the body
+    /// ([`Self::disk_answer`]).
     async fn disk_write(
         &self,
         workspace: Arc<Workspace>,
@@ -567,6 +573,7 @@ impl Call {
             deadline: self.deadline,
             generation: self.generation,
             cancel: Arc::clone(cancel),
+            turn: Arc::new(IssueTurn::new()),
             body: Arc::from(content),
         };
         let written = write_hosted_text(
@@ -971,11 +978,13 @@ impl DrawingJob {
 }
 
 /// Which of a write's job and its call has the write's issue: the job at its
-/// issue point, or the call once its deadline passed with the job not yet
-/// there. Whichever takes it first has it, so a call that gave it up answers
-/// busy for a job that will take nothing, and one that could not give it up
-/// waits for the job's take to end.
-struct IssueTurn(AtomicU8);
+/// issue point (a drawing's scene job, or the disk path's commit job, which
+/// takes it before it answers an equal body too), or the call once its
+/// deadline passed with the job not yet there. Whichever takes it first has
+/// it, so a call that gave it up answers busy for a job that will take
+/// nothing, and one that could not give it up waits for the job's take to
+/// end.
+pub(crate) struct IssueTurn(AtomicU8);
 
 impl IssueTurn {
     const OPEN: u8 = 0;
@@ -988,13 +997,19 @@ impl IssueTurn {
 
     /// The job's take at its issue point: false where the call gave the
     /// issue up first.
-    fn issue(&self) -> bool {
+    pub(crate) fn issue(&self) -> bool {
         self.take(Self::ISSUED)
     }
 
     /// The call's take past its deadline: false where the job issued first.
-    fn give_up(&self) -> bool {
+    pub(crate) fn give_up(&self) -> bool {
         self.take(Self::GIVEN_UP)
+    }
+
+    /// Whether the call gave the issue up: a job that finds it so takes
+    /// nothing and looks at nothing more.
+    pub(crate) fn given_up(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::GIVEN_UP
     }
 
     fn take(&self, to: u8) -> bool {
@@ -4427,7 +4442,9 @@ mod tests {
 
     /// A cold file's write parked at the hold `hold` sets, its call's flag
     /// set there, the call dropped and then let go, as an arm of
-    /// [`Parked`].
+    /// [`Parked`]. Its path is read once the write has ended, its commit job
+    /// included, which can outlast the write's task where the call stopped
+    /// waiting for that job at its deadline.
     async fn cold_parked(
         fx: &Arc<Fixture>,
         label: &'static str,
@@ -4439,9 +4456,14 @@ mod tests {
         let (step, reached, release) = held_step();
         hold(fx.workspace.root(), rel, step);
         let ended = on_end(fx, rel);
+        let write_end = on_write_end(fx, rel);
         let (cancel, writing) = spawn_write(fx, rel, "new\n", None);
         let (at, waiting) = cancel_parked(reached, writing, &cancel).await;
         let _ = release.send(());
+        tokio::time::timeout(BOUND, write_end)
+            .await
+            .expect("the write ends")
+            .expect("the write tells its end");
         let users = users_once_ended(fx, rel, ended).await;
         let unchanged = (fx.text(rel), fx.mtime_ns(rel)) == before;
         (
@@ -5440,6 +5462,470 @@ mod tests {
              the files; (held past the deadline) parked, the answer by the deadline and its \
              slack, the path's holders and waiters once let go, what it reads or writes as it \
              was"
+        );
+    }
+
+    /// Store `bytes` at `path` under a modification time of their own, as
+    /// another program's save does.
+    fn saved_elsewhere(path: &Path, bytes: &str) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_234_567))
+            .unwrap();
+    }
+
+    /// What a hosted write of `body` over the cold file `rel`, which holds
+    /// `old`, claiming the file's time, answers where another program saves
+    /// `saved` over it between the commit's look at the file's stat and the
+    /// read that judges the body; and the conflict naming that save's time,
+    /// the file and whether the save's time differs from the claimed one.
+    async fn claimed_over_a_late_save(
+        fx: &Fixture,
+        rel: &str,
+        old: &str,
+        saved: &str,
+        body: &str,
+    ) -> ((String, String, bool), String) {
+        fx.put(rel, old);
+        let claimed = fx.mtime_ns(rel);
+        let path = fx.root.path().join(rel);
+        let saved = saved.to_owned();
+        crate::routes::after_preflight_hold::set(
+            fx.workspace.root(),
+            rel,
+            Box::new(move || saved_elsewhere(&path, &saved)),
+        );
+        let written = fx.write(rel, body, None, Some(claimed)).await;
+        let now = fx.mtime_ns(rel);
+        let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: Some(now),
+        }));
+        (
+            (answer(&written), fx.text(rel), now != claimed),
+            answer(&conflict),
+        )
+    }
+
+    /// A hosted write on the disk path whose body another program saved
+    /// over the file, under a time of its own, between the commit's look at
+    /// the file's stat and the read that finds the body equal, is judged on
+    /// the file that read found: its claimed time is the write conflict
+    /// naming the save's time, the save kept, not an equal body taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_claimed_time_meets_equal_bytes_saved_after_the_look_as_a_conflict() {
+        let fx = fixture();
+        let (seen, conflict) = claimed_over_a_late_save(&fx, "t.md", "aaa", "bbb", "bbb").await;
+        assert_eq!(
+            seen,
+            (conflict, "bbb".to_owned(), true),
+            "a claimed time over its own bytes saved after the look: (the answer, the file, \
+             the save's time not the claimed one)"
+        );
+    }
+
+    /// A hosted write on the disk path whose file another program saved
+    /// with other bytes of the body's length, under a time of its own,
+    /// between the commit's look at the file's stat and the read that finds
+    /// the two differ, is judged on the file that read found: its claimed
+    /// time is the write conflict naming the save's time, the save kept,
+    /// not written over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_claimed_time_meets_same_length_bytes_saved_after_the_look_as_a_conflict() {
+        let fx = fixture();
+        let (seen, conflict) =
+            claimed_over_a_late_save(&fx, "change.md", "aaa", "ccc", "bbb").await;
+        assert_eq!(
+            seen,
+            (conflict, "ccc".to_owned(), true),
+            "a claimed time over other bytes of its length saved after the look: (the \
+             answer, the file, the save's time not the claimed one)"
+        );
+    }
+
+    /// What a hosted write of `body` over the cold file `rel`, which holds
+    /// `old`, claiming the file's time, answers where `meanwhile` runs on the
+    /// file's path between the commit's look at the file's stat and the read
+    /// that compares the body with it; and the file's bytes then, none where
+    /// it is gone.
+    async fn claimed_over_a_late_change(
+        fx: &Fixture,
+        rel: &str,
+        old: &str,
+        body: &str,
+        meanwhile: fn(&Path),
+    ) -> (String, Option<Vec<u8>>) {
+        fx.put(rel, old);
+        let claimed = fx.mtime_ns(rel);
+        let path = fx.root.path().join(rel);
+        crate::routes::after_preflight_hold::set(
+            fx.workspace.root(),
+            rel,
+            Box::new({
+                let path = path.clone();
+                move || meanwhile(&path)
+            }),
+        );
+        let written = fx.write(rel, body, None, Some(claimed)).await;
+        (answer(&written), std::fs::read(&path).ok())
+    }
+
+    /// A hosted write on the disk path claiming the file's time, of a body
+    /// of the file's length, whose file another program removes, or saves
+    /// with bytes of that length that are not UTF-8, between the commit's
+    /// look at the file's stat and the read that compares the body with it:
+    /// that read fails, and the write is judged as over no file, its claimed
+    /// time the write conflict naming none. Nothing is published, over the
+    /// saved file or at the removed one's name, and no write temporary is
+    /// left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_claimed_time_whose_judging_read_fails_is_a_conflict() {
+        let fx = fixture();
+        let removed = claimed_over_a_late_change(&fx, "removed.md", "aaa", "bbb", |path| {
+            std::fs::remove_file(path).unwrap();
+        })
+        .await;
+        let not_text = claimed_over_a_late_change(&fx, "bytes.md", "aaa", "bbb", |path| {
+            std::fs::write(path, [0x80, 0x81, 0x82]).unwrap();
+        })
+        .await;
+        let conflict = answer(&Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: None,
+        })));
+        assert_eq!(
+            (removed, not_text, temporaries(fx.root.path())),
+            (
+                (conflict.clone(), None),
+                (conflict, Some(vec![0x80, 0x81, 0x82])),
+                vec![]
+            ),
+            "a claimed time whose judging read fails: (the answer and the file once the file \
+             was removed after the look), (the same once it was saved with bytes that are not \
+             UTF-8), the temporaries left"
+        );
+    }
+
+    /// A hosted write over a cold file whose publication's admission finds
+    /// the path's history retiring and no file at the name creates only, as
+    /// a write whose call found the path empty does: a file another writer
+    /// puts back at the name before the commit, holding the write's own
+    /// bytes, is kept and answered as the write conflict naming its time,
+    /// not taken as an equal body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_disk_write_admitted_create_only_is_refused_by_its_bytes_put_back() {
+        use crate::doc_sessions::job_holds;
+        let fx = fixture();
+        fx.put("gone.md", "old\n");
+        let path = fx.root.path().join("gone.md");
+        job_holds::FOLDERS.set(fx.workspace.root(), "gone.md", {
+            let (docs, path) = (Arc::clone(&fx.state.doc_sessions), path.clone());
+            move || {
+                std::fs::remove_file(&path).unwrap();
+                docs.test_retiring("gone.md");
+            }
+        });
+        crate::routes::commit_handover_hold::set(
+            fx.workspace.root(),
+            "gone.md",
+            Box::new(move || std::fs::write(&path, "new\n").unwrap()),
+        );
+        let written = fx.write("gone.md", "new\n", None, None).await;
+        let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: Some(fx.mtime_ns("gone.md")),
+        }));
+        assert_eq!(
+            (answer(&written), fx.text("gone.md")),
+            (answer(&conflict), "new\n".to_owned()),
+            "a create-only admission met by the write's own bytes put back: (the answer, \
+             the file)"
+        );
+    }
+
+    /// Tell `ended` once the next disk-path write of `rel` has ended, its
+    /// commit job, its take-back and its provisional hold included
+    /// ([`crate::routes::write_end_hold`]).
+    fn on_write_end(fx: &Fixture, rel: &str) -> tokio::sync::oneshot::Receiver<()> {
+        let (end, ended) = tokio::sync::oneshot::channel();
+        crate::routes::write_end_hold::set(
+            fx.workspace.root(),
+            rel,
+            Box::new(move || {
+                let _ = end.send(());
+            }),
+        );
+        ended
+    }
+
+    /// Whether the write `ended` tells of ended within the test's bound.
+    async fn write_ended(ended: tokio::sync::oneshot::Receiver<()>) -> bool {
+        tokio::time::timeout(BOUND, ended)
+            .await
+            .is_ok_and(|ended| ended.is_ok())
+    }
+
+    /// What [`commit_job_held_past_the_deadline`] saw: whether the job
+    /// parked, what the call answered by the deadline and its slack, whether
+    /// the write ended once let go, what the commit job itself answered, the
+    /// path's holders and waiters once let go, whether the file is as it
+    /// was, and the write temporaries left.
+    type HeldJob = (
+        bool,
+        Option<String>,
+        bool,
+        Option<&'static str>,
+        usize,
+        bool,
+        Vec<String>,
+    );
+
+    /// A hosted write over a cold file whose commit job `hold` holds, with
+    /// `body`, until the call's deadline and [`PAST_DEADLINE`] have passed,
+    /// then let go, as a [`HeldJob`].
+    async fn commit_job_held_past_the_deadline(
+        fx: &Arc<Fixture>,
+        label: &str,
+        rel: &str,
+        body: &str,
+        hold: fn(&Path, &str, Box<dyn FnOnce() + Send>),
+    ) -> HeldJob {
+        fx.put(rel, "cold\n");
+        let before = (fx.text(rel), fx.mtime_ns(rel));
+        let (step, reached, release) = held_step();
+        hold(fx.workspace.root(), rel, step);
+        let end = on_write_end(fx, rel);
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(fx, rel, body, None);
+        let parked = tokio::time::timeout(BOUND, reached)
+            .await
+            .is_ok_and(|reached| reached.is_ok());
+        let (answered, writing) = by_deadline(label, start, writing).await;
+        let _ = release.send(());
+        to_its_end(writing).await;
+        let ended = write_ended(end).await;
+        let job = crate::routes::commit_answers::answered(fx.workspace.root(), rel);
+        let users = let_go(fx, rel).await;
+        let unchanged = (fx.text(rel), fx.mtime_ns(rel)) == before;
+        (
+            parked,
+            answered,
+            ended,
+            job,
+            users,
+            unchanged,
+            temporaries(fx.root.path()),
+        )
+    }
+
+    /// A hosted write's commit job held before its issue point reads the
+    /// call's flag and deadline, past the deadline: the call gives the
+    /// write's issue up and is busy by the deadline, the job still held.
+    /// Let go, the job finds the deadline passed and answers busy itself,
+    /// publishes nothing and ends, its path let go, the file as it was and
+    /// no write temporary left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_commit_job_held_before_its_issue_point_is_busy_by_the_deadline() {
+        let fx = Arc::new(fixture());
+        let label = "a commit job before its issue point";
+        let hold = crate::routes::issue_point_hold::set_before;
+        let seen = commit_job_held_past_the_deadline(&fx, label, "held.md", "new\n", hold).await;
+        assert_eq!(
+            seen,
+            (true, Some(busy()), true, Some("busy"), 0, true, vec![]),
+            "{label}: (parked, the answer by the deadline and its slack, the write ended, what \
+             the job answered, the path's holders and waiters once let go, the file as it was, \
+             the temporaries left)"
+        );
+    }
+
+    /// A hosted write of the file's own bytes whose commit job is held after
+    /// its look at the file's stat and before the read that finds the body
+    /// equal, past the deadline: the call is busy by the deadline, the job
+    /// still held. Let go after the call answered, the job finds the
+    /// deadline passed and answers busy itself, not the equal body; it ends,
+    /// its path let go and the file as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_commit_job_held_before_an_equal_body_is_busy_by_the_deadline() {
+        let fx = Arc::new(fixture());
+        let label = "a commit job before an equal body";
+        let hold = crate::routes::after_preflight_hold::set;
+        let seen = commit_job_held_past_the_deadline(&fx, label, "equal.md", "cold\n", hold).await;
+        assert_eq!(
+            seen,
+            (true, Some(busy()), true, Some("busy"), 0, true, vec![]),
+            "{label}: (parked, the answer by the deadline and its slack, the write ended, what \
+             the job answered, the path's holders and waiters once let go, the file as it was, \
+             the temporaries left)"
+        );
+    }
+
+    /// A hosted write of the file's own bytes whose call's flag is set while
+    /// its commit job is held before the read that finds the body equal, well
+    /// before the deadline: let go, the job reads the flag before it answers
+    /// the equal body, and the call is cancelled, not answered written; the
+    /// path is let go and the file is as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_equal_body_whose_flag_is_set_before_its_answer_is_cancelled() {
+        let fx = Arc::new(fixture());
+        fx.put("flag.md", "same\n");
+        let before = (fx.text("flag.md"), fx.mtime_ns("flag.md"));
+        let (step, reached, release) = held_step();
+        crate::routes::after_preflight_hold::set(fx.workspace.root(), "flag.md", step);
+        let (cancel, writing) = spawn_write(&fx, "flag.md", "same\n", None);
+        let parked = tokio::time::timeout(BOUND, reached)
+            .await
+            .is_ok_and(|reached| reached.is_ok());
+        cancel.store(true, Ordering::SeqCst);
+        let _ = release.send(());
+        let written = tokio::time::timeout(BOUND, writing).await.ok().map(ended);
+        let users = let_go(&fx, "flag.md").await;
+        let unchanged = (fx.text("flag.md"), fx.mtime_ns("flag.md")) == before;
+        assert_eq!(
+            (parked, written, users, unchanged),
+            (
+                true,
+                Some(answer(&Err(HostedTextError::Cancelled))),
+                0,
+                true
+            ),
+            "an equal body whose flag is set before its answer: (parked, the answer, the \
+             path's holders and waiters once let go, the file as it was)"
+        );
+    }
+
+    /// A hosted write into folders the path lacks whose commit job is held
+    /// before its issue point, past the deadline: the call is busy by the
+    /// deadline, the folders it made still there while the job holds its
+    /// temporary in them. Once the job ends, the write takes them back and
+    /// only then lets their provisional hold go, though its call has
+    /// answered: the folders are still provisional when the take-back of the
+    /// last of them has run, no folder is left, the path is let go and none
+    /// of the folders is provisional.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_write_that_gave_up_takes_back_its_folders_once_its_job_ends() {
+        let fx = Arc::new(fixture());
+        let rel = "top/leaf/item.md";
+        let made_folders = ["top".to_owned(), "top/leaf".to_owned()];
+        let (step, reached, release) = held_step();
+        crate::routes::issue_point_hold::set_before(fx.workspace.root(), rel, step);
+        let (held_tx, mut held_at_take_back) = tokio::sync::oneshot::channel();
+        crate::routes::take_back_hold::set(
+            fx.workspace.root(),
+            "top",
+            Box::new({
+                let (folders, made) = (
+                    Arc::clone(&fx.state.provisional_folders),
+                    made_folders.clone(),
+                );
+                move || {
+                    let _ = held_tx.send(!folders.settled_since(folders.mark(), &made));
+                }
+            }),
+        );
+        let end = on_write_end(&fx, rel);
+        let start = tokio::time::Instant::now();
+        let (_, writing) = spawn_write(&fx, rel, "new\n", None);
+        let parked = tokio::time::timeout(BOUND, reached)
+            .await
+            .is_ok_and(|reached| reached.is_ok());
+        let label = "a commit job in folders it made";
+        let (answered, writing) = by_deadline(label, start, writing).await;
+        let made = fx.root.path().join("top/leaf").is_dir();
+        let _ = release.send(());
+        to_its_end(writing).await;
+        let ended = write_ended(end).await;
+        let users = let_go(&fx, rel).await;
+        let folders = &fx.state.provisional_folders;
+        let settled = folders.settled_since(folders.mark(), &made_folders);
+        assert_eq!(
+            (
+                parked,
+                answered,
+                made,
+                ended,
+                held_at_take_back.try_recv().ok(),
+                fx.root.path().join("top").exists(),
+                users,
+                settled
+            ),
+            (true, Some(busy()), true, true, Some(true), false, 0, true),
+            "{label}: (parked, the answer by the deadline and its slack, the folders there \
+             then, the write ended, the folders provisional once the take-back of the top one \
+             ran, the top folder left, the path's holders and waiters once let go, no folder \
+             provisional)"
+        );
+    }
+
+    /// A hosted write whose commit job is handed over only once the call's
+    /// deadline has passed, as a job the pool starts late: the job looks at
+    /// nothing (neither the file's stat nor its bytes) and the call is busy,
+    /// nothing written, the path let go and no write temporary left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_commit_job_handed_over_past_the_deadline_looks_at_nothing() {
+        let fx = Arc::new(fixture());
+        fx.put("late.md", "cold\n");
+        let before = (fx.text("late.md"), fx.mtime_ns("late.md"));
+        let looked = Arc::new(AtomicBool::new(false));
+        crate::routes::after_preflight_hold::set(
+            fx.workspace.root(),
+            "late.md",
+            Box::new({
+                let looked = Arc::clone(&looked);
+                move || looked.store(true, Ordering::SeqCst)
+            }),
+        );
+        let (step, reached, release) = held_step();
+        crate::routes::commit_handover_hold::set(fx.workspace.root(), "late.md", step);
+        let end = on_write_end(&fx, "late.md");
+        let (_, writing) = spawn_write(&fx, "late.md", "new\n", None);
+        let parked = tokio::time::timeout(BOUND, reached)
+            .await
+            .is_ok_and(|reached| reached.is_ok());
+        // The call took its deadline before its write reached the hold, so a
+        // deadline counted from there has passed for the call as well.
+        let parked_at = tokio::time::Instant::now();
+        tokio::time::sleep_until(parked_at + HOSTED_ISSUE_WAIT).await;
+        let _ = release.send(());
+        let written = tokio::time::timeout(BOUND, writing).await.ok().map(ended);
+        let ended = write_ended(end).await;
+        let users = let_go(&fx, "late.md").await;
+        let unchanged = (fx.text("late.md"), fx.mtime_ns("late.md")) == before;
+        assert_eq!(
+            (
+                parked,
+                written,
+                looked.load(Ordering::SeqCst),
+                ended,
+                users,
+                unchanged,
+                temporaries(fx.root.path())
+            ),
+            (true, Some(busy()), false, true, 0, true, vec![]),
+            "a commit job handed over past the deadline: (parked, the answer, the job looked \
+             at the file, the write ended, the path's holders and waiters once let go, the \
+             file as it was, the temporaries left)"
+        );
+    }
+
+    /// A hosted write whose commit job read the call's flag and deadline
+    /// before the deadline passed and is held there, before it takes the
+    /// write's issue, past the deadline: the call gives the issue up and is
+    /// busy by the deadline. Let go, the job finds the issue given up,
+    /// answers busy itself and publishes nothing: the file is as it was, the
+    /// path let go and no write temporary left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_commit_job_held_before_its_issue_finds_it_given_up() {
+        let fx = Arc::new(fixture());
+        let label = "a commit job before it takes its issue";
+        let hold = crate::routes::issue_point_hold::set_turn;
+        let seen = commit_job_held_past_the_deadline(&fx, label, "turn.md", "new\n", hold).await;
+        assert_eq!(
+            seen,
+            (true, Some(busy()), true, Some("busy"), 0, true, vec![]),
+            "{label}: (parked, the answer by the deadline and its slack, the write ended, what \
+             the job answered, the path's holders and waiters once let go, the file as it was, \
+             the temporaries left)"
         );
     }
 

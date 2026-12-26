@@ -315,12 +315,15 @@ pub(crate) use files::{
     upload_leaf_filename, write_hosted_text, write_session_under, DiskWrite, DiskWriteError,
     FolderLookFailed, HostedIssue, SessionWrite, WriteLease, SESSION_WRITE_DISPATCHES,
 };
+#[cfg(test)]
+pub(crate) use files::{
+    after_preflight_hold, commit_answers, commit_handover_hold, issue_point_hold,
+    judged_again_hold, take_back_hold, write_end_hold,
+};
 pub use files::{
     api_create_file, api_delete_file, api_fs_transfer, api_list_files, api_move, api_read_file,
     api_resolve_session_conflict, api_upload_file, api_write_file,
 };
-#[cfg(test)]
-pub(crate) use files::{commit_handover_hold, issue_point_hold, judged_again_hold};
 pub use fs_graph::{api_fs_graph, build_fs_graph, FsGraphResponse, FsGraphScope};
 pub use graph::{
     api_backlinks, api_graph, api_headings, api_language_graph, api_link_targets, api_links,

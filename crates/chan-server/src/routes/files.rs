@@ -21,6 +21,7 @@ use crate::doc_sessions::{
 };
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
+use crate::hosted_text::IssueTurn;
 use crate::routes::{run_blocking, BlockingTaskFailed};
 use crate::scene_sessions::scene::SceneError;
 use crate::scene_sessions::{flush_session_under as flush_scene_session_under, SceneSession};
@@ -2929,8 +2930,12 @@ pub(crate) enum DiskWrite {
     /// after which the folders it made were taken back. For a hosted write
     /// also a publication whose admission found a removed session at the
     /// path that it cannot evict yet
-    /// ([`DiskAdmission::Unsettled`](crate::doc_sessions::DiskAdmission::Unsettled)).
-    /// Nothing was written, and the write is safe to send again.
+    /// ([`DiskAdmission::Unsettled`](crate::doc_sessions::DiskAdmission::Unsettled)),
+    /// and a call whose deadline passed before its issue point, the commit
+    /// job's included: one that gave the write's issue up while that job
+    /// ran answers before the job ends, and the folders it made are taken
+    /// back once it has. Nothing was written, and the write is safe to send
+    /// again.
     Busy,
     /// The write's request went before its commit began, or before its slot
     /// on the transfer lane was had: nothing was written, its staged body
@@ -2991,19 +2996,24 @@ impl IntoResponse for LaneRefusal {
 /// A hosted MCP write sent to the disk path ([`write_hosted_text`]): the
 /// call's issue deadline, by which the waits before its issue point that
 /// leave nothing done when cut end (the lane's slot, the look at the
-/// folders, each admission of the write and the looks under the
-/// publication's, as [`write_text_to_disk`] names them), and which its issue
-/// point reads again; the gate generation the call took its workspace in,
-/// which each of those admissions must be of
+/// folders, each admission of the write, the looks under the publication's
+/// and the wait for the commit's job, as [`write_text_to_disk`] names
+/// them), and which the commit's job reads again as it begins, before it
+/// answers an equal body and at its issue point; the gate generation the
+/// call took its workspace in, which each of those admissions must be of
 /// ([`crate::doc_sessions::in_generation`]); the call's cancel flag, read
 /// where a classic write takes its last look at its request, before the
-/// commit's handover, and at the issue point; and the body, which the
+/// commit's handover, and wherever the commit's job reads the deadline; the
+/// turn by which the commit's job, before it answers an equal body or
+/// publishes, and the call, once its deadline passed with the job not yet
+/// there, take the write's issue ([`IssueTurn`]); and the body, which the
 /// written file is read against once it is published.
 #[derive(Clone)]
 pub(crate) struct HostedIssue {
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) generation: u64,
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) turn: Arc<IssueTurn>,
     pub(crate) body: Arc<str>,
 }
 
@@ -3011,6 +3021,19 @@ impl HostedIssue {
     /// Whether the call's cancel flag is set.
     fn cancelled(&self) -> bool {
         self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How the commit's job ends where the call no longer takes the write,
+    /// read in this order: abandoned where the call's cancel flag is set,
+    /// busy where its deadline has passed. None where the job goes on.
+    fn stopped(&self) -> Option<DiskWrite> {
+        if self.cancelled() {
+            Some(DiskWrite::Abandoned)
+        } else if tokio::time::Instant::now() >= self.deadline {
+            Some(DiskWrite::Busy)
+        } else {
+            None
+        }
     }
 }
 
@@ -3168,6 +3191,17 @@ enum Judged {
 /// a server author's claims first ([`judge_disk_claims`]), then an equal
 /// body succeeds as it is, then create-only, then the base hash, then the
 /// token. `digest` reads the file, once at most.
+///
+/// A server author's claims are judged on `stat`, and again, where the
+/// sizes let the comparison with an equal body read the file, on what that
+/// read found, before that body is taken or a changed body judged: the file
+/// it read, or no file where the read failed (the file gone, not UTF-8, or
+/// written while it was read). So another program's change after the look
+/// at `stat` that the read meets refuses a claimed time: a save under a
+/// time of its own, whatever its length or bytes, and a removal or a save
+/// the read cannot take as text, whatever its time. Where no read came, the
+/// claims stand as judged on `stat`. A write with no claims has its token
+/// judged on `stat`.
 fn judge_disk_write(
     stat: Option<&FileStat>,
     body: BodyDigest,
@@ -3179,10 +3213,17 @@ fn judge_disk_write(
     judge_disk_claims(stat, preconditions)?;
     if let Some(stat) = stat {
         if let Some(read) = body.equals(stat.size, look) {
+            judge_disk_claims(Some(&read), preconditions)?;
             return Ok(Judged::Unchanged(read));
         }
     }
-    judge_changed_write(stat, look, preconditions).map(|()| Judged::Write)
+    // A write with claims is judged on what the comparison's read found,
+    // where one came: the file it read, or no file where the read failed.
+    let judged = match file.get() {
+        Some(read) if preconditions.claims.is_some() => read.as_ref().map(|file| &file.stat),
+        _ => stat,
+    };
+    judge_changed_write(judged, look, preconditions).map(|()| Judged::Write)
 }
 
 /// The disk path's judgment of a body that is not the file's own text: a
@@ -3475,7 +3516,7 @@ pub(super) mod judged_reads {
 /// its last look at the file's stat and the read that judges the body, so
 /// the test can change the file in between.
 #[cfg(test)]
-pub(super) mod after_preflight_hold {
+pub(crate) mod after_preflight_hold {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
@@ -4119,11 +4160,12 @@ pub(crate) mod commit_handover_hold {
 
 /// Runs a test's step in a disk-path write's commit job at a hosted write's
 /// issue point, on the job's own thread: before the point reads the call's
-/// cancel flag and deadline, once the freeze was looked at, or right after
-/// it read them, before anything is reserved or published. A classic write
-/// has no issue point and runs both steps at the same place, one after the
-/// other. The test can set the flag, drop the call there or wait for a step
-/// of its own.
+/// cancel flag and deadline, once the freeze was looked at; right after it
+/// read them, before it takes the write's issue from its call; or once it
+/// took the issue, before anything is reserved or published. A classic
+/// write has no issue point and runs the three steps at the same place, one
+/// after the other. The test can set the flag, drop the call there or wait
+/// for a step of its own.
 #[cfg(test)]
 pub(crate) mod issue_point_hold {
     use std::collections::HashMap;
@@ -4135,6 +4177,7 @@ pub(crate) mod issue_point_hold {
     type Steps = LazyLock<Mutex<HashMap<Key, Step>>>;
 
     static BEFORE: Steps = LazyLock::new(Default::default);
+    static TURN: Steps = LazyLock::new(Default::default);
     static STEPS: Steps = LazyLock::new(Default::default);
 
     /// Run `step` in the commit job of the next disk-path write of `rel`
@@ -4144,6 +4187,16 @@ pub(crate) mod issue_point_hold {
     pub(crate) fn set_before(root: &Path, rel: &str, step: Step) {
         BEFORE
             .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    /// Run `step` in the commit job of the next disk-path write of `rel`
+    /// under `root`: a hosted write's once its issue point read the flag and
+    /// the deadline and before it takes the write's issue, and a classic
+    /// write's at the same place.
+    pub(crate) fn set_turn(root: &Path, rel: &str, step: Step) {
+        TURN.lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(super::hold_key(root, rel), step);
     }
@@ -4162,6 +4215,10 @@ pub(crate) mod issue_point_hold {
         take_and_run(&BEFORE, root, rel);
     }
 
+    pub(super) fn run_turn(root: &Path, rel: &str) {
+        take_and_run(&TURN, root, rel);
+    }
+
     pub(super) fn run(root: &Path, rel: &str) {
         take_and_run(&STEPS, root, rel);
     }
@@ -4171,6 +4228,132 @@ pub(crate) mod issue_point_hold {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
+/// Runs a test's step once a disk-path write has ended: its commit job ended,
+/// the folders it made taken back unless its file holds its body, and their
+/// provisional hold let go, on the task that ended it, whether its call
+/// waited for that end or answered before it. The test can wait there for
+/// the write's end.
+#[cfg(test)]
+pub(crate) mod write_end_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` once the next disk-path write of `rel` under `root` has
+    /// ended.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
+/// Keeps what the commit job of a disk-path write answered, once it has
+/// ended: where the write's call waits for it, and on the task that ends a
+/// write whose call gave its issue up, whose answer no call reads. A test
+/// reads it once the write has ended ([`write_end_hold`]).
+#[cfg(test)]
+pub(crate) mod commit_answers {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    use super::{DiskWrite, DiskWriteError};
+
+    type Key = (PathBuf, String);
+
+    static ANSWERS: LazyLock<Mutex<HashMap<Key, &'static str>>> = LazyLock::new(Default::default);
+
+    /// Keep what the commit job of the disk-path write of `rel` under
+    /// `root` answered, none where it did not return, in place of an
+    /// earlier write's.
+    pub(super) fn note(
+        root: &Path,
+        rel: &str,
+        answered: Option<&Result<DiskWrite, DiskWriteError>>,
+    ) {
+        let named = match answered {
+            None => "did not return",
+            Some(Ok(DiskWrite::Written(..))) => "written",
+            Some(Ok(DiskWrite::Unchanged(_))) => "unchanged",
+            Some(Ok(DiskWrite::Unconfirmed(_))) => "unconfirmed",
+            Some(Ok(DiskWrite::SessionTook)) => "session took",
+            Some(Ok(DiskWrite::Frozen)) => "frozen",
+            Some(Ok(DiskWrite::Busy)) => "busy",
+            Some(Ok(DiskWrite::Abandoned)) => "abandoned",
+            Some(Ok(DiskWrite::LaneEnded)) => "lane ended",
+            Some(Err(DiskWriteError::Stage(_))) => "refused",
+            Some(Err(_)) => "failed",
+        };
+        ANSWERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), named);
+    }
+
+    /// What the commit job of the last disk-path write of `rel` under
+    /// `root` that ended answered, by name.
+    pub(crate) fn answered(root: &Path, rel: &str) -> Option<&'static str> {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&super::hold_key(root, rel))
+            .copied()
+    }
+}
+
+/// Runs a test's step in the take-back of the folders a disk-path write
+/// made, once the removal of one of them has ended and before the take-back
+/// goes on to the next or its write lets their provisional hold go, on the
+/// task that takes them back, so a step must not block. The test can look at
+/// what the write still holds there.
+#[cfg(test)]
+pub(crate) mod take_back_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` once the next take-back of the folder `folder` under
+    /// `root` has run its removal.
+    pub(crate) fn set(root: &Path, folder: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, folder), step);
+    }
+
+    pub(super) fn run(root: &Path, folder: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, folder));
         if let Some(step) = step {
             step();
         }
@@ -4280,9 +4463,12 @@ const MOVE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
 /// - The folders it must make are provisional
 ///   ([`crate::state::ProvisionalFolders`]) from before the job that opens
 ///   its stage is spawned until it ends: the hold [`open_text`] hands out
-///   is a local of this function, let go after the publication of a write
-///   whose file holds its body, after the take-back of one that published
-///   nothing, or in the unwind of a panic.
+///   is kept with those folders in a local of this function
+///   ([`MadeFolders`]), let go after the publication of a write whose file
+///   holds its body, after the take-back of one that published nothing, or
+///   in the unwind of a panic. A hosted write whose call gave its issue up
+///   while its commit's job ran hands that local to the task that ends the
+///   write once the job has ([`publish_text`]).
 ///
 /// A hosted write's stage carries its call ([`HostedIssue`]): the wait for
 /// the lane's slot, the look at the folders above the path, and the waits of
@@ -4294,23 +4480,29 @@ const MOVE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
 /// the publication must be of the call's generation. The cancel flag is read
 /// where a classic write takes its last look at its request, before the
 /// commit's handover, and the commit's job reads the flag and the deadline
-/// once more, after its last look at the freeze and before anything is
-/// reserved or published, the write's issue point. A written file is read
-/// back against the body on the commit's job, under the write's admission,
-/// for the time it may answer.
+/// again as it begins, before any look at the file, before it answers an
+/// equal body, and after its last look at the freeze and before anything is
+/// reserved or published, the write's issue point; at the last two it takes
+/// the write's issue from the call ([`IssueTurn`]). The call waits for the
+/// commit's job by its deadline too: past it, unless the job took the issue
+/// first, the call gives the issue up and answers busy, and the job
+/// publishes nothing ([`publish_text`]). A written file is read back against
+/// the body on the commit's job, under the write's admission, for the time
+/// it may answer.
 ///
 /// Some waits before that issue point are not cut by the deadline, since a
 /// cut could leave work done that nothing would then undo, and the write can
 /// answer past its deadline by as long as they take, nothing published: the
 /// job that opens the stage, which makes the folders the path lacks
 /// ([`open_text`]); the body's feed and sync on the lane ([`feed_text`]);
-/// the commit job's turn on the pool and its looks before its issue point
-/// ([`publish_text`]); and the eviction of a removed session or the
-/// retirement of a gone history under the publication's admission
+/// and the eviction of a removed session or the retirement of a gone history
+/// under the publication's admission
 /// ([`DocRegistry::disk_writer`](crate::doc_sessions::DocRegistry::disk_writer)).
 /// The take-back of the folders a write that published nothing made runs
-/// after its answer is decided and before it returns, under admissions of
-/// their own, bounded by their own waits and of no generation.
+/// after its answer is decided, under admissions of their own, bounded by
+/// their own waits and of no generation: before the write returns, or, for
+/// a call that gave the write's issue up while its commit's job ran, on a
+/// task of its own once that job has ended.
 ///
 /// Answers how the write ended, or how it failed, typed by the step that
 /// failed ([`DiskWriteError`]).
@@ -4337,11 +4529,10 @@ async fn write_text_to_disk(
     }
     .map_err(DiskWriteError::Look)?;
     let (workspace, path) = (Arc::clone(&stage.workspace), stage.path.clone());
-    let mut made = Vec::new();
     // The folders this write makes stay provisional until it has ended:
-    // this local goes last, after the publication or the take-back.
-    let mut provisional = None;
-    let staged = match open_text(state, &stage, folders, &mut made, &mut provisional).await {
+    // their hold goes last, after the publication or the take-back.
+    let mut made = MadeFolders::default();
+    let staged = match open_text(state, &stage, folders, &mut made).await {
         Ok(Ok(opened)) => feed_text(state, &stage, slot, opened, body, request_gone.clone())
             .await
             .map_err(DiskWriteError::Stage),
@@ -4355,8 +4546,11 @@ async fn write_text_to_disk(
             Err(error)
         }
     };
+    // Taken by a publication whose call gave the write's issue up, for the
+    // task that ends the write once its commit's job has.
+    let mut made = Some(made);
     let written = match staged {
-        Ok(Ok(staged)) => publish_text(state, stage, staged, request_gone).await,
+        Ok(Ok(staged)) => publish_text(state, stage, staged, request_gone, &mut made).await,
         Ok(Err(ended)) => Ok(ended),
         Err(DiskWriteError::Stage(chan_workspace::ChanError::WriteConflict { .. }))
             if session_took(state, &path) =>
@@ -4365,14 +4559,44 @@ async fn write_text_to_disk(
         }
         Err(error) => Err(error),
     };
-    // A file that holds the body, written or found so, keeps every folder.
-    if !matches!(
-        written,
-        Ok(DiskWrite::Written(..) | DiskWrite::Unchanged(_))
-    ) {
-        take_back_written_folders(state, &workspace, made).await;
+    if let Some(made) = made {
+        // A file that holds the body, written or found so, keeps every
+        // folder.
+        let kept = matches!(
+            written,
+            Ok(DiskWrite::Written(..) | DiskWrite::Unchanged(_))
+        );
+        made.let_go(state, &workspace, kept).await;
+        #[cfg(test)]
+        write_end_hold::run(workspace.root(), &path);
     }
     written
+}
+
+/// The folders a disk-path write made (`folders`, shallowest first) and its
+/// provisional hold of them ([`crate::state::ProvisionalFolders`]), both as
+/// [`open_text`] hands them out, kept until the write has ended.
+#[derive(Default)]
+struct MadeFolders {
+    folders: Vec<chan_workspace::OwnedFolder>,
+    provisional: Option<crate::state::ProvisionalHold>,
+}
+
+impl MadeFolders {
+    /// Let the folders go once the write has ended: taken back unless its
+    /// file holds its body (`kept`), and only then their provisional hold,
+    /// so no caller builds on a folder the take-back may still remove.
+    async fn let_go(
+        self,
+        state: &AppState,
+        workspace: &Arc<chan_workspace::Workspace>,
+        kept: bool,
+    ) {
+        if !kept {
+            take_back_written_folders(state, workspace, self.folders).await;
+        }
+        drop(self.provisional);
+    }
 }
 
 /// [`write_text_to_disk`] for a classic write, answered as its route
@@ -4409,7 +4633,8 @@ async fn write_streamed_text(
 /// [`write_text_to_disk`] for a hosted MCP write, its body fed as a classic
 /// write's is after a session's divert, from its text. It has no request:
 /// the call's cancel flag is read where a classic write takes its last look
-/// at its request, and at the issue point, and the request this write
+/// at its request, and on the commit's job as it begins, before an equal
+/// body is answered and at the issue point, and the request this write
 /// passes never goes.
 pub(crate) async fn write_hosted_text(
     state: &Arc<AppState>,
@@ -4578,8 +4803,8 @@ fn write_incomplete() -> Response {
 /// that hold go and the next round takes its own, and so does an end
 /// before the stage opened with no word from the job; where the stage
 /// opened, or the job answered that it failed (whether or not it made a
-/// folder first), the hold is handed out in `provisional`, set where `made`
-/// is set, for its caller to keep until the write has ended.
+/// folder first), the hold is handed out in `made` with those folders, for
+/// its caller to keep until the write has ended.
 ///
 /// A hosted write's admission here ends by its call's deadline, as busy.
 /// The wait for the opening job does not: the job may be making the folders
@@ -4591,8 +4816,7 @@ async fn open_text(
     state: &AppState,
     stage: &TextStage,
     mut folders: chan_workspace::MissingFolders,
-    made: &mut Vec<chan_workspace::OwnedFolder>,
-    provisional: &mut Option<crate::state::ProvisionalHold>,
+    made: &mut MadeFolders,
 ) -> Result<Result<HeldStage, DiskWrite>, DiskWriteError> {
     // Once the plan changed: the first admission's deadline, which the
     // next shares.
@@ -4623,8 +4847,10 @@ async fn open_text(
         drop(lease);
         match opening {
             Ok(Opening::Open(opened, tokens)) => {
-                *made = tokens;
-                *provisional = Some(hold);
+                *made = MadeFolders {
+                    folders: tokens,
+                    provisional: Some(hold),
+                };
                 return Ok(Ok(opened));
             }
             Ok(Opening::Replan(again)) => {
@@ -4636,8 +4862,10 @@ async fn open_text(
                 folders = again;
             }
             Ok(Opening::Failed(tokens, error)) => {
-                *made = tokens;
-                *provisional = Some(hold);
+                *made = MadeFolders {
+                    folders: tokens,
+                    provisional: Some(hold),
+                };
                 return Err(DiskWriteError::Stage(*error));
             }
             // The job ended without a word: it did not return.
@@ -4928,38 +5156,50 @@ fn open_text_stage(
 /// for. Under the admission the commit, which owns it and is handed the
 /// staged body bare ([`DropOnPool::into_pool_job`](super::DropOnPool::into_pool_job)),
 /// judges the write whole and publishes it, whatever its request does from
-/// then on; a hosted write's commit reads the flag and the deadline once
-/// more after its last look at the freeze, its issue point, and ends
-/// abandoned or busy there, nothing reserved or published. The wait for the
-/// commit's job is not cut by that deadline: the job owns the admission and
-/// the staged body until it ends, and a write that stopped waiting would take
-/// back the folders it made with its temporary still in one of them. A job
-/// the pool starts past the deadline, or whose looks before its issue point
-/// (the staged folder's, the writable target's, the judgment's read of the
-/// file) end past it, still answers what those decide before that point,
-/// as late as they took: the file already holding the body (unchanged,
-/// nothing written), a refusal of the write (its conflict, its size, a
-/// look that failed) or a close of the editors (frozen). A write they let
-/// through reads its call's cancel flag at its issue point first, a set
-/// flag answering abandoned, then the deadline, answering busy, and
-/// publishes nothing. A commit the pool does not run, on a runtime that has
-/// begun its shutdown, lets the admission go and gives the body back, and
-/// the write lets the body go before it ends. A write that is not committed
-/// has its staged body removed before it ends ([`remove_staged`]): on the
-/// blocking pool, or by the write's own thread where a stopping runtime
-/// refuses that.
+/// then on. A hosted write the admission found the path's history gone for,
+/// and no file at the name, is judged create-only, as one whose call found
+/// the path empty is: a file another writer puts at the name before the
+/// judgment, one holding the write's own text included, is the write
+/// conflict.
+///
+/// A hosted write's commit job reads its call's cancel flag, then its
+/// deadline, as it begins, before any look at the file, and ends abandoned
+/// or busy there, busy too where the call gave the write's issue up. It
+/// reads them again before it answers an equal body and at its issue point,
+/// after its last look at the freeze, and at both takes the write's issue
+/// from the call ([`IssueTurn`]) before it answers or reserves anything,
+/// busy where the call gave it up first. The call waits for the job by its
+/// deadline: past it, where the job has not taken the issue, the call gives
+/// it up and answers busy at once, and the job, which then publishes
+/// nothing, owns the admission and the staged body until it ends, so the
+/// folders the write made (`made`, which the call takes from its caller)
+/// are taken back, and their provisional hold let go, by a task of their
+/// own once the job has ended. A call whose job took the issue first waits
+/// for its end. A refusal the job decides before its issue point (its
+/// conflict, its size, a look that failed) or a close of the editors
+/// (frozen) is answered where the job ends before the call stops waiting. A
+/// classic write's job is waited for to its end, and a classic write
+/// answers its equal body whatever the time.
+///
+/// A commit the pool does not run, on a runtime that has begun its
+/// shutdown, lets the admission go and gives the body back, and the write
+/// lets the body go before it ends. A write that is not committed has its
+/// staged body removed before it ends ([`remove_staged`]): on the blocking
+/// pool, or by the write's own thread where a stopping runtime refuses
+/// that.
 async fn publish_text(
     state: &Arc<AppState>,
     stage: TextStage,
     staged: StagedText,
     request: RequestGone,
+    made: &mut Option<MadeFolders>,
 ) -> Result<DiskWrite, DiskWriteError> {
     use crate::doc_sessions::DiskAdmission;
     let (cutoff, generation) = (stage.cutoff(None), stage.generation());
     let TextStage {
         workspace,
         path,
-        preconditions,
+        mut preconditions,
         hosted,
     } = stage;
     let mut attempts = 0;
@@ -5039,8 +5279,38 @@ async fn publish_text(
         remove_staged(staged).await;
         return Ok(DiskWrite::Abandoned);
     }
+    // A hosted write admitted create-only claims it, as one whose call found
+    // the path empty does, so its judgment refuses a file put at the name
+    // since the admission's look, whatever that file holds.
+    if hosted.is_some() && path_lock.create_only {
+        let claims = &mut preconditions.claims;
+        match claims {
+            Some(AuthorClaims::Hosted { create_only, .. }) => *create_only = true,
+            None => {
+                *claims = Some(AuthorClaims::Hosted {
+                    base: None,
+                    mtime_ns: None,
+                    create_only: true,
+                });
+            }
+        }
+    }
+    // The call's wait for the job, and what ends the write where that wait
+    // gives the issue up, taken before the job owns the rest.
+    let wait = hosted.as_ref().map(|hosted| {
+        let ends = (Arc::clone(state), Arc::clone(&workspace));
+        (hosted.deadline, Arc::clone(&hosted.turn), ends)
+    });
+    #[cfg(test)]
+    let (end_root, end_path) = (workspace.root().to_path_buf(), path.clone());
     let state = Arc::clone(state);
     let committed = staged.into_pool_job("commit a write", move |staged| {
+        let create_only = path_lock.create_only || preconditions.creates_only_without_a_session();
+        // Held through the rename, or the discarded temporary, and through
+        // the read of a hosted write's file after it: bound before the
+        // staged body, so a job that publishes nothing removes its temporary
+        // before it lets the path go, whether or not its call still waits.
+        let _path_lock = path_lock;
         let StagedBody {
             staged,
             body_digest,
@@ -5054,16 +5324,23 @@ async fn publish_text(
         let _measured = measured.map(judged_reads::Carried::resume);
         #[cfg(not(test))]
         let () = measured;
-        // Held through the rename, or the discarded temporary, and through
-        // the read of a hosted write's file after it.
-        let create_only = path_lock.create_only || preconditions.creates_only_without_a_session();
-        let _path_lock = path_lock;
         let size = body_digest.len;
         let digest = || {
             digest_file(|take| {
                 workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take)
             })
         };
+        // A hosted job that begins once its call's flag is set, its deadline
+        // passed or its issue given up looks at nothing: the call no longer
+        // takes the write, and no look could change how it ends.
+        if let Some(hosted) = &hosted {
+            if let Some(ended) = hosted.stopped() {
+                return Ok(ended);
+            }
+            if hosted.turn.given_up() {
+                return Ok(DiskWrite::Busy);
+            }
+        }
         // The folder the body was staged in must still be the folder the path
         // names: a write whose folder moved away answers the conflict and
         // publishes nothing, there or at its path.
@@ -5088,6 +5365,17 @@ async fn publish_text(
         after_preflight_hold::run(workspace.root(), &path);
         let judged = judge_disk_write(writable.stat.as_ref(), body_digest, digest, &preconditions);
         if let Judged::Unchanged(stat) = judged.map_err(DiskWriteError::Stage)? {
+            // A hosted write's equal body is its issue, read as at its issue
+            // point: a call cancelled or past its deadline is never answered
+            // written.
+            if let Some(hosted) = &hosted {
+                if let Some(ended) = hosted.stopped() {
+                    return Ok(ended);
+                }
+                if !hosted.turn.issue() {
+                    return Ok(DiskWrite::Busy);
+                }
+            }
             return Ok(DiskWrite::Unchanged(stat));
         }
         // The body streamed under the budget of the file at the stage's
@@ -5113,15 +5401,16 @@ async fn publish_text(
         #[cfg(test)]
         issue_point_hold::run_before(workspace.root(), &path);
         // A hosted write's issue point: its call's flag and deadline, read
-        // once more before anything is reserved or published. Past it the
-        // write publishes whatever its call does.
-        if let Some(hosted) = &hosted {
-            if hosted.cancelled() {
-                return Ok(DiskWrite::Abandoned);
-            }
-            if tokio::time::Instant::now() >= hosted.deadline {
-                return Ok(DiskWrite::Busy);
-            }
+        // once more, and then its issue, taken from the call, before
+        // anything is reserved or published. Past it the write publishes
+        // whatever its call does.
+        if let Some(ended) = hosted.as_ref().and_then(HostedIssue::stopped) {
+            return Ok(ended);
+        }
+        #[cfg(test)]
+        issue_point_hold::run_turn(workspace.root(), &path);
+        if hosted.as_ref().is_some_and(|hosted| !hosted.turn.issue()) {
+            return Ok(DiskWrite::Busy);
         }
         #[cfg(test)]
         issue_point_hold::run(workspace.root(), &path);
@@ -5158,7 +5447,42 @@ async fn publish_text(
             }
         }
     });
-    match committed.await {
+    let ended = match wait {
+        None => committed.await,
+        Some((deadline, turn, (state, workspace))) => {
+            let mut committed = Box::pin(committed);
+            match tokio::time::timeout_at(deadline, &mut committed).await {
+                Ok(ended) => ended,
+                // The call answers busy at once. Its write's task ends with
+                // that answer, so the job's end, which the take-back must
+                // follow, is awaited by a task detached from it; a runtime
+                // that stops first drops that task with what it holds, as it
+                // drops the write's own.
+                Err(_) if turn.give_up() => {
+                    let made = made.take();
+                    tokio::spawn(crate::path_gate::carry_if_scoped(async move {
+                        let ended = committed.await;
+                        #[cfg(test)]
+                        commit_answers::note(workspace.root(), &end_path, ended.as_ref().ok());
+                        if let Err(super::PoolJobFailed { held, .. }) = ended {
+                            drop(held);
+                        }
+                        if let Some(made) = made {
+                            made.let_go(&state, &workspace, false).await;
+                        }
+                        #[cfg(test)]
+                        write_end_hold::run(workspace.root(), &end_path);
+                    }));
+                    return Ok(DiskWrite::Busy);
+                }
+                // The job took the issue first: its end is the answer.
+                Err(_) => committed.await,
+            }
+        }
+    };
+    #[cfg(test)]
+    commit_answers::note(&end_root, &end_path, ended.as_ref().ok());
+    match ended {
         Ok(written) => written,
         // A commit the pool did not run gave the body back, its admission
         // let go with the job: the body is let go here, before the write
@@ -5211,6 +5535,8 @@ async fn take_back_written_folders(
     made: Vec<chan_workspace::OwnedFolder>,
 ) {
     for owned in made.into_iter().rev() {
+        #[cfg(test)]
+        let folder = owned.path().to_owned();
         let mut admitted = None;
         for _ in 0..DISK_WRITE_ADMISSIONS {
             if let Ok(lease) = state
@@ -5242,6 +5568,8 @@ async fn take_back_written_folders(
             }
         })
         .await;
+        #[cfg(test)]
+        take_back_hold::run(workspace.root(), &folder);
         if !matches!(removed, Ok(true)) {
             break;
         }
