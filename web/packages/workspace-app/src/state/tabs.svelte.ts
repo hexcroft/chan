@@ -13451,7 +13451,7 @@ function fileCheckAnswered(tabId: string): void {
   fileCheckGenerations.delete(tabId);
 }
 
-/// The generation of each tab's latest check at the files route (`FileCheck`), by tab id: set as such a check begins (`beginFileCheck`) and gone once any check of the tab is answered (`fileCheckAnswered`), the watcher's word that the file is back included. A check whose generation is no longer here was answered or taken over by a later one: what it hears touches nothing of the tab's, not the record of checks unanswered, not the wait before asking again, not the missing mark.
+/// The generation of each tab's latest check at the files route (`FileCheck`), by tab id: set as such a check begins (`beginFileCheck`) or the watcher's word that the file was removed starts its wait (`scheduleMissingFileCheck`), and gone once any check of the tab is answered (`fileCheckAnswered`), the watcher's word that the file is back included. A check whose generation is no longer here was answered or taken over by a later one: what it hears touches nothing of the tab's, not the record of checks unanswered, not the wait before asking again, not the missing mark.
 const fileCheckGenerations = new Map<string, number>();
 let fileChecksBegun = 0;
 
@@ -13513,6 +13513,8 @@ export function scheduleMissingFileCheck(tabId: string, path: string): void {
     return;
   }
   fileChecksUnanswered.add(tabId);
+  // The word starts the tab's latest check, from its wait on: one asked before it, of a path the tab may have left since, answers nothing of this one's, the record of checks unanswered included.
+  nextFileCheckGeneration(tabId);
   const prior = pendingMissingChecks.get(tabId);
   if (prior !== undefined) clearTimeout(prior);
   const timer = setTimeout(() => {
@@ -13902,7 +13904,7 @@ interface FileAsked {
   readonly installed: number | undefined;
 }
 
-/// A check of whether a tab's file is there, at the files route (`checkFileIsThere`): the tab as the check found it (`FileAsked`), and the check's generation (`fileCheckGenerations`). The check is asked only of a tab no pump holds, and a pump is bound only by a load that installs, so the load the tab holds stands for the tab's handle too.
+/// A check of whether a tab's file is there, at the files route (`checkFileIsThere`, and the watcher's read of a tab holding unsaved text in `resolveMissingFileCheck`): the tab as the check found it (`FileAsked`), and the check's generation (`fileCheckGenerations`). The check is asked only of a tab no pump holds, and a pump is bound only by a load that installs, so the load the tab holds stands for the tab's handle too.
 interface FileCheck extends FileAsked {
   readonly generation: number;
 }
@@ -13911,11 +13913,16 @@ function fileAsked(t: FileTab, path: string): FileAsked {
   return { tabId: t.id, lifetime: t.tabLifetimeId, path, renames: renamesFollowed(t.id), installed: tabInstalledLoads.get(t.id) };
 }
 
+/// The generation of a check of tab `tabId` that begins: the tab's latest from here, so a check begun before it hears nothing more of the tab's.
+function nextFileCheckGeneration(tabId: string): number {
+  fileChecksBegun += 1;
+  fileCheckGenerations.set(tabId, fileChecksBegun);
+  return fileChecksBegun;
+}
+
 /// A check of `t`'s file at its path begins: it is the tab's latest from here, and one begun before it hears nothing more of the tab's.
 function beginFileCheck(t: FileTab): FileCheck {
-  fileChecksBegun += 1;
-  fileCheckGenerations.set(t.id, fileChecksBegun);
-  return { ...fileAsked(t, t.path), generation: fileChecksBegun };
+  return { ...fileAsked(t, t.path), generation: nextFileCheckGeneration(t.id) };
 }
 
 /// Whether `check` is still its tab's latest check, answered by nothing since.
@@ -14022,25 +14029,34 @@ async function resolveMissingFileCheck(
   const tab = found.tab;
   if (holdsUnsavedText(tab)) {
     // Buffer is dirty. Don't clobber the user's in-flight typing; just
-    // probe existence and clear / set fileMissing.
-    const asked = fileAsked(tab, path);
+    // probe existence and clear / set fileMissing. The read is the tab's
+    // latest check as it goes out.
+    const check = beginFileCheck(tab);
+    let read: "there" | "gone" | "unsaid";
     try {
       await api.read(path);
-      fileCheckAnswered(tabId);
+      read = "there";
+    } catch (e) {
+      // Any other error than a missing file's (no answer, a transport's,
+      // another status) says nothing of the file.
+      read = isMissingFileError(e) ? "gone" : "unsaid";
+    }
+    // A check answered or taken over while the read was out owns nothing of the tab's: the watcher's word that the file is back, or a later word or check, may be newer than what the read heard.
+    if (!ownsFileCheck(check)) return;
+    if (read === "unsaid") {
+      // The tab is left as it is, and asked about again.
+      askFileCheckAgain(tabId, () => scheduleMissingFileCheck(tabId, path));
+      return;
+    }
+    fileCheckAnswered(tabId);
+    if (read === "there") {
       tab.fileMissing = null;
       tab.error = null;
-    } catch (e) {
-      // Any other error (no answer, a transport's, another status) says
-      // nothing of the file: the tab is left as it is, and asked about again.
-      if (!isMissingFileError(e)) {
-        askFileCheckAgain(tabId, () => scheduleMissingFileCheck(tabId, path));
-        return;
-      }
-      fileCheckAnswered(tabId);
-      // The read was of `path`: a tab a rename took from it meanwhile is not
-      // missing the file it went with.
-      if (noFileReadSaysGone(asked)) markTabFileMissing(tabId);
+      return;
     }
+    // The read was of `path`: a tab a rename took from it meanwhile is not
+    // missing the file it went with.
+    if (noFileReadSaysGone(check)) markTabFileMissing(tabId);
     return;
   }
   // Clean buffer - full reload is safe. loadTabContent fires

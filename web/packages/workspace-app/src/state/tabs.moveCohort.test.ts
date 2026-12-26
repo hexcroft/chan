@@ -36,7 +36,9 @@ import {
   layout,
   openFileTabs,
   openInPane,
+  rekeyTabsForRename,
   reloadTabFromDisk,
+  scheduleMissingFileCheck,
   setTabCaret,
   setTabContentByPerson,
   type FileTab,
@@ -181,6 +183,31 @@ function shown(id: string) {
 }
 
 const asked = () => reads.map((r) => r.path);
+
+/// The next read of the files route a check asks, answered only by hand.
+function holdCheck(): { found(): void; fail(reason: unknown): void } {
+  const held = { found: () => {}, fail: (_reason: unknown) => {} };
+  vi.mocked(api.read).mockImplementationOnce((path) => new Promise((resolve, reject) => {
+    checked.push(path);
+    held.found = () => resolve(classic(path, files.get(path) ?? "hello\n"));
+    held.fail = reject;
+  }));
+  return held;
+}
+
+/// A move of the tab's folder that gets no answer it can read: its end asks the files route about the tab it left at its path.
+async function moveWithNoAnswer(): Promise<void> {
+  const { done, request } = await sendMove("notes", "archive");
+  request.fail(new ApiError(500, "uncertain"));
+  await done.catch(() => {});
+  await settle();
+}
+
+/// Lets every wait before a check asks again run out.
+async function longAfter(): Promise<void> {
+  await vi.advanceTimersByTimeAsync(60_000);
+  await settle();
+}
 
 describe("a move's answer moves the tabs the move captured as it was sent, and no other", () => {
   const SENDS = [
@@ -412,31 +439,6 @@ describe("the files route's answer to a move's end that asked whether a tab's fi
     forgetFileChecksForTests();
   });
 
-  /// The next read of the files route a check asks, answered only by hand.
-  function holdCheck(): { found(): void; fail(reason: unknown): void } {
-    const held = { found: () => {}, fail: (_reason: unknown) => {} };
-    vi.mocked(api.read).mockImplementationOnce((path) => new Promise((resolve, reject) => {
-      checked.push(path);
-      held.found = () => resolve(classic(path, files.get(path) ?? "hello\n"));
-      held.fail = reject;
-    }));
-    return held;
-  }
-
-  /// A move of the tab's folder that gets no answer it can read: its end asks the files route about the tab it left at its path.
-  async function moveWithNoAnswer(): Promise<void> {
-    const { done, request } = await sendMove("notes", "archive");
-    request.fail(new ApiError(500, "uncertain"));
-    await done.catch(() => {});
-    await settle();
-  }
-
-  /// Lets every wait before a check asks again run out.
-  async function longAfter(): Promise<void> {
-    await vi.advanceTimersByTimeAsync(60_000);
-    await settle();
-  }
-
   test("a Reload that installed the file's text while the read was out: its 404 marks nothing, and nothing is asked again", async () => {
     place("a", A);
     const read = holdCheck();
@@ -592,6 +594,178 @@ describe("the files route's answer to a move's end that asked whether a tab's fi
       asked: [A, A],
       checked: [A, A],
       shown: { path: A, text: "hello\n", loading: false, missing: false },
+      unchecked: false,
+    });
+  });
+});
+
+describe("the watcher's check of whether a tab's file is there, heard once a later word or check of the tab has taken over", () => {
+  const A = "notes/a.md";
+  const B = "notes/b.md";
+
+  afterEach(() => {
+    forgetFileChecksForTests();
+  });
+
+  /// Puts a tab at `A` whose buffer holds text its file was not saved with.
+  function placeTyped(): void {
+    place("a", A, "hello\n", { content: "typed\n" });
+  }
+
+  /// The watcher says the file at `path` was removed, and the wait before its check reads runs out.
+  async function removedHeard(path: string): Promise<void> {
+    scheduleMissingFileCheck("a", path);
+    await vi.advanceTimersByTimeAsync(150);
+    await settle();
+  }
+
+  const unchecked = () => holdsUncheckedFileText(readTab("a")!);
+
+  test("a tab holding unsaved text, its file said to be back while the read was out: the read's 404 marks nothing, and nothing is asked again", async () => {
+    placeTyped();
+    const read = holdCheck();
+    await removedHeard(A);
+    expect(checked, "fixture: the watcher's check read the files route").toEqual([A]);
+    cancelMissingFileCheck("a");
+    read.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+      shown: { path: A, text: "typed\n", loading: false, missing: false },
+      checked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab holding unsaved text, its file said to be back while the read was out: a read that said nothing asks nothing again", async () => {
+    placeTyped();
+    const read = holdCheck();
+    await removedHeard(A);
+    cancelMissingFileCheck("a");
+    read.fail(new ApiError(500, "disk on fire"));
+    await settle();
+    const after = unchecked();
+    await longAfter();
+
+    expect({ after, shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+      after: false,
+      shown: { path: A, text: "typed\n", loading: false, missing: false },
+      checked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab holding unsaved text that a later check marked missing: the earlier read's 200, heard after it, clears nothing", async () => {
+    placeTyped();
+    const first = holdCheck();
+    await removedHeard(A);
+    cancelMissingFileCheck("a");
+    await removedHeard(A);
+    const marked = shown("a");
+    first.found();
+    await settle();
+    await longAfter();
+
+    expect({ marked, after: shown("a"), checked, unchecked: unchecked() }).toEqual({
+      marked: { path: A, text: "typed\n", loading: false, missing: true },
+      after: { path: A, text: "typed\n", loading: false, missing: true },
+      checked: [A, A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab renamed while the watcher's read of its old path was out, whose new path the watcher then said was removed: that read's answer leaves the tab unchecked until the new path's own check answers", async () => {
+    placeTyped();
+    const read = holdCheck();
+    await removedHeard(A);
+    rekeyTabsForRename(A, B);
+    scheduleMissingFileCheck("a", B);
+    read.fail(notFound(A));
+    await settle();
+    const during = unchecked();
+    await vi.advanceTimersByTimeAsync(150);
+    await settle();
+    await longAfter();
+
+    expect({ during, shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+      during: true,
+      shown: { path: B, text: "typed\n", loading: false, missing: true },
+      checked: [A, B],
+      unchecked: false,
+    });
+  });
+
+  test("a tab renamed while its move's end asked about its old path, whose new path the watcher then said was removed: that answer leaves the tab unchecked until the new path's own check answers", async () => {
+    placeTyped();
+    files.set(B, "hello\n");
+    const read = holdCheck();
+    await moveWithNoAnswer();
+    expect(checked, "fixture: the move's end asked the files route").toEqual([A]);
+    rekeyTabsForRename(A, B);
+    scheduleMissingFileCheck("a", B);
+    read.fail(notFound(A));
+    await settle();
+    const during = unchecked();
+    await vi.advanceTimersByTimeAsync(150);
+    await settle();
+    await longAfter();
+
+    expect({ during, shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+      during: true,
+      shown: { path: B, text: "typed\n", loading: false, missing: false },
+      checked: [A, B],
+      unchecked: false,
+    });
+  });
+
+  test("a tab holding unsaved text whose read finds no file is marked missing, its text kept (control)", async () => {
+    placeTyped();
+    const read = holdCheck();
+    await removedHeard(A);
+    const during = unchecked();
+    read.fail(notFound(A));
+    await settle();
+    await longAfter();
+
+    expect({ during, shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+      during: true,
+      shown: { path: A, text: "typed\n", loading: false, missing: true },
+      checked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab holding unsaved text whose read finds the file ends the check, its text kept (control)", async () => {
+    placeTyped();
+    const read = holdCheck();
+    await removedHeard(A);
+    const during = unchecked();
+    read.found();
+    await settle();
+    await longAfter();
+
+    expect({ during, shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+      during: true,
+      shown: { path: A, text: "typed\n", loading: false, missing: false },
+      checked: [A],
+      unchecked: false,
+    });
+  });
+
+  test("a tab holding unsaved text whose read said nothing is asked again after the wait, and that read decides (control)", async () => {
+    placeTyped();
+    const read = holdCheck();
+    await removedHeard(A);
+    read.fail(new ApiError(500, "disk on fire"));
+    await settle();
+    const waiting = unchecked();
+    await longAfter();
+
+    expect({ waiting, shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+      waiting: true,
+      shown: { path: A, text: "typed\n", loading: false, missing: true },
+      checked: [A, A],
       unchecked: false,
     });
   });
