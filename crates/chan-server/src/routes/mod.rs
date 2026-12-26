@@ -102,12 +102,16 @@ pub(crate) struct BlockingTaskFailed {
     error: JoinError,
 }
 
+impl BlockingTaskFailed {
+    /// The words its answer tells the failure in.
+    pub(crate) fn words(&self) -> String {
+        format!("{} task panicked: {}", self.label, self.error)
+    }
+}
+
 impl IntoResponse for BlockingTaskFailed {
     fn into_response(self) -> Response {
-        crate::error::err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("{} task panicked: {}", self.label, self.error),
-        )
+        crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, self.words())
     }
 }
 
@@ -306,12 +310,17 @@ pub use extensions::{
 };
 pub(crate) use files::{
     admit_create, editors_closing, editors_frozen_response, held_preconditions, session_path,
-    upload_leaf_filename, write_session_under, SessionWrite, WriteLease, SESSION_WRITE_DISPATCHES,
+    upload_leaf_filename, write_hosted_text, write_session_under, DiskWrite, DiskWriteError,
+    FolderLookFailed, HostedIssue, SessionWrite, WriteLease, SESSION_WRITE_DISPATCHES,
 };
 pub use files::{
     api_create_file, api_delete_file, api_fs_transfer, api_list_files, api_move, api_read_file,
     api_resolve_session_conflict, api_upload_file, api_write_file,
 };
+#[cfg(test)]
+pub(crate) use files::{commit_handover_hold, judged_again_hold};
+#[cfg(all(test, unix))]
+pub(crate) use files::{create_plan_hold, issue_point_hold};
 pub use fs_graph::{api_fs_graph, build_fs_graph, FsGraphResponse, FsGraphScope};
 pub use graph::{
     api_backlinks, api_graph, api_headings, api_language_graph, api_link_targets, api_links,

@@ -380,12 +380,14 @@ pub(crate) fn seed_cold_checkpoint(
     image.id
 }
 
-pub(crate) struct ReadHold {
+/// An admission of a path with its history pin, kept by the work it admits:
+/// a cold read's, a disk-path publication's, or a hosted write's.
+pub(crate) struct PathHold {
     _pin: lineage::index::Pin,
     lease: Lease,
 }
 
-impl ReadHold {
+impl PathHold {
     /// The admission's lease on the path, whose shares the work it admits
     /// runs under.
     pub(crate) fn lease(&self) -> &Lease {
@@ -397,7 +399,7 @@ impl ReadHold {
 /// admitted in, else let go as busy ([`Lease::in_generation`]); any lease
 /// where no generation is named. The one generation check of every hosted
 /// admission.
-fn in_generation(lease: Lease, generation: Option<u64>) -> Result<Lease, Busy> {
+pub(crate) fn in_generation(lease: Lease, generation: Option<u64>) -> Result<Lease, Busy> {
     match generation {
         Some(generation) => lease.in_generation(generation),
         None => Ok(lease),
@@ -419,7 +421,7 @@ impl Drop for DocWriter {
 /// A raw publication retains its path and eviction guards until the
 /// workspace has either renamed or discarded the staged file.
 pub(crate) struct DiskWriter {
-    _hold: ReadHold,
+    _hold: PathHold,
     pub(crate) create_only: bool,
 }
 
@@ -512,7 +514,7 @@ pub(crate) enum HeldWriter {
 
 pub(crate) enum DocRead {
     Live(HttpReadView, HostedEvidence),
-    Cold { hold: ReadHold, may_label: bool },
+    Cold { hold: PathHold, may_label: bool },
 }
 
 /// What a hosted read's base needs of a live document beside its
@@ -630,6 +632,9 @@ struct PushHooks {
     /// Told where the next caller of [`DocSession::hold_slot`] is about to
     /// wait for the slot.
     parked: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Holds the next whole-text write once its first judgment and its diff
+    /// are done and before it waits for the slot.
+    before_slot: Mutex<Option<RecordGate>>,
 }
 
 #[cfg(test)]
@@ -648,6 +653,18 @@ impl PushHooks {
     async fn wait_at_commit(&self) {
         let gate = self
             .commit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    async fn wait_before_slot(&self) {
+        let gate = self
+            .before_slot
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
@@ -2950,8 +2967,9 @@ fn file_proved(st: &DocState) -> bool {
 /// What the later judgments of a whole-text write hold it against beside the
 /// conditions it names ([`DocSession::replace_document`]).
 enum WriteProof {
-    /// A write that names only a file token: the file as a look found it,
-    /// none where no regular file was read ([`DocSession::look_at_file`]).
+    /// A write that names only a file token, or claims a file time: the
+    /// file as a look found it, none where no regular file was read
+    /// ([`DocSession::look_at_file`]).
     Looked(Option<Checkpoint>),
     /// A write that names nothing: what its merge was computed from, in
     /// place of any condition.
@@ -2959,7 +2977,8 @@ enum WriteProof {
 }
 
 impl WriteProof {
-    /// The look a write that names only a file token is held against.
+    /// The look a write that names only a file token, or claims a file
+    /// time, is held against.
     fn looked(&self) -> Option<&Checkpoint> {
         match self {
             Self::Looked(file) => file.as_ref(),
@@ -3623,6 +3642,12 @@ pub enum AttachError {
     /// sync route answers 503 `path_busy`.
     #[error("path busy")]
     Busy,
+    /// The registry's editors are frozen (a removal's or a turn-off's hold,
+    /// a reset, an import), so a writer's lookup loads no stored history
+    /// ([`DocRegistry::http_writer`]): nothing was loaded or pinned. Told in
+    /// the words of a [`Self::Task`] failure; a route answers it as one.
+    #[error("doc session read task failed: document editors are frozen")]
+    Frozen,
     /// The document's recovery record would not fit its budget, so the
     /// session could not keep its unsaved text across a restart. The route
     /// answers `doc-too-large`, which stops the page's live editing.
@@ -3736,9 +3761,11 @@ pub(crate) struct RefusedView {
 
 /// When a whole-text write through a session issues its step, and what
 /// stops it before then ([`DocSession::replace_document`]). A route's write
-/// is never cancelled and its waits end by the record deadline alone
-/// ([`Issue::unbounded`]); a hosted call's carries its request's flag and
-/// the call's issue deadline.
+/// is never cancelled, and of its waits only the record slot's and the
+/// slot's repair end by a deadline, the record deadline; its io lock, its
+/// looks at the file and its diff wait as long as they take
+/// ([`Issue::unbounded`]). A hosted call's carries its request's flag and
+/// the call's issue deadline, by which each of those waits ends too.
 #[derive(Clone, Copy)]
 pub(crate) struct Issue<'a> {
     /// Set once the write's caller no longer waits for it: read at the issue
@@ -5921,6 +5948,19 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
     }
 
+    /// Hold this session's next whole-text write at its gate once its first
+    /// judgment and its diff are done, before it waits for the slot: a push
+    /// can land meanwhile, and another program can change the file the
+    /// write looked at.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_write_before_slot(&self, gate: RecordGate) {
+        *self
+            .push_hooks
+            .before_slot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
     /// Call `hook` with this session's path where its next push or
     /// whole-text write lets go of the slot: once `SlotHeld`'s own drop has
     /// run and before the guard is released, whichever way it ends.
@@ -6731,6 +6771,8 @@ impl DocSession {
             };
             prepared
         };
+        #[cfg(test)]
+        self.push_hooks.wait_before_slot().await;
         // The deadline counts from here: the diff holds neither the state lock
         // nor the record slot, and its time grows with the text, so the
         // deadline bounds what waits for the slot or holds it. Before the
@@ -7180,8 +7222,9 @@ impl DocSession {
 
     /// The file at this session's path as a look at it finds it, read on the
     /// blocking pool: its time, size and raw SHA-256, which a write that
-    /// names only a file token is held against ([`Self::check_history`]).
-    /// None where no regular file was read, or the blocking task failed.
+    /// names only a file token ([`Self::check_history`]), or claims a file
+    /// time ([`Self::claims_hold`]), is held against. None where no regular
+    /// file was read, or the blocking task failed.
     async fn look_at_file(&self, workspace: &Arc<Workspace>) -> Option<Checkpoint> {
         let (ws, path) = (Arc::clone(workspace), self.path.clone());
         tokio::task::spawn_blocking(move || match ws.look(&path) {
@@ -12630,7 +12673,7 @@ impl DocRegistry {
     ) -> Result<DocRead, Busy> {
         let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Read, path, cutoff)).await?;
         let lease = in_generation(lease, generation)?;
-        let hold = ReadHold { lease, _pin: pin };
+        let hold = PathHold { lease, _pin: pin };
         let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
         let sessions = self.lock_sessions();
         if let Some(session) = sessions.get(path) {
@@ -12865,7 +12908,7 @@ impl DocRegistry {
                 return Ok(None);
             }
             if self.freezes.held() {
-                return Err(AttachError::Task("document editors are frozen".into()));
+                return Err(AttachError::Frozen);
             }
             let loaded = self.load_guarded(workspace, path, guard, pin, cutoff);
             let (_guard, _session) = loaded.await?;
@@ -12880,16 +12923,16 @@ impl DocRegistry {
     /// history pin, tried until `cutoff`, and let go as [`Busy`] where it is
     /// of another `generation` than the call's ([`in_generation`]). The
     /// write's look, merge, step and forced flush run under shares of this
-    /// one lease ([`ReadHold::lease`]), and nothing is admitted again.
+    /// one lease ([`PathHold::lease`]), and nothing is admitted again.
     pub(crate) async fn admit_write(
         &self,
         path: &str,
         cutoff: Option<tokio::time::Instant>,
         generation: Option<u64>,
-    ) -> Result<ReadHold, Busy> {
+    ) -> Result<PathHold, Busy> {
         let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Write, path, cutoff)).await?;
         let lease = in_generation(lease, generation)?;
-        Ok(ReadHold { lease, _pin: pin })
+        Ok(PathHold { lease, _pin: pin })
     }
 
     /// What holds `path` for a whole-text replacement under `held`, a lease
@@ -12935,22 +12978,29 @@ impl DocRegistry {
     /// folder the path names (the root's, [`path_gate::ROOT_KEY`], for a
     /// path at the root), and pins the path alone, as
     /// [`Self::admit_pinned`] does: a publication is ordered with a create,
-    /// a write or a take-back of a folder in that folder.
+    /// a write or a take-back of a folder in that folder. A hosted write
+    /// passes its issue deadline as `cutoff` and the `generation` it took its
+    /// workspace in: the admission ends by the cutoff, and is let go as busy
+    /// where it is of another generation ([`in_generation`]). A route passes
+    /// neither.
     pub(crate) async fn disk_writer(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
         folder: &str,
+        cutoff: Option<tokio::time::Instant>,
+        generation: Option<u64>,
     ) -> Result<Option<DiskWriter>, Refused<ChanError>> {
         self.ensure_inventory(workspace).await;
         let plan = || Ok::<_, std::convert::Infallible>(vec![folder.to_owned(), path.to_owned()]);
         let pin = |_: &[String]| Ok(self.histories.try_pin(path));
-        let (lease, pin) = match self.gate.admit_fenced(Op::Write, None, plan, pin).await {
+        let (lease, pin) = match self.gate.admit_fenced(Op::Write, cutoff, plan, pin).await {
             Ok(admitted) => admitted,
             Err(Refused::Busy) => return Err(Refused::Busy),
             Err(Refused::Failed(never)) => match never {},
         };
-        let hold = ReadHold { lease, _pin: pin };
+        let lease = in_generation(lease, generation).map_err(|Busy| Refused::Busy)?;
+        let hold = PathHold { lease, _pin: pin };
         let retired = match self.pin_writer(path) {
             Some(writer) if writer.session.is_removed() => Some(writer),
             Some(_) => return Ok(None),
@@ -12992,7 +13042,7 @@ impl DocRegistry {
         workspace: &Arc<Workspace>,
         path: &str,
         retired: Option<DocWriter>,
-        hold: ReadHold,
+        hold: PathHold,
     ) -> Result<Option<DiskWriter>, ChanError> {
         if self.freezes.held() {
             return Ok(None);
@@ -13095,7 +13145,7 @@ impl DocRegistry {
                 None => None,
             };
             let hold = match retired {
-                Some(_) => ReadHold {
+                Some(_) => PathHold {
                     lease: guard,
                     _pin: pin,
                 },
@@ -13128,14 +13178,14 @@ impl DocRegistry {
                         }
                         HttpHistory::None => {
                             return Ok(UploadWriter::Disk(DiskWriter {
-                                _hold: ReadHold {
+                                _hold: PathHold {
                                     lease: guard,
                                     _pin: pin,
                                 },
                                 create_only: false,
                             }));
                         }
-                        HttpHistory::Gone => ReadHold {
+                        HttpHistory::Gone => PathHold {
                             lease: guard,
                             _pin: pin,
                         },

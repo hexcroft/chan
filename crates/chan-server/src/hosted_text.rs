@@ -25,11 +25,16 @@
 //! its wait. It is dispatched as `PUT` dispatches one: to the document
 //! session that holds the path, loaded detached where a stored history holds
 //! it, judged again where a close took the session. A base or a file time it
-//! names are its claims, which the session judges before anything else of
-//! the write; a write that names neither is merged into a session with a
-//! stored history, and otherwise names the head of the session's view,
-//! judged again on a head that moved under it until its deadline. A path no
-//! live document session takes answers busy.
+//! names are its claims, which the session judges once its lifecycle and the
+//! file at the path let the write through, and before it takes an equal
+//! text; a write that names neither is merged into a session with a stored
+//! history, and otherwise names the head of the session's view, judged again
+//! on a head that moved under it until its deadline. A path no document
+//! session takes (none and no stored history, a removed session's, a history
+//! proved gone) is written on the disk path, with no lineage: a base is
+//! stale there, a time is judged against the file, and a write that names
+//! neither over an empty path creates only. A live drawing's path answers
+//! busy.
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
@@ -39,16 +44,17 @@ use std::time::Duration;
 use chan_llm::mcp::{HostedFuture, HostedPage, HostedText, HostedTextError, HostedWritten};
 use chan_llm::tools::{text_page, READ_FILE_CAP_BYTES};
 use chan_llm::{HostedBase, HostedCheckpoint, LlmError};
-use chan_workspace::{ChanError, ColdTextRead, Workspace};
+use chan_workspace::{ChanError, ColdTextRead, Published, Workspace, WorkspacePath};
 use tokio::time::Instant;
 
 use crate::doc_sessions::{
     classify_cold, AttachError, ColdAuthority, DocRead, DocSession, HttpReplaceOutcome, Issue,
-    ReadHold, MCP_CLIENT,
+    PathHold, MCP_CLIENT,
 };
 use crate::path_gate;
 use crate::routes::{
-    editors_closing, held_preconditions, write_session_under, SessionWrite, WriteLease,
+    editors_closing, held_preconditions, write_hosted_text, write_session_under, DiskWrite,
+    DiskWriteError, FolderLookFailed, HostedIssue, SessionWrite, WriteLease,
     SESSION_WRITE_DISPATCHES,
 };
 use crate::self_writes::{AuthorClaims, WritePreconditions};
@@ -67,7 +73,7 @@ const UNSETTLED: &str = "the file's recovery is not settled";
 const LOOK_FAILED: &str = "the look at the path did not return";
 
 /// How long a write that named nothing waits before its session judges it
-/// again, after a refusal of the head it named: the gate's own pace.
+/// again, after a refusal whose head moved under it: the gate's own pace.
 const REJUDGE_PACE: Duration = Duration::from_millis(10);
 
 /// The tenant's [`HostedText`] adapter. It holds the tenant's state weak: a
@@ -211,7 +217,7 @@ impl Call {
     /// A cold page, cut on the blocking pool under `hold` ([`ColdJob::run`]).
     /// The call waits for the job until its deadline and answers busy past
     /// it; a job the pool starts after the deadline reads nothing.
-    async fn cold(&self, hold: ReadHold, offset: u64) -> Result<Served, HostedTextError> {
+    async fn cold(&self, hold: PathHold, offset: u64) -> Result<Served, HostedTextError> {
         let job = ColdJob {
             workspace: Weak::clone(&self.workspace),
             key: self.key.clone(),
@@ -250,7 +256,7 @@ impl Call {
             create_only: false,
         });
         let written = crate::routes::run_to_end("mcp write", async move {
-            self.dispatch(&content, claims.as_ref(), &cancel).await
+            self.dispatch(&content, claims, &cancel).await
         })
         .await;
         written.unwrap_or(Err(HostedTextError::Unrecorded))
@@ -260,25 +266,31 @@ impl Call {
     /// session that holds the path, pinned or loaded detached from a stored
     /// history by the call's deadline in its generation
     /// ([`crate::doc_sessions::DocRegistry::http_writer`]), and written
-    /// through under one admission of the path ([`Self::session_write`]). A
-    /// session a close took first is looked up again, at most
+    /// through under one admission of the path ([`Self::session_write`]);
+    /// else, where no session takes the path (none and no stored history, a
+    /// removed session's, or a history proved gone), to the disk path
+    /// ([`Self::disk_write`]). A live drawing's path answers busy. A pass a
+    /// session closed under, or whose disk path found a session at the
+    /// path, dispatches the write again, with its claims, at most
     /// [`SESSION_WRITE_DISPATCHES`] times, then busy; so is a close of the
-    /// editors under way. A path no live document session takes (a removed
-    /// session, a drawing's, or no session and no stored history) answers
-    /// busy, nothing issued.
+    /// editors under way.
     async fn dispatch(
         &self,
         content: &str,
-        claims: Option<&AuthorClaims>,
-        cancel: &AtomicBool,
+        mut claims: Option<AuthorClaims>,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<HostedWritten, HostedTextError> {
         let issue = Issue {
             cancel,
             deadline: Some(self.deadline.into_std()),
         };
         for dispatch in 0..SESSION_WRITE_DISPATCHES {
-            if dispatch > 0 && editors_closing(&self.state) {
-                return Err(HostedTextError::Busy);
+            if dispatch > 0 {
+                #[cfg(test)]
+                crate::routes::judged_again_hold::run(&self.state.workspace_root, &self.key);
+                if editors_closing(&self.state) {
+                    return Err(HostedTextError::Busy);
+                }
             }
             let workspace = self.workspace.upgrade().ok_or(HostedTextError::Busy)?;
             let writer = self
@@ -293,17 +305,40 @@ impl Call {
                 )
                 .await
                 .map_err(|error| self.lookup_refused(error))?;
-            let Some(writer) = writer.filter(|writer| writer.session.diverts_http_write()) else {
+            // A removed session takes no write: its pin goes here, and the
+            // disk path's admission evicts it.
+            if let Some(writer) = writer.filter(|writer| writer.session.diverts_http_write()) {
+                #[cfg(test)]
+                holds::SELECTED
+                    .run_on_pool(&self.state.workspace_root, &self.key)
+                    .await;
+                let hold = self
+                    .state
+                    .doc_sessions
+                    .admit_write(&self.key, Some(self.deadline), Some(self.generation))
+                    .await
+                    .map_err(|path_gate::Busy| HostedTextError::Busy)?;
+                let written = self
+                    .session_write(
+                        &workspace,
+                        &writer.session,
+                        &hold,
+                        content,
+                        claims.as_ref(),
+                        issue,
+                    )
+                    .await?;
+                if let Some(written) = written {
+                    return Ok(written);
+                }
+                continue;
+            }
+            let drawing = self.state.scene_sessions.get(&self.key);
+            if drawing.is_some_and(|session| session.diverts_http_write()) {
                 return Err(HostedTextError::Busy);
-            };
-            let hold = self
-                .state
-                .doc_sessions
-                .admit_write(&self.key, Some(self.deadline), Some(self.generation))
-                .await
-                .map_err(|path_gate::Busy| HostedTextError::Busy)?;
+            }
             let written = self
-                .session_write(&workspace, &writer.session, &hold, content, claims, issue)
+                .disk_write(workspace, content, &mut claims, cancel)
                 .await?;
             if let Some(written) = written {
                 return Ok(written);
@@ -312,31 +347,166 @@ impl Call {
         Err(HostedTextError::Busy)
     }
 
+    /// The write on the disk path, where no document session takes the path
+    /// ([`write_hosted_text`]), as one issue of the call's: its deadline,
+    /// generation and cancel flag. No lineage holds the file there, so a
+    /// base it names is stale, with none to name, before anything is issued
+    /// ([`stale_without_lineage`]). A write that names neither a base
+    /// nor a time over a path a look finds empty creates only, and keeps
+    /// that claim for every later pass: a file another writer makes
+    /// meanwhile, one holding the write's own text included, is kept and
+    /// answered as the write conflict, here or by a session that took the
+    /// path since. A time it names is judged against the file before any
+    /// equal body is taken. `None` where a session took the path while the
+    /// body was staged, nothing written, for the next pass to send the write
+    /// to it. No lineage is answered, and a time only for the written file
+    /// that held the body ([`Self::disk_answer`]).
+    async fn disk_write(
+        &self,
+        workspace: Arc<Workspace>,
+        content: &str,
+        claims: &mut Option<AuthorClaims>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<HostedWritten>, HostedTextError> {
+        if let Some(stale) = stale_without_lineage(claims.as_ref()) {
+            return Err(stale);
+        }
+        if claims.is_none() && self.path_is_empty(&workspace).await? {
+            *claims = Some(AuthorClaims::Hosted {
+                base: None,
+                mtime_ns: None,
+                create_only: true,
+            });
+        }
+        let create_only = matches!(
+            claims,
+            Some(AuthorClaims::Hosted {
+                create_only: true,
+                ..
+            })
+        );
+        let preconditions = WritePreconditions {
+            if_absent: create_only,
+            claims: claims.clone(),
+            ..WritePreconditions::default()
+        };
+        let hosted = HostedIssue {
+            deadline: self.deadline,
+            generation: self.generation,
+            cancel: Arc::clone(cancel),
+            body: Arc::from(content),
+        };
+        let written = write_hosted_text(
+            &self.state,
+            workspace,
+            self.key.clone(),
+            preconditions,
+            hosted,
+        )
+        .await;
+        self.disk_answer(written).map_err(|refused| *refused)
+    }
+
+    /// Whether a look at the path now finds nothing there, as a write
+    /// through a session classifies it: the look runs on the blocking pool
+    /// and ends by the call's deadline, past it busy.
+    async fn path_is_empty(&self, workspace: &Arc<Workspace>) -> Result<bool, HostedTextError> {
+        let look = crate::routes::run_blocking("mcp write look", {
+            let (workspace, key) = (Arc::clone(workspace), self.key.clone());
+            move || workspace.classify_workspace_path(&key)
+        });
+        match tokio::time::timeout_at(self.deadline, look).await {
+            Err(_) => Err(HostedTextError::Busy),
+            Ok(Ok(Ok(looked))) => Ok(matches!(looked, WorkspacePath::Missing)),
+            Ok(Ok(Err(error))) => Err(other(error)),
+            Ok(Err(failed)) => Err(HostedTextError::Other(LlmError::Core(failed.words()))),
+        }
+    }
+
+    /// What the disk path's end answers: a written file's time where its
+    /// handle held the body after the commit, and only where the key may
+    /// name one ([`portable`]); no lineage. `None` where a session took the
+    /// path. A publication not confirmed is unflushed with no base, and one
+    /// whose call failed without telling is unrecorded; a commit that left
+    /// nothing at the name, a failed look or stage is the workspace's error
+    /// as chan-llm converts it; a job of the write that did not return is
+    /// its words. The lane's refusals, a freeze and a deadline missed are
+    /// busy; a cancel flag read before the issue point is cancelled. Its
+    /// refusal is boxed, since a [`HostedTextError`] is large to return by
+    /// value.
+    fn disk_answer(
+        &self,
+        written: Result<DiskWrite, DiskWriteError>,
+    ) -> Result<Option<HostedWritten>, Box<HostedTextError>> {
+        let refused = match written {
+            Ok(DiskWrite::Written(_, mtime_ns)) => {
+                return Ok(Some(HostedWritten {
+                    mtime_ns: mtime_ns.filter(|_| self.portable),
+                    applied_base: None,
+                }));
+            }
+            Ok(DiskWrite::Unchanged(_)) => {
+                return Ok(Some(HostedWritten {
+                    mtime_ns: None,
+                    applied_base: None,
+                }));
+            }
+            Ok(DiskWrite::SessionTook) => return Ok(None),
+            Ok(DiskWrite::Unconfirmed(_)) => HostedTextError::Unflushed { applied_base: None },
+            Ok(DiskWrite::Frozen | DiskWrite::Busy | DiskWrite::LaneEnded) => HostedTextError::Busy,
+            Ok(DiskWrite::Abandoned) => HostedTextError::Cancelled,
+            Err(DiskWriteError::Lane(_)) => HostedTextError::Busy,
+            Err(
+                DiskWriteError::Look(FolderLookFailed::Look(error)) | DiskWriteError::Stage(error),
+            ) => other(error),
+            Err(DiskWriteError::Look(FolderLookFailed::Task(failed))) => {
+                HostedTextError::Other(LlmError::Core(failed.words()))
+            }
+            Err(DiskWriteError::Task(words)) => HostedTextError::Other(LlmError::Core(words)),
+            Err(DiskWriteError::Commit(failure)) => match failure.published {
+                Published::No => other(failure.error),
+                Published::Unknown => HostedTextError::Unrecorded,
+            },
+        };
+        Err(Box::new(refused))
+    }
+
     /// The write through `session` under `hold`, the write's admission of
     /// the path, whose shares its look, merge, step and forced flush run
     /// under ([`write_session_under`]), as one update of [`MCP_CLIENT`]. Its
-    /// `claims` are its conditions; without them it names what
-    /// [`held_preconditions`] reads, nothing over a stored history, which
-    /// the session merges, and otherwise the head of the session's view,
-    /// read again where the session refused the head it named, until the
-    /// call's deadline: a write that named nothing is never answered stale.
-    /// `None` where a close took the session first, nothing applied.
+    /// `claims` are its conditions, and a refusal of them is stale. Without
+    /// them it names what [`held_preconditions`] reads, nothing over a
+    /// stored history, which the session merges, and otherwise the head of
+    /// the session's view. A refusal whose own view shows another head than
+    /// the one read before the attempt (a push landed between) is judged
+    /// again on the head the session holds now, until the call's deadline,
+    /// so a write that named nothing is never answered stale; one of the
+    /// head the write was judged on (a merge the session cannot make, a
+    /// file it has not proved, an intent that still stands) is one no later
+    /// judgment changes, and is the write conflict, nothing applied. `None`
+    /// where a close took the session first, nothing applied.
     async fn session_write(
         &self,
         workspace: &Arc<Workspace>,
         session: &Arc<DocSession>,
-        hold: &ReadHold,
+        hold: &PathHold,
         content: &str,
         claims: Option<&AuthorClaims>,
         issue: Issue<'_>,
     ) -> Result<Option<HostedWritten>, HostedTextError> {
         loop {
-            let preconditions = match claims {
-                Some(claims) => WritePreconditions {
-                    claims: Some(claims.clone()),
-                    ..WritePreconditions::default()
-                },
-                None => held_preconditions(session),
+            let (preconditions, named) = match claims {
+                Some(claims) => {
+                    let preconditions = WritePreconditions {
+                        claims: Some(claims.clone()),
+                        ..WritePreconditions::default()
+                    };
+                    (preconditions, None)
+                }
+                None => {
+                    let (preconditions, view) = held_preconditions(session);
+                    (preconditions, Some(view))
+                }
             };
             let written = write_session_under(
                 &self.state,
@@ -350,7 +520,7 @@ impl Call {
                 issue,
             )
             .await;
-            let refused = match written {
+            match written {
                 SessionWrite::Written {
                     version,
                     epoch,
@@ -379,8 +549,17 @@ impl Call {
                 } => match outcome {
                     HttpReplaceOutcome::Stale { .. }
                     | HttpReplaceOutcome::PreconditionRequired { .. } => {
-                        let current_base = self.base(epoch, view.authority_version, checkpoint);
-                        HostedTextError::Stale { current_base }
+                        let Some(named) = named else {
+                            let current_base = self.base(epoch, view.authority_version, checkpoint);
+                            return Err(HostedTextError::Stale { current_base });
+                        };
+                        let moved = named.epoch.as_deref() != Some(epoch.as_str())
+                            || named.authority_version != view.authority_version;
+                        if !moved {
+                            return Err(HostedTextError::Other(LlmError::WriteConflict {
+                                current_mtime_ns: view.disk_mtime_ns,
+                            }));
+                        }
                     }
                     HttpReplaceOutcome::Conflicted { disk_mtime_ns, .. }
                     | HttpReplaceOutcome::FileAtPath { disk_mtime_ns, .. } => {
@@ -408,9 +587,6 @@ impl Call {
                     return Err(HostedTextError::Other(LlmError::Core(LOOK_FAILED.into())));
                 }
                 SessionWrite::Gone => return Ok(None),
-            };
-            if claims.is_some() {
-                return Err(refused);
             }
             if Instant::now() >= self.deadline {
                 return Err(HostedTextError::Busy);
@@ -421,13 +597,14 @@ impl Call {
 
     /// What a refused lookup of the path's session answers: busy while a
     /// close of the editors is under way, whatever the error, since the path
-    /// may be served again once it ends; else by the error.
+    /// may be served again once it ends, and busy for the freeze the lookup
+    /// met itself, whatever the freeze is by now; else by the error.
     fn lookup_refused(&self, error: AttachError) -> HostedTextError {
         if editors_closing(&self.state) {
             return HostedTextError::Busy;
         }
         match error {
-            AttachError::Busy => HostedTextError::Busy,
+            AttachError::Busy | AttachError::Frozen => HostedTextError::Busy,
             AttachError::Workspace(error) => other(error),
             error @ (AttachError::Task(_)
             | AttachError::Unsettled(_)
@@ -462,7 +639,7 @@ struct ColdJob {
     workspace: Weak<Workspace>,
     key: String,
     offset: u64,
-    hold: ReadHold,
+    hold: PathHold,
     deadline: Instant,
     /// The workspace root the test holds of the call are keyed by.
     #[cfg(test)]
@@ -593,6 +770,20 @@ fn decoded(base: HostedBase) -> Option<HostedBase> {
     serde_json::from_value(value).ok()
 }
 
+/// What a write naming a base answers on a surface with no lineage (a file
+/// on the disk path): a base names the lineage of a document session's
+/// history, which such a surface cannot hold, so a supplied one is stale
+/// there, with no base to name, before anything is issued. None where the
+/// write names no base.
+fn stale_without_lineage(claims: Option<&AuthorClaims>) -> Option<HostedTextError> {
+    match claims {
+        Some(AuthorClaims::Hosted { base: Some(_), .. }) => {
+            Some(HostedTextError::Stale { current_base: None })
+        }
+        _ => None,
+    }
+}
+
 /// A workspace error as chan-llm converts one.
 fn other(error: ChanError) -> HostedTextError {
     HostedTextError::Other(LlmError::from(error))
@@ -658,6 +849,10 @@ mod holds {
     /// After the call's snapshot of the workspace cell, before it first
     /// upgrades the workspace.
     pub(super) static SNAPSHOT: Hold = Hold::new();
+    /// In a write's dispatch, once a pass has selected the live document
+    /// session it writes through and before the write is admitted to the
+    /// path, so no key of the path is held.
+    pub(super) static SELECTED: Hold = Hold::new();
     /// In a cold read's job, before it reads the call's deadline.
     pub(super) static COLD_JOB: Hold = Hold::new();
     /// In a cold read's job, once `read_cold_text` admitted the file and
@@ -690,8 +885,8 @@ mod holds {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -706,12 +901,13 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{holds, HostedAdapter, UNSETTLED};
+    use super::{holds, HostedAdapter, HOSTED_ISSUE_WAIT, UNSETTLED};
     use crate::doc_sessions::changes::{ChangeSetJson, Section, UpdateJson};
     use crate::doc_sessions::{
-        seed_cold_checkpoint, DocAttachHandle, OutItem, RecordGate, Resume, MCP_CLIENT,
+        seed_cold_checkpoint, DocAttachHandle, DocSession, OutItem, RecordGate, Resume, MCP_CLIENT,
     };
     use crate::routes::doc::WireUpdate;
+    use crate::routes::SESSION_WRITE_DISPATCHES;
     use crate::state::AppState;
 
     /// How long a test waits for a step it expects.
@@ -1904,6 +2100,1000 @@ mod tests {
             seen, owed,
             "each base the head left behind, and a conflict: (the answer, version and record \
              as they were, the page's frames)"
+        );
+    }
+
+    /// A hosted write's claims are judged before an equal text is taken,
+    /// and claims that hold stand for the session's position.
+    ///
+    /// A write that names nothing over a session whose stored history holds
+    /// a typed edit the write overlaps is refused by the session's merge,
+    /// which no later judgment changes: a write conflict at once. Over a
+    /// dirty head, a base one version old with the head's own text, the
+    /// head's base beside a file time, and the head's base with no
+    /// checkpoint are each stale, and the head's base takes the text whole,
+    /// unmerged. A fresh session (nothing recorded since
+    /// its attach) takes a write naming nothing, only its base, or only its
+    /// clean checkpoint's time, and refuses another version or another time
+    /// as stale; one holding no file time refuses its own base once another
+    /// program put a file at its path. A fresh session's write that names
+    /// nothing, met by a page's push after its view, is judged again on the
+    /// new head and lands once, both edits kept. On the disk path, a body
+    /// equal to the file with another time is a write conflict. A claimed
+    /// time is held against the file as a look under the slot finds it, over
+    /// a fresh and a persisted session alike. Every refusal leaves the
+    /// session's version, its record, the page's frames and the file as
+    /// they were, nothing flushed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_writes_judge_claims_before_equality() {
+        let fx = Arc::new(fixture());
+        a_refused_merge_is_a_conflict(&fx).await;
+        a_dirty_head_refuses_claims_that_do_not_hold(&fx).await;
+        a_fresh_session_takes_claims_that_hold(&fx).await;
+        a_write_naming_nothing_is_judged_again_on_a_moved_head(&fx).await;
+        a_disk_write_judges_its_time_before_an_equal_body(&fx).await;
+        claimed_times_are_held_against_the_file_under_the_slot(&fx).await;
+    }
+
+    /// A page's unflushed edit inside the line a write that names nothing
+    /// changes, over a stored history: the merge refuses the write, which
+    /// answers a write conflict with the file's time well before the call's
+    /// deadline, the session's version, its record, the page's frames and
+    /// the file as they were.
+    async fn a_refused_merge_is_a_conflict(fx: &Fixture) {
+        let old = "one\ntwo\nthree\n";
+        fx.put("m.md", old);
+        let mut page = Page::attach(fx, "m.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        page.push(fx, 0, 5, old.len() as u64, "X").await;
+        page.frames();
+        assert!(
+            session.holds_history(),
+            "fixture: the push stored a history"
+        );
+        let stat = fx.workspace.stat("m.md").unwrap();
+        let before = kept(fx, &session, "m.md");
+        let started = std::time::Instant::now();
+        let written = fx.write("m.md", "one\nTWO\nthree\n", None, None).await;
+        let elapsed = started.elapsed();
+        let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: stat.mtime_ns,
+        }));
+        assert_eq!(
+            (
+                answer(&written),
+                kept(fx, &session, "m.md") == before,
+                page.frames()
+            ),
+            (answer(&conflict), true, vec![]),
+            "a merge the session refuses: (the answer, version, record and file as they \
+             were, the page's frames)"
+        );
+        assert!(
+            elapsed < HOSTED_ISSUE_WAIT / 2,
+            "the refused merge answered after {elapsed:?}"
+        );
+    }
+
+    /// A session's version, its record and its file.
+    fn kept(
+        fx: &Fixture,
+        session: &DocSession,
+        rel: &str,
+    ) -> (u64, BTreeMap<String, Vec<u8>>, String) {
+        (
+            session.http_read_view().authority_version,
+            fx.store(),
+            fx.text(rel),
+        )
+    }
+
+    /// Over a dirty head, a base one version old with the head's own text,
+    /// the head's base beside a time other than the session's, and the
+    /// head's base with no checkpoint are each stale with the head's base.
+    /// The head's base, which holds, takes the write's text whole, the
+    /// page's edit the text leaves out included: a claimed write is never
+    /// merged as one that names nothing is.
+    async fn a_dirty_head_refuses_claims_that_do_not_hold(fx: &Fixture) {
+        fx.put("d.md", "one\ntwo\n");
+        let mut page = Page::attach(fx, "d.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        page.push(fx, 0, 3, 8, "!").await;
+        page.frames();
+        let head = fx.base("d.md").await;
+        let text = session.http_read_view().content;
+        assert_eq!(
+            (head.version, text.as_str()),
+            (1, "one!\ntwo\n"),
+            "fixture: the dirty head"
+        );
+        let changed = "one!\nTWO\n";
+        let arms = [
+            (
+                "a base one version old, the head's own text",
+                text.as_str(),
+                HostedBase {
+                    version: 0,
+                    ..head.clone()
+                },
+                None,
+            ),
+            (
+                "the head's base beside another time",
+                changed,
+                head.clone(),
+                Some(fx.mtime_ns("d.md") + 1),
+            ),
+            (
+                "the head's base with no checkpoint",
+                changed,
+                HostedBase {
+                    checkpoint: None,
+                    ..head.clone()
+                },
+                None,
+            ),
+        ];
+        let stale = Err(HostedTextError::Stale {
+            current_base: Some(head.clone()),
+        });
+        let (mut seen, mut owed) = (Vec::new(), Vec::new());
+        for (label, text, base, mtime_ns) in arms {
+            let before = kept(fx, &session, "d.md");
+            let written = fx.write("d.md", text, Some(base), mtime_ns).await;
+            let after = kept(fx, &session, "d.md");
+            seen.push((label, answer(&written), after == before, page.frames()));
+            owed.push((label, answer(&stale), true, vec![]));
+        }
+        assert_eq!(
+            seen, owed,
+            "over a dirty head: (the answer, version, record and file as they were, the \
+             page's frames)"
+        );
+
+        let written = fx
+            .write("d.md", "one\nTWO\n", Some(head.clone()), None)
+            .await;
+        let applied = HostedBase {
+            version: head.version + 1,
+            ..head
+        };
+        assert_eq!(
+            (answer(&written), session.http_read_view().content),
+            (
+                answer(&Ok(HostedWritten {
+                    mtime_ns: None,
+                    applied_base: Some(applied),
+                })),
+                "one\nTWO\n".to_owned()
+            ),
+            "the head's base over a dirty head: (the answer, the head)"
+        );
+    }
+
+    /// The base and the time a fresh session's write names, from the base a
+    /// read served and the file's time.
+    type Names = fn(&HostedBase, i64) -> (Option<HostedBase>, Option<i64>);
+
+    /// A fresh session (nothing recorded since its attach) takes a write
+    /// that names nothing, only its base, or only its clean checkpoint's
+    /// time, each as one `$mcp` update over the base it was read at; it
+    /// refuses a base of another version, or another time, as stale with
+    /// nothing applied. A session holding no file time, whose file another
+    /// program replaced, refuses its own base as the write conflict the new
+    /// file's time names.
+    async fn a_fresh_session_takes_claims_that_hold(fx: &Fixture) {
+        let landing: [(&str, &str, Names); 3] = [
+            ("naming nothing", "f1.md", |_, _| (None, None)),
+            ("only its base", "f2.md", |base, _| {
+                (Some(base.clone()), None)
+            }),
+            ("only its time", "f3.md", |_, mtime| (None, Some(mtime))),
+        ];
+        let (mut seen, mut owed) = (Vec::new(), Vec::new());
+        for (label, rel, names) in landing {
+            fx.put(rel, "one\n");
+            let mut page = Page::attach(fx, rel, None).await;
+            let fresh = !page.handle.session().holds_history();
+            let read = fx.base(rel).await;
+            let (base, mtime_ns) = names(&read, fx.mtime_ns(rel));
+            let written = fx.write(rel, "ONE\n", base, mtime_ns).await;
+            seen.push((
+                label,
+                fresh,
+                answer(&written),
+                kinds(&page.frames()),
+                fx.text(rel),
+            ));
+            let applied = HostedBase {
+                version: read.version + 1,
+                ..read
+            };
+            owed.push((
+                label,
+                true,
+                answer(&Ok(HostedWritten {
+                    mtime_ns: None,
+                    applied_base: Some(applied),
+                })),
+                vec![frame("updates", 0, &[(MCP_CLIENT, false)]), flushed()],
+                "ONE\n".to_owned(),
+            ));
+        }
+        assert_eq!(
+            seen, owed,
+            "a fresh session: (whether it was fresh, the answer, the page's frames, the file)"
+        );
+
+        let refused: [(&str, &str, Names); 2] = [
+            ("a base of another version", "f4.md", |base, _| {
+                let other = HostedBase {
+                    version: base.version + 1,
+                    ..base.clone()
+                };
+                (Some(other), None)
+            }),
+            ("another time", "f5.md", |_, mtime| (None, Some(mtime + 1))),
+        ];
+        let (mut seen, mut owed) = (Vec::new(), Vec::new());
+        for (label, rel, names) in refused {
+            fx.put(rel, "one\n");
+            let mut page = Page::attach(fx, rel, None).await;
+            let session = Arc::clone(page.handle.session());
+            let read = fx.base(rel).await;
+            let (base, mtime_ns) = names(&read, fx.mtime_ns(rel));
+            let before = kept(fx, &session, rel);
+            let written = fx.write(rel, "ONE\n", base, mtime_ns).await;
+            let after = kept(fx, &session, rel);
+            seen.push((label, answer(&written), after == before, page.frames()));
+            let stale = Err(HostedTextError::Stale {
+                current_base: Some(read),
+            });
+            owed.push((label, answer(&stale), true, vec![]));
+        }
+        assert_eq!(
+            seen, owed,
+            "a fresh session: (the answer, version, record and file as they were, the page's \
+             frames)"
+        );
+
+        fx.put("nt.md", "hello\n");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(fx.root.path().join("nt.md"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH - Duration::from_secs(86_400))
+            .unwrap();
+        let mut page = Page::attach(fx, "nt.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        assert_eq!(
+            (session.token(), session.holds_history()),
+            (None, false),
+            "fixture: a file timed before 1970 gives the session no file time"
+        );
+        let read = fx.base("nt.md").await;
+        std::fs::remove_file(fx.root.path().join("nt.md")).unwrap();
+        fx.put("nt.md", "theirs\n");
+        let theirs = fx.mtime_ns("nt.md");
+        let written = fx.write("nt.md", "mine\n", Some(read), None).await;
+        let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: Some(theirs),
+        }));
+        assert_eq!(
+            (
+                answer(&written),
+                session.http_read_view().content,
+                fx.text("nt.md"),
+                page.frames()
+            ),
+            (
+                answer(&conflict),
+                "hello\n".to_owned(),
+                "theirs\n".to_owned(),
+                vec![]
+            ),
+            "a session with no file time, another program's file at its path: (the answer, \
+             the session's text, the file, the page's frames)"
+        );
+    }
+
+    /// A fresh session's write that names nothing names the head of the
+    /// view it read. A page's push on another line, landing while the write
+    /// waits for the slot, moves the head, and the write is judged again on
+    /// the new one, merged with the push: it lands once, both edits kept.
+    async fn a_write_naming_nothing_is_judged_again_on_a_moved_head(fx: &Arc<Fixture>) {
+        fx.put("p.md", "one\ntwo\n");
+        let mut page = Page::attach(fx, "p.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        let read = fx.base("p.md").await;
+        let (entered, at_slot) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        session.test_hold_next_write_before_slot(RecordGate {
+            entered,
+            release: released,
+        });
+        let writing = tokio::spawn({
+            let fx = Arc::clone(fx);
+            async move { fx.write("p.md", "one\nTWO\n", None, None).await }
+        });
+        tokio::time::timeout(BOUND, at_slot)
+            .await
+            .expect("the write waits for the slot")
+            .expect("the write is held before the slot");
+        page.push(fx, 0, 3, 8, "!").await;
+        page.frames();
+        release.send(()).expect("the write is held before the slot");
+        let written = tokio::time::timeout(BOUND, writing)
+            .await
+            .expect("the write ends once let go")
+            .unwrap();
+        let landed = "one!\nTWO\n";
+        let applied = HostedBase { version: 2, ..read };
+        assert_eq!(
+            (
+                answer(&written),
+                kinds(&page.frames()),
+                session.http_read_view().content,
+                fx.text("p.md")
+            ),
+            (
+                answer(&Ok(HostedWritten {
+                    mtime_ns: None,
+                    applied_base: Some(applied),
+                })),
+                vec![frame("updates", 1, &[(MCP_CLIENT, false)]), flushed()],
+                landed.to_owned(),
+                landed.to_owned()
+            ),
+            "a push after the write's view: (the answer, the page's frames, the head, the file)"
+        );
+    }
+
+    /// On the disk path, a body equal to the file's bytes naming a time
+    /// other than the file's is the write conflict naming the file's time,
+    /// nothing written.
+    async fn a_disk_write_judges_its_time_before_an_equal_body(fx: &Fixture) {
+        fx.put("cold.md", "cold\n");
+        let mtime = fx.mtime_ns("cold.md");
+        let written = fx.write("cold.md", "cold\n", None, Some(mtime + 1)).await;
+        let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: Some(mtime),
+        }));
+        assert_eq!(
+            (
+                answer(&written),
+                fx.text("cold.md"),
+                fx.mtime_ns("cold.md"),
+                fx.state.doc_sessions.get("cold.md").is_none()
+            ),
+            (answer(&conflict), "cold\n".to_owned(), mtime, true),
+            "an equal body with another time on the disk path: (the answer, the file, its \
+             time, no session)"
+        );
+    }
+
+    /// Write `bytes` over `path` in place, from its start, and put the
+    /// modification time it had back.
+    fn rewrite_in_place(path: &Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    /// A claimed file time holds only for the file a look under the slot
+    /// finds: over a fresh session and over a persisted one (an edit
+    /// recorded and flushed since its attach), each clean, another
+    /// program's bytes of the same length with the time put back, written
+    /// while the write waits for the slot, make the time stale alone,
+    /// beside the head's base and with the head's own text, nothing
+    /// applied; with no such rewrite the first two land once over the head
+    /// and the third answers the head.
+    async fn claimed_times_are_held_against_the_file_under_the_slot(fx: &Arc<Fixture>) {
+        let claims = [
+            ("its time alone", false, false),
+            ("its time beside the head's base", true, false),
+            ("its time with the head's own text", false, true),
+        ];
+        let (mut seen, mut owed) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        for persisted in [false, true] {
+            for (claim, with_base, equal) in claims {
+                for rewritten in [true, false] {
+                    at += 1;
+                    let rel = format!("t{at}.md");
+                    fx.put(&rel, "alpha\n");
+                    let mut page = Page::attach(fx, &rel, None).await;
+                    let session = Arc::clone(page.handle.session());
+                    if persisted {
+                        page.push(fx, 0, 5, 6, "!").await;
+                        let flushed_now = crate::doc_sessions::flush_session(
+                            &session,
+                            &fx.workspace,
+                            &fx.state.self_writes,
+                        )
+                        .await;
+                        assert!(flushed_now, "fixture: the persisted session flushed clean");
+                        page.frames();
+                    }
+                    let head = fx.base(&rel).await;
+                    let mtime = fx.mtime_ns(&rel);
+                    let current = session.http_read_view().content;
+                    let text = if equal {
+                        current.clone()
+                    } else {
+                        format!("{current}more\n")
+                    };
+                    let (entered, at_slot) = tokio::sync::oneshot::channel();
+                    let (release, released) = tokio::sync::oneshot::channel();
+                    session.test_hold_next_write_before_slot(RecordGate {
+                        entered,
+                        release: released,
+                    });
+                    let writing = tokio::spawn({
+                        let (fx, rel, base) =
+                            (Arc::clone(fx), rel.clone(), with_base.then(|| head.clone()));
+                        async move { fx.write(&rel, &text, base, Some(mtime)).await }
+                    });
+                    tokio::time::timeout(BOUND, at_slot)
+                        .await
+                        .expect("the write waits for the slot")
+                        .expect("the write is held before the slot");
+                    if rewritten {
+                        let other = current.to_uppercase();
+                        rewrite_in_place(&fx.root.path().join(&rel), other.as_bytes());
+                    }
+                    let before = kept(fx, &session, &rel);
+                    release.send(()).expect("the write is held before the slot");
+                    let written = tokio::time::timeout(BOUND, writing)
+                        .await
+                        .expect("the write ends once let go")
+                        .unwrap();
+                    let after = kept(fx, &session, &rel);
+                    let label = (persisted, claim, rewritten);
+                    seen.push((
+                        label,
+                        answer(&written),
+                        after == before,
+                        kinds(&page.frames()),
+                    ));
+                    let (answered, unchanged, frames) = if rewritten {
+                        let stale = Err(HostedTextError::Stale {
+                            current_base: Some(head.clone()),
+                        });
+                        (stale, true, vec![])
+                    } else if equal {
+                        let applied = Ok(HostedWritten {
+                            mtime_ns: None,
+                            applied_base: Some(head.clone()),
+                        });
+                        (applied, true, vec![])
+                    } else {
+                        let applied = Ok(HostedWritten {
+                            mtime_ns: None,
+                            applied_base: Some(HostedBase {
+                                version: head.version + 1,
+                                ..head.clone()
+                            }),
+                        });
+                        let landed = vec![
+                            frame("updates", head.version, &[(MCP_CLIENT, false)]),
+                            flushed(),
+                        ];
+                        (applied, false, landed)
+                    };
+                    owed.push((label, answer(&answered), unchanged, frames));
+                }
+            }
+        }
+        assert_eq!(
+            seen, owed,
+            "a claimed time, (persisted, the claim, the file rewritten while the write waited \
+             for the slot): (the answer, version, record and file as they were, the page's \
+             frames)"
+        );
+    }
+
+    /// A step a durability observer runs at the first sync of `folder`
+    /// after the publication call that gives `leaf` its name there; every
+    /// other operation goes on.
+    #[cfg(unix)]
+    fn after_publication(
+        folder: chan_workspace::fs_ops::durability_hooks::Node,
+        leaf: &'static str,
+        act: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> impl Fn(&chan_workspace::fs_ops::durability_hooks::Op) -> std::io::Result<()>
+           + Send
+           + Sync
+           + 'static {
+        use chan_workspace::fs_ops::durability_hooks::Op;
+        let (published, acted) = (AtomicBool::new(false), AtomicBool::new(false));
+        move |op| match op {
+            Op::Publish { dir, leaf: named } if *dir == folder && named == leaf => {
+                published.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Op::SyncDir(dir)
+                if *dir == folder
+                    && published.load(Ordering::SeqCst)
+                    && !acted.swap(true, Ordering::SeqCst) =>
+            {
+                act()
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// What a hosted write of `body` over `notes/<leaf>`, a cold file with
+    /// no history, answers with its call's cancel flag set right after its
+    /// issue point, and whether that point was reached; `observer` sees each
+    /// sync and publication call meanwhile.
+    #[cfg(unix)]
+    async fn reported(
+        fx: &Fixture,
+        leaf: &'static str,
+        body: &str,
+        observer: impl Fn(&chan_workspace::fs_ops::durability_hooks::Op) -> std::io::Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> (String, bool) {
+        let rel = format!("notes/{leaf}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        crate::routes::issue_point_hold::set(
+            fx.workspace.root(),
+            &rel,
+            Box::new({
+                let cancel = Arc::clone(&cancel);
+                move || cancel.store(true, Ordering::SeqCst)
+            }),
+        );
+        let _observer = chan_workspace::fs_ops::durability_hooks::observe(observer);
+        let written = fx
+            .adapter
+            .write(rel, body.to_owned(), None, None, Arc::clone(&cancel))
+            .await;
+        (answer(&written), cancel.load(Ordering::SeqCst))
+    }
+
+    /// A hosted write on the disk path answers what its commit published,
+    /// whatever its call's cancel flag says once its issue point passed (the
+    /// test sets it right there): the written file's time where the one
+    /// look after the publication held the file the write made and that
+    /// file holds the body; no time where another file was renamed over the
+    /// name before that look, where another file held the name at the look
+    /// and the written one was put back right after it, or where the file
+    /// was rewritten in place with other bytes of the same length and its
+    /// time put back; unflushed with no base where the name was gone at the
+    /// look or the folder's sync failed; unrecorded where the publication
+    /// call itself failed. A write to a missing path creates only: a file
+    /// another writer makes, and a page attaches to, while the write is held
+    /// before its first admission, is kept and answered as the write
+    /// conflict, whether it holds other text or the write's own, the
+    /// session's text and the file as that writer left them.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_disk_writes_report_their_publication() {
+        use chan_workspace::fs_ops::{durability_hooks, published_dir_sync_faults};
+        let fx = Arc::new(fixture());
+        let notes = fx.root.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let folder = durability_hooks::node(&notes).unwrap();
+        for leaf in ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md"] {
+            std::fs::write(notes.join(leaf), "old\n").unwrap();
+        }
+        std::fs::write(fx.root.path().join("other.md"), "other\n").unwrap();
+        std::fs::write(fx.root.path().join("theirs.md"), "theirs\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(fx.root.path().join("theirs.md"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
+            .unwrap();
+        let body = "written\n";
+        let path = |leaf: &str| notes.join(leaf);
+        let unflushed = answer(&Err(HostedTextError::Unflushed { applied_base: None }));
+        let untimed = answer(&Ok(HostedWritten {
+            mtime_ns: None,
+            applied_base: None,
+        }));
+
+        let (no_fault, reached_a) = reported(&fx, "a.md", body, |_| Ok(())).await;
+        let timed = answer(&Ok(HostedWritten {
+            mtime_ns: Some(fx.mtime_ns("notes/a.md")),
+            applied_base: None,
+        }));
+
+        let renamed_over = after_publication(folder, "b.md", {
+            let (from, to) = (fx.root.path().join("other.md"), path("b.md"));
+            move || std::fs::rename(&from, &to)
+        });
+        let (renamed, reached_b) = reported(&fx, "b.md", body, renamed_over).await;
+
+        let aside = fx.root.path().join("c.aside");
+        let put_back = chan_workspace::written_look_hooks::after_look(
+            &fx.workspace.root().join("notes/c.md"),
+            {
+                let (aside, target) = (aside.clone(), path("c.md"));
+                move || std::fs::rename(aside, target).unwrap()
+            },
+        );
+        let theirs_at_look = after_publication(folder, "c.md", {
+            let (target, aside, theirs) = (path("c.md"), aside, fx.root.path().join("theirs.md"));
+            move || {
+                std::fs::rename(&target, &aside)?;
+                std::fs::rename(&theirs, &target)
+            }
+        });
+        let (swapped, reached_c) = reported(&fx, "c.md", body, theirs_at_look).await;
+        drop(put_back);
+
+        let in_place = after_publication(folder, "d.md", {
+            let target = path("d.md");
+            move || {
+                rewrite_in_place(&target, b"WRITTEN\n");
+                Ok(())
+            }
+        });
+        let (rewritten, reached_d) = reported(&fx, "d.md", body, in_place).await;
+
+        let removed_name = after_publication(folder, "e.md", {
+            let target = path("e.md");
+            move || std::fs::remove_file(&target)
+        });
+        let (removed, reached_e) = reported(&fx, "e.md", body, removed_name).await;
+
+        let sync_fault = published_dir_sync_faults::fail_next(&notes).unwrap();
+        let (sync_failed, reached_f) = reported(&fx, "f.md", body, |_| Ok(())).await;
+        drop(sync_fault);
+
+        let call_fails = move |op: &durability_hooks::Op| match op {
+            durability_hooks::Op::Publish { dir, leaf } if *dir == folder && leaf == "g.md" => {
+                Err(std::io::Error::other("injected publication failure"))
+            }
+            _ => Ok(()),
+        };
+        let (call_failed, reached_g) = reported(&fx, "g.md", body, call_fails).await;
+
+        let read = |leaf: &str| std::fs::read_to_string(path(leaf)).ok();
+        assert_eq!(
+            [
+                ("no fault", no_fault, reached_a, read("a.md")),
+                (
+                    "renamed over before the look",
+                    renamed,
+                    reached_b,
+                    read("b.md")
+                ),
+                (
+                    "another file at the look, put back after",
+                    swapped,
+                    reached_c,
+                    read("c.md")
+                ),
+                (
+                    "rewritten in place, its time put back",
+                    rewritten,
+                    reached_d,
+                    read("d.md")
+                ),
+                (
+                    "the name removed before the look",
+                    removed,
+                    reached_e,
+                    read("e.md")
+                ),
+                (
+                    "the folder's sync failed",
+                    sync_failed,
+                    reached_f,
+                    read("f.md")
+                ),
+                (
+                    "the publication call failed",
+                    call_failed,
+                    reached_g,
+                    read("g.md")
+                ),
+            ],
+            [
+                ("no fault", timed, true, Some(body.to_owned())),
+                (
+                    "renamed over before the look",
+                    untimed.clone(),
+                    true,
+                    Some("other\n".to_owned())
+                ),
+                (
+                    "another file at the look, put back after",
+                    untimed.clone(),
+                    true,
+                    Some(body.to_owned())
+                ),
+                (
+                    "rewritten in place, its time put back",
+                    untimed,
+                    true,
+                    Some("WRITTEN\n".to_owned())
+                ),
+                (
+                    "the name removed before the look",
+                    unflushed.clone(),
+                    true,
+                    None
+                ),
+                (
+                    "the folder's sync failed",
+                    unflushed,
+                    true,
+                    Some(body.to_owned())
+                ),
+                (
+                    "the publication call failed",
+                    answer(&Err(HostedTextError::Unrecorded)),
+                    true,
+                    Some("old\n".to_owned())
+                ),
+            ],
+            "each publication: (the answer, the issue point passed with the flag then set, \
+             the file)"
+        );
+
+        let (mut seen, mut owed) = (Vec::new(), Vec::new());
+        for (label, rel, theirs) in [
+            ("other text", "new1.md", "theirs\n"),
+            ("the write's own text", "new2.md", body),
+        ] {
+            let (reached_tx, reached) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            crate::routes::create_plan_hold::set(
+                fx.workspace.root(),
+                rel,
+                Box::new(move || {
+                    let _ = reached_tx.send(());
+                    let _ = released.recv_timeout(BOUND);
+                }),
+            );
+            let writing = tokio::spawn({
+                let fx = Arc::clone(&fx);
+                async move { fx.write(rel, body, None, None).await }
+            });
+            tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("the write is held before its first admission")
+                .unwrap();
+            fx.put(rel, theirs);
+            let mtime = fx.mtime_ns(rel);
+            let mut page = Page::attach(&fx, rel, None).await;
+            let session = Arc::clone(page.handle.session());
+            release.send(()).unwrap();
+            let written = tokio::time::timeout(BOUND, writing)
+                .await
+                .expect("the write ends once let go")
+                .unwrap();
+            seen.push((
+                label,
+                answer(&written),
+                session.http_read_view().content,
+                fx.text(rel),
+                page.frames(),
+            ));
+            let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
+                current_mtime_ns: Some(mtime),
+            }));
+            owed.push((
+                label,
+                answer(&conflict),
+                theirs.to_owned(),
+                theirs.to_owned(),
+                vec![],
+            ));
+        }
+        assert_eq!(
+            seen, owed,
+            "a create-only write, another writer's file and a page at its path meanwhile: \
+             (the answer, the session's text, the file, the page's frames)"
+        );
+    }
+
+    /// A hosted write goes to the disk path where no document session takes
+    /// its path: a session another program's removal of its file left
+    /// removed, still registered, is evicted and the write lands create-only
+    /// with no `$mcp` update sent or recorded; a history retiring with no
+    /// file at its name is retired and the write lands create-only, and a
+    /// file another writer puts at the name before the commit is kept and
+    /// answered as the write conflict. A write whose session a close takes
+    /// at each of its dispatches, a page attaching again between them, is
+    /// busy once they run out, nothing applied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_writes_take_a_removed_session_and_a_gone_history_to_the_disk_path() {
+        let fx = Arc::new(fixture());
+        a_removed_session_is_evicted_for_the_disk_path(&fx).await;
+        a_gone_history_is_retired_for_the_disk_path(&fx).await;
+        sessions_closed_at_every_dispatch_answer_busy(&fx).await;
+    }
+
+    /// The text and the time of `rel`'s file, none where no file is there.
+    fn file_of(fx: &Fixture, rel: &str) -> (Option<String>, Option<i64>) {
+        let text = std::fs::read_to_string(fx.root.path().join(rel)).ok();
+        let mtime_ns = fx.workspace.stat(rel).ok().and_then(|stat| stat.mtime_ns);
+        (text, mtime_ns)
+    }
+
+    /// How many files of the editor-session store hold the `$mcp` author.
+    fn mcp_records(fx: &Fixture) -> usize {
+        let author = MCP_CLIENT.as_bytes();
+        fx.store()
+            .values()
+            .filter(|bytes| bytes.windows(author.len()).any(|at| at == author))
+            .count()
+    }
+
+    /// A clean session whose file another program removed, the removal
+    /// reconciled so the session is removed and still registered.
+    async fn a_removed_session_is_evicted_for_the_disk_path(fx: &Fixture) {
+        use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
+        let docs = &fx.state.doc_sessions;
+        fx.put("r.md", "one\n");
+        let mut page = Page::attach(fx, "r.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        std::fs::remove_file(fx.root.path().join("r.md")).unwrap();
+        let removal = WatchEvent::file(WatchKind::Removed, "r.md", WorkspaceGeneration::default());
+        docs.reconcile_event(&fx.workspace, removal).await;
+        session.test_backdate_pending_removal();
+        docs.reconcile_pending(&fx.workspace).await;
+        assert!(
+            session.is_removed()
+                && docs
+                    .get("r.md")
+                    .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+            "fixture: the session is removed and still registered"
+        );
+        page.frames();
+        let written = fx.write("r.md", "two\n", None, None).await;
+        let updates = page
+            .frames()
+            .iter()
+            .filter(|frame| frame["type"] == "updates")
+            .count();
+        let (text, mtime_ns) = file_of(fx, "r.md");
+        let landed = answer(&Ok(HostedWritten {
+            mtime_ns,
+            applied_base: None,
+        }));
+        assert_eq!(
+            (
+                answer(&written),
+                text,
+                docs.get("r.md").is_none(),
+                updates,
+                mcp_records(fx)
+            ),
+            (landed, Some("two\n".to_owned()), true, 0, 0),
+            "a removed session: (the answer, the file, the session evicted, the page's updates \
+             frames, the store's `$mcp` records)"
+        );
+    }
+
+    /// A history retiring with no file at its name: the write lands
+    /// create-only once it is retired; a file another writer puts at the
+    /// name while the write is held at its commit's handover is kept.
+    async fn a_gone_history_is_retired_for_the_disk_path(fx: &Fixture) {
+        let docs = &fx.state.doc_sessions;
+        docs.test_retiring("g1.md");
+        let written = fx.write("g1.md", "new\n", None, None).await;
+        let (text, mtime_ns) = file_of(fx, "g1.md");
+        let landed = answer(&Ok(HostedWritten {
+            mtime_ns,
+            applied_base: None,
+        }));
+
+        docs.test_retiring("g2.md");
+        crate::routes::commit_handover_hold::set(
+            fx.workspace.root(),
+            "g2.md",
+            Box::new({
+                let path = fx.root.path().join("g2.md");
+                move || std::fs::write(path, "theirs\n").unwrap()
+            }),
+        );
+        let kept_theirs = fx.write("g2.md", "new\n", None, None).await;
+        let (theirs, theirs_mtime_ns) = file_of(fx, "g2.md");
+        let conflict = answer(&Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: theirs_mtime_ns,
+        })));
+        assert_eq!(
+            (answer(&written), text, answer(&kept_theirs), theirs),
+            (
+                landed,
+                Some("new\n".to_owned()),
+                conflict,
+                Some("theirs\n".to_owned())
+            ),
+            "a gone history: (the answer, the file; with another writer's file at its commit, \
+             the answer, the file)"
+        );
+    }
+
+    /// Close the session a pass selects, at the hold between its selection
+    /// and its admission, for each pass from this one on.
+    fn close_each_selected(
+        state: Arc<AppState>,
+        root: std::path::PathBuf,
+        closed: Arc<AtomicUsize>,
+    ) {
+        let at = root.clone();
+        holds::SELECTED.set(&at, "x.md", move || {
+            if let Some(session) = state.doc_sessions.get("x.md") {
+                session.test_close();
+            }
+            if closed.fetch_add(1, Ordering::SeqCst) + 1 < SESSION_WRITE_DISPATCHES {
+                close_each_selected(state, root, closed);
+            }
+        });
+    }
+
+    /// Attach a page to `x.md` again where the write is judged again, for
+    /// each such point from this one on, keeping each page's handle.
+    fn attach_each_time_judged_again(fx: &Arc<Fixture>, pages: Arc<Mutex<Vec<DocAttachHandle>>>) {
+        let fx_again = Arc::clone(fx);
+        crate::routes::judged_again_hold::set(
+            fx.workspace.root(),
+            "x.md",
+            Box::new(move || {
+                let runtime = tokio::runtime::Handle::current();
+                let attach = fx_again.state.doc_sessions.attach(
+                    &fx_again.workspace,
+                    "x.md",
+                    "w-again",
+                    None,
+                );
+                let page = tokio::task::block_in_place(|| runtime.block_on(attach)).unwrap();
+                let mut kept = pages.lock().unwrap();
+                kept.push(page);
+                if kept.len() < SESSION_WRITE_DISPATCHES - 1 {
+                    drop(kept);
+                    attach_each_time_judged_again(&fx_again, Arc::clone(&pages));
+                }
+            }),
+        );
+    }
+
+    /// A write whose session a close takes at each of its dispatches, a
+    /// page attaching again where it is judged again, runs out of
+    /// dispatches and is busy, nothing applied.
+    async fn sessions_closed_at_every_dispatch_answer_busy(fx: &Arc<Fixture>) {
+        fx.put("x.md", "x\n");
+        let first = Page::attach(fx, "x.md", None).await;
+        let closed = Arc::new(AtomicUsize::new(0));
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        close_each_selected(
+            Arc::clone(&fx.state),
+            fx.root.path().to_path_buf(),
+            Arc::clone(&closed),
+        );
+        attach_each_time_judged_again(fx, Arc::clone(&pages));
+        let written = fx.write("x.md", "y\n", None, None).await;
+        let attached = pages.lock().unwrap().len();
+        drop(first);
+        assert_eq!(
+            (
+                answer(&written),
+                closed.load(Ordering::SeqCst),
+                attached,
+                fx.text("x.md"),
+                mcp_records(fx)
+            ),
+            (
+                answer(&Err(HostedTextError::Busy)),
+                SESSION_WRITE_DISPATCHES,
+                SESSION_WRITE_DISPATCHES - 1,
+                "x\n".to_owned(),
+                0
+            ),
+            "a session closed at every dispatch: (the answer, the sessions closed, the pages \
+             attached again, the file, the store's `$mcp` records)"
         );
     }
 }

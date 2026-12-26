@@ -94,9 +94,12 @@ pub(crate) struct WritePreconditions {
     /// ([`WritePreconditions::names_a_file_token`]).
     pub at_path: PathLook,
     /// What a server author's write claims of the text it replaces, judged
-    /// by the session before anything else of the write. Set only by a
-    /// server author, whose write then names no token, version or object of
-    /// its own; never by a route that reads its conditions from a request.
+    /// by the session once its lifecycle and a file its route found at the
+    /// path the session never met let the write through, and on the disk
+    /// path against the file, each before any equal text is taken. Set only
+    /// by a server author, whose write then names no token, version or
+    /// object of its own; never by a route that reads its conditions from a
+    /// request.
     pub claims: Option<AuthorClaims>,
 }
 
