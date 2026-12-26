@@ -82,6 +82,7 @@ import { isDraftPath } from "./workspace.svelte";
 import { decidingStale, DraftGoneError, draftGone, noteDraftBorn, onDraftsListed, refreshDrafts } from "./drafts.svelte";
 import { reportUncertainOutcome } from "./mutationReport";
 import {
+  boundPumps,
   configureTabDocs,
   hubFor,
   installColdTabDoc,
@@ -13640,7 +13641,7 @@ function stoppedUnverified(t: FileTab): boolean {
   return reading?.stop === "moved" && reading.unverified === true;
 }
 
-/// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. A word that a tab's file went, put off by path while that path was leaving (`ownMoveDefers`), is asked again for a tab no such move captured (`askPathHeldAgain`). Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`). A classic write held while the path was leaving is written then, at the path the tab is at (`rearmWritesHeldByOwnMove`).
+/// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. A word that a tab's file went, put off by path while that path was leaving (`ownMoveDefers`), is asked again for a tab no such move captured (`askPathHeldAgain`). Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`), and a pump's check put off while such a move was out runs then, whatever became of its tab's entry (`resumeChecksPutOff`). A classic write held while the path was leaving is written then, at the path the tab is at (`rearmWritesHeldByOwnMove`).
 export function endOwnMove(move: OwnMove): void {
   countOwnMove(move.sources, false);
   for (const source of move.sources) {
@@ -13651,6 +13652,7 @@ export function endOwnMove(move: OwnMove): void {
   move.entries.clear();
   askPathHeldAgain();
   releaseEntries();
+  resumeChecksPutOff();
   rearmWritesHeldByOwnMove();
 }
 
@@ -13723,6 +13725,14 @@ function releaseEntries(): void {
     } else if (e.unmoved && !cut && !putOff) continue;
     else if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
     else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
+  }
+}
+
+/// Takes up the absence check of each bound pump at whose address no move this page asked for is taking the path away any more: a check that such a move put off (`PumpHost.leaving`) waits for this. The tab's entry takes up its own pump's check at its release (`releaseEntries`), but a load begun after the send drops that entry (`entryTab`) even where it ends installing nothing, as a Reload whose read failed does, and leaves the same pump speaking for the file with its check still put off. Each pump is asked as `absenceHint` asks it, and only one whose check is under way: a check put off runs, one already asking goes on as it was, and nothing of any entry, its mapping included, is applied.
+function resumeChecksPutOff(): void {
+  for (const { binding, pump } of boundPumps()) {
+    if (leavesByOwnMove(binding.address().path) || pump.reading().checking !== true) continue;
+    pump.absenceHint();
   }
 }
 

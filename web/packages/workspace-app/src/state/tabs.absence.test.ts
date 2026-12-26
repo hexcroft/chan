@@ -541,3 +541,105 @@ describe("a move of this page's own sent while the pump's check is under way", (
     expect({ told, asked, said: said() }).toEqual({ told: { said: CHECKING, gets: 1 }, asked: [A, A], said: MISSING });
   });
 });
+
+describe("a check that a move of this page's own put off, on a tab whose next load ends installing nothing", () => {
+  /// A path no move here takes away.
+  const ELSEWHERE = "docs/c.md";
+  const SETTLED = { checking: false, unchecked: false, missing: false, stop: null, pageMissing: null };
+
+  /// `TAB` at `A` and `OTHER` at `ELSEWHERE`, each live over its own socket.
+  async function twoPumped(): Promise<void> {
+    resetLayout([blank(TAB, A), blank(OTHER, ELSEWHERE)]);
+    await load(TAB, "hello\n");
+    await load(OTHER, "other\n");
+    await settle();
+    for (const s of docSockets.slice(-2)) s.deliver(hello(), resume(1, L1));
+    await settle();
+  }
+
+  function socketAt(path: string): DocSocket {
+    return docSockets.filter((s) => s.param("path") === path && !s.closed).pop() ?? expect.fail(`no socket open at ${path}`);
+  }
+
+  async function failedReload(): Promise<void> {
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(500, "offline"));
+    await reloadTabFromDisk(TAB);
+  }
+
+  const loads: [string, (() => Promise<void>) | null][] = [
+    ["after a Reload whose read failed", failedReload],
+    ["after a Reload from disk the person confirmed, whose session was gone and whose read failed", async () => {
+      const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, "no session"));
+      const read = vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(500, "offline"));
+      const reads = read.mock.calls.length;
+      const reload = forceReloadFromDisk(TAB);
+      await settle();
+      if (confirmState.open) resolveConfirm(true);
+      await reload;
+      expect({ resolves: resolve.mock.calls.length, reads: read.mock.calls.length - reads }).toEqual({ resolves: 1, reads: 1 });
+    }],
+    ["with no load between", null],
+  ];
+
+  test.each(loads)("%s, while the move of its folder is out: the same pump asks at the address once the move ends, and proves the file gone, with no other tab's pump asked", async (_, reload) => {
+    await twoPumped();
+    const pump = pumpFor(TAB)!;
+    const move = sendMove(["notes"]);
+    socketAt(A).deliver({ type: "removed" });
+    await settle();
+    if (reload !== null) await reload();
+    await settle();
+    const before = { same: pumpFor(TAB) === pump, gets: gets.length, said: said() };
+    endMove(move, "notes", { kind: "unmoved" });
+    await settle();
+    const ended = { gets: gets.map((g) => g.path), said: said() };
+    expect({ before, ended }).toEqual({ before: { same: true, gets: 0, said: CHECKING }, ended: { gets: [A], said: CHECKING } });
+    await answerGet("absent");
+    await refuseFresh();
+
+    expect({ said: said(), other: said(OTHER) }).toEqual({ said: MISSING, other: SETTLED });
+  });
+
+  test("after a Reload whose read failed, with a second move out over the path: nothing is asked at the first move's end, and the address is asked once the second ends", async () => {
+    await pumped();
+    const folder = sendMove(["notes"]);
+    const file = sendMove([A]);
+    lastDocSocket().deliver({ type: "removed" });
+    await settle();
+    await failedReload();
+    await settle();
+    endMove(folder, "notes", { kind: "unmoved" });
+    await settle();
+    const first = { gets: gets.length, said: said() };
+    endMove(file, A, { kind: "unmoved" });
+    await settle();
+
+    expect({ first, gets: gets.map((g) => g.path), said: said() }).toEqual({ first: { gets: 0, said: CHECKING }, gets: [A], said: CHECKING });
+  });
+
+  test("when the move ends while a Reload reads, and the read then fails: the address is asked at the move's end, and the same pump proves the file gone", async () => {
+    await pumped();
+    const pump = pumpFor(TAB)!;
+    const move = sendMove(["notes"]);
+    lastDocSocket().deliver({ type: "removed" });
+    await settle();
+    let fail!: (e: Error) => void;
+    vi.spyOn(api, "readStream").mockImplementation(() => new Promise((_ok, bad) => {
+      fail = bad;
+    }));
+    const reload = reloadTabFromDisk(TAB);
+    await settle();
+    endMove(move, "notes", { kind: "unmoved" });
+    await settle();
+    const ended = gets.map((g) => g.path);
+    fail(new ApiError(500, "offline"));
+    await reload;
+    await settle();
+    const failed = { same: pumpFor(TAB) === pump, said: said() };
+    expect({ ended, failed }).toEqual({ ended: [A], failed: { same: true, said: CHECKING } });
+    await answerGet("absent");
+    await refuseFresh();
+
+    expect(said()).toEqual(MISSING);
+  });
+});
