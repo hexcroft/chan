@@ -60,24 +60,35 @@ The walk reads every Rust file of the server crate without compiling it:
   public surface and are not counted.
 - The name rules read every walked item: an item of a walked file compiled
   in at least one production configuration, after its own `cfg` and those
-  of the inline modules around it (so `#[cfg(test)] mod tests` is not
-  read, while `#[cfg(windows)]` and `#[cfg(unix)]` items are). Each item's
-  whole token stream is read: signature, body, every macro invocation's
-  tokens and local `macro_rules!` bodies. A statement-level `cfg` inside a
-  body is not evaluated, so every statement is read, which only widens the
-  check. String, char and comment text is never a name. Trusted, test-only
-  and probe-only files are not read, but their `use` items still resolve
-  names.
+  of the modules around it (so `#[cfg(test)] mod tests` is not read, while
+  `#[cfg(windows)]` and `#[cfg(unix)]` items are), under the production
+  configurations it is compiled in. Each item's whole token stream is
+  read: signature, body, every macro invocation's tokens and local
+  `macro_rules!` bodies. A `use`, `type`, `extern crate` or inline `mod`
+  item inside a body is an item too and is read under its own `cfg`; any
+  other statement-level `cfg` is not evaluated, so every statement is read,
+  which only widens the check. String, char and comment text is never a
+  name. Trusted, test-only and probe-only files are not read, but their
+  `use` items still resolve names.
 - Name resolution: each module (file or inline `mod`) and each delimited
-  group holding a `use` declaration (a block scope, covering the group and
-  the groups inside it) binds names through its `use` leaves (groups,
-  `self`, `super`, `crate`, `::`, `as` aliases; `as _` binds nothing),
-  extern crate renames and plain-path type aliases. A path's first segment
-  resolves in the innermost block, then the module, then as an extern
-  crate root. A crate-internal path descends child modules and follows each
-  module's bindings, `pub use` re-exports included, transitively and with
-  a cycle guard. A glob adds a candidate for a name its scope does not bind
-  (a crate module or enum only when it holds the name); a path may so have
+  group holding a `use`, `type`, `extern crate` or inline `mod` item (a
+  block scope, covering the group and the groups inside it) binds names
+  through its `use` leaves (groups, `self`, `super`, `crate`, `::`, `as`
+  aliases; `as _` binds nothing), extern crate renames and type aliases of
+  a path (generic arguments on either side dropped), and defines its own
+  items. A block-level `mod` is a module of its own whose `super` is the
+  module around the block; the `type` items of an impl, a trait or an
+  extern block bind nothing. Every binding and definition holds under the
+  configurations its own `cfg` and those of its module or block leave it
+  in, both traversals counted, and a path resolves separately in each
+  configuration its site is read under: its first segment resolves in the
+  innermost block, then the module, that binds or defines it in that
+  configuration, else as an extern crate root, and the candidates of all
+  those configurations are unioned. A crate-internal path descends child
+  modules in the configurations they exist in and follows each module's
+  bindings, `pub use` re-exports included, transitively and with a cycle
+  guard. A glob adds a candidate for a name its scope does not bind (a
+  crate module or enum only when it holds the name); a path may so have
   several candidates, and a rule fires when any candidate is denied. A
   finding through an import names the chain it resolved through.
 - Denied in walked items, each from a policy table: a denied name (the
@@ -94,8 +105,8 @@ The walk reads every Rust file of the server crate without compiling it:
   `std::fs`, `tokio::fs`, `chan_workspace` or `crate::path_gate`
   (`denied-glob`); a gate type in a field of a struct, union or enum, in the
   type of a `static` or `const`, in a collection type's generic arguments at
-  any depth or inside `[..]` (`stored-gate-type`); and a body `use` that
-  cannot be read (`name-scope`).
+  any depth or inside `[..]` (`stored-gate-type`); and a body `use`,
+  `type`, `extern crate` or `mod` item that cannot be read (`name-scope`).
 - Each occurrence the pin tables govern is keyed by the innermost named fn
   around it, spelled `Type::fn` inside an impl (`impl Trait for Type`
   included) or a trait and `fn` otherwise; closures are transparent and a
@@ -2173,6 +2184,8 @@ class SourceFile:
     readable: bool = False
     parsed: bool = False
     module_paths: set = field(default_factory=set)
+    # The configurations each module path is reached under, both traversals.
+    module_configs: dict = field(default_factory=dict, repr=False)
     prod_configs: set = field(default_factory=set, repr=False)
     test_configs: set = field(default_factory=set, repr=False)
     klass: str = CLASS_UNREACHED
@@ -2261,6 +2274,7 @@ class ModuleWalk:
             if source.parsed and not attrs_active(source.inner_attrs, config):
                 continue
             source.module_paths.add(module)
+            source.module_configs.setdefault(module, set()).add(config)
             (source.test_configs if config.test else source.prod_configs).add(config)
             if source.parsed:
                 self.visit(source, source.items, module, directory, relative, ancestors + (path,), config, stack)
@@ -2617,36 +2631,75 @@ class ImportLink:
         return f"`{self.text}` ({self.rel}:{self.line})"
 
 
+# A configuration mask has bit i set for the resolver's i-th configuration;
+# this one holds under every configuration.
+EVERY_CONFIG = -1
+
+
 @dataclass(frozen=True)
 class Resolution:
     """One candidate meaning of a path. Crate-internal paths start with
     `crate`, extern ones with the crate's name; `chain` holds the links it
-    went through and `imported` whether an import or a glob named it."""
+    went through, `imported` whether an import or a glob named it and
+    `configs` the mask of configurations under which it is the meaning."""
 
     path: tuple
     chain: tuple = ()
     imported: bool = False
+    configs: int = EVERY_CONFIG
+
+
+@dataclass(frozen=True)
+class Reference:
+    """A path as written at one site with every meaning it has there: the
+    resolved form each name pass asks the resolver for. `written` holds the
+    segments as spelled (a leading `::` and the `<qualified>` head kept),
+    `configs` the mask of configurations the site is compiled in, and
+    `meanings` its candidate resolutions, each under a nonzero part of
+    `configs`. Meanings may overlap (a glob adds a candidate beside a
+    binding); a rule fires when any meaning is denied."""
+
+    written: tuple
+    rel: str
+    line: int
+    col: int
+    configs: int
+    meanings: tuple
+
+    @property
+    def text(self) -> str:
+        return _path_display(self.written)
+
+    @property
+    def paths(self) -> tuple:
+        return tuple(meaning.path for meaning in self.meanings)
 
 
 @dataclass(eq=False)
 class Binding:
     """A name one `use` leaf (or alias) brings into a scope: the path it
-    names as written, resolved where the `use` sits."""
+    names as written, resolved where the `use` sits, under the
+    configurations of `configs`."""
 
     target: tuple
     link: ImportLink
     module: str
     blocks: tuple
+    configs: int = EVERY_CONFIG
 
 
 @dataclass(eq=False)
 class Scope:
-    """The names of one module or block: bindings by name, globs and, for a
-    module, the names of its own items."""
+    """The names of one module or block: bindings by name, globs and the
+    names of its own items, each with the mask of configurations it is
+    defined in. `key` is a module's path; a block's is its module's path
+    plus an anonymous `{line:col}` segment, under which its block-level
+    modules nest."""
 
     names: dict = field(default_factory=dict)
     globs: list = field(default_factory=list)
-    items: set = field(default_factory=set)
+    items: dict = field(default_factory=dict)
+    key: str = ""
     serial: int = field(default_factory=lambda: next(_SCOPE_SERIAL))
 
 
@@ -2665,13 +2718,15 @@ def use_target(leaf: UseLeaf) -> tuple:
     return path
 
 
-def bind_leaves(scope: Scope, leaves: Iterable[UseLeaf], rel: str, module: str, blocks: tuple) -> None:
+def bind_leaves(
+    scope: Scope, leaves: Iterable[UseLeaf], rel: str, module: str, blocks: tuple, configs: int = EVERY_CONFIG
+) -> None:
     for leaf in leaves:
         target = use_target(leaf)
         text = _path_display(leaf.path) + ("::*" if leaf.glob else "")
         if leaf.alias is not None:
             text += f" as {leaf.alias}"
-        binding = Binding(target, ImportLink(rel, leaf.line, f"use {text}"), module, blocks)
+        binding = Binding(target, ImportLink(rel, leaf.line, f"use {text}"), module, blocks, configs)
         if leaf.glob:
             scope.globs.append(binding)
             continue
@@ -2683,182 +2738,329 @@ def bind_leaves(scope: Scope, leaves: Iterable[UseLeaf], rel: str, module: str, 
 
 
 def _unique(resolutions: Iterable[Resolution]) -> list[Resolution]:
-    seen: set = set()
-    out: list[Resolution] = []
+    """Each (path, chain) once, under the union of its configurations."""
+    merged: dict = {}
     for resolution in resolutions:
         key = (resolution.path, resolution.chain)
-        if key not in seen:
-            seen.add(key)
-            out.append(resolution)
-    return out
+        found = merged.get(key)
+        if found is None:
+            merged[key] = resolution
+        else:
+            merged[key] = dataclasses.replace(
+                found, imported=found.imported or resolution.imported, configs=found.configs | resolution.configs
+            )
+    return list(merged.values())
+
+
+def _config_order(config: Configuration) -> tuple:
+    return (config.test, config.os, tuple(sorted(config.features)), config.debug_assertions)
 
 
 class NameResolver:
-    """Resolves paths through the `use` items, extern crate renames and
-    plain-path type aliases of every reached module, whatever its class, so
-    a re-export in a trusted or test-only module is followed too. A name no
-    scope binds is an extern crate root; a glob adds its target as a further
-    candidate, so a path may have several meanings."""
+    """Resolves paths through the `use` items, extern crate renames, path
+    type aliases and inline modules of every reached module, whatever its
+    class, so a re-export in a trusted or test-only module is followed too,
+    and through the same items a scan declares in a block.
 
-    def __init__(self, sources: Iterable[SourceFile]) -> None:
+    Every binding and item definition holds under a mask of configurations:
+    its own `cfg` and `cfg_attr` over those of the module or block around
+    it, a file module's being the configurations the traversals reach it
+    under. A path resolves separately in each configuration of its site: the
+    innermost scope that binds or defines its first segment in that
+    configuration wins there, and the meanings of all its configurations are
+    unioned. A name no scope binds is an extern crate root; a glob adds its
+    target as a further candidate, so a path may have several meanings."""
+
+    def __init__(self, sources: Iterable[SourceFile], universe: Optional[Iterable[Configuration]] = None) -> None:
+        sources = list(sources)
+        if universe is None:
+            universe = {config for source in sources for config in (*source.prod_configs, *source.test_configs)}
+        self.universe: tuple = tuple(sorted(universe, key=_config_order))
+        self.bits: dict = {config: 1 << index for index, config in enumerate(self.universe)}
+        # Modules read without a traversal hold under one configuration that
+        # stands for all.
+        self.all = (1 << len(self.universe)) - 1 if self.universe else 1
         self.modules: dict[str, Scope] = {}
+        self.module_configs: dict[str, int] = {}
         self.variants: dict[str, frozenset] = {}
         self._memo: dict = {}
+        self._masks: dict = {}
+        self._blocks: set = set()
         for source in sources:
             if source.parsed:
                 for module in sorted(source.module_paths):
-                    self._add_module(source.rel, module, source.items)
+                    reached = source.module_configs.get(module) or source.prod_configs | source.test_configs
+                    self._add_module(source.rel, module, source.items, self.mask(reached) if reached else self.all)
 
-    def _add_module(self, rel: str, module: str, items: list[Item]) -> None:
-        scope = self.modules.setdefault(module, Scope())
+    def mask(self, configs: Iterable[Configuration]) -> int:
+        """The mask of `configs`."""
+        if not self.universe:
+            return self.all
+        key = configs if isinstance(configs, frozenset) else frozenset(configs)
+        found = self._masks.get(key)
+        if found is None:
+            found = 0
+            for config in key:
+                found |= self.bits.get(config, 0)
+            self._masks[key] = found
+        return found
+
+    def configs_of(self, configs: int) -> frozenset:
+        """The configurations of the mask `configs`."""
+        return frozenset(config for config, bit in self.bits.items() if configs & bit)
+
+    def holds(self, attrs: list[Attribute], configs: int) -> int:
+        """The part of `configs` under which `attrs` hold: every `cfg`
+        among them after `cfg_attr` expansion (a malformed one holds; the
+        cfg scan reports it)."""
+        if not self.universe or not any(attr.path in ("cfg", "cfg_attr") for attr in attrs):
+            return configs
+        held = 0
+        for config, bit in self.bits.items():
+            if configs & bit and attrs_active(attrs, config):
+                held |= bit
+        return held
+
+    def _add_module(self, rel: str, module: str, items: list[Item], configs: int) -> None:
+        scope = self.modules.setdefault(module, Scope(key=module))
+        self.module_configs[module] = self.module_configs.get(module, 0) | configs
         for item in items:
-            kind = item.kind
-            if kind == "use":
-                bind_leaves(scope, item.use_leaves, rel, module, ())
-            elif kind == "extern_crate":
-                name = item.rename or item.name
-                if name != "_" and item.name != "self":
-                    text = f"extern crate {item.name}" + (f" as {item.rename}" if item.rename else "")
-                    scope.names.setdefault(name, []).append(
-                        Binding(("::", item.name), ImportLink(rel, item.line, text), module, ())
-                    )
-            elif kind == "extern_block":
-                scope.items.update(child.name for child in item.items if child.name)
-            elif kind in ("impl", "macro_call", "macro_rules"):
-                continue
-            elif item.name:
-                scope.items.add(item.name)
-            if kind == "type" and not item.generics:
-                # A plain-path alias renames like `use .. as`.
-                target = _plain_path(item.ty)
-                if target is not None:
-                    text = f"type {item.name} = {_path_display(target)}"
-                    scope.names.setdefault(item.name, []).append(
-                        Binding(target, ImportLink(rel, item.line, text), module, ())
-                    )
-            elif kind == "enum":
-                self.variants[f"{module}::{item.name}"] = frozenset(variant.name for variant in item.variants)
-            elif kind == "mod" and item.inline:
-                self._add_module(rel, f"{module}::{item.name}", item.items)
+            active = self.holds(item.attrs, configs)
+            if active:
+                self.declare(scope, rel, module, (), item, active)
+
+    def declare(self, scope: Scope, rel: str, module: str, blocks: tuple, item: Item, configs: int) -> None:
+        """Record what `item` binds or defines in `scope`, a module's or a
+        block's (then the last of `blocks`), under `configs`: the
+        configurations its own attributes and the scope leave it in."""
+        kind = item.kind
+        if kind == "use":
+            bind_leaves(scope, item.use_leaves, rel, module, blocks, configs)
+            return
+        if kind == "extern_crate":
+            name = item.rename or item.name
+            if name != "_" and item.name != "self":
+                text = f"extern crate {item.name}" + (f" as {item.rename}" if item.rename else "")
+                scope.names.setdefault(name, []).append(
+                    Binding(("::", item.name), ImportLink(rel, item.line, text), module, blocks, configs)
+                )
+            return
+        if kind == "extern_block":
+            for child in item.items:
+                if child.name:
+                    self._define(scope, child.name, self.holds(child.attrs, configs))
+            return
+        if kind in ("impl", "macro_call", "macro_rules"):
+            return
+        if item.name:
+            self._define(scope, item.name, configs)
+        if kind == "type":
+            # An alias of a path renames like `use .. as`, whatever generics
+            # the alias or its target carries.
+            target = _alias_target(item.ty)
+            if target is not None:
+                text = f"type {item.name} = {_path_display(target)}"
+                scope.names.setdefault(item.name, []).append(
+                    Binding(target, ImportLink(rel, item.line, text), module, blocks, configs)
+                )
+        elif kind == "enum":
+            self.variants[f"{scope.key}::{item.name}"] = frozenset(variant.name for variant in item.variants)
+        elif kind == "mod" and item.inline:
+            inner = self.holds(item.inner_attrs, configs)
+            if not inner:
+                return
+            if blocks:
+                # A block-level module nests under its block's anonymous
+                # module; a block read twice declares it once.
+                if (scope.key, item.line, item.col) in self._blocks:
+                    return
+                self._blocks.add((scope.key, item.line, item.col))
+                self.modules.setdefault(scope.key, scope)
+                self.module_configs[scope.key] = self.module_configs.get(scope.key, 0) | configs
+            self._add_module(rel, f"{scope.key}::{item.name}", item.items, inner)
+
+    @staticmethod
+    def _define(scope: Scope, name: str, configs: int) -> None:
+        scope.items[name] = scope.items.get(name, 0) | configs
 
     def maybe_imported(self, name: str, module: str, blocks: tuple) -> bool:
         """Whether some scope could resolve a one-segment `name` through an
-        import or a glob."""
+        import or a glob, in some configuration."""
         for scope in blocks:
             if scope.globs or name in scope.names:
                 return True
         scope = self.modules.get(module)
         return scope is not None and (bool(scope.globs) or name in scope.names)
 
-    def resolve(self, segments: tuple, module: str, blocks: tuple = ()) -> list[Resolution]:
-        key = (segments, module, tuple(scope.serial for scope in blocks))
+    def resolve(self, segments: tuple, module: str, blocks: tuple = (), configs: Optional[int] = None) -> list[Resolution]:
+        """The meanings of `segments` written in `module` inside `blocks`,
+        under `configs` (every configuration when None)."""
+        if configs is None:
+            configs = self.all
+        key = (segments, module, tuple(scope.serial for scope in blocks), configs)
         found = self._memo.get(key)
         if found is None:
-            found = _unique(self._resolve(segments, module, blocks, frozenset()))
+            found = _unique(self._resolve(segments, module, blocks, configs, frozenset()))
             self._memo[key] = found
         return found
 
-    def _resolve(self, segments: tuple, module: str, blocks: tuple, visiting: frozenset) -> list[Resolution]:
+    def reference(
+        self,
+        segments: tuple,
+        rel: str,
+        line: int,
+        col: int,
+        module: str,
+        blocks: tuple = (),
+        configs: Optional[int] = None,
+    ) -> Reference:
+        """The path `segments` written at `rel:line:col`, in `module` inside
+        `blocks`, at a site compiled in `configs` (every configuration when
+        None), with its meanings."""
+        if configs is None:
+            configs = self.all
+        return Reference(segments, rel, line, col, configs, tuple(self.resolve(segments, module, blocks, configs)))
+
+    def _resolve(self, segments: tuple, module: str, blocks: tuple, configs: int, visiting: frozenset) -> list[Resolution]:
         head = segments[0]
         if head == "::":
-            return [Resolution(segments[1:])] if len(segments) > 1 else []
+            return [Resolution(segments[1:], configs=configs)] if len(segments) > 1 else []
         if head in ("crate", "self", "super"):
             base, rest = _anchored(segments, module)
             if base is None:
-                return [Resolution(segments)]
-            return self._in_crate(base, rest, visiting)
+                return [Resolution(segments, configs=configs)]
+            return self._in_crate(base, rest, configs, visiting)
         if head == _QUALIFIED or head == "Self" or head.startswith("$"):
-            return [Resolution(segments)]
+            return [Resolution(segments, configs=configs)]
         results: list[Resolution] = []
-        rest = segments[1:]
+        remaining = configs
         for scope in reversed(blocks):
-            found = self._named(scope, head, rest, visiting)
-            if found is not None:
-                return results + found
-            results.extend(self._through_globs(scope, segments, visiting))
+            remaining = self._lookup(scope, segments, remaining, visiting, results)
+            if not remaining:
+                return results
         scope = self.modules.get(module)
         if scope is not None:
-            found = self._named(scope, head, rest, visiting)
-            if found is not None:
-                return results + found
-            if head in scope.items:
-                return results + self._in_crate(tuple(module.split("::")), segments, visiting)
-            results.extend(self._through_globs(scope, segments, visiting))
-        results.append(Resolution(segments))
+            remaining = self._lookup(scope, segments, remaining, visiting, results)
+            if not remaining:
+                return results
+        results.append(Resolution(segments, configs=remaining))
         return results
 
-    def _named(self, scope: Scope, head: str, rest: tuple, visiting: frozenset) -> Optional[list[Resolution]]:
-        """What `head` means through the bindings of `scope`, or None when
-        it binds nothing there (or only bindings already being followed)."""
-        bindings = [binding for binding in scope.names.get(head, ()) if binding not in visiting]
-        if not bindings:
-            return None
-        out: list[Resolution] = []
-        for binding in bindings:
-            inner = visiting | {binding}
-            for found in self._resolve(binding.target + rest, binding.module, binding.blocks, inner):
-                out.append(Resolution(found.path, (binding.link,) + found.chain, True))
-        return out
+    def _lookup(self, scope: Scope, segments: tuple, configs: int, visiting: frozenset, out: list) -> int:
+        """Look the first of `segments` up in one scope under `configs`: its
+        bindings, then its own items, each shadowing the scopes outside in
+        the configurations it is present in, then its globs, which shadow
+        nothing. Appends the meanings found to `out` and returns the
+        configurations the scope leaves unbound."""
+        found, bound = self._named(scope, segments[0], segments[1:], configs, visiting)
+        out.extend(found)
+        remaining = configs & ~bound
+        defined = scope.items.get(segments[0], 0) & remaining
+        if defined and scope.key:
+            out.extend(self._in_crate(tuple(scope.key.split("::")), segments, defined, visiting))
+            remaining &= ~defined
+        if remaining:
+            out.extend(self._through_globs(scope, segments, remaining, visiting))
+        return remaining
 
-    def _in_crate(self, base: tuple, rest: tuple, visiting: frozenset) -> list[Resolution]:
-        """A crate-internal path: descend through child modules, then look
-        the next segment up among the module's bindings, items and globs. A
-        segment no module defines stays as written, so its text still counts."""
+    def _named(
+        self, scope: Scope, head: str, rest: tuple, configs: int, visiting: frozenset
+    ) -> tuple[list[Resolution], int]:
+        """What `head` means through the bindings of `scope` present in
+        `configs` (bindings already being followed excepted), and the
+        configurations those bindings cover."""
+        out: list[Resolution] = []
+        bound = 0
+        for binding in scope.names.get(head, ()):
+            active = binding.configs & configs
+            if not active or binding in visiting:
+                continue
+            bound |= active
+            inner = visiting | {binding}
+            for found in self._resolve(binding.target + rest, binding.module, binding.blocks, active, inner):
+                out.append(Resolution(found.path, (binding.link,) + found.chain, True, found.configs))
+        return out, bound
+
+    def _in_crate(self, base: tuple, rest: tuple, configs: int, visiting: frozenset) -> list[Resolution]:
+        """A crate-internal path: descend through child modules in the
+        configurations they exist in, then look the next segment up among
+        the module's bindings, items and globs. A segment no module defines
+        stays as written, so its text still counts."""
+        out: list[Resolution] = []
         current = base
         for index, segment in enumerate(rest):
             key = "::".join(current)
             scope = self.modules.get(key)
             if scope is None:
-                return [Resolution(current + rest[index:])]
-            if f"{key}::{segment}" in self.modules:
-                current = current + (segment,)
-                continue
-            return self._member(scope, current, rest[index:], visiting, strict=False)
-        return [Resolution(current)]
-
-    def _member(self, scope: Scope, base: tuple, rest: tuple, visiting: frozenset, strict: bool) -> list[Resolution]:
-        found = self._named(scope, rest[0], rest[1:], visiting)
-        if found is not None:
-            return found
-        if rest[0] in scope.items:
-            return [Resolution(base + rest)]
-        globbed = self._through_globs(scope, rest, visiting)
-        if globbed or strict:
-            return globbed
-        return [Resolution(base + rest)]
-
-    def _through_globs(self, scope: Scope, segments: tuple, visiting: frozenset) -> list[Resolution]:
-        out: list[Resolution] = []
-        for glob in scope.globs:
-            if glob in visiting:
-                continue
-            inner = visiting | {glob}
-            for target in self._resolve(glob.target, glob.module, glob.blocks, inner):
-                for found in self._glob_member(target.path, segments, inner):
-                    out.append(Resolution(found.path, (glob.link,) + target.chain + found.chain, True))
+                out.append(Resolution(current + rest[index:], configs=configs))
+                return out
+            inside = configs & self.module_configs.get(f"{key}::{segment}", 0)
+            if not inside:
+                out.extend(self._member(scope, current, rest[index:], configs, visiting, strict=False))
+                return out
+            if configs & ~inside:
+                out.extend(self._member(scope, current, rest[index:], configs & ~inside, visiting, strict=False))
+            configs = inside
+            current = current + (segment,)
+        out.append(Resolution(current, configs=configs))
         return out
 
-    def _glob_member(self, target: tuple, segments: tuple, visiting: frozenset) -> list[Resolution]:
+    def _member(
+        self, scope: Scope, base: tuple, rest: tuple, configs: int, visiting: frozenset, strict: bool
+    ) -> list[Resolution]:
+        found, bound = self._named(scope, rest[0], rest[1:], configs, visiting)
+        out = list(found)
+        remaining = configs & ~bound
+        defined = scope.items.get(rest[0], 0) & remaining
+        if defined:
+            out.append(Resolution(base + rest, configs=defined))
+            remaining &= ~defined
+        if not remaining:
+            return out
+        globbed = self._through_globs(scope, rest, remaining, visiting)
+        out.extend(globbed)
+        if not strict:
+            for resolution in globbed:
+                remaining &= ~resolution.configs
+            if remaining:
+                out.append(Resolution(base + rest, configs=remaining))
+        return out
+
+    def _through_globs(self, scope: Scope, segments: tuple, configs: int, visiting: frozenset) -> list[Resolution]:
+        out: list[Resolution] = []
+        for glob in scope.globs:
+            active = glob.configs & configs
+            if not active or glob in visiting:
+                continue
+            inner = visiting | {glob}
+            for target in self._resolve(glob.target, glob.module, glob.blocks, active, inner):
+                for found in self._glob_member(target.path, segments, target.configs, inner):
+                    out.append(Resolution(found.path, (glob.link,) + target.chain + found.chain, True, found.configs))
+        return out
+
+    def _glob_member(self, target: tuple, segments: tuple, configs: int, visiting: frozenset) -> list[Resolution]:
         """`segments` looked up in a glob's target. A crate module or enum
         that does not hold the name yields nothing, so a glob does not give
         every unbound name a meaning; an extern target's contents are
         unknown, so the name is taken to be there."""
         if not target or target[0] != "crate":
-            return [Resolution(target + segments)]
+            return [Resolution(target + segments, configs=configs)]
         key = "::".join(target)
         scope = self.modules.get(key)
         if scope is not None:
             if f"{key}::{segments[0]}" in self.modules:
-                return self._in_crate(target, segments, visiting)
-            return self._member(scope, target, segments, visiting, strict=True)
+                return self._in_crate(target, segments, configs, visiting)
+            return self._member(scope, target, segments, configs, visiting, strict=True)
         if segments[0] in self.variants.get(key, ()):
-            return [Resolution(target + segments)]
+            return [Resolution(target + segments, configs=configs)]
         return []
 
 
 def _anchored(segments: tuple, module: str) -> tuple[Optional[tuple], tuple]:
     """The module a `crate`, `self` or `super` path starts from and the
-    segments after it; None when `super` climbs above the crate root."""
+    segments after it; None when `super` climbs above the crate root.
+    `super` skips a block's anonymous module, so in a block-level module it
+    names the module around the block."""
     if segments[0] == "crate":
         return ("crate",), segments[1:]
     base = tuple(module.split("::"))
@@ -2867,8 +3069,40 @@ def _anchored(segments: tuple, module: str) -> tuple[Optional[tuple], tuple]:
         if len(base) == 1:
             return None, segments
         base = base[:-1]
+        while len(base) > 1 and base[-1].startswith("{"):
+            base = base[:-1]
         index += 1
     return base, segments[index:]
+
+
+def _alias_target(trees: list) -> Optional[tuple]:
+    """The path a type alias names with its generic arguments dropped
+    (`tempfile::NamedTempFile<F>` names `tempfile::NamedTempFile`), a
+    leading `::` kept and `$crate` read as `crate`; None when the type is
+    not a path."""
+    segments: list[str] = []
+    index = 0
+    count = len(trees)
+    if count > 1 and _is_punct(trees[0], "$") and _is_kw(trees[1], "crate"):
+        index = 1
+    elif trees and _is_punct(trees[0], "::"):
+        segments.append("::")
+        index = 1
+    while True:
+        tree = trees[index] if index < count else None
+        if not (isinstance(tree, Token) and tree.kind in (IDENT, RAW_IDENT)):
+            return None
+        segments.append(ident_name(tree))
+        index += 1
+        if index + 1 < count and _is_punct(trees[index], "::") and _is_punct(trees[index + 1], "<"):
+            index += 1
+        if index < count and _is_punct(trees[index], "<"):
+            index = _angle_end(trees, index)
+        if index >= count:
+            return tuple(segments)
+        if not _is_punct(trees[index], "::"):
+            return None
+        index += 1
 
 
 def _plain_path(trees: list) -> Optional[tuple]:
@@ -2937,6 +3171,137 @@ def _use_declarations(trees: list) -> list[tuple[int, int, Optional[list], Optio
         found.append((index, min(end + 1, count), leaves, error))
         index = end + 1
     return found
+
+
+@dataclass
+class BlockDeclaration:
+    """A `use`, `type`, `extern crate` or inline `mod` item among the
+    statements of a block: the trees it spans from its first outer
+    attribute, the item read from them, or why it cannot be read."""
+
+    kind: str
+    start: int
+    end: int
+    item: Optional[Item]
+    error: Optional[ParseError]
+
+
+def _item_start(trees: list, index: int) -> int:
+    """The index of the first outer attribute, doc comment or visibility
+    before the item keyword at `index`."""
+    start = index
+    if start >= 2 and _is_group(trees[start - 1], "(") and _is_kw(trees[start - 2], "pub"):
+        start -= 2
+    elif start >= 1 and _is_kw(trees[start - 1], "pub"):
+        start -= 1
+    while True:
+        previous = trees[start - 1] if start >= 1 else None
+        if isinstance(previous, Token) and previous.kind == DOC_OUTER:
+            start -= 1
+        elif start >= 2 and _is_group(previous, "[") and _is_punct(trees[start - 2], "#"):
+            start -= 2
+        else:
+            return start
+
+
+def _block_declarations(trees: list) -> list[BlockDeclaration]:
+    """The `use`, `type`, `extern crate` and inline `mod` items among the
+    statements of `trees`, as they appear, each read by the item parser (a
+    `use` by its tree reader, which takes `$crate`). An out-of-line `mod` inside
+    a body is a hidden module, reported apart."""
+    uses = {start: (end, leaves, error) for start, end, leaves, error in _use_declarations(trees)}
+    found: list[BlockDeclaration] = []
+    count = len(trees)
+    index = 0
+    while index < count:
+        tree = trees[index]
+        if index in uses:
+            kind = "use"
+        elif _is_kw(tree, "type"):
+            kind = "type"
+        elif _is_kw(tree, "extern") and index + 1 < count and _is_kw(trees[index + 1], "crate"):
+            kind = "extern_crate"
+        elif _is_kw(tree, "mod") and not (index + 2 < count and _is_punct(trees[index + 2], ";")):
+            kind = "mod"
+        else:
+            index += 1
+            continue
+        start = _item_start(trees, index)
+        parser = _Parser(trees, None)
+        parser.index = start
+        try:
+            if kind == "use":
+                end, leaves, use_error = uses[index]
+                attrs = parser.outer_attributes()
+                if use_error is not None:
+                    raise use_error
+                item = Item("use", "", "", attrs, tree.line, tree.col, use_leaves=leaves)
+            else:
+                item = parser.item(MODULE)
+                end = parser.index
+        except ParseError as error:
+            # An unreadable `use` is still left out of the scan, as before;
+            # the trees of another unreadable item are scanned as a body.
+            end = uses[index][0] if kind == "use" else start
+            found.append(BlockDeclaration(kind, start, end, None, error))
+            index = max(end, index + 1)
+            continue
+        found.append(BlockDeclaration(kind, start, end, item, None))
+        index = end
+    return found
+
+
+def _item_bodies(trees: list) -> set[int]:
+    """The indices of the groups among the statements of `trees` that hold
+    an impl's, a trait's or an extern block's items, which are associated or
+    foreign items, not block items."""
+    bodies: set[int] = set()
+    count = len(trees)
+    head = True
+    index = 0
+    while index < count:
+        tree = trees[index]
+        if isinstance(tree, Token) and tree.kind == DOC_OUTER:
+            index += 1
+            continue
+        if _is_punct(tree, "#") and index + 1 < count and _is_group(trees[index + 1], "["):
+            index += 2
+            continue
+        if head and isinstance(tree, Token) and tree.kind == IDENT:
+            word = tree.text
+            if word in ("impl", "trait"):
+                depth = 0
+                position = index + 1
+                while position < count:
+                    candidate = trees[position]
+                    if isinstance(candidate, Token) and candidate.kind == PUNCT:
+                        if candidate.text in _ANGLE_DELTA:
+                            depth = max(0, depth + _ANGLE_DELTA[candidate.text])
+                        elif candidate.text == ";" and depth == 0:
+                            break
+                    elif depth == 0 and _is_group(candidate, "{"):
+                        bodies.add(position)
+                        break
+                    position += 1
+                index = position + 1
+                continue
+            if word == "extern":
+                position = index + 1
+                if position < count and isinstance(trees[position], Token) and trees[position].kind in (STR, RAW_STR):
+                    position += 1
+                if position < count and _is_group(trees[position], "{"):
+                    bodies.add(position)
+                    index = position + 1
+                    continue
+            if word == "pub" and index + 1 < count and _is_group(trees[index + 1], "("):
+                index += 2
+                continue
+            if word in ("pub", "unsafe", "auto", "default", "safe"):
+                index += 1
+                continue
+        head = _is_punct(tree, ";") or _is_group(tree, "{")
+        index += 1
+    return bodies
 
 
 def _item_fields(trees: list, index: int) -> Optional[tuple[str, Group]]:
@@ -3102,6 +3467,8 @@ class NameScan:
         self.items = 0
         self.paths = 0
         self.fn: Optional[FnContext] = None
+        # The configurations of the item being read, as a resolver mask.
+        self.configs = resolver.all
         # Write findings of the occurrence being checked, held for the
         # output exception lookup.
         self.pending: Optional[list] = None
@@ -3118,6 +3485,7 @@ class NameScan:
     def denies(self, trees: list, module: str, blocks: tuple) -> bool:
         """Whether the name rules deny anything in `trees`."""
         probe = NameScan(self.tables, self.resolver, self.rel, [])
+        probe.configs = self.configs
         probe.scan_trees(trees, module, blocks)
         probe.gate_storage(trees)
         return bool(probe.findings)
@@ -3126,10 +3494,12 @@ class NameScan:
         """Every item compiled in at least one of `configs`, which already
         hold only the configurations its enclosing modules are in. `owner`
         is the impl's self type or the trait the items belong to."""
+        outer_configs = self.configs
         for item in items:
             active = _active_in(item.attrs, configs)
             if not active:
                 continue
+            self.configs = self.resolver.mask(active)
             kind = item.kind
             if kind == "mod":
                 if item.inline:
@@ -3140,7 +3510,7 @@ class NameScan:
             self.items += 1
             if kind in ("impl", "trait", "extern_block"):
                 header = [tree for tree in item.tokens if tree is not item.body]
-                self.scan_trees(header, module, ())
+                self.scan_trees(header, module, (), items=False)
                 self.gate_storage(header)
                 inner = _active_in(item.inner_attrs, active)
                 if inner:
@@ -3159,13 +3529,14 @@ class NameScan:
                     item.name, owner, module, item.params, item.generics, item.where, item.line, item.col, item.body
                 )
                 try:
-                    self.scan_trees(item.tokens, module, ())
+                    self.scan_trees(item.tokens, module, (), items=False)
                     self.gate_storage(item.tokens)
                 finally:
                     self.fn = outer
             else:
-                self.scan_trees(item.tokens, module, ())
+                self.scan_trees(item.tokens, module, (), items=False)
                 self.gate_storage(item.tokens)
+        self.configs = outer_configs
 
     def _fn_context(
         self,
@@ -3240,24 +3611,51 @@ class NameScan:
 
     # Names.
 
-    def scan_trees(self, trees: list, module: str, blocks: tuple) -> None:
-        """Every path, member access and `use` among `trees`, recursing into
-        groups. Each group with a `use` declaration opens a block scope that
-        covers the whole group and the groups inside it."""
-        declarations = _use_declarations(trees)
+    def scan_trees(self, trees: list, module: str, blocks: tuple, items: bool = True) -> None:
+        """Every path, member access and block-level item among `trees`,
+        recursing into groups. Each group holding a `use`, `type`,
+        `extern crate` or inline `mod` item opens a block scope that covers
+        the whole group and the groups inside it. Such an item binds there
+        under its own `cfg` within the configurations being read, and is
+        read itself only under those, as a module-level item is. `items` is
+        false for an item's own trees and for an impl, trait or extern block
+        body, whose items are not block items."""
+        declarations = _block_declarations(trees) if items else []
         skip: dict[int, int] = {}
         if declarations:
-            scope = Scope()
+            line, col = tree_position(trees[0])
+            scope = Scope(key=f"{module}::{{{line}:{col}}}")
             blocks = blocks + (scope,)
-            for start, end, leaves, error in declarations:
-                skip[start] = end
-                if error is not None:
-                    self.report("name-scope", error.line, error.col, f"cannot read this `use`: {error.message}")
+            held: list[int] = []
+            for declaration in declarations:
+                if declaration.end > declaration.start:
+                    skip[declaration.start] = declaration.end
+                configs = 0
+                if declaration.error is not None:
+                    error = declaration.error
+                    what = "`use`" if declaration.kind == "use" else f"block-level `{declaration.kind.replace('_', ' ')}`"
+                    self.report("name-scope", error.line, error.col, f"cannot read this {what}: {error.message}")
                 else:
-                    bind_leaves(scope, leaves, self.rel, module, blocks)
-            for start, end, leaves, error in declarations:
-                if leaves is not None:
-                    self.check_use(leaves, trees[start:end], module, blocks)
+                    configs = self.resolver.holds(declaration.item.attrs, self.configs)
+                    if configs:
+                        self.resolver.declare(scope, self.rel, module, blocks, declaration.item, configs)
+                held.append(configs)
+            outer_configs = self.configs
+            for declaration, configs in zip(declarations, held):
+                if not configs:
+                    continue
+                self.configs = configs
+                item = declaration.item
+                if item.kind == "use":
+                    self.check_use(item.use_leaves, trees[declaration.start : declaration.end], module, blocks)
+                elif item.kind == "mod":
+                    inner = self.resolver.holds(item.inner_attrs, configs)
+                    if inner:
+                        self.scan_items(item.items, f"{scope.key}::{item.name}", self.resolver.configs_of(inner))
+                else:
+                    self.scan_trees(trees[declaration.start : declaration.end], module, blocks, items=False)
+            self.configs = outer_configs
+        bodies = _item_bodies(trees)
         nested: dict[int, FnContext] = {}
         count = len(trees)
         index = 0
@@ -3273,11 +3671,11 @@ class NameScan:
                     outer = self.fn
                     self.fn = inner
                     try:
-                        self.scan_trees(tree.children, module, blocks)
+                        self.scan_trees(tree.children, module, blocks, index not in bodies)
                     finally:
                         self.fn = outer
                 else:
-                    self.scan_trees(tree.children, module, blocks)
+                    self.scan_trees(tree.children, module, blocks, index not in bodies)
                 index += 1
             elif tree.kind in (IDENT, RAW_IDENT) or (tree.kind == PUNCT and tree.text in ("::", "$")):
                 if (
@@ -3370,23 +3768,23 @@ class NameScan:
             return position
         self.pending = []
         try:
-            self.check_path(path, last.line, last.col, call, module, blocks, len(segments) > 1)
+            reference = self.check_path(path, last.line, last.col, call, module, blocks, len(segments) > 1)
         finally:
             pending, self.pending = self.pending, None
         if pending:
-            destination = self._destination(trees, index, position, path, call, module, blocks)
+            if reference is None:
+                reference = self.resolver.reference(path, self.rel, last.line, last.col, module, blocks, self.configs)
+            destination = self._destination(trees, index, position, reference, call)
             pins.write(self, last.line, last.col, _path_display(path), destination, pending)
         if call:
             pins.path_call(self, path, trees[position], last, module, blocks)
         return position
 
-    def _destination(
-        self, trees: list, start: int, position: int, path: tuple, call: bool, module: str, blocks: tuple
-    ) -> Optional[list]:
+    def _destination(self, trees: list, start: int, position: int, reference: Reference, call: bool) -> Optional[list]:
         """The written destination of a denied path occurrence: the argument
         of a builder chain's terminal call, else a call's first argument;
         None when it is not a call."""
-        for resolution in self.resolver.resolve(path, module, blocks):
+        for resolution in reference.meanings:
             for prefix, terminal in CHAIN_TERMINALS:
                 if resolution.path[: len(prefix)] == prefix:
                     return _chain_destination(trees, start, position, terminal)
@@ -3419,7 +3817,8 @@ class NameScan:
                     self.pins.write(self, leaf.line, leaf.col, _path_display(target), None, pending)
                 continue
             text = _path_display(target)
-            for resolution in self.resolver.resolve(target, module, blocks):
+            reference = self.resolver.reference(target, self.rel, leaf.line, leaf.col, module, blocks, self.configs)
+            for resolution in reference.meanings:
                 prefix = _prefix_in(resolution.path, self.tables.globs)
                 if prefix is not None:
                     self.report(
@@ -3432,10 +3831,12 @@ class NameScan:
 
     def check_path(
         self, segments: tuple, line: int, col: int, call: bool, module: str, blocks: tuple, multi: bool
-    ) -> None:
-        """The literal checks of a path, then its resolved candidates. A
-        one-segment path counts only through an import, and as a denied name
-        only when it is called."""
+    ) -> Optional[Reference]:
+        """The literal checks of a path, then its resolved candidates under
+        the configurations being read; returns the reference it resolved,
+        None when it stopped before resolving. A one-segment path counts
+        only through an import, and as a denied name only when it is
+        called."""
         tables = self.tables
         self.paths += 1
         real = tuple(segment for segment in segments if segment not in ("::", _QUALIFIED))
@@ -3447,11 +3848,12 @@ class NameScan:
             if literal_constructor is not None:
                 self.report("denied-constructor", line, col, f"`{text}` calls the denied constructor `{literal_constructor}`")
         elif not self.resolver.maybe_imported(segments[0], module, blocks):
-            return
+            return None
         if segments[0] == _QUALIFIED:
-            return
+            return None
         literal_type = any(segment in tables.types for segment in real)
-        for resolution in self.resolver.resolve(segments, module, blocks):
+        reference = self.resolver.reference(segments, self.rel, line, col, module, blocks, self.configs)
+        for resolution in reference.meanings:
             if not multi and not resolution.imported:
                 continue
             path = resolution.path
@@ -3473,6 +3875,7 @@ class NameScan:
             constructor = _constructor_in(path, tables.constructors)
             if constructor is not None:
                 self.report("denied-constructor", line, col, f"`{text}`{via}, a call of the denied constructor `{constructor}`")
+        return reference
 
     @staticmethod
     def _via(text: str, resolution: Resolution) -> str:
@@ -3565,9 +3968,13 @@ def name_rule_findings(sources: Iterable[SourceFile], policy: "PolicyConfig") ->
             continue
         files += 1
         scan = NameScan(tables, resolver, source.rel, findings, pins)
-        configs = frozenset(source.prod_configs)
         for module in sorted(source.module_paths):
-            scan.scan_items(source.items, module, configs)
+            # The production configurations this module path is reached
+            # under; a path only the test traversal reaches is not walked.
+            reached = source.module_configs.get(module, source.prod_configs)
+            configs = frozenset(config for config in reached if not config.test)
+            if configs:
+                scan.scan_items(source.items, module, configs)
         items += scan.items
         paths += scan.paths
     pins.finish()
@@ -4094,6 +4501,7 @@ class CallOccurrence:
     segments: tuple = ()
     module: str = ""
     blocks: tuple = ()
+    configs: int = EVERY_CONFIG
 
 
 def _fn_name(ctx: Optional[FnContext]) -> str:
@@ -4206,7 +4614,8 @@ class Pins:
         if not self._first("path-call", scan.rel, token.line, token.col):
             return
         occurrence = CallOccurrence(
-            scan.rel, token.line, token.col, _path_display(segments), args, scan.fn, segments, module, blocks
+            scan.rel, token.line, token.col, _path_display(segments), args, scan.fn, segments, module, blocks,
+            scan.configs,
         )
         self.path_calls.setdefault(segments[-1], []).append(occurrence)
 
@@ -4238,7 +4647,11 @@ class Pins:
             position = names.index(parameter)
             target = ctx.full_path
             for occurrence in self.path_calls.get(ctx.short, ()):
-                for resolution in self.resolver.resolve(occurrence.segments, occurrence.module, occurrence.blocks):
+                reference = self.resolver.reference(
+                    occurrence.segments, occurrence.rel, occurrence.line, occurrence.col, occurrence.module,
+                    occurrence.blocks, occurrence.configs,
+                )
+                for resolution in reference.meanings:
                     path = resolution.path
                     if path and path[0] == "Self" and occurrence.ctx is not None and occurrence.ctx.owner:
                         path = tuple(occurrence.ctx.module.split("::")) + occurrence.ctx.owner + path[1:]

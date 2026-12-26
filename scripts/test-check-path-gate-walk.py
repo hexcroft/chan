@@ -4390,5 +4390,269 @@ class WrapperTests(PinCase):
         self.assertMarked([Edit(FILES_RS, body, at_end=True)], "wrapper-call")
 
 
+def _body(text: str) -> Edit:
+    return Edit(FILES_RS, text, fn="api_files")
+
+
+def _top(text: str) -> Edit:
+    return Edit(FILES_RS, text)
+
+
+def _tail(text: str) -> Edit:
+    return Edit(FILES_RS, text, at_end=True)
+
+
+def _platform_note(attribute: str, text: str) -> Edit:
+    """Statements at the top of the `platform_note` that follows `attribute`."""
+    return Edit(FILES_RS, text, fn="platform_note", after=attribute)
+
+
+class ConfigurationResolutionTests(NameRuleCase):
+    """A path resolves only against the bindings and definitions present in
+    a configuration its site is compiled in, shadowing applied within each
+    configuration."""
+
+    def assertCases(self, cases: dict) -> None:
+        """Each case is (rule, edits): `rule` fires at every marked line and
+        nowhere else, or with `rule` None the walk passes."""
+        for label, (rule, edits) in cases.items():
+            with self.subTest(case=label):
+                expected, result = run_seed(edits)
+                if rule is None:
+                    self.assertEqual(expected, set())
+                    self.assertPasses(result)
+                else:
+                    self.assertSeed(expected, result, rule)
+
+    def test_a_binding_outside_the_sites_configurations_hides_nothing(self) -> None:
+        call = f"let _ = std::fs::File::options(); {EXPECT}\n"
+        self.assertCases({
+            "test-only `use .. as std`": ("denied-path", [_top("#[cfg(test)]\nuse crate::state as std;\n"), _body(call)]),
+            "test-only `mod std`": ("denied-path", [_top("#[cfg(test)]\nmod std {\n    pub(crate) mod fs {}\n}\n"), _body(call)]),
+            "test-only block `use .. as std`": ("denied-path", [_body("#[cfg(test)]\nuse crate::state as std;\n" + call)]),
+            "windows-only `use .. as std` and a unix call": (
+                "denied-path",
+                [_top("#[cfg(windows)]\nuse crate::state as std;\n"), _platform_note("#[cfg(unix)]", f'let _ = std::fs::write("a", b"x"); {EXPECT}\n')],
+            ),
+            "embed-model-only `use .. as std` and a call without it": (
+                "denied-path",
+                [
+                    _top('#[cfg(feature = "embed-model")]\nuse crate::state as std;\n'),
+                    _tail(f'#[cfg(not(feature = "embed-model"))]\nfn without_model() {{\n    let _ = std::fs::write("a", b"x"); {EXPECT}\n}}\n'),
+                ],
+            ),
+            # A block-level alias honours its cfg too: the module import
+            # stays the production meaning.
+            "test-only block `type` over a module import": (
+                "denied-path",
+                [
+                    _top("use tempfile::NamedTempFile;\n"),
+                    _body(f"#[cfg(test)]\ntype NamedTempFile = crate::state::AppState;\nlet _ = NamedTempFile::new_in(dir); {EXPECT}\n"),
+                ],
+            ),
+            "an active import beside a disjoint test import": (
+                "denied-path",
+                [
+                    _top("#[cfg(not(test))]\nuse std::fs as store;\n#[cfg(test)]\nuse crate::state as store;\n"),
+                    _body(f'let _ = store::write("a.md", b"x"); {EXPECT}\n'),
+                ],
+            ),
+        })
+
+    def test_a_denied_binding_outside_the_sites_configurations_adds_no_meaning(self) -> None:
+        self.assertCases({
+            "test-only fs alias over a production module": (
+                None,
+                [
+                    _top("#[cfg(test)]\nuse std::fs as extras;\n"),
+                    _tail("#[cfg(not(test))]\nmod extras {\n    pub(crate) fn copy(_from: &str, _to: &str) {}\n}\n"),
+                    _body('extras::copy("a", "b");\n'),
+                ],
+            ),
+            "test-only fs alias left unused": (None, [_top("#[cfg(test)]\nuse std::fs as extras;\n")]),
+            "test-only fs import over a production helper": (
+                None,
+                [
+                    _top("#[cfg(test)]\nuse std::fs::copy;\n"),
+                    _tail("#[cfg(not(test))]\nfn copy(_from: &str, _to: &str) {}\n"),
+                    _body('copy("a", "b");\n'),
+                ],
+            ),
+            "test-only block import over a module helper": (
+                None,
+                [_tail("fn copy(_from: &str, _to: &str) {}\n"), _body('#[cfg(test)]\nuse std::fs::copy;\ncopy("a", "b");\n')],
+            ),
+            "test-only glob beside a production glob": (
+                None,
+                [
+                    Edit(STATE_RS, "pub(crate) fn write(_path: &str, _bytes: &[u8]) {}\n", at_end=True),
+                    _top("#[cfg(test)]\nuse std::fs::*;\n#[cfg(not(test))]\nuse crate::state::*;\n"),
+                    _body('write("a.md", b"x");\n'),
+                ],
+            ),
+            "test-only block module over a module helper": (
+                None,
+                [
+                    _tail("mod helpers {\n    pub(crate) fn copy(_from: &str, _to: &str) {}\n}\n"),
+                    _body('#[cfg(test)]\nmod helpers {\n    pub(crate) use std::fs::copy;\n}\nhelpers::copy("a", "b");\n'),
+                ],
+            ),
+            # The platform fns' edits go first: each fn is found after the
+            # first line naming its cfg.
+            "disjoint platform imports": (
+                "denied-path",
+                [
+                    _platform_note("#[cfg(unix)]", f'let _ = plat::write("a", b"x"); {EXPECT}\n'),
+                    _platform_note("#[cfg(windows)]", 'let _ = plat::write("a", b"x");\n'),
+                    _top("#[cfg(unix)]\nuse std::fs as plat;\n#[cfg(windows)]\nuse crate::state as plat;\n"),
+                ],
+            ),
+            "disjoint feature imports": (
+                "denied-path",
+                [
+                    _top('#[cfg(feature = "embeddings")]\nuse std::fs as store;\n#[cfg(not(feature = "embeddings"))]\nuse crate::state as store;\n'),
+                    _tail(
+                        f'#[cfg(feature = "embeddings")]\nfn with_embeddings() {{\n    let _ = store::write("a", b"x"); {EXPECT}\n}}\n\n'
+                        '#[cfg(not(feature = "embeddings"))]\nfn without_embeddings() {\n    let _ = store::write("a", b"x");\n}\n'
+                    ),
+                ],
+            ),
+        })
+
+    def test_a_reference_holds_each_meaning_under_its_configurations(self) -> None:
+        self.assertTrue(hasattr(walk.NameResolver, "reference"), "the resolver gives no resolved reference")
+        prod = walk.configurations(FIXTURE_POLICY, False)
+        test = walk.configurations(FIXTURE_POLICY, True)
+        source = walk.SourceFile("lib.rs", Path("lib.rs"))
+        source.tokens, source.trees, source.inner_attrs, source.items = walk.parse_file_text(
+            "#[cfg(not(test))]\nuse std::fs as store;\n#[cfg(test)]\nuse crate::fake as store;\n#[cfg(test)]\nmod fake {}\n"
+        )
+        source.parsed = True
+        source.module_paths = {"crate"}
+        source.module_configs = {"crate": set(prod + test)}
+        source.prod_configs, source.test_configs = set(prod), set(test)
+        resolver = walk.NameResolver([source])
+        everywhere = resolver.mask(prod + test)
+        reference = resolver.reference(("store", "write"), "lib.rs", 9, 13, "crate", (), everywhere)
+        self.assertEqual((reference.written, reference.text, reference.rel, reference.line, reference.col), (("store", "write"), "store::write", "lib.rs", 9, 13))
+        self.assertEqual(reference.configs, everywhere)
+        meanings = {"::".join(meaning.path): meaning.configs for meaning in reference.meanings}
+        self.assertEqual(meanings, {"std::fs::write": resolver.mask(prod), "crate::fake::write": resolver.mask(test)})
+        self.assertEqual([link.text for meaning in reference.meanings for link in meaning.chain], ["use std::fs as store", "use crate::fake as store"])
+        production = resolver.reference(("store", "write"), "lib.rs", 9, 13, "crate", (), resolver.mask(prod))
+        self.assertEqual(production.paths, (("std", "fs", "write"),))
+
+
+# A block-level module re-exporting each subject's crate or module, and the
+# same with a re-exported write, which its `use` line names itself.
+INNER_MODULE = (
+    "mod inner {\n    pub use chan_workspace as cw;\n    pub use std::fs as sfs;\n    pub use std::os::unix::fs as ufs;\n"
+    "    pub use tempfile as tf;\n}\n"
+)
+INNER_MODULE_WRITE = INNER_MODULE.replace("mod inner {\n", f"mod inner {{\n    pub use std::fs::write as put; {EXPECT}\n")
+# Each denied subject reached through one block-level or generic form; a
+# `type` alias names a type only, so a free fn (`symlink`, `atomic_write`)
+# and a glob have no `type` spelling.
+BLOCK_FORMS = {
+    "block type": {
+        "std::fs File::create": ("denied-path", "type Opener = std::fs::File;\n", 'let _ = Opener::create("a.md");'),
+        "File::set_permissions": ("denied-path", "type Opener = std::fs::File;\n", "let _ = Opener::set_permissions(&file, perms);"),
+        "NamedTempFile::new_in": ("denied-path", "type Temp = tempfile::NamedTempFile;\n", "let _ = Temp::new_in(dir);"),
+        "TempDir::new_in": ("denied-path", "type Dir = tempfile::TempDir;\n", "let _ = Dir::new_in(dir);"),
+        "Library::open_at": ("denied-constructor", "type Lib = chan_workspace::Library;\n", "let _ = Lib::open_at(path);"),
+        "&Workspace": ("denied-type", f"type Tenant = chan_workspace::Workspace; {EXPECT}\n", "let _held: Option<&Tenant> = None;"),
+    },
+    "block extern crate": {
+        "std::fs write": ("denied-path", "extern crate std as s;\n", 'let _ = s::fs::write("a.md", b"x");'),
+        "set_permissions": ("denied-path", "extern crate std as s;\n", 'let _ = s::fs::set_permissions("a.md", perms);'),
+        "symlink": ("denied-path", "extern crate std as s;\n", 'let _ = s::os::unix::fs::symlink("a", "b");'),
+        "NamedTempFile::new_in": ("denied-path", "extern crate tempfile as tf;\n", "let _ = tf::NamedTempFile::new_in(dir);"),
+        "tempdir_in": ("denied-path", "extern crate tempfile as tf;\n", "let _ = tf::tempdir_in(dir);"),
+        "fs_ops::atomic_write": ("denied-path", "extern crate chan_workspace as cw;\n", 'let _ = cw::fs_ops::atomic_write(path, b"x");'),
+        "Library::open_at": ("denied-constructor", "extern crate chan_workspace as cw;\n", "let _ = cw::Library::open_at(path);"),
+        "&Workspace": ("denied-type", "extern crate chan_workspace as cw;\n", "let _held: Option<&cw::Workspace> = None;"),
+        "glob": ("denied-glob", "extern crate std as s;\n", "use s::fs::*;"),
+    },
+    "block mod": {
+        "std::fs write": ("denied-path", INNER_MODULE, 'let _ = inner::sfs::write("a.md", b"x");'),
+        "set_permissions": ("denied-path", INNER_MODULE, 'let _ = inner::sfs::set_permissions("a.md", perms);'),
+        "symlink": ("denied-path", INNER_MODULE, 'let _ = inner::ufs::symlink("a", "b");'),
+        "NamedTempFile::new_in": ("denied-path", INNER_MODULE, "let _ = inner::tf::NamedTempFile::new_in(dir);"),
+        "tempdir_in": ("denied-path", INNER_MODULE, "let _ = inner::tf::tempdir_in(dir);"),
+        "fs_ops::atomic_write": ("denied-path", INNER_MODULE, 'let _ = inner::cw::fs_ops::atomic_write(path, b"x");'),
+        "Library::open_at": ("denied-constructor", INNER_MODULE, "let _ = inner::cw::Library::open_at(path);"),
+        "&Workspace": ("denied-type", INNER_MODULE, "let _held: Option<&inner::cw::Workspace> = None;"),
+        "glob": ("denied-glob", INNER_MODULE, "use inner::sfs::*;"),
+        "re-exported fn": ("denied-path", INNER_MODULE_WRITE, 'let _ = inner::put("a.md", b"x");'),
+    },
+    "generic type": {
+        "std::fs File::create": ("denied-path", "type Opener<const N: usize = 0> = std::fs::File;\n", 'let _ = Opener::<0>::create("a.md");'),
+        "File::set_permissions": (
+            "denied-path", "type Opener<const N: usize = 0> = std::fs::File;\n", "let _ = Opener::<0>::set_permissions(&file, perms);"
+        ),
+        "NamedTempFile::new_in": ("denied-path", "type Temp<F = std::fs::File> = tempfile::NamedTempFile<F>;\n", "let _ = Temp::new_in(dir);"),
+        "TempDir::new_in": ("denied-path", "type Dir<const N: usize = 0> = tempfile::TempDir;\n", "let _ = Dir::<0>::new_in(dir);"),
+        "Library::open_at": ("denied-constructor", "type Lib<const N: usize = 0> = chan_workspace::Library;\n", "let _ = Lib::<0>::open_at(path);"),
+        "&Workspace": (
+            "denied-type", f"type Tenant<const N: usize = 0> = chan_workspace::Workspace; {EXPECT}\n", "let _held: Option<&Tenant<0>> = None;"
+        ),
+    },
+}
+def block_form_seeds() -> dict:
+    """(form, subject) -> (rule, edits): the generic alias both at module
+    level and in a block, every other form in `api_files`' body."""
+    seeds = {}
+    for form, subjects in BLOCK_FORMS.items():
+        for subject, (rule, declaration, usage) in subjects.items():
+            statement = f"{usage} {EXPECT}\n"
+            if form == "generic type":
+                seeds[("module generic type", subject)] = (rule, [_top(declaration), _body(statement)])
+                seeds[("block generic type", subject)] = (rule, [_body(declaration + statement)])
+            else:
+                seeds[(form, subject)] = (rule, [_body(declaration + statement)])
+    return seeds
+
+
+class BlockItemResolutionTests(NameRuleCase):
+    """Block-level `type` aliases, `extern crate .. as` renames and inline
+    modules bind like module-level ones, and a type alias binds whatever
+    generics it or its target carries."""
+
+    def test_every_block_form_reaches_each_denied_subject(self) -> None:
+        seeds = block_form_seeds()
+        self.assertEqual(len(seeds), sum(len(subjects) for subjects in BLOCK_FORMS.values()) + len(BLOCK_FORMS["generic type"]))
+        for (form, subject), (rule, edits) in seeds.items():
+            with self.subTest(form=form, subject=subject):
+                expected, result = run_seed(edits)
+                self.assertSeed(expected, result, rule)
+
+    def test_a_block_module_reads_self_and_super_from_its_own_place(self) -> None:
+        # `super` in a block-level module names the module around the block.
+        expected, result = run_seed([
+            _top("use std::fs as module_fs;\n"),
+            _body(
+                "mod inner {\n    use std::fs as inner_fs;\n\n    pub(crate) fn stores() {\n"
+                f'        let _ = self::inner_fs::write("a.md", b"x"); {EXPECT}\n'
+                f'        let _ = super::module_fs::write("a.md", b"x"); {EXPECT}\n'
+                "    }\n}\ninner::stores();\n"
+            ),
+        ])
+        self.assertSeed(expected, result, "denied-path")
+
+    def test_associated_and_foreign_types_in_a_body_bind_nothing(self) -> None:
+        # Inside an impl its associated type has no bare name, so the module
+        # import still names `Output` there; a trait's and an extern block's
+        # `type` items are no aliases either.
+        expected, result = run_seed([
+            _top("use std::fs::File as Output;\n"),
+            _body(
+                "struct Holder;\n\nimpl std::ops::Not for Holder {\n    type Output = crate::state::AppState;\n\n"
+                f'    fn not(self) -> Self::Output {{\n        let _ = Output::create("a.md"); {EXPECT}\n        todo!()\n    }}\n}}\n\n'
+                'trait Opener {\n    type File;\n}\n\nextern "C" {\n    type Opaque;\n}\n'
+            ),
+        ])
+        self.assertSeed(expected, result, "denied-path")
+
+
 if __name__ == "__main__":
     unittest.main()
