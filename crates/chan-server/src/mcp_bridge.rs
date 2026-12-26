@@ -426,9 +426,8 @@ where
 /// is still there, else the adapter it holds when the session first wakes
 /// to find one, the latest sent by then. The tenant sends one adapter, once
 /// the recovery records a previous process left are loaded, so no session
-/// reads a request of any tool before then. `None`
-/// where the sender dropped while it held none: the session ends with
-/// nothing read.
+/// reads a request of any tool before then. `None` where the sender dropped
+/// while it held none: the session ends with nothing read.
 async fn ready_text(
     mut ready: watch::Receiver<Option<Arc<dyn HostedText>>>,
 ) -> Option<Arc<dyn HostedText>> {
@@ -445,9 +444,11 @@ async fn ready_text(
 pub(crate) mod readiness {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{LazyLock, Mutex, PoisonError};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
     use tokio::sync::{oneshot, watch};
+
+    use crate::state::AppState;
 
     /// How an accepted session found `ready` at its first look.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,6 +575,48 @@ pub(crate) mod readiness {
             .remove(&root_key(root));
         if let Some(hold) = hold {
             let _ = hold.entered.send(hold.endpoint);
+            let _ = hold.release.await;
+        }
+    }
+
+    /// A test's hold of the start of the tenant over a root, before its
+    /// recovery load.
+    struct StartHold {
+        entered: oneshot::Sender<Arc<AppState>>,
+        release: oneshot::Receiver<()>,
+    }
+
+    static START_HOLDS: LazyLock<Mutex<HashMap<PathBuf, StartHold>>> =
+        LazyLock::new(Default::default);
+
+    /// Hold the next start of the tenant over `root` once its state is
+    /// built, before its recovery load: the start sends its state on the
+    /// first answer and waits until the second is sent or dropped.
+    pub(crate) fn hold_recovery_start(
+        root: &Path,
+    ) -> (oneshot::Receiver<Arc<AppState>>, oneshot::Sender<()>) {
+        let (entered, at_hold) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let hold = StartHold {
+            entered,
+            release: released,
+        };
+        START_HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root_key(root), hold);
+        (at_hold, release)
+    }
+
+    /// Run the hold of the start of the tenant over `root`, whose state is
+    /// `state`, where a test set one.
+    pub(crate) async fn recovery_start(root: &Path, state: &Arc<AppState>) {
+        let hold = START_HOLDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&root_key(root));
+        if let Some(hold) = hold {
+            let _ = hold.entered.send(Arc::clone(state));
             let _ = hold.release.await;
         }
     }

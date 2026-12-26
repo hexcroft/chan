@@ -16,15 +16,17 @@
 //! before the call issues anything ends by [`HOSTED_ISSUE_WAIT`] from the
 //! call's start, answering busy with nothing issued, wherever ending it
 //! leaves nothing done; the few a cut could leave half done run on and are
-//! named where they wait (a settlement of a document session's standing
-//! intent, and on the disk path the job that opens the stage, the body's
-//! feed, and the eviction or retirement before its publication), and each
-//! issue point reads the deadline again, so nothing issues past it. A
-//! disk-path write that published nothing takes back the folders it made
-//! under admissions of their own, bounded by their own waits and of no
-//! generation, after its answer is decided: where its call stopped waiting
-//! for its commit's job at the deadline, once that job has ended, on a task
-//! of its own.
+//! named where they wait (on the disk path the job that opens the stage, the
+//! body's feed, and the eviction or retirement before its publication), and
+//! each issue point reads the deadline again, so nothing issues past it. A
+//! settlement of a document session's standing intent, which a merge runs
+//! first, is not cut either, but the call waits for its record slot and for
+//! it only until the deadline: a settlement begun runs on to its end in a
+//! task of its own. A disk-path write that published nothing takes back the
+//! folders it made under admissions of their own, bounded by their own waits
+//! and of no generation, after its answer is decided: where its call stopped
+//! waiting for its commit's job at the deadline, once that job has ended, on
+//! a task of its own.
 //!
 //! A read serves what holds the path: a live document's text, with its base
 //! and no time; a live drawing's scene view, with neither; and a cold file's
@@ -5409,6 +5411,256 @@ mod tests {
             ),
             (true, Some(busy()), 0, "cold\n".to_owned(), vec![]),
         )
+    }
+
+    /// What the hosted write `writing` answered by the issue wait and half a
+    /// second past it, counted from now, as `{:?}` prints it, or none where
+    /// it still waited then; then, where it waited, it is driven to its end
+    /// once `let_go` has run, within the test's bound.
+    async fn answered_by_the_wait(
+        mut writing: JoinHandle<Result<HostedWritten, HostedTextError>>,
+        let_go: impl FnOnce(),
+    ) -> Option<String> {
+        let by = HOSTED_ISSUE_WAIT + Duration::from_millis(500);
+        let answered = tokio::time::timeout(by, &mut writing).await.ok().map(ended);
+        let_go();
+        if answered.is_none() {
+            let _ = tokio::time::timeout(BOUND, writing).await;
+        }
+        answered
+    }
+
+    /// A session with a stored history, its head dirty with a page's push
+    /// and an intent of that head standing in its slot, maybe published,
+    /// and a write that names nothing while another step holds the slot
+    /// past the write's deadline: the settlement the merge runs first waits
+    /// for the slot only to the deadline, so the call is busy by it with the
+    /// io lock free, nothing settled and no merge run, the answer the
+    /// settlement's wait's and not the write's own step's. Once the slot is
+    /// let go the path has no holder and the intent still stands, and the
+    /// flusher's pass settles it, the file holding the intent's bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_settlement_whose_slot_is_held_past_the_deadline_is_busy_by_it() {
+        let fx = Arc::new(fixture());
+        fx.put("slot.md", "one\n");
+        let mut page = Page::attach(&fx, "slot.md", None).await;
+        page.push(&fx, 0, 3, 4, "!").await;
+        page.frames();
+        let session = Arc::clone(page.handle.session());
+        session.test_leave_a_maybe_published_intent();
+        let slot = session.test_hold_slot().await;
+        let at_lock = session.test_on_next_merge_io_wait();
+        let (_, writing) = spawn_write(&fx, "slot.md", "one!\ntwo\n", None);
+        let waited = tokio::time::timeout(BOUND, at_lock)
+            .await
+            .is_ok_and(|at_lock| at_lock.is_ok());
+        let mut io_free = None;
+        let answered = answered_by_the_wait(writing, || {
+            io_free = Some(session.test_io_lock().try_lock().is_ok());
+            drop(slot);
+        })
+        .await;
+        let users = let_go(&fx, "slot.md").await;
+        let merges = session.test_merges_run();
+        let standing = session.test_maybe_published_intent();
+        crate::doc_sessions::flush_session(&session, &fx.workspace, &fx.state.self_writes).await;
+        assert_eq!(
+            (
+                waited,
+                answered,
+                io_free,
+                users,
+                merges,
+                standing,
+                session.test_maybe_published_intent(),
+                fx.text("slot.md"),
+            ),
+            (
+                true,
+                Some(busy()),
+                Some(true),
+                0,
+                0,
+                (true, true),
+                (false, false),
+                "one!\n".to_owned(),
+            ),
+            "a settlement whose slot another step holds past the write's deadline: (the write \
+             reached the io lock, its answer by the issue wait and half a second, the io lock \
+             free then, the path's holders and waiters once the slot is let go, the merges the \
+             write ran, (an intent maybe published in the slot, one outstanding in the state) \
+             then and once the flusher's pass ran, the file)"
+        );
+    }
+
+    /// A session with a stored history, its head dirty with a page's push
+    /// and an intent of that head standing in its slot, maybe published,
+    /// and a write that names nothing whose settlement of that intent began
+    /// and is held before it publishes the intent again, past the write's
+    /// deadline: the settlement runs in a task of its own, which holds the
+    /// io lock, and the call is busy by the deadline. Let go, the settlement
+    /// runs to its end: the file holds the intent's bytes, the intent is
+    /// settled, the write's text is not taken, and the io lock and the path
+    /// are let go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_settlement_held_past_the_deadline_runs_on_while_the_write_is_busy() {
+        let fx = Arc::new(fixture());
+        fx.put("held.md", "one\n");
+        let mut page = Page::attach(&fx, "held.md", None).await;
+        page.push(&fx, 0, 3, 4, "!").await;
+        page.frames();
+        let session = Arc::clone(page.handle.session());
+        session.test_leave_a_maybe_published_intent();
+        let (entered, at_publication) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        session.test_hold_next_write(RecordGate {
+            entered,
+            release: released,
+        });
+        let (_, writing) = spawn_write(&fx, "held.md", "one!\ntwo\n", None);
+        let held = tokio::time::timeout(BOUND, at_publication)
+            .await
+            .is_ok_and(|at_publication| at_publication.is_ok());
+        let mut io_held = None;
+        let answered = answered_by_the_wait(writing, || {
+            io_held = Some(session.test_io_lock().try_lock().is_err());
+            let _ = release.send(());
+        })
+        .await;
+        let users = let_go(&fx, "held.md").await;
+        let io_free = crate::doc_sessions::io_free(session.test_io_lock()).await;
+        assert_eq!(
+            (
+                held,
+                answered,
+                io_held,
+                users,
+                io_free,
+                session.test_maybe_published_intent(),
+                fx.text("held.md"),
+                session.http_read_view().content,
+            ),
+            (
+                true,
+                Some(busy()),
+                Some(true),
+                0,
+                true,
+                (false, false),
+                "one!\n".to_owned(),
+                "one!\n".to_owned(),
+            ),
+            "a settlement held before its publication past the write's deadline: (it reached \
+             its hold, the write's answer by the issue wait and half a second, the io lock held \
+             then, the path's holders and waiters once let go, the io lock free, (an intent \
+             maybe published in the slot, one outstanding in the state), the file, the \
+             session's text)"
+        );
+    }
+
+    /// A session with a stored history, its head dirty with a page's push
+    /// and an intent of that head standing in its slot, maybe published,
+    /// and a write that names nothing, with a hook on where the session's
+    /// next push or whole-text write lets go of the slot: the settlement the
+    /// merge runs first is neither, so the hook runs where the write's own
+    /// step lets go of it, the write's text the session's by then. The write
+    /// lands with one merge run, over the intent the settlement settled, and
+    /// the file holds its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_writes_release_hook_runs_at_its_own_step_not_at_its_settlement() {
+        let fx = Arc::new(fixture());
+        fx.put("hook.md", "one\n");
+        let mut page = Page::attach(&fx, "hook.md", None).await;
+        page.push(&fx, 0, 3, 4, "!").await;
+        page.frames();
+        let session = Arc::clone(page.handle.session());
+        session.test_leave_a_maybe_published_intent();
+        let (seen, at_release) = std::sync::mpsc::channel();
+        let weak = Arc::downgrade(&session);
+        session.test_on_next_push_release(move |_| {
+            let text = weak
+                .upgrade()
+                .map(|session| session.http_read_view().content);
+            let _ = seen.send(text);
+        });
+        let (_, writing) = spawn_write(&fx, "hook.md", "one!\ntwo\n", None);
+        let written = tokio::time::timeout(BOUND, writing)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|written| written.is_ok());
+        let released = tokio::task::block_in_place(|| at_release.recv_timeout(BOUND).ok());
+        let users = let_go(&fx, "hook.md").await;
+        assert_eq!(
+            (
+                written,
+                released,
+                session.test_merges_run(),
+                users,
+                session.test_maybe_published_intent(),
+                fx.text("hook.md"),
+                session.http_read_view().content,
+            ),
+            (
+                Some(true),
+                Some(Some("one!\ntwo\n".to_owned())),
+                1,
+                0,
+                (false, false),
+                "one!\ntwo\n".to_owned(),
+                "one!\ntwo\n".to_owned(),
+            ),
+            "a write over a standing intent with a hook on the slot's next release: (the write \
+             answered written, the session's text where the hook ran, the merges the write ran, \
+             the path's holders and waiters, (an intent maybe published in the slot, one \
+             outstanding in the state), the file, the session's text)"
+        );
+    }
+
+    /// A session with a stored history, its head dirty with a page's push,
+    /// and a write that names nothing whose merge's job is held before its
+    /// work past the write's deadline: the call is busy by the deadline, and
+    /// the job, let go past it, runs no merge, and lets the io lock and the
+    /// path go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_merge_job_let_go_past_the_deadline_runs_no_merge() {
+        use crate::doc_sessions::StoreGate;
+        let fx = Arc::new(fixture());
+        fx.put("merge.md", "one\n");
+        let mut page = Page::attach(&fx, "merge.md", None).await;
+        page.push(&fx, 0, 3, 4, "!").await;
+        page.frames();
+        let session = Arc::clone(page.handle.session());
+        let (entered, at_job) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (landed, job_ended) = std::sync::mpsc::channel();
+        session.test_hold_in_next_off_lock_job(StoreGate {
+            entered,
+            release: released,
+            landed,
+        });
+        let (_, writing) = spawn_write(&fx, "merge.md", "one!\ntwo\n", None);
+        let answered = tokio::time::timeout(BOUND, writing).await.ok().map(ended);
+        let parked = at_job.try_recv().is_ok();
+        let _ = release.send(());
+        let job_ended = tokio::task::block_in_place(|| job_ended.recv_timeout(BOUND).is_ok());
+        let users = let_go(&fx, "merge.md").await;
+        let io_free = crate::doc_sessions::io_free(session.test_io_lock()).await;
+        assert_eq!(
+            (
+                answered,
+                parked,
+                job_ended,
+                session.test_merges_run(),
+                users,
+                io_free,
+                session.http_read_view().content,
+            ),
+            (Some(busy()), true, true, 0, 0, true, "one!\n".to_owned()),
+            "a merge's job held before its work past the write's deadline: (the call's answer, \
+             the job reached its hold, the job ended once let go, the merges it ran, the path's \
+             holders and waiters, the io lock free, the session's text)"
+        );
     }
 
     /// A hosted call holds its workspace weak and binds its admissions to the

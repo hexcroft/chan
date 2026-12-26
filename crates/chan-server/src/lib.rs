@@ -984,6 +984,12 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // The tenant's path gate, before its workspace cell and its MCP bridge:
     // closed until the records a previous process left are loaded below.
     let gate = path_gate::PathGate::new();
+    // The workspace those records are loaded from, the one this start
+    // opened: a read of the cell finds none while another owner holds the
+    // cell for writing, and the load must not be skipped.
+    let startup_workspace = workspace_setup
+        .as_ref()
+        .map(|(workspace, ..)| Arc::clone(workspace));
     let (workspace_root, workspace_cell, mcp_socket_path, mcp_bridge, mcp_ready) =
         if let Some((workspace, workspace_root, bridge, indexer)) = workspace_setup {
             // Try to bring up the MCP socket bridge before building
@@ -1323,14 +1329,6 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         #[cfg(test)]
         test_fixture: Default::default(),
     });
-    // A standalone serve's close holds this tenant's editors through the
-    // cell, as a host's close holds them through the tenant's artifacts.
-    if let chan_library::UnserveScope::Standalone { editors, .. } = &state.unserve {
-        editors.install(Arc::new(CellHandle {
-            cell: state.workspace_cell.clone(),
-            state: Arc::downgrade(&state),
-        }));
-    }
     let mut task_handles = vec![
         terminal_pruner,
         terminal_drainer,
@@ -1338,18 +1336,31 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         terminal_roster_broadcaster,
         session_reaper,
     ];
-    if matches!(tenant, TenantKind::Workspace { .. }) {
-        // Every recovery record a previous process left becomes a session
-        // (or a draft) before the tenant serves a request, so no path whose
-        // text the file lacks reads as free.
-        if let Ok(workspace) = state.try_workspace() {
-            // A top-level operation of the path gate's checks.
-            path_gate::top_level(routes::load_editor_recoveries(&state, &workspace)).await;
-        }
+    #[cfg(test)]
+    mcp_bridge::readiness::recovery_start(&state.workspace_root, &state).await;
+    // Every recovery record a previous process left becomes a session (or a
+    // draft) before the tenant serves a request, so no path whose text the
+    // file lacks reads as free.
+    if let Some(workspace) = startup_workspace {
+        // A top-level operation of the path gate's checks.
+        path_gate::top_level(routes::load_editor_recoveries(&state, &workspace)).await;
     }
     // Ordinary admissions wait for the records above: the gate opens before
     // the flushers and reconcilers start and before the first request.
     state.gate.enable();
+    // A standalone serve's close holds this tenant's editors through the
+    // cell, as a host's close holds them through the tenant's artifacts.
+    // The handle goes in once the records above are loaded and the gate is
+    // open, so no close holds the cell or the editors while the load runs.
+    // A close before then holds nothing and stops the process: no request
+    // or tool was served yet, so a session holds only its record's text,
+    // which the shutdown's close keeps.
+    if let chan_library::UnserveScope::Standalone { editors, .. } = &state.unserve {
+        editors.install(Arc::new(CellHandle {
+            cell: state.workspace_cell.clone(),
+            state: Arc::downgrade(&state),
+        }));
+    }
     // The MCP bridge's sessions serve from here on, each of them through
     // the hosted text adapter: no request of any tool was read before the
     // records above were loaded.

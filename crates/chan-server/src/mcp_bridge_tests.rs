@@ -577,6 +577,101 @@ async fn tenant_bridge_waits_for_the_recovery_load() {
     .expect("the test body did not end within its bound");
 }
 
+/// A standalone tenant's start loads the recovery records a previous
+/// process left from the workspace it opened, whoever holds its cell: with
+/// the cell held for writing from just before its recovery load, a record
+/// still becomes a session before the bridge serves.
+/// A close cannot hold the tenant's editors through the cell until the
+/// records are loaded: no handle is installed at the start's hold or in the
+/// load, and one is once the tenant is built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenant_start_loads_recoveries_beside_a_held_cell_before_a_close_can_hold_editors() {
+    tokio::time::timeout(4 * BOUND, async {
+        let Opened {
+            config,
+            root,
+            library,
+            workspace,
+        } = opened(&[("a.md", "hello")]);
+        crate::doc_sessions::leave_dirty_record_in(&workspace, "a.md", json!([5, [0, "Y"]])).await;
+        let (at_start, start_release) = readiness::hold_recovery_start(root.path());
+        let (mut at_load, load_release) = readiness::hold_recovery_load(root.path());
+        let mut building = tokio::spawn(async move {
+            crate::build_app(
+                library,
+                workspace,
+                &serve_config(),
+                Default::default(),
+                chan_library::UnserveMode::Standalone,
+                None,
+            )
+            .await
+        });
+        let state = tokio::time::timeout(BOUND, at_start)
+            .await
+            .expect("the tenant's start did not reach its recovery load")
+            .expect("the hold was dropped unrun");
+        let chan_library::UnserveScope::Standalone { editors, .. } = &state.unserve else {
+            panic!("a standalone tenant's close scope");
+        };
+        let editors = Arc::clone(editors);
+        let held = Arc::clone(&state.workspace_cell).write_owned().await;
+        let none_at_start = editors.cell().is_none();
+        start_release.send(()).unwrap();
+        let mut built = None;
+        let loading = tokio::select! {
+            at = &mut at_load => at.ok(),
+            done = &mut building => {
+                built = Some(done);
+                None
+            }
+        };
+        let none_in_load = loading.as_ref().map(|_| editors.cell().is_none());
+        let mut served = None;
+        if let Some(endpoint) = loading {
+            let socket = endpoint.expect("the tenant advertised no bridge endpoint");
+            let mut client = Client::connect(&socket).await;
+            let id = client.id();
+            client.send(&initialize(id)).await;
+            load_release.send(()).unwrap();
+            let reply = client.reply().await;
+            assert_eq!(reply["result"]["serverInfo"]["name"], "chan", "{reply}");
+            served = Some(
+                state
+                    .doc_sessions
+                    .get("a.md")
+                    .map(|session| session.http_read_view().content),
+            );
+        }
+        let artifacts = match built {
+            Some(done) => done,
+            None => building.await,
+        }
+        .unwrap()
+        .unwrap();
+        let installed = editors.cell().is_some();
+        drop(held);
+        drop(state);
+        Tenant {
+            artifacts,
+            tasks_stopped: false,
+            root,
+            _config: config,
+        }
+        .end()
+        .await;
+        assert_eq!(
+            (none_at_start, none_in_load, served, installed),
+            (true, Some(true), Some(Some("helloY".to_owned())), true),
+            "a start beside a cell held for writing: (no editors' handle at the start's hold, \
+             none in the recovery load or the load not reached, the recovered session's text \
+             once the bridge first answered, a handle once the tenant is built)"
+        );
+    })
+    .await
+    .expect("the test body did not end within its bound");
+}
+
 /// The page a tenant's own bridge serves of a live document is its session's
 /// head, never the disk: text applied over the file and not written answers
 /// with its base at the head's version.
