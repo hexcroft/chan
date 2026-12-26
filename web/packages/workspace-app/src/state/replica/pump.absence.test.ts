@@ -263,6 +263,26 @@ describe("an absence check over a socket", () => {
       .toEqual({ said: CHECKING, probes: 0, sockets: 1, closed: true, text: "ab" });
   });
 
+  it("proves nothing from the refusal of the fresh attach heard while the page's own move takes the address away, its 404 before the move: the check waits for the move's end and asks again then", async () => {
+    const t = removedWhileTyping();
+    await probed(t, "absent");
+    t.host.leavingOwnMove = true;
+    refuse(t);
+    t.clock.advance(60_000);
+    const during = { said: said(t), probes: t.host.probes.length, sockets: t.net.sockets.length };
+    t.host.leavingOwnMove = false;
+    t.pump.absenceHint();
+    await probed(t, "absent");
+    refuse(t);
+
+    expect({ during, said: said(t), probes: t.host.probes.length, text: text(t) }).toEqual({
+      during: { said: CHECKING, probes: 1, sockets: 2 },
+      said: MISSING,
+      probes: 2,
+      text: "ab",
+    });
+  });
+
   it("marks a replica that names no epoch missing once it proves the file gone", async () => {
     const r = loadReplica({
       workspaceWindow: true, draft: false, editableText: true, content: "a",
@@ -328,6 +348,30 @@ describe("an absence check over the sync route", () => {
       said: MISSING,
       probes: 1,
       syncs: 1,
+    });
+  });
+
+  it("proves nothing from the refusal of the fresh attach heard while the page's own move takes the address away, its 404 before the move: the check waits for the move's end and asks again then", async () => {
+    const t = await removedOverSync();
+    await probed(t, "absent");
+    t.host.leavingOwnMove = true;
+    reply(t.net.sync, [hello(), errorFrame("attach-failed")]);
+    await settle();
+    t.clock.advance(60_000);
+    await settle();
+    const during = { said: said(t), probes: t.host.probes.length, syncs: t.net.syncs.length };
+    t.host.leavingOwnMove = false;
+    t.pump.absenceHint();
+    await probed(t, "absent");
+    reply(t.net.sync, [hello(), errorFrame("attach-failed")]);
+    await settle();
+
+    expect({ during, said: said(t), probes: t.host.probes.length, syncs: t.net.syncs.length, text: text(t) }).toEqual({
+      during: { said: CHECKING, probes: 1, syncs: 3 },
+      said: MISSING,
+      probes: 2,
+      syncs: 4,
+      text: "ab",
     });
   });
 

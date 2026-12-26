@@ -296,6 +296,8 @@ export interface ReplicaPump {
   moveHint(evidence: "provisional" | "none"): void;
   /// The page heard that this load's file may be gone (the watcher's removal, a read of it that found none, the end of the page's own move that left the tab where it was): the load checks, as for a `removed`. A follow, a check already running and a halted pump take no such word, except that a check waiting for the page's own move to end runs now.
   absenceHint(): void;
+  /// A move this page asked for captured this load as it was sent and takes its address away (`PumpHost.leaving`): nothing the load heard before it proves the file gone after it, since the move's own rename leaves no file at the path. A check under way ends its cycle there, its attempt, GET, deadline and retry included, and waits with the word of a move it held for that move's end (`absenceHint`). A follow, and a load with no check, go on as they were.
+  ownMoveOut(): void;
   /// The follow this load is in, or null.
   following(): FollowReading | null;
   /// Ends every attempt, exchange, probe and timer at once: nothing issued before it acts after it. Idempotent.
@@ -384,12 +386,13 @@ interface Probe {
   readonly timer: unknown;
 }
 
-/// What an absence check's proof is bound to besides its attempt: the address and the history the replica names. A change of any voids a 404 heard under the old ones.
+/// What an absence check's proof is bound to besides its attempt: the address, the history the replica names, and the moves of the page's own that captured the load (`ownMoveOut`). A change of any voids a 404 heard under the old ones.
 interface CheckBound {
   readonly path: string;
   readonly renames: number;
   readonly epoch: string | null;
   readonly version: number;
+  readonly captures: number;
 }
 
 /// One absence check: whether a word that the load's file may be gone is true. Each cycle asks the files route (a bound GET of the address), then the document route attach-only; only a refusal of the fresh request that follows a current 404, under the same attempt and binding, proves the file gone. Any other answer of the attach is read as a follow at the address reads it, with the evidence of a move the check holds.
@@ -474,7 +477,7 @@ function epochOf(r: Replica): string | null {
 }
 
 function sameBound(a: CheckBound, b: CheckBound): boolean {
-  return a.path === b.path && a.renames === b.renames && a.epoch === b.epoch && a.version === b.version;
+  return a.path === b.path && a.renames === b.renames && a.epoch === b.epoch && a.version === b.version && a.captures === b.captures;
 }
 
 function saveRun(): SaveRun {
@@ -589,6 +592,8 @@ class Pump implements ReplicaPump {
   #unverified = false;
   /// The absence check this load is in. While it runs every dial is attach-only at the address, and nothing is pushed or flushed.
   #check: Check | null = null;
+  /// How many moves of the page's own have captured this load (`ownMoveOut`): part of every check's bound.
+  #captures = 0;
 
   /// A Save not yet dispatched; later calls join it.
   #saveWaiting: SaveRun | null = null;
@@ -724,6 +729,16 @@ class Pump implements ReplicaPump {
       // The word comes over no transport: the check asks first over the one that leads, so the fresh attach a 404 entitles needs no switch of route.
       if (check === null) this.#beginCheck("none", this.#syncLed ? "http" : "ws");
       else if (check.stage === "deferred") this.#checkCycle();
+    });
+  }
+
+  ownMoveOut(): void {
+    this.#continue(null, () => {
+      this.#captures += 1;
+      if (this.#check === null) return;
+      // What the cycle heard may be the move's own: it ends, and the next one waits for the move's end (`#checkCycle`).
+      this.#invalidate();
+      this.#checkCycle();
     });
   }
 
@@ -1745,7 +1760,7 @@ class Pump implements ReplicaPump {
     this.#attachDelay = ATTACH_RETRY_MIN_MS;
   }
 
-  /// A `removed` on an attempt whose answer ended a check. In that answer's burst, on the fresh request a current 404 entitled, under the same bound and with no move of the page's own out, it is the refusal a later server sends there: the file is proved gone with that refusal's outcome. Nothing can come between: that attach sends nothing in its burst, and a live update moves the bound. Any other such word takes the check up again holding the word of a move it held, its GET after the attach backoff, which that answer did not reset: a session that keeps saying `removed` is asked in backoff, never at once.
+  /// A `removed` on an attempt whose answer ended a check. In that answer's burst, on the fresh request a current 404 entitled, under the same bound (no move of the page's own captured the load since the 404) and with no such move out, it is the refusal a later server sends there: the file is proved gone with that refusal's outcome. Nothing can come between: that attach sends nothing in its burst, and a live update moves the bound. Any other such word takes the check up again holding the word of a move it held, its GET after the attach backoff, which that answer did not reset: a session that keeps saying `removed` is asked in backoff, never at once.
   #removedAfterResume(conn: Conn, resumed: Resumed): void {
     const check = resumed.check;
     if (resumed.burst && conn.proves === true && check.proof !== null && sameBound(check.proof, this.#checkBound()) && !this.#host.leaving()) {
@@ -1808,9 +1823,9 @@ class Pump implements ReplicaPump {
     this.#checkRetry();
   }
 
-  /// The check's attach was refused. Only the fresh request a current 404 entitled, with the attempt and the binding unchanged since that 404, proves the file gone; a refusal before the GET, beside it or after any change of attempt starts the next cycle's GET.
+  /// The check's attach was refused. Only the fresh request a current 404 entitled, with the attempt and the binding unchanged since that 404 and no move of the page's own taking the address away, proves the file gone; a refusal before the GET, beside it, after any change of attempt or while such a move is out starts the next cycle, which waits for that move's end.
   #checkRefused(conn: Conn, check: Check): void {
-    const proved = conn.proves === true && check.proof !== null && sameBound(check.proof, this.#checkBound());
+    const proved = conn.proves === true && check.proof !== null && sameBound(check.proof, this.#checkBound()) && !this.#host.leaving();
     this.#invalidate();
     if (proved) this.#provenGone(check);
     else this.#checkCycle();
@@ -1860,7 +1875,7 @@ class Pump implements ReplicaPump {
   #checkBound(): CheckBound {
     const at = this.#host.address();
     const r = this.#host.replica();
-    return { path: at.path, renames: at.renames, epoch: epochOf(r), version: targetVersion(r) };
+    return { path: at.path, renames: at.renames, epoch: epochOf(r), version: targetVersion(r), captures: this.#captures };
   }
 
   /// A follow or a check begins: a Save whose exchange it cuts short answers what that exchange already read of a failure, else unknown, never what the cut decides; a Save still waiting to go answers `moving`, and is never sent after.

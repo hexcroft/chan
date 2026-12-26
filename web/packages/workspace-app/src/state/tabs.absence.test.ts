@@ -18,9 +18,9 @@ import { settleLocks } from "../__tests__/fakeLocks";
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
-import { errorFrame, hello, L1, resume } from "../__tests__/replicaPump";
+import { diskState, errorFrame, hello, L1, resume } from "../__tests__/replicaPump";
 import { installRecovery, storedCopyText } from "../__tests__/recoveryStorage";
-import { blank, docSockets, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { blank, DocSocket, docSockets, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -29,15 +29,20 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { ATTACH_RETRY_MIN_MS } from "./replica/pump";
 import { pumpFor, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
+import type { SourceEvidence } from "../api/moveEvidence";
 import {
+  answerOwnMove,
   clearRecentlyClosedTabsForTest,
+  endOwnMove,
   forceReloadFromDisk,
   forgetFileChecksForTests,
+  issueOwnMove,
   ownMoveIsOut,
   reloadTabFromDisk,
   saveMissingReplicaHere,
   scheduleMissingFileCheck,
   setTabContentByPerson,
+  type OwnMove,
 } from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
 
@@ -52,6 +57,8 @@ const B = "notes/b.md";
 
 /// The moves this page has out in a test, ended at its end.
 let out: string[][];
+/// The moves sent with their tabs captured (`sendMove`) and not yet ended, ended at the test's end.
+let sent: OwnMove[];
 /// Each GET the pumps' checks asked, by path, answered by hand.
 let gets: { path: string; answer(found: "present" | "absent" | "unknown"): void }[];
 let stop: () => void = () => {};
@@ -61,6 +68,7 @@ beforeEach(() => {
   localStorage.clear();
   workspace.info = { root: "/w", label: "w" } as never;
   out = [];
+  sent = [];
   gets = [];
   setNotifyHandler(() => {});
   installDocSockets();
@@ -71,6 +79,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   for (const sources of out) ownMoveIsOut(sources, false);
+  for (const move of sent) endOwnMove(move);
   forgetFileChecksForTests();
   stop();
   resetTabDocsForTests();
@@ -350,5 +359,185 @@ describe("a pumped tab its pump followed to a new path", () => {
     const freshAt = await refuseFresh();
 
     expect({ followed, asked, freshAt, said: said() }).toEqual({ followed: B, asked: [B], freshAt: B, said: MISSING });
+  });
+});
+
+/// A move this page asked for of `sources`, sent with the tabs at or under them captured; ended at the test's end unless `endMove` ends it first.
+function sendMove(sources: string[]): OwnMove {
+  const move = issueOwnMove(sources);
+  sent.push(move);
+  return move;
+}
+
+/// The answer of `move` says `evidence` of its source `from`, and the move ends.
+function endMove(move: OwnMove, from: string, evidence: SourceEvidence): void {
+  answerOwnMove(move, from, evidence);
+  sent = sent.filter((m) => m !== move);
+  endOwnMove(move);
+}
+
+/// The document route of a test's page: a socket, or the sync route alone where no socket opens. `answer` answers the newest attempt with `frames`, `at` names the path it went to, and `removed` has the server say over the route that the live tab's file is gone.
+interface Route {
+  answer(...frames: unknown[]): Promise<void>;
+  at(): string | null;
+  attempts(): number;
+  removed(): Promise<void>;
+}
+
+const socketRoute: Route = {
+  answer: async (...frames) => {
+    lastDocSocket().deliver(...frames);
+    await settle();
+  },
+  at: () => lastDocSocket().param("path"),
+  attempts: () => docSockets.length,
+  removed: async () => {
+    lastDocSocket().deliver({ type: "removed" });
+    await settle();
+  },
+};
+
+/// The sync route alone: every document socket fails to open, and each exchange waits for the test to answer it.
+function syncRoute(): Route {
+  const syncs: { path: unknown; answer(frames: unknown[]): void }[] = [];
+  setSocketFactory((url) => {
+    if (new URL(url).pathname.endsWith("/api/doc/ws")) throw new Error("no sockets here");
+    return new DocSocket(url) as unknown as WebSocket;
+  });
+  vi.spyOn(api, "docSync").mockImplementation((body) =>
+    new Promise((resolve) => syncs.push({ path: (body as { path?: unknown }).path, answer: (frames) => resolve({ status: 200, body: { frames } }) })),
+  );
+  const last = () => syncs[syncs.length - 1] ?? expect.fail("no exchange was sent");
+  const answer = async (...frames: unknown[]) => {
+    last().answer(frames);
+    await settle();
+  };
+  return {
+    answer,
+    at: () => last().path as string,
+    attempts: () => syncs.length,
+    // An exchange goes only with work to carry: an edit's, whose answer says the file is gone.
+    removed: async () => {
+      expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
+      await settle();
+      await answer(hello(), resume(1, L1), ...diskState(), { type: "removed" });
+    },
+  };
+}
+
+/// A tab at `A` live over "hello\\n" on `route`.
+async function pumpedOver(route: Route): Promise<void> {
+  if (route === socketRoute) {
+    await pumped();
+    return;
+  }
+  resetLayout([blank(TAB, A)]);
+  await load(TAB, "hello\n");
+  await settle();
+  await route.answer(hello(), resume(1, L1), ...diskState());
+}
+
+describe("a move of this page's own sent while the pump's check is under way", () => {
+  const variants: [string, () => Route, string, string][] = [
+    ["of the file, over a socket", () => socketRoute, A, B],
+    ["of the file, over the sync route", syncRoute, A, B],
+    ["of its folder, over a socket", () => socketRoute, "notes", "archive"],
+    ["of its folder, over the sync route", syncRoute, "notes", "archive"],
+  ];
+
+  test.each(variants)("%s, between the GET's 404 and the refusal of the fresh attach it entitled: the refusal proves nothing, the check waits, and the move's durable answer is followed to where the document went", async (_, makeRoute, source, dest) => {
+    const route = makeRoute();
+    await pumpedOver(route);
+    await route.removed();
+    await answerGet("absent");
+    const fresh = { at: route.at(), attempts: route.attempts() };
+    const move = sendMove([source]);
+    await settle();
+    await route.answer(hello(), errorFrame("attach-failed"));
+    const refused = { said: said(), gets: gets.length, attempts: route.attempts() };
+    const to = source === A ? dest : `${dest}/a.md`;
+    endMove(move, source, { kind: "durable", to: dest });
+    await settle();
+    const lookup = { at: route.at(), following: pumpFor(TAB)?.following()?.phase ?? null, said: said() };
+    await route.answer(hello(), moved(A, to, true));
+    const probe = route.at();
+    await route.answer(hello(), resume(1, L1), ...diskState());
+
+    expect({ fresh: fresh.at, refused, lookup, probe, path: readTab(TAB)!.path, said: said(), gets: gets.length }).toEqual({
+      fresh: A,
+      refused: { said: CHECKING, gets: 1, attempts: fresh.attempts },
+      lookup: { at: A, following: "old-path", said: { ...CHECKING, checking: false } },
+      probe: to,
+      path: to,
+      said: { checking: false, unchecked: false, missing: false, stop: null, pageMissing: null },
+      gets: 1,
+    });
+  });
+
+  test("between the GET's 404 and the answer of the fresh attach, ending before that answer with nothing moved: the answer proves nothing, and the check asks again at the move's end", async () => {
+    await pumped();
+    scheduleMissingFileCheck(TAB, A);
+    await settle();
+    await answerGet("absent");
+    const fresh = lastDocSocket();
+    const move = sendMove([A]);
+    endMove(move, A, { kind: "unmoved" });
+    await settle();
+    const ended = { gets: gets.map((g) => g.path), closed: fresh.closed, said: said() };
+    fresh.deliver(hello(), errorFrame("attach-failed"));
+    await settle();
+    const late = said();
+    await answerGet("absent");
+    const freshAt = await refuseFresh();
+
+    expect({ ended, late, freshAt, said: said() }).toEqual({
+      ended: { gets: [A, A], closed: true, said: CHECKING },
+      late: CHECKING,
+      freshAt: A,
+      said: MISSING,
+    });
+  });
+
+  test.each(["its GET", "the fresh attach its 404 entitled"])("while %s is out: nothing is asked or dialed while the move is out, a deadline or a retry included, and the check asks again once it ends", async (what) => {
+    await pumped();
+    scheduleMissingFileCheck(TAB, A);
+    await settle();
+    if (what !== "its GET") await answerGet("absent");
+    const attempts = docSockets.length;
+    const move = sendMove([A]);
+    await settle();
+    if (what === "its GET") await answerGet("absent");
+    await vi.advanceTimersByTimeAsync(60_000);
+    const during = { sockets: docSockets.length - attempts, gets: gets.length, closed: lastDocSocket().closed, said: said() };
+    endMove(move, A, { kind: "unmoved" });
+    await settle();
+
+    expect({ during, gets: gets.map((g) => g.path), said: said() }).toEqual({
+      during: { sockets: 0, gets: 1, closed: true, said: CHECKING },
+      gets: [A, A],
+      said: CHECKING,
+    });
+  });
+
+  test("in the burst behind a resume of the fresh attach, ending in it with nothing moved: a removed after it proves nothing, and the check asks again in the attach backoff", async () => {
+    await pumped();
+    scheduleMissingFileCheck(TAB, A);
+    await settle();
+    await answerGet("absent");
+    const fresh = lastDocSocket();
+    fresh.deliver(hello(), resume(1, L1));
+    await settle();
+    const move = sendMove([A]);
+    endMove(move, A, { kind: "unmoved" });
+    await settle();
+    fresh.deliver({ type: "removed" });
+    await settle();
+    const told = { said: said(), gets: gets.length };
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    const asked = gets.map((g) => g.path);
+    await answerGet("absent");
+    await refuseFresh();
+
+    expect({ told, asked, said: said() }).toEqual({ told: { said: CHECKING, gets: 1 }, asked: [A, A], said: MISSING });
   });
 });

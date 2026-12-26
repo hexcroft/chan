@@ -13578,11 +13578,13 @@ const loadsCutByOwnMove = new Map<string, { lifetime: string; loads: number }>()
 /// The moves sent through `ownMoveIsOut`, which names a move by its sources alone, oldest first.
 const movesBySources: OwnMove[] = [];
 
-/// The send of a move this page asked for of `sources`, called in the turn its request goes out: from here its sources are leaving (`leavesByOwnMove`), and each open tab at or under one of them is captured as it stands now. Only those tabs follow the move's answer (`answerOwnMove`) or are asked about at its end (`endOwnMove`).
+/// The send of a move this page asked for of `sources`, called in the turn its request goes out: from here its sources are leaving (`leavesByOwnMove`), and each open tab at or under one of them is captured as it stands now. Only those tabs follow the move's answer (`answerOwnMove`) or are asked about at its end (`endOwnMove`). The pump of each is told in this turn, so its absence check acts on nothing it heard before the send (`ReplicaPump.ownMoveOut`).
 export function issueOwnMove(sources: readonly string[]): OwnMove {
   countOwnMove(sources, true);
   const move: OwnMove = { sources: [...sources], entries: captureEntries(sources) };
   for (const e of move.entries) heldEntries.add(e);
+  // Told once every entry is held, so a check the word ends finds the move taking its address away.
+  for (const e of move.entries) pumpFor(e.tabId)?.ownMoveOut();
   return move;
 }
 
