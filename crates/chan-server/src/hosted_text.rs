@@ -3122,11 +3122,12 @@ mod tests {
         }));
 
         // Between the one look's open of the name and its stat, another file
-        // B of its own time is renamed over the name in the same folder, the
-        // written file A linked at another name first to be read after: the
-        // look's handle holds A, so only a stat read by name meets B. The
-        // link and the rename move A's change time before the look reads it
-        // through the handle, so the check of A against the body still holds.
+        // B of its own time is renamed over the name, its folder left in
+        // place, the written file A linked at another name first to be read
+        // after: the look's handle holds A, so only a stat read by name meets
+        // B. The link and the rename move A's change time before the look
+        // reads it through the handle, so the check of A against the body
+        // still holds.
         let (kept, late) = (fx.root.path().join("i.kept"), fx.root.path().join("i.late"));
         std::fs::write(&late, "late\n").unwrap();
         std::fs::File::options()
@@ -3529,11 +3530,14 @@ mod tests {
                 file_of(fx, "u.md").0,
                 mcp_records(fx),
                 registered(),
-                session.test_lineage_unsettled()
+                session.test_lineage_unsettled(),
+                fx.state.gate.test_users("u.md"),
+                temporaries(fx.root.path()),
             ),
-            (busy(), None, 0, true, true),
+            (busy(), None, 0, true, true, 0, Vec::<String>::new()),
             "an unsettled removal: (the answer, the file, the store's `$mcp` records, the \
-             session still registered, its lineage still unsettled)"
+             session still registered, its lineage still unsettled, the path's holders and \
+             waiters, the temporaries left)"
         );
     }
 

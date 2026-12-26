@@ -4911,8 +4911,9 @@ fn open_text_stage(
 /// write as frozen at once, whatever the freeze is by then, as the lookup of
 /// its session answers a freeze, and a classic write as a session's. One
 /// that cannot evict a removed session at the path yet, whose removal its
-/// repair has still to settle, ends a hosted write as busy and a classic
-/// write as that error
+/// repair has still to settle or which is no longer removed, is closed, is
+/// marked by a move or is no longer registered, each a state the path
+/// leaves, ends a hosted write as busy and a classic write as that error
 /// ([`DocRegistry::removal_unsettled`](crate::doc_sessions::DocRegistry::removal_unsettled)).
 /// An entry its look found at the name of a history proved gone, where the
 /// publication would create only, is for a hosted write the create-only

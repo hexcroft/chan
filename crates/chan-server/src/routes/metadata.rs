@@ -1758,6 +1758,8 @@ pub(super) fn workspace_search_aggression(
 /// pool, so an attach that holds a path while its own read waits for a
 /// thread of the pool always gets one.
 pub(crate) async fn load_editor_recoveries(state: &AppState, workspace: &Arc<Workspace>) {
+    #[cfg(test)]
+    crate::mcp_bridge::readiness::recovery_load(workspace.root()).await;
     load_editor_recoveries_with(state, workspace, GoneFiles::Draft).await;
 }
 

@@ -465,14 +465,18 @@ pub(crate) enum DiskAdmission {
     /// own look or by the destination's preparation, which leaves what
     /// [`Destination::Frozen`] says: nothing was published.
     Frozen,
-    /// A removed session at the path that the eviction cannot take yet: its
-    /// record slot owes the store a step that its repair settles once the
-    /// store answers (its lineage unsettled, a step in flight or unsettled,
-    /// a journal owed). Nothing was evicted, retired or published. A live
-    /// session at the name of a history proved gone that holds text its
-    /// file lacks ([`Destination::Occupied`]) is answered the same. A caller
-    /// that answers it as an error answers
-    /// [`DocRegistry::removal_unsettled`].
+    /// A removed session at the path that the eviction cannot take yet
+    /// ([`DocRegistry::evict_settled`] answering none): its record slot owes
+    /// the store a step that its repair settles once the store answers (its
+    /// lineage unsettled, a step in flight or unsettled, a journal owed), or
+    /// the session is no longer removed, is closed, is marked by a move or
+    /// is no longer registered: each a state the path leaves, so the write
+    /// may be sent again. Nothing was evicted, retired or published. The
+    /// preparation of the name of a history proved gone cannot answer
+    /// [`Destination::Occupied`] here: it runs only where the admission found
+    /// no live session at the path, under its `Op::Write` lease of the
+    /// path's key, which a session's insertion also needs. A caller that
+    /// answers it as an error answers [`DocRegistry::removal_unsettled`].
     Unsettled,
     /// An entry at the name of a history proved gone, where the publication
     /// would create only, found by the look of the destination's
@@ -13571,8 +13575,9 @@ impl DocRegistry {
     /// the registry's editors are frozen: at its own look, or as the
     /// destination's preparation finds them ([`Destination::Frozen`]).
     /// Unsettled where the eviction finds the removal not settled
-    /// ([`Self::evict_settled`]), or the preparation a live session at the
-    /// name that holds text its file lacks ([`Destination::Occupied`]). The
+    /// ([`Self::evict_settled`]); the preparation's
+    /// [`Destination::Occupied`] is answered the same, though under `hold`
+    /// it cannot arise ([`DiskAdmission::Unsettled`]). The
     /// name taken, with the time of a regular file there, where the
     /// preparation's look finds an entry at the name
     /// ([`Self::look_at_destination`]). None of those publishes anything.

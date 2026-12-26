@@ -984,7 +984,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // The tenant's path gate, before its workspace cell and its MCP bridge:
     // closed until the records a previous process left are loaded below.
     let gate = path_gate::PathGate::new();
-    let (workspace_root, workspace_cell, mcp_socket_path, mcp_bridge) =
+    let (workspace_root, workspace_cell, mcp_socket_path, mcp_bridge, mcp_ready) =
         if let Some((workspace, workspace_root, bridge, indexer)) = workspace_setup {
             // Try to bring up the MCP socket bridge before building
             // AppState, so the resolved socket path (or `None` on failure)
@@ -1037,21 +1037,30 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                 }
             }
             let bridge_workspace_cell = state_for_bridge.clone();
+            // The bridge's sessions wait for the hosted text adapter, sent
+            // below once the recovery records are loaded and the gate is
+            // open; the sender drops when this function returns, and a
+            // session that connects later reads the adapter it holds.
+            let (mcp_ready, ready) = watch::channel(None);
             // A tool waits for a cell a reset or an import holds, in async
             // code, before its body takes a thread of the blocking pool.
-            let bridge = mcp_bridge::start(socket_path.clone(), move || {
-                let cell = Arc::clone(&bridge_workspace_cell);
-                async move {
-                    let cell = cell.read().await;
-                    let Some(cell) = cell.as_ref() else {
-                        tracing::warn!(
-                            "mcp bridge cannot snapshot workspace: workspace_cell missing"
-                        );
-                        return None;
-                    };
-                    Some(cell.workspace.clone())
-                }
-            });
+            let bridge = mcp_bridge::start(
+                socket_path.clone(),
+                move || {
+                    let cell = Arc::clone(&bridge_workspace_cell);
+                    async move {
+                        let cell = cell.read().await;
+                        let Some(cell) = cell.as_ref() else {
+                            tracing::warn!(
+                                "mcp bridge cannot snapshot workspace: workspace_cell missing"
+                            );
+                            return None;
+                        };
+                        Some(cell.workspace.clone())
+                    }
+                },
+                ready,
+            );
             let (mcp_socket_path, mcp_bridge) = match bridge {
                 Ok(handle) => {
                     if handle.socket_path().to_str().is_none() {
@@ -1069,11 +1078,14 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                     (None, None)
                 }
             };
+            #[cfg(test)]
+            mcp_bridge::readiness::note_endpoint(&workspace_root, mcp_socket_path.as_deref());
             (
                 workspace_root,
                 state_for_bridge,
                 mcp_socket_path,
                 mcp_bridge,
+                Some(mcp_ready),
             )
         } else {
             // Standalone terminals start in the tenant root (the mount's cwd,
@@ -1087,6 +1099,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                     TenantKind::Workspace { .. } => None,
                 }),
                 Arc::new(tokio::sync::RwLock::new(None)),
+                None,
                 None,
                 None,
             )
@@ -1337,6 +1350,14 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // Ordinary admissions wait for the records above: the gate opens before
     // the flushers and reconcilers start and before the first request.
     state.gate.enable();
+    // The MCP bridge's sessions serve from here on, each of them through
+    // the hosted text adapter: no request of any tool was read before the
+    // records above were loaded.
+    if let Some(ready) = &mcp_ready {
+        let text: Arc<dyn chan_llm::mcp::HostedText> =
+            Arc::new(hosted_text::HostedAdapter::new(Arc::downgrade(&state)));
+        ready.send_replace(Some(text));
+    }
     if matches!(tenant, TenantKind::Workspace { .. }) {
         let _ = control_state.set(Arc::downgrade(&state));
         // The shutdown's first step, shared by both flushers: the records
