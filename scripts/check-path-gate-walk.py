@@ -2674,8 +2674,7 @@ class InventoryMethod:
 def is_workspace_self_type(trees: list, name: str = "Workspace") -> bool:
     """`Workspace`, a path ending in it, or either with generic arguments or
     in parentheses."""
-    while len(trees) == 1 and _is_group(trees[0], "("):
-        trees = trees[0].children
+    trees = _unparenthesized(trees)
     if not trees:
         return False
     end = len(trees)
@@ -3480,11 +3479,58 @@ def _anchored(segments: tuple, module: str) -> tuple[Optional[tuple], tuple]:
     return base, segments[index:]
 
 
+def _unparenthesized(trees: list) -> list:
+    """`trees` with each pair of parentheses around all of it taken off
+    while they hold one type: `((T))` is `T`. A tuple `(A, B)`, a one-tuple
+    `(A,)` and the unit type `()` keep theirs, as they are types of their
+    own."""
+    while (
+        len(trees) == 1
+        and _is_group(trees[0], "(")
+        and trees[0].children
+        and len(split_top(trees[0].children, ",", angle=True)) == 1
+    ):
+        trees = trees[0].children
+    return trees
+
+
+def _bare_type(trees: list) -> tuple[bool, list]:
+    """Whether a type is a reference, and the type under its references and
+    the parentheses around them: `&(T)`, `(&T)` and `&(&T)` reach `T`."""
+    reference = False
+    while True:
+        stripped, trees = _strip_reference(_unparenthesized(trees))
+        if not stripped:
+            return reference, trees
+        reference = True
+
+
+# Keywords that start a type that is no path: a trait object, an `impl`
+# type, and a fn pointer with its qualifiers and lifetime binder.
+_NON_PATH_TYPE_WORDS = frozenset({"dyn", "impl", "fn", "unsafe", "extern", "for"})
+
+
+def _non_path_type(trees: list) -> bool:
+    """Whether a type, its references and parentheses taken off, starts as
+    a type that is no path: a slice or array, a tuple or the unit type, a
+    raw pointer, the never type, a trait object, an `impl` type or a fn
+    pointer."""
+    head = trees[0]
+    return (
+        _is_group(head, "[")
+        or _is_group(head, "(")
+        or _is_punct(head, "*")
+        or _is_punct(head, "!")
+        or (isinstance(head, Token) and head.kind == IDENT and head.text in _NON_PATH_TYPE_WORDS)
+    )
+
+
 def _alias_target(trees: list) -> Optional[tuple]:
     """The path a type alias names with its generic arguments dropped
     (`tempfile::NamedTempFile<F>` names `tempfile::NamedTempFile`), a
-    leading `::` kept and `$crate` read as `crate`; None when the type is
-    not a path."""
+    leading `::` kept, `$crate` read as `crate` and parentheses around the
+    whole type taken off; None when the type is not a path."""
+    trees = _unparenthesized(trees)
     segments: list[str] = []
     index = 0
     count = len(trees)
@@ -3676,7 +3722,7 @@ def _qualified_self(inner: list) -> QualifiedSelf:
             break
     self_trees = inner if split is None else inner[:split]
     trait_trees = [] if split is None else inner[split + 1 :]
-    _reference, bare = _strip_reference(self_trees)
+    _reference, bare = _bare_type(self_trees)
 
     def unread(reason: str) -> QualifiedSelf:
         return QualifiedSelf("unread", (_QUALIFIED,), (inner,), "<..>", reason)
@@ -3693,6 +3739,8 @@ def _qualified_self(inner: list) -> QualifiedSelf:
     self_text = _path_display(self_path) if self_path is not None else ".."
     if split is None:
         if self_path is None:
+            if not _non_path_type(bare):
+                return unread("a self type that is neither a path nor another type form it knows")
             return QualifiedSelf("other", (_QUALIFIED,), (inner,), "<..>")
         return QualifiedSelf("inherent", self_path, tuple(self_runs), f"<{self_text}>")
     trait_path, end, trait_runs = _read_type_path(trait_trees, 0)
@@ -4092,6 +4140,10 @@ class NameScan:
         self.items = 0
         self.paths = 0
         self.fn: Optional[FnContext] = None
+        # The local names in scope where the scan is, and whether it reads
+        # bindings there: not inside a macro's input (see _macro_input).
+        self.locals: frozenset = frozenset()
+        self.binding = True
         # The configurations of the item being read, as a resolver mask.
         self.configs = resolver.all
         # Write findings of the occurrence being checked, held for the
@@ -4152,7 +4204,7 @@ class NameScan:
                     item.name, owner, module, (), item.params, item.generics, item.where, item.line, item.col, item.body
                 )
                 try:
-                    self.scan_trees(item.tokens, module, (), items=False)
+                    self.scan_trees(item.tokens, module, (), items=False, bound=self._params_bound(self.fn))
                 finally:
                     self.fn = outer
             else:
@@ -4200,9 +4252,15 @@ class NameScan:
         self.pins.add_fn(ctx)
         return ctx
 
-    def _nested_fn(self, trees: list, index: int, module: str, blocks: tuple) -> Optional[tuple[int, FnContext]]:
-        """A fn item inside a body or macro at `index` (its `fn`): the index
-        of its body group and its context."""
+    def _params_bound(self, ctx: FnContext) -> frozenset:
+        """The locals a fn's parameters bind for its whole body, none in a
+        macro's input."""
+        return ctx.param_names if self.binding else frozenset()
+
+    def _nested_fn(self, trees: list, index: int, module: str, blocks: tuple) -> Optional[tuple[int, int, FnContext]]:
+        """A fn item inside a body or macro at `index` (its `fn`): the
+        indices of its parameter group and its body group, and its
+        context."""
         count = len(trees)
         name = _name_of(trees[index + 1])
         position = index + 2
@@ -4235,7 +4293,7 @@ class NameScan:
             return None
         token = trees[index + 1]
         ctx = self._fn_context(name, (), module, blocks, params, generics, where, token.line, token.col, trees[body])
-        return body, ctx
+        return position, body, ctx
 
     # Names.
 
@@ -4267,6 +4325,21 @@ class NameScan:
             except CfgError as error:
                 self.report("cfg", error.line, error.col, f"{error.message} in `{reference.text}!`{via}")
 
+    def _local_runs(self, trees: list, items: bool, declarations: list, branches: bool) -> tuple[list, frozenset]:
+        """Where the locals in scope change along `trees` (see _scope_runs)
+        and the `match` bodies among them. None outside a fn, whose values
+        are never a local's. A block's items hide the locals of their names
+        from around it (see _block_items), in a macro's input too, where no
+        binding is read."""
+        if self.pins is None or self.fn is None:
+            return [], frozenset()
+        enclosing = self.locals
+        if items:
+            hidden = _block_items(trees, declarations)
+            enclosing = frozenset() if hidden is None else enclosing - hidden
+        spans, bodies = _local_spans(trees, branches) if self.binding else ([], frozenset())
+        return _scope_runs(spans, enclosing, self.locals), bodies
+
     def scan_trees(
         self,
         trees: list,
@@ -4275,6 +4348,8 @@ class NameScan:
         items: bool = True,
         storage: Optional[str] = None,
         callee: Optional[Group] = None,
+        branches: bool = False,
+        bound: Optional[frozenset] = None,
     ) -> None:
         """Every path, member access and block-level item among `trees`,
         recursing into groups. Each group holding a `use`, `type`,
@@ -4288,8 +4363,16 @@ class NameScan:
         gate type in the scope it is written in, as are the storage contexts
         this level opens. `callee` is the arguments of a call whose callee is
         the parenthesized group `trees` fill (`(path)(..)`), so a path that
-        is the whole group is called like a plain one."""
+        is the whole group is called like a plain one. The local names in
+        scope are followed as the source reads (see _local_spans):
+        `branches` is true for a `match` body's trees, and `bound`, when
+        given, is every local the trees see instead of those in scope around
+        them (a fn's parameters). The names `trees` bind end with them."""
         trees = _split_shifts(trees)
+        entry = self.locals
+        if bound is not None:
+            self.locals = bound
+        enclosing = self.locals
         declarations = _block_declarations(trees) if items else []
         skip: dict[int, int] = {}
         if declarations:
@@ -4311,6 +4394,8 @@ class NameScan:
                         self.resolver.declare(scope, self.rel, module, blocks, declaration.item, configs)
                 held.append(configs)
             outer_configs = self.configs
+            # A block-level item sees none of the body's locals.
+            self.locals = frozenset()
             for declaration, configs in zip(declarations, held):
                 if not configs:
                     continue
@@ -4325,9 +4410,15 @@ class NameScan:
                 else:
                     self.scan_trees(trees[declaration.start : declaration.end], module, blocks, False, storage)
             self.configs = outer_configs
+            self.locals = enclosing
         bodies = _item_bodies(trees)
         groups, spans = _storage_contexts(trees)
         nested: dict[int, FnContext] = {}
+        # The parameter group and body of each nested fn, and the locals they
+        # see: its parameters alone.
+        signatures: dict[int, frozenset] = {}
+        runs, match_bodies = self._local_runs(trees, items, declarations, branches)
+        run = 0
         count = len(trees)
         index = 0
         while index < count:
@@ -4335,6 +4426,9 @@ class NameScan:
             if end is not None:
                 index = end
                 continue
+            while run < len(runs) and runs[run][0] <= index:
+                self.locals = runs[run][1]
+                run += 1
             tree = trees[index]
             context = storage or _context_at(spans, index)
             if isinstance(tree, Group):
@@ -4348,15 +4442,18 @@ class NameScan:
                     elif callee is not None and count == 1:
                         # `((path))(..)`: the outer group holds only this one.
                         called = callee
+                outer, binding = self.fn, self.binding
                 if inner is not None:
-                    outer = self.fn
                     self.fn = inner
-                    try:
-                        self.scan_trees(tree.children, module, blocks, index not in bodies, context, called)
-                    finally:
-                        self.fn = outer
-                else:
-                    self.scan_trees(tree.children, module, blocks, index not in bodies, context, called)
+                if _macro_input(trees, index):
+                    self.binding = False
+                try:
+                    self.scan_trees(
+                        tree.children, module, blocks, index not in bodies, context, called,
+                        index in match_bodies, signatures.get(index),
+                    )
+                finally:
+                    self.fn, self.binding = outer, binding
                 index += 1
             elif tree.kind in (IDENT, RAW_IDENT) or (tree.kind == PUNCT and tree.text in ("::", "$")):
                 if (
@@ -4368,7 +4465,9 @@ class NameScan:
                 ):
                     found = self._nested_fn(trees, index, module, blocks)
                     if found is not None:
-                        nested[found[0]] = found[1]
+                        params, body, ctx = found
+                        nested[body] = ctx
+                        signatures[params] = signatures[body] = self._params_bound(ctx)
                 start = index
                 index = self._path_at(trees, index, module, blocks, context, spans, callee=callee)
                 if index + 1 < count and _is_punct(trees[index], "!") and isinstance(trees[index + 1], Group):
@@ -4377,6 +4476,7 @@ class NameScan:
                 index = self._qualified_at(trees, index, module, blocks, context, spans, callee)
             else:
                 index += 1
+        self.locals = entry
 
     def _path_at(
         self,
@@ -4560,8 +4660,13 @@ class NameScan:
                 f"`{form.text}::{_segment_name(member)}`: the checker cannot read {form.reason}, so it cannot tell "
                 f"whose `{_segment_name(member)}` this is",
             )
+        held = storage
+        if form.kind == "inherent" and form.written:
+            # The self type's generic arguments are elements of the
+            # collection it names, as a turbofish's are.
+            held = storage or self._collection(form.owner, module, blocks)
         for written in form.written:
-            self.scan_trees(list(written), module, blocks, False, storage)
+            self.scan_trees(list(written), module, blocks, False, held)
         return self._path_at(trees, end, module, blocks, storage, spans, (index, form), callee)
 
     def _destination(
@@ -4583,7 +4688,7 @@ class NameScan:
                             token.col,
                             f"`{ident_name(token)}` holds the `{reference.text}` builder of line {reference.line} "
                             f"and leaves its option and `.{terminal}(..)` chains here (an argument, a return, "
-                            "a capture or a bound result), so its destination cannot be pinned",
+                            "a capture, a bound result or a macro's arguments), so its destination cannot be pinned",
                         )
                     return destination, None
         if args is None:
@@ -4723,8 +4828,11 @@ class NameScan:
 
     def _alias_paths(self, alias: AliasType, configs: int) -> Iterator[tuple[tuple, list]]:
         """Each path written in an alias's type with its meanings where the
-        alias is written, under the configurations both hold in."""
-        held = alias.configs & configs or alias.configs
+        alias is written, under the configurations both hold in; none for
+        an alias present in none of the configurations of its use."""
+        held = alias.configs & configs
+        if not held:
+            return
         for segments in _type_paths(list(alias.ty)):
             yield segments, self.resolver.resolve(segments, alias.module, alias.blocks, held)
 
@@ -4869,6 +4977,9 @@ TWO_OPERAND_WRITES = frozenset(
     ("chan_workspace", "fs_ops", "persist_tempfile"),
     # A persist called by path takes its temporary first.
     *(("tempfile", owner, name) for owner in ("NamedTempFile", "TempPath") for name in ("persist", "persist_noclobber")),
+    # A tempfile builder called by path takes itself first and the
+    # directory it creates in second.
+    *(("tempfile", "Builder", name) for name in ("tempfile_in", "tempdir_in", "make_in")),
 })
 # Methods whose output is their first argument rather than the receiver: a
 # persist moves its receiver, a temporary, into place, and a tempfile
@@ -5113,26 +5224,371 @@ def _opens_closure(previous: object) -> bool:
     )
 
 
-def _closure_and_loop_names(trees: list, out: set) -> None:
-    """Add the names closures' parameters and `for` patterns bind among
-    `trees`, at any depth."""
+# Keywords that open an item inside a body. An item sees none of the body's
+# locals: rustc rejects a use of one from inside it.
+_BODY_ITEMS = frozenset({"impl", "trait", "struct", "enum", "union", "const", "static"})
+# Words that may stand between a statement's start and its item keyword.
+_ITEM_MODIFIERS = frozenset({"pub", "unsafe", "auto", "default", "safe", "async", "extern", "const"})
+# Keywords an expression may end with, as it may with a name or a literal.
+_OPERAND_KEYWORDS = frozenset({"self", "Self", "super", "crate", "true", "false", "await"})
+# The punctuation and keywords a pattern may hold at its top level.
+_PATTERN_PUNCT = frozenset({"|", "::", "..", "..=", "...", "@", "&", "&&", "-"})
+_PATTERN_KEYWORDS = frozenset({"mut", "ref", "box", "true", "false", "crate", "self", "Self", "super"})
+
+
+def _statement_start(trees: list, index: int) -> bool:
+    """Whether the keyword at `index` starts a statement or a block item:
+    past its outer attributes, doc comments, visibility and modifiers,
+    nothing, a `;` or a block comes before it."""
+    position = index
+    while position > 0:
+        previous = trees[position - 1]
+        if isinstance(previous, Token) and previous.kind in (DOC_OUTER, DOC_INNER):
+            position -= 1
+        elif _is_group(previous, "[") and position >= 2 and _is_punct(trees[position - 2], "#"):
+            position -= 2
+        elif (
+            _is_group(previous, "[") and position >= 3
+            and _is_punct(trees[position - 2], "!") and _is_punct(trees[position - 3], "#")
+        ):
+            position -= 3
+        elif _is_group(previous, "(") and position >= 2 and _is_kw(trees[position - 2], "pub"):
+            position -= 2
+        elif isinstance(previous, Token) and previous.kind == IDENT and previous.text in _ITEM_MODIFIERS:
+            position -= 1
+        elif (
+            isinstance(previous, Token) and previous.kind in (STR, RAW_STR)
+            and position >= 2 and _is_kw(trees[position - 2], "extern")
+        ):
+            position -= 2
+        else:
+            break
+    return position == 0 or _is_punct(trees[position - 1], ";") or _is_group(trees[position - 1], "{")
+
+
+def _ends_operand(tree: object) -> bool:
+    """Whether an expression may end with `tree`, so that a block after it
+    is not an operand but the block the expression is the head of (`if x {`,
+    `match x? {`, `for i in 0.. {`)."""
+    if isinstance(tree, Group):
+        return True
+    if not isinstance(tree, Token):
+        return False
+    if tree.kind == PUNCT:
+        return tree.text in ("?", ">", ">>", "..")
+    if tree.kind == IDENT:
+        return tree.text not in KEYWORDS or tree.text in _OPERAND_KEYWORDS
+    return tree.kind == RAW_IDENT or tree.kind in LITERAL_KINDS
+
+
+def _block_after(trees: list, start: int) -> Optional[int]:
+    """The index of the block that ends the expression starting at `start`,
+    the head of an `if let`, `while let`, `for` or `match`, where no struct
+    literal may stand: the first block after an operand that no `if`,
+    `while`, `match` or `for` inside the expression, nor a closure with a
+    return type, still waits for. A block after a keyword, an operator, a
+    closure's `|` or a macro's `!` is an operand. None when a `;` or `=>`
+    comes first: the checker cannot tell where the expression ends."""
     count = len(trees)
+    waiting = 0
+    index = start
+    while index < count:
+        tree = trees[index]
+        previous = trees[index - 1] if index > start else None
+        if _is_group(tree, "{"):
+            if not _is_punct(previous, "!") and _ends_operand(previous):
+                if not waiting:
+                    return index
+                waiting -= 1
+        elif isinstance(tree, Token) and tree.kind == PUNCT:
+            if tree.text in (";", "=>"):
+                return None
+            if tree.text in ("|", "||") and _opens_closure(trees[index - 1] if index else None):
+                if tree.text == "|":
+                    index += 1
+                    while index < count and not _is_punct(trees[index], "|"):
+                        index += 1
+                if index + 1 < count and _is_punct(trees[index + 1], "->"):
+                    waiting += 1
+        elif _is_kw(tree, "if") or _is_kw(tree, "while") or _is_kw(tree, "match"):
+            waiting += 1
+        elif _is_kw(tree, "for") and not (index + 1 < count and _is_punct(trees[index + 1], "<")):
+            waiting += 1
+        index += 1
+    return None
+
+
+def _closure_spans(trees: list, index: int, heads: list, spans: list) -> None:
+    """Add the spans of the closure whose parameter list opens at `index`:
+    its parameters' names over the list and over its body, which is the
+    block after the list (after a return type, the block that type
+    requires) or an expression up to the next `,`, `;`, `=>` or `else` (a
+    `let .. else` initializer's end) of its level, or up to the block of an
+    `if let`, `while let`, `for` or `match` whose head it is in (`heads`
+    holds each head's start and block)."""
+    count = len(trees)
+    close = index + 1
+    while close < count and not _is_punct(trees[close], "|"):
+        close += 1
+    if close >= count:
+        return
+    names: set[str] = set()
+    for part in split_top(trees[index + 1 : close], ",", angle=True):
+        colon = next((position for position, piece in enumerate(part) if _is_punct(piece, ":")), len(part))
+        names |= pattern_names(part[:colon])
+    if not names:
+        return
+    bound = frozenset(names)
+    spans.append((index + 1, close, bound, False))
+    body = close + 1
+    if body < count and _is_punct(trees[body], "->"):
+        while body < count and not _is_group(trees[body], "{"):
+            if _is_punct(trees[body], ";"):
+                return
+            body += 1
+    if body < count and _is_group(trees[body], "{"):
+        spans.append((body, body + 1, bound, False))
+        return
+    stop = min((block for head, block in heads if head <= index < block), default=count)
+    end = next(
+        (
+            position
+            for position in range(body, stop)
+            if _is_kw(trees[position], "else") or any(_is_punct(trees[position], text) for text in (",", ";", "=>"))
+        ),
+        stop,
+    )
+    spans.append((body, end, bound, False))
+
+
+def _pattern_like(trees: list) -> bool:
+    """Whether `trees` can be a pattern: names, literals, groups and the
+    punctuation a pattern holds, and nothing only an expression holds."""
+    if not trees:
+        return False
+    for tree in trees:
+        if isinstance(tree, Group):
+            continue
+        if tree.kind == PUNCT:
+            if tree.text not in _PATTERN_PUNCT:
+                return False
+        elif tree.kind == IDENT:
+            if tree.text in KEYWORDS and tree.text not in _PATTERN_KEYWORDS:
+                return False
+        elif tree.kind != RAW_IDENT and tree.kind not in LITERAL_KINDS:
+            return False
+    return True
+
+
+def _match_branch_spans(children: list) -> list[tuple[int, int, frozenset]]:
+    """The branches of the `match` body `children` that bind their pattern's
+    names, each as the span from its pattern to the end of its expression
+    (its guard in between) and those names. A branch ends at the last `,`
+    before the next branch's `=>`, or after its block when no `,` comes
+    first, and the next pattern starts there. A branch those bounds leave
+    unsure binds nothing: one whose end is not found, or whose own pattern
+    or the next one is not pattern-like, as when the last `,` is inside the
+    next guard's turbofish."""
+    count = len(children)
+    arrows = [index for index, tree in enumerate(children) if _is_punct(tree, "=>")]
+    starts: list[Optional[int]] = [0]
+    ends: list[Optional[int]] = []
+    for previous, arrow in zip(arrows, arrows[1:]):
+        commas = [position for position in range(previous + 1, arrow) if _is_punct(children[position], ",")]
+        if commas:
+            end, start = commas[-1], commas[-1] + 1
+        elif previous + 1 < arrow and _is_group(children[previous + 1], "{"):
+            end = start = previous + 2
+        else:
+            end = start = None
+        ends.append(end)
+        starts.append(start)
+    ends.append(count)
+    patterns: list[Optional[list]] = []
+    for start, arrow in zip(starts, arrows):
+        pattern = None
+        if start is not None:
+            head = start
+            while head + 1 < arrow and _is_punct(children[head], "#") and _is_group(children[head + 1], "["):
+                head += 2
+            guard = next((position for position in range(head, arrow) if _is_kw(children[position], "if")), arrow)
+            if _pattern_like(children[head:guard]):
+                pattern = children[head:guard]
+        patterns.append(pattern)
+    spans = []
+    for number, (start, end, pattern) in enumerate(zip(starts, ends, patterns)):
+        if pattern is None or end is None or (number + 1 < len(patterns) and patterns[number + 1] is None):
+            continue
+        names = frozenset(pattern_names(pattern))
+        if names:
+            spans.append((start, end, names))
+    return spans
+
+
+def _local_spans(trees: list, branches: bool) -> tuple[list, frozenset]:
+    """The local bindings of `trees`, one level of a body, as spans `(start,
+    end, names, opaque)`: the indices from `start` to before `end` see
+    `names`, and an opaque span (an item) sees no local bound outside it.
+    Also the indices of the `match` bodies among `trees`, whose branches
+    bind their patterns' names (`branches` is true for the trees of one). Each
+    binding site is inside its own span, so a pattern's name is never read
+    as a use. A `let` statement's names are in scope from after its `;` to
+    the end of the level, its initializer and `else` block reading the
+    names around it; an `if let`'s, a `while let`'s and a `for`'s are in
+    scope in its block alone, a closure's parameters in its body alone and
+    a branch's in its guard and expression alone. A form the checker cannot
+    place binds nothing."""
+    spans: list = []
+    bodies: set[int] = set()
+    heads: list[tuple[int, int]] = []
+    count = len(trees)
+    if branches:
+        spans.extend((start, end, names, False) for start, end, names in _match_branch_spans(trees))
     for index, tree in enumerate(trees):
         if isinstance(tree, Group):
-            _closure_and_loop_names(tree.children, out)
+            if tree.delim == "{" and index and _is_kw(trees[index - 1], "const"):
+                spans.append((index, index + 1, frozenset(), True))
             continue
-        end = index + 1
-        if _is_kw(tree, "for") and not _is_punct(trees[end] if end < count else None, "<"):
-            while end < count and not _is_kw(trees[end], "in"):
-                end += 1
-            if end < count:
-                out |= pattern_names(trees[index + 1 : end])
-        elif _is_punct(tree, "|") and _opens_closure(trees[index - 1] if index else None):
-            while end < count and not _is_punct(trees[end], "|"):
-                end += 1
-            for part in split_top(trees[index + 1 : end], ","):
-                colon = next((position for position, piece in enumerate(part) if _is_punct(piece, ":")), len(part))
-                out |= pattern_names(part[:colon])
+        previous = trees[index - 1] if index else None
+        following = trees[index + 1] if index + 1 < count else None
+        if tree.kind == PUNCT:
+            if tree.text == "|" and _opens_closure(previous):
+                _closure_spans(trees, index, heads, spans)
+            continue
+        if tree.kind != IDENT:
+            continue
+        word = tree.text
+        if word == "let" and (_is_kw(previous, "if") or _is_kw(previous, "while")):
+            equals = next(
+                (position for position in range(index + 1, count) if _is_punct(trees[position], "=") or _is_punct(trees[position], ";")),
+                count,
+            )
+            body = _block_after(trees, equals + 1) if equals < count and _is_punct(trees[equals], "=") else None
+            if body is not None:
+                names = frozenset(pattern_names(trees[index + 1 : equals]))
+                spans += [(index + 1, equals, names, False), (body, body + 1, names, False)]
+                heads.append((equals + 1, body))
+        elif word == "let" and _statement_start(trees, index):
+            end = next((position for position in range(index + 1, count) if _is_punct(trees[position], ";")), None)
+            if end is not None:
+                pattern_end = next(
+                    (position for position in range(index + 1, end) if any(_is_punct(trees[position], text) for text in (":", "="))),
+                    end,
+                )
+                names = frozenset(pattern_names(trees[index + 1 : pattern_end]))
+                spans += [(index + 1, pattern_end, names, False), (end + 1, count, names, False)]
+        elif word == "for" and not _is_punct(following, "<"):
+            # The pattern runs to `in`; a block in it is a struct pattern's,
+            # which `in` follows, and any other one (an impl's `for`) ends the
+            # search.
+            cursor = index + 1
+            while cursor < count and not _is_kw(trees[cursor], "in"):
+                part = trees[cursor]
+                after = trees[cursor + 1] if cursor + 1 < count else None
+                if _is_punct(part, ";") or (_is_group(part, "{") and not _is_kw(after, "in")):
+                    break
+                cursor += 1
+            body = _block_after(trees, cursor + 1) if cursor < count and _is_kw(trees[cursor], "in") else None
+            if body is not None:
+                names = frozenset(pattern_names(trees[index + 1 : cursor]))
+                spans += [(index + 1, cursor, names, False), (body, body + 1, names, False)]
+                heads.append((cursor + 1, body))
+        elif word == "match":
+            body = _block_after(trees, index + 1)
+            if body is not None:
+                bodies.add(body)
+                heads.append((index + 1, body))
+        elif word in _BODY_ITEMS and _statement_start(trees, index):
+            if word in ("const", "static"):
+                named = (
+                    _name_of(following) is not None
+                    or _is_kw(following, "mut")
+                    or (isinstance(following, Token) and following.text == "_")
+                )
+            else:
+                named = word == "impl" or _name_of(following) is not None
+            if named:
+                # A const or static ends at its `;`, any other item at its
+                # body or its `;`.
+                braced = word not in ("const", "static")
+                end = index + 1
+                while end < count and not _is_punct(trees[end], ";") and not (braced and _is_group(trees[end], "{")):
+                    end += 1
+                spans.append((index, end + 1, frozenset(), True))
+    return spans, frozenset(bodies)
+
+
+def _block_items(trees: list, declarations: list) -> Optional[frozenset]:
+    """The names the items of the block `trees` declare, `declarations`
+    holding its `use`, `type`, `extern crate` and `mod` items. rustc looks a
+    name up among a block's items before the scopes around the block, so
+    each hides the locals of its name bound outside the block (parameters,
+    an enclosing block's `let`s) in the whole block, while a binding inside
+    the block still hides it. None when the names may be any: a glob or an
+    unreadable declaration, or a macro invoked as a statement, which may
+    expand to items."""
+    names: set[str] = set()
+    for declaration in declarations:
+        item = declaration.item
+        if item is None:
+            return None
+        if item.kind != "use":
+            names.add(item.rename or item.name)
+            continue
+        for leaf in item.use_leaves:
+            if leaf.glob:
+                return None
+            names.add(leaf.alias if leaf.alias is not None else use_target(leaf)[-1])
+    count = len(trees)
+    for index, tree in enumerate(trees):
+        if not isinstance(tree, Token) or tree.kind == DOC_OUTER:
+            continue
+        following = trees[index + 1] if index + 1 < count else None
+        if _is_punct(tree, "!") and isinstance(following, Group):
+            start = index
+            while start > 0 and (_segment_name(trees[start - 1]) is not None or _is_punct(trees[start - 1], "::")):
+                start -= 1
+            ends = following.delim == "{" or _is_punct(trees[index + 2] if index + 2 < count else None, ";")
+            if start < index and ends and _statement_start(trees, start):
+                return None
+        elif tree.kind == IDENT and (tree.text == "fn" or tree.text in _BODY_ITEMS) and _statement_start(trees, index):
+            if _is_kw(following, "mut"):
+                following = trees[index + 2] if index + 2 < count else None
+            name = _name_of(following)
+            if name is not None:
+                names.add(name)
+    return frozenset(names)
+
+
+def _scope_runs(spans: list, enclosing: frozenset, current: frozenset) -> list[tuple[int, frozenset]]:
+    """The locals in scope along one level of a body, as each index where
+    they change from `current`, those in scope on entry, and the names in
+    scope from there: those of every span over the index and `enclosing`,
+    the names in scope around the level, except that an opaque span over it
+    hides every name bound outside it."""
+    runs: list[tuple[int, frozenset]] = []
+    for point in sorted({0} | {point for start, end, _names, _opaque in spans for point in (start, end)}):
+        over = [span for span in spans if span[0] <= point < span[1]]
+        hidden = max((start for start, _end, _names, opaque in over if opaque), default=None)
+        names = set() if hidden is not None else set(enclosing)
+        for start, _end, bound, _opaque in over:
+            if hidden is None or start >= hidden:
+                names |= bound
+        visible = frozenset(names)
+        if visible != current:
+            runs.append((point, visible))
+            current = visible
+    return runs
+
+
+def _macro_input(trees: list, index: int) -> bool:
+    """Whether the group at `index` is a macro's input: after a `!` (a `!`
+    negating a group is read so too) or after the name a `macro_rules!`
+    defines. A macro may rearrange its tokens, so a binding written there is
+    not one the checker can place."""
+    return (index >= 1 and _is_punct(trees[index - 1], "!")) or (
+        index >= 3 and _is_punct(trees[index - 2], "!") and _is_kw(trees[index - 3], "macro_rules")
+    )
 
 
 def _closure_tokens(trees: list, out: set) -> None:
@@ -5185,9 +5641,9 @@ def _builder_uses(trees: list, name: str, terminal: str) -> tuple[list, list[Tok
     (its argument is one destination), an option chain that is a statement
     of its own (`builder.mode(0o700);`), or an escape: passed as an
     argument, returned, captured into a struct, bound to an option chain's
-    result, or used inside a closure at all, its chains included. Escapes
-    are returned so the caller can report them; a destination is never
-    guessed."""
+    result, or used inside a closure or a macro invocation's arguments at
+    all, its chains included. Escapes are returned so the caller can report
+    them; a destination is never guessed."""
     bindings: dict = {}
     collect_bindings(trees, bindings)
     names = {name}
@@ -5212,14 +5668,34 @@ def _builder_uses(trees: list, name: str, terminal: str) -> tuple[list, list[Tok
 
 
 def _builder_occurrences(
-    trees: list, names: frozenset, terminal: str, rebound: set, closures: set, destinations: list, escapes: list
+    trees: list,
+    names: frozenset,
+    terminal: str,
+    rebound: set,
+    closures: set,
+    destinations: list,
+    escapes: list,
+    macro: bool = False,
 ) -> None:
+    """Sort each occurrence of `names` among `trees` (see _builder_uses);
+    `macro` is true inside a macro invocation's arguments."""
     count = len(trees)
     for index, tree in enumerate(trees):
         if isinstance(tree, Group):
-            _builder_occurrences(tree.children, names, terminal, rebound, closures, destinations, escapes)
+            invoked = index > 1 and _is_punct(trees[index - 1], "!") and _segment_name(trees[index - 2]) is not None
+            _builder_occurrences(
+                tree.children, names, terminal, rebound, closures, destinations, escapes, macro or invoked
+            )
             continue
-        if tree.kind not in (IDENT, RAW_IDENT) or ident_name(tree) not in names or id(tree) in rebound:
+        if tree.kind not in (IDENT, RAW_IDENT) or ident_name(tree) not in names:
+            continue
+        # A macro may expand any token of its arguments into a use of the
+        # builder, an option chain written there as a statement of its own
+        # included, so no shape inside one is pinned.
+        if macro:
+            escapes.append(tree)
+            continue
+        if id(tree) in rebound:
             continue
         previous = trees[index - 1] if index else None
         following = trees[index + 1] if index + 1 < count else None
@@ -5433,8 +5909,14 @@ def _type_names(path: tuple, scope: Optional[TypeScope]) -> set[str]:
 
 def _bounds_as_ref_path(trees: list, scope: Optional[TypeScope] = None) -> bool:
     """Whether a bound list holds `AsRef<Path>`, either name read in
-    `scope` when given."""
+    `scope` when given, the bound or the type in it in parentheses or not."""
     for index, tree in enumerate(trees):
+        # A parenthesized bound starts the list or follows a `+`; a group
+        # after a name is a `Fn(..)` sugar's parameters.
+        if _is_group(tree, "(") and (index == 0 or _is_punct(trees[index - 1], "+")):
+            if _bounds_as_ref_path(tree.children, scope):
+                return True
+            continue
         if (
             isinstance(tree, Token)
             and tree.kind in (IDENT, RAW_IDENT)
@@ -5450,7 +5932,8 @@ def _bounds_as_ref_path(trees: list, scope: Optional[TypeScope] = None) -> bool:
             end = _angle_end(trees, index + 1)
             # A generic list closed by `>>` leaves this `<` open once its
             # own `>` is stripped.
-            inner = _plain_path(trees[index + 2 : end - 1] if end < len(trees) or _is_punct(trees[-1], ">") else trees[index + 2 :])
+            inner = trees[index + 2 : end - 1] if end < len(trees) or _is_punct(trees[-1], ">") else trees[index + 2 :]
+            inner = _plain_path(_unparenthesized(inner))
             if inner is not None and "Path" in _type_names(inner, scope):
                 return True
     return False
@@ -5480,7 +5963,7 @@ def is_path_type(ty: list, generic_paths: frozenset, scope: Optional[TypeScope] 
 def _names_path_type(
     ty: list, borrowed: bool, generic_paths: frozenset, scope: Optional[TypeScope], seen: frozenset
 ) -> bool:
-    reference, trees = _strip_reference(ty)
+    reference, trees = _bare_type(ty)
     reference = reference or borrowed
     if trees and _is_kw(trees[0], "impl"):
         return _bounds_as_ref_path(trees[1:], scope)
@@ -5533,7 +6016,6 @@ class FnContext:
     # Every name the parameter patterns bind, a pattern binding several
     # included.
     param_names: frozenset = field(default=frozenset(), repr=False)
-    _locals: Optional[frozenset] = field(default=None, repr=False)
 
     @property
     def short(self) -> str:
@@ -5552,18 +6034,6 @@ class FnContext:
             self._bindings = {}
             collect_bindings(self.body, self._bindings)
         return self._bindings
-
-    def local_names(self) -> frozenset:
-        """Every name the fn binds anywhere in it: its parameters, its
-        `let`, `if let`, `while let` and `match` bindings, its closures'
-        parameters and its `for` patterns. Any of them may shadow an item of
-        the same name where it is used."""
-        if self._locals is None:
-            found = set(self.param_names) | {name for name, _ty, _is_path in self.params if name}
-            found |= set(self.bindings())
-            _closure_and_loop_names(self.body, found)
-            self._locals = frozenset(found)
-        return self._locals
 
     def named_params(self, trees: list) -> frozenset:
         """The path parameters `trees` name directly or through bindings,
@@ -5636,16 +6106,17 @@ class CallOccurrence:
 @dataclass(eq=False)
 class ValueOccurrence:
     """A path that names something without calling it, with the callables
-    it may name; `ctx` is the fn around it and `name` its one segment, if it
-    has only one, which a local of that fn may shadow."""
+    it may name; `name` is its one segment, if it has only one, and
+    `locals` the local names in scope where it is written, any of which
+    shadows an item of that name."""
 
     rel: str
     line: int
     col: int
     text: str
     paths: frozenset
-    ctx: Optional[FnContext]
     name: str
+    locals: frozenset
 
 
 def _fn_name(ctx: Optional[FnContext]) -> str:
@@ -5878,14 +6349,15 @@ class Pins:
 
     def path_value(self, scan: "NameScan", segments: tuple, text: str, token: Token, reference: Reference) -> None:
         """A path that names something without calling it, checked against
-        the wrappers once they are derived. A one-segment name the enclosing
-        fn binds itself is that local, whatever an item of the name is."""
+        the wrappers once they are derived. A one-segment name a local in
+        scope where it is written binds is that local, whatever an item of
+        the name is."""
         if not self._first("path-value", scan.rel, token.line, token.col):
             return
         paths = self._identities(scan.fn, reference)
         if paths:
             name = segments[0] if len(segments) == 1 else ""
-            self.values.append(ValueOccurrence(scan.rel, token.line, token.col, text, paths, scan.fn, name))
+            self.values.append(ValueOccurrence(scan.rel, token.line, token.col, text, paths, name, scan.locals))
 
     def method_call(self, scan: "NameScan", name: str, args: Group, token: Token) -> None:
         if not self._first("method-call", scan.rel, token.line, token.col):
@@ -6029,7 +6501,7 @@ class Pins:
                 wrappers.setdefault(ctx.full_path, key)
         for value in self.values:
             key = next((wrappers[path] for path in sorted(value.paths) if path in wrappers), None)
-            if key is not None and not (value.name and value.ctx is not None and value.name in value.ctx.local_names()):
+            if key is not None and value.name not in value.locals:
                 self.findings.append(Finding(
                     "wrapper-value", value.rel, value.line, value.col,
                     f"`{value.text}` names the path-taking wrapper `{key[1]}` ({key[0]}, parameter `{key[2]}`) "

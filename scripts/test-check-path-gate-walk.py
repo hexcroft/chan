@@ -2679,6 +2679,44 @@ class StoredBuilderTests(SeedCase):
                 )
                 self.assertIn(f"`{name}` holds the `std::fs::DirBuilder::new` builder", findings[0].message)
 
+    def test_a_stored_builder_in_a_macro_invocation_escapes(self) -> None:
+        # A macro may turn its argument tokens into any use of the builder,
+        # so even an option chain written there as a statement is an escape.
+        statements = {
+            "an option statement in parentheses": "            evil_opt!(builder.mode(0o700););\n",
+            "an option statement in brackets": "            evil_opt![builder.mode(0o700);];\n",
+            "an option statement in braces": "            evil_opt! { builder.mode(0o700); }\n",
+            "a macro named by its path": "            crate::evil_opt!(builder.mode(0o700););\n",
+            "a nested group in the arguments": "            evil_opt!({ builder.mode(0o700); });\n",
+        }
+        for label, statement in statements.items():
+            with self.subTest(form=label):
+                text, result = self.seeded(self.OPTION, statement)
+                line = line_of(text, statement.strip())
+                findings = self.assertAt(
+                    result, {("builder-escape", DEVSERVER_HANDOFF_RS, line, column_of(text, line, "builder"))}
+                )
+                self.assertIn("`builder` holds the `std::fs::DirBuilder::new` builder", findings[0].message)
+        with self.subTest(form="a terminal call in the arguments"):
+            statement = "            if let Err(create_err) = evil_create!(builder.create(&dir)) {\n"
+            text, result = self.seeded(self.TERMINAL, statement)
+            builder = line_of(text, "std::fs::DirBuilder::new()")
+            line = line_of(text, statement.strip())
+            self.assertAt(
+                result,
+                {
+                    ("builder-escape", DEVSERVER_HANDOFF_RS, line, column_of(text, line, "builder")),
+                    ("denied-path", DEVSERVER_HANDOFF_RS, builder, column_of(text, builder, "new()")),
+                    ("exception-stale", DEVSERVER_HANDOFF_RS, line_of(text, self.FN), column_of(text, line_of(text, self.FN), self.FN)),
+                },
+            )
+
+    def test_a_direct_option_statement_beside_a_macro_stays_clean(self) -> None:
+        _text, result = self.seeded(
+            self.OPTION, self.OPTION + '            tracing::debug!(?dir, "creating the discovery directory");\n'
+        )
+        self.assertClean(result)
+
 
 def probe_checker():
     """check-path-gate-probes.py, loaded as its own tests load it, for the
@@ -5278,6 +5316,29 @@ class ConfigurationResolutionTests(NameRuleCase):
             ),
         })
 
+    def test_a_type_alias_outside_the_uses_configurations_holds_nothing(self) -> None:
+        def pair(test: str, production: str, use: str) -> list:
+            return [_tail(f"#[cfg(test)]\n{test}\n#[cfg(not(test))]\n{production}\n\n{use}")]
+
+        field = "pub struct Held {\n    pub pair: Pair,\n}\n"
+        local = "fn hold() {\n    let _held: Many<crate::path_gate::GateTicket> = (None,);\n}\n"
+        self.assertCases({
+            "a test-only alias holding a gate type": (
+                None, pair("type Pair = (crate::path_gate::GateTicket, u8);", "type Pair = (u8, u8);", field)
+            ),
+            "a test-only alias holding a collection": (
+                None, pair("type Many<T> = (Vec<T>,);", "type Many<T> = (Option<T>,);", local)
+            ),
+            "the production alias holding a gate type": (
+                "stored-gate-type",
+                pair("type Pair = (u8, u8);", "type Pair = (crate::path_gate::GateTicket, u8);", field.replace("Pair,", f"Pair, {EXPECT}")),
+            ),
+            "the production alias holding a collection": (
+                "stored-gate-type",
+                pair("type Many<T> = (Option<T>,);", "type Many<T> = (Vec<T>,);", local.replace("(None,);", f"(Vec::new(),); {EXPECT}")),
+            ),
+        })
+
     def test_a_denied_binding_outside_the_sites_configurations_adds_no_meaning(self) -> None:
         self.assertCases({
             "test-only fs alias over a production module": (
@@ -5472,6 +5533,43 @@ class BlockItemResolutionTests(NameRuleCase):
         ])
         self.assertSeed(expected, result, "denied-path")
 
+    def test_a_parenthesized_alias_binds_the_type_it_holds(self) -> None:
+        resolver = resolver_of({"crate": "type F = (std::fs::File);\ntype G = ((std::fs::File));\n"})
+        for name in ("F", "G"):
+            with self.subTest(alias=name):
+                (found,) = resolver.resolve((name, "create"), "crate")
+                self.assertEqual("::".join(found.path), "std::fs::File::create")
+                self.assertEqual([link.text for link in found.chain], [f"type {name} = std::fs::File"])
+        subjects = {
+            "File::create": ("denied-path", "type F = (std::fs::File);\n", 'let _ = F::create("a.md");'),
+            "File::options": ("denied-path", "type F = (std::fs::File);\n", "let _ = F::options();"),
+            "doubly parenthesized File::create_new": ("denied-path", "type F = ((std::fs::File));\n", 'let _ = F::create_new("a.md");'),
+            "Library::open_at": ("denied-constructor", "type L = (chan_workspace::Library);\n", "let _ = L::open_at(path);"),
+            "NamedTempFile::new_in": ("denied-path", "type Ntf = (tempfile::NamedTempFile);\n", "let _ = Ntf::new_in(dir);"),
+        }
+        for subject, (rule, declaration, usage) in subjects.items():
+            statement = f"{usage} {EXPECT}\n"
+            for place, edits in (
+                ("module", [_top(declaration), _body(statement)]),
+                ("block", [_body(declaration + statement)]),
+            ):
+                with self.subTest(subject=subject, place=place):
+                    expected, result = run_seed(edits)
+                    self.assertSeed(expected, result, rule)
+
+    def test_a_tuple_alias_binds_nothing(self) -> None:
+        resolver = resolver_of({"crate": "type Pair = (std::fs::File, u8);\ntype One = (std::fs::File,);\ntype Unit = ();\n"})
+        for name in ("Pair", "One", "Unit"):
+            with self.subTest(alias=name):
+                (found,) = resolver.resolve((name, "create"), "crate")
+                self.assertEqual("::".join(found.path), f"crate::{name}::create")
+                self.assertEqual(found.chain, ())
+        expected, result = run_seed([
+            _body("type Pair = (std::fs::File, u8);\ntype One = (std::fs::File,);\nlet _ = Pair::default();\nlet _ = One::default();\n")
+        ])
+        self.assertEqual(expected, set())
+        self.assertPasses(result)
+
 
 # ---------------------------------------------------------------------------
 # Storage, qualified paths and path-form collision names, by resolution
@@ -5605,6 +5703,48 @@ class StoredGateTypeResolutionTests(NameRuleCase):
                 self.assertEqual(expected, set())
                 self.assertPasses(result)
 
+    def test_an_inherent_qualified_collection_makes_its_element_stored(self) -> None:
+        renamed = _top("use crate::path_gate::GateTicket as Ticket;\n")
+        cases = {
+            "a path": [_body(f"let _held = <std::vec::Vec<crate::path_gate::GateTicket>>::new(); {EXPECT}\n")],
+            "a renamed element": [renamed, _body(f"let _held = <Vec<Ticket>>::with_capacity(4); {EXPECT}\n")],
+            "a member named without a call": [renamed, _body(f"let _push = <Vec<Ticket>>::push; {EXPECT}\n")],
+            "a deque": [renamed, _body(f"let _held = <std::collections::VecDeque<Ticket>>::new(); {EXPECT}\n")],
+            "a renamed collection": [
+                renamed,
+                _top("use std::collections::VecDeque as Queue;\n"),
+                _body(f"let _held = <Queue<Ticket>>::new(); {EXPECT}\n"),
+            ],
+            "a map value": [renamed, _body(f"let _held = <std::collections::HashMap<u8, Ticket>>::new(); {EXPECT}\n")],
+            "a parenthesized self type": [_body(f"let _held = <(Vec<crate::path_gate::GateTicket>)>::new(); {EXPECT}\n")],
+        }
+        for label, edits in cases.items():
+            with self.subTest(case=label):
+                expected, result = run_seed(edits)
+                self.assertSeed(expected, result, "stored-gate-type")
+
+    def test_a_qualified_generic_self_type_matches_its_turbofish_twin(self) -> None:
+        # The same findings, by rule and line, for each spelling; a borrowed
+        # gate type outside a collection stays clean in both.
+        twins = {
+            "an option of the gate type": ("<Option<Ticket>>::None", "Option::<Ticket>::None", False),
+            "an option of a borrow": ("<Option<&Ticket>>::Some(ticket)", "Option::<&Ticket>::Some(ticket)", False),
+            "a vector of the gate type": ("<std::vec::Vec<Ticket>>::new()", "std::vec::Vec::<Ticket>::new()", True),
+            "a vector of a borrow": ("<Vec<&Ticket>>::new()", "Vec::<&Ticket>::new()", True),
+        }
+        for label, (qualified, turbofish, stored) in twins.items():
+            with self.subTest(case=label):
+                found = []
+                for form in (qualified, turbofish):
+                    expected, result = run_seed([
+                        _top("use crate::path_gate::GateTicket as Ticket;\n"),
+                        _tail(f"fn hold(ticket: &Ticket) {{\n    let _held = {form};\n    let _ = ticket;\n}}\n"),
+                    ])
+                    self.assertEqual(result.oracle_errors, [])
+                    found.append({(finding.rule, finding.line) for finding in result.findings})
+                self.assertEqual(found[0], found[1])
+                self.assertEqual({rule for rule, _line in found[0]}, {"stored-gate-type"} if stored else set())
+
 
 # Owner-dependent names in their plain and inherent qualified forms: the
 # import that names the owner, the plain call, the qualified call and the
@@ -5700,6 +5840,116 @@ class QualifiedPathTests(NameRuleCase):
         expected, result = run_seed([_tail("struct Holder<T>(T);\n\nimpl<T> ::std::fmt::Debug for Holder<T> {\n    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        Ok(())\n    }\n}\n")])
         self.assertEqual(expected, set())
         self.assertPasses(result)
+
+    def test_a_parenthesized_self_type_is_the_type_it_holds(self) -> None:
+        for label, (top, _plain, qualified, rule) in QUALIFIED_PAIRS.items():
+            close = qualified.rindex(">::")
+            for depth in (1, 2):
+                call = "<" + "(" * depth + qualified[1:close] + ")" * depth + qualified[close:]
+                with self.subTest(pair=label, depth=depth):
+                    edits = ([_top(top)] if top else []) + [_body(f"let _ = {call}; {EXPECT}\n")]
+                    expected, result = run_seed(edits)
+                    self.assertSeed(expected, result, rule)
+        cases = {
+            "denied-path": (
+                "let _ = <(std::fs::File)>::options();\n"
+                'let _ = <(std::fs::File)>::create_new("a.md");\n'
+                "let _ = <(std::fs::File)>::set_permissions(&file, perms);\n"
+                "let _ = <(tempfile::NamedTempFile)>::new_in(dir);\n"
+            ),
+            "denied-constructor": "let _ = <(chan_workspace::Library)>::open(path);\n",
+        }
+        for rule, statements in cases.items():
+            with self.subTest(rule=rule):
+                marked = "".join(f"{line} {EXPECT}\n" for line in statements.splitlines())
+                expected, result = run_seed([_body(marked)])
+                self.assertSeed(expected, result, rule)
+
+    def test_a_self_type_that_is_no_path_names_no_owner(self) -> None:
+        clean = (
+            'let _ = <[u8]>::len(b"x");\n'
+            "let _ = <[u8; 4]>::len(&[0; 4]);\n"
+            'let _ = <&[u8]>::len(&&b"x"[..]);\n'
+            "let _ = <(u8, u8)>::clone(&(1, 2));\n"
+            "let _ = <(u8,)>::clone(&(1,));\n"
+            "let _ = <()>::default();\n"
+            "let _ = <*const u8>::is_null(std::ptr::null());\n"
+            "let _ = <fn()>::clone;\n"
+            "let _ = <unsafe fn()>::clone;\n"
+            'let _ = <extern "C" fn()>::clone;\n'
+            "let _ = <for<'a> fn(&'a u8)>::clone;\n"
+            "let _ = <dyn std::any::Any>::type_id;\n"
+        )
+        expected, result = run_seed([_body(clean)])
+        self.assertEqual(expected, set())
+        self.assertPasses(result)
+
+    def test_a_self_type_of_no_form_it_knows_is_a_finding(self) -> None:
+        # `<_>` leaves rustc to infer the type, so the checker cannot tell
+        # whose member it is.
+        expected, result = run_seed([_body(f"let _: u8 = <_>::default(); {EXPECT}\n")])
+        self.assertSeed(expected, result, "qualified-path")
+
+
+class ParenthesizedPathTypeTests(PinCase):
+    """A path parameter's type in parentheses, written so or through a type
+    alias, is the type it holds, so its fn is a wrapper as with the bare
+    type; and a wrapper called through a parenthesized self type is a
+    wrapper call."""
+
+    def test_a_parenthesized_path_parameter_type_makes_a_wrapper(self) -> None:
+        # The text before the fn, its signature after its name, and the
+        # destination its call passes.
+        shapes = {
+            "an alias of the parenthesized type": ("type Pb = (std::path::PathBuf);\n\n", "(path: Pb)", "&path"),
+            "an alias of the doubly parenthesized type": ("type Pb = ((std::path::PathBuf));\n\n", "(path: Pb)", "&path"),
+            "the parenthesized type": ("", "(path: (std::path::PathBuf))", "&path"),
+            "a reference to the parenthesized type": ("", "(path: &(std::path::Path))", "path"),
+            "the parenthesized reference": ("", "(path: (&std::path::Path))", "path"),
+            "an alias of a reference to the parenthesized type": (
+                "type Dest = &'static (std::path::Path);\n\n", "(path: Dest)", "path"
+            ),
+            "a bound on the parenthesized type": ("", "<P: AsRef<(std::path::Path)>>(path: P)", "path.as_ref()"),
+            "a parenthesized bound": ("", "<P: (AsRef<std::path::Path>)>(path: P)", "path.as_ref()"),
+            "a parenthesized bound after another": ("", "<P: Send + (AsRef<std::path::Path>)>(path: P)", "path.as_ref()"),
+            "an impl bound on the parenthesized type": ("", "(path: impl AsRef<(std::path::Path)>)", "path.as_ref()"),
+            "a parenthesized impl bound": ("", "(path: impl (AsRef<std::path::Path>))", "path.as_ref()"),
+            "the parenthesized impl type": ("", "(path: (impl AsRef<std::path::Path>))", "path.as_ref()"),
+        }
+        for label, (prelude, signature, destination) in shapes.items():
+            with self.subTest(shape=label):
+                def body(mark: str, prelude: str = prelude, signature: str = signature, destination: str = destination) -> list:
+                    header = f" {EXPECT}" if mark == "header" else ""
+                    call = f" {EXPECT}" if mark == "call" else ""
+                    return [_tail(
+                        f"{prelude}fn save_note{signature} -> Result<(), String> {{{header}\n"
+                        f"    crate::store::save_toml({destination}, &0u8){call}\n}}\n"
+                    )]
+
+                self.assertMarked(body("call"), "wrapper-call")
+                listed = adding(FIXTURE_POLICY, "wrapper_calls", walk.WrapperCall(FILES_RS, "save_note", "crate::store::save_toml", destination))
+                self.assertMarked(body("header"), "wrapper-unlisted", listed)
+                _seed, result = run_seed(body(""), adding(listed, "wrappers", walk.Wrapper(FILES_RS, "save_note", "path")))
+                self.assertPasses(result)
+                self.assertIn((FILES_RS, "save_note", "path"), result.wrappers)
+
+    def test_a_path_bound_inside_fn_sugar_makes_no_path_parameter(self) -> None:
+        body = "fn run_note<F: Fn(&dyn AsRef<std::path::Path>)>(path: F) {\n    let _ = std::fs::remove_file(path);\n}\n"
+        exception = walk.OutputException(FILES_RS, "run_note", "std::fs::remove_file", "path", "a seeded output")
+        _seed, result = run_seed([_tail(body)], adding(FIXTURE_POLICY, "output_exceptions", exception))
+        self.assertPasses(result)
+        self.assertNotIn((FILES_RS, "run_note", "path"), result.wrappers)
+
+    def test_a_wrapper_called_through_a_parenthesized_self_type(self) -> None:
+        for depth in (1, 2):
+            owner = "(" * depth + "crate::config::ServerConfig" + ")" * depth
+            body = f"fn ufcs(config: &crate::config::ServerConfig) {{\n    let _ = <{owner}>::save_to(config, {ELSEWHERE}); {EXPECT}\n}}\n"
+            with self.subTest(depth=depth, listed=False):
+                self.assertMarked([_tail(body)], "wrapper-call")
+            with self.subTest(depth=depth, listed=True):
+                entry = walk.WrapperCall(FILES_RS, "ufcs", "crate::config::ServerConfig::save_to", ELSEWHERE)
+                _seed, result = run_seed([_tail(body)], adding(FIXTURE_POLICY, "wrapper_calls", entry))
+                self.assertPasses(result)
 
 
 # Path forms of collision names that reach the raw workspace, the facade,
@@ -5951,6 +6201,9 @@ TWO_OPERAND_FORMS = {
     "chan_workspace::fs_ops::persist_tempfile": ('let _ = chan_workspace::fs_ops::persist_tempfile("a", "b");', "denied-path"),
     "tempfile::NamedTempFile::persist": ('let _ = tempfile::NamedTempFile::persist("a", "b");', "denied-path"),
     "tempfile::TempPath::persist_noclobber": ('let _ = tempfile::TempPath::persist_noclobber("a", "b");', "denied-path"),
+    "tempfile::Builder::tempfile_in": ('let _ = tempfile::Builder::tempfile_in("a", "b");', "denied-path"),
+    "tempfile::Builder::tempdir_in": ('let _ = tempfile::Builder::tempdir_in("a", "b");', "denied-path"),
+    "tempfile::Builder::make_in": ('let _ = tempfile::Builder::make_in("a", "b", make);', "denied-path"),
     ".persist": ('let _ = "a".persist("b");', "denied-method"),
     ".persist_noclobber": ('let _ = "a".persist_noclobber("b");', "denied-method"),
     ".tempfile_in": ('let _ = "a".tempfile_in("b");', "denied-method"),
@@ -6198,6 +6451,185 @@ def _listed(policy, *wrappers: str, calls: tuple = (), writes: tuple = ()):
         policy, "output_exceptions",
         *(walk.OutputException(FILES_RS, fn, "std::fs::remove_file", "path", "a seeded output") for fn in writes),
     )
+
+
+class WrapperValueScopeTests(PinCase):
+    """A one-segment wrapper name used as a value is a local only where a
+    binding of that name is in scope at the use, as rustc scopes it: a
+    parameter in the whole body, a `let` from after its statement to the
+    end of its block, an `if let`, `while let` or `for` pattern in its block,
+    a closure's parameters in its body and a `match` branch's pattern in its
+    guard and expression. A block's items hide the bindings around the
+    block. Any other binding of the name leaves the use the wrapper's."""
+
+    USE = "use crate::store::save_toml;\n"
+
+    @staticmethod
+    def auth(text: str) -> Edit:
+        """Statements in a fn of the module that defines `replace_token_at`."""
+        return Edit(AUTH_RS, text, fn="load_or_create_token")
+
+    def assertWrapperValues(self, cases: dict) -> None:
+        for label, edits in cases.items():
+            with self.subTest(form=label):
+                self.assertMarked(edits, "wrapper-value")
+
+    def test_a_binding_after_or_beside_the_use(self) -> None:
+        self.assertWrapperValues({
+            "a later let in the same block": [
+                _body(self.USE + f"let f = save_toml; {EXPECT}\nlet save_toml = 0u8;\nlet _ = (f, save_toml);\n")
+            ],
+            "a let in a later block": [
+                _body(self.USE + f"let f = save_toml; {EXPECT}\n{{\n    let save_toml = 0u8;\n    let _ = save_toml;\n}}\n")
+            ],
+            "a let in a later if block": [
+                _body(self.USE + f"let f = save_toml; {EXPECT}\nif false {{\n    let save_toml = 0u8;\n    let _ = save_toml;\n}}\n")
+            ],
+            "a later for pattern": [
+                _body(self.USE + f"let f = save_toml; {EXPECT}\nfor save_toml in [0u8; 0] {{\n    let _ = save_toml;\n}}\n")
+            ],
+            "a later closure's parameter": [
+                self.auth(f"let f = replace_token_at; {EXPECT}\nlet _ = |replace_token_at: u8| replace_token_at;\n")
+            ],
+            "a let in a later block of the wrapper's module": [
+                self.auth(f"let f = replace_token_at; {EXPECT}\n{{\n    let replace_token_at = 1u8;\n    let _ = replace_token_at;\n}}\n")
+            ],
+            "a renamed import shadowed later": [
+                _body(f"use crate::store::save_toml as s;\nlet f = s; {EXPECT}\nlet s = 0u8;\nlet _ = s;\n")
+            ],
+            "the initializer of its own let": [_body(self.USE + f"let save_toml = save_toml; {EXPECT}\nlet _ = save_toml;\n")],
+        })
+
+    def test_a_binding_whose_scope_ended(self) -> None:
+        self.assertWrapperValues({
+            "a let in an earlier block": [
+                _body(self.USE + f"{{\n    let save_toml = 0u8;\n    let _ = save_toml;\n}}\ndrop(save_toml); {EXPECT}\n")
+            ],
+            "an if let pattern after its block": [
+                _body(self.USE + f"if let Some(save_toml) = Some(0u8) {{\n    let _ = save_toml;\n}}\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "an if let pattern in its else block": [
+                _body(
+                    self.USE + "if let Some(save_toml) = Some(0u8) {\n    let _ = save_toml;\n} else {\n"
+                    f"    let f = save_toml; {EXPECT}\n}}\n"
+                )
+            ],
+            "a while let pattern after its block": [
+                _body(self.USE + f"while let Some(save_toml) = None::<u8> {{\n    let _ = save_toml;\n}}\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a for pattern after its loop": [
+                _body(self.USE + f"for save_toml in [0u8; 0] {{\n    let _ = save_toml;\n}}\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a closure parameter after its body": [_body(self.USE + f"let _ = |save_toml: u8| save_toml;\nlet f = save_toml; {EXPECT}\n")],
+            "a closure parameter after its block": [
+                _body(self.USE + f"let _ = |save_toml: u8| {{\n    save_toml\n}};\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a closure parameter in the else block of the let it initializes": [
+                _body(self.USE + f"let _f = |save_toml: u8| save_toml else {{\n    let f = save_toml; {EXPECT}\n    return 0;\n}};\n")
+            ],
+            "a match branch's pattern in the next branch": [
+                _body(
+                    self.USE + "match Some(0u8) {\n    Some(save_toml) => {\n        let _ = save_toml;\n    }\n"
+                    f"    None => {{\n        let f = save_toml; {EXPECT}\n    }}\n}}\n"
+                )
+            ],
+            "a match branch's pattern after the match": [
+                _body(
+                    self.USE + "match Some(0u8) {\n    Some(save_toml) => drop(save_toml),\n    None => {}\n}\n"
+                    f"let f = save_toml; {EXPECT}\n"
+                )
+            ],
+            "a let else pattern in its else block": [
+                _body(
+                    self.USE + "let Some(save_toml) = Some(0u8) else {\n"
+                    f"    let f = save_toml; {EXPECT}\n    return 0;\n}};\nlet _ = save_toml;\n"
+                )
+            ],
+            "a nested fn's let": [
+                _body(self.USE + f"fn inner() -> u8 {{\n    let save_toml = 0u8;\n    save_toml\n}}\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a block const's let": [
+                _body(self.USE + f"const N: u8 = {{\n    let save_toml = 1;\n    save_toml\n}};\nlet f = save_toml; {EXPECT}\n")
+            ],
+        })
+
+    def test_a_block_item_hides_the_bindings_around_the_block(self) -> None:
+        self.assertWrapperValues({
+            "a parameter and the body's use": [
+                _tail(f"fn keep(save_toml: u8) -> u8 {{\n    use crate::store::save_toml;\n    let f = save_toml; {EXPECT}\n    0\n}}\n")
+            ],
+            "an enclosing let and an inner block's use": [
+                _body(
+                    "let save_toml = 0u8;\nlet _ = save_toml;\n{\n    use crate::store::save_toml;\n"
+                    f"    let f = save_toml; {EXPECT}\n}}\n"
+                )
+            ],
+            "an enclosing let and an inner block's glob use": [
+                _body(f"let save_toml = 0u8;\nlet _ = save_toml;\n{{\n    use crate::store::*;\n    let f = save_toml; {EXPECT}\n}}\n")
+            ],
+            "a closure parameter and its block's use": [
+                _body(f"let _ = |save_toml: u8| {{\n    use crate::store::save_toml;\n    let f = save_toml; {EXPECT}\n    0u8\n}};\n")
+            ],
+            # A macro invoked as a statement may expand to an item of any
+            # name: here a `use` that hides the parameter.
+            "a parameter and a statement macro's items": [
+                _top("macro_rules! bring {\n    () => {\n        use crate::store::save_toml;\n    };\n}\n" + self.USE),
+                _tail(f"fn keep(save_toml: u8) -> u8 {{\n    bring!();\n    let f = save_toml; {EXPECT}\n    0\n}}\n"),
+            ],
+        })
+
+    def test_bindings_the_checker_cannot_place_bind_nothing(self) -> None:
+        # rustc rejects an outer local read inside a body's item (E0434,
+        # E0435), and a `let` inside a macro's input is whatever the macro
+        # makes of it: each use stays the wrapper's.
+        self.assertWrapperValues({
+            "a let inside a macro's input": [
+                _body(self.USE + f'let _ = format!("{{:?}}", {{\n    let save_toml = 0u8;\n    save_toml {EXPECT}\n}});\n')
+            ],
+            "an outer let read in a nested fn": [
+                _body(self.USE + f"let save_toml = 0u8;\nlet _ = save_toml;\nfn inner() {{\n    let f = save_toml; {EXPECT}\n}}\n")
+            ],
+            "an outer let read in a block const": [
+                _body(self.USE + f"let save_toml = 0u8;\nlet _ = save_toml;\nconst _: () = {{\n    let f = save_toml; {EXPECT}\n}};\n")
+            ],
+        })
+
+    def test_a_binding_in_scope_at_the_use_is_the_local(self) -> None:
+        cases = {
+            "a parameter": [_top(self.USE), _tail("fn keep(save_toml: u8) -> u8 {\n    let f = save_toml;\n    f\n}\n")],
+            "a nested fn's parameter": [_body(self.USE + "fn inner(save_toml: u8) -> u8 {\n    let f = save_toml;\n    f\n}\n")],
+            "an earlier let in the same block": [_body(self.USE + "let save_toml = 0u8;\nlet f = save_toml;\n")],
+            "a let before the block's use": [_body("let save_toml = 0u8;\nuse crate::store::save_toml;\nlet f = save_toml;\n")],
+            "an enclosing block's let": [
+                _body(self.USE + "let save_toml = 0u8;\n{\n    let f = save_toml;\n}\nif true {\n    let _ = save_toml;\n}\n")
+            ],
+            "a closure parameter in its body": [
+                _body(self.USE + "let _ = [0u8].map(|save_toml| save_toml);\nlet _ = |save_toml: u8| -> u8 { save_toml };\n")
+            ],
+            "a for pattern in its loop": [_body(self.USE + "for (_, save_toml) in [(0u8, 0u8)] {\n    let _ = save_toml;\n}\n")],
+            "match branch patterns in their guard and expression": [
+                _body(
+                    self.USE + "match Some(0u8) {\n    Some(save_toml) if save_toml > 0 => drop(save_toml),\n"
+                    "    Some(save_toml) => {\n        let _ = save_toml;\n    }\n    None => {}\n}\n"
+                    "let _ = match 0u8 {\n    0 => 0,\n    save_toml => save_toml,\n};\n"
+                )
+            ],
+            "if let and while let patterns in their blocks": [
+                _body(
+                    self.USE + "if let Some(save_toml) = Some(0u8) {\n    let _ = save_toml;\n}\n"
+                    "while let Some(save_toml) = None::<u8> {\n    let _ = save_toml;\n}\n"
+                )
+            ],
+            "a let else pattern after its statement": [
+                _body(self.USE + "let Some(save_toml) = Some(0u8) else {\n    return 0;\n};\nlet _ = save_toml;\n")
+            ],
+            "a tuple let pattern": [_body(self.USE + "let (_, save_toml) = (0u8, 0u8);\nlet _ = save_toml;\n")],
+            "a local in a macro's input": [_body(self.USE + 'let save_toml = 0u8;\nlet _ = format!("{:?}", save_toml);\n')],
+        }
+        for label, edits in cases.items():
+            with self.subTest(form=label):
+                _seed, result = run_seed(edits)
+                self.assertPasses(result)
 
 
 class WrapperFixedPointTests(PinCase):
