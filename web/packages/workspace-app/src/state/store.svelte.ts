@@ -7229,6 +7229,8 @@ async function performMove(
   const move = issueOwnMove([path]);
   // Whether the tabs have acted on the answer: a failure after that is not the request's, and acts on no tab again.
   let answered = false;
+  // Whether a failure that may have moved the file asks for the tree to be listed once the move has ended.
+  let relist = false;
   try {
     const resp = await api.move(path, target);
     const evidence = readMoveAnswer(path, target, resp);
@@ -7291,7 +7293,7 @@ async function performMove(
       const refusal = readMoveRefusal(e);
       answerOwnMove(move, path, refusal);
       // The rename may have landed with no answer to say so: the tree is listed once, to show what the server holds, as a lost answer's report lists it itself.
-      if (refusal.kind === "unknown" && !isUncertainOutcome(e)) runRefresh(settleChanged);
+      relist = refusal.kind === "unknown" && !isUncertainOutcome(e);
     }
     ui.status =
       reportUncertainOutcome(action, e, settleChanged) ?? `${failed}: ${(e as Error).message}`;
@@ -7301,6 +7303,8 @@ async function performMove(
     movingPaths.delete(path);
     movingPaths.delete(target);
     endOwnMove(move);
+    // The listing goes out once the move has ended, so it and all it starts see neither path still leaving by this move.
+    if (relist) runRefresh(settleChanged);
   }
 }
 
@@ -7405,6 +7409,8 @@ async function performTransferInto(
     : [];
   for (const source of movingSources) movingPaths.add(source);
   const move = issueOwnMove(movingSources);
+  // Whether a failure that may have moved items asks for the tree to be listed once the move has ended.
+  let relist = false;
   try {
     let resp: TransferResponse;
     try {
@@ -7413,7 +7419,7 @@ async function performTransferInto(
       // A transfer that failed may have moved the items before the one that failed, and its answer names none.
       for (const source of movingSources) answerOwnMove(move, source, { kind: "unknown" });
       // Items may have moved with no answer to say which: the tree is listed once, to show what the server holds, as a lost answer's report lists it itself.
-      if (op === "move" && !isUncertainOutcome(err)) runRefresh(settleChanged);
+      relist = op === "move" && !isUncertainOutcome(err);
       ui.status =
         reportUncertainOutcome(action, err, settleChanged) ?? `${label}: ${(err as Error).message}`;
       return [];
@@ -7477,6 +7483,8 @@ async function performTransferInto(
   } finally {
     for (const source of movingSources) movingPaths.delete(source);
     endOwnMove(move);
+    // The listing goes out once the move has ended, so it and all it starts see no source still leaving by this move.
+    if (relist) runRefresh(settleChanged);
   }
 }
 

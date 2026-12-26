@@ -540,6 +540,23 @@ describe("/api/move: an outcome the page cannot know", () => {
     });
   });
 
+  test("another status: the one listing of the tree goes out once the move has ended, with no path still leaving by it", async () => {
+    tree.entries = [];
+    const listed = vi.mocked(api.list).mock.calls.length;
+    const move = await sendMove("notes", "archive");
+    const out = leavesByOwnMove(A);
+    const leaving: boolean[] = [];
+    vi.mocked(api.list).mockImplementation(async (dir) => {
+      if (dir === "") leaving.push(leavesByOwnMove(A));
+      return [folder("archive")];
+    });
+    await move.fail(new ApiError(502, "bad gateway"));
+
+    expect({ out, leaving, refreshes: rootListingsSince(listed), tree: tree.entries.map((e) => e.path), line: ui.status }).toEqual({
+      out: true, leaving: [false], refreshes: 1, tree: ["archive"], line: "move failed: bad gateway",
+    });
+  });
+
   test("a lost answer whose listing then fails: the move ends with its own words, and the tree says its listing failed", async () => {
     tree.entries = [];
     const listed = vi.mocked(api.list).mock.calls.length;
@@ -723,6 +740,23 @@ describe("/api/fs/transfer", () => {
 
     expect({ during, refreshes: rootListingsSince(listed), tree: tree.entries.map((e) => e.path), line: ui.status }).toEqual({
       during: 0, refreshes: 1, tree: ["out"], line: status,
+    });
+  });
+
+  test("a move that failed with another status: the one listing of the tree goes out once the move has ended, with no source still leaving by it", async () => {
+    tree.entries = [];
+    const listed = vi.mocked(api.list).mock.calls.length;
+    const move = await sendTransfer(["notes/a.md", "notes/b.md"], "out");
+    const out = leavesByOwnMove(A);
+    const leaving: boolean[] = [];
+    vi.mocked(api.list).mockImplementation(async (dir) => {
+      if (dir === "") leaving.push(leavesByOwnMove(A));
+      return [folder("out")];
+    });
+    await move.fail(new ApiError(502, "bad gateway"));
+
+    expect({ out, leaving, refreshes: rootListingsSince(listed), tree: tree.entries.map((e) => e.path), line: ui.status }).toEqual({
+      out: true, leaving: [false], refreshes: 1, tree: ["out"], line: "move failed: bad gateway",
     });
   });
 
