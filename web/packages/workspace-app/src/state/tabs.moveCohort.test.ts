@@ -22,6 +22,7 @@ import { installRecovery } from "../__tests__/recoveryStorage";
 import { L1 } from "../__tests__/replicaPump";
 import { answer, installDocSockets, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { draftPath } from "../__tests__/drafts";
 import { api } from "../api/client";
 import { ApiError, UncertainOutcomeError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
@@ -37,14 +38,18 @@ import {
   checkFileAfterRefusedAttach,
   clearRecentlyClosedTabsForTest,
   closeTab,
+  draftCloseState,
   forgetFileChecksForTests,
   holdsUncheckedFileText,
   layout,
+  markTabFileMissing,
   openFileTabs,
   openInPane,
   registerPendingEditFlush,
   rekeyTabsForRename,
   reloadTabFromDisk,
+  resolveDraftClose,
+  saveMissingTabHere,
   saveTab,
   scheduleMissingFileCheck,
   setTabCaret,
@@ -59,6 +64,8 @@ Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
 Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
 
 const PANE = "pane-test";
+/// A draft's path, as a workspace window holds it.
+const DRAFT = draftPath("untitled-9");
 
 /// A request the page sent, answered by hand.
 type Held<R> = { from: string; to: string; answer(response: R): void; fail(reason: unknown): void };
@@ -2411,6 +2418,47 @@ describe("the watcher's check of whether a tab's file is there, heard once a lat
       });
     });
 
+    test("a tab holding unsaved text whose editor holds input, the root found gone while the watcher's word waits: the check commits none of that input, reads nothing, and the tab stays missing (control)", async () => {
+      files.set(A, "hello\n");
+      placeTyped();
+      let committed = 0;
+      const unregister = registerPendingEditFlush("a", { send: () => { committed += 1; }, hold: () => false });
+      try {
+        watched("Removed", A);
+        await vi.advanceTimersByTimeAsync(50);
+        await rootFoundGone();
+        await vi.advanceTimersByTimeAsync(100);
+        await settle();
+      } finally {
+        unregister();
+      }
+      await longAfter();
+
+      expect({ committed, shown: shown("a"), read: readsSent(), unchecked: unchecked() }).toEqual({
+        committed: 0,
+        shown: { path: A, text: "typed\n", loading: false, missing: true },
+        read: [],
+        unchecked: false,
+      });
+    });
+
+    test("a tab with no unsaved text whose watcher's reload then finds no file, the root's lookup having found one place for the file: that place stays offered, and its file is looked up once (control)", async () => {
+      vi.mocked(api.search).mockResolvedValue([{ path: "archive/a.md", is_dir: false, mtime: null, size: 0 }]);
+      await reloadOutAsRootGoes();
+      const found = readTab("a")!.fileMissing?.suggestedPath ?? null;
+      reads[0]!.fail(notFound(A));
+      await settle();
+      await longAfter();
+
+      expect({ found, offered: readTab("a")!.fileMissing?.suggestedPath ?? null, shown: shown("a"), searched: searched(), unchecked: unchecked() }).toEqual({
+        found: "archive/a.md",
+        offered: "archive/a.md",
+        shown: { path: A, text: "hello\n", loading: false, missing: true },
+        searched: ["a.md"],
+        unchecked: false,
+      });
+    });
+
     test.each([
       ["other text", "other\n"],
       ["the tab's own text", "hello\n"],
@@ -2428,6 +2476,220 @@ describe("the watcher's check of whether a tab's file is there, heard once a lat
         shown: { path: A, text: "hello\n", loading: false, missing: false },
         asked: [A],
         unchecked: false,
+      });
+    });
+
+    test("a tab holding unsaved text, the root found gone before the watcher's word, whose read then finds the file: the tab is no longer missing, and keeps its text (control)", async () => {
+      files.set(A, "hello\n");
+      placeTyped();
+      await rootFoundGone();
+      watched("Removed", A);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      await longAfter();
+
+      expect({ shown: shown("a"), checked, searched: searched(), unchecked: unchecked() }).toEqual({
+        shown: { path: A, text: "typed\n", loading: false, missing: false },
+        checked: [A],
+        searched: ["a.md"],
+        unchecked: false,
+      });
+    });
+
+    describe("a tab holding unsaved text whose Save here is asked while the watcher's read is out", () => {
+      /// A tab holding unsaved text whose watcher's read is held as the root is found gone, and whose Save here then reads its path, that read held too: the two reads, the Save here's end, and the count of writes the page sent, each refused.
+      async function saveHereAsWatcherReads() {
+        placeTyped();
+        const watcher = holdCheck();
+        watched("Removed", A);
+        await vi.advanceTimersByTimeAsync(150);
+        await settle();
+        expect(checked, "fixture: the watcher's read is out").toEqual([A]);
+        await rootFoundGone();
+        expect({ missingAt: missingAt(), searched: searched() }, "fixture: the root's word marked the tab missing and looked its file up").toEqual({ missingAt: A, searched: ["a.md"] });
+        const write = vi.spyOn(api, "write").mockRejectedValue(new ApiError(500, "write refused"));
+        const own = holdCheck();
+        const saving = saveMissingTabHere("a");
+        await settle();
+        expect(checked, "fixture: the Save here's read is out").toEqual([A, A]);
+        return { watcher, own, saving, writes: () => write.mock.calls.length };
+      }
+
+      test("the watcher's read then finding no file, and the Save here's read no file either: the Save here sends its write, the tab stays missing, and its file is looked up once", async () => {
+        const { watcher, own, saving, writes } = await saveHereAsWatcherReads();
+        watcher.fail(notFound(A));
+        await settle();
+        own.fail(notFound(A));
+        await saving;
+        await settle();
+        await longAfter();
+
+        expect({ writes: writes(), searched: searched(), shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+          writes: 1,
+          searched: ["a.md"],
+          shown: { path: A, text: "typed\n", loading: false, missing: true },
+          checked: [A, A],
+          unchecked: false,
+        });
+      });
+
+      test.each([
+        ["finding the file", (r: ReturnType<typeof holdCheck>) => r.found()],
+        ["failing", (r: ReturnType<typeof holdCheck>) => r.fail(diskOnFire())],
+      ] as const)("the watcher's read then %s, and the Save here's read no file: the Save here sends its write, the tab stays missing, and its file is looked up once (control)", async (_what, answer) => {
+        const { watcher, own, saving, writes } = await saveHereAsWatcherReads();
+        answer(watcher);
+        await settle();
+        own.fail(notFound(A));
+        await saving;
+        await settle();
+        await longAfter();
+
+        expect({ writes: writes(), searched: searched(), shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+          writes: 1,
+          searched: ["a.md"],
+          shown: { path: A, text: "typed\n", loading: false, missing: true },
+          checked: [A, A],
+          unchecked: false,
+        });
+      });
+
+      test("the Save here's read finding no file and its write sent before the watcher's read then finds no file: the tab stays missing, and its file is looked up once", async () => {
+        const { watcher, own, saving, writes } = await saveHereAsWatcherReads();
+        own.fail(notFound(A));
+        await saving;
+        await settle();
+        const sent = writes();
+        watcher.fail(notFound(A));
+        await settle();
+        await longAfter();
+
+        expect({ sent, writes: writes(), searched: searched(), shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+          sent: 1,
+          writes: 1,
+          searched: ["a.md"],
+          shown: { path: A, text: "typed\n", loading: false, missing: true },
+          checked: [A, A],
+          unchecked: false,
+        });
+      });
+
+      test("the Save here's read finding no file and its write sent before the watcher's read then finds the file: the tab stays missing, and its file is looked up once (control)", async () => {
+        const { watcher, own, saving, writes } = await saveHereAsWatcherReads();
+        own.fail(notFound(A));
+        await saving;
+        await settle();
+        const sent = writes();
+        watcher.found();
+        await settle();
+        await longAfter();
+
+        expect({ sent, writes: writes(), searched: searched(), shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+          sent: 1,
+          writes: 1,
+          searched: ["a.md"],
+          shown: { path: A, text: "typed\n", loading: false, missing: true },
+          checked: [A, A],
+          unchecked: false,
+        });
+      });
+    });
+
+    describe("a tab whose load is reading as the root is found gone", () => {
+      /// The signal the page's first read of a whole file was sent with.
+      const firstReadSignal = () => vi.mocked(api.readStream).mock.calls[0]![1]!.signal!;
+
+      test.each([
+        ["a first open, the open then finding the file", async () => ({ id: await open(A), done: Promise.resolve() }), "valid\n"],
+        ["a Reload of a tab with no unsaved text, the Reload then finding the file with the tab's text", async () => {
+          place("a", A);
+          const done = reloadTabFromDisk("a");
+          await settle();
+          return { id: "a", done };
+        }, "hello\n"],
+      ] as const)("%s, the watcher then saying the file was removed: the load reads on, nothing more is read, and what the load read installs", async (_what, begin, text) => {
+        const { id, done } = await begin();
+        expect(asked(), "fixture: the load is reading").toEqual([A]);
+        await rootFoundGone();
+        expect(shown(id), "fixture: the root's word marked the tab missing, and it no longer reads as loading").toMatchObject({ loading: false, missing: true });
+        watched("Removed", A);
+        await vi.advanceTimersByTimeAsync(150);
+        await settle();
+        const during = { cut: firstReadSignal().aborted, asked: asked() };
+        reads[0]!.answer(text);
+        await done;
+        await settle();
+        await longAfter();
+
+        expect({ during, shown: shown(id), saved: readTab(id)!.saved, token: readTab(id)!.savedMtimeNs, asked: asked(), unchecked: holdsUncheckedFileText(readTab(id)!) }).toEqual({
+          during: { cut: false, asked: [A] },
+          shown: { path: A, text, loading: false, missing: false },
+          saved: text,
+          token: "2000000000",
+          asked: [A],
+          unchecked: false,
+        });
+      });
+
+      /// The root comes back once it was found gone under a Reload that still reads: the tab's Save here finds its file, so the tab is no longer missing, and the write it then sends is refused.
+      async function saveHereFindsTheFile(): Promise<void> {
+        await rootFoundGone();
+        expect(shown("a"), "fixture: the root's word marked the tab missing, and it no longer reads as loading").toMatchObject({ loading: false, missing: true });
+        files.set(A, "hello\n");
+        vi.spyOn(api, "write").mockRejectedValue(new ApiError(500, "write refused"));
+        await saveMissingTabHere("a");
+        await settle();
+        expect(shown("a"), "fixture: the Save here found the file").toEqual({ path: A, text: "hello\n", loading: false, missing: false });
+      }
+
+      test("a Reload of a tab with no unsaved text, the root back and found by the tab's Save here, and a refused attach then asking about the file: the check waits the Reload out and reads nothing, and the Reload's text installs", async () => {
+        place("a", A);
+        const reload = reloadTabFromDisk("a");
+        await settle();
+        await saveHereFindsTheFile();
+        checkFileAfterRefusedAttach("a", A);
+        await settle();
+        const during = { checked: [...checked], unchecked: unchecked() };
+        reads[0]!.answer("fresh\n");
+        await reload;
+        await settle();
+        await longAfter();
+
+        expect({ during, shown: shown("a"), checked, asked: asked(), unchecked: unchecked() }).toEqual({
+          during: { checked: [A], unchecked: true },
+          shown: { path: A, text: "fresh\n", loading: false, missing: false },
+          checked: [A],
+          asked: [A],
+          unchecked: false,
+        });
+      });
+
+      test("a Reload that superseded the watcher's reload of a tab with no unsaved text, the root back and found by the tab's Save here, the check's wait to ask again then running out: the check waits the Reload out and reads nothing, and the Reload's text installs", async () => {
+        place("a", A);
+        watched("Removed", A);
+        await vi.advanceTimersByTimeAsync(150);
+        await settle();
+        expect(asked(), "fixture: the watcher's reload is out").toEqual([A]);
+        const reload = reloadTabFromDisk("a");
+        await settle();
+        reads[0]!.fail(notFound(A));
+        await settle();
+        await saveHereFindsTheFile();
+        // The check's first wait to ask again.
+        await vi.advanceTimersByTimeAsync(1_000);
+        await settle();
+        const during = { read: readsSent(), unchecked: unchecked() };
+        reads[1]!.answer("fresh\n");
+        await reload;
+        await settle();
+        await longAfter();
+
+        expect({ during, shown: shown("a"), read: readsSent(), unchecked: unchecked() }).toEqual({
+          during: { read: [A, A, A], unchecked: true },
+          shown: { path: A, text: "fresh\n", loading: false, missing: false },
+          read: [A, A, A],
+          unchecked: false,
+        });
       });
     });
   });
@@ -2760,6 +3022,396 @@ describe("the watcher's check of whether a tab's file is there, heard once a lat
         shown: { path: B, text: "hello\n", loading: false, missing: false },
         read: [],
         unchecked: false,
+      });
+    });
+  });
+
+  describe("the watcher's check of a tab told by another word that its file is gone between two steps of the check", () => {
+    test.each([
+      ["holding unsaved text", "typed\n"],
+      ["with no unsaved text", "hello\n"],
+    ] as const)("a tab %s told that its file is gone as the check commits its editor's input: nothing is read, the tab stays missing, and its file is looked up once", async (_what, text) => {
+      files.set(A, "hello\n");
+      place("a", A, "hello\n", { content: text });
+      const unregister = registerPendingEditFlush("a", { send: () => markTabFileMissing("a"), hold: () => false });
+      try {
+        watched("Removed", A);
+        await vi.advanceTimersByTimeAsync(150);
+        await settle();
+      } finally {
+        unregister();
+      }
+      reads[0]?.answer("hello\n");
+      await settle();
+      await longAfter();
+
+      expect({ shown: shown("a"), read: readsSent(), searched: searched(), unchecked: unchecked() }).toEqual({
+        shown: { path: A, text, loading: false, missing: true },
+        read: [],
+        searched: ["a.md"],
+        unchecked: false,
+      });
+    });
+
+    test("a tab with no unsaved text whose watcher's reload finds no file, told again that its file is gone before the check takes the reload's end: its file is looked up once, for the later word", async () => {
+      place("a", A);
+      watched("Removed", A);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      expect(asked(), "fixture: the watcher's reload is out").toEqual([A]);
+      reads[0]!.fail(notFound(A));
+      // Turn by turn until the reload's own mark is set: the check has not taken the reload's end yet.
+      for (let turn = 0; turn < 100 && readTab("a")!.fileMissing === null; turn += 1) await Promise.resolve();
+      expect({ missing: shown("a")!.missing, searched: searched() }, "fixture: the reload marked the tab missing, and nothing is looked up yet").toEqual({ missing: true, searched: [] });
+      markTabFileMissing("a");
+      await settle();
+      await longAfter();
+
+      expect({ shown: shown("a"), searched: searched(), asked: asked(), unchecked: unchecked() }).toEqual({
+        shown: { path: A, text: "hello\n", loading: false, missing: true },
+        searched: ["a.md"],
+        asked: [A],
+        unchecked: false,
+      });
+    });
+  });
+
+  describe("the watcher's check of a drawing whose degraded session attaches while the check is under way", () => {
+    const D = "notes/a.excalidraw";
+    /// The drawing's session says its state, or lets go of the tab (null), as the session's own status callback and its release do.
+    const session = (state: "degraded" | "connecting" | "reconnecting" | "attached" | null) => setTabDocState(readTab("a")!, state === null ? null : { state, peers: 0 });
+
+    afterEach(async () => {
+      // A load a case left reading ends here, so it holds no controller of tab "a" into the next case.
+      for (const r of reads) r.fail(new ApiError(500, "case over"));
+      await settle();
+    });
+
+    test("a drawing holding unsaved text whose session attaches while the watcher's read is out, the read then finding the file: the tab's text is checked, and the session letting go asks nothing more", async () => {
+      place("a", D, "hello\n", { content: "typed\n" });
+      session("degraded");
+      const read = holdCheck();
+      watched("Removed", D);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      expect(checked, "fixture: the watcher's read is out").toEqual([D]);
+      session("attached");
+      read.found();
+      await settle();
+      const attached = unchecked();
+      session(null);
+      await settle();
+      await longAfter();
+
+      expect({ attached, shown: shown("a"), read: readsSent(), unchecked: unchecked() }).toEqual({
+        attached: false,
+        shown: { path: D, text: "typed\n", loading: false, missing: false },
+        read: [D],
+        unchecked: false,
+      });
+    });
+
+    test("a drawing holding unsaved text whose session attaches after the watcher's read found the file: the tab's text is checked, and the session letting go asks nothing more (control)", async () => {
+      place("a", D, "hello\n", { content: "typed\n" });
+      session("degraded");
+      const read = holdCheck();
+      watched("Removed", D);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      expect(checked, "fixture: the watcher's read is out").toEqual([D]);
+      read.found();
+      await settle();
+      session("attached");
+      await settle();
+      const attached = unchecked();
+      session(null);
+      await settle();
+      await longAfter();
+
+      expect({ attached, shown: shown("a"), read: readsSent(), unchecked: unchecked() }).toEqual({
+        attached: false,
+        shown: { path: D, text: "typed\n", loading: false, missing: false },
+        read: [D],
+        unchecked: false,
+      });
+    });
+
+    test("a drawing holding unsaved text whose session attaches while the watcher's word waits: nothing is read, the tab's text is checked from the attachment on, and the session letting go asks nothing more", async () => {
+      place("a", D, "hello\n", { content: "typed\n" });
+      session("degraded");
+      watched("Removed", D);
+      await vi.advanceTimersByTimeAsync(50);
+      session("attached");
+      const attached = unchecked();
+      await vi.advanceTimersByTimeAsync(100);
+      await settle();
+      const waited = { read: readsSent(), unchecked: unchecked() };
+      session(null);
+      await settle();
+      await longAfter();
+
+      expect({ attached, waited, shown: shown("a"), read: readsSent(), unchecked: unchecked() }).toEqual({
+        attached: false,
+        waited: { read: [], unchecked: false },
+        shown: { path: D, text: "typed\n", loading: false, missing: false },
+        read: [],
+        unchecked: false,
+      });
+    });
+
+    test("a drawing holding unsaved text whose session attaches and then lets go while the watcher's read is out, the read then finding no file: the tab is not marked missing, its file is not looked up, and its text is checked", async () => {
+      place("a", D, "hello\n", { content: "typed\n" });
+      session("degraded");
+      const read = holdCheck();
+      watched("Removed", D);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      expect(checked, "fixture: the watcher's read is out").toEqual([D]);
+      session("attached");
+      session(null);
+      read.fail(notFound(D));
+      await settle();
+      await longAfter();
+
+      expect({ shown: shown("a"), read: readsSent(), searched: searched(), unchecked: unchecked() }).toEqual({
+        shown: { path: D, text: "typed\n", loading: false, missing: false },
+        read: [D],
+        searched: [],
+        unchecked: false,
+      });
+    });
+
+    test.each([
+      ["finding other text", (r: Read) => r.answer("other\n")],
+      ["finding no file", (r: Read) => r.fail(notFound(D))],
+      ["failing", (r: Read) => r.fail(diskOnFire())],
+    ] as const)("a drawing with no unsaved text whose session attaches while the watcher's reload reads, the reload then %s: the tab keeps its text, is not marked missing and says nothing, its text is checked, and the session letting go asks nothing more", async (_what, answer) => {
+      const posted = notices();
+      place("a", D);
+      session("degraded");
+      watched("Removed", D);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      expect(asked(), "fixture: the watcher's reload is out").toEqual([D]);
+      session("attached");
+      answer(reads[0]!);
+      await settle();
+      const attached = unchecked();
+      session(null);
+      await settle();
+      await longAfter();
+
+      expect({ attached, posted, shown: shown("a"), saved: readTab("a")!.saved, read: readsSent(), unchecked: unchecked() }).toEqual({
+        attached: false,
+        posted: [],
+        shown: { path: D, text: "hello\n", loading: false, missing: false },
+        saved: "hello\n",
+        read: [D],
+        unchecked: false,
+      });
+    });
+
+    test("a drawing holding unsaved text whose session attached after the watcher's word, the watcher then saying again that the file was removed: that word waits for the session, and comes back to the files route once the session lets go with no answer, whose read marks the tab missing (control)", async () => {
+      place("a", D, "hello\n", { content: "typed\n" });
+      session("degraded");
+      watched("Removed", D);
+      await vi.advanceTimersByTimeAsync(50);
+      session("attached");
+      await vi.advanceTimersByTimeAsync(100);
+      await settle();
+      watched("Removed", D);
+      await settle();
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      const held = { read: readsSent(), unchecked: unchecked() };
+      session(null);
+      await settle();
+      await longAfter();
+
+      expect({ held, shown: shown("a"), read: readsSent(), unchecked: unchecked() }).toEqual({
+        held: { read: [], unchecked: true },
+        shown: { path: D, text: "typed\n", loading: false, missing: true },
+        read: [D],
+        unchecked: false,
+      });
+    });
+
+    test("a drawing holding unsaved text whose session connects while the watcher's read is out, the read then finding the file, and the session then letting go with no answer: the word comes back to the files route, whose read marks the tab missing (control)", async () => {
+      place("a", D, "hello\n", { content: "typed\n" });
+      const read = holdCheck();
+      watched("Removed", D);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      expect(checked, "fixture: the watcher's read is out").toEqual([D]);
+      session("connecting");
+      read.found();
+      await settle();
+      const connecting = unchecked();
+      session(null);
+      await settle();
+      await longAfter();
+
+      expect({ connecting, shown: shown("a"), read: readsSent(), unchecked: unchecked() }).toEqual({
+        connecting: true,
+        shown: { path: D, text: "typed\n", loading: false, missing: true },
+        read: [D, D],
+        unchecked: false,
+      });
+    });
+
+    test("a tab holding unsaved text whose watcher's check said nothing, its live session connecting as the check asks again, the tab then told its file is gone and given its own text back by a Reload while the session reconnects: its text is not held unchecked (control)", async () => {
+      placeTyped();
+      everyCheckFails(diskOnFire);
+      scheduleMissingFileCheck("a", A);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      session("connecting");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settle();
+      const passed = unchecked();
+      markTabFileMissing("a");
+      session("reconnecting");
+      void reloadTabFromDisk("a");
+      await settle();
+      expect(asked(), "fixture: the Reload's read is out").toEqual([A]);
+      reads[0]!.answer("typed\n");
+      await settle();
+
+      expect({ passed, shown: shown("a"), checked, unchecked: unchecked() }).toEqual({
+        passed: true,
+        shown: { path: A, text: "typed\n", loading: false, missing: false },
+        checked: [A],
+        unchecked: false,
+      });
+    });
+
+    test("a drawing holding unsaved text whose move's end asks about its file while its session is degraded, the session attaching while that read is out, the read saying nothing: the move's check stands, and asks again once its wait runs out, whose read ends it (control)", async () => {
+      place("a", D, "hello\n", { content: "typed\n" });
+      session("degraded");
+      const read = holdCheck();
+      await moveWithNoAnswer();
+      expect(checked, "fixture: the move's end's read is out").toEqual([D]);
+      session("attached");
+      files.set(D, "hello\n");
+      read.fail(diskOnFire());
+      await settle();
+      const attached = unchecked();
+      await longAfter();
+
+      expect({ attached, shown: shown("a"), read: readsSent(), unchecked: unchecked() }).toEqual({
+        attached: true,
+        shown: { path: D, text: "typed\n", loading: false, missing: false },
+        read: [D, D],
+        unchecked: false,
+      });
+    });
+  });
+
+  describe("the watcher's reload of a tab whose first open failed, its check answered while the reload reads", () => {
+    afterEach(async () => {
+      // A load a case left reading ends here, so it holds no controller of its tab into the next case.
+      for (const r of reads) r.fail(new ApiError(500, "case over"));
+      await settle();
+    });
+
+    /// Opens `path` in a tab whose first read fails, then lets the watcher's word that the file was removed run out: the id of the tab, its reload out.
+    async function failedOpenReloading(path: string): Promise<string> {
+      const id = await open(path);
+      reads[0]!.fail(diskOnFire());
+      await settle();
+      expect(readTab(id)!.error, "fixture: the first open failed").toBe("disk on fire");
+      scheduleMissingFileCheck(id, path);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      expect(asked(), "fixture: the watcher's reload is out").toEqual([path, path]);
+      return id;
+    }
+
+    test.each([
+      ["finding the file", (r: Read) => r.answer("hello\n")],
+      ["finding no file", (r: Read) => r.fail(notFound(A))],
+    ] as const)("the word that the file is back, the reload then %s: the tab shows its first open's failure again, with no text, and is not marked missing", async (_what, answer) => {
+      const id = await failedOpenReloading(A);
+      watched("Created", A);
+      answer(reads[1]!);
+      await settle();
+      await longAfter();
+
+      expect({ shown: shown(id), error: readTab(id)!.error, asked: asked() }).toEqual({
+        shown: { path: A, text: "", loading: false, missing: false },
+        error: "disk on fire",
+        asked: [A, A],
+      });
+    });
+
+    test("a Reload asked for once the word that the file is back ended the check, the watcher's reload then finding the file: the Reload reads on with no error shown, and installs the file's text (control)", async () => {
+      const id = await failedOpenReloading(A);
+      watched("Created", A);
+      void reloadTabFromDisk(id);
+      await settle();
+      expect(asked(), "fixture: the Reload's read is out").toEqual([A, A, A]);
+      reads[1]!.answer("old\n");
+      await settle();
+      const reading = { loading: readTab(id)!.loading, error: readTab(id)!.error };
+      reads[2]!.answer("hello\n");
+      await settle();
+      await longAfter();
+
+      expect({ reading, shown: shown(id), error: readTab(id)!.error }).toEqual({
+        reading: { loading: true, error: null },
+        shown: { path: A, text: "hello\n", loading: false, missing: false },
+        error: null,
+      });
+    });
+
+    test("a drawing with no unsaved text saved while the watcher's reload read, whose session connects as that reload finds the file and then lets go with no answer, the word's next reload then ended by the word that the file is back and finding no file: the save's word that the file is still loading ends with that read, and the tab keeps its text (control)", async () => {
+      const D = "notes/a.excalidraw";
+      place("a", D);
+      watched("Removed", D);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      await saveTab(readTab("a")!);
+      setTabDocState(readTab("a")!, { state: "connecting", peers: 0 });
+      reads[0]!.answer("hello\n");
+      await settle();
+      setTabDocState(readTab("a")!, null);
+      await vi.advanceTimersByTimeAsync(150);
+      await settle();
+      expect(asked(), "fixture: the word's next reload is out").toEqual([D, D]);
+      watched("Created", D);
+      reads[1]!.fail(notFound(D));
+      await settle();
+      await longAfter();
+
+      expect({ shown: shown("a"), error: readTab("a")!.error, asked: asked() }).toEqual({
+        shown: { path: D, text: "hello\n", loading: false, missing: false },
+        error: null,
+        asked: [D, D],
+      });
+    });
+
+    test("a draft whose first open failed, its reload ended by the word that its file is back and then finding the file: its close keeps the draft's file, as a failed read's close does", async () => {
+      const discard = vi.spyOn(api, "discardDraft").mockResolvedValue(undefined);
+      const inspect = vi.spyOn(api, "inspectDraft").mockResolvedValue({ path: DRAFT, name: "untitled-9", file_count: 1, dir_count: 0, total_size: 0, has_attachments: false });
+      const id = await failedOpenReloading(DRAFT);
+      cancelMissingFileCheck(id);
+      reads[1]!.answer("words\n");
+      await settle();
+      const before = readTab(id)!.error;
+      const close = closeTab(PANE, id);
+      await settle();
+      // A close that asks waits on the dialog: it is answered here, so the case ends either way.
+      const dialog = draftCloseState.open;
+      if (dialog) resolveDraftClose("cancel");
+      await close;
+      await settle();
+
+      expect({ before, dialog, open: readTab(id) !== undefined, discarded: discard.mock.calls.length, inspected: inspect.mock.calls.length }).toEqual({
+        before: "disk on fire",
+        dialog: false,
+        open: false,
+        discarded: 0,
+        inspected: 0,
       });
     });
   });
