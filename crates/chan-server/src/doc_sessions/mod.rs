@@ -660,6 +660,13 @@ struct PushHooks {
     /// text, under the state lock and before its issue point reads its flag
     /// and its deadline, so it runs to its end without waiting for anything.
     before_equal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Told where the next whole-text write that merges is about to wait
+    /// for the io lock.
+    merge_io_wait: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Holds the next whole-text write that merges once it holds the io
+    /// lock, before it reads its deadline to settle a standing intent or to
+    /// begin its merge's job.
+    before_merge: Mutex<Option<RecordGate>>,
 }
 
 #[cfg(test)]
@@ -719,6 +726,29 @@ impl PushHooks {
             .take();
         if let Some(hook) = hook {
             hook();
+        }
+    }
+
+    fn at_merge_io_wait(&self) {
+        let told = self
+            .merge_io_wait
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(told) = told {
+            let _ = told.send(());
+        }
+    }
+
+    async fn wait_before_merge(&self) {
+        let gate = self
+            .before_merge
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
         }
     }
 
@@ -3825,8 +3855,9 @@ pub(crate) struct Issue<'a> {
     /// slot and the slot's repair), each answering
     /// [`HttpWriteError::Unrecorded`] with `issued` false, and what the issue
     /// point reads again with the flag. A settlement of the session's own
-    /// standing intent, which a merge runs first, is begun only before it
-    /// and runs to its end ([`DocSession::merge_whole_text`]).
+    /// standing intent, which a merge runs first, and the merge's job are
+    /// each begun only before it, and a settlement begun runs to its end
+    /// ([`DocSession::merge_whole_text`]).
     pub(crate) deadline: Option<Instant>,
 }
 
@@ -6037,6 +6068,70 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
     }
 
+    /// Hear where this session's next whole-text write that merges is about
+    /// to wait for the io lock: with the lock held, it has parked there.
+    #[cfg(test)]
+    pub(crate) fn test_on_next_merge_io_wait(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (told, heard) = tokio::sync::oneshot::channel();
+        *self
+            .push_hooks
+            .merge_io_wait
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(told);
+        heard
+    }
+
+    /// Hold this session's next whole-text write that merges at its gate
+    /// once it holds the io lock, before it reads its deadline to settle a
+    /// standing intent or to begin its merge's job: the caller can let the
+    /// deadline pass there.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_merge(&self, gate: RecordGate) {
+        *self
+            .push_hooks
+            .before_merge
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Put in this session's slot an outstanding intent of its head, noted
+    /// maybe published, as a flush whose writer answered `Unknown` leaves
+    /// it, its state saying so.
+    #[cfg(test)]
+    pub(crate) fn test_leave_a_maybe_published_intent(&self) {
+        let (intent, text, baseline) = {
+            let st = self.lock_state();
+            (
+                journal::Intent::of(st.image.version, &st.text),
+                st.text.clone(),
+                st.baseline.content.clone(),
+            )
+        };
+        self.record_slot
+            .try_lock()
+            .expect("the slot is free")
+            .intent = Some(Box::new(SlotIntent {
+            intent,
+            bytes: Arc::from(text.as_str()),
+            overwrite: false,
+            over: Over::Baseline(baseline),
+            note: IntentNote::MaybePublished,
+        }));
+        self.lock_state().intent_outstanding = true;
+    }
+
+    /// Whether this session's slot, free, holds an outstanding intent noted
+    /// maybe published, and whether its state says one is outstanding.
+    #[cfg(test)]
+    pub(crate) fn test_maybe_published_intent(&self) -> (bool, bool) {
+        let held = self.record_slot.try_lock().is_ok_and(|slot| {
+            slot.intent
+                .as_ref()
+                .is_some_and(|held| held.note == IntentNote::MaybePublished)
+        });
+        (held, self.lock_state().intent_outstanding)
+    }
+
     /// Call `hook` with this session's path where its next push or
     /// whole-text write lets go of the slot: once `SlotHeld`'s own drop has
     /// run and before the guard is released, whichever way it ends.
@@ -6733,10 +6828,11 @@ impl DocSession {
     /// `issue` bounds what happens before the step is issued: each wait
     /// before then (the io lock of a merge and the merge's job, a look at the
     /// file, the diff, the record slot, the slot's repair) ends by its
-    /// deadline as well as the record deadline, and one that does not is
-    /// [`HttpWriteError::Unrecorded`] with nothing issued. A settlement of
-    /// the session's standing intent, which a merge runs first, is begun
-    /// only before the deadline and then runs to its end
+    /// deadline, the record slot's and the repair's by the record deadline
+    /// too, and one that does not is [`HttpWriteError::Unrecorded`] with
+    /// nothing issued. A settlement of the session's standing intent, which
+    /// a merge runs first, and the merge's job are begun only before the
+    /// deadline, and a settlement begun runs to its end
     /// ([`Self::merge_whole_text`]). Its flag and its
     /// deadline are read again at the issue point, immediately before an
     /// equal text is taken at 3 (whose forced flush writes a head left dirty)
@@ -6790,13 +6886,15 @@ impl DocSession {
         let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
         let merged;
         let (new_text, proof, _io) = if persisted && preconditions.names_nothing() {
+            #[cfg(test)]
+            self.push_hooks.at_merge_io_wait();
             let Some(io) = issue.wait(self.lock_io(cover)).await else {
                 return Err(unissued("the io lock was not free by the issue deadline"));
             };
-            let (answer, io) = self
+            let (merge, io) = self
                 .merge_whole_text(workspace, self_writes, new_text, editors, io, issue)
-                .await;
-            match answer? {
+                .await?;
+            match merge {
                 WholeTextMerge::Refused {
                     outcome,
                     epoch,
@@ -6814,7 +6912,7 @@ impl DocSession {
                         return Ok(Self::refused(&st, stale_outcome(&st)));
                     }
                     merged = text;
-                    (merged.as_str(), Some(WriteProof::Merged(base)), io)
+                    (merged.as_str(), Some(WriteProof::Merged(base)), Some(io))
                 }
             }
         } else if looks_at_the_file(persisted) {
@@ -7328,10 +7426,11 @@ impl DocSession {
     /// ends LF), into this session, as an edit another program made to the
     /// file is merged: three ways, from the durable baseline, with the
     /// authority. Runs under the io lock's guard `io`, which the caller took
-    /// and gets back, so that no flush, reconcile or settlement moves the
-    /// file, the baseline or an intent until the caller lets it go. Answers
-    /// the text to record and what it was merged from, or the refusal;
-    /// nothing of the session changes here but what a settlement changes.
+    /// and gets back with the text or the refusal, so that no flush,
+    /// reconcile or settlement moves the file, the baseline or an intent
+    /// until the caller lets it go; an error lets it go here. Answers the
+    /// text to record and what it was merged from, or the refusal; nothing
+    /// of the session changes here but what a settlement changes.
     ///
     /// 1. A standing flush intent is settled first ([`settle_first`]), unless
     ///    `issue`'s deadline has passed, which is
@@ -7355,11 +7454,11 @@ impl DocSession {
     ///    a disk fold's are. Overlapping edits, no usable common base or a
     ///    merge past its budget refuse the write as stale, and its text is
     ///    never taken as the file's. A merged text over the write limit read
-    ///    with the base is too large. The wait for the job ends by `issue`'s
-    ///    deadline ([`Self::off_lock_held_by`]): past it, unrecorded with
-    ///    nothing issued, the guard gone with the job, which lets the lock go
-    ///    once its merge is done and its text unread. The guard comes back
-    ///    in every other answer.
+    ///    with the base is too large. A deadline already passed begins no
+    ///    job, and the wait for one begun ends by `issue`'s deadline
+    ///    ([`Self::off_lock_held_by`]): past it, either way, unrecorded with
+    ///    nothing issued, the guard let go, or gone with the job, which lets
+    ///    the lock go once its merge is done and its text unread.
     async fn merge_whole_text(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -7368,7 +7467,9 @@ impl DocSession {
         editors: &Freezes,
         mut io: IoGuard,
         issue: Issue<'_>,
-    ) -> (Result<WholeTextMerge, HttpWriteError>, Option<IoGuard>) {
+    ) -> Result<(WholeTextMerge, IoGuard), HttpWriteError> {
+        #[cfg(test)]
+        self.push_hooks.wait_before_merge().await;
         let mut settled = Settle::Gone;
         if self.lock_state().intent_outstanding
             && !editors.held()
@@ -7377,7 +7478,7 @@ impl DocSession {
             if issue.missed() {
                 let missed =
                     NotRecorded::new("the issue deadline passed before the settlement", None);
-                return (Err(self.unissued(missed)), Some(io));
+                return Err(self.unissued(missed));
             }
             (settled, io) = settle_first(self, workspace, self_writes, io).await;
         }
@@ -7389,16 +7490,16 @@ impl DocSession {
                 None => None,
             };
             if let Some(outcome) = refused {
-                return (Ok(WholeTextMerge::refused(&st, outcome)), Some(io));
+                return Ok((WholeTextMerge::refused(&st, outcome), io));
             }
             let base = MergeBase::of(&st);
             if incoming == st.text {
                 let text = st.text.clone();
-                return (Ok(WholeTextMerge::Merged { text, base }), Some(io));
+                return Ok((WholeTextMerge::Merged { text, base }, io));
             }
             if !file_proved(&st) {
                 let refused = WholeTextMerge::refused(&st, stale_outcome(&st));
-                return (Ok(refused), Some(io));
+                return Ok((refused, io));
             }
             (
                 base,
@@ -7413,23 +7514,23 @@ impl DocSession {
                 .map(normalize_lf)
         };
         let Some((merged, io)) = self.off_lock_held_by(io, issue, merge).await else {
-            let missed = NotRecorded::new("the merge did not end by the issue deadline", None);
-            return (Err(self.unissued(missed)), None);
+            let missed = NotRecorded::new(
+                "no merge was done under the io lock by the issue deadline",
+                None,
+            );
+            return Err(self.unissued(missed));
         };
         // A job that failed merged nothing, as a merge with no result.
         let Some(text) = merged.flatten() else {
             let st = self.lock_state();
-            return (
-                Ok(WholeTextMerge::refused(&st, stale_outcome(&st))),
-                Some(io),
-            );
+            return Ok((WholeTextMerge::refused(&st, stale_outcome(&st)), io));
         };
         if text.len() as u64 > limit {
             let bytes = text.len() as u64;
             let too_large = ApplyError::DocTooLarge { bytes, limit };
-            return (Err(HttpWriteError::Apply(too_large)), Some(io));
+            return Err(HttpWriteError::Apply(too_large));
         }
-        (Ok(WholeTextMerge::Merged { text, base }), Some(io))
+        Ok((WholeTextMerge::Merged { text, base }, io))
     }
 
     /// Take a replacing upload of this session's file: its `body`, staged
@@ -7552,7 +7653,7 @@ impl DocSession {
         if !judged_file_proved(&self.lock_state(), file.as_ref()) {
             return UploadEnd::Refused(UploadRefusal::Moved);
         }
-        let (answer, io) = self
+        let merged = self
             .merge_whole_text(
                 workspace,
                 self_writes,
@@ -7562,9 +7663,9 @@ impl DocSession {
                 Issue::unbounded(),
             )
             .await;
-        let (text, base) = match answer {
-            Ok(WholeTextMerge::Merged { text, base }) => (Arc::<str>::from(text), base),
-            Ok(WholeTextMerge::Refused { outcome, .. }) => {
+        let (text, base, io) = match merged {
+            Ok((WholeTextMerge::Merged { text, base }, io)) => (Arc::<str>::from(text), base, io),
+            Ok((WholeTextMerge::Refused { outcome, .. }, _)) => {
                 return UploadEnd::Refused(UploadRefusal::Session(outcome));
             }
             Err(HttpWriteError::Apply(error)) => {
@@ -7573,11 +7674,6 @@ impl DocSession {
             Err(HttpWriteError::Unrecorded { .. } | HttpWriteError::Cancelled) => {
                 return UploadEnd::Refused(UploadRefusal::Unrecorded);
             }
-        };
-        // Only a merge past an issue deadline answers no guard, and an
-        // upload's merge has none.
-        let Some(io) = io else {
-            return UploadEnd::Failed;
         };
         // Off every lock but the io lock: the update that makes the text,
         // where it is not the head's, and the guarded intent, which hashes
@@ -7986,17 +8082,23 @@ impl DocSession {
         }
     }
 
-    /// [`Self::off_lock_held`] for a whole-text write, its wait for the job,
-    /// and for the lock again after a job that failed, ended by `issue`'s
-    /// deadline where it has one: past it, none. The job keeps the guard
-    /// until its work is done and lets it go with its value unread, so
-    /// nothing it computed is used and the lock is never let go under it.
+    /// [`Self::off_lock_held`] for a whole-text write, ended by `issue`'s
+    /// deadline where it has one: past it, none. A deadline already passed
+    /// begins no job and lets `io` go at once, since a job begun then would
+    /// hold the lock through a merge whose value nobody reads. Otherwise the
+    /// wait for the job, and for the lock again after a job that failed,
+    /// ends by the deadline; the job keeps the guard until its work is done
+    /// and lets it go with its value unread, so nothing it computed is used
+    /// and the lock is never let go under it.
     async fn off_lock_held_by<T: Send + 'static>(
         &self,
         io: IoGuard,
         issue: Issue<'_>,
         job: impl FnOnce() -> T + Send + 'static,
     ) -> Option<(Option<T>, IoGuard)> {
+        if issue.missed() {
+            return None;
+        }
         let (ran, cover) = self.spawn_off_lock(io, job);
         match issue.wait(ran).await? {
             Ok((out, io)) => Some((Some(out), io)),
@@ -12997,7 +13099,12 @@ impl DocRegistry {
     /// caller's future: a caller that stops waiting (a hosted call past its
     /// deadline, [`Self::http_writer`]) leaves it running, and a later
     /// caller waits for that same inventory rather than beginning another,
-    /// so one inventory runs per registry however many waits end early.
+    /// so this begins at most one inventory per registry however many waits
+    /// end early. A registry whose records were loaded has its cell set
+    /// already ([`Self::load_records`], which runs an inventory of its own
+    /// each time it loads them), so this waits for nothing there: the bound
+    /// a hosted call puts on this wait ([`Self::http_writer`],
+    /// [`Self::disk_writer`]) serves a registry used before its load.
     pub(crate) async fn ensure_inventory(&self, workspace: &Arc<Workspace>) {
         if self.inventoried.initialized() {
             return;
@@ -13124,12 +13231,17 @@ impl DocRegistry {
     /// end by the cutoff, each admission is let go where it is of another
     /// generation ([`in_generation`]), and a detached load reads the cutoff
     /// before it loads anything ([`Self::load_guarded`]), each answering
-    /// [`AttachError::Busy`]. A wait the cutoff ends leaves nothing done: the
-    /// inventory goes on in its own task for the next caller
-    /// ([`Self::ensure_inventory`]), and a look's job only reads. Whether the
-    /// path's recovery is marked is read from memory ([`recovery::marked`]),
-    /// with nothing to wait for. A route passes neither, and waits as long as
-    /// each of those takes.
+    /// [`AttachError::Busy`]. A cut wait for the inventory or for a look at
+    /// the path's history leaves nothing done: the inventory goes on in its
+    /// own task for the next caller ([`Self::ensure_inventory`]), and a
+    /// look's job only reads. A detached load whose job read the cutoff
+    /// before it passed is not undone by a cut wait: the job runs
+    /// [`attach_load`] to its end, with what that settles in the store (the
+    /// drafts it keeps, the files it sets aside), and the session it built
+    /// is dropped, never put in the registry. Whether the path's recovery is
+    /// marked is read from memory ([`recovery::marked`]), with nothing to
+    /// wait for. A route passes neither, and waits as long as each of those
+    /// takes.
     pub(crate) async fn http_writer(
         &self,
         workspace: &Arc<Workspace>,
