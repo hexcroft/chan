@@ -5989,6 +5989,29 @@ class ParenthesizedPathTypeTests(PinCase):
                 _seed, result = run_seed([_tail(body)], adding(FIXTURE_POLICY, "wrapper_calls", entry))
                 self.assertPasses(result)
 
+    def test_a_subject_under_attributes_or_a_binder_makes_a_wrapper(self) -> None:
+        # The signature after the fn's name, up to its body.
+        shapes = {
+            "a for<..> binder on a where subject": "<P>(path: &P) -> Result<(), String> where for<'a> P: AsRef<std::path::Path>",
+            "an outer attribute on an inline parameter": "<#[allow(dead_code)] P: AsRef<std::path::Path>>(path: &P) -> Result<(), String>",
+        }
+        for label, signature in shapes.items():
+            with self.subTest(shape=label):
+                def body(mark: str, signature: str = signature) -> list:
+                    header = f" {EXPECT}" if mark == "header" else ""
+                    call = f" {EXPECT}" if mark == "call" else ""
+                    return [_tail(
+                        f"fn save_note{signature} {{{header}\n"
+                        f"    crate::store::save_toml(path.as_ref(), &0u8){call}\n}}\n"
+                    )]
+
+                self.assertMarked(body("call"), "wrapper-call")
+                listed = adding(FIXTURE_POLICY, "wrapper_calls", walk.WrapperCall(FILES_RS, "save_note", "crate::store::save_toml", "path.as_ref()"))
+                self.assertMarked(body("header"), "wrapper-unlisted", listed)
+                _seed, result = run_seed(body(""), adding(listed, "wrappers", walk.Wrapper(FILES_RS, "save_note", "path")))
+                self.assertPasses(result)
+                self.assertIn((FILES_RS, "save_note", "path"), result.wrappers)
+
 
 # Path forms of collision names that reach the raw workspace, the facade,
 # its read view or the standalone stores without a collision site.
@@ -6815,6 +6838,103 @@ class WrapperValueScopeTests(PinCase):
                 self.assertPasses(result)
 
 
+class PathArgumentsAndConstBlocksBindNothingTests(PinCase):
+    """No name inside a pattern's turbofish or qualified path `<..>` binds,
+    a type argument or a block in a const argument alike, nor does a `let`
+    inside an inline `const { .. }`: the wrapper name read after such a
+    pattern stays the wrapper's. A pattern level whose `<` and `>` do not
+    pair binds nothing. A name beside a turbofish still binds."""
+
+    USE = WrapperValueScopeTests.USE
+    BLOCK = "{ let save_toml = 1usize; save_toml }"
+    FULL = "trait Full {\n    const MAX: u8;\n}\n\nimpl Full for [u8; 1] {\n    const MAX: u8 = u8::MAX;\n}\n"
+    assertWrapperValues = WrapperValueScopeTests.assertWrapperValues
+
+    def test_a_name_inside_path_arguments_binds_nothing(self) -> None:
+        phantom = f"std::marker::PhantomData::<[u8; {self.BLOCK}]>"
+        bound = f"<[u8; {self.BLOCK}] as Full>::MAX"
+        self.assertWrapperValues({
+            "a let pattern's const argument": [
+                _body(self.USE + f"let {phantom} = std::marker::PhantomData;\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "a fn parameter pattern's const argument": [
+                _top(self.USE),
+                _tail(
+                    f"fn keep(\n    {phantom}: std::marker::PhantomData<[u8; 1]>,\n    path: &std::path::Path,\n) {{\n"
+                    f"    let f = save_toml; {EXPECT}\n}}\n"
+                ),
+            ],
+            "a closure parameter pattern's const argument": [
+                _body(self.USE + f"let g = |{phantom}: std::marker::PhantomData<[u8; 1]>| {{\n    let f = save_toml; {EXPECT}\n}};\n")
+            ],
+            # The type argument reads as the wrapper's name too: the walk
+            # does not tell a lowercase type from a value.
+            "a lowercase type argument": [
+                _top(self.USE + "#[allow(non_camel_case_types)]\ntype save_toml = u8;\n"),
+                _body(
+                    f"let std::marker::PhantomData::<save_toml> = std::marker::PhantomData; {EXPECT}\n"
+                    f"let f = save_toml; {EXPECT}\n"
+                ),
+            ],
+            "a let range bound's qualified type": [
+                _top(self.FULL), _body(self.USE + f"let 0u8..={bound} = 0u8;\nlet f = save_toml; {EXPECT}\n")
+            ],
+            "an if let range bound's qualified type": [
+                _top(self.FULL), _body(self.USE + f"if let 1u8..={bound} = 0u8 {{\n    let f = save_toml; {EXPECT}\n}}\n")
+            ],
+        })
+
+    def test_a_let_inside_an_inline_const_binds_nothing(self) -> None:
+        # rustc rejects an inline const as a pattern, but a `|` after a
+        # range pattern may read the tokens up to the next `|` as a
+        # closure's parameters, and those may hold an inline const.
+        self.assertWrapperValues({
+            "an inline const read as a closure's parameters": [
+                _body(
+                    self.USE + "if let 10.. | 0 = const { let save_toml = 0u8; save_toml } | ({\n"
+                    f"    let f = save_toml; {EXPECT}\n    0u8\n}}) {{}}\n"
+                )
+            ],
+        })
+        for pattern in ("const { let save_toml = 0u8; save_toml }", "0 | const { let save_toml = 0u8; save_toml }"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(walk.pattern_names(trees_of(pattern)), set())
+
+    def test_angles_that_do_not_pair_bind_nothing(self) -> None:
+        # A level binds nothing, the groups under it included; a level
+        # around it keeps its own names.
+        shapes = {
+            "a close that comes first": ("(save_toml) > a < b", set()),
+            "an open that never closes": ("(save_toml) < a", set()),
+            "an unpaired close in a group": ("(save_toml, (a > b))", {"save_toml"}),
+        }
+        for label, (pattern, names) in shapes.items():
+            with self.subTest(shape=label):
+                self.assertEqual(walk.pattern_names(trees_of(pattern)), names)
+
+    def test_a_name_beside_path_arguments_still_binds(self) -> None:
+        cases = {
+            "a tuple struct pattern with a turbofish": [
+                _top(self.USE + "struct Wrapper<T>(T);\n"), _body("let Wrapper::<u8>(save_toml) = Wrapper(0u8);\nlet f = save_toml;\n")
+            ],
+            "an if let pattern with a turbofish": [
+                _top(self.USE), _body("if let Some::<u8>(save_toml) = Some(0u8) {\n    let f = save_toml;\n}\n")
+            ],
+            "a nested generic closed by a shift": [
+                _top(self.USE + "struct Wrapper<T>(T);\n"),
+                _body("let Wrapper::<Vec<u8>>(save_toml) = Wrapper(Vec::new());\nlet f = save_toml;\n"),
+            ],
+            "a fn parameter pattern with a turbofish": [
+                _top(self.USE + "struct Wrapper<T>(T);\n"),
+                _tail("fn keep(Wrapper::<u8>(save_toml): Wrapper<u8>) -> u8 {\n    let f = save_toml;\n    f\n}\n"),
+            ],
+        }
+        for label, edits in cases.items():
+            with self.subTest(form=label):
+                _seed, result = run_seed(edits)
+                self.assertPasses(result)
+
+
 class UnsureBindingsBindNothingTests(PinCase):
     """A wrapper name is a local only where the source surely binds it. A
     `|` in a `match` branch's pattern opens no closure, nor does one whose
@@ -7020,6 +7140,210 @@ class UnsureBindingsBindNothingTests(PinCase):
             "a fn parameter": [
                 _top(self.DISCARD + self.USE),
                 _tail(f"fn keep(discard!(save_toml): u8) -> u8 {{ {EXPECT}\n    let f = save_toml; {EXPECT}\n    0\n}}\n"),
+            ],
+        })
+
+
+class PatternPipesPairIntoNoClosureTests(PinCase):
+    """A `|` in a pattern is an or-pattern's: it never pairs with another
+    `|` into a closure whose names cover the code after it. Not in a `match`
+    branch's pattern, whose start a `,` inside a turbofish does not move and
+    which holds back to the `=>` before it when what follows its start is
+    not pattern-like, and not in any `let`'s or `for`'s pattern, placed or
+    not. A closure's list holds a pattern before each parameter's `:`, and
+    no `;`, `=>`, `>` closing no `<` or `=` outside `<..>`. Real closures
+    and or-pattern branches still bind."""
+
+    USE = "use crate::store::save_toml;\n"
+
+    @staticmethod
+    def use_in(value: str, marked: bool = False) -> str:
+        """A block that names the wrapper as a value, then yields `value`;
+        `marked` marks the line it opens on."""
+        mark = f" {EXPECT}" if marked else ""
+        return f"{{{mark}\n    let f = save_toml; {EXPECT}\n    let _ = f(path, &0u8);\n    {value}\n}}"
+
+    @classmethod
+    def guarded(cls, head: str, operand: str) -> str:
+        """A `match` on `head` whose second branch has a leading `|` and a
+        guard that ors a block naming the wrapper with `operand`."""
+        first = "" if head == "{ 0u8 }" else "    0 => 0,\n"
+        return f"match {head} {{\n{first}    | 1 if (" + cls.use_in("false") + f") | {operand} => 1,\n    _ => 2,\n}}\n"
+
+    def assertWrapperValues(self, cases: dict) -> None:
+        for label, edits in cases.items():
+            with self.subTest(form=label):
+                self.assertMarked(edits, "wrapper-value")
+
+    def assertLocals(self, cases: dict) -> None:
+        for label, edits in cases.items():
+            with self.subTest(form=label):
+                _seed, result = run_seed(edits)
+                self.assertPasses(result)
+
+    @staticmethod
+    def match_body(text: str) -> list:
+        """The trees of the last `{..}` group in `text`, a `match` body."""
+        return [tree for tree in trees_of(text) if walk._is_group(tree, "{")][-1].children
+
+    @staticmethod
+    def positions(trees: list, text: str) -> list[int]:
+        return [position for position, tree in enumerate(trees) if isinstance(tree, walk.Token) and tree.text == text]
+
+    @staticmethod
+    def closure_spans(trees: list) -> list:
+        """The spans _closure_spans adds for a list opening at the first
+        `|` of `trees`."""
+        spans: list = []
+        walk._closure_spans(trees, next(position for position, tree in enumerate(trees) if walk._is_punct(tree, "|")), [], spans)
+        return spans
+
+    def test_an_or_pattern_pipe_pairs_with_no_guard_or_scrutinee_pipe(self) -> None:
+        self.assertWrapperValues({
+            "a placed match with a turbofish comma in the guard": [
+                _body(self.USE + self.guarded("0u8", "None::<Result<u8, u8>>.is_none()"))
+            ],
+            "a placed match with a qualified path comma in the guard": [
+                _body(self.USE + self.guarded("0u8", "<std::collections::HashMap<u8, u8>>::new().is_empty()"))
+            ],
+            "a match the checker cannot place": [_body(self.USE + self.guarded("{ 0u8 }", "true"))],
+            "an if let half-open range": [_body(self.USE + "if let 10.. | 0 = (" + self.use_in("0u8") + ") | 1u8 {}\n")],
+            "a while let half-open range": [
+                _body(self.USE + "while let 10.. | 0 = (" + self.use_in("0u8") + ") | 1u8 {\n    break;\n}\n")
+            ],
+        })
+
+    def test_a_pipe_in_a_let_or_for_pattern_opens_no_closure(self) -> None:
+        # The list between two pipes is a whole alternative, a pattern; the
+        # closure it would open runs over the scrutinee. Where the checker
+        # cannot place the form, its pattern and block bind nothing.
+        alternatives = "save_toml @ 10.. | save_toml @ 0 | save_toml @ 1"
+        covering = "save_toml @ 128.. | save_toml @ 0..=63 | save_toml @ 64..=127"
+        self.assertWrapperValues({
+            "an if let": [
+                _body(self.USE + f"if let {alternatives} = (" + self.use_in("0u8") + ") | 1u8 {\n    let _ = save_toml;\n}\n")
+            ],
+            "a while let": [
+                _body(
+                    self.USE + f"while let {alternatives} = (" + self.use_in("0u8") + ") | 1u8 {\n"
+                    "    let _ = save_toml;\n    break;\n}\n"
+                )
+            ],
+            "an if let whose block the checker cannot place": [
+                _body(
+                    self.USE + f"if let {alternatives} = if [" + self.use_in("true", marked=True) + "][0] {\n    0u8\n} else {\n    1u8\n} {\n"
+                    f"    let _ = save_toml; {EXPECT}\n}}\n"
+                )
+            ],
+            "a for": [_body(self.USE + f"for {covering} in [" + self.use_in("0u8") + "] {\n    let _ = save_toml;\n}\n")],
+            "a for whose block the checker cannot place": [
+                _body(
+                    self.USE + f"for {covering} in if [" + self.use_in("true", marked=True) + "][0] {\n    [0u8]\n} else {\n    [1u8]\n} {\n"
+                    f"    let _ = save_toml; {EXPECT}\n}}\n"
+                )
+            ],
+        })
+
+    def test_a_turbofish_comma_in_a_guard_ends_no_branch(self) -> None:
+        self.assertLocals({
+            "a branch's binding before a guard that holds a turbofish": [
+                _body(
+                    self.USE + "let _ = match Some(0u8) {\n    Some(save_toml) => {\n        let f = save_toml;\n        f\n    }\n"
+                    "    _ if None::<Result<u8, u8>>.is_none() => 1,\n    _ => 2,\n};\n"
+                )
+            ],
+        })
+        children = self.match_body(self.guarded("0u8", "None::<Result<u8, u8>>.is_none()"))
+        arrows, commas = self.positions(children, "=>"), self.positions(children, ",")
+        self.assertEqual(
+            walk._match_branches(children),
+            (arrows, [0, self.positions(children, "|")[0], commas[-2] + 1], [commas[0], commas[-2], len(children)]),
+        )
+        # A turbofish not closed before the next `=>` leaves both bounds unsure.
+        children = self.match_body("match 0u8 {\n    0 => 0,\n    1 if f::<u8 => 1,\n    _ => 2,\n}\n")
+        arrows, commas = self.positions(children, "=>"), self.positions(children, ",")
+        self.assertEqual(walk._match_branches(children), (arrows, [0, None, commas[-2] + 1], [None, commas[-2], len(children)]))
+
+    def test_a_branch_start_that_is_not_pattern_like_holds_back_to_the_arrow_before(self) -> None:
+        # The last `,` before the second `=>` is inside the qualified path's
+        # `<..>`, so that branch seems to start at `u8>>::new()`.
+        children = self.match_body(self.guarded("0u8", "<std::collections::HashMap<u8, u8>>::new().is_empty()"))
+        arrows = self.positions(children, "=>")
+        self.assertEqual(walk._branch_patterns(children), frozenset({0, *range(arrows[0] + 1, arrows[1]), arrows[2] - 1}))
+        # A branch after a block-like expression and no `,` starts unsure.
+        children = self.match_body("match 0u8 {\n    0 => if true { 0 } else { 1 }\n    | _ => 2,\n}\n")
+        arrows = self.positions(children, "=>")
+        self.assertEqual(walk._branch_patterns(children), frozenset({0, *range(arrows[0] + 1, arrows[1])}))
+
+    def test_a_closure_list_that_is_not_patterns_binds_nothing(self) -> None:
+        cases = {
+            "an if let or-pattern meeting a scrutinee pipe": trees_of("if let 10.. | 0 = (" + self.use_in("0u8") + ") | 1u8 {}"),
+            "a leading pipe meeting a guard pipe": self.match_body(self.guarded("{ 0u8 }", "true")),
+            "a typed list meeting a `=`": trees_of("| save_toml: u8 = 0u8 | 1u8"),
+            "a typed list meeting a `;`": trees_of("| save_toml: u8; 0u8 | 1u8"),
+            "a typed list meeting a `=>`": trees_of("| save_toml: u8 => 0u8 | 1u8"),
+            "a typed list meeting a `>` that closes no `<`": trees_of("| save_toml: u8 > 0u8 | 1u8"),
+            "a keyword inside a group": trees_of("| (if true { save_toml } else { save_toml }) | 1u8"),
+            "a block after no path": trees_of("| { save_toml } | 1u8"),
+            "a block as a struct pattern field's pattern": trees_of("| Pair { a: { let save_toml = 0u8; save_toml } } | 1u8"),
+        }
+        for label, trees in cases.items():
+            with self.subTest(form=label):
+                self.assertEqual(self.closure_spans(trees), [])
+        for text in (
+            "|save_toml: Box<dyn Iterator<Item = u8>>| save_toml.count()",
+            "|&Pair { a: ref save_toml, .. }: &Pair<u8>| *save_toml",
+            "|[save_toml, ..]: [u8; 2], _: u8,| save_toml",
+            "|#[deny(unused_mut)] save_toml: u8| save_toml",
+        ):
+            with self.subTest(closure=text):
+                trees = trees_of(text)
+                close = self.positions(trees, "|")[1]
+                names = frozenset({"save_toml"})
+                self.assertEqual(self.closure_spans(trees), [(1, close, names, False), (close + 1, len(trees), names, False)])
+
+    def test_closures_and_or_pattern_branches_still_bind(self) -> None:
+        self.assertLocals({
+            "struct pattern parameters": [
+                _body(
+                    self.USE + "let _g = |Pair { a: save_toml, .. }: Pair<u8>| {\n    let f = save_toml;\n    f\n};\n"
+                    "let _g = |Pair::<u8> { a: save_toml, b: _ }: Pair<u8>| save_toml;\n"
+                    "let _g = |&Pair { a: ref save_toml, .. }: &Pair<u8>| *save_toml;\n"
+                )
+            ],
+            "typed, tuple, slice, reference, mut and attributed parameters": [
+                _body(
+                    self.USE + "let _g = |save_toml: u8| save_toml;\nlet _g = |save_toml: u8, _: u8,| save_toml;\n"
+                    "let _g = |(save_toml, _): (u8, u8)| save_toml;\nlet _g = |[save_toml, ..]: [u8; 2]| save_toml;\n"
+                    "let _g = |&save_toml: &u8| save_toml;\nlet _g = |&mut save_toml: &mut u8| save_toml;\n"
+                    "let _g = |mut save_toml: u8| {\n    save_toml += 1;\n    save_toml\n};\n"
+                    "let _g = |#[deny(unused_mut)] save_toml: u8| save_toml;\n"
+                )
+            ],
+            "parameters typed with an associated type binding or a fn pointer": [
+                _body(
+                    self.USE + "let _g = |save_toml: Box<dyn Iterator<Item = u8>>| save_toml.count();\n"
+                    "let _g = |save_toml: fn(u8) -> u8| save_toml;\n"
+                )
+            ],
+            "closures in a guard, an if let, a while let and a for head and in let initializers": [
+                _body(
+                    self.USE + "match Some(0u8) {\n    Some(n) if [n].iter().any(|&save_toml| save_toml > 0) => {}\n    _ => {}\n}\n"
+                    "if let Some(n) = [0u8].iter().map(|&save_toml| save_toml).next() {\n    let _ = n;\n}\n"
+                    "while let Some(n) = [0u8].iter().map(|&save_toml| save_toml).next() {\n    let _ = n;\n    break;\n}\n"
+                    "for n in [0u8].iter().map(|&save_toml| save_toml) {\n    let _ = n;\n}\n"
+                    "let g = |save_toml: u8| save_toml;\nlet h: fn(u8) -> u8 = |save_toml| save_toml;\nlet _ = (g(0), h(0));\n"
+                )
+            ],
+            "or-pattern branches used in their own branch, with and without a leading pipe": [
+                _body(
+                    self.USE + "let r: Result<u8, u8> = Ok(0);\n"
+                    "let _ = match r {\n    Ok(save_toml) | Err(save_toml) if (save_toml > 0) | false => {\n"
+                    "        let f = save_toml;\n        f\n    }\n    _ => 0,\n};\n"
+                    "let _ = match r {\n    | Ok(save_toml) | Err(save_toml) if (save_toml > 0) | false => {\n"
+                    "        let f = save_toml;\n        f\n    }\n    _ => 0,\n};\n"
+                    "let _ = match 0u8 {\n    | save_toml @ 10.. | save_toml @ 0 => {\n        let f = save_toml;\n        f\n    }\n    _ => 0,\n};\n"
+                )
             ],
         })
 
