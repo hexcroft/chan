@@ -563,6 +563,8 @@ export interface StorageWatch {
   removeFault: ((key: string) => boolean) | null;
   /// Whether `getItem` of a key throws.
   readFault: ((key: string) => boolean) | null;
+  /// Whether the walk of the store's keys throws as it reaches a key: `key(i)` of that key throws, so a walk lists nothing from there on.
+  keyFault: ((key: string) => boolean) | null;
 }
 
 /// The id a recovery copy key or a spent record key names.
@@ -573,12 +575,13 @@ function namedId(key: string): string | null {
   return last.split("~")[0] ?? null;
 }
 
-/// Watches the store through `Storage.prototype`, so every caller is seen: each write and removal of a recovery key or spent record is recorded with the window holding its id's lock in `manager` at that moment, and a test can make a write, a removal or a read fail. `vi.restoreAllMocks()` ends it.
+/// Watches the store through `Storage.prototype`, so every caller is seen: each write and removal of a recovery key or spent record is recorded with the window holding its id's lock in `manager` at that moment, and a test can make a write, a removal, a read or the walk of the keys fail. `vi.restoreAllMocks()` ends it.
 export function watchStorage(manager: FakeLockManager): StorageWatch {
-  const watch: StorageWatch = { ops: [], writeFault: null, removeFault: null, readFault: null };
+  const watch: StorageWatch = { ops: [], writeFault: null, removeFault: null, readFault: null, keyFault: null };
   const realSet = Storage.prototype.setItem;
   const realRemove = Storage.prototype.removeItem;
   const realGet = Storage.prototype.getItem;
+  const realKey = Storage.prototype.key;
   const holderOf = (key: string): string | null => {
     const id = namedId(key);
     return id === null ? null : manager.holder(`chan:copy:${id}`);
@@ -597,6 +600,11 @@ export function watchStorage(manager: FakeLockManager): StorageWatch {
   vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key: string) {
     if (watch.readFault?.(key)) throw new DOMException("the read failed", "UnknownError");
     return realGet.call(this, key);
+  });
+  vi.spyOn(Storage.prototype, "key").mockImplementation(function (this: Storage, index: number) {
+    const key = realKey.call(this, index);
+    if (key !== null && watch.keyFault?.(key)) throw new DOMException("the walk failed", "UnknownError");
+    return key;
   });
   return watch;
 }

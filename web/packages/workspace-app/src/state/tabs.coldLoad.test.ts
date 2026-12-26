@@ -433,3 +433,54 @@ describe("a load whose read finds no file takes today's path", () => {
     });
   });
 });
+
+describe("a load whose read finds no file, while a later generation of the copy's history is stored at another path", () => {
+  // The copies are scanned before the claim and again under its grant, and each scan must list and read every key: a later generation it missed supersedes the copy, whose queued edit would be sent again. Where either falls short the load takes today's path with nothing installed; with every key listed and read the later generation is seen (control). The later generation is stored before the load, or while the grant is held back.
+  test.each([
+    { name: "the scan before the claim cannot read that generation's key", pass: "before", fault: "read" },
+    { name: "the scan before the claim stops listing keys at that generation's", pass: "before", fault: "walk" },
+    { name: "the scan before the claim lists and reads every key (control)", pass: "before", fault: "none" },
+    { name: "the scan under the grant cannot read that generation's key", pass: "under", fault: "read" },
+    { name: "the scan under the grant stops listing keys at that generation's", pass: "under", fault: "walk" },
+    { name: "the scan under the grant lists and reads every key (control)", pass: "under", fault: "none" },
+  ])("when $name: no socket, no hub, the tab missing and both keys kept", async ({ pass, fault }) => {
+    const xKey = plantX();
+    const xRaw = localStorage.getItem(xKey);
+    const p = await opening();
+    const watch = watchStorage(manager);
+    const letGo = grantLate(p, "x");
+    // The later generation, as another page wrote it at B, and the fault that hides it from the scan.
+    const storeLater = (): { key: string; raw: string | null } => {
+      const key = plantText({ path: B, id: "x2", keyGen: 2, gen: 2, history: "h-x", text: "latest\n" });
+      const raw = localStorage.getItem(key);
+      if (fault === "read") watch.readFault = (k) => k === key;
+      if (fault === "walk") watch.keyFault = (k) => k === key;
+      return { key, raw };
+    };
+    let stored = pass === "before" ? storeLater() : null;
+    const loading = reload404(p);
+    await settle(p);
+    // A scan that falls short before the claim asks for no grant: the load ends at once.
+    const waited = { loading: tab(p).loading, missing: tab(p).fileMissing !== null };
+    if (pass === "under") stored = storeLater();
+    letGo();
+    await loading;
+    await settle(p);
+    watch.readFault = null;
+    watch.keyFault = null;
+
+    expect({
+      waited,
+      dials: dials(p),
+      hub: hubText(p),
+      missing: tab(p).fileMissing !== null,
+      kept: { x: localStorage.getItem(xKey) === xRaw, later: stored !== null && localStorage.getItem(stored.key) === stored.raw },
+    }).toEqual({
+      waited: pass === "before" ? { loading: false, missing: true } : { loading: true, missing: false },
+      dials: [],
+      hub: null,
+      missing: true,
+      kept: { x: true, later: true },
+    });
+  });
+});

@@ -166,7 +166,8 @@ function readRaw(key: string): { raw: string | null } | { error: unknown } {
   }
 }
 
-function recoveryKeys(): string[] {
+/// Every recovery key the store lists, and whether it listed them all. A store that refuses the walk offers what it listed, and says nothing of the rest.
+function recoveryKeys(): { keys: string[]; complete: boolean } {
   const keys: string[] = [];
   try {
     const s = globalThis.localStorage;
@@ -175,9 +176,9 @@ function recoveryKeys(): string[] {
       if (key !== null && key.startsWith(RECOVERY_PREFIX)) keys.push(key);
     }
   } catch {
-    // A store that refuses the walk offers what it listed.
+    return { keys, complete: false };
   }
-  return keys;
+  return { keys, complete: true };
 }
 
 interface Scanned {
@@ -188,25 +189,39 @@ interface Scanned {
   raw: string;
 }
 
-/// What `key` holds now, as a scan reads it; null when nothing there can be read as a copy.
-function readEntry(key: string): Scanned | null {
+/// What `key` holds now, as a scan reads it; null when nothing there can be read as a copy. A read that threw is null too, and leaves `seen` incomplete where one is given: the key may hold any copy, a later generation of another's history among them.
+function readEntry(key: string, seen?: { complete: boolean }): Scanned | null {
   const read = readRaw(key);
-  if (!("raw" in read) || read.raw === null) return null;
+  if (!("raw" in read)) {
+    if (seen !== undefined) seen.complete = false;
+    return null;
+  }
+  if (read.raw === null) return null;
   const c = classifyStored(key, read);
   if (c.class === "valid") return { key, envelope: c.value, value: c.value, unchecked: null, raw: read.raw };
   if (c.class === "unchecked" && c.envelope) return { key, envelope: c.envelope, value: null, unchecked: c.text, raw: read.raw };
   return null;
 }
 
+/// What a scan of the store found.
+interface Scan {
+  copies: Scanned[];
+  superseded: Set<string>;
+  /// Every recovery key was listed and read. Where one was not, a copy that reads as the highest of its history may have a successor the scan never saw: what it found may be offered, never resumed on its word.
+  complete: boolean;
+}
+
 /// Every readable copy, and the keys no reader may offer: a key a stored
 /// copy's `preds` names at its generation, and every generation of a
 /// history below its highest.
-function scan(): { copies: Scanned[]; superseded: Set<string> } {
+function scan(): Scan {
   const copies: Scanned[] = [];
   const named = new Set<string>();
   const top = new Map<string, number>();
-  for (const key of recoveryKeys()) {
-    const entry = readEntry(key);
+  const listed = recoveryKeys();
+  const seen = { complete: listed.complete };
+  for (const key of listed.keys) {
+    const entry = readEntry(key, seen);
     if (!entry) continue;
     copies.push(entry);
     for (const p of entry.envelope.preds) named.add(`${p.key}#${p.gen}`);
@@ -223,7 +238,7 @@ function scan(): { copies: Scanned[]; superseded: Set<string> } {
     const now = readRaw(key);
     if ("raw" in now && now.raw !== raw) leftAlone.delete(key);
   }
-  return { copies, superseded };
+  return { copies, superseded, complete: seen.complete };
 }
 
 /// The text an offer of `c` shows, or null when it holds none it can show.
@@ -1409,8 +1424,9 @@ function sameAddress(a: PumpAddress, b: PumpAddress | null): boolean {
   return b !== null && a.path === b.path && a.renames === b.renames;
 }
 
-/// A copy a load whose read found no file may follow that file from: a whole replica under its protected key at the path (`fullCopy`), the highest of its history and named by no other's `preds`, naming the epoch it was synced in (its question's other side, else the base of the text it holds), neither this page's own nor held for another load of the path. Null unless exactly one copy is such: two, of one history or two, leave the page no way to tell which is the file's.
-function coldCandidate(scanned: { copies: Scanned[]; superseded: Set<string> }, prefix: string, state: SlotState): { c: Scanned; value: ReplicaValue } | null {
+/// A copy a load whose read found no file may follow that file from: a whole replica under its protected key at the path (`fullCopy`), the highest of its history and named by no other's `preds`, naming the epoch it was synced in (its question's other side, else the base of the text it holds), neither this page's own nor held for another load of the path. Null unless exactly one copy is such: two, of one history or two, leave the page no way to tell which is the file's. Null too where the scan did not list and read every key, before the claim and under its grant alike: a key it missed may hold a later generation that supersedes the copy, whose edits would then be sent again.
+function coldCandidate(scanned: Scan, prefix: string, state: SlotState): { c: Scanned; value: ReplicaValue } | null {
+  if (!scanned.complete) return null;
   const found: Array<{ c: Scanned; value: ReplicaValue }> = [];
   for (const c of scanned.copies) {
     if (copyPathPrefix(c.envelope) !== prefix || scanned.superseded.has(c.key)) continue;
@@ -1439,7 +1455,7 @@ function offerHeld(claim: Claim, slot: LoadSlot): void {
   scheduleRefresh();
 }
 
-/// The claim of a load whose read found no file at its path, where the tab had no hub, pump or buffer as the load began: the one copy a closed page left there that may say where the file went (`coldCandidate`) is claimed and bound into the load, whose pump then looks the file up from that copy's history. It takes the path's turn among its loads' sweeps, as a sweep does, and a copy an earlier sweep held for this load is taken as any other candidate is. Its id is asked for once, `ifAvailable`, as a sweep asks; a refusal or no answer within `IMMEDIATE_TAKE_MS` leaves the claim waiting, and its grant is decided as an offer. Nothing read before the grant is acted on: under it the copies are scanned and the key read again, and the grant goes to the offers with nothing installed where the key is gone, superseded or other bytes, another copy now qualifies, the copy is this page's own, the page may have slept or is in doubt, or the load no longer stands. A copy bound is adopted in that turn, before anything is stored: the tab's lifetime keeps the claim's hold and the copy's loss evidence, so the bound replica distrusts what the lost page may have sent; then the lease's held tail runs, so the first copy written names the claimed key in `preds`, and the tab's copy is stored. The load is checked again after the commit, after the adoption and after the store. True once the copy is bound, adopted and stored with the load still standing.
+/// The claim of a load whose read found no file at its path, where the tab had no hub, pump or buffer as the load began: the one copy a closed page left there that may say where the file went (`coldCandidate`) is claimed and bound into the load, whose pump then looks the file up from that copy's history. It takes the path's turn among its loads' sweeps, as a sweep does, and a copy an earlier sweep held for this load is taken as any other candidate is. Its id is asked for once, `ifAvailable`, as a sweep asks; a refusal or no answer within `IMMEDIATE_TAKE_MS` leaves the claim waiting, and its grant is decided as an offer. Nothing read before the grant is acted on: under it the copies are scanned and the key read again, and the grant goes to the offers with nothing installed where the key is gone, superseded or other bytes, another copy now qualifies, a key could not be listed or read, the copy is this page's own, the page may have slept or is in doubt, or the load no longer stands. A copy bound is adopted in that turn, before anything is stored: the tab's lifetime keeps the claim's hold and the copy's loss evidence, so the bound replica distrusts what the lost page may have sent; then the lease's held tail runs, so the first copy written names the claimed key in `preds`, and the tab's copy is stored. The load is checked again after the commit, after the adoption and after the store. True once the copy is bound, adopted and stored with the load still standing.
 export async function claimColdCopy(s: ColdClaim): Promise<boolean> {
   const state = slotStates.get(s.slot);
   if (state === undefined || state.phase !== "reading") return false;
