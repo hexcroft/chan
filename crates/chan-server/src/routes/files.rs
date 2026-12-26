@@ -17654,7 +17654,28 @@ async fn rewrite_note(
             // Reserved before the write, so the watcher's report of it finds
             // the note.
             let note = state.self_writes.reserve(&path);
-            let step = workspace.rewrite_candidate(&rewrite, &path);
+            let step = if !chan_workspace::fs_ops::is_indexable_text(&path) {
+                RewriteStep::NotIndexable
+            } else {
+                use chan_workspace::ChanError as C;
+                // The note is judged at its name just before its rewrite. No
+                // regular file there (no entry, a folder on the way gone, a
+                // folder, a symlink or a special file at the name) is
+                // missing; a symlink or a special file at the root names the
+                // root and is the root's failure, as every other refusal of
+                // the judgment is a failure.
+                match workspace.judge_file(&path) {
+                    Ok(judgment) => workspace.rewrite_candidate(&rewrite, &path, judgment),
+                    Err(C::NotFound(_)) => RewriteStep::Missing,
+                    Err(C::Io(message)) if message == format!("not a file: {path}") => {
+                        RewriteStep::Missing
+                    }
+                    Err(C::SpecialFile { path: special, .. }) if special != workspace.root() => {
+                        RewriteStep::Missing
+                    }
+                    Err(error) => RewriteStep::Failed(error),
+                }
+            };
             if !matches!(
                 step,
                 RewriteStep::Rewritten(_) | RewriteStep::Unconfirmed(_)

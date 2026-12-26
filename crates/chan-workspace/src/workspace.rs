@@ -558,15 +558,18 @@ pub enum RewriteStep {
     /// No link of the file changes; nothing was written.
     Unchanged,
     /// The path does not name a note the graph indexes (`.md`, `.txt`);
-    /// nothing was looked at.
+    /// nothing was looked at, and the judgment given was let go unused.
     NotIndexable,
     /// The file's bytes are not UTF-8; nothing was written.
     NotUtf8,
-    /// No regular file has the path: no entry, a folder on the way gone, or
-    /// a folder, a symlink or a special file at the name; nothing was made.
+    /// The judged file was read, and its folder was gone when the stage for
+    /// the new text was to be opened in it; nothing was made.
     Missing,
-    /// The file is no longer the file that was read, or changed while it
-    /// was read: what has the name was kept, and nothing was written.
+    /// The name no longer holds the judged file unwritten, at the read or
+    /// at the publication (another file put there after the judgment, no
+    /// entry, a folder on the way gone, or the judged file written since
+    /// its judgment), or the file changed while it was read: what has the
+    /// name was kept, and nothing was written.
     Changed,
     /// The step failed, and nothing of the new text is at the name.
     Failed(ChanError),
@@ -4652,20 +4655,24 @@ impl Workspace {
     }
 
     /// Rewrite the links of one file, `path`, by `plan`
-    /// ([`RewritePlan::rewrite`]), as it is on the disk now, and answer what
-    /// was done ([`RewriteStep`]). In this order:
+    /// ([`RewritePlan::rewrite`]), as it is on the disk now, through
+    /// `judgment`, the caller's judgment of the file at `path`
+    /// ([`judge_file`](Self::judge_file)), and answer what was done
+    /// ([`RewriteStep`]). The name is never judged anew: the read and the
+    /// publication are both bound to the file `judgment` judged, so a file
+    /// put at the name after the judgment was taken is `Changed`, neither
+    /// read nor written. In this order:
     ///
     /// - a path that is not a note the graph indexes is `NotIndexable`, with
-    ///   nothing looked at;
-    /// - the file is judged as [`judge_file`](Self::judge_file) judges one,
-    ///   the root checked first: no entry, a folder on the way gone, or a
-    ///   folder, a symlink or a special file at the name is `Missing`; any
-    ///   other failure (the root's, a file where a folder of the path was)
-    ///   is `Failed`;
-    /// - its bytes are read as [`judged_look`](Self::judged_look) reads them,
-    ///   at most [`RECOVERY_RECORD_LIMIT`]: a name that no longer holds the
-    ///   judged file unwritten, or a file that changed while it was read, is
-    ///   `Changed`; a file over the bound and any other failure `Failed`;
+    ///   nothing looked at and `judgment` let go unused;
+    /// - its bytes are read through `judgment` as
+    ///   [`judged_look`](Self::judged_look) reads them, at most
+    ///   [`RECOVERY_RECORD_LIMIT`], the root checked first: a name that no
+    ///   longer holds the judged file unwritten (another file, no entry, a
+    ///   folder on the way gone or no longer a folder, or a folder, a symlink
+    ///   or a special file at the name), or a file that changed while it was
+    ///   read, is `Changed`; a file over the bound and any other failure (the
+    ///   root's among them) `Failed`;
     /// - bytes that are not UTF-8 are `NotUtf8`;
     /// - a text the plan leaves as it is is `Unchanged`, with nothing written;
     /// - a stage is opened in the file's folder as
@@ -4705,19 +4712,17 @@ impl Workspace {
     /// first visit as on a second; the one-call rename shares this, and a
     /// reindex, which clears the log, ends it. So every candidate, moved or
     /// not, is visited once per recorded plan, which is the caller's to hold.
-    pub fn rewrite_candidate(&self, plan: &RewritePlan, path: &str) -> RewriteStep {
-        use crate::rooted_fs::{Judged, JudgedRead};
+    pub fn rewrite_candidate(
+        &self,
+        plan: &RewritePlan,
+        path: &str,
+        judgment: crate::FileJudgment,
+    ) -> RewriteStep {
+        use crate::rooted_fs::JudgedRead;
 
         if !fs_ops::is_indexable_text(path) {
             return RewriteStep::NotIndexable;
         }
-        let judgment = match self.fs.judge_name(path) {
-            Ok((_, Judged::File(judgment))) => judgment,
-            Ok((_, Judged::Absent(_) | Judged::Folder | Judged::Special(_))) => {
-                return RewriteStep::Missing;
-            }
-            Err(error) => return RewriteStep::Failed(error),
-        };
         let bytes = match self.fs.judged_read(path, &judgment) {
             Ok(JudgedRead::Live { bytes, .. }) => bytes,
             Ok(JudgedRead::Moved) => return RewriteStep::Changed,
@@ -14424,7 +14429,8 @@ mod tests {
                     .paths
                     .into_iter()
                     .map(|path| {
-                        let step = workspace.rewrite_candidate(&plan, &path);
+                        let judgment = workspace.judge_file(&path).unwrap();
+                        let step = workspace.rewrite_candidate(&plan, &path, judgment);
                         (path, step)
                     })
                     .collect::<Vec<_>>()
@@ -14756,7 +14762,8 @@ mod tests {
         }
         let (_, plan) = record_rename(&workspace, "old.md", "new.md");
 
-        let first = workspace.rewrite_candidate(&plan, "src.md");
+        let first =
+            workspace.rewrite_candidate(&plan, "src.md", workspace.judge_file("src.md").unwrap());
         let RewriteStep::Rewritten(stat) = &first else {
             panic!("{first:?}")
         };
@@ -14771,7 +14778,8 @@ mod tests {
         }
         let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
 
-        let again = workspace.rewrite_candidate(&plan, "src.md");
+        let again =
+            workspace.rewrite_candidate(&plan, "src.md", workspace.judge_file("src.md").unwrap());
         assert!(matches!(again, RewriteStep::Unchanged), "{again:?}");
         assert_eq!(std::fs::read(&file).unwrap(), text);
         assert_eq!(
@@ -14780,9 +14788,10 @@ mod tests {
         );
     }
 
-    /// A path that is not a note is not indexable though no file has it, and
-    /// a note whose bytes are not UTF-8 is refused as such, though it holds a
-    /// link the rename moved; nothing changes.
+    /// A judged file whose path is not a note is not indexable, though it
+    /// holds a link the rename moved, and a note whose bytes are not UTF-8 is
+    /// refused as such, though it holds a link the rename moved; nothing
+    /// changes.
     #[test]
     fn a_candidate_not_indexable_or_not_utf8_is_refused_untouched() {
         let (_cfg, root, workspace) = fixture();
@@ -14791,26 +14800,34 @@ mod tests {
             &[],
             &[
                 ("old.md", b"# Old\n"),
+                ("image.png", b"see [target](./old.md)\n"),
                 ("bad.md", b"see [target](./old.md) \xff\xfe\n"),
             ],
         );
         let (_, plan) = record_rename(&workspace, "old.md", "new.md");
         let tree = tree_below(root.path());
 
-        let image = workspace.rewrite_candidate(&plan, "ghost.png");
+        let image = workspace.rewrite_candidate(
+            &plan,
+            "image.png",
+            workspace.judge_file("image.png").unwrap(),
+        );
         assert!(matches!(image, RewriteStep::NotIndexable), "{image:?}");
-        let not_text = workspace.rewrite_candidate(&plan, "bad.md");
+        let not_text =
+            workspace.rewrite_candidate(&plan, "bad.md", workspace.judge_file("bad.md").unwrap());
         assert!(matches!(not_text, RewriteStep::NotUtf8), "{not_text:?}");
         assert_eq!(tree_below(root.path()), tree);
     }
 
-    /// No regular file at the path is `Missing`, with nothing made: no entry,
-    /// a folder on the way gone (it is not made), a folder at the name and,
-    /// on Unix, a symlink at the name to a note holding a moved link. On Unix
-    /// a path through a file where a folder was is `Failed` with the system's
-    /// not-a-directory error, with nothing made.
+    /// No regular file at a candidate's path cannot be judged, so there is no
+    /// judgment to rewrite it by, and nothing is made: no entry and a folder
+    /// on the way gone (it is not made) are `NotFound`, a folder at the name
+    /// is `not a file: <path>` and, on Unix, a symlink at the name to a note
+    /// holding a moved link is `SpecialFile`. On Unix a path through a file
+    /// where a folder was is refused with the system's not-a-directory
+    /// error, with nothing made.
     #[test]
-    fn a_candidate_with_no_regular_file_at_its_name_is_missing_and_nothing_is_made() {
+    fn a_candidate_with_no_regular_file_at_its_name_cannot_be_judged_and_nothing_is_made() {
         let (_cfg, root, workspace) = fixture();
         plant(
             root.path(),
@@ -14823,22 +14840,32 @@ mod tests {
         );
         #[cfg(unix)]
         std::os::unix::fs::symlink("target.md", root.path().join("link.md")).unwrap();
-        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        record_rename(&workspace, "old.md", "new.md");
         let tree = tree_below(root.path());
 
-        let mut paths = vec!["absent.md", "gone/x.md", "dir.md"];
-        if cfg!(unix) {
-            paths.push("link.md");
+        for path in ["absent.md", "gone/x.md"] {
+            let judged = workspace.judge_file(path);
+            assert!(
+                matches!(judged, Err(ChanError::NotFound(_))),
+                "{path}: {judged:?}"
+            );
         }
-        for path in paths {
-            let step = workspace.rewrite_candidate(&plan, path);
-            assert!(matches!(step, RewriteStep::Missing), "{path}: {step:?}");
-        }
+        let folder = workspace.judge_file("dir.md");
+        assert!(
+            matches!(&folder, Err(ChanError::Io(message)) if message == "not a file: dir.md"),
+            "{folder:?}"
+        );
         #[cfg(unix)]
         {
-            let through_a_file = workspace.rewrite_candidate(&plan, "f/x.md");
+            let link = workspace.judge_file("link.md");
             assert!(
-                matches!(&through_a_file, RewriteStep::Failed(ChanError::Io(message))
+                matches!(&link, Err(ChanError::SpecialFile { path, .. })
+                    if path == Path::new("link.md")),
+                "{link:?}"
+            );
+            let through_a_file = workspace.judge_file("f/x.md");
+            assert!(
+                matches!(&through_a_file, Err(ChanError::Io(message))
                     if message == "Not a directory (os error 20)"),
                 "{through_a_file:?}"
             );
@@ -14864,7 +14891,8 @@ mod tests {
             move || std::fs::rename(&from, &to)
         });
 
-        let step = workspace.rewrite_candidate(&plan, "a/x.md");
+        let step =
+            workspace.rewrite_candidate(&plan, "a/x.md", workspace.judge_file("a/x.md").unwrap());
         assert!(matches!(step, RewriteStep::Missing), "{step:?}");
         assert!(!root.path().join("a").exists());
         assert_eq!(
@@ -14905,7 +14933,8 @@ mod tests {
                 crate::look_hooks::before_second_stat(&key, move || std::fs::write(&file, theirs))
             });
 
-            let step = workspace.rewrite_candidate(&plan, "notes/src.md");
+            let judgment = workspace.judge_file("notes/src.md").unwrap();
+            let step = workspace.rewrite_candidate(&plan, "notes/src.md", judgment);
             assert!(
                 matches!(step, RewriteStep::Changed),
                 "at the publish point {at_publish}: {step:?}"
@@ -14921,6 +14950,50 @@ mod tests {
         };
         changed("theirs\n", true);
         changed("theirs, longer\n", false);
+    }
+
+    /// A note another file takes the name of after its judgment, renamed over
+    /// it with the same length and modification time and other bytes that
+    /// hold a link the rename moved too, is `Changed`: the step reads and
+    /// publishes through the judgment it is given, never a judgment of what
+    /// the name holds by then, so the other file keeps its bytes and no
+    /// temporary is left in its folder.
+    #[test]
+    fn a_candidate_whose_name_another_file_takes_after_its_judgment_is_changed() {
+        let (_cfg, root, workspace) = fixture();
+        let ours: &[u8] = b"see [o](../old.md)\n";
+        let theirs: &[u8] = b"SEE [o](../old.md)\n";
+        assert_eq!(ours.len(), theirs.len());
+        plant(
+            root.path(),
+            &[],
+            &[("old.md", b"# Old\n"), ("notes/src.md", ours)],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let file = root.path().join("notes/src.md");
+        let judgment = workspace.judge_file("notes/src.md").unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let other = root.path().join("notes/other");
+        std::fs::write(&other, theirs).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&other, &file).unwrap();
+        let taken = std::fs::metadata(&file).unwrap();
+        assert_eq!(
+            (taken.len(), taken.modified().unwrap()),
+            (ours.len() as u64, modified)
+        );
+
+        let step = workspace.rewrite_candidate(&plan, "notes/src.md", judgment);
+        assert!(matches!(step, RewriteStep::Changed), "{step:?}");
+        assert_eq!(
+            tree_below(&root.path().join("notes")),
+            std::collections::BTreeMap::from([("src.md".to_string(), Some(theirs.to_vec()))])
+        );
     }
 
     /// A sparse note one byte over the bound a judged read reads, holding
@@ -14940,7 +15013,8 @@ mod tests {
         let marks = |meta: std::fs::Metadata| (meta.len(), meta.modified().unwrap());
         let before = marks(std::fs::metadata(&big).unwrap());
 
-        let sparse = workspace.rewrite_candidate(&plan, "big.md");
+        let sparse =
+            workspace.rewrite_candidate(&plan, "big.md", workspace.judge_file("big.md").unwrap());
         let refusal = format!(
             "big.md holds {} bytes, over the {RECOVERY_RECORD_LIMIT} a judged look reads",
             RECOVERY_RECORD_LIMIT + 1
@@ -14957,7 +15031,8 @@ mod tests {
             let read_only = root.path().join("ro.md");
             std::fs::write(&read_only, b"see [o](./old.md)\n").unwrap();
             std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o444)).unwrap();
-            let step = workspace.rewrite_candidate(&plan, "ro.md");
+            let step =
+                workspace.rewrite_candidate(&plan, "ro.md", workspace.judge_file("ro.md").unwrap());
             assert!(
                 matches!(&step, RewriteStep::Failed(ChanError::Io(message))
                     if message == "path is read-only: ro.md"),
@@ -14986,7 +15061,11 @@ mod tests {
             crate::fs_ops::published_dir_sync_faults::fail_next(&root.path().join("notes"))
                 .unwrap();
 
-        let step = workspace.rewrite_candidate(&plan, "notes/src.md");
+        let step = workspace.rewrite_candidate(
+            &plan,
+            "notes/src.md",
+            workspace.judge_file("notes/src.md").unwrap(),
+        );
         assert!(matches!(step, RewriteStep::Unconfirmed(_)), "{step:?}");
         assert_eq!(
             std::fs::read(root.path().join("notes/src.md")).unwrap(),
@@ -15013,6 +15092,7 @@ mod tests {
             ],
         );
         let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let judgment = workspace.judge_file("a/b/src.md").unwrap();
         let on = std::thread::current().id();
         let ops = Arc::new(Mutex::new(Vec::new()));
         let observing = durability_hooks::observe({
@@ -15025,7 +15105,7 @@ mod tests {
             }
         });
 
-        let step = workspace.rewrite_candidate(&plan, "a/b/src.md");
+        let step = workspace.rewrite_candidate(&plan, "a/b/src.md", judgment);
         drop(observing);
         assert!(matches!(step, RewriteStep::Rewritten(_)), "{step:?}");
         let ops = ops.lock().unwrap().clone();
@@ -15166,7 +15246,10 @@ mod tests {
                 assert!(candidates.complete, "{name}");
                 let mut rewritten = Vec::new();
                 for path in candidates.paths {
-                    match workspace.rewrite_candidate(&plan, &path) {
+                    let judgment = workspace
+                        .judge_file(&path)
+                        .unwrap_or_else(|error| panic!("{name}: {path}: {error:?}"));
+                    match workspace.rewrite_candidate(&plan, &path, judgment) {
                         RewriteStep::Rewritten(_) => rewritten.push(path),
                         RewriteStep::Unchanged => {}
                         other => panic!("{name}: {path}: {other:?}"),
@@ -15209,7 +15292,9 @@ mod tests {
         let steps: Vec<RewriteStep> = candidates
             .paths
             .iter()
-            .map(|path| workspace.rewrite_candidate(&plan, path))
+            .map(|path| {
+                workspace.rewrite_candidate(&plan, path, workspace.judge_file(path).unwrap())
+            })
             .collect();
         assert!(
             matches!(
@@ -15314,7 +15399,11 @@ mod tests {
         );
         let (_, plan) = record_rename(&workspace, "old.md", "a-much-longer-name.md");
 
-        let step = workspace.rewrite_candidate(&plan, "notes/big.md");
+        let step = workspace.rewrite_candidate(
+            &plan,
+            "notes/big.md",
+            workspace.judge_file("notes/big.md").unwrap(),
+        );
         assert!(
             matches!(&step, RewriteStep::Failed(ChanError::WriteTooLarge { .. })),
             "{step:?}"
@@ -15404,9 +15493,14 @@ mod tests {
         let (_, plan) = record_rename(&workspace, "old.md", "new.md");
         let tree = tree_below(root.path());
 
-        let plain = workspace.rewrite_candidate(&plan, "plain.md");
+        let plain = workspace.rewrite_candidate(
+            &plan,
+            "plain.md",
+            workspace.judge_file("plain.md").unwrap(),
+        );
         assert!(matches!(plain, RewriteStep::Unchanged), "{plain:?}");
-        let bad = workspace.rewrite_candidate(&plan, "bad.md");
+        let bad =
+            workspace.rewrite_candidate(&plan, "bad.md", workspace.judge_file("bad.md").unwrap());
         assert!(matches!(bad, RewriteStep::NotUtf8), "{bad:?}");
         assert_eq!(tree_below(root.path()), tree);
     }
