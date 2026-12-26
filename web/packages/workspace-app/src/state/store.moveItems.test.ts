@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// What a move's answer says moved, as the file browser's tabs act on it. A 200 may name each top-level item that moved in `items`: where it went and the intent the server recorded, or none. A tab no pump holds follows an item that moved, whatever was recorded; a pumped tab moves only with an item that moved with no intent recorded, and otherwise looks its document up at the path it dialed, attach-only, until the server proves where it went. A list the page cannot check against its request says nothing, for every tab of the request: no tab moves, a pumped tab looks its document up, and a tab no pump holds is asked about at the move's end. An answer with no list is a server's that names none: a tab no pump holds takes its mapping and a pumped tab only looks. A no-op, a skip and a refusal the server answers before any rename moved nothing: no tab moves and nothing is asked of a tab that put nothing off while the move was out. A failed move that may have moved something lists the tree once, as a lost answer does, and a refusal or a failed copy lists nothing. Through the real tab, store, registry and sync modules, with every request answered by hand.
+// What a move's answer says moved, as the file browser's tabs act on it. A 200 may name each top-level item that moved in `items`: where it went and the intent the server recorded, or none. A tab no pump holds follows an item that moved, whatever was recorded; a pumped tab moves only with an item that moved with no intent recorded, and otherwise looks its document up at the path it dialed, attach-only, until the server proves where it went. A list the page cannot check against its request says nothing, for every tab of the request: no tab moves, a pumped tab looks its document up, and a tab no pump holds is asked about at the move's end. An answer with no list is a server's that names none: a tab no pump holds takes its mapping and a pumped tab only looks. A no-op, a skip and a refusal the server answers before any rename moved nothing: no tab moves and nothing is asked of a tab that put nothing off while the move was out. A failed move that may have moved something lists the tree once, as a lost answer does, and a refusal or a failed copy lists nothing. A 200 that comes after the page's answer deadline is a lost answer: it is sent once, the tree is listed once, and no tab acts on what it names. Through the real tab, store, registry and sync modules, with every request answered by hand.
 
 import { vi } from "vitest";
 
@@ -16,15 +16,16 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { settleLocks } from "../__tests__/fakeLocks";
 
 import "./docSyncReplica.svelte";
-import { errorFrame, hello, resume } from "../__tests__/replicaPump";
+import { diskState, echo, errorFrame, hello, resume } from "../__tests__/replicaPump";
 import { installRecovery } from "../__tests__/recoveryStorage";
-import { blank, docSockets, type DocSocket, goLive, installDocSockets, L1, load, turns } from "../__tests__/replicaSync";
+import { blank, docSockets, DocSocket, goLive, installDocSockets, L1, load, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError, UncertainOutcomeError } from "../api/errors";
-import { setSocketFactory } from "../api/transport";
+import { setFetchImpl, setSocketFactory } from "../api/transport";
 import type { FileResponse, MoveResponse, TransferResponse } from "../api/types";
 import { readCaret } from "./caretIndex";
+import type { PushFrame } from "./replica/wire";
 import { setNotifyHandler } from "./notify.svelte";
 import { fbClipboardPaste, fbClipboardSet, fileOps, tree, ui } from "./store.svelte";
 import { hubFor, pumpBindingOf, pumpFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
@@ -116,6 +117,7 @@ afterEach(async () => {
   stop();
   resetTabDocsForTests();
   setSocketFactory(null);
+  setFetchImpl(null);
   setNotifyHandler(() => {});
   vi.restoreAllMocks();
   localStorage.clear();
@@ -550,6 +552,82 @@ describe("/api/move: an outcome the page cannot know", () => {
     });
   });
 
+  // The move goes over the page's own request, with its 10 s answer deadline: the server's 200 names the item with its intent recorded, and comes too late to be read.
+  test.each([
+    ["its status in time and its body after the deadline", 9_900],
+    ["status and body after the deadline", 10_300],
+  ] as const)("a 200 with %s: one POST, the tree listed once, no tab moved by the late body, a pumped tab looking its document up until the server proves where it went, and nothing sent again", async (_what, statusAt) => {
+    classic("c", "notes/c.md");
+    await live("p", A);
+    const renames = renamesFollowed("p");
+    const n = docSockets.length;
+    vi.mocked(api.move).mockRestore();
+    const late = JSON.stringify(moveAnswer("notes", "archive", [item("notes", "archive", X)]));
+    const posts: string[] = [];
+    setFetchImpl((input, init) => {
+      posts.push(`${init?.method ?? "GET"} ${new URL(String(input), "http://page").pathname}`);
+      // As fetch does, the abort ends the request: a status not yet given rejects, and a body not yet read errors.
+      return new Promise((resolve, reject) => {
+        const aborted = () => new DOMException("The operation was aborted.", "AbortError");
+        init?.signal?.addEventListener("abort", () => reject(aborted()));
+        setTimeout(() => {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const bytes = setTimeout(() => {
+                controller.enqueue(new TextEncoder().encode(late));
+                controller.close();
+              }, Math.max(10_300 - statusAt, 0));
+              init?.signal?.addEventListener("abort", () => {
+                clearTimeout(bytes);
+                controller.error(aborted());
+              });
+            },
+          });
+          resolve(new Response(body, { status: 200, statusText: "OK", headers: { "content-type": "application/json" } }));
+        }, statusAt);
+      });
+    });
+    tree.entries = [];
+    const listed = vi.mocked(api.list).mock.calls.length;
+    const done = fileOps.moveTo("notes", "archive");
+    await settle();
+    const during = { posts: [...posts], listings: rootListingsSince(listed), dials: dialsSince(n) };
+    await vi.advanceTimersByTimeAsync(10_300);
+    await done;
+    await settle();
+    const ended = {
+      c: readTab("c")?.path, checked: [...checked], p: pumpOf("p"), renames: renamesFollowed("p") - renames, dials: dialsSince(n), line: ui.status,
+    };
+    docSockets.at(-1)!.deliver(hello(), moved(A, "archive/a.md", true));
+    await settle();
+    docSockets.at(-1)!.deliver(hello(), resume(1, L1));
+    await settle();
+    const proved = { p: pumpOf("p"), renames: renamesFollowed("p") - renames, dials: dialsSince(n) };
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect({ during, ended, proved, posts, listings: rootListingsSince(listed), c: readTab("c")?.path, renames: renamesFollowed("p") - renames }).toEqual({
+      during: { posts: ["POST /api/move"], listings: 0, dials: [] },
+      ended: {
+        c: "notes/c.md",
+        checked: ["notes/c.md"],
+        p: { path: A, stop: null, unverified: false, missing: false, checking: false, following: { phase: "old-path", target: A, evidence: "none" }, text: "hello\n" },
+        renames: 0,
+        dials: [lookup(A)],
+        line: "move may have completed: no answer within 10 s",
+      },
+      proved: {
+        p: { path: "archive/a.md", stop: null, unverified: false, missing: false, checking: false, following: null, text: "hello\n" },
+        renames: 1,
+        dials: [lookup(A), lookup("archive/a.md")],
+      },
+      posts: ["POST /api/move"],
+      listings: 1,
+      c: "notes/c.md",
+      renames: 1,
+    });
+  });
+
   test.each([
     ["a 409", new ApiError(409, "destination exists: archive")],
     ["a 503", new ApiError(503, "path busy")],
@@ -821,6 +899,114 @@ describe("the answer and the server's word of the move, in either order", () => 
       p: { path: A, stop: null, unverified: false, missing: false, checking: false, following: null, text: "hello\n" },
       renames: 2,
       dials: [],
+    });
+  });
+});
+
+describe("the answer and the server's word of the move, in either order, over the sync route", () => {
+  /// An exchange of the sync route, held until the test answers it.
+  type Exchange = { body: Record<string, unknown>; answer(frames: unknown[]): void };
+
+  /// Makes the sync route the only one, every document socket refused, and answers each exchange by hand: the exchanges, in order.
+  function syncOnly(): Exchange[] {
+    const calls: Exchange[] = [];
+    setSocketFactory((url) => {
+      if (new URL(url).pathname.endsWith("/api/doc/ws")) throw new Error("no sockets here");
+      return new DocSocket(url) as unknown as WebSocket;
+    });
+    vi.spyOn(api, "docSync").mockImplementation((body) =>
+      new Promise((resolve) => calls.push({ body: body as Record<string, unknown>, answer: (frames) => resolve({ status: 200, body: { frames } }) })));
+    return calls;
+  }
+
+  /// Answers the newest exchange with a hello, then `frames`.
+  async function answerLast(calls: Exchange[], ...frames: unknown[]): Promise<void> {
+    (calls.at(-1) ?? expect.fail("no exchange was sent")).answer([hello(), ...frames]);
+    await settle();
+  }
+
+  /// A tab at `A` whose load bound a pump that the sync route answered at version 1 of L1, then "hello!\n" typed: the exchange carrying its push, out and unanswered.
+  async function carryingOverSync(calls: Exchange[]): Promise<{ carrying: Exchange; pushed: PushFrame }> {
+    place(blank("p", A));
+    await load("p", "hello\n");
+    await settle();
+    expect(pumpBindingOf(readTab("p")!), "fixture: the load bound a pump").not.toBeNull();
+    await answerLast(calls, resume(1, L1), ...diskState());
+    expect(setTabContentByPerson(readTab("p")!, "hello!\n")).toBe("applied");
+    await settle();
+    const carrying = calls.at(-1)!;
+    return { carrying, pushed: carrying.body.push as PushFrame };
+  }
+
+  /// The exchanges posted from the `from`th on: the path each named, whether it named the replica, its query's base, and what it carried.
+  function exchangesSince(calls: Exchange[], from: number) {
+    return calls.slice(from).map((c) => ({
+      path: c.body.path, named: typeof c.body.client === "string", epoch: c.body.epoch, version: c.body.version,
+      seqs: (c.body.push as PushFrame | undefined)?.updates.map((u) => u.seq), flush: c.body.flush,
+    }));
+  }
+
+  /// An attach-only exchange at `path`, naming the replica at version 1 of L1.
+  const lookupOverSync = (path: string) => ({ path, named: true, epoch: L1, version: 1, seqs: undefined, flush: undefined });
+
+  /// The exchanges from the `from`th on that went anywhere but `B` or carried a push or a flush: once the edit landed at `B`, the attaches the route goes on making there carry nothing.
+  function carriedSince(calls: Exchange[], from: number) {
+    return exchangesSince(calls, from).filter((e) => e.path !== B || e.seqs !== undefined || e.flush !== undefined);
+  }
+
+  test("the 200 first: the pumped tab's lookup starts at the answer, the move's word in the reply of the exchange it cut short adds nothing, and the probe moves it once with its edit landed once", async () => {
+    const calls = syncOnly();
+    const { carrying, pushed } = await carryingOverSync(calls);
+    const renames = renamesFollowed("p");
+    const n = calls.length;
+    const move = await sendMove(A, B);
+    await move.answer(moveAnswer(A, B, [item(A, B, X)]));
+    const atAnswer = exchangesSince(calls, n);
+    carrying.answer([hello(), resume(1, L1), ...diskState(), moved(A, B, false)]);
+    await settle();
+    const afterFrame = exchangesSince(calls, n);
+    await answerLast(calls, moved(A, B, true));
+    await answerLast(calls, echo(pushed), ...diskState());
+    const proved = exchangesSince(calls, n);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect({ atAnswer, afterFrame, proved, p: pumpOf("p"), renames: renamesFollowed("p") - renames, carriedLater: carriedSince(calls, n + 2) }).toEqual({
+      atAnswer: [lookupOverSync(A)],
+      afterFrame: [lookupOverSync(A)],
+      proved: [lookupOverSync(A), lookupOverSync(B)],
+      p: { path: B, stop: null, unverified: false, missing: false, checking: false, following: null, text: "hello!\n" },
+      renames: 1,
+      carriedLater: [],
+    });
+  });
+
+  test("the word first: the 200 that arrives while its lookup is out adds evidence to that follow and posts nothing, and the probe moves the tab once with its edit landed once", async () => {
+    const calls = syncOnly();
+    const { carrying, pushed } = await carryingOverSync(calls);
+    const renames = renamesFollowed("p");
+    const n = calls.length;
+    const move = await sendMove(A, B);
+    carrying.answer([hello(), resume(1, L1), ...diskState(), moved(A, B, false)]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    await settle();
+    const before = { exchanges: exchangesSince(calls, n), following: pumpFor("p")?.following() ?? null };
+    await move.answer(moveAnswer(A, B, [item(A, B, X)]));
+    const afterAnswer = { exchanges: exchangesSince(calls, n), path: readTab("p")?.path, following: pumpFor("p")?.following() ?? null };
+    await answerLast(calls, moved(A, B, true));
+    await answerLast(calls, echo(pushed), ...diskState());
+    const proved = exchangesSince(calls, n);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect({ before, afterAnswer, proved, p: pumpOf("p"), renames: renamesFollowed("p") - renames, carriedLater: carriedSince(calls, n + 2) }).toEqual({
+      before: { exchanges: [lookupOverSync(A)], following: { phase: "old-path", target: A, evidence: "provisional" } },
+      afterAnswer: { exchanges: [lookupOverSync(A)], path: A, following: { phase: "old-path", target: A, evidence: "provisional" } },
+      proved: [lookupOverSync(A), lookupOverSync(B)],
+      p: { path: B, stop: null, unverified: false, missing: false, checking: false, following: null, text: "hello!\n" },
+      renames: 1,
+      carriedLater: [],
     });
   });
 });

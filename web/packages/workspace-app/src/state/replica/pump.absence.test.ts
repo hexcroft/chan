@@ -461,6 +461,69 @@ describe("an absence check after a word that the document moved", () => {
     expect({ stop: r.stop, unverified: r.unverified, missing: r.missing, text: text(t), probes: t.host.probes.length })
       .toEqual({ stop: "moved", unverified: true, missing: false, text: "ab", probes: 1 });
   });
+
+  /// As `refusedLookup`, over the sync route: the exchange carrying "b" hears the move, and the follow's lookup at `A` is refused, so the check's GET is out.
+  async function refusedLookupOverSync(): Promise<Rig> {
+    const t = syncRig();
+    t.pump.start();
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    type(t, "b");
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), moved(A, B, false)]);
+    await settle();
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+    await settle();
+    reply(t.net.sync, [hello(), errorFrame("attach-failed")]);
+    await settle();
+    return t;
+  }
+
+  /// What the exchanges from the third on asked, the follow's lookup and the check's fresh attach: the path, the replica's query, and whether each carried a push or asked a flush.
+  function checkExchanges(t: Rig) {
+    return t.net.syncs.slice(2).map((c, i) => ({
+      path: t.net.dials[2 + i]?.path, client: c.body.client, epoch: c.body.epoch, version: c.body.version, push: c.body.push, flush: c.body.flush,
+    }));
+  }
+  const ATTACH_ONLY = { path: A, client: "c1", epoch: L1, version: 1, push: undefined, flush: undefined };
+
+  // The lineage answer over this route has its case above.
+  for (const [name, frame] of REUSED.slice(1)) {
+    it(`takes the stop that keeps the text, adopting nothing and posting nothing more, when the address answers ${name} after the 404 over the sync route`, async () => {
+      const t = await refusedLookupOverSync();
+      await probed(t, "absent");
+      reply(t.net.sync, [hello(), frame]);
+      await settle();
+      const r = t.pump.reading();
+      const asked = checkExchanges(t);
+      type(t, "c");
+      t.clock.advance(60_000);
+      await settle();
+
+      expect({
+        asked, stop: r.stop, unverified: r.unverified, missing: r.missing, question: t.host.r.question, stores: t.host.stores,
+        probes: t.host.probes.length, later: t.net.syncs.length - 2 - asked.length, text: text(t),
+      }).toEqual({
+        asked: [ATTACH_ONLY, ATTACH_ONLY], stop: "moved", unverified: true, missing: false, question: null, stores: 1,
+        probes: 1, later: 0, text: "abc",
+      });
+    });
+  }
+
+  it("resumes at the address on a gap for its epoch there after the 404 over the sync route, ending the check, and then sends the queued edit there once", async () => {
+    const t = await refusedLookupOverSync();
+    await probed(t, "absent");
+    reply(t.net.sync, [hello(), snapshot("a", 1, "gap", 0), ...diskState()]);
+    await settle();
+    const ended = { said: said(t), following: t.pump.following(), text: replicaDoc(t.host.r).toString() };
+    const [lookup, fresh, ...next] = checkExchanges(t);
+
+    expect({ asked: [lookup, fresh], ended, next: next.map((a) => ({ path: a.path, seqs: a.push?.updates.map((u) => u.seq), flush: a.flush })), probes: t.host.probes.length }).toEqual({
+      asked: [ATTACH_ONLY, ATTACH_ONLY],
+      ended: { said: { missing: false, unchecked: false, checking: false, stop: null }, following: null, text: "ab" },
+      next: [{ path: A, seqs: [1], flush: undefined }],
+      probes: 1,
+    });
+  });
 });
 
 describe("a check whose fresh attach after the 404 is resumed and then told removed, as a server without the fresh refusal answers it", () => {

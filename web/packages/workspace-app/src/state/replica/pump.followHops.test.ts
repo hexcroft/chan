@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { ATTACH_RETRY_MIN_MS, createPump, type PumpSocket } from "./pump";
 import {
   diskState,
+  echo,
   FakeClock,
   FakeHost,
   FakeNet,
@@ -12,6 +13,7 @@ import {
   land,
   live,
   load,
+  pushOk,
   reply,
   resume,
   settle,
@@ -167,5 +169,95 @@ describe("the bound on hops", () => {
 
     expect({ dials: paths(t).length, stop: t.pump.reading().stop, unverified: t.pump.reading().unverified, moves: t.host.moves, text: text(t) })
       .toEqual({ dials: 5, stop: "moved", unverified: true, moves: [], text: "ab" });
+  });
+});
+
+describe("the bound on hops over the sync route", () => {
+  /// What each exchange posted from the `from`th on asked: the path it named, the replica's query, and whether it carried a push or asked a flush.
+  function asked(t: Rig, from: number) {
+    return t.net.syncs.slice(from).map((c, i) => ({
+      path: t.net.dials[from + i]?.path,
+      client: c.body.client,
+      epoch: c.body.epoch,
+      version: c.body.version,
+      push: c.body.push,
+      flush: c.body.flush,
+    }));
+  }
+
+  /// An attach-only exchange at `path` naming the replica at version `version` of L1.
+  const attachOnly = (path: string, version: number) => ({ path, client: "c1", epoch: L1, version, push: undefined, flush: undefined });
+
+  it("counts a done:false and the redirect of its intent as one hop: eight hops in all still commit, every lookup and probe attach-only, and the next edit goes once at the last destination", async () => {
+    const t = at(true);
+    t.pump.start();
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    type(t, "b");
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), echo(t.net.sync.body.push!), pushOk(2)]);
+    await settle();
+    // With nothing to carry, the attach a wake brings is the exchange that hears the move.
+    t.pump.wake({ gapMs: 60_000, suspended: true });
+    reply(t.net.sync, [hello(), resume(2), ...diskState(), { type: "moved", from: A, to: "docs/p1.md", epoch: L1, intent_id: intent(1), done: false }]);
+    await settle();
+    const from = t.net.syncs.length;
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+    await settle();
+    expect(paths(t).slice(from)).toEqual([A]);
+    let prev = A;
+    for (let hop = 1; hop <= 8; hop += 1) {
+      const to = `docs/p${hop}.md`;
+      reply(t.net.sync, [hello(), redirect(prev, to, intent(hop))]);
+      await settle();
+      expect(paths(t).at(-1)).toBe(to);
+      prev = to;
+    }
+    reply(t.net.sync, [hello(), resume(2), ...diskState()]);
+    await settle();
+    const follow = asked(t, from);
+    type(t, "c");
+    await settle();
+    const after = asked(t, from + follow.length).map((a) => ({ path: a.path, seqs: a.push?.updates.map((u) => u.seq), flush: a.flush }));
+
+    expect({ follow, moves: t.host.moves, stop: t.pump.reading().stop, after, text: text(t) }).toEqual({
+      follow: [A, ...Array.from({ length: 8 }, (_, i) => `docs/p${i + 1}.md`)].map((path) => attachOnly(path, 2)),
+      moves: [{ from: { path: A, renames: 0 }, to: "docs/p8.md" }],
+      stop: null,
+      after: [{ path: "docs/p8.md", seqs: [2], flush: undefined }],
+      text: "abc",
+    });
+  });
+
+  it("takes the unverified stop at a ninth confirmed hop, posting nothing past the eighth destination and keeping the text", async () => {
+    const t = at(true);
+    t.pump.start();
+    let from = A;
+    for (let hop = 1; hop <= 9; hop += 1) {
+      const to = `docs/p${hop}.md`;
+      reply(t.net.sync, [hello(), redirect(from, to, intent(hop))]);
+      await settle();
+      from = to;
+    }
+    t.clock.advance(60_000);
+    await settle();
+    type(t, "b");
+    t.clock.advance(60_000);
+    await settle();
+
+    expect({
+      probes: asked(t, 1),
+      dials: paths(t).length,
+      stop: t.pump.reading().stop,
+      unverified: t.pump.reading().unverified,
+      moves: t.host.moves,
+      text: text(t),
+    }).toEqual({
+      probes: Array.from({ length: 8 }, (_, i) => attachOnly(`docs/p${i + 1}.md`, 1)),
+      dials: 9,
+      stop: "moved",
+      unverified: true,
+      moves: [],
+      text: "ab",
+    });
   });
 });

@@ -234,6 +234,70 @@ describe("a folder whose documents move together", () => {
       sockets: 6,
     });
   });
+
+  test("over the sync route: each tab looks its document up and probes its own new path attach-only, moves there once, and sends the edit typed meanwhile there once", async () => {
+    const SUB = "notes/dir/sub/a.md";
+    const TOP = "notes/dir/b.md";
+    const to = (path: string) => path.replace("notes/dir/", "notes/dir2/");
+    setSocketFactory((url) => {
+      if (new URL(url).pathname.endsWith("/api/doc/ws")) throw new Error("no sockets here");
+      throw new Error(`unexpected socket ${url}`);
+    });
+    const write = vi.spyOn(api, "write");
+    const calls: { body: Record<string, unknown>; answer: (frames: unknown[]) => void }[] = [];
+    vi.spyOn(api, "docSync").mockImplementation((body) =>
+      new Promise((resolve) => calls.push({ body: body as Record<string, unknown>, answer: (frames) => resolve({ status: 200, body: { frames } }) })));
+    /// The newest exchange posted for `path`.
+    const lastAt = (path: string) => calls.filter((c) => c.body.path === path).at(-1)!;
+    const disk = [{ type: "conflict", active: false }, flushFrame(false)];
+    resetLayout([blank(TAB, SUB), blank(OTHER, TOP)]);
+    await load(TAB, "one\n");
+    await turns();
+    lastAt(SUB).answer([hello(), resume(1, L1), ...disk]);
+    await load(OTHER, "two\n");
+    await turns();
+    lastAt(TOP).answer([hello(), resume(1, L1), ...disk]);
+    await turns();
+    const carried: Record<string, PushFrame> = {};
+    for (const [id, path] of [[TAB, SUB], [OTHER, TOP]] as const) {
+      await edit(id, `${id}!\n`);
+      carried[id] = lastAt(path).body.push as PushFrame;
+      lastAt(path).answer([hello(), resume(1, L1), ...disk, moved(path, to(path), false)]);
+      await turns();
+      await edit(id, `${id}!!\n`);
+    }
+    const from = calls.length;
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    expect(calls.slice(from).map((c) => c.body.path).sort()).toEqual([TOP, SUB].sort());
+    for (const path of [SUB, TOP]) lastAt(path).answer([hello(), moved(path, to(path), true)]);
+    await turns();
+    expect(calls.slice(from + 2).map((c) => c.body.path).sort()).toEqual([to(TOP), to(SUB)].sort());
+    for (const [id, path] of [[TAB, SUB], [OTHER, TOP]] as const) lastAt(to(path)).answer([hello(), echo(carried[id]!), ...disk]);
+    await turns();
+    // Each path is dialed once in the follow and once after it, so each list reads as a record by path.
+    const follow = Object.fromEntries(calls.slice(from, from + 4).map((c) => [c.body.path, { client: typeof c.body.client, epoch: c.body.epoch, version: c.body.version, push: c.body.push, flush: c.body.flush }]));
+    const after = calls.slice(from + 4).map((c) => [c.body.path, (c.body.push as PushFrame | undefined)?.updates.map((u) => u.seq)]);
+
+    expect({
+      follow,
+      paths: [readTab(TAB)!.path, readTab(OTHER)!.path],
+      renames: [renamed(TAB), renamed(OTHER)],
+      stops: [replicaReading(TAB)?.stop, replicaReading(OTHER)?.stop],
+      texts: [hubFor(TAB)!.text(), hubFor(OTHER)!.text()],
+      after: Object.fromEntries(after),
+      afterCount: after.length,
+      writes: write.mock.calls.length,
+    }).toEqual({
+      follow: Object.fromEntries([SUB, TOP, to(SUB), to(TOP)].map((path) => [path, { client: "string", epoch: L1, version: 1, push: undefined, flush: undefined }])),
+      paths: [to(SUB), to(TOP)],
+      renames: [1, 1],
+      stops: [null, null],
+      texts: [`${TAB}!!\n`, `${OTHER}!!\n`],
+      after: { [to(SUB)]: [2], [to(TOP)]: [2] },
+      afterCount: 2,
+      writes: 0,
+    });
+  });
 });
 
 describe("what ends or holds a follow's commit", () => {

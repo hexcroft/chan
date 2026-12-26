@@ -2,14 +2,14 @@
 //
 // The recovery copy of a pumped tab whose pump follows its file to a new path. In the turn the tab moves there, its copy is written at the new path's key, in the history it had, at its next generation, naming the old path's key at that key's generation, and read back; only then does the old key go. A write that does not read back keeps the old key and says so, a removal that fails is tried again at the next write, a doubt writes under its own id and removes nothing, a return to the path the tab left writes its key again without naming it as its own predecessor, and a listener of the store's step that closes or moves the tab ends the turn there. A folder's documents each keep their own copy. A store that fails at the tab's caret, which moves in the same turn, costs the move only the caret. A load the move leaves clean keeps none.
 //
-// Each page is loaded through `openPage` with replica sync on (`pumpedPage`): the real tab, registry, offers, sync module and pump, over one FakeLockManager and the jsdom localStorage, watched through `watchStorage`. The document socket is a fake behind the transport's factory. Fake timers keep the copy's debounce from running unasked, so what is stored right after the probe's answer is what that turn stored.
+// Each page is loaded through `openPage` with replica sync on (`pumpedPage`): the real tab, registry, offers, sync module and pump, over one FakeLockManager and the jsdom localStorage, watched through `watchStorage`. The document socket is a fake behind the transport's factory; where the factory refuses one, the sync route is a stub of `api.docSync`. Fake timers keep the copy's debounce from running unasked, so what is stored right after the probe's answer is what that turn stored.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { FakeLockManager } from "../__tests__/fakeLocks";
 import { copyIdOf, DISK, fileAnswer, hubOf, PATH, pumpedPage, TAB, tabOf, typeText } from "../__tests__/pumpedPage";
 import { closePages, copyPath, freeze, openPage, recoveryKeys, ROOT, settle, stored, watchStorage, type Page, type StorageWatch } from "../__tests__/recoveryHarness";
-import { echo, hello, L1, snapshot } from "../__tests__/replicaPump";
+import { diskState, echo, hello, L1, resume, snapshot } from "../__tests__/replicaPump";
 import type { DocSocket } from "../__tests__/replicaSync";
 import { copyKey, parseCopyKey } from "./recoveryCodec";
 import type { Mirror } from "./replica/mirror";
@@ -459,6 +459,79 @@ describe("a folder whose documents move together", () => {
       distinct: histories[TAB] !== histories[OTHER],
     }).toEqual({
       turns: [
+        { keys: [keyAt(to(SUB), ids[TAB]!), keyAt(TOP, ids[OTHER]!)].sort() },
+        { keys: [keyAt(to(SUB), ids[TAB]!), keyAt(to(TOP), ids[OTHER]!)].sort() },
+      ],
+      paths: [to(SUB), to(TOP)],
+      copies: [{ part: to(SUB), sameHistory: true, gen: 2 }, { part: to(TOP), sameHistory: true, gen: 2 }],
+      distinct: true,
+    });
+  });
+
+  test("over the sync route: each tab looks its document up and probes its own new path attach-only, and stores its own copy at its own new key, in its own history, as its probe is answered", async () => {
+    const p = await openPage(manager, "a", { sync: true });
+    const transport = await import("../api/transport");
+    transport.setSocketFactory((url) => {
+      if (new URL(url).pathname.endsWith("/api/doc/ws")) throw new Error("no sockets here");
+      return new p.sync!.DocSocket(url) as unknown as WebSocket;
+    });
+    const calls: { body: Record<string, unknown>; answer: (frames: unknown[]) => void }[] = [];
+    vi.spyOn(p.client.api, "docSync").mockImplementation((body) =>
+      new Promise((resolve) => calls.push({ body: body as Record<string, unknown>, answer: (frames) => resolve({ status: 200, body: { frames } }) })));
+    /// The newest exchange posted for `path`.
+    const lastAt = (path: string) => calls.filter((c) => c.body.path === path).at(-1) ?? expect.fail(`no exchange for ${path}`);
+    const answer = async (path: string, ...frames: unknown[]) => {
+      lastAt(path).answer([hello(), ...frames]);
+      await settle(p);
+    };
+    const disk = diskState();
+    const blank = { content: "", saved: "", savedMtime: null, savedMtimeNs: null, loading: true, mode: "source" as const };
+    p.harness.resetLayout([p.harness.fileTab({ id: TAB, path: SUB, ...blank }), p.harness.fileTab({ id: OTHER, path: TOP, ...blank })]);
+    await settle(p);
+    vi.spyOn(p.client.api, "readStream").mockImplementation(async (path: string) => ({ ...fileAnswer(DISK), path }));
+    const to = (path: string) => path.replace("notes/dir/", "notes/dir2/");
+    const pushed: Record<string, PushFrame> = {};
+    for (const [id, path] of [[TAB, SUB], [OTHER, TOP]] as const) {
+      await p.tabs.reloadTabFromDisk(id);
+      await settle(p);
+      await answer(path, resume(1, L1), ...disk);
+    }
+    for (const [id, path] of [[TAB, SUB], [OTHER, TOP]] as const) {
+      expect(p.tabs.setTabContentByPerson(p.harness.readTab(id)!, `${DISK}${id}\n`)).toBe("applied");
+      await settle(p);
+      pushed[id] = lastAt(path).body.push as PushFrame;
+      await answer(path, resume(1, L1), ...disk, moved(path, to(path), false));
+      expect(p.tabs.setTabContentByPerson(p.harness.readTab(id)!, `${DISK}${id}\nmore\n`)).toBe("applied");
+      await settle(p);
+    }
+    const from = calls.length;
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    await settle(p);
+    for (const path of [SUB, TOP]) await answer(path, moved(path, to(path), true));
+    const follow = Object.fromEntries(calls.slice(from).map((c) => [c.body.path, { epoch: c.body.epoch, version: c.body.version, push: c.body.push, flush: c.body.flush }]));
+    const lifetimeOf = (id: string) => p.harness.readTab(id)!.tabLifetimeId;
+    const idOf = (id: string) => p.copies.copyFieldsOf(lifetimeOf(id)).copyId!;
+    const ids: Record<string, string> = { [TAB]: idOf(TAB), [OTHER]: idOf(OTHER) };
+    const histories: Record<string, unknown> = { [TAB]: stored(keyAt(SUB, ids[TAB]!))!.history, [OTHER]: stored(keyAt(TOP, ids[OTHER]!))!.history };
+    const steps: Array<{ keys: string[] }> = [];
+    await answer(to(SUB), echo(pushed[TAB]!), ...disk);
+    steps.push({ keys: recoveryKeys() });
+    await answer(to(TOP), echo(pushed[OTHER]!), ...disk);
+    steps.push({ keys: recoveryKeys() });
+    const copyOf = (id: string, path: string) => {
+      const v = stored(keyAt(path, ids[id]!));
+      return v === null ? null : { part: v.part, sameHistory: v.history === histories[id], gen: v.gen };
+    };
+
+    expect({
+      follow,
+      steps,
+      paths: [p.harness.readTab(TAB)!.path, p.harness.readTab(OTHER)!.path],
+      copies: [copyOf(TAB, to(SUB)), copyOf(OTHER, to(TOP))],
+      distinct: histories[TAB] !== histories[OTHER],
+    }).toEqual({
+      follow: Object.fromEntries([SUB, TOP, to(SUB), to(TOP)].map((path) => [path, { epoch: L1, version: 1, push: undefined, flush: undefined }])),
+      steps: [
         { keys: [keyAt(to(SUB), ids[TAB]!), keyAt(TOP, ids[OTHER]!)].sort() },
         { keys: [keyAt(to(SUB), ids[TAB]!), keyAt(to(TOP), ids[OTHER]!)].sort() },
       ],
