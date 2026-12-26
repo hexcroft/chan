@@ -72,6 +72,8 @@ export const SYNC_TIMEOUT_MS = 8000;
 export const PROBE_TIMEOUT_MS = 8000;
 /// A socket of a follow or of an absence check that has not answered its attach by then is given up and dialed again in backoff: a clean load owes the server nothing, so no silence clock runs for it, and an unresolved check holds Save here back.
 const ATTACH_ONLY_DEADLINE_MS = 8000;
+/// How long a check's resumed attach waits for a `removed` behind its answer: the server writes the answer's whole burst under one lock, and on a socket nothing but `removed` ends it.
+const BURST_MS = 1000;
 /// A socket batch fills to the target; one update alone may pass it, but stays strictly below 16 MiB.
 export const WS_TARGET = 8 * 1024 * 1024;
 export const WS_CEILING = 16 * 1024 * 1024 - 1;
@@ -330,6 +332,14 @@ interface Conn {
   check?: Check;
   /// The attempt is the check's fresh request after a current 404: its refusal proves the file gone.
   proves?: boolean;
+  /// The check the attempt dialed for, once the engine took its answer at the address and the check ended.
+  resumed?: Resumed;
+}
+
+/// A check whose attach the server resumed. `burst` holds while the frames the server wrote with that answer are still being read: a server that keeps a removed session ends them with `removed` where a later one refuses the attach.
+interface Resumed {
+  readonly check: Check;
+  burst: boolean;
 }
 
 interface Dial {
@@ -799,6 +809,8 @@ class Pump implements ReplicaPump {
       this.#numberHeld();
       this.#proveRetirements();
     }
+    // Nothing goes, a push or a Save, while the fresh attach a 404 entitled may still hear `removed` behind its resume: that word proves the file gone only with nothing sent before it.
+    if (this.#ws?.conn.proves === true && this.#ws.conn.resumed?.burst === true) return;
     // A Save on a stopped or frozen pump still answers, at dispatch.
     if (this.#saveWaiting !== null && this.#http === null) {
       this.#dispatchSave();
@@ -1221,6 +1233,10 @@ class Pump implements ReplicaPump {
     if (f.type === "removed") {
       // A follow or a check already speaks for the path: the word adds nothing to either.
       if (conn.follow !== undefined) return false;
+      if (conn.resumed !== undefined) {
+        this.#removedAfterResume(conn, conn.resumed);
+        return true;
+      }
       this.#beginCheck("none", conn.via);
       // The server says the file is gone, so T may be its only copy: it is stored now, as a stop stores it, while the check finds out.
       this.#host.storeNow();
@@ -1361,6 +1377,7 @@ class Pump implements ReplicaPump {
         // Judged over the replica the attach would leave, before anything of it goes in.
         if (answer.kind === "state" && !this.#keepsColdText(conn, f, answer.evaluation)) return false;
         this.#endFollow(conn);
+        if (check !== null) this.#resumed(conn, check);
         this.#host.apply(attach!);
         this.#host.apply(noted!);
         return this.#answer(conn, f, true);
@@ -1485,7 +1502,8 @@ class Pump implements ReplicaPump {
   #answered(conn: Conn, f: Record<string, unknown>): void {
     conn.phase = "live";
     this.#resyncs = 0;
-    this.#attachDelay = ATTACH_RETRY_MIN_MS;
+    // An attach that stands takes the backoff back to its floor; a check's resumed attach stands only once its burst is read without `removed` (`#burstRead`).
+    if (conn.resumed === undefined) this.#attachDelay = ATTACH_RETRY_MIN_MS;
     this.#serverTooLarge = false;
     // The server took the attach, so the file a refusal or a cold load left unchecked is there.
     this.#unchecked = false;
@@ -1693,8 +1711,8 @@ class Pump implements ReplicaPump {
 
   // The absence check.
 
-  /// Starts an absence check holding `evidence`, or raises the word a running one holds. The attempt, its timers and any GET end, a Save is held (`#holdSaves`), and the file reads unchecked until the check resolves: an answer the engine takes at the address, a redirect the follow takes over, the stop that keeps the text, or the proof that the file is gone. `via` is the transport the word came over, which the check's requests take first.
-  #beginCheck(evidence: MoveEvidence, via: Via): void {
+  /// Starts an absence check holding `evidence`, or raises the word a running one holds. The attempt, its timers and any GET end, a Save is held (`#holdSaves`), and the file reads unchecked until the check resolves: an answer the engine takes at the address, a redirect the follow takes over, the stop that keeps the text, or the proof that the file is gone. `via` is the transport the word came over, which the check's requests take first. The first GET goes at once, or with `later` after the attach backoff.
+  #beginCheck(evidence: MoveEvidence, via: Via, later = false): void {
     if (this.#check !== null) {
       raiseEvidence(this.#check.follow, evidence);
       return;
@@ -1706,7 +1724,35 @@ class Pump implements ReplicaPump {
     this.#follow = null;
     this.#check = { follow: startFollow(this.#host.address(), evidence), stage: "attach", via, entitled: null, proof: null };
     this.#invalidate();
-    this.#checkCycle();
+    if (later) this.#checkRetry(() => this.#checkCycle());
+    else this.#checkCycle();
+  }
+
+  /// The engine took a check's answer at the address and the check ended. A server that keeps a removed session resumes the check's attach and writes `removed` behind the answer, where a later one refuses the attach before registering it: until that burst is read, its `removed` still speaks for the check (`#removedAfterResume`), and the fresh attach a 404 entitled sends nothing.
+  #resumed(conn: Conn, check: Check): void {
+    conn.resumed = { check, burst: true };
+    this.#arm("deadline", BURST_MS, conn.gen, () => this.#burstRead(conn));
+  }
+
+  /// The burst of a resumed check's answer ended with no `removed`: the attach stands, so the backoff goes back to its floor, and the drive sends what waited.
+  #burstRead(conn: Conn): void {
+    if (conn.resumed !== undefined) conn.resumed.burst = false;
+    this.#attachDelay = ATTACH_RETRY_MIN_MS;
+  }
+
+  /// A `removed` on an attempt whose answer ended a check. In that answer's burst, on the fresh request a current 404 entitled, under the same bound and with no move of the page's own out, it is the refusal a later server sends there: the file is proved gone with that refusal's outcome. Nothing can come between: that attach sends nothing in its burst, and a live update moves the bound. Any other such word takes the check up again holding the word of a move it held, its GET after the attach backoff, which that answer did not reset: a session that keeps saying `removed` is asked in backoff, never at once.
+  #removedAfterResume(conn: Conn, resumed: Resumed): void {
+    const check = resumed.check;
+    if (resumed.burst && conn.proves === true && check.proof !== null && sameBound(check.proof, this.#checkBound()) && !this.#host.leaving()) {
+      // Unresolved again until the proof settles it, as when a refusal comes.
+      this.#unchecked = true;
+      this.#invalidate();
+      this.#provenGone(check);
+      return;
+    }
+    this.#beginCheck(check.follow.evidence, conn.via, true);
+    // The server says the file is gone, so T may be its only copy: it is stored now, as a stop stores it, while the check finds out.
+    this.#host.storeNow();
   }
 
   /// A cycle of the check begins with a GET of the address, bound to the attempt and to `#checkBound` as it goes out. While a move of the page's own takes the address away nothing is asked: the check waits for that move's end (`absenceHint`). While nothing may be sent the cycle goes on attach-only once it may.
@@ -1772,10 +1818,10 @@ class Pump implements ReplicaPump {
     else this.#enterMissing();
   }
 
-  /// The check's next attach-only request goes after the attach backoff, doubling, as any attach that was refused.
-  #checkRetry(): void {
+  /// The check's next request goes after the attach backoff, doubling, as any attach that was refused: an attach-only dial, unless `next` is the next cycle's GET.
+  #checkRetry(next: () => void = () => this.#dial()): void {
     if (!this.#canSend() || this.#timers.has("attach-retry")) return;
-    this.#arm("attach-retry", this.#attachDelay, this.#generation, () => this.#dial());
+    this.#arm("attach-retry", this.#attachDelay, this.#generation, next);
     this.#attachDelay = Math.min(this.#attachDelay * 2, ATTACH_RETRY_MAX_MS);
   }
 
