@@ -951,18 +951,43 @@ describe("what the sweep reads under a grant", () => {
 /// How a scan falls short of the key that holds a later generation: every read of it throws, or the walk of the store's keys throws as it reaches it.
 type Fault = "read" | "walk";
 
-/// Stores the next generation of x's history, as its writer would at PATH under a key of its own, and arms `fault` on that key: for good, or with `once` for the first read or walk that reaches it only.
-function storeLater(watch: StorageWatch, fault: Fault | "none", once = false): Planted {
-  const later = planted(plantText({ path: PATH, id: "z", keyGen: 2, gen: 2, history: "h-x", text: "later\n" }));
+/// Arms `fault` on `key`: for good, or with `once` for the first read or walk that reaches it only.
+function armFault(watch: StorageWatch, key: string, fault: Fault | "none", once: boolean): void {
   let spent = false;
-  const hits = (key: string): boolean => {
-    if (key !== later.key || spent) return false;
+  const hits = (k: string): boolean => {
+    if (k !== key || spent) return false;
     spent = once;
     return true;
   };
   if (fault === "read") watch.readFault = hits;
   if (fault === "walk") watch.keyFault = hits;
+}
+
+/// Stores the next generation of x's history, as its writer would at PATH under a key of its own, and arms `fault` on that key: for good, or with `once` for the first read or walk that reaches it only.
+function storeLater(watch: StorageWatch, fault: Fault | "none", once = false): Planted {
+  const later = planted(plantText({ path: PATH, id: "z", keyGen: 2, gen: 2, history: "h-x", text: "later\n" }));
+  armFault(watch, later.key, fault, once);
   return later;
+}
+
+/// Stores a copy of another file under a key of its own, as another window would, and arms `fault` on that key for the first read or walk that reaches it only: one scan falls short at a key that holds nothing of PATH.
+function storeElsewhere(watch: StorageWatch, fault: Fault): Planted {
+  const other = planted(plantText({ path: "notes/other.md", id: "q", keyGen: null, text: "other\n" }));
+  armFault(watch, other.key, fault, true);
+  return other;
+}
+
+/// Plants an untyped copy under `id`'s protected key at PATH: DISK at version 1 of L1, nothing queued, and an empty lineage, so it names no edit.
+function plantUntyped(id: string): Planted {
+  return planted(plantReplica({ path: PATH, id, copy: serializeForRecovery(untyped(id)), lineage: [] }));
+}
+
+/// Has page `b` decide its offers again `times` times, each from the store as it reads then, as the storage event of another window's write to `at` makes it do.
+async function rescan(b: Page, at: Planted, times = 3): Promise<void> {
+  for (let i = 0; i < times; i += 1) {
+    storageEvent(b, at.key, null, at.raw);
+    await settle(b);
+  }
 }
 
 /// What tab t1 shows once its grant was acted on and every socket it dialed went live: its hub, the ids it dialed under (its own allocator as "own"), how many pushes it sent, what it is offered, and whether each key still holds the bytes planted there. The store's faults are lifted first, so the keys read as stored.
@@ -1033,6 +1058,31 @@ describe("a copy granted to the sweep while a later generation of its history is
 
     expect(outcome(b, watch, [x, ...made])).toEqual({ hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: expected, kept });
   });
+
+  // A fault that lasts keeps every scan short of the later generation, the decision's after the grant's included: an inert copy equal to the loaded text is removed only on a scan that read every key, so it stays stored and offered however often the offers are decided again.
+  test.each([
+    { name: "every read of the later key fails", fault: "read" as Fault },
+    { name: "every walk stops at the later key", fault: "walk" as Fault },
+  ])("with nothing typed and the loaded text, while $name: nothing resumes, and through repeated scans the copy stays offered with both keys kept", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = plantUntyped("x");
+    const { b, made: later } = await sweptWithLateGrant(() => storeLater(watch, fault));
+    await rescan(b, later);
+
+    expect(outcome(b, watch, [x, later])).toEqual({ hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [DISK], kept: [true, true] });
+  });
+
+  // The scan under the grant falls short once at a key that holds nothing of this file, and the decision after it reads every key: nothing later is stored, so the inert copy goes.
+  test.each([
+    { name: "fails once to read", fault: "read" as Fault },
+    { name: "stops listing once at", fault: "walk" as Fault },
+  ])("with nothing typed and the loaded text, when the scan under the grant $name another file's key: the decision reads every key and removes the copy (control)", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = plantUntyped("x");
+    const { b, made: other } = await sweptWithLateGrant(() => storeElsewhere(watch, fault));
+
+    expect(outcome(b, watch, [x, other])).toEqual({ hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [], kept: [false, true] });
+  });
 });
 
 describe("a copy another window held at the load, granted while a later generation of its history is stored", () => {
@@ -1087,6 +1137,35 @@ describe("a copy another window held at the load, granted while a later generati
     const { b, pumpKept } = await grantedLate(() => null);
 
     expect({ pumpKept, ...outcome(b, watch, []) }).toEqual({ pumpKept: false, hub: { text: `X${DISK}`, queue: ["x:1"] }, dialed: ["own", "x"], pushed: 1, offered: [], kept: [] });
+  });
+
+  // An inert copy equal to the loaded text that the grant's scan cannot resume is decided next, and removed only on a scan that read every key: a fault that lasts keeps it stored and offered however often the offers are decided again.
+  test.each([
+    { name: "every read of the later key fails", fault: "read" as Fault },
+    { name: "every walk stops at the later key", fault: "walk" as Fault },
+  ])("with nothing typed and the loaded text, is not resumed while $name: the load's pump stays, and through repeated scans the copy stays offered with both keys kept", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = plantUntyped("x");
+    const { b, made: later, pumpKept } = await grantedLate(() => storeLater(watch, fault));
+    await rescan(b, later);
+
+    expect({ pumpKept, ...outcome(b, watch, [x, later]) }).toEqual({
+      pumpKept: true, hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [DISK], kept: [true, true],
+    });
+  });
+
+  // The grant's scan falls short once at a key that holds nothing of this file, so the copy does not resume; the decision after it reads every key, finds nothing later and removes the inert copy.
+  test.each([
+    { name: "fails once to read", fault: "read" as Fault },
+    { name: "stops listing once at", fault: "walk" as Fault },
+  ])("with nothing typed and the loaded text, is not resumed when the grant's scan $name another file's key: the load's pump stays, and the decision reads every key and removes the copy (control)", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = plantUntyped("x");
+    const { b, made: other, pumpKept } = await grantedLate(() => storeElsewhere(watch, fault));
+
+    expect({ pumpKept, ...outcome(b, watch, [x, other]) }).toEqual({
+      pumpKept: true, hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [], kept: [false, true],
+    });
   });
 });
 

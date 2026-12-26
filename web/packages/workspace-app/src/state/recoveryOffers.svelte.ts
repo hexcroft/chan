@@ -671,8 +671,8 @@ function decide(claim: Claim): void {
     scheduleRefresh();
     return;
   }
-  const { superseded } = scan();
-  if (superseded.has(claim.key)) {
+  const scanned = scan();
+  if (scanned.superseded.has(claim.key)) {
     dropClaim(claim);
     scheduleRefresh();
     return;
@@ -684,7 +684,8 @@ function decide(claim: Claim): void {
     scheduleRefresh();
     return;
   }
-  if (shown.checked && entry.value !== null && inert(entry.value) && shown.text === loadedText(tab)) {
+  // An equal copy that names no edit is removed only on a scan that listed and read every key. A key the scan missed may hold a later generation of the copy's history that this page cannot read; the copy is then all of that history it can offer, so it stays offered until a scan reads every key.
+  if (scanned.complete && shown.checked && entry.value !== null && inert(entry.value) && shown.text === loadedText(tab)) {
     if (!removeHeldKey(claim.key, entry.raw)) leftAlone.set(claim.key, entry.raw);
     dropClaim(claim);
     scheduleRefresh();
