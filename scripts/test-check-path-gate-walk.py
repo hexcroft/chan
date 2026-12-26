@@ -89,23 +89,1250 @@ class FixtureFile:
 # The crate root's and the routes module's declarations, one entry each, so
 # a new fixture file needs one line here and one FixtureFile below.
 ROOT_DECLARATIONS = (
+    "mod atomic_file;",
+    "mod auth;",
+    "mod config;",
+    "mod config_watch;",
+    "pub(crate) mod control_socket;",
+    "mod devserver;",
+    "mod devserver_gateway;",
+    "mod devserver_handoff;",
     "mod embed_seed;",
+    "mod handoff;",
+    "mod mcp_bridge;",
     "mod path_gate;",
+    "mod preferences;",
     "pub(crate) mod routes;",
     "mod state;",
+    "mod store;",
+    "mod terminal_blob;",
     "mod upload_tests;",
+    "mod wireguard_connector;",
     "#[cfg(test)]\nmod only_tests;",
 )
 ROUTE_DECLARATIONS = (
     "mod drafts;",
+    "mod extensions;",
     "mod files;",
+    "mod index;",
+    "mod preflight;",
+    "mod sessions;",
+    "mod standalone_drafts;",
+    "mod standalone_fs;",
+    "mod transfer;",
     "#[cfg(all(test, unix))]\nmod backslash_name_tests;",
     f"{PROBE_CFG}\nmod gate_probe;",
 )
 
+# The crate root's own fn: the control socket start, whose two calls pin the
+# control socket wrappers' destinations.
+CRATE_ROOT_BODY = """\
+pub fn serve() {}
+
+fn start_control_socket(
+    control_identity: Option<&str>,
+    prefix: &str,
+    ctx: control_socket::ControlSocketCtx,
+) -> (std::path::PathBuf, std::io::Result<control_socket::ControlHandle>) {
+    match control_identity {
+        Some(identity) => {
+            let path = control_socket::stable_socket_path(identity, prefix);
+            let bound = control_socket::start_stable(path.clone(), ctx);
+            (path, bound)
+        }
+        None => {
+            let path = control_socket::pick_socket_path();
+            let bound = control_socket::start(path.clone(), ctx);
+            (path, bound)
+        }
+    }
+}
+"""
+
 
 def crate_root(declarations: tuple = ROOT_DECLARATIONS) -> str:
-    return "//! Fixture crate root.\n#![forbid(unsafe_code)]\n\n" + "\n".join(declarations) + "\n\npub fn serve() {}\n"
+    return "//! Fixture crate root.\n#![forbid(unsafe_code)]\n\n" + "\n".join(declarations) + "\n\n" + CRATE_ROOT_BODY
+
+
+STORE_RS = f"{SERVER}/store.rs"
+CONFIG_RS = f"{SERVER}/config.rs"
+PREFERENCES_RS = f"{SERVER}/preferences.rs"
+AUTH_RS = f"{SERVER}/auth.rs"
+ATOMIC_FILE_RS = f"{SERVER}/atomic_file.rs"
+TERMINAL_BLOB_RS = f"{SERVER}/terminal_blob.rs"
+GATEWAY_RS = f"{SERVER}/devserver_gateway.rs"
+WIREGUARD_RS = f"{SERVER}/wireguard_connector.rs"
+DEVSERVER_RS = f"{SERVER}/devserver.rs"
+FDSTORE_RS = f"{SERVER}/devserver/fdstore.rs"
+DEVSERVER_HANDOFF_RS = f"{SERVER}/devserver_handoff.rs"
+HANDOFF_RS = f"{SERVER}/handoff.rs"
+CONTROL_SOCKET_RS = f"{SERVER}/control_socket.rs"
+MCP_BRIDGE_RS = f"{SERVER}/mcp_bridge.rs"
+CONFIG_WATCH_RS = f"{SERVER}/config_watch.rs"
+EMBED_SEED_RS = f"{SERVER}/embed_seed.rs"
+INDEX_RS = f"{SERVER}/routes/index.rs"
+PREFLIGHT_RS = f"{SERVER}/routes/preflight.rs"
+EXTENSIONS_RS = f"{SERVER}/routes/extensions.rs"
+SESSIONS_RS = f"{SERVER}/routes/sessions.rs"
+STANDALONE_FS_RS = f"{SERVER}/routes/standalone_fs.rs"
+STANDALONE_DRAFTS_RS = f"{SERVER}/routes/standalone_drafts.rs"
+TRANSFER_RS = f"{SERVER}/routes/transfer.rs"
+
+# Small models of the files the default collision, output exception and
+# wrapper tables name: the same fn and type names, parameters, calls and
+# destination text as the real code, with the bodies cut down. The full walk
+# must match every default entry here exactly and leave none stale.
+OUTPUT_FILES = (
+    FixtureFile(
+        STORE_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::Path;
+
+pub fn load_toml(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
+}
+
+pub fn save_toml<T>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let _ = value;
+    chan_workspace::fs_ops::atomic_write(path, b"")
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+""",
+    ),
+    FixtureFile(
+        CONFIG_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+static RETIRED_TERMINAL_GHOSTTY_WARNED: AtomicBool = AtomicBool::new(false);
+
+pub struct ServerConfig {
+    pub background_opacity: u32,
+}
+
+impl ServerConfig {
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&default_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        crate::store::save_toml(path, self)
+    }
+
+    pub fn store_terminal_background_opacity(path: &Path, percent: u32) -> Result<u32, String> {
+        Self::store_terminal_background_opacity_warning_once(
+            path,
+            percent,
+            &RETIRED_TERMINAL_GHOSTTY_WARNED,
+        )
+    }
+
+    fn store_terminal_background_opacity_warning_once(
+        path: &Path,
+        percent: u32,
+        ghostty_warned: &AtomicBool,
+    ) -> Result<u32, String> {
+        let _ = ghostty_warned;
+        let config = ServerConfig {
+            background_opacity: percent,
+        };
+        config
+            .save_to(path)
+            .map_err(|e| format!("saving {}: {e}", path.display()))?;
+        Ok(percent)
+    }
+}
+
+pub fn default_path() -> PathBuf {
+    chan_workspace::paths::config_dir().join("server.toml")
+}
+""",
+    ),
+    FixtureFile(
+        PREFERENCES_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::{Path, PathBuf};
+
+pub struct EditorPrefs {
+    pub theme: String,
+}
+
+impl EditorPrefs {
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&default_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        crate::store::save_toml(path, self)
+    }
+}
+
+pub fn default_path() -> PathBuf {
+    chan_workspace::paths::config_dir().join("preferences.toml")
+}
+""",
+    ),
+    FixtureFile(
+        AUTH_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::Path;
+
+use chan_workspace::paths::WorkspacePaths;
+
+pub fn random_token() -> String {
+    String::from("token")
+}
+
+pub fn load_or_create_token(paths: &WorkspacePaths) -> std::io::Result<String> {
+    ensure_tokens_dir(&paths.tokens)?;
+    load_or_create_token_at(&paths.tokens.join("token"))
+}
+
+pub(crate) fn load_or_create_token_at(token_path: &Path) -> std::io::Result<String> {
+    if let Ok(s) = std::fs::read_to_string(token_path) {
+        return Ok(s);
+    }
+    replace_token_at(token_path)
+}
+
+pub(crate) fn replace_token_at(token_path: &Path) -> std::io::Result<String> {
+    let token = random_token();
+    write_token_atomic(token_path, &token)?;
+    Ok(token)
+}
+
+fn ensure_tokens_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(dir)?;
+            std::fs::create_dir_all(dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn write_token_atomic(token_path: &Path, token: &str) -> std::io::Result<()> {
+    chan_workspace::fs_ops::atomic_write(token_path, token.as_bytes())
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(token_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+""",
+    ),
+    FixtureFile(
+        ATOMIC_FILE_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::io::Write;
+use std::path::Path;
+
+pub(crate) fn write(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> std::io::Result<()> {
+    write_inner(path, bytes, unix_mode, |_| Ok(()))
+}
+
+#[cfg(test)]
+pub(crate) fn write_with_pre_persist_hook(
+    path: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+    pre_persist: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    write_inner(path, bytes, unix_mode, pre_persist)
+}
+
+fn write_inner(
+    path: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+    pre_persist: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    write_inner_with_byte_producer(path, unix_mode, |tmp| tmp.write_all(bytes), pre_persist)
+}
+
+fn write_inner_with_byte_producer(
+    path: &Path,
+    unix_mode: Option<u32>,
+    byte_producer: impl FnOnce(&mut tempfile::NamedTempFile) -> std::io::Result<()>,
+    pre_persist: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    set_unix_mode(tmp.as_file(), unix_mode)?;
+    byte_producer(&mut tmp)?;
+    pre_persist(tmp.path())?;
+    chan_workspace::fs_ops::persist_tempfile(tmp, path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_unix_mode(file: &std::fs::File, unix_mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(mode) = unix_mode {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(_file: &std::fs::File, _unix_mode: Option<u32>) -> std::io::Result<()> {
+    Ok(())
+}
+""",
+    ),
+    FixtureFile(
+        TERMINAL_BLOB_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::{Path, PathBuf};
+
+fn key_path(dir: &Path, key: &str) -> Option<PathBuf> {
+    Some(dir.join(key))
+}
+
+pub fn put(dir: &Path, key: &str, content: &[u8]) -> std::io::Result<()> {
+    let Some(path) = key_path(dir, key) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid session key",
+        ));
+    };
+    crate::atomic_file::write(&path, content, None)
+}
+
+pub fn delete(dir: &Path, key: &str) -> std::io::Result<()> {
+    let Some(path) = key_path(dir, key) else {
+        return Ok(());
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+""",
+    ),
+    FixtureFile(
+        GATEWAY_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::{Path, PathBuf};
+
+fn psk_path_for_key(key_path: &Path) -> PathBuf {
+    key_path.with_extension("psk")
+}
+
+pub fn write_preshared_key_file(key_path: &Path, preshared_key: Option<&[u8; 32]>) -> std::io::Result<()> {
+    let psk_path = psk_path_for_key(key_path);
+    match preshared_key {
+        Some(psk) => {
+            let res = crate::atomic_file::write(&psk_path, psk, Some(0o600));
+            res
+        }
+        None => match std::fs::remove_file(&psk_path) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
+pub struct PersistedGatewayEnrollment {
+    pub tunnel_url: String,
+}
+
+impl PersistedGatewayEnrollment {
+    pub fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        let _ = std::fs::read(path)?;
+        Ok(None)
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        crate::atomic_file::write(path, self.tunnel_url.as_bytes(), Some(0o600))
+    }
+}
+""",
+    ),
+    FixtureFile(
+        WIREGUARD_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::PathBuf;
+
+use crate::devserver_gateway::PersistedGatewayEnrollment;
+
+pub struct EnrolledWireguardConnector {
+    state_path: Option<PathBuf>,
+}
+
+impl EnrolledWireguardConnector {
+    async fn maybe_refresh_discovery(&self) {
+        if let Some(state_path) = self.state_path.clone() {
+            if let Ok(Some(persisted)) = PersistedGatewayEnrollment::load(&state_path) {
+                if let Err(error) = persisted.save(&state_path) {
+                    let _ = error;
+                }
+            }
+        }
+    }
+}
+""",
+    ),
+    FixtureFile(
+        DEVSERVER_RS,
+        walk.CLASS_WALKED,
+        """\
+mod fdstore;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub struct WorkspaceHost {
+    config_path: PathBuf,
+}
+
+impl WorkspaceHost {
+    fn library(&self) -> &Self {
+        self
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.config_path.clone()
+    }
+}
+
+#[derive(Default)]
+struct PersistedConfig {
+    devserver_token: String,
+}
+
+struct DevserverStore {
+    path: PathBuf,
+}
+
+impl DevserverStore {
+    fn load(&self) -> PersistedConfig {
+        PersistedConfig::default()
+    }
+
+    fn load_for_start(&self) -> PersistedConfig {
+        let mut aside = self.path.clone().into_os_string();
+        aside.push(".unreadable");
+        let aside = PathBuf::from(aside);
+        match std::fs::rename(&self.path, &aside) {
+            Ok(()) => {}
+            Err(rename_error) => drop(rename_error),
+        }
+        PersistedConfig::default()
+    }
+
+    fn save(&self, cfg: &PersistedConfig) -> std::io::Result<()> {
+        crate::atomic_file::write(&self.path, cfg.devserver_token.as_bytes(), Some(0o600))
+    }
+
+    fn terminal_token_path(&self) -> PathBuf {
+        self.path.with_file_name("terminal-token")
+    }
+
+    fn replace_terminal_token(&self) -> std::io::Result<()> {
+        crate::auth::replace_token_at(&self.terminal_token_path()).map(drop)
+    }
+}
+
+fn rotate_persisted_devserver_token_in(store: &DevserverStore) -> std::io::Result<Option<String>> {
+    let mut cfg = store.load();
+    store.replace_terminal_token()?;
+    cfg.devserver_token = crate::auth::random_token();
+    store.save(&cfg)?;
+    Ok(Some(cfg.devserver_token))
+}
+
+struct DevserverState {
+    store: DevserverStore,
+}
+
+impl DevserverState {
+    fn persist_config_locked(&self) {
+        let cfg = PersistedConfig::default();
+        if let Err(e) = self.store.save(&cfg) {
+            drop(e);
+        }
+    }
+}
+
+async fn run_devserver_body(host: WorkspaceHost) {
+    match start_registry_reload_watcher(&host, host.library().config_path()) {
+        Ok(watcher) => drop(watcher),
+        Err(e) => drop(e),
+    }
+}
+
+fn start_discovery_listener(state: Arc<DevserverState>) -> Option<crate::devserver_handoff::ListenerHandle> {
+    let Some(socket_path) = crate::devserver_handoff::devserver_socket_path() else {
+        return None;
+    };
+    let _ = state;
+    let result = crate::devserver_handoff::start_listener(socket_path.clone(), |_request| {
+        crate::devserver_handoff::Response
+    });
+    result.ok()
+}
+
+fn start_registry_reload_watcher(host: &WorkspaceHost, registry_path: PathBuf) -> std::io::Result<()> {
+    let dir = registry_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = host;
+    Ok(())
+}
+""",
+    ),
+    FixtureFile(
+        FDSTORE_RS,
+        walk.CLASS_WALKED,
+        """\
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::path::{Path, PathBuf};
+
+    struct RestartManifest {
+        entries: Vec<String>,
+    }
+
+    struct ParkerShared {
+        manifest_path: PathBuf,
+    }
+
+    impl ParkerShared {
+        fn write_entries_locked(&self, entries: Vec<String>) -> Result<(), String> {
+            if entries.is_empty() {
+                let _ = std::fs::remove_file(&self.manifest_path);
+                return Ok(());
+            }
+            let manifest = RestartManifest { entries };
+            write_manifest(&self.manifest_path, &manifest)?;
+            Ok(())
+        }
+    }
+
+    pub(crate) struct StartupRestore {
+        manifest_path: PathBuf,
+        restored: usize,
+    }
+
+    impl StartupRestore {
+        pub(crate) fn apply(self, state: &crate::devserver::DevserverState) {
+            let _ = state;
+            let StartupRestore {
+                manifest_path,
+                restored,
+            } = self;
+            if restored == 0 {
+                let _ = std::fs::remove_file(&manifest_path);
+            }
+        }
+    }
+
+    fn write_manifest(path: &Path, manifest: &RestartManifest) -> Result<(), String> {
+        let bytes = manifest.entries.join("\\n").into_bytes();
+        crate::atomic_file::write(path, &bytes, Some(0o600)).map_err(|e| e.to_string())
+    }
+}
+""",
+    ),
+    FixtureFile(
+        DEVSERVER_HANDOFF_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::PathBuf;
+
+pub struct Request;
+pub struct Response;
+
+pub struct ListenerHandle {
+    socket_path: PathBuf,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for ListenerHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+pub fn devserver_socket_path() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join("chan-devserver").join("devserver.sock"))
+}
+
+#[cfg(unix)]
+fn unix_discovery_dir() -> PathBuf {
+    std::env::temp_dir().join("chan-devserver")
+}
+
+#[cfg(unix)]
+fn ensure_unix_discovery_dir() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let dir = unix_discovery_dir();
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            if let Err(create_err) = builder.create(&dir) {
+                return Err(create_err);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+pub fn start_listener<F>(socket_path: PathBuf, handler: F) -> std::io::Result<ListenerHandle>
+where
+    F: Fn(Request) -> Response,
+{
+    start_listener_with_peer_uid(socket_path, handler, |_stream| Ok(0))
+}
+
+#[cfg(unix)]
+fn start_listener_with_peer_uid<F, U>(socket_path: PathBuf, handler: F, peer_uid: U) -> std::io::Result<ListenerHandle>
+where
+    F: Fn(Request) -> Response,
+    U: Fn(&tokio::net::UnixStream) -> std::io::Result<u32>,
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let stable_lock = crate::control_socket::take_stable_lock(&socket_path)?;
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    let _ = (stable_lock, handler, peer_uid);
+    Ok(ListenerHandle { socket_path })
+}
+""",
+    ),
+    FixtureFile(
+        HANDOFF_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::{Path, PathBuf};
+
+pub struct Request;
+pub struct Response;
+
+pub struct EndpointClaim {
+    socket_path: PathBuf,
+    lock: std::fs::File,
+}
+
+pub enum ClaimError {
+    Unavailable(std::io::Error),
+}
+
+pub struct ListenerHandle {
+    socket_path: PathBuf,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for ListenerHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+fn unix_no_xdg_desktop_dir() -> PathBuf {
+    std::env::temp_dir().join("chan-desktop")
+}
+
+fn well_known_socket_path() -> Option<PathBuf> {
+    Some(unix_no_xdg_desktop_dir().join("desktop.sock"))
+}
+
+pub fn ensure_well_known_socket_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    ensure_owner_dir_at(&unix_no_xdg_desktop_dir()).ok()?;
+    well_known_socket_path()
+}
+
+#[cfg(unix)]
+fn ensure_owner_dir_at(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            if let Err(create_err) = builder.create(dir) {
+                return Err(create_err);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn claim_endpoint_at(socket_path: &Path) -> Result<EndpointClaim, ClaimError> {
+    match crate::control_socket::take_stable_lock(socket_path) {
+        Ok(lock) => Ok(EndpointClaim {
+            socket_path: socket_path.to_path_buf(),
+            lock,
+        }),
+        Err(error) => Err(ClaimError::Unavailable(error)),
+    }
+}
+
+#[cfg(windows)]
+pub fn claim_endpoint_at(socket_path: &Path) -> Result<EndpointClaim, ClaimError> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| ClaimError::Unavailable(std::io::Error::other("no LOCALAPPDATA")))?;
+    let parent = local.join("chan");
+    std::fs::create_dir_all(&parent).map_err(ClaimError::Unavailable)?;
+    let _ = socket_path;
+    Err(ClaimError::Unavailable(std::io::Error::other("unsupported")))
+}
+
+#[cfg(any(unix, windows))]
+pub fn start_listener<F>(socket_path: PathBuf, handler: F) -> std::io::Result<ListenerHandle>
+where
+    F: Fn(Request) -> Response,
+{
+    let claim = claim_endpoint_at(&socket_path).map_err(|_| std::io::Error::other("claim"))?;
+    start_listener_with_peer_uid_and_cancel(claim, handler, |_stream| Ok(0))
+}
+
+#[cfg(unix)]
+fn start_listener_with_peer_uid_and_cancel<F, U>(
+    claim: EndpointClaim,
+    handler: F,
+    peer_uid: U,
+) -> std::io::Result<ListenerHandle>
+where
+    F: Fn(Request) -> Response,
+    U: Fn(&tokio::net::UnixStream) -> std::io::Result<u32>,
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = std::fs::remove_file(&claim.socket_path);
+    let EndpointClaim {
+        socket_path,
+        lock: stable_lock,
+    } = claim;
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    let _ = (stable_lock, handler, peer_uid);
+    Ok(ListenerHandle { socket_path })
+}
+""",
+    ),
+    FixtureFile(
+        CONTROL_SOCKET_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::{Path, PathBuf};
+
+pub struct ControlSocketCtx;
+
+pub struct ControlHandle {
+    socket_path: PathBuf,
+    _stable_lock: Option<std::fs::File>,
+}
+
+impl Drop for ControlHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+pub fn pick_socket_path() -> PathBuf {
+    std::env::temp_dir().join("chan-control.sock")
+}
+
+pub fn stable_socket_path(identity: &str, prefix: &str) -> PathBuf {
+    std::env::temp_dir().join(identity).join(prefix)
+}
+
+pub fn start(socket_path: PathBuf, ctx: ControlSocketCtx) -> std::io::Result<ControlHandle> {
+    let listener = transport::bind(&socket_path)?;
+    let _ = (listener, ctx);
+    Ok(ControlHandle {
+        socket_path,
+        _stable_lock: None,
+    })
+}
+
+pub fn start_stable(socket_path: PathBuf, ctx: ControlSocketCtx) -> std::io::Result<ControlHandle> {
+    #[cfg(unix)]
+    {
+        let stable_lock = take_stable_lock(&socket_path)?;
+        let listener = transport::bind(&socket_path)?;
+        let _ = (listener, ctx);
+        Ok(ControlHandle {
+            socket_path,
+            _stable_lock: Some(stable_lock),
+        })
+    }
+    #[cfg(windows)]
+    {
+        start(socket_path, ctx)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn take_stable_lock(socket_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut lock_path = socket_path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(PathBuf::from(lock_path))?;
+    Ok(lock)
+}
+
+pub(crate) enum StandaloneOpenTarget {
+    Editor(String),
+}
+
+pub(crate) fn standalone_open_target(
+    fs: &chan_workspace::MiniWorkspace,
+    requested: &Path,
+    missing: chan_library::MissingPath,
+) -> Result<StandaloneOpenTarget, String> {
+    let rel = requested.display().to_string();
+    let _ = missing;
+    fs.create_file(&rel, "")
+        .map_err(|e| format!("create {rel}: {e}"))?;
+    Ok(StandaloneOpenTarget::Editor(rel))
+}
+
+pub(crate) mod transport {
+    #[cfg(unix)]
+    mod imp {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        use tokio::net::UnixListener;
+
+        pub struct Listener(UnixListener);
+
+        pub fn bind(path: &Path) -> std::io::Result<Listener> {
+            let _ = std::fs::remove_file(path);
+            let listener = UnixListener::bind(path)?;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            Ok(Listener(listener))
+        }
+    }
+
+    #[cfg(windows)]
+    mod imp {
+        use std::path::Path;
+
+        pub struct Listener;
+
+        pub fn bind(path: &Path) -> std::io::Result<Listener> {
+            let _ = path;
+            Ok(Listener)
+        }
+    }
+
+    pub use imp::{bind, Listener};
+}
+""",
+    ),
+    FixtureFile(
+        MCP_BRIDGE_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::PathBuf;
+
+use crate::control_socket::transport;
+
+pub struct BridgeHandle {
+    socket_path: PathBuf,
+}
+
+impl Drop for BridgeHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+pub fn start<DF>(socket_path: PathBuf, workspace_for: DF) -> std::io::Result<BridgeHandle> {
+    let listener = transport::bind(&socket_path)?;
+    let _ = (listener, workspace_for);
+    Ok(BridgeHandle { socket_path })
+}
+""",
+    ),
+    FixtureFile(
+        CONFIG_WATCH_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::sync::Arc;
+
+pub struct Tenants;
+pub struct ServerConfigHook;
+
+fn start(tenants: Arc<Tenants>, hook: Option<ServerConfigHook>) -> std::io::Result<()> {
+    let dir = chan_workspace::paths::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = (tenants, hook);
+    Ok(())
+}
+""",
+    ),
+    FixtureFile(
+        EMBED_SEED_RS,
+        walk.CLASS_WALKED,
+        """\
+#![cfg(feature = "embed-model")]
+
+pub fn seed_models_from_bundle() {
+    let target = chan_workspace::index::embeddings::global_models_dir();
+    if let Err(e) = std::fs::create_dir_all(&target) {
+        eprintln!("seed-models: create {}: {e}", target.display());
+    }
+}
+""",
+    ),
+    FixtureFile(
+        INDEX_RS,
+        walk.CLASS_WALKED,
+        """\
+use chan_workspace::index::embeddings::global_models_dir;
+
+pub struct Response;
+
+pub(crate) async fn api_semantic_download() -> Response {
+    let cache_dir = global_models_dir();
+    if let Err(response) = create_model_cache(&cache_dir) {
+        return *response;
+    }
+    Response
+}
+
+fn create_model_cache(cache_dir: &std::path::Path) -> Result<(), Box<Response>> {
+    std::fs::create_dir_all(cache_dir).map_err(|_e| Box::new(Response))
+}
+""",
+    ),
+    FixtureFile(
+        PREFLIGHT_RS,
+        walk.CLASS_WALKED,
+        """\
+fn run_blocking<T>(label: &str, job: impl FnOnce() -> T) -> T {
+    let _ = label;
+    job()
+}
+
+pub(crate) async fn model_decision(choice: String) -> Result<(), String> {
+    run_blocking("preflight decision", move || -> Result<(), String> {
+        use chan_workspace::index::embeddings::global_models_dir;
+        match choice.as_str() {
+            "download" => {
+                let cache_dir = global_models_dir();
+                if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+                    return Err(format!("creating model cache {}: {e}", cache_dir.display()));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    })
+}
+""",
+    ),
+    FixtureFile(
+        EXTENSIONS_RS,
+        walk.CLASS_WALKED,
+        """\
+use axum::http::HeaderMap;
+
+fn strip_request_headers(headers: &mut HeaderMap) {
+    strip_hop_by_hop(headers);
+    let private_headers: Vec<String> = headers.keys().map(|name| name.to_string()).collect();
+    for name in private_headers {
+        headers.remove(name);
+    }
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let connection_headers: Vec<String> = Vec::new();
+    for name in connection_headers {
+        headers.remove(name.as_str());
+    }
+    for name in ["connection", "keep-alive", "upgrade"] {
+        headers.remove(name);
+    }
+}
+""",
+    ),
+    FixtureFile(
+        SESSIONS_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::state::AppState;
+
+fn standalone_blob_dir(state: &AppState) -> Option<PathBuf> {
+    let _ = state;
+    None
+}
+
+pub async fn api_put_session(state: Arc<AppState>, key: String, body: Vec<u8>) -> bool {
+    if let Some(dir) = standalone_blob_dir(&state) {
+        let write = move || match crate::terminal_blob::put(&dir, &key, &body) {
+            Ok(()) => true,
+            Err(_) => false,
+        };
+        return write();
+    }
+    false
+}
+
+pub async fn api_delete_session(state: Arc<AppState>, key: String) -> bool {
+    if let Some(dir) = standalone_blob_dir(&state) {
+        let delete = move || match crate::terminal_blob::delete(&dir, &key) {
+            Ok(()) => true,
+            Err(_) => false,
+        };
+        return delete();
+    }
+    false
+}
+""",
+    ),
+    FixtureFile(
+        STANDALONE_FS_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::sync::Arc;
+
+use chan_workspace::MiniWorkspace;
+
+use crate::state::{AppState, StandaloneFilesState};
+
+fn standalone_state(state: &AppState) -> Option<Arc<StandaloneFilesState>> {
+    state.standalone_files.clone()
+}
+
+pub async fn api_standalone_fs_context(state: Arc<AppState>) -> Option<String> {
+    let Some(files) = standalone_state(&state) else {
+        return None;
+    };
+    Some(files.fs.root().display().to_string())
+}
+
+pub async fn api_standalone_create_file(state: Arc<AppState>, path: String, is_dir: bool) -> bool {
+    let Some(files) = standalone_state(&state) else {
+        return false;
+    };
+    let task_files = files.clone();
+    let create = move || {
+        if is_dir {
+            task_files.fs.create_dir(&path)
+        } else {
+            task_files.fs.create_file(&path, "")
+        }
+    };
+    create().is_ok()
+}
+
+fn standalone_read_sync(fs: &MiniWorkspace, path: &str) -> chan_workspace::Result<bool> {
+    Ok(fs.ensure_writable(path).is_ok())
+}
+
+fn standalone_stream_read_sync<F>(fs: &MiniWorkspace, path: &str, mut emit: F) -> chan_workspace::Result<()>
+where
+    F: FnMut(bool),
+{
+    emit(fs.ensure_writable(path).is_ok());
+    Ok(())
+}
+
+fn standalone_write_sync(
+    fs: &MiniWorkspace,
+    path: &str,
+    loaded_sha256: Option<[u8; 32]>,
+    content: &str,
+) -> chan_workspace::Result<()> {
+    let writable = fs.ensure_writable(path)?;
+    let _ = writable;
+    if loaded_sha256.is_some() {
+        fs.write_text_if_unchanged(path, content)
+    } else {
+        fs.write_text(path, content)
+    }
+}
+
+fn standalone_upload_stream_sync(files: &StandaloneFilesState, w: Option<&str>, rel: &str, replace: bool) -> chan_workspace::Result<()> {
+    let fs = &files.fs;
+    let _ = w;
+    if replace {
+        fs.write_atomic_stream_judged(rel)
+    } else {
+        fs.create_atomic_stream(rel)
+    }
+}
+
+fn attach_once(files: &StandaloneFilesState, w: Option<&str>, rel: &str, bytes: &[u8]) -> chan_workspace::Result<()> {
+    let _ = (w, bytes);
+    files.fs.create_atomic_stream(rel)
+}
+""",
+    ),
+    FixtureFile(
+        STANDALONE_DRAFTS_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::sync::Arc;
+
+use crate::state::{StandaloneDrafts, StandaloneFilesState};
+
+pub struct Response;
+
+async fn create_with_retry(
+    files: &Arc<StandaloneFilesState>,
+    drafts: &Arc<StandaloneDrafts>,
+    w: Option<&str>,
+    primary_leaf: fn(&str) -> String,
+    seed: &'static str,
+) -> Response {
+    let store = drafts.clone();
+    let task_name = String::from("untitled");
+    let task_leaf = primary_leaf(&task_name);
+    let _ = (files, w);
+    let create = move || match store.store.create_draft(&task_name, &task_leaf, seed) {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    let _ = create();
+    Response
+}
+
+pub async fn api_standalone_promote_draft(
+    files: Arc<StandaloneFilesState>,
+    drafts: Arc<StandaloneDrafts>,
+    target: String,
+) -> Response {
+    let _ = drafts;
+    let (target_rel, target) = match files.fs.resolve_write_target(&target) {
+        Ok(resolved) => resolved,
+        Err(_) => return Response,
+    };
+    let _ = (target_rel, target);
+    Response
+}
+""",
+    ),
+    FixtureFile(
+        TRANSFER_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::{Path, PathBuf};
+
+pub struct Response;
+pub struct BulkCancel;
+pub struct BulkTransferTenant;
+pub struct TransferTracking;
+pub struct Field;
+pub struct Receiver;
+
+pub struct UploadDestination {
+    dir: String,
+    filename: String,
+}
+
+fn abs_from_terminal_path(dir: &str) -> PathBuf {
+    PathBuf::from(dir)
+}
+
+fn upload_with<F>(job: F) -> Response
+where
+    F: Fn(UploadDestination, Field) -> Response,
+{
+    let _ = job;
+    Response
+}
+
+pub(crate) async fn filesystem_upload_response(bulk: BulkTransferTenant, limit: u64) -> Response {
+    upload_with(|destination, field| {
+        stream_terminal_upload(
+            &bulk,
+            None,
+            None,
+            abs_from_terminal_path(&destination.dir),
+            destination.filename,
+            limit,
+            field,
+        )
+    })
+}
+
+fn stream_terminal_upload(
+    bulk: &BulkTransferTenant,
+    events: Option<String>,
+    tracking: Option<TransferTracking>,
+    abs_dir: PathBuf,
+    filename: String,
+    limit: u64,
+    field: Field,
+) -> Response {
+    let _ = (bulk, events, tracking, field);
+    let run = move |cancel: &BulkCancel, rx: Receiver| terminal_upload_stream_sync(&abs_dir, &filename, rx, limit, cancel);
+    let _ = run;
+    Response
+}
+
+fn terminal_upload_stream_sync(
+    abs_dir: &Path,
+    original_name: &str,
+    mut rx: Receiver,
+    limit: u64,
+    cancel: &BulkCancel,
+) -> std::io::Result<()> {
+    let target = abs_dir.join(original_name);
+    let mut temp = tempfile::NamedTempFile::new_in(abs_dir)?;
+    let _ = (&mut rx, limit, cancel, &mut temp);
+    temp.persist_noclobber(&target).map_err(|error| error.error)?;
+    Ok(())
+}
+""",
+    ),
+)
 
 
 SERVER_FILES = (
@@ -266,6 +1493,15 @@ fn scope(state: &crate::state::AppState) {
 pub(crate) struct AppState {
     pub(crate) name: String,
     pub(crate) workspace: TenantWorkspace,
+    pub(crate) standalone_files: Option<std::sync::Arc<StandaloneFilesState>>,
+}
+
+pub(crate) struct StandaloneFilesState {
+    pub(crate) fs: chan_workspace::MiniWorkspace,
+}
+
+pub(crate) struct StandaloneDrafts {
+    pub(crate) store: chan_workspace::DraftStore,
 }
 
 pub(crate) struct TenantWorkspace {
@@ -288,8 +1524,8 @@ pub(crate) fn op_import_contacts(state: &AppState) {
     ),
     FixtureFile(UPLOAD_TESTS_RS, walk.CLASS_WALKED, "pub(crate) fn helper() {}\n"),
     FixtureFile(f"{SERVER}/only_tests.rs", walk.CLASS_TEST, "#[test]\nfn only() {}\n"),
-    FixtureFile(f"{SERVER}/embed_seed.rs", walk.CLASS_WALKED, '#![cfg(feature = "embed-model")]\n\npub(crate) fn seed() {}\n'),
 )
+SERVER_FILES += OUTPUT_FILES
 
 # The `impl Workspace` methods placed in workspace_search.rs; every other
 # inventory name goes to workspace.rs.
@@ -1515,6 +2751,17 @@ class PolicyAndCliTests(FixtureCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("denied constructor", result.stderr)
 
+    def test_cli_exits_two_on_a_malformed_pin_entry(self) -> None:
+        site = {"file": FILES_RS, "fn": "f", "receiver": "headers", "name": "remove", "output": "a header"}
+        for label, data in {
+            "an entry listed twice": {"collision_sites": [site, site]},
+            "an empty output": {"output_exceptions": [{"file": FILES_RS, "fn": "f", "call": "std::fs::write", "destination": "p", "output": ""}]},
+        }.items():
+            with self.subTest(label=label):
+                result = self.cli("--check-structure-only", "--policy", self.policy_file(data))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("policy field", result.stderr)
+
     def test_cli_exits_two_when_rustfmt_fails_without_a_diagnostic(self) -> None:
         fake = self.tree.root / "fake-rustfmt"
         fake.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo fake; exit 0; fi\necho oops >&2\nexit 3\n')
@@ -1986,9 +3233,13 @@ def _member_seeds() -> list:
     seeds = []
     for name in policy.denied_names:
         seeds.append((f"name {name}", "denied-name", (), [Edit(FILES_RS, f"let _ = crate::path_gate::host::{name}(state); {EXPECT}\n", fn="api_files")]))
+    collisions = walk.collision_names(policy)
     for name, klass in sorted(policy.inventory.items()):
         if klass != "reads":
-            seeds.append((f"inventory {name}", "denied-name", (), [Edit(FILES_RS, f"let _ = state.workspace.{name}(); {EXPECT}\n", fn="api_files")]))
+            # A collision name leaves the outright denial; its unlisted
+            # method call fails as a collision site instead.
+            rule = "collision-site" if name in collisions else "denied-name"
+            seeds.append((f"inventory {name}", rule, (), [Edit(FILES_RS, f"let _ = state.workspace.{name}(); {EXPECT}\n", fn="api_files")]))
     for name in policy.denied_fields:
         seeds.append((f"field {name}", "denied-field", (), [Edit(FILES_RS, f"let _ = &state.{name}; {EXPECT}\n", fn="api_files")]))
     for name in policy.denied_types:
@@ -2267,6 +3518,21 @@ PASSING_SEEDS = {
         Edit(FILES_RS, "fn trash_list() -> u8 {\n    0\n}\n", at_end=True),
         Edit(FILES_RS, "let _ = HashMap::<u8, u8>::new();\nlet _ = trash_list();\n", fn="api_files"),
     ],
+    # Collision names through a type other than the raw workspace.
+    "HashMap::remove": [
+        Edit(
+            FILES_RS,
+            "let mut map = std::collections::HashMap::<u8, u8>::new();\n"
+            "let _ = std::collections::HashMap::remove(&mut map, &1);\n",
+            fn="api_files",
+        )
+    ],
+    "an imported type's collision-named fns": [
+        Edit(FILES_RS, "use chan_workspace::WatchEvent;\nuse tokio::sync::watch;\n"),
+        Edit(FILES_RS, "let _ = WatchEvent::rename(None, None);\nlet _ = watch::channel(0u8);\nlet _ = tokio::io::copy;\n", fn="api_files"),
+    ],
+    # `reads` names stay outside the collision rule even when listed.
+    "a listed read as a method": [Edit(FILES_RS, 'let _ = view.list("");\n', fn="read_note")],
 }
 
 
@@ -2284,8 +3550,12 @@ class NameRulePassingTests(NameRuleCase):
                 self.assertPasses(result)
 
     def test_collision_names_leave_the_outright_denial(self) -> None:
-        policy = dataclasses.replace(FIXTURE_POLICY, collision_names=["trash_list"])
-        _expected, result = run_seed([Edit(FILES_RS, "let _ = state.workspace.trash_list();\n", fn="api_files")], policy)
+        policy = dataclasses.replace(FIXTURE_POLICY, collision_names=[*FIXTURE_POLICY.collision_names, "trash_list"])
+        expected, result = run_seed([Edit(FILES_RS, f"let _ = state.workspace.trash_list(); {EXPECT}\n", fn="api_files")], policy)
+        self.assertSeed(expected, result, "collision-site")
+        site = walk.CollisionSite(FILES_RS, "api_files", "state.workspace", "trash_list", "a seeded site")
+        listed = dataclasses.replace(policy, collision_sites=[*policy.collision_sites, site])
+        _expected, result = run_seed([Edit(FILES_RS, "let _ = state.workspace.trash_list();\n", fn="api_files")], listed)
         self.assertPasses(result)
 
     def test_name_rules_run_only_in_the_full_walk(self) -> None:
@@ -2296,6 +3566,745 @@ class NameRulePassingTests(NameRuleCase):
             with self.subTest(mode=mode):
                 self.assertPasses(tree.walk(mode))
         self.assertEqual({finding.rule for finding in tree.walk(walk.MODE_FULL).findings}, {"denied-path"})
+
+
+# ---------------------------------------------------------------------------
+# Pin tables: collision sites, output exceptions and path-taking wrappers
+# ---------------------------------------------------------------------------
+
+
+def trees_of(text: str) -> list:
+    return walk.build_trees(walk.lex(text))
+
+
+def fn_lines(text: str, fn: str, nth: int = 0) -> tuple[int, int]:
+    """The first and last line (1-based) of the `nth` fn whose short name is
+    `fn`: from its header to the brace that closes it at the header's
+    indentation."""
+    lines = text.splitlines()
+    pattern = re.compile(rf"\bfn {re.escape(fn.rsplit('::', 1)[-1])}\b")
+    start = [number for number, line in enumerate(lines) if pattern.search(line)][nth]
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    end = next(number for number in range(start, len(lines)) if lines[number] == " " * indent + "}")
+    return start + 1, end + 1
+
+
+def lines_in_fn(rel: str, fn: str, needles: tuple, nth: int = 0) -> list[int]:
+    """The lines of fn `fn` in the fixture file `rel` holding the first of
+    `needles` that occurs there."""
+    text = FIXTURE[rel]
+    start, end = fn_lines(text, fn, nth)
+    body = list(enumerate(text.splitlines(), 1))[start - 1 : end]
+    for needle in needles:
+        found = [number for number, line in body if needle in line]
+        if found:
+            return found
+    raise AssertionError(f"none of {needles} in fn {fn} of {rel}")
+
+
+# The default entries that sit in the second fn of their name in their
+# file: the `cfg(windows)` desktop claim.
+SECOND_FN = {(HANDOFF_RS, "claim_endpoint_at")}
+
+
+def nth_of(entry) -> int:
+    return 1 if (entry.file, entry.fn) in SECOND_FN and getattr(entry, "call", "") == "std::fs::create_dir_all" else 0
+
+
+def exception_lines(entry: walk.OutputException) -> list[int]:
+    """Where the occurrences of a default output exception sit in the
+    fixture: at the call's last path segment (a builder's `new`) or at the
+    method name."""
+    if entry.call.startswith("."):
+        needle = f"{entry.destination}{entry.call}("
+    elif entry.call.endswith(("OpenOptions::new", "DirBuilder::new")):
+        needle = entry.call.rsplit("::", 2)[-2] + "::new("
+    else:
+        needle = f"{entry.call.rsplit('::', 1)[-1]}({entry.destination}"
+    return lines_in_fn(entry.file, entry.fn, (needle,), nth_of(entry))
+
+
+def wrapper_call_lines(entry: walk.WrapperCall) -> list[int]:
+    return lines_in_fn(entry.file, entry.fn, (f"{entry.call}({entry.destination}", f"{entry.call}("))
+
+
+def site_lines(entry: walk.CollisionSite) -> list[int]:
+    return lines_in_fn(entry.file, entry.fn, (f"{entry.receiver}.{entry.name}(",))
+
+
+def def_line(rel: str, fn: str) -> int:
+    return fn_lines(FIXTURE[rel], fn)[0]
+
+
+def short_fn(fn: str) -> str:
+    return fn.rsplit("::", 1)[-1]
+
+
+def without(policy, name: str, entry):
+    return dataclasses.replace(policy, **{name: [listed for listed in getattr(policy, name) if listed != entry]})
+
+
+def adding(policy, name: str, *entries):
+    return dataclasses.replace(policy, **{name: [*getattr(policy, name), *entries]})
+
+
+ELSEWHERE = 'std::path::Path::new("/elsewhere")'
+
+
+def unlisted_destination_statement(entry: walk.OutputException) -> str:
+    """The same call as `entry` on a destination no exception lists."""
+    if entry.call.startswith("."):
+        return f"let _ = elsewhere{entry.call}(perms);"
+    if entry.call.endswith("OpenOptions::new"):
+        return f"let _ = {entry.call}().write(true).open({ELSEWHERE});"
+    if entry.call.endswith("DirBuilder::new"):
+        return f"let _ = {entry.call}().create({ELSEWHERE});"
+    return f"let _ = {entry.call}({ELSEWHERE});"
+
+
+def unlisted_destination_edit(entry: walk.OutputException) -> Edit:
+    after = None
+    if nth_of(entry):
+        # The second fn of the name, after the first one's last line.
+        after = "Err(error) => Err(ClaimError::Unavailable(error)),"
+    return Edit(entry.file, f"{unlisted_destination_statement(entry)} {EXPECT}\n", fn=short_fn(entry.fn), after=after)
+
+
+# Each wrapper's call as a statement: `{call}` is the callee (the entry's
+# call text in a listed caller, the wrapper's path or `recv.name` in an
+# unlisted fn) and `{dest}` the argument in the destination parameter.
+WRAPPER_ARGUMENTS = {
+    ("store.rs", "save_toml"): "{call}({dest}, &0u8)",
+    ("config.rs", "ServerConfig::save_to"): "{call}({dest})",
+    ("preferences.rs", "EditorPrefs::save_to"): "{call}({dest})",
+    ("config.rs", "ServerConfig::store_terminal_background_opacity_warning_once"): "{call}({dest}, 1, &flag)",
+    ("config.rs", "ServerConfig::store_terminal_background_opacity"): "{call}({dest}, 1)",
+    ("auth.rs", "write_token_atomic"): '{call}({dest}, "t")',
+    ("auth.rs", "replace_token_at"): "{call}({dest})",
+    ("auth.rs", "load_or_create_token_at"): "{call}({dest})",
+    ("auth.rs", "ensure_tokens_dir"): "{call}({dest})",
+    ("auth.rs", "load_or_create_token"): "{call}({dest})",
+    ("atomic_file.rs", "write_inner_with_byte_producer"): "{call}({dest}, None, |_tmp| Ok(()), |_| Ok(()))",
+    ("atomic_file.rs", "write_inner"): '{call}({dest}, b"", None, |_| Ok(()))',
+    ("atomic_file.rs", "write"): '{call}({dest}, b"", None)',
+    ("terminal_blob.rs", "put"): '{call}({dest}, "k", b"")',
+    ("terminal_blob.rs", "delete"): '{call}({dest}, "k")',
+    ("devserver/fdstore.rs", "write_manifest"): "{call}({dest}, &manifest)",
+    ("devserver_gateway.rs", "PersistedGatewayEnrollment::save"): "{call}({dest})",
+    ("devserver_gateway.rs", "write_preshared_key_file"): "{call}({dest}, None)",
+    ("control_socket.rs", "bind"): "{call}({dest})",
+    ("control_socket.rs", "take_stable_lock"): "{call}({dest})",
+    ("control_socket.rs", "start"): "{call}({dest}, ctx)",
+    ("control_socket.rs", "start_stable"): "{call}({dest}, ctx)",
+    ("mcp_bridge.rs", "start"): "{call}({dest}, || ())",
+    ("devserver_handoff.rs", "start_listener_with_peer_uid"): "{call}({dest}, handler, peer_uid)",
+    ("devserver_handoff.rs", "start_listener"): "{call}({dest}, handler)",
+    ("handoff.rs", "ensure_owner_dir_at"): "{call}({dest})",
+    ("handoff.rs", "claim_endpoint_at"): "{call}({dest})",
+    ("handoff.rs", "start_listener"): "{call}({dest}, handler)",
+    ("devserver.rs", "start_registry_reload_watcher"): "{call}(&host, {dest})",
+    ("routes/index.rs", "create_model_cache"): "{call}({dest})",
+    ("routes/transfer.rs", "terminal_upload_stream_sync"): '{call}({dest}, "n", rx, 1, &cancel)',
+    ("routes/transfer.rs", "stream_terminal_upload"): "{call}(&bulk, None, None, {dest}, name, 1, field)",
+}
+# How a fn outside every chain reaches each wrapper.
+WRAPPER_CALLEES = {
+    ("store.rs", "save_toml"): "crate::store::save_toml",
+    ("config.rs", "ServerConfig::save_to"): "config.save_to",
+    ("preferences.rs", "EditorPrefs::save_to"): "prefs.save_to",
+    ("config.rs", "ServerConfig::store_terminal_background_opacity_warning_once"):
+        "crate::config::ServerConfig::store_terminal_background_opacity_warning_once",
+    ("config.rs", "ServerConfig::store_terminal_background_opacity"): "crate::config::ServerConfig::store_terminal_background_opacity",
+    ("auth.rs", "write_token_atomic"): "crate::auth::write_token_atomic",
+    ("auth.rs", "replace_token_at"): "crate::auth::replace_token_at",
+    ("auth.rs", "load_or_create_token_at"): "crate::auth::load_or_create_token_at",
+    ("auth.rs", "ensure_tokens_dir"): "crate::auth::ensure_tokens_dir",
+    ("auth.rs", "load_or_create_token"): "crate::auth::load_or_create_token",
+    ("atomic_file.rs", "write_inner_with_byte_producer"): "crate::atomic_file::write_inner_with_byte_producer",
+    ("atomic_file.rs", "write_inner"): "crate::atomic_file::write_inner",
+    ("atomic_file.rs", "write"): "crate::atomic_file::write",
+    ("terminal_blob.rs", "put"): "crate::terminal_blob::put",
+    ("terminal_blob.rs", "delete"): "crate::terminal_blob::delete",
+    ("devserver/fdstore.rs", "write_manifest"): "crate::devserver::fdstore::linux::write_manifest",
+    ("devserver_gateway.rs", "PersistedGatewayEnrollment::save"): "enrollment.save",
+    ("devserver_gateway.rs", "write_preshared_key_file"): "crate::devserver_gateway::write_preshared_key_file",
+    ("control_socket.rs", "bind"): "crate::control_socket::transport::bind",
+    ("control_socket.rs", "take_stable_lock"): "crate::control_socket::take_stable_lock",
+    ("control_socket.rs", "start"): "crate::control_socket::start",
+    ("control_socket.rs", "start_stable"): "crate::control_socket::start_stable",
+    ("mcp_bridge.rs", "start"): "crate::mcp_bridge::start",
+    ("devserver_handoff.rs", "start_listener_with_peer_uid"): "crate::devserver_handoff::start_listener_with_peer_uid",
+    ("devserver_handoff.rs", "start_listener"): "crate::devserver_handoff::start_listener",
+    ("handoff.rs", "ensure_owner_dir_at"): "crate::handoff::ensure_owner_dir_at",
+    ("handoff.rs", "claim_endpoint_at"): "crate::handoff::claim_endpoint_at",
+    ("handoff.rs", "start_listener"): "crate::handoff::start_listener",
+    ("devserver.rs", "start_registry_reload_watcher"): "crate::devserver::start_registry_reload_watcher",
+    ("routes/index.rs", "create_model_cache"): "crate::routes::index::create_model_cache",
+    ("routes/transfer.rs", "terminal_upload_stream_sync"): "crate::routes::transfer::terminal_upload_stream_sync",
+    ("routes/transfer.rs", "stream_terminal_upload"): "crate::routes::transfer::stream_terminal_upload",
+}
+
+
+def wrapper_key(entry) -> tuple:
+    return entry.file[len(SERVER) + 1 :], entry.fn
+
+
+def callee_of(call: walk.WrapperCall) -> tuple:
+    """The wrapper a default wrapper-call entry calls: by its short name,
+    and among wrappers sharing it, by the module the call names or else the
+    caller's own file (a method name matches any of them)."""
+    name = call.call.rsplit("::", 1)[-1].lstrip(".")
+    candidates = [wrapper_key(wrapper) for wrapper in walk.DEFAULT_POLICY.wrappers if short_fn(wrapper.fn) == name]
+    if len(candidates) > 1:
+        named = [
+            key
+            for key in candidates
+            if re.search(rf"(^|::){re.escape(key[0][: -len('.rs')].replace('/', '::'))}::", call.call)
+            or (call.call == name and call.file == f"{SERVER}/{key[0]}")
+        ]
+        candidates = named or candidates
+    return candidates[0]
+
+
+# Removing one of these wrapper-call entries leaves its caller with no other
+# pinned write reaching that parameter, so the caller, a listed wrapper, is
+# no longer derived.
+UNDERIVED_BY_CALL = {
+    ("config.rs", "ServerConfig::save_to"): "ServerConfig::save_to",
+    ("config.rs", "ServerConfig::store_terminal_background_opacity"): "ServerConfig::store_terminal_background_opacity",
+    ("config.rs", "ServerConfig::store_terminal_background_opacity_warning_once"):
+        "ServerConfig::store_terminal_background_opacity_warning_once",
+    ("preferences.rs", "EditorPrefs::save_to"): "EditorPrefs::save_to",
+    ("auth.rs", "load_or_create_token_at"): "load_or_create_token_at",
+    ("auth.rs", "replace_token_at"): "replace_token_at",
+    ("atomic_file.rs", "write"): "write",
+    ("atomic_file.rs", "write_inner"): "write_inner",
+    ("devserver/fdstore.rs", "write_manifest"): "write_manifest",
+    ("devserver_gateway.rs", "PersistedGatewayEnrollment::save"): "PersistedGatewayEnrollment::save",
+    ("terminal_blob.rs", "put"): "put",
+    ("control_socket.rs", "start"): "start",
+    ("mcp_bridge.rs", "start"): "start",
+    ("devserver_handoff.rs", "start_listener"): "start_listener",
+    ("handoff.rs", "claim_endpoint_at"): "claim_endpoint_at",
+    ("handoff.rs", "start_listener"): "start_listener",
+    ("routes/transfer.rs", "stream_terminal_upload"): "stream_terminal_upload",
+}
+# Removing one of these output exceptions leaves its fn, a listed wrapper,
+# with no other pinned write reaching its parameter.
+UNDERIVED_BY_EXCEPTION = {
+    ("control_socket.rs", "take_stable_lock"),
+    ("devserver.rs", "start_registry_reload_watcher"),
+    ("routes/index.rs", "create_model_cache"),
+    ("terminal_blob.rs", "delete"),
+}
+# Outputs pinned by their base line, keyed by fn and call; each must have
+# its own removal seed.
+PINNED_OUTPUTS = {
+    ("store.rs", "save_toml", "std::fs::create_dir_all"): "store.rs:32",
+    ("store.rs", "save_toml", "chan_workspace::fs_ops::atomic_write"): "store.rs:35",
+    ("auth.rs", "write_token_atomic", "chan_workspace::fs_ops::atomic_write"): "auth.rs:100",
+    ("atomic_file.rs", "write_inner_with_byte_producer", "chan_workspace::fs_ops::persist_tempfile"): "atomic_file.rs:55",
+    ("devserver/fdstore.rs", "ParkerShared::write_entries_locked", "std::fs::remove_file"): "devserver/fdstore.rs:317",
+    ("devserver/fdstore.rs", "StartupRestore::apply", "std::fs::remove_file"): "devserver/fdstore.rs:1091",
+    ("devserver_gateway.rs", "write_preshared_key_file", "std::fs::remove_file"): "devserver_gateway.rs:63",
+    ("auth.rs", "write_token_atomic", "std::fs::set_permissions"): "auth.rs:105",
+    ("control_socket.rs", "bind", "std::fs::set_permissions"): "control_socket.rs:1221",
+    ("devserver_handoff.rs", "ensure_unix_discovery_dir", "std::fs::set_permissions"): "devserver_handoff.rs:292",
+    ("devserver_handoff.rs", "start_listener_with_peer_uid", "std::fs::set_permissions"): "devserver_handoff.rs:465",
+    ("handoff.rs", "ensure_owner_dir_at", "std::fs::set_permissions"): "handoff.rs:624",
+    ("handoff.rs", "start_listener_with_peer_uid_and_cancel", "std::fs::set_permissions"): "handoff.rs:1333",
+    ("atomic_file.rs", "set_unix_mode", ".set_permissions"): "atomic_file.rs:64",
+    ("atomic_file.rs", "write_inner_with_byte_producer", "tempfile::NamedTempFile::new_in"): "atomic_file.rs:50",
+    ("routes/transfer.rs", "terminal_upload_stream_sync", "tempfile::NamedTempFile::new_in"): "routes/transfer.rs:1149",
+    ("devserver_handoff.rs", "ensure_unix_discovery_dir", "std::fs::DirBuilder::new"): "devserver_handoff.rs:270",
+    ("handoff.rs", "ensure_owner_dir_at", "std::fs::DirBuilder::new"): "handoff.rs:611",
+}
+# Caller entries pinned by their base line; each must have its own removal
+# seed.
+PINNED_CALLERS = {
+    ("config.rs", "ServerConfig::save"): "config.rs:200",
+    ("config.rs", "ServerConfig::save_to"): "config.rs:204",
+    ("config.rs", "ServerConfig::store_terminal_background_opacity"): "config.rs:244",
+    ("config.rs", "ServerConfig::store_terminal_background_opacity_warning_once"): "config.rs:267",
+    ("preferences.rs", "EditorPrefs::save"): "preferences.rs:441",
+    ("preferences.rs", "EditorPrefs::save_to"): "preferences.rs:445",
+    ("auth.rs", "load_or_create_token", "ensure_tokens_dir"): "auth.rs:46",
+    ("auth.rs", "load_or_create_token", "load_or_create_token_at"): "auth.rs:47",
+    ("auth.rs", "load_or_create_token_at"): "auth.rs:60",
+    ("auth.rs", "replace_token_at"): "auth.rs:68",
+    ("devserver.rs", "DevserverStore::replace_terminal_token"): "devserver.rs:339",
+    ("atomic_file.rs", "write"): "atomic_file.rs:7",
+    ("atomic_file.rs", "write_inner"): "atomic_file.rs:26",
+}
+
+
+class PinCase(NameRuleCase):
+    def assertFindings(self, result: walk.WalkResult, expected: set) -> None:
+        """Exactly these (rule, file, line) findings."""
+        rendered = "\n".join(finding.render() for finding in result.findings) or "(no findings)"
+        self.assertEqual(result.oracle_errors, [])
+        self.assertEqual({(finding.rule, finding.file, finding.line) for finding in result.findings}, expected, rendered)
+
+    def assertMarked(self, edits: list, rule: str, policy=FIXTURE_POLICY, also: set = frozenset()) -> walk.WalkResult:
+        """`rule` at each marked line of `edits` and nothing else beyond
+        `also`."""
+        expected, result = run_seed(edits, policy)
+        self.assertTrue(expected, "the seed marks no line")
+        self.assertFindings(result, {(rule, rel, line) for rel, line in expected} | set(also))
+        return result
+
+
+class PinHelperTests(unittest.TestCase):
+    def receiver(self, text: str, method: str) -> str:
+        trees = trees_of(text)
+        index = next(
+            position
+            for position, tree in enumerate(trees)
+            if isinstance(tree, walk.Token) and tree.text == method and walk._is_punct(trees[position - 1], ".")
+        )
+        return walk.joined_text(walk.receiver_trees(trees, index - 1))
+
+    def test_receiver_is_the_postfix_chain_before_the_method(self) -> None:
+        cases = {
+            "headers.remove(name);": "headers",
+            "self.lock().tickets.remove(&k);": "self.lock().tickets",
+            "let x = a?.b.remove(1);": "a?.b",
+            "vec![1].remove(0);": "vec![1]",
+            "x.iter::<u8>().remove(0);": "x.iter::<u8>()",
+            "&mut map.remove(1);": "map",
+            "!set.remove(1);": "set",
+            "(a).b.remove(1);": "(a).b",
+            "fetch().await.remove(1);": "fetch().await",
+            "return items[0].remove(1);": "items[0]",
+            "crate::state::MAP.remove(1);": "crate::state::MAP",
+            "pair.0.remove(1);": "pair.0",
+            "{ block }.remove(1);": "",
+        }
+        for text, receiver in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.receiver(text, "remove"), receiver)
+
+    def test_call_arguments_split_on_top_level_commas_only(self) -> None:
+        (group,) = [tree for tree in trees_of("f(a, |x, y| x + y, Vec::<u8, u16>::new(), move |p, q| p, || 1, b,)") if isinstance(tree, walk.Group)]
+        self.assertEqual(
+            [walk.joined_text(arg) for arg in walk.call_arguments(group)],
+            ["a", "|x,y|x+y", "Vec::<u8,u16>::new()", "move|p,q|p", "||1", "b"],
+        )
+        (group,) = [tree for tree in trees_of("f()") if isinstance(tree, walk.Group)]
+        self.assertEqual(walk.call_arguments(group), [])
+
+    def test_bindings_of_let_if_let_while_let_let_else_and_match(self) -> None:
+        body = trees_of(
+            "{ let a = x; let (b, c): (u8, u8) = y; let Some(d) = z else { return; }; "
+            "if let Ok(e) = w { } while let Some(g) = v.pop() { } let n = if t { p } else { q }; "
+            "let Pair { left, right: r2 } = pair; "
+            "match m { Some(h) if h > 0 => 1, Foo { i, j: k } => { 2 } None => match q { _ => 3 }, s @ _ => 4 } }"
+        )
+        bindings: dict = {}
+        walk.collect_bindings(body, bindings)
+        sources = {name: sorted(walk.joined_text(source) for source in found) for name, found in bindings.items()}
+        self.assertEqual(
+            sources,
+            {
+                "a": ["x"], "b": ["y"], "c": ["y"], "d": ["z"], "e": ["w"], "g": ["v.pop()"],
+                "n": ["ift{p}else{q}"], "left": ["pair"], "r2": ["pair"],
+                "h": ["m"], "i": ["m"], "k": ["m"], "s": ["m"],
+            },
+        )
+
+    def test_path_parameter_types(self) -> None:
+        generics = walk.path_generics(trees_of("<P: AsRef<Path>, Q, R>"), trees_of("R: AsRef<std::path::Path> + Send"))
+        self.assertEqual(generics, frozenset({"P", "R"}))
+        for text, expected in {
+            "&Path": True, "&std::path::Path": True, "&'a Path": True, "PathBuf": True, "&PathBuf": True,
+            "&mut PathBuf": True, "std::path::PathBuf": True, "&WorkspacePaths": True, "impl AsRef<Path>": True,
+            "P": True, "&R": True, "Path": False, "WorkspacePaths": False, "Option<&Path>": False, "&str": False,
+            "impl AsRef<str>": False, "Q": False, "&[u8]": False,
+        }.items():
+            with self.subTest(ty=text):
+                self.assertEqual(walk.is_path_type(trees_of(text), generics), expected)
+
+    def test_named_params_follow_bindings_transitively(self) -> None:
+        body = trees_of('{ let a = dir.join("x"); let b = a.parent(); let c = other; let d = c; }')
+        ctx = walk.FnContext("x.rs", "f", "crate", (), False, [("dir", [], True), ("other", [], False)], 1, 1, body)
+        self.assertEqual(ctx.named_params(trees_of("&b")), frozenset({"dir"}))
+        self.assertEqual(ctx.named_params(trees_of("dir")), frozenset({"dir"}))
+        self.assertEqual(ctx.named_params(trees_of("d")), frozenset())
+        # A field or method named like the parameter is not the parameter.
+        self.assertEqual(ctx.named_params(trees_of("self.dir")), frozenset())
+        self.assertEqual(ctx.named_params(trees_of("x.dir()")), frozenset())
+
+    def test_impl_type_names(self) -> None:
+        for text, name in {"Foo": "Foo", "Foo<T>": "Foo", "crate::a::Foo<'a>": "Foo", "&mut Foo": "Foo", "dyn Foo": "Foo"}.items():
+            with self.subTest(ty=text):
+                self.assertEqual(walk.impl_type_name(trees_of(text)), name)
+
+    def test_collision_names_are_listed_non_read_inventory_names(self) -> None:
+        names = walk.collision_names(walk.DEFAULT_POLICY)
+        self.assertIn("remove", names)
+        self.assertIn("ensure_writable", names)
+        # A listed read is no collision name, and names no other type has
+        # stay denied outright.
+        self.assertNotIn("list", names)
+        for name in ("reconcile", "boot", "trash_list", "read_bytes_bounded"):
+            self.assertNotIn(name, names)
+            self.assertIn(name, walk.name_tables(walk.DEFAULT_POLICY).names)
+        self.assertEqual(sorted(name for name, _note in walk.COLLISION_METHODS), sorted(walk.DEFAULT_POLICY.collision_names))
+        self.assertTrue(all(note for _name, note in walk.COLLISION_METHODS))
+
+    def test_malformed_pin_entries_are_refused(self) -> None:
+        site = walk.DEFAULT_POLICY.collision_sites[0]
+        exception = walk.DEFAULT_POLICY.output_exceptions[0]
+        for name, entries in {
+            "collision_sites": [site, site],
+            "output_exceptions": [exception, dataclasses.replace(exception, output=" ")],
+            "wrappers": [walk.DEFAULT_POLICY.wrappers[0]] * 2,
+            "wrapper_calls": [walk.DEFAULT_POLICY.wrapper_calls[0]] * 2,
+        }.items():
+            with self.subTest(field=name):
+                with self.assertRaises(walk.PolicyError):
+                    walk.name_tables(dataclasses.replace(walk.DEFAULT_POLICY, **{name: entries}))
+        with self.assertRaises(walk.PolicyError):
+            walk.name_tables(dataclasses.replace(walk.DEFAULT_POLICY, collision_sites=[dataclasses.replace(site, output="")]))
+
+
+class PinGreenControlTests(PinCase):
+    def test_every_default_entry_matches_its_occurrences_exactly(self) -> None:
+        result = run_seed([])[1]
+        self.assertPasses(result)
+        counts: dict = {}
+        for occurrence in result.occurrences:
+            self.assertIsNotNone(occurrence.entry, occurrence)
+            counts[occurrence.entry] = counts.get(occurrence.entry, 0) + 1
+        policy = walk.DEFAULT_POLICY
+        tables = (
+            (policy.output_exceptions, exception_lines),
+            (policy.collision_sites, site_lines),
+            (policy.wrapper_calls, wrapper_call_lines),
+        )
+        for entries, lines in tables:
+            for entry in entries:
+                with self.subTest(entry=entry):
+                    self.assertEqual(counts.get(entry, 0), len(lines(entry)))
+        self.assertEqual(
+            {(rel, fn, parameter) for rel, fn, parameter in result.wrappers},
+            {(entry.file, entry.fn, entry.parameter) for entry in policy.wrappers},
+        )
+
+    def test_entry_counts(self) -> None:
+        policy = walk.DEFAULT_POLICY
+        self.assertEqual(
+            (len(policy.collision_sites), len(policy.output_exceptions), len(policy.wrappers), len(policy.wrapper_calls)),
+            (16, 38, 32, 41),
+        )
+        # Every listed wrapper has a way in for the seeds below.
+        self.assertEqual({wrapper_key(entry) for entry in policy.wrappers}, set(WRAPPER_ARGUMENTS))
+        self.assertEqual(set(WRAPPER_ARGUMENTS), set(WRAPPER_CALLEES))
+
+
+class CollisionRuleTests(PinCase):
+    def test_ensure_writable_on_a_workspace_receiver_in_a_route(self) -> None:
+        self.assertMarked([Edit(DRAFTS_RS, f'let _ = state.workspace.ensure_writable("a.md"); {EXPECT}\n', fn="promote")], "collision-site")
+
+    def test_unlisted_collision_site(self) -> None:
+        self.assertMarked(
+            [Edit(FILES_RS, f"let mut map = std::collections::HashMap::<u8, u8>::new();\nlet _ = map.remove(&1); {EXPECT}\n", fn="api_files")],
+            "collision-site",
+        )
+
+    def test_stale_site_entry(self) -> None:
+        stale = walk.CollisionSite(FILES_RS, "api_files", "map", "remove", "a map entry")
+        _expected, result = run_seed([], adding(FIXTURE_POLICY, "collision_sites", stale))
+        self.assertFindings(result, {("collision-stale", FILES_RS, def_line(FILES_RS, "api_files"))})
+
+    def test_a_site_entry_on_another_receiver_is_stale_and_its_call_unlisted(self) -> None:
+        stale = walk.CollisionSite(FILES_RS, "api_files", "other", "remove", "a map entry")
+        self.assertMarked(
+            [Edit(FILES_RS, f"let mut map = std::collections::HashMap::<u8, u8>::new();\nlet _ = map.remove(&1); {EXPECT}\n", fn="api_files")],
+            "collision-site",
+            adding(FIXTURE_POLICY, "collision_sites", stale),
+            {("collision-stale", FILES_RS, def_line(FILES_RS, "api_files"))},
+        )
+
+    def test_each_default_site_with_its_entry_removed(self) -> None:
+        for entry in walk.DEFAULT_POLICY.collision_sites:
+            with self.subTest(site=(entry.file, entry.fn, entry.receiver, entry.name)):
+                _expected, result = run_seed([], without(FIXTURE_POLICY, "collision_sites", entry))
+                self.assertFindings(result, {("collision-site", entry.file, line) for line in site_lines(entry)})
+
+    def test_a_receiver_bound_from_a_denied_source_fails_even_when_listed(self) -> None:
+        cases = {
+            "let binding": (
+                "let ws = crate::path_gate::host::live_workspace(state); // expect denied-name\nlet _ = ws.remove(\"a\"); // expect\n",
+                "ws",
+            ),
+            "transitive binding": (
+                "let ws = crate::path_gate::host::live_workspace(state); // expect denied-name\nlet held = ws.clone();\n"
+                "let _ = held.remove(\"a\"); // expect\n",
+                "held",
+            ),
+            "if let binding": (
+                "if let Some(ws) = crate::path_gate::host::live_workspace(state) { // expect denied-name\n"
+                "    let _ = ws.root(); // expect\n}\n",
+                "ws",
+            ),
+            "match binding": (
+                "match state.workspace_root.clone() { // expect denied-field\n    root => {\n        let _ = root.paths(); // expect\n    }\n}\n",
+                "root",
+            ),
+        }
+        for label, (body, receiver) in cases.items():
+            with self.subTest(binding=label):
+                name = re.search(rf"\b{receiver}\.(\w+)\(", body).group(1)
+                site = walk.CollisionSite(FILES_RS, "api_files", receiver, name, "a seeded site")
+                expected, result = run_seed([Edit(FILES_RS, body, fn="api_files")], adding(FIXTURE_POLICY, "collision_sites", site))
+                marks = {}
+                text_lines = insert_text(FIXTURE[FILES_RS], body, fn="api_files")[0].splitlines()
+                for number, line in enumerate(text_lines, 1):
+                    if EXPECT in line:
+                        marks[number] = line.split(EXPECT, 1)[1].strip() or "collision-receiver"
+                self.assertFindings(result, {(rule, FILES_RS, number) for number, rule in marks.items()})
+
+    def test_a_parameter_of_a_denied_type_fails_even_when_listed(self) -> None:
+        body = (
+            "fn hold(ws: &chan_workspace::Workspace) { // expect denied-type\n"
+            "    let _ = ws.root(); // expect\n}\n"
+        )
+        site = walk.CollisionSite(FILES_RS, "hold", "ws", "root", "a seeded site")
+        _expected, result = run_seed([Edit(FILES_RS, body, at_end=True)], adding(FIXTURE_POLICY, "collision_sites", site))
+        start = line_of(FIXTURE[FILES_RS] + "\n" + body, "fn hold(")
+        self.assertFindings(result, {("denied-type", FILES_RS, start), ("collision-receiver", FILES_RS, start + 1)})
+
+    def test_the_raw_workspace_path_form_stays_a_denied_type(self) -> None:
+        self.assertMarked([Edit(FILES_RS, f'let _ = chan_workspace::Workspace::remove(ws, "a"); {EXPECT}\n', fn="api_files")], "denied-type")
+
+    def test_the_enclosing_fn_is_the_innermost_named_fn(self) -> None:
+        nested = "fn inner(map: &mut std::collections::HashMap<u8, u8>) {\n    let _ = map.remove(&1); // expect\n}\n"
+        traits = "trait Sweep {\n    fn sweep(&self, map: &mut std::collections::HashMap<u8, u8>) {\n        let _ = map.remove(&1); // expect\n    }\n}\n"
+        impls = (
+            "struct Holder(std::collections::HashMap<u8, u8>);\n\nimpl Drop for Holder {\n    fn drop(&mut self) {\n"
+            "        let _ = (|| self.0.remove(&1))(); // expect\n    }\n}\n"
+        )
+        for label, edit, fn, receiver in (
+            ("a fn inside a body", Edit(FILES_RS, nested, fn="api_files"), "inner", "map"),
+            ("a trait default body", Edit(FILES_RS, traits, at_end=True), "Sweep::sweep", "map"),
+            ("a trait impl through a closure", Edit(FILES_RS, impls, at_end=True), "Holder::drop", "self.0"),
+        ):
+            with self.subTest(label=label):
+                listed = adding(FIXTURE_POLICY, "collision_sites", walk.CollisionSite(FILES_RS, fn, receiver, "remove", "x"))
+                expected, result = run_seed([edit], listed)
+                self.assertPasses(result)
+                wrong = adding(FIXTURE_POLICY, "collision_sites", walk.CollisionSite(FILES_RS, "api_files", receiver, "remove", "x"))
+                self.assertMarked([edit], "collision-site", wrong, {("collision-stale", FILES_RS, def_line(FILES_RS, "api_files"))})
+
+
+class OutputExceptionTests(PinCase):
+    def test_each_exception_on_an_unlisted_destination_in_its_fn(self) -> None:
+        for entry in walk.DEFAULT_POLICY.output_exceptions:
+            with self.subTest(exception=(entry.file, entry.fn, entry.call, entry.destination)):
+                rule = "denied-method" if entry.call.startswith(".") else "denied-path"
+                result = self.assertMarked([unlisted_destination_edit(entry)], rule)
+                self.assertIn("no output exception lists", result.findings[0].message)
+
+    def test_each_exception_with_its_entry_removed(self) -> None:
+        pinned = set()
+        for entry in walk.DEFAULT_POLICY.output_exceptions:
+            key = (entry.file[len(SERVER) + 1 :], entry.fn, entry.call)
+            with self.subTest(exception=key):
+                rule = "denied-method" if entry.call.startswith(".") else "denied-path"
+                expected = {(rule, entry.file, line) for line in exception_lines(entry)}
+                if key[:2] in UNDERIVED_BY_EXCEPTION:
+                    expected.add(("wrapper-not-derived", entry.file, def_line(entry.file, entry.fn)))
+                _seed, result = run_seed([], without(FIXTURE_POLICY, "output_exceptions", entry))
+                self.assertFindings(result, expected)
+                pinned.add(key)
+        self.assertTrue(set(PINNED_OUTPUTS) <= pinned, set(PINNED_OUTPUTS) - pinned)
+
+    def test_stale_exception_entry(self) -> None:
+        stale = walk.OutputException(FILES_RS, "api_files", "std::fs::write", '"a.md"', "a note")
+        _expected, result = run_seed([], adding(FIXTURE_POLICY, "output_exceptions", stale))
+        self.assertFindings(result, {("exception-stale", FILES_RS, def_line(FILES_RS, "api_files"))})
+
+    def test_a_listed_write_passes_and_the_same_call_elsewhere_fails(self) -> None:
+        entry = walk.OutputException(FILES_RS, "api_files", "std::fs::write", '"a.md"', "a note")
+        listed = adding(FIXTURE_POLICY, "output_exceptions", entry)
+        _expected, result = run_seed([Edit(FILES_RS, 'let _ = std::fs::write("a.md", b"x");\n', fn="api_files")], listed)
+        self.assertPasses(result)
+        self.assertMarked([Edit(FILES_RS, f'let _ = std::fs::write("a.md", b"x");\nlet _ = std::fs::write("b.md", b"x"); {EXPECT}\n', fn="api_files")], "denied-path", listed)
+        # The same destination in another fn is not the listed write.
+        self.assertMarked(
+            [Edit(FILES_RS, f'let _ = std::fs::write("a.md", b"x"); {EXPECT}\n', fn="read_note")],
+            "denied-path",
+            listed,
+            {("exception-stale", FILES_RS, def_line(FILES_RS, "api_files"))},
+        )
+
+    def test_builder_destinations(self) -> None:
+        stored = (
+            "let mut options = std::fs::OpenOptions::new();\noptions.write(true);\n"
+            'let _ = options.open("a");\nlet _ = options.open("b");\n'
+        )
+        cases = {
+            "a stored builder reaching two terminal calls": (stored, "std::fs::OpenOptions::new", '"a";"b"'),
+            "File::options": ('let _ = std::fs::File::options().append(true).open("log");\n', "std::fs::File::options", '"log"'),
+            "a tokio builder with await": (
+                'let _ = tokio::fs::OpenOptions::new().write(true).open("log").await;\n', "tokio::fs::OpenOptions::new", '"log"'
+            ),
+            "a DirBuilder chain": ('let _ = std::fs::DirBuilder::new().recursive(true).create("d");\n', "std::fs::DirBuilder::new", '"d"'),
+            "an import": ("", "std::fs::write", ""),
+        }
+        for label, (body, call, destination) in cases.items():
+            with self.subTest(label=label):
+                edits = [Edit(FILES_RS, body, fn="api_files")] if body else [Edit(FILES_RS, "use std::fs::write;\n")]
+                fn = "api_files" if body else ""
+                entry = walk.OutputException(FILES_RS, fn, call, destination, "a seeded output")
+                _expected, result = run_seed(edits, adding(FIXTURE_POLICY, "output_exceptions", entry))
+                self.assertPasses(result)
+                other = adding(FIXTURE_POLICY, "output_exceptions", dataclasses.replace(entry, destination=destination + "x"))
+                _expected, result = run_seed(edits, other)
+                self.assertEqual({finding.rule for finding in result.findings}, {"denied-path", "exception-stale"})
+
+
+class WrapperTests(PinCase):
+    def test_each_wrapper_called_from_an_unlisted_fn(self) -> None:
+        for wrapper in walk.DEFAULT_POLICY.wrappers:
+            key = wrapper_key(wrapper)
+            with self.subTest(wrapper=key):
+                call = WRAPPER_ARGUMENTS[key].format(call=WRAPPER_CALLEES[key], dest=ELSEWHERE)
+                body = f"fn unlisted_caller() {{\n    let _ = {call}; {EXPECT}\n}}\n"
+                self.assertMarked([Edit(FILES_RS, body, at_end=True)], "wrapper-call")
+
+    def test_each_listed_caller_on_another_destination(self) -> None:
+        seeded = set()
+        for entry in walk.DEFAULT_POLICY.wrapper_calls:
+            key = callee_of(entry)
+            if entry.call.startswith("."):
+                # A method call is a call of every method wrapper with its
+                # name and arity.
+                seeded |= {wrapper_key(wrapper) for wrapper in walk.DEFAULT_POLICY.wrappers if short_fn(wrapper.fn) == entry.call[1:]}
+            with self.subTest(caller=(entry.file, entry.fn, entry.call)):
+                call = WRAPPER_ARGUMENTS[key].format(call=("recv" + entry.call) if entry.call.startswith(".") else entry.call, dest=ELSEWHERE)
+                self.assertMarked([Edit(entry.file, f"let _ = {call}; {EXPECT}\n", fn=short_fn(entry.fn))], "wrapper-call")
+                seeded.add(key)
+        # Wrappers with no walked caller have no listed caller to move.
+        without_callers = {wrapper_key(wrapper) for wrapper in walk.DEFAULT_POLICY.wrappers} - seeded
+        self.assertEqual(
+            without_callers,
+            {
+                ("config.rs", "ServerConfig::store_terminal_background_opacity"),
+                ("auth.rs", "load_or_create_token"),
+                ("devserver_gateway.rs", "write_preshared_key_file"),
+                ("mcp_bridge.rs", "start"),
+                ("handoff.rs", "start_listener"),
+            },
+        )
+
+    def test_each_caller_entry_removed(self) -> None:
+        removed = set()
+        for entry in walk.DEFAULT_POLICY.wrapper_calls:
+            key = (entry.file[len(SERVER) + 1 :], entry.fn)
+            with self.subTest(caller=(entry.file, entry.fn, entry.call)):
+                expected = {("wrapper-call", entry.file, line) for line in wrapper_call_lines(entry)}
+                # Of the two calls in `load_or_create_token` and the three in
+                # `start_stable`, each alone derives its fn.
+                if key in UNDERIVED_BY_CALL:
+                    expected.add(("wrapper-not-derived", entry.file, def_line(entry.file, entry.fn)))
+                _seed, result = run_seed([], without(FIXTURE_POLICY, "wrapper_calls", entry))
+                self.assertFindings(result, expected)
+                removed.add(key)
+                removed.add(key + (entry.call,))
+        self.assertTrue(set(PINNED_CALLERS) <= removed, set(PINNED_CALLERS) - removed)
+
+    def test_a_new_fn_passing_its_path_parameter_to_save_toml(self) -> None:
+        shapes = {
+            "directly": "fn save_note(path: &std::path::Path) -> Result<(), String> {\n    crate::store::save_toml(path, &0u8) // expect\n}\n",
+            "through a let": (
+                "fn save_note(dir: &std::path::Path) -> Result<(), String> {\n"
+                '    let path = dir.join("note.toml");\n    crate::store::save_toml(&path, &0u8) // expect\n}\n'
+            ),
+        }
+        for label, body in shapes.items():
+            with self.subTest(shape=label):
+                # No entry at all: the call is unlisted.
+                self.assertMarked([Edit(FILES_RS, body, at_end=True)], "wrapper-call")
+                # Its call listed but no wrapper table entry: the fn is a
+                # derived wrapper the table lacks.
+                destination = "path" if label == "directly" else "&path"
+                parameter = "path" if label == "directly" else "dir"
+                call = walk.WrapperCall(FILES_RS, "save_note", "crate::store::save_toml", destination)
+                listed = adding(FIXTURE_POLICY, "wrapper_calls", call)
+                text = FIXTURE[FILES_RS] + "\n" + body
+                expected = {("wrapper-unlisted", FILES_RS, line_of(text, "fn save_note("))}
+                _seed, result = run_seed([Edit(FILES_RS, body.replace(" // expect", ""), at_end=True)], listed)
+                self.assertFindings(result, expected)
+                # Both listed, it passes: a wrapper with no walked caller.
+                both = adding(listed, "wrappers", walk.Wrapper(FILES_RS, "save_note", parameter))
+                _seed, result = run_seed([Edit(FILES_RS, body.replace(" // expect", ""), at_end=True)], both)
+                self.assertPasses(result)
+                self.assertIn((FILES_RS, "save_note", parameter), result.wrappers)
+
+    def test_a_listed_wrapper_the_walk_does_not_derive(self) -> None:
+        for label, wrapper, line in (
+            ("a fn whose writes reach no parameter", walk.Wrapper(FILES_RS, "read_note", "view"), def_line(FILES_RS, "read_note")),
+            ("a fn that does not exist", walk.Wrapper(FILES_RS, "no_such_fn", "path"), 0),
+        ):
+            with self.subTest(label=label):
+                _seed, result = run_seed([], adding(FIXTURE_POLICY, "wrappers", wrapper))
+                self.assertFindings(result, {("wrapper-not-derived", FILES_RS, line)})
+
+    def test_stale_wrapper_call_entry(self) -> None:
+        stale = walk.WrapperCall(FILES_RS, "api_files", "crate::store::save_toml", "path")
+        _seed, result = run_seed([], adding(FIXTURE_POLICY, "wrapper_calls", stale))
+        self.assertFindings(result, {("wrapper-call-stale", FILES_RS, def_line(FILES_RS, "api_files"))})
+
+    def test_generic_and_impl_as_ref_path_parameters_make_wrappers(self) -> None:
+        shapes = {
+            "impl AsRef<Path>": ("fn save_any(path: impl AsRef<std::path::Path>) {\n", "path.as_ref()", "path"),
+            "a bounded generic": ("fn save_any<P: AsRef<std::path::Path>>(path: P) {\n", "path.as_ref()", "path"),
+            "a where-bounded generic": ("fn save_any<P>(path: P)\nwhere\n    P: AsRef<std::path::Path>,\n{\n", "path.as_ref()", "path"),
+            "&WorkspacePaths": ("fn save_any(paths: &chan_workspace::paths::WorkspacePaths) {\n", "&paths.tokens", "paths"),
+            "a match binding": ("fn save_any(path: &std::path::Path) {\n    match path.parent() {\n        Some(parent) => {\n", "parent", "path"),
+        }
+        for label, (head, destination, parameter) in shapes.items():
+            with self.subTest(shape=label):
+                closers = "        }\n        None => {}\n    }\n}\n" if "match" in head else "}\n"
+                body = head + f"    let _ = std::fs::remove_file({destination});\n" + closers
+                exception = walk.OutputException(FILES_RS, "save_any", "std::fs::remove_file", destination, "a seeded output")
+                listed = adding(FIXTURE_POLICY, "output_exceptions", exception)
+                _seed, result = run_seed([Edit(FILES_RS, body, at_end=True)], listed)
+                self.assertFindings(result, {("wrapper-unlisted", FILES_RS, line_of(FIXTURE[FILES_RS] + "\n" + body, "fn save_any"))})
+                both = adding(listed, "wrappers", walk.Wrapper(FILES_RS, "save_any", parameter))
+                _seed, result = run_seed([Edit(FILES_RS, body, at_end=True)], both)
+                self.assertPasses(result)
+
+    def test_a_receiver_field_or_a_constant_destination_derives_nothing(self) -> None:
+        body = (
+            "struct Store {\n    path: std::path::PathBuf,\n}\n\nimpl Store {\n"
+            "    fn clear(&self, other: &std::path::Path) {\n        let _ = other;\n"
+            "        let _ = std::fs::remove_file(&self.path);\n        let _ = std::fs::remove_file(\"/fixed\");\n    }\n}\n"
+        )
+        listed = adding(
+            FIXTURE_POLICY,
+            "output_exceptions",
+            walk.OutputException(FILES_RS, "Store::clear", "std::fs::remove_file", "&self.path", "a seeded output"),
+            walk.OutputException(FILES_RS, "Store::clear", "std::fs::remove_file", '"/fixed"', "a seeded output"),
+        )
+        _seed, result = run_seed([Edit(FILES_RS, body, at_end=True)], listed)
+        self.assertPasses(result)
+        self.assertNotIn((FILES_RS, "Store::clear", "other"), result.wrappers)
+
+    def test_a_method_wrapper_called_by_path_takes_the_argument_after_the_receiver(self) -> None:
+        body = f"fn ufcs(config: &crate::config::ServerConfig) {{\n    let _ = crate::config::ServerConfig::save_to(config, {ELSEWHERE});\n}}\n"
+        entry = walk.WrapperCall(FILES_RS, "ufcs", "crate::config::ServerConfig::save_to", ELSEWHERE)
+        _seed, result = run_seed([Edit(FILES_RS, body, at_end=True)], adding(FIXTURE_POLICY, "wrapper_calls", entry))
+        self.assertPasses(result)
+        line = line_of(FIXTURE[FILES_RS] + "\n" + body, "ServerConfig::save_to(config")
+        _seed, result = run_seed([Edit(FILES_RS, body, at_end=True)], adding(FIXTURE_POLICY, "wrapper_calls", dataclasses.replace(entry, destination="config")))
+        self.assertFindings(result, {("wrapper-call", FILES_RS, line), ("wrapper-call-stale", FILES_RS, line - 1)})
+
+    def test_a_method_wrapper_matches_any_receiver_with_its_name_and_arity(self) -> None:
+        body = "fn store_thing(thing: &Thing, cfg: &u8) {\n    let _ = thing.save(cfg); // expect\n    let _ = thing.save(cfg, 1);\n    let _ = thing.save();\n}\n"
+        self.assertMarked([Edit(FILES_RS, body, at_end=True)], "wrapper-call")
 
 
 if __name__ == "__main__":

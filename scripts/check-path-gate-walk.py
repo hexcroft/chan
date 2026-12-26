@@ -96,6 +96,46 @@ The walk reads every Rust file of the server crate without compiling it:
   in a collection type's generic arguments at any depth or inside `[..]`
   (`stored-gate-type`); and a body `use` that cannot be read
   (`name-scope`).
+- Each occurrence the pin tables govern is keyed by the innermost named fn
+  around it, spelled `Type::fn` inside an impl (`impl Trait for Type`
+  included) or a trait and `fn` otherwise; closures are transparent and a
+  fn declared inside a body is its own fn. Text in an entry (a receiver, a
+  call, a destination) is the expression's tokens joined without
+  whitespace; a call is the path as written or `.name` for a method.
+- Collision rule: the collision names are the inventory names not classed
+  `reads` that the checked-in method list holds (names other types have,
+  each with a note of one). They leave the outright denial: a path through
+  another type passes (`HashMap::remove`; `chan_workspace::Workspace`
+  paths stay denied as a type), and each method call must match a collision
+  site (file, fn, receiver, name, output) or fail (`collision-site`). A
+  method call fails whether listed or not when its receiver's root is a
+  parameter whose type, or a `let`, `if let`, `while let`, `let .. else` or
+  `match` binding whose initializer, holds anything the name rules deny,
+  followed through further bindings (`collision-receiver`).
+- Output exceptions: a write the name rules deny (`denied-path`,
+  `denied-method`) passes when an exception (file, fn, call, destination,
+  output) lists its occurrence; the destination is a call's first argument,
+  a method's receiver, or for `OpenOptions`, `File::options` and
+  `DirBuilder` the argument of the chain's `.open(..)` or `.create(..)`,
+  also through a `let` that stores the builder (several such calls are
+  joined with `;`). An occurrence that is not a call (an import) has the
+  empty destination. The same call on another destination keeps its
+  finding.
+- Path-taking wrappers: a pinned write (a matched exception or a matched
+  wrapper call) whose destination names a path parameter of its fn, other
+  than `self` (declared `&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`,
+  `impl AsRef<Path>` or a generic bounded by `AsRef<Path>`), directly or
+  through those bindings followed transitively, makes the fn a wrapper. A
+  call of a wrapper is a path call that resolves to it (`Self` read as the
+  caller's impl type) or, for a method, a method call with its name and
+  argument count, since receivers are not typed; its destination is the
+  argument in the parameter's position, and it must match a wrapper-call
+  entry (file, fn, call, destination) (`wrapper-call`). The wrappers are
+  derived to a fixed point and must equal the wrapper table: a derived one
+  missing is `wrapper-unlisted`, a listed one not derived is
+  `wrapper-not-derived`.
+- A pin table entry that matches no occurrence is stale
+  (`collision-stale`, `exception-stale`, `wrapper-call-stale`).
 
 Usage:
 
@@ -139,6 +179,8 @@ the same name and any other key is refused:
   output_exceptions: list of {file, fn, call, destination, output}
   wrappers: list of {file, fn, parameter}
   wrapper_calls: list of {file, fn, call, destination}
+      (an entry listed twice, or a site or exception with an empty output,
+      is refused)
 
 Exits 0 when everything passes, 1 with one line per finding otherwise, and 2
 when it cannot run (bad arguments or policy, a missing crate root, rustfmt
@@ -2967,9 +3009,29 @@ class NameTables:
 _CONSTRUCTOR_PATTERN = re.compile(r"^(?P<owner>[A-Za-z_]\w*)::(?P<name>[A-Za-z_]\w*)(?P<prefix>\*?)$")
 
 
+def check_pin_entries(policy: "PolicyConfig") -> None:
+    """Raises PolicyError for a pin table entry listed twice or a collision
+    site or output exception without an output."""
+    tables = (
+        ("collision_sites", policy.collision_sites, lambda entry: (entry.file, entry.fn, entry.receiver, entry.name)),
+        ("output_exceptions", policy.output_exceptions, lambda entry: (entry.file, entry.fn, entry.call, entry.destination)),
+        ("wrappers", policy.wrappers, lambda entry: (entry.file, entry.fn, entry.parameter)),
+        ("wrapper_calls", policy.wrapper_calls, lambda entry: (entry.file, entry.fn, entry.call, entry.destination)),
+    )
+    for name, entries, key in tables:
+        seen: set = set()
+        for entry in entries:
+            if key(entry) in seen:
+                raise PolicyError(f"policy field {name} lists {key(entry)} twice")
+            seen.add(key(entry))
+            if not getattr(entry, "output", "x").strip():
+                raise PolicyError(f"policy field {name} entry {key(entry)} has no output")
+
+
 def name_tables(policy: "PolicyConfig") -> NameTables:
     """Raises PolicyError for a constructor pattern that is not `Type::name`
-    or `Type::name*`."""
+    or `Type::name*`, and for a malformed pin table entry."""
+    check_pin_entries(policy)
     names: dict[str, str] = {name: "is denied in walked code" for name in policy.denied_names}
     collisions = set(policy.collision_names)
     for name, klass in sorted(policy.inventory.items()):
@@ -3017,26 +3079,53 @@ def _constructor_in(path: tuple, constructors: tuple) -> Optional[str]:
 
 
 class NameScan:
-    """The name rules over the walked items of one file."""
+    """The name rules over the walked items of one file. With `pins`, it also
+    records what the collision, output exception and wrapper tables govern:
+    each collision method call, each write the name rules deny (held back
+    until an output exception is looked up) and every call, with the
+    innermost named fn around it."""
 
-    def __init__(self, tables: NameTables, resolver: NameResolver, rel: str, findings: list[Finding]) -> None:
+    def __init__(
+        self,
+        tables: NameTables,
+        resolver: NameResolver,
+        rel: str,
+        findings: list[Finding],
+        pins: Optional["Pins"] = None,
+    ) -> None:
         self.tables = tables
         self.resolver = resolver
         self.rel = rel
         self.findings = findings
+        self.pins = pins
         self.reported: set = set()
         self.items = 0
         self.paths = 0
+        self.fn: Optional[FnContext] = None
+        # Write findings of the occurrence being checked, held for the
+        # output exception lookup.
+        self.pending: Optional[list] = None
 
     def report(self, rule: str, line: int, col: int, message: str) -> None:
+        if self.pending is not None and rule in WRITE_RULES:
+            self.pending.append((rule, line, col, message))
+            return
         key = (rule, line, col)
         if key not in self.reported:
             self.reported.add(key)
             self.findings.append(Finding(rule, self.rel, line, col, message))
 
-    def scan_items(self, items: list[Item], module: str, configs: frozenset) -> None:
+    def denies(self, trees: list, module: str, blocks: tuple) -> bool:
+        """Whether the name rules deny anything in `trees`."""
+        probe = NameScan(self.tables, self.resolver, self.rel, [])
+        probe.scan_trees(trees, module, blocks)
+        probe.gate_storage(trees)
+        return bool(probe.findings)
+
+    def scan_items(self, items: list[Item], module: str, configs: frozenset, owner: tuple = ()) -> None:
         """Every item compiled in at least one of `configs`, which already
-        hold only the configurations its enclosing modules are in."""
+        hold only the configurations its enclosing modules are in. `owner`
+        is the impl's self type or the trait the items belong to."""
         for item in items:
             active = _active_in(item.attrs, configs)
             if not active:
@@ -3055,12 +3144,99 @@ class NameScan:
                 self.gate_storage(header)
                 inner = _active_in(item.inner_attrs, active)
                 if inner:
-                    self.scan_items(item.items, module, inner)
+                    if kind == "impl":
+                        children_owner = (impl_type_name(item.self_type),)
+                    elif kind == "trait":
+                        children_owner = (item.name,)
+                    else:
+                        children_owner = ()
+                    self.scan_items(item.items, module, inner, children_owner)
             elif kind == "use":
                 self.check_use(item.use_leaves, item.tokens, module, ())
+            elif kind == "fn" and self.pins is not None:
+                outer = self.fn
+                self.fn = self._fn_context(
+                    item.name, owner, module, item.params, item.generics, item.where, item.line, item.col, item.body
+                )
+                try:
+                    self.scan_trees(item.tokens, module, ())
+                    self.gate_storage(item.tokens)
+                finally:
+                    self.fn = outer
             else:
                 self.scan_trees(item.tokens, module, ())
                 self.gate_storage(item.tokens)
+
+    def _fn_context(
+        self,
+        name: str,
+        owner: tuple,
+        module: str,
+        params: list,
+        generics: list,
+        where: list,
+        line: int,
+        col: int,
+        body: Optional[Group],
+    ) -> FnContext:
+        generic_paths = path_generics(generics, where)
+        declared = []
+        for param in params:
+            if param.is_self:
+                continue
+            names = pattern_names(param.pattern)
+            single = next(iter(names)) if len(names) == 1 else ""
+            declared.append((single, param.ty, bool(single) and is_path_type(param.ty, generic_paths)))
+        ctx = FnContext(
+            self.rel,
+            "::".join(owner + (name,)),
+            module,
+            owner,
+            any(param.is_self for param in params),
+            declared,
+            line,
+            col,
+            [body] if body is not None else [],
+        )
+        self.pins.add_fn(ctx)
+        return ctx
+
+    def _nested_fn(self, trees: list, index: int, module: str) -> Optional[tuple[int, FnContext]]:
+        """A fn item inside a body or macro at `index` (its `fn`): the index
+        of its body group and its context."""
+        count = len(trees)
+        name = _name_of(trees[index + 1])
+        position = index + 2
+        generics: list = []
+        if position < count and _is_punct(trees[position], "<"):
+            end = _angle_end(trees, position)
+            generics = trees[position:end]
+            position = end
+        if position >= count or not _is_group(trees[position], "("):
+            return None
+        group = trees[position]
+        where: list = []
+        body = position + 1
+        while body < count and not _is_group(trees[body], "{"):
+            if _is_punct(trees[body], ";"):
+                return None
+            if _is_kw(trees[body], "where"):
+                where = []
+                cursor = body + 1
+                while cursor < count and not _is_group(trees[cursor], "{"):
+                    where.append(trees[cursor])
+                    cursor += 1
+            body += 1
+        # The fn whose own tokens are being read is already the context.
+        if body >= count or (self.fn is not None and self.fn.body and trees[body] is self.fn.body[0]):
+            return None
+        try:
+            params = _params(group, MODULE)
+        except ParseError:
+            return None
+        token = trees[index + 1]
+        ctx = self._fn_context(name, (), module, params, generics, where, token.line, token.col, trees[body])
+        return body, ctx
 
     # Names.
 
@@ -3082,6 +3258,7 @@ class NameScan:
             for start, end, leaves, error in declarations:
                 if leaves is not None:
                     self.check_use(leaves, trees[start:end], module, blocks)
+        nested: dict[int, FnContext] = {}
         count = len(trees)
         index = 0
         while index < count:
@@ -3091,9 +3268,28 @@ class NameScan:
                 continue
             tree = trees[index]
             if isinstance(tree, Group):
-                self.scan_trees(tree.children, module, blocks)
+                inner = nested.get(index)
+                if inner is not None:
+                    outer = self.fn
+                    self.fn = inner
+                    try:
+                        self.scan_trees(tree.children, module, blocks)
+                    finally:
+                        self.fn = outer
+                else:
+                    self.scan_trees(tree.children, module, blocks)
                 index += 1
             elif tree.kind in (IDENT, RAW_IDENT) or (tree.kind == PUNCT and tree.text in ("::", "$")):
+                if (
+                    self.pins is not None
+                    and tree.kind == IDENT
+                    and tree.text == "fn"
+                    and index + 1 < count
+                    and _name_of(trees[index + 1]) is not None
+                ):
+                    found = self._nested_fn(trees, index, module)
+                    if found is not None:
+                        nested[found[0]] = found[1]
                 index = self._path_at(trees, index, module, blocks)
             else:
                 index += 1
@@ -3102,6 +3298,7 @@ class NameScan:
         """Check the member access or path starting at `index`; returns the
         index after it."""
         tables = self.tables
+        pins = self.pins
         count = len(trees)
         tree = trees[index]
         previous = trees[index - 1] if index else None
@@ -3112,8 +3309,19 @@ class NameScan:
             if _is_group(following, "(") or _is_punct(following, "::"):
                 if name in tables.names:
                     self.report("denied-name", tree.line, tree.col, f"method call `.{name}(..)`: `{name}` {tables.names[name]}")
+                if pins is not None and name in pins.collision_names:
+                    pins.collision(self, trees, index, module, blocks)
                 if name in tables.methods:
-                    self.report("denied-method", tree.line, tree.col, f"method call `.{name}(..)` is denied in walked code")
+                    message = f"method call `.{name}(..)` is denied in walked code"
+                    if pins is None:
+                        self.report("denied-method", tree.line, tree.col, message)
+                    else:
+                        receiver = receiver_trees(trees, index - 1)
+                        pins.write(self, tree.line, tree.col, f".{name}", [receiver], [("denied-method", tree.line, tree.col, message)])
+                if pins is not None:
+                    args = _method_arguments(trees, index)
+                    if args is not None:
+                        pins.method_call(self, name, args, tree)
             elif name in tables.fields:
                 self.report("denied-field", tree.line, tree.col, f"field `.{name}` is denied in walked code")
             return index + 1
@@ -3153,10 +3361,39 @@ class NameScan:
             position += 2
         for token in tokens:
             self._type_ident(token)
-        call = position < count and _is_group(trees[position], "(")
+        # A fn's own name before its parameters is a definition, not a call.
+        call = position < count and _is_group(trees[position], "(") and not _is_kw(previous, "fn")
         last = tokens[-1]
-        self.check_path(tuple(segments), last.line, last.col, call, module, blocks, len(segments) > 1)
+        path = tuple(segments)
+        if pins is None:
+            self.check_path(path, last.line, last.col, call, module, blocks, len(segments) > 1)
+            return position
+        self.pending = []
+        try:
+            self.check_path(path, last.line, last.col, call, module, blocks, len(segments) > 1)
+        finally:
+            pending, self.pending = self.pending, None
+        if pending:
+            destination = self._destination(trees, index, position, path, call, module, blocks)
+            pins.write(self, last.line, last.col, _path_display(path), destination, pending)
+        if call:
+            pins.path_call(self, path, trees[position], last, module, blocks)
         return position
+
+    def _destination(
+        self, trees: list, start: int, position: int, path: tuple, call: bool, module: str, blocks: tuple
+    ) -> Optional[list]:
+        """The written destination of a denied path occurrence: the argument
+        of a builder chain's terminal call, else a call's first argument;
+        None when it is not a call."""
+        for resolution in self.resolver.resolve(path, module, blocks):
+            for prefix, terminal in CHAIN_TERMINALS:
+                if resolution.path[: len(prefix)] == prefix:
+                    return _chain_destination(trees, start, position, terminal)
+        if not call:
+            return None
+        args = call_arguments(trees[position])
+        return [args[0] if args else []]
 
     def _type_ident(self, token: Token) -> None:
         name = ident_name(token)
@@ -3170,7 +3407,16 @@ class NameScan:
         for leaf in leaves:
             target = use_target(leaf)
             if not leaf.glob:
-                self.check_path(target, leaf.line, leaf.col, True, module, blocks, True)
+                if self.pins is None:
+                    self.check_path(target, leaf.line, leaf.col, True, module, blocks, True)
+                    continue
+                self.pending = []
+                try:
+                    self.check_path(target, leaf.line, leaf.col, True, module, blocks, True)
+                finally:
+                    pending, self.pending = self.pending, None
+                if pending:
+                    self.pins.write(self, leaf.line, leaf.col, _path_display(target), None, pending)
                 continue
             text = _path_display(target)
             for resolution in self.resolver.resolve(target, module, blocks):
@@ -3297,25 +3543,788 @@ def _active_in(attrs: list[Attribute], configs: frozenset) -> frozenset:
     return frozenset(config for config in configs if attrs_active(attrs, config))
 
 
-def name_rule_findings(sources: Iterable[SourceFile], policy: "PolicyConfig") -> tuple[list[Finding], str]:
-    """The name rules over every walked file, with a one-line summary."""
+@dataclass
+class NameRuleResult:
+    findings: list
+    occurrences: list
+    wrappers: dict
+    summary: str
+
+
+def name_rule_findings(sources: Iterable[SourceFile], policy: "PolicyConfig") -> NameRuleResult:
+    """The name rules and the pin tables over every walked file, with a
+    one-line summary."""
     sources = list(sources)
     tables = name_tables(policy)
     resolver = NameResolver(sources)
+    pins = Pins(policy, tables, resolver)
     findings: list[Finding] = []
     files = items = paths = 0
     for source in sorted(sources, key=lambda source: source.rel):
         if source.klass != CLASS_WALKED or not source.parsed:
             continue
         files += 1
-        scan = NameScan(tables, resolver, source.rel, findings)
+        scan = NameScan(tables, resolver, source.rel, findings, pins)
         configs = frozenset(source.prod_configs)
         for module in sorted(source.module_paths):
             scan.scan_items(source.items, module, configs)
         items += scan.items
         paths += scan.paths
-    summary = f"{files} walked files, {items} items, {paths} paths, {len(resolver.modules)} module scopes"
-    return findings, summary
+    pins.finish()
+    findings.extend(pins.findings)
+    counts: dict[str, int] = {}
+    for occurrence in pins.occurrences:
+        counts[occurrence.kind] = counts.get(occurrence.kind, 0) + 1
+    summary = (
+        f"{files} walked files, {items} items, {paths} paths, {len(resolver.modules)} module scopes; "
+        + ", ".join(f"{counts.get(kind, 0)} {kind} occurrences" for kind in ("collision", "exception", "wrapper-call"))
+        + f", {len(pins.derived)} wrappers derived"
+    )
+    return NameRuleResult(findings, pins.occurrences, pins.derived, summary)
+
+
+# ---------------------------------------------------------------------------
+# Output pins: collision sites, output exceptions and path-taking wrappers
+# ---------------------------------------------------------------------------
+
+# The rules an output exception covers at its occurrence.
+WRITE_RULES = frozenset({"denied-path", "denied-method"})
+# Builders whose written path is the argument of a later call in the chain
+# (or on the binding the builder is stored in): the resolved prefix and that
+# call's method name.
+CHAIN_TERMINALS = (
+    (("std", "fs", "OpenOptions"), "open"),
+    (("tokio", "fs", "OpenOptions"), "open"),
+    (("std", "fs", "File", "options"), "open"),
+    (("tokio", "fs", "File", "options"), "open"),
+    (("std", "fs", "DirBuilder"), "create"),
+    (("tokio", "fs", "DirBuilder"), "create"),
+)
+# Keywords that may sit in a receiver chain.
+_RECEIVER_KEYWORDS = frozenset({"self", "Self", "super", "crate", "await"})
+# Expressions that end at their block, so a `match` branch holding one needs
+# no comma before the next branch.
+_BLOCK_EXPRESSIONS = frozenset({"if", "match", "loop", "while", "for", "unsafe", "async"})
+# Declared parameter types that carry a path: `&Path`, `PathBuf`, `&PathBuf`
+# and `&WorkspacePaths` (a path list), by their last segment.
+_PATH_TYPES = {"Path": True, "PathBuf": False, "WorkspacePaths": True}
+
+
+def joined_text(trees: list) -> str:
+    """The tokens of `trees` joined without whitespace."""
+    return "".join(token.text for token in iter_tokens(trees))
+
+
+def call_arguments(group: Group) -> list[list]:
+    """The top-level arguments of a call's `(..)` group. A closure's `|..|`
+    parameters and a turbofish's `::<..>` do not split."""
+    children = group.children
+    count = len(children)
+    args: list[list] = []
+    current: list = []
+    index = 0
+    while index < count:
+        tree = children[index]
+        if isinstance(tree, Token) and tree.kind == PUNCT:
+            if tree.text == ",":
+                args.append(current)
+                current = []
+                index += 1
+                continue
+            if tree.text == "|" and all(_is_kw(part, "move") or _is_kw(part, "async") for part in current):
+                end = index + 1
+                while end < count and not _is_punct(children[end], "|"):
+                    end += 1
+                current.extend(children[index : end + 1])
+                index = end + 1
+                continue
+            if tree.text == "::" and index + 1 < count and _is_punct(children[index + 1], "<"):
+                end = _angle_end(children, index + 1)
+                current.extend(children[index:end])
+                index = end
+                continue
+        current.append(tree)
+        index += 1
+    if current:
+        args.append(current)
+    return args
+
+
+def receiver_trees(trees: list, dot: int) -> list:
+    """The receiver expression ending just before the `.` at `dot`: a
+    postfix chain of path segments, fields, calls, indexing, macro calls,
+    turbofish, `?` and `.await`. A prefix operator, a keyword or a block
+    ends it."""
+    position = dot - 1
+    right = ""
+    while position >= 0:
+        tree = trees[position]
+        if isinstance(tree, Group):
+            if tree.delim == "{" or right not in ("", "group", "try", "."):
+                break
+            right = "group"
+        elif tree.kind in (IDENT, RAW_IDENT) or tree.kind in LITERAL_KINDS:
+            if tree.kind == IDENT and tree.text in KEYWORDS and tree.text not in _RECEIVER_KEYWORDS:
+                break
+            if right not in ("", ".", "::", "group", "try"):
+                break
+            right = "atom"
+        elif tree.kind == PUNCT:
+            text = tree.text
+            if text == "." and right == "atom":
+                right = "."
+            elif text == "::" and right in ("atom", "angle"):
+                right = "::"
+            elif text == "?" and right in ("", "."):
+                right = "try"
+            elif text in (">", ">>") and right == "group":
+                depth = 0
+                start = position
+                while start >= 0:
+                    token = trees[start]
+                    if isinstance(token, Token) and token.kind == PUNCT and token.text in _ANGLE_DELTA:
+                        depth += _ANGLE_DELTA[token.text]
+                        if depth >= 0:
+                            break
+                    start -= 1
+                if start <= 0 or depth != 0 or not _is_punct(trees[start - 1], "::"):
+                    break
+                position = start
+                right = "angle"
+            elif text == "!" and right == "group" and position > 0 and _name_of(trees[position - 1]) is not None:
+                position -= 1
+                right = "atom"
+            elif text == "$" and right == "atom":
+                position -= 1
+                break
+            else:
+                break
+        else:
+            break
+        position -= 1
+    return trees[position + 1 : dot]
+
+
+def _method_arguments(trees: list, index: int) -> Optional[Group]:
+    """The `(..)` group of the method call whose name is at `index`, past a
+    turbofish; None when the name is not called."""
+    count = len(trees)
+    position = index + 1
+    if position + 1 < count and _is_punct(trees[position], "::") and _is_punct(trees[position + 1], "<"):
+        position = _angle_end(trees, position + 1)
+    if position < count and _is_group(trees[position], "("):
+        return trees[position]
+    return None
+
+
+def _chain_terminal(trees: list, index: int, terminal: str) -> Optional[list]:
+    """Follow the method chain from `index` (a call's arguments or the `.`
+    after a receiver) through `.name(..)`, `?` and `.await` to
+    `.terminal(..)`: its first argument, or None when the chain ends first."""
+    count = len(trees)
+    if index < count and _is_group(trees[index], "("):
+        index += 1
+    while index < count:
+        tree = trees[index]
+        if _is_punct(tree, "?"):
+            index += 1
+            continue
+        if not _is_punct(tree, ".") or index + 1 >= count:
+            return None
+        member = trees[index + 1]
+        name = "await" if _is_kw(member, "await") else _name_of(member)
+        if name is None:
+            return None
+        index += 2
+        if index < count and _is_group(trees[index], "("):
+            if name == terminal:
+                args = call_arguments(trees[index])
+                return args[0] if args else []
+            index += 1
+    return None
+
+
+def _stored_builder(trees: list, start: int) -> Optional[str]:
+    """The name `let NAME = <builder>..;` stores the builder starting at
+    `start` in, when the statement is that shape."""
+    if start < 1 or not _is_punct(trees[start - 1], "="):
+        return None
+    position = start - 2
+    while position >= 0 and not _is_kw(trees[position], "let"):
+        if _is_punct(trees[position], ";") or _is_group(trees[position], "{"):
+            return None
+        position -= 1
+    if position < 0:
+        return None
+    pattern = trees[position + 1 : start - 1]
+    colon = next((index for index, part in enumerate(pattern) if _is_punct(part, ":")), None)
+    names = pattern_names(pattern if colon is None else pattern[:colon])
+    return next(iter(names)) if len(names) == 1 else None
+
+
+def _binding_terminals(trees: list, name: str, terminal: str, out: list) -> None:
+    for index, tree in enumerate(trees):
+        if isinstance(tree, Group):
+            _binding_terminals(tree.children, name, terminal, out)
+            continue
+        previous = trees[index - 1] if index else None
+        if (
+            tree.kind in (IDENT, RAW_IDENT)
+            and ident_name(tree) == name
+            and not _is_punct(previous, ".")
+            and not _is_punct(previous, "::")
+        ):
+            found = _chain_terminal(trees, index + 1, terminal)
+            if found is not None:
+                out.append(found)
+
+
+def _chain_destination(trees: list, start: int, position: int, terminal: str) -> list:
+    """The destination of a builder: the terminal call's argument in its own
+    chain, or, when `let NAME = ` stores the builder, of every terminal call
+    on `NAME` after that statement (each an alternative)."""
+    found = _chain_terminal(trees, position, terminal)
+    if found is not None:
+        return [found]
+    name = _stored_builder(trees, start)
+    if name is None:
+        return []
+    end = position
+    while end < len(trees) and not _is_punct(trees[end], ";"):
+        end += 1
+    alternatives: list = []
+    _binding_terminals(trees[end + 1 :], name, terminal, alternatives)
+    return alternatives
+
+
+def value_names(trees: list) -> set[str]:
+    """The identifiers `trees` use as values: not a field or method name, not
+    a path's inner segment, not a macro name and not a struct field label."""
+    names: set[str] = set()
+    _collect_names(trees, names, pattern=False)
+    return names
+
+
+def pattern_names(trees: list) -> set[str]:
+    """The names a pattern binds: lowercase identifiers that are not a path
+    segment, a constructor or a field label."""
+    names: set[str] = set()
+    _collect_names(trees, names, pattern=True)
+    return names
+
+
+def _collect_names(trees: list, names: set, pattern: bool) -> None:
+    count = len(trees)
+    for index, tree in enumerate(trees):
+        if isinstance(tree, Group):
+            _collect_names(tree.children, names, pattern)
+            continue
+        if tree.kind not in (IDENT, RAW_IDENT):
+            continue
+        if tree.kind == IDENT and (tree.text in KEYWORDS or tree.text == "_"):
+            continue
+        previous = trees[index - 1] if index else None
+        following = trees[index + 1] if index + 1 < count else None
+        if (
+            _is_punct(previous, ".")
+            or _is_punct(previous, "::")
+            or _is_punct(previous, "$")
+            or _is_punct(following, "::")
+            or _is_punct(following, "!")
+            or _is_punct(following, ":")
+        ):
+            continue
+        name = ident_name(tree)
+        if pattern and (isinstance(following, Group) or name[:1].isupper()):
+            continue
+        names.add(name)
+
+
+def collect_bindings(trees: list, out: dict) -> None:
+    """Every `let`, `let .. else`, `if let`, `while let` and `match` binding
+    among `trees` and the groups inside them: each name a pattern binds maps
+    to the initializer or scrutinee trees it came from."""
+    count = len(trees)
+    for index, tree in enumerate(trees):
+        if isinstance(tree, Group):
+            collect_bindings(tree.children, out)
+        elif _is_kw(tree, "let"):
+            _let_binding(trees, index, out)
+        elif _is_kw(tree, "match"):
+            body = index + 1
+            while body < count and not _is_group(trees[body], "{") and not _is_punct(trees[body], ";"):
+                body += 1
+            if body < count and _is_group(trees[body], "{"):
+                scrutinee = trees[index + 1 : body]
+                for pattern in _match_patterns(trees[body].children):
+                    for name in pattern_names(pattern):
+                        out.setdefault(name, []).append(scrutinee)
+
+
+def _let_binding(trees: list, index: int, out: dict) -> None:
+    count = len(trees)
+    equals = index + 1
+    while equals < count and not _is_punct(trees[equals], "="):
+        if _is_punct(trees[equals], ";"):
+            return
+        equals += 1
+    if equals >= count:
+        return
+    pattern = trees[index + 1 : equals]
+    colon = next((position for position, part in enumerate(pattern) if _is_punct(part, ":")), None)
+    if colon is not None:
+        pattern = pattern[:colon]
+    conditional = index > 0 and (_is_kw(trees[index - 1], "if") or _is_kw(trees[index - 1], "while"))
+    end = equals + 1
+    while end < count:
+        part = trees[end]
+        if _is_punct(part, ";") or (conditional and _is_group(part, "{")):
+            break
+        # A `let .. else`, told apart from an `if .. else` inside the
+        # initializer by the block that precedes the latter.
+        if _is_kw(part, "else") and not _is_group(trees[end - 1], "{"):
+            break
+        end += 1
+    initializer = trees[equals + 1 : end]
+    for name in pattern_names(pattern):
+        out.setdefault(name, []).append(initializer)
+
+
+def _match_patterns(children: list) -> list[list]:
+    """The pattern of each `match` branch, without its guard."""
+    patterns: list[list] = []
+    count = len(children)
+    start = 0
+    index = 0
+    while index < count:
+        if not _is_punct(children[index], "=>"):
+            index += 1
+            continue
+        pattern = children[start:index]
+        guard = next((position for position, part in enumerate(pattern) if _is_kw(part, "if")), len(pattern))
+        patterns.append(pattern[:guard])
+        index += 1
+        if index < count and _is_group(children[index], "{"):
+            index += 1
+        elif index < count and isinstance(children[index], Token) and children[index].text in _BLOCK_EXPRESSIONS:
+            while index < count and not _is_group(children[index], "{"):
+                index += 1
+            index += 1
+            while index < count and _is_kw(children[index], "else"):
+                index += 1
+                while index < count and not _is_group(children[index], "{"):
+                    index += 1
+                index += 1
+        else:
+            while index < count and not _is_punct(children[index], ","):
+                index += 1
+        if index < count and _is_punct(children[index], ","):
+            index += 1
+        start = index
+    return patterns
+
+
+def _strip_reference(trees: list) -> tuple[bool, list]:
+    """Whether `trees` starts with `&` (any lifetime and `mut` after it), and
+    the type after it."""
+    reference = False
+    while trees and isinstance(trees[0], Token) and trees[0].kind == PUNCT and trees[0].text in ("&", "&&"):
+        reference = True
+        trees = trees[1:]
+        if trees and isinstance(trees[0], Token) and trees[0].kind == LIFETIME:
+            trees = trees[1:]
+        if trees and _is_kw(trees[0], "mut"):
+            trees = trees[1:]
+    return reference, trees
+
+
+def _bounds_as_ref_path(trees: list) -> bool:
+    """Whether a bound list holds `AsRef<Path>`."""
+    for index, tree in enumerate(trees):
+        if (
+            isinstance(tree, Token)
+            and tree.kind in (IDENT, RAW_IDENT)
+            and ident_name(tree) == "AsRef"
+            and index + 1 < len(trees)
+            and _is_punct(trees[index + 1], "<")
+        ):
+            end = _angle_end(trees, index + 1)
+            # A generic list closed by `>>` leaves this `<` open once its
+            # own `>` is stripped.
+            inner = _plain_path(trees[index + 2 : end - 1] if end < len(trees) or _is_punct(trees[-1], ">") else trees[index + 2 :])
+            if inner is not None and inner[-1] == "Path":
+                return True
+    return False
+
+
+def path_generics(generics: list, where: list) -> frozenset:
+    """The generic parameters bounded by `AsRef<Path>`, inline or in the
+    `where` clause."""
+    found: set[str] = set()
+    inner = generics[1:-1] if generics else []
+    for part in split_top(inner, ",", angle=True) + split_top(where, ",", angle=True):
+        if len(part) > 2 and _name_of(part[0]) is not None and _is_punct(part[1], ":"):
+            if _bounds_as_ref_path(part[2:]):
+                found.add(ident_name(part[0]))
+    return frozenset(found)
+
+
+def is_path_type(ty: list, generic_paths: frozenset) -> bool:
+    """`&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`, `impl AsRef<Path>`
+    or a generic bounded by `AsRef<Path>`, by reference or by value."""
+    reference, trees = _strip_reference(list(ty))
+    if trees and _is_kw(trees[0], "impl"):
+        return _bounds_as_ref_path(trees[1:])
+    path = _plain_path(trees)
+    if path is None:
+        return False
+    if len(path) == 1 and path[0] in generic_paths:
+        return True
+    needs_reference = _PATH_TYPES.get(path[-1])
+    return needs_reference is not None and (reference or not needs_reference)
+
+
+def impl_type_name(self_type: list) -> str:
+    """The last segment of an impl's self type, without generics or `&`."""
+    _reference, trees = _strip_reference(list(self_type))
+    if trees and _is_kw(trees[0], "dyn"):
+        trees = trees[1:]
+    end = next((position for position, tree in enumerate(trees) if _is_punct(tree, "<")), len(trees))
+    path = _plain_path(trees[:end])
+    return path[-1] if path else "?"
+
+
+@dataclass(eq=False)
+class FnContext:
+    """One named fn of a walked file: its name as entries spell it (`Type::fn`
+    inside an impl or trait), its path, its parameters and its bindings."""
+
+    rel: str
+    name: str
+    module: str
+    owner: tuple
+    has_self: bool
+    params: list
+    line: int
+    col: int
+    body: list = field(default_factory=list, repr=False)
+    _bindings: Optional[dict] = field(default=None, repr=False)
+
+    @property
+    def short(self) -> str:
+        return self.name.rsplit("::", 1)[-1]
+
+    @property
+    def full_path(self) -> tuple:
+        return tuple(self.module.split("::")) + self.owner + (self.short,)
+
+    @property
+    def path_params(self) -> frozenset:
+        return frozenset(name for name, _ty, is_path in self.params if is_path)
+
+    def bindings(self) -> dict:
+        if self._bindings is None:
+            self._bindings = {}
+            collect_bindings(self.body, self._bindings)
+        return self._bindings
+
+    def named_params(self, trees: list) -> frozenset:
+        """The path parameters `trees` name directly or through bindings,
+        followed transitively."""
+        found: set[str] = set()
+        seen: set[str] = set()
+        pending = list(value_names(trees))
+        path_params = self.path_params
+        bindings = self.bindings()
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            if name in path_params:
+                found.add(name)
+            for initializer in bindings.get(name, ()):
+                pending.extend(value_names(initializer))
+        return frozenset(found)
+
+    def source_denied(self, name: str, denied) -> Optional[str]:
+        """The first source of `name` (a parameter type or a binding's
+        initializer, followed transitively) that `denied` accepts, as text."""
+        seen: set[str] = set()
+        pending = [name]
+        types = {param: ty for param, ty, _is_path in self.params}
+        bindings = self.bindings()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            sources = ([types[current]] if current in types else []) + list(bindings.get(current, ()))
+            for source in sources:
+                if denied(source):
+                    return joined_text(source)
+                pending.extend(value_names(source))
+        return None
+
+
+@dataclass(frozen=True)
+class PinOccurrence:
+    """One occurrence a pin table governs: a collision method call (`call` is
+    the name, `target` the receiver), a write an output exception may cover
+    or a call of a path-taking wrapper (`target` is the destination)."""
+
+    kind: str
+    file: str
+    line: int
+    col: int
+    fn: str
+    call: str
+    target: str
+    entry: object = None
+
+
+@dataclass(eq=False)
+class CallOccurrence:
+    rel: str
+    line: int
+    col: int
+    text: str
+    args: Group
+    ctx: Optional[FnContext]
+    segments: tuple = ()
+    module: str = ""
+    blocks: tuple = ()
+
+
+def _fn_name(ctx: Optional[FnContext]) -> str:
+    return ctx.name if ctx is not None else ""
+
+
+class Pins:
+    """The collision, output exception and wrapper tables, matched against
+    the occurrences every walked file records, then the wrapper fixed point
+    and the stale entries."""
+
+    def __init__(self, policy: "PolicyConfig", tables: NameTables, resolver: NameResolver) -> None:
+        self.tables = tables
+        self.resolver = resolver
+        self.collision_names = collision_names(policy)
+        self.sites = {(site.file, site.fn, site.receiver, site.name): site for site in policy.collision_sites}
+        self.exceptions = {
+            (entry.file, entry.fn, entry.call, entry.destination): entry for entry in policy.output_exceptions
+        }
+        self.wrapper_calls = {(entry.file, entry.fn, entry.call, entry.destination): entry for entry in policy.wrapper_calls}
+        self.wrappers = {(entry.file, entry.fn, entry.parameter): entry for entry in policy.wrappers}
+        self.findings: list[Finding] = []
+        self.occurrences: list[PinOccurrence] = []
+        self.fns: dict[tuple, list] = {}
+        self.pinned: list[tuple] = []
+        self.path_calls: dict[str, list] = {}
+        self.method_calls: dict[str, list] = {}
+        # Each derived wrapper (file, fn, parameter) and where it was pinned.
+        self.derived: dict[tuple, str] = {}
+        # Occurrences already recorded, so a file reached as two modules
+        # counts each once.
+        self.seen: set = set()
+
+    def add_fn(self, ctx: FnContext) -> None:
+        self.fns.setdefault((ctx.rel, ctx.name), []).append(ctx)
+
+    # Recording, during the scan.
+
+    def _first(self, kind: str, rel: str, token_line: int, token_col: int) -> bool:
+        marker = (kind, rel, token_line, token_col)
+        if marker in self.seen:
+            return False
+        self.seen.add(marker)
+        return True
+
+    def collision(self, scan: "NameScan", trees: list, index: int, module: str, blocks: tuple) -> None:
+        token = trees[index]
+        if not self._first("collision", scan.rel, token.line, token.col):
+            return
+        name = ident_name(token)
+        receiver = receiver_trees(trees, index - 1)
+        text = joined_text(receiver)
+        ctx = scan.fn
+        key = (scan.rel, _fn_name(ctx), text, name)
+        entry = self.sites.get(key)
+        self.occurrences.append(PinOccurrence("collision", scan.rel, token.line, token.col, key[1], name, text, entry))
+        root = receiver[0] if receiver else None
+        if (
+            ctx is not None
+            and isinstance(root, Token)
+            and root.kind in (IDENT, RAW_IDENT)
+            and not (len(receiver) > 1 and _is_punct(receiver[1], "::"))
+        ):
+            source = ctx.source_denied(ident_name(root), lambda trees: scan.denies(trees, module, blocks))
+            if source is not None:
+                if len(source) > 80:
+                    source = source[:77] + "..."
+                self.findings.append(Finding(
+                    "collision-receiver", scan.rel, token.line, token.col,
+                    f"method call `{text}.{name}(..)`: `{name}` is a collision name and the receiver "
+                    f"`{ident_name(root)}` is bound from `{source}`, which the name rules deny",
+                ))
+        if entry is None:
+            self.findings.append(Finding(
+                "collision-site", scan.rel, token.line, token.col,
+                f"method call `{text}.{name}(..)`: `{name}` is a writer inventory name other types share; "
+                f"no collision site lists (fn `{key[1]}`, receiver `{text}`)",
+            ))
+
+    def write(
+        self, scan: "NameScan", line: int, col: int, call: str, destination: Optional[list], pending: list
+    ) -> None:
+        """A write the name rules deny at one occurrence: covered when an
+        output exception lists it, else each pending finding is reported.
+        `destination` is a list of alternatives (several when a stored
+        builder reaches its terminal call more than once), or None when the
+        occurrence is not a call."""
+        if not self._first("exception", scan.rel, line, col):
+            return
+        ctx = scan.fn
+        alternatives = destination or []
+        text = ";".join(joined_text(part) for part in alternatives)
+        key = (scan.rel, _fn_name(ctx), call, text)
+        entry = self.exceptions.get(key)
+        self.occurrences.append(PinOccurrence("exception", scan.rel, line, col, key[1], call, text, entry))
+        if entry is not None:
+            if ctx is not None:
+                named: set[str] = set()
+                for part in alternatives:
+                    named |= ctx.named_params(part)
+                self.pinned.append((ctx, frozenset(named), f"{scan.rel}:{line}"))
+            return
+        for rule, rule_line, rule_col, message in pending:
+            scan.report(
+                rule, rule_line, rule_col,
+                f"{message}; no output exception lists (fn `{key[1]}`, call `{call}`, destination `{text}`)",
+            )
+
+    def path_call(self, scan: "NameScan", segments: tuple, args: Group, token: Token, module: str, blocks: tuple) -> None:
+        if not self._first("path-call", scan.rel, token.line, token.col):
+            return
+        occurrence = CallOccurrence(
+            scan.rel, token.line, token.col, _path_display(segments), args, scan.fn, segments, module, blocks
+        )
+        self.path_calls.setdefault(segments[-1], []).append(occurrence)
+
+    def method_call(self, scan: "NameScan", name: str, args: Group, token: Token) -> None:
+        if not self._first("method-call", scan.rel, token.line, token.col):
+            return
+        occurrence = CallOccurrence(scan.rel, token.line, token.col, f".{name}", args, scan.fn)
+        self.method_calls.setdefault(name, []).append(occurrence)
+
+    # After the scan.
+
+    def _definition(self, rel: str, fn: str) -> tuple[int, int]:
+        contexts = self.fns.get((rel, fn))
+        if not contexts:
+            return 0, 0
+        first = min(contexts, key=lambda ctx: (ctx.line, ctx.col))
+        return first.line, first.col
+
+    def _calls_of(self, key: tuple) -> Iterator[tuple[CallOccurrence, Optional[list], FnContext]]:
+        """Every recorded call of the wrapper `key` with the argument in its
+        destination parameter's position: a path call that resolves to the
+        wrapper's path (`Self` read as the caller's impl type), and for a
+        method, a method call with its name and argument count."""
+        rel, fn, parameter = key
+        for ctx in self.fns.get((rel, fn), ()):
+            names = [name for name, _ty, _is_path in ctx.params]
+            if parameter not in names:
+                continue
+            position = names.index(parameter)
+            target = ctx.full_path
+            for occurrence in self.path_calls.get(ctx.short, ()):
+                for resolution in self.resolver.resolve(occurrence.segments, occurrence.module, occurrence.blocks):
+                    path = resolution.path
+                    if path and path[0] == "Self" and occurrence.ctx is not None and occurrence.ctx.owner:
+                        path = tuple(occurrence.ctx.module.split("::")) + occurrence.ctx.owner + path[1:]
+                    if path == target:
+                        args = call_arguments(occurrence.args)
+                        offset = position + (1 if ctx.has_self else 0)
+                        yield occurrence, (args[offset] if offset < len(args) else None), ctx
+                        break
+            if ctx.has_self:
+                for occurrence in self.method_calls.get(ctx.short, ()):
+                    args = call_arguments(occurrence.args)
+                    if len(args) == len(names):
+                        yield occurrence, args[position], ctx
+
+    def finish(self) -> None:
+        """The wrapper fixed point, then the wrapper table against it and the
+        stale entries of every table. Calls of a listed wrapper are checked
+        and derive their callers even when the wrapper itself is not
+        derived, so one missing pin is one finding, not a cascade."""
+        derived = self.derived
+        for ctx, named, origin in self.pinned:
+            for parameter in sorted(named):
+                derived.setdefault((ctx.rel, ctx.name, parameter), origin)
+        processed: set[tuple] = set()
+        seen: set[tuple] = set()
+        while True:
+            pending = [key for key in list(derived) + list(self.wrappers) if key not in processed]
+            if not pending:
+                break
+            for key in pending:
+                processed.add(key)
+                for occurrence, destination, wrapper in self._calls_of(key):
+                    text = joined_text(destination) if destination is not None else ""
+                    marker = (occurrence.rel, occurrence.line, occurrence.col, text)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    caller = occurrence.ctx
+                    entry_key = (occurrence.rel, _fn_name(caller), occurrence.text, text)
+                    entry = self.wrapper_calls.get(entry_key)
+                    self.occurrences.append(PinOccurrence(
+                        "wrapper-call", occurrence.rel, occurrence.line, occurrence.col, entry_key[1],
+                        occurrence.text, text, entry,
+                    ))
+                    if entry is None:
+                        self.findings.append(Finding(
+                            "wrapper-call", occurrence.rel, occurrence.line, occurrence.col,
+                            f"`{occurrence.text}(..)` calls the path-taking wrapper `{wrapper.name}` ({wrapper.rel}, "
+                            f"parameter `{key[2]}`) with destination `{text}`; no wrapper-call entry lists "
+                            f"(fn `{entry_key[1]}`, call `{occurrence.text}`, destination `{text}`)",
+                        ))
+                    elif caller is not None and destination is not None:
+                        for parameter in sorted(caller.named_params(destination)):
+                            derived.setdefault(
+                                (caller.rel, caller.name, parameter), f"{occurrence.rel}:{occurrence.line}"
+                            )
+        for key in sorted(set(derived) - set(self.wrappers)):
+            line, col = self._definition(key[0], key[1])
+            self.findings.append(Finding(
+                "wrapper-unlisted", key[0], line, col,
+                f"fn `{key[1]}` passes its path parameter `{key[2]}` to a pinned write ({derived[key]}), "
+                "so it is a path-taking wrapper the wrapper table must list",
+            ))
+        for key in sorted(set(self.wrappers) - set(derived)):
+            line, col = self._definition(key[0], key[1])
+            self.findings.append(Finding(
+                "wrapper-not-derived", key[0], line, col,
+                f"the wrapper table lists fn `{key[1]}` (parameter `{key[2]}`), but no pinned write in it "
+                "reaches that parameter",
+            ))
+        matched = {id(occurrence.entry) for occurrence in self.occurrences if occurrence.entry is not None}
+        stale = (
+            ("collision-stale", self.sites.values(), lambda e: f"collision site (fn `{e.fn}`, receiver `{e.receiver}`, name `{e.name}`)"),
+            ("exception-stale", self.exceptions.values(), lambda e: f"output exception (fn `{e.fn}`, call `{e.call}`, destination `{e.destination}`)"),
+            ("wrapper-call-stale", self.wrapper_calls.values(), lambda e: f"wrapper-call entry (fn `{e.fn}`, call `{e.call}`, destination `{e.destination}`)"),
+        )
+        for rule, entries, describe in stale:
+            for entry in entries:
+                if id(entry) not in matched:
+                    line, col = self._definition(entry.file, entry.fn)
+                    self.findings.append(Finding(rule, entry.file, line, col, f"the {describe(entry)} matches no occurrence"))
+
+
+def collision_names(policy: "PolicyConfig") -> frozenset:
+    """The non-read inventory names in the collision list."""
+    return frozenset(name for name in policy.collision_names if policy.inventory.get(name, "reads") != "reads")
 
 
 # ---------------------------------------------------------------------------
@@ -3515,6 +4524,297 @@ class WrapperCall:
     destination: str
 
 
+# Method names walked code legitimately calls on types other than the raw
+# workspace, each with a type that has it. The non-read inventory names
+# among them are the collision names: they leave the outright denial, a path
+# through another type passes, and each method call must match a collision
+# site. `reconcile` and `boot` are not listed: at the base no type outside
+# chan-workspace's `Workspace` has them, so they stay denied outright, as do
+# `read_bytes_bounded` and `read_bytes_bounded_slice`, whose standalone reads
+# move behind the trusted body projection.
+COLLISION_METHODS = (
+    ("remove", "std HashMap::remove and HashSet::remove; http HeaderMap::remove"),
+    ("rename", "chan_workspace::WatchEvent::rename; chan-library ClientSessions::rename"),
+    ("copy", "tokio::io::copy"),
+    ("list", "MiniWorkspace::list (a read, so never denied)"),
+    ("watch", "tokio::sync::watch; notify::Watcher::watch"),
+    ("root", "MiniWorkspace::root"),
+    ("paths", "the doc session lineage's paths(prefixes)"),
+    ("create_dir", "MiniWorkspace::create_dir"),
+    ("create_file", "MiniWorkspace::create_file"),
+    ("ensure_writable", "MiniWorkspace::ensure_writable"),
+    ("write_text", "MiniWorkspace::write_text"),
+    ("write_text_if_unchanged", "MiniWorkspace::write_text_if_unchanged"),
+    ("write_atomic_stream_judged", "MiniWorkspace::write_atomic_stream_judged"),
+    ("create_atomic_stream", "MiniWorkspace::create_atomic_stream"),
+    ("resolve_write_target", "MiniWorkspace::resolve_write_target"),
+    ("create_draft", "DraftStore::create_draft"),
+)
+
+_SRC = "crates/chan-server/src/"
+
+
+def _exception(file: str, fn: str, call: str, destination: str, output: str) -> OutputException:
+    return OutputException(_SRC + file, fn, call, destination, output)
+
+
+# Production writes outside any workspace, each pinned to its fn, call and
+# destination. The destination is the call's first argument, a method's
+# receiver, or for a builder (`OpenOptions`, `File::options`, `DirBuilder`)
+# the argument of its `.open(..)` or `.create(..)`.
+OUTPUT_EXCEPTIONS = (
+    # Socket nodes: unlinked at their handle's drop or before a fresh bind.
+    _exception("control_socket.rs", "ControlHandle::drop", "std::fs::remove_file", "&self.socket_path",
+               "the control socket's node at its handle's drop"),
+    _exception("control_socket.rs", "bind", "std::fs::remove_file", "path",
+               "a stale control socket node before the bind"),
+    _exception("control_socket.rs", "bind", "std::fs::set_permissions", "path",
+               "the bound control socket's mode 0600"),
+    _exception("control_socket.rs", "take_stable_lock", "std::fs::OpenOptions::new", "PathBuf::from(lock_path)",
+               "the stable endpoint's `.lock` file beside its socket"),
+    _exception("mcp_bridge.rs", "BridgeHandle::drop", "std::fs::remove_file", "&self.socket_path",
+               "the MCP bridge socket's node at its handle's drop"),
+    _exception("devserver_handoff.rs", "ListenerHandle::drop", "std::fs::remove_file", "&self.socket_path",
+               "the devserver endpoint's node at its listener's drop"),
+    _exception("devserver_handoff.rs", "start_listener_with_peer_uid", "std::fs::remove_file", "&socket_path",
+               "the stale devserver endpoint node, unlinked under its lock"),
+    _exception("devserver_handoff.rs", "start_listener_with_peer_uid", "std::fs::set_permissions", "&socket_path",
+               "the bound devserver endpoint's mode 0600"),
+    _exception("devserver_handoff.rs", "ensure_unix_discovery_dir", "std::fs::DirBuilder::new", "&dir",
+               "the devserver discovery directory, created mode 0700"),
+    _exception("devserver_handoff.rs", "ensure_unix_discovery_dir", "std::fs::set_permissions", "&dir",
+               "the devserver discovery directory's mode 0700"),
+    _exception("handoff.rs", "ListenerHandle::drop", "std::fs::remove_file", "&self.socket_path",
+               "the desktop endpoint's node at its listener's drop"),
+    _exception("handoff.rs", "start_listener_with_peer_uid_and_cancel", "std::fs::remove_file",
+               "&claim.socket_path", "the stale desktop endpoint node, unlinked under its claim"),
+    _exception("handoff.rs", "start_listener_with_peer_uid_and_cancel", "std::fs::set_permissions", "&socket_path",
+               "the bound desktop endpoint's mode 0600"),
+    _exception("handoff.rs", "ensure_owner_dir_at", "std::fs::DirBuilder::new", "dir",
+               "an owner-only handoff directory, created mode 0700"),
+    _exception("handoff.rs", "ensure_owner_dir_at", "std::fs::set_permissions", "dir",
+               "an owner-only handoff directory's mode 0700"),
+    _exception("handoff.rs", "claim_endpoint_at", "std::fs::create_dir_all", "&parent",
+               "the desktop claim directory"),
+    # Server state files and the directories their watches need.
+    _exception("devserver.rs", "DevserverStore::load_for_start", "std::fs::rename", "&self.path",
+               "the unparseable devserver config, set aside beside itself"),
+    _exception("devserver.rs", "start_registry_reload_watcher", "std::fs::create_dir_all", "&dir",
+               "the workspace registry's directory, so its watch registers"),
+    _exception("config_watch.rs", "start", "std::fs::create_dir_all", "&dir",
+               "the chan config directory, so its watch registers"),
+    _exception("devserver/fdstore.rs", "ParkerShared::write_entries_locked", "std::fs::remove_file",
+               "&self.manifest_path", "the restart manifest of an empty fd store (Linux)"),
+    _exception("devserver/fdstore.rs", "StartupRestore::apply", "std::fs::remove_file", "&manifest_path",
+               "the restart manifest when nothing was restored (Linux)"),
+    _exception("devserver_gateway.rs", "write_preshared_key_file", "std::fs::remove_file", "&psk_path",
+               "the WireGuard `.psk` companion when no preshared key is set"),
+    _exception("terminal_blob.rs", "delete", "std::fs::remove_file", "&path", "a terminal session blob"),
+    # Embedding model caches.
+    _exception("routes/index.rs", "create_model_cache", "std::fs::create_dir_all", "cache_dir",
+               "the embedding model cache directory"),
+    _exception("routes/preflight.rs", "model_decision", "std::fs::create_dir_all", "&cache_dir",
+               "the embedding model cache directory, before a download"),
+    _exception("embed_seed.rs", "seed_models_from_bundle", "std::fs::create_dir_all", "&target",
+               "the bundled embedding model's cache directory (embed-model)"),
+    # Tokens.
+    _exception("auth.rs", "ensure_tokens_dir", "std::fs::create_dir_all", "dir", "the tokens directory"),
+    _exception("auth.rs", "ensure_tokens_dir", "std::fs::remove_file", "dir",
+               "a stray file at the tokens directory's path"),
+    _exception("auth.rs", "write_token_atomic", "chan_workspace::fs_ops::atomic_write", "token_path",
+               "a bearer token file"),
+    _exception("auth.rs", "write_token_atomic", "std::fs::set_permissions", "token_path",
+               "a bearer token file's mode 0600"),
+    # The config files.
+    _exception("store.rs", "save_toml", "std::fs::create_dir_all", "parent", "a TOML config file's directory"),
+    _exception("store.rs", "save_toml", "chan_workspace::fs_ops::atomic_write", "path", "a TOML config file"),
+    # The publication helper for files outside a workspace.
+    _exception("atomic_file.rs", "write_inner_with_byte_producer", "std::fs::create_dir_all", "dir",
+               "a published file's directory"),
+    _exception("atomic_file.rs", "write_inner_with_byte_producer", "tempfile::NamedTempFile::new_in", "dir",
+               "a published file's temporary, beside it"),
+    _exception("atomic_file.rs", "write_inner_with_byte_producer", "chan_workspace::fs_ops::persist_tempfile",
+               "tmp", "a published file, renamed into place"),
+    _exception("atomic_file.rs", "set_unix_mode", ".set_permissions", "file",
+               "a published file's temporary, its unix mode"),
+    # The terminal tenant's external upload; the base has no `Outside`
+    # destination, and its downloads write nothing.
+    _exception("routes/transfer.rs", "terminal_upload_stream_sync", "tempfile::NamedTempFile::new_in", "abs_dir",
+               "a terminal upload's temporary in its destination directory"),
+    _exception("routes/transfer.rs", "terminal_upload_stream_sync", ".persist_noclobber", "temp",
+               "a terminal upload, renamed into place without clobbering"),
+)
+
+
+def _site(file: str, fn: str, receiver: str, name: str, output: str) -> CollisionSite:
+    return CollisionSite(_SRC + file, fn, receiver, name, output)
+
+
+# Collision method calls walked code makes on receivers that are not the raw
+# workspace. The standalone ones are calls on the `MiniWorkspace` bound from
+# `StandaloneFilesState.fs` and the `DraftStore` bound from
+# `StandaloneDrafts.store` inside the standalone handlers or the helpers they
+# run (`standalone_write_sync` for write, `standalone_upload_stream_sync` for
+# upload, `attach_once` for attachment). The standalone binary reads
+# (`read_bytes_bounded`, `read_bytes_bounded_slice`) move behind the trusted
+# body projection and the standalone store's construction moves into
+# `path_gate::host`, so neither has an entry.
+COLLISION_SITES = (
+    _site("routes/extensions.rs", "strip_request_headers", "headers", "remove",
+          "a private header stripped from a request before it is proxied"),
+    _site("routes/extensions.rs", "strip_hop_by_hop", "headers", "remove",
+          "a hop-by-hop header stripped from a proxied response"),
+    _site("routes/standalone_fs.rs", "api_standalone_fs_context", "files.fs", "root",
+          "the standalone capability root, answered as the context's root (a read)"),
+    _site("routes/standalone_fs.rs", "api_standalone_create_file", "task_files.fs", "create_dir",
+          "a folder the standalone create makes"),
+    _site("routes/standalone_fs.rs", "api_standalone_create_file", "task_files.fs", "create_file",
+          "a file the standalone create makes"),
+    _site("routes/standalone_fs.rs", "standalone_read_sync", "fs", "ensure_writable",
+          "the standalone read's writable answer (a write preflight)"),
+    _site("routes/standalone_fs.rs", "standalone_stream_read_sync", "fs", "ensure_writable",
+          "the standalone streamed read's writable answer (a write preflight)"),
+    _site("routes/standalone_fs.rs", "standalone_write_sync", "fs", "ensure_writable",
+          "the standalone write's preflight"),
+    _site("routes/standalone_fs.rs", "standalone_write_sync", "fs", "write_text_if_unchanged",
+          "a standalone file's text, written over the version the editor loaded"),
+    _site("routes/standalone_fs.rs", "standalone_write_sync", "fs", "write_text",
+          "a standalone file's text, written without a loaded version"),
+    _site("routes/standalone_fs.rs", "standalone_upload_stream_sync", "fs", "write_atomic_stream_judged",
+          "a standalone upload replacing an existing file"),
+    _site("routes/standalone_fs.rs", "standalone_upload_stream_sync", "fs", "create_atomic_stream",
+          "a standalone upload creating a file"),
+    _site("routes/standalone_fs.rs", "attach_once", "files.fs", "create_atomic_stream",
+          "a standalone attachment beside the edited file"),
+    _site("routes/standalone_drafts.rs", "create_with_retry", "store.store", "create_draft",
+          "a standalone draft created in the draft store"),
+    _site("routes/standalone_drafts.rs", "api_standalone_promote_draft", "files.fs", "resolve_write_target",
+          "the standalone promote's target, resolved in the capability root"),
+    _site("control_socket.rs", "standalone_open_target", "fs", "create_file",
+          "the empty file a standalone window opens on a missing path"),
+)
+
+
+def _wrapper(file: str, fn: str, parameter: str) -> Wrapper:
+    return Wrapper(_SRC + file, fn, parameter)
+
+
+def _wrapper_call(file: str, fn: str, call: str, destination: str) -> WrapperCall:
+    return WrapperCall(_SRC + file, fn, call, destination)
+
+
+# Fns whose pinned write reaches one of their path parameters. The walk
+# derives the same set from the output exceptions and the wrapper calls
+# below; each listed fn and each derived one must agree.
+WRAPPERS = (
+    # The config files.
+    _wrapper("store.rs", "save_toml", "path"),
+    _wrapper("config.rs", "ServerConfig::save_to", "path"),
+    _wrapper("preferences.rs", "EditorPrefs::save_to", "path"),
+    _wrapper("config.rs", "ServerConfig::store_terminal_background_opacity_warning_once", "path"),
+    # No walked caller: the desktop and mobile shells call it
+    # (desktop/src-tauri/src/terminal_opacity.rs:49,
+    # mobile/common/src/terminal_opacity.rs:49), so a new walked call fails.
+    _wrapper("config.rs", "ServerConfig::store_terminal_background_opacity", "path"),
+    # The tokens.
+    _wrapper("auth.rs", "write_token_atomic", "token_path"),
+    _wrapper("auth.rs", "replace_token_at", "token_path"),
+    _wrapper("auth.rs", "load_or_create_token_at", "token_path"),
+    _wrapper("auth.rs", "ensure_tokens_dir", "dir"),
+    _wrapper("auth.rs", "load_or_create_token", "paths"),
+    # The publication helper and the files it publishes.
+    _wrapper("atomic_file.rs", "write_inner_with_byte_producer", "path"),
+    _wrapper("atomic_file.rs", "write_inner", "path"),
+    _wrapper("atomic_file.rs", "write", "path"),
+    _wrapper("terminal_blob.rs", "put", "dir"),
+    _wrapper("terminal_blob.rs", "delete", "dir"),
+    _wrapper("devserver/fdstore.rs", "write_manifest", "path"),
+    _wrapper("devserver_gateway.rs", "PersistedGatewayEnrollment::save", "path"),
+    # No walked caller outside tests.
+    _wrapper("devserver_gateway.rs", "write_preshared_key_file", "key_path"),
+    # Socket endpoints, their locks and their directories.
+    _wrapper("control_socket.rs", "bind", "path"),
+    _wrapper("control_socket.rs", "take_stable_lock", "socket_path"),
+    _wrapper("control_socket.rs", "start", "socket_path"),
+    _wrapper("control_socket.rs", "start_stable", "socket_path"),
+    _wrapper("mcp_bridge.rs", "start", "socket_path"),
+    _wrapper("devserver_handoff.rs", "start_listener_with_peer_uid", "socket_path"),
+    _wrapper("devserver_handoff.rs", "start_listener", "socket_path"),
+    _wrapper("handoff.rs", "ensure_owner_dir_at", "dir"),
+    _wrapper("handoff.rs", "claim_endpoint_at", "socket_path"),
+    # No walked caller: the desktop shell starts the desktop listener.
+    _wrapper("handoff.rs", "start_listener", "socket_path"),
+    _wrapper("devserver.rs", "start_registry_reload_watcher", "registry_path"),
+    # Model caches and the terminal upload.
+    _wrapper("routes/index.rs", "create_model_cache", "cache_dir"),
+    _wrapper("routes/transfer.rs", "terminal_upload_stream_sync", "abs_dir"),
+    _wrapper("routes/transfer.rs", "stream_terminal_upload", "abs_dir"),
+)
+
+# Walked calls of the wrappers, each with its destination. A free fn is
+# matched by its resolved path, a method by its name and argument count, so
+# a method of another type with the same name and arity is listed as well.
+# The token loads at lib.rs:816 (`load_or_create_token(workspace.paths())`)
+# and lib.rs:824 (`load_or_create_token_at(path)`), the MCP bridge start at
+# lib.rs:1037 and the session blob deletes at lib.rs:1232 and 1234 sit in
+# `build_tenant_app`, which moves into `path_gate::host` and leaves the walk,
+# so they have no entry.
+WRAPPER_CALLS = (
+    _wrapper_call("config.rs", "ServerConfig::save", ".save_to", "&default_path()"),
+    _wrapper_call("config.rs", "ServerConfig::save_to", "crate::store::save_toml", "path"),
+    _wrapper_call("config.rs", "ServerConfig::store_terminal_background_opacity",
+                  "Self::store_terminal_background_opacity_warning_once", "path"),
+    _wrapper_call("config.rs", "ServerConfig::store_terminal_background_opacity_warning_once", ".save_to", "path"),
+    _wrapper_call("preferences.rs", "EditorPrefs::save", ".save_to", "&default_path()"),
+    _wrapper_call("preferences.rs", "EditorPrefs::save_to", "crate::store::save_toml", "path"),
+    _wrapper_call("auth.rs", "load_or_create_token", "ensure_tokens_dir", "&paths.tokens"),
+    _wrapper_call("auth.rs", "load_or_create_token", "load_or_create_token_at", '&paths.tokens.join("token")'),
+    _wrapper_call("auth.rs", "load_or_create_token_at", "replace_token_at", "token_path"),
+    _wrapper_call("auth.rs", "replace_token_at", "write_token_atomic", "token_path"),
+    # The shared terminal tenant's token, beside the devserver config.
+    _wrapper_call("devserver.rs", "DevserverStore::replace_terminal_token", "crate::auth::replace_token_at",
+                  "&self.terminal_token_path()"),
+    _wrapper_call("atomic_file.rs", "write", "write_inner", "path"),
+    _wrapper_call("atomic_file.rs", "write_inner", "write_inner_with_byte_producer", "path"),
+    _wrapper_call("devserver.rs", "DevserverStore::save", "crate::atomic_file::write", "&self.path"),
+    _wrapper_call("devserver/fdstore.rs", "write_manifest", "crate::atomic_file::write", "path"),
+    _wrapper_call("devserver/fdstore.rs", "ParkerShared::write_entries_locked", "write_manifest",
+                  "&self.manifest_path"),
+    _wrapper_call("devserver_gateway.rs", "write_preshared_key_file", "crate::atomic_file::write", "&psk_path"),
+    _wrapper_call("devserver_gateway.rs", "PersistedGatewayEnrollment::save", "crate::atomic_file::write", "path"),
+    _wrapper_call("wireguard_connector.rs", "EnrolledWireguardConnector::maybe_refresh_discovery", ".save",
+                  "&state_path"),
+    # `DevserverStore::save(&self, cfg)` has the name and arity of
+    # `PersistedGatewayEnrollment::save`.
+    _wrapper_call("devserver.rs", "rotate_persisted_devserver_token_in", ".save", "&cfg"),
+    _wrapper_call("devserver.rs", "DevserverState::persist_config_locked", ".save", "&cfg"),
+    _wrapper_call("terminal_blob.rs", "put", "crate::atomic_file::write", "&path"),
+    _wrapper_call("routes/sessions.rs", "api_put_session", "crate::terminal_blob::put", "&dir"),
+    _wrapper_call("routes/sessions.rs", "api_delete_session", "crate::terminal_blob::delete", "&dir"),
+    _wrapper_call("control_socket.rs", "start", "transport::bind", "&socket_path"),
+    _wrapper_call("control_socket.rs", "start_stable", "take_stable_lock", "&socket_path"),
+    _wrapper_call("control_socket.rs", "start_stable", "transport::bind", "&socket_path"),
+    _wrapper_call("control_socket.rs", "start_stable", "start", "socket_path"),
+    _wrapper_call("mcp_bridge.rs", "start", "transport::bind", "&socket_path"),
+    _wrapper_call("lib.rs", "start_control_socket", "control_socket::start_stable", "path.clone()"),
+    _wrapper_call("lib.rs", "start_control_socket", "control_socket::start", "path.clone()"),
+    _wrapper_call("devserver_handoff.rs", "start_listener", "start_listener_with_peer_uid", "socket_path"),
+    _wrapper_call("devserver_handoff.rs", "start_listener_with_peer_uid", "crate::control_socket::take_stable_lock",
+                  "&socket_path"),
+    _wrapper_call("devserver.rs", "start_discovery_listener", "crate::devserver_handoff::start_listener",
+                  "socket_path.clone()"),
+    _wrapper_call("handoff.rs", "ensure_well_known_socket_path", "ensure_owner_dir_at", "&unix_no_xdg_desktop_dir()"),
+    _wrapper_call("handoff.rs", "claim_endpoint_at", "crate::control_socket::take_stable_lock", "socket_path"),
+    _wrapper_call("handoff.rs", "start_listener", "claim_endpoint_at", "&socket_path"),
+    _wrapper_call("devserver.rs", "run_devserver_body", "start_registry_reload_watcher",
+                  "host.library().config_path()"),
+    _wrapper_call("routes/index.rs", "api_semantic_download", "create_model_cache", "&cache_dir"),
+    _wrapper_call("routes/transfer.rs", "stream_terminal_upload", "terminal_upload_stream_sync", "&abs_dir"),
+    _wrapper_call("routes/transfer.rs", "filesystem_upload_response", "stream_terminal_upload",
+                  "abs_from_terminal_path(&destination.dir)"),
+)
+
+
 def _default_inventory() -> dict[str, str]:
     table: dict[str, str] = {}
     for klass, names in INVENTORY_TABLE:
@@ -3548,12 +4848,13 @@ class PolicyConfig:
     denied_globs: list = field(default_factory=lambda: list(DENIED_GLOBS))
     gate_types: list = field(default_factory=lambda: list(GATE_TYPES))
     collection_types: list = field(default_factory=lambda: list(COLLECTION_TYPES))
-    # Inventory names other types share; they leave the outright denial.
-    collision_names: list = field(default_factory=list)
-    collision_sites: list = field(default_factory=list)
-    output_exceptions: list = field(default_factory=list)
-    wrappers: list = field(default_factory=list)
-    wrapper_calls: list = field(default_factory=list)
+    # Method names other types share; the non-read inventory names among
+    # them leave the outright denial.
+    collision_names: list = field(default_factory=lambda: [name for name, _note in COLLISION_METHODS])
+    collision_sites: list = field(default_factory=lambda: list(COLLISION_SITES))
+    output_exceptions: list = field(default_factory=lambda: list(OUTPUT_EXCEPTIONS))
+    wrappers: list = field(default_factory=lambda: list(WRAPPERS))
+    wrapper_calls: list = field(default_factory=lambda: list(WRAPPER_CALLS))
 
 
 DEFAULT_POLICY = PolicyConfig()
@@ -3668,6 +4969,10 @@ class WalkResult:
     inventory: list
     stats: list
     fed: set
+    # The occurrences the pin tables govern and the wrappers the walk
+    # derived, each with where it was first pinned; full mode only.
+    occurrences: list = field(default_factory=list)
+    wrappers: dict = field(default_factory=dict)
 
     def by_rel(self) -> dict[str, SourceFile]:
         return {source.rel: source for source in self.sources.values()}
@@ -3788,14 +5093,17 @@ def _walk(root: Path, policy: PolicyConfig, mode: str, rustfmt: str, oracle_drop
             )
         )
 
+    occurrences: list = []
+    wrappers: dict = {}
     if mode == MODE_FULL:
         clock = time.perf_counter()
-        name_findings, summary = name_rule_findings(sources.values(), policy)
-        findings.extend(name_findings)
-        stats.append(("names", f"{summary} ({time.perf_counter() - clock:.2f} s)"))
+        names = name_rule_findings(sources.values(), policy)
+        findings.extend(names.findings)
+        occurrences, wrappers = names.occurrences, names.wrappers
+        stats.append(("names", f"{names.summary} ({time.perf_counter() - clock:.2f} s)"))
 
     unique = sorted(set(findings), key=Finding.sort_key)
-    return WalkResult(unique, oracle_errors, sources, inventory, stats, fed)
+    return WalkResult(unique, oracle_errors, sources, inventory, stats, fed, occurrences, wrappers)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
