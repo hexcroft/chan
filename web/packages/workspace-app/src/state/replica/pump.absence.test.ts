@@ -1,4 +1,4 @@
-// A word that a pumped document's file may be gone (a `removed`, a refused attach) never marks it missing by itself: the pump checks. Each cycle of the check asks the files route with a GET of the address, then the document route attach-only; only the refusal of the fresh attach a current 404 entitles, under the same attempt, proves the file gone. Any other answer of the GET goes on with an attach in the attach backoff and never another GET first, and any other answer of the attach is read as a follow reads the old path, with the word of a move the check holds: a resume there ends the check, a redirect hands it to a follow, and a history that is not the document's after a word that it moved takes the stop that keeps the text. Every attach of the check has the attach-only deadline. While the page's own move takes the address away the check asks nothing. Nothing is pushed or flushed meanwhile. A server that keeps a removed session resumes the fresh attach and says `removed` behind the resume instead of refusing it: in that burst, with nothing sent on it, the word proves the file gone as the refusal would, and any other such word starts the next cycle in the attach backoff.
+// A word that a pumped document's file may be gone (a `removed`, a refused attach) never marks it missing by itself: the pump checks. Each cycle of the check asks the files route with a GET of the address, then the document route attach-only; only the refusal of the fresh attach a current 404 entitles, under the same attempt, proves the file gone. Any other answer of the GET goes on with an attach in the attach backoff and never another GET first, and any other answer of the attach is read as a follow reads the old path, with the word of a move the check holds: a resume there ends the check, a redirect hands it to a follow, and a history that is not the document's after a word that it moved takes the stop that keeps the text. Every attach of the check has the attach-only deadline. While the page's own move takes the address away the check asks nothing. Nothing is pushed or flushed meanwhile. A server that keeps a removed session resumes the fresh attach and says `removed` behind the resume instead of refusing it, and nothing on a socket marks where that burst ends: the check holds a resumed socket its 404 entitled, unresolved and sending nothing, and a `removed` there proves the file gone as the refusal would. With none within a second it asks the same attach-only request once over the sync route, carrying the 404's entitlement, and that one delimited body settles it: a `removed` or a refusal in it proves the file gone, a resume without either ends the check. A resume of any other attach ends the check at once, and any other such word starts the next cycle in the attach backoff.
 
 import { describe, expect, it } from "vitest";
 import { ATTACH_RETRY_MIN_MS, createPump, PROBE_TIMEOUT_MS, type PumpSocket } from "./pump";
@@ -12,6 +12,7 @@ import {
   hello,
   L1,
   L2,
+  land,
   live,
   load,
   peerEntry,
@@ -61,6 +62,25 @@ async function probed(t: Rig, found: "present" | "absent" | "unknown" | Error): 
   await settle();
 }
 
+/// Answers the last request the pump posted over the sync route with `frames` (and `status`), or loses it with `frames` an error.
+async function answerExchange(t: Rig, frames: unknown[] | Error, status = 200): Promise<void> {
+  const call = t.net.syncs[t.net.syncs.length - 1];
+  // An assertion, so a pump that posted nothing fails as a test, not as a crash of its helper.
+  if (call === undefined) expect.fail("no exchange was posted");
+  if (frames instanceof Error) call.reject(frames);
+  else reply(call, frames, status);
+  await settle();
+}
+
+/// Whether each request posted over the sync route carried a push or asked a flush.
+function carried(t: Rig) {
+  return t.net.syncs.map((c) => ({ push: c.body.push, flush: c.body.flush }));
+}
+const ATTACH_ONLY_BODY = { push: undefined, flush: undefined };
+
+/// How long the pump waits after a resume of the fresh attach a 404 entitled for a `removed` behind it before it asks over the sync route.
+const ASK_AFTER = 1000;
+
 /// What the pump says of the file.
 function said(t: Rig) {
   const r = t.pump.reading();
@@ -68,6 +88,12 @@ function said(t: Rig) {
 }
 const CHECKING = { missing: false, unchecked: true, checking: true, stop: null };
 const MISSING = { missing: true, unchecked: false, checking: false, stop: null };
+const LIVE = { missing: false, unchecked: false, checking: false, stop: null };
+
+/// The pushes the sockets after the first carried: the first one's live push precedes every word here.
+function pushedAfter(t: Rig): number {
+  return t.net.sockets.slice(1).reduce((n, s) => n + s.pushes().length, 0);
+}
 
 /// A started pump with "b" typed and queued whose socket heard `removed` after its answer.
 function removedWhileTyping(): Rig {
@@ -418,13 +444,65 @@ describe("an absence check after a word that the document moved", () => {
     });
   }
 
-  it("resumes at the address on a gap for its epoch there after the 404, ending the check", async () => {
+  it("resumes at the address on a gap for its epoch there after the 404, ending the check once the attach-only request it asks over the sync route a second later resumes with no removed", async () => {
     const t = refusedLookup();
     await probed(t, "absent");
-    t.net.socket.deliver(hello(), snapshot("a", 1, "gap", 0));
+    const fresh = t.net.socket;
+    fresh.deliver(hello(), snapshot("a", 1, "gap", 0));
+    const held = said(t);
+    t.clock.advance(ASK_AFTER);
+    await answerExchange(t, [hello(), resume(1), ...diskState()]);
 
-    expect({ said: said(t), following: t.pump.following(), text: replicaDoc(t.host.r).toString() })
-      .toEqual({ said: { missing: false, unchecked: false, checking: false, stop: null }, following: null, text: "ab" });
+    expect({ held, said: said(t), following: t.pump.following(), text: replicaDoc(t.host.r).toString(), pushed: fresh.pushes().length, carried: carried(t) })
+      .toEqual({ held: CHECKING, said: LIVE, following: null, text: "ab", pushed: 0, carried: [ATTACH_ONLY_BODY] });
+  });
+
+  it("holds the word of the move only until the check ends: once the request it asks a second after the resume of its fresh attach answers with no removed, a removed an hour later on the socket dialed then, the queued edit landed there, marks the file missing", async () => {
+    const t = refusedLookup();
+    await probed(t, "absent");
+    t.net.socket.deliver(hello(), resume(1), ...diskState());
+    t.clock.advance(ASK_AFTER);
+    await answerExchange(t, [hello(), resume(1), ...diskState()]);
+    const next = t.net.socket;
+    // An assertion, so a pump that dialed nothing after that answer fails as a test, not as a crash of a helper.
+    if (next.closed) expect.fail("no socket was dialed after the answer");
+    next.deliver(hello(), resume(1), ...diskState());
+    land(next);
+    t.clock.advance(3_600_000);
+    next.deliver({ type: "removed" });
+    await probed(t, "absent");
+    refuse(t);
+    const r = t.pump.reading();
+
+    expect({ stop: r.stop, unverified: r.unverified, missing: r.missing, text: text(t), probes: t.host.probes.length })
+      .toEqual({ stop: null, unverified: false, missing: true, text: "ab", probes: 2 });
+  });
+
+  it("holds the word of the move only through the burst of a resume that ended the check at once: a removed a minute later on that socket, after the queued edit landed there, is checked again in the attach backoff and marks the file missing", async () => {
+    const t = refusedLookup();
+    await probed(t, "present");
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+    const s = t.net.socket;
+    s.deliver(hello(), resume(1), ...diskState());
+    const ended = { said: said(t), pushed: s.pushes().length };
+    land(s);
+    t.clock.advance(60_000);
+    s.deliver({ type: "removed" });
+    const told = { said: said(t), probes: t.host.probes.length };
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+    await probed(t, "absent");
+    refuse(t);
+    const r = t.pump.reading();
+
+    expect({ ended, told, stop: r.stop, unverified: r.unverified, missing: r.missing, text: text(t), probes: t.host.probes.length }).toEqual({
+      ended: { said: LIVE, pushed: 1 },
+      told: { said: CHECKING, probes: 1 },
+      stop: null,
+      unverified: false,
+      missing: true,
+      text: "ab",
+      probes: 2,
+    });
   });
 
   it("keeps the word through every cycle: a proof after a GET that found the file there ends in the stop that keeps the text, not missing", async () => {
@@ -531,8 +609,8 @@ describe("a check whose fresh attach after the 404 is resumed and then told remo
   const RESUMED_REMOVED: unknown[] = [hello(), resume(1), ...diskState(), { type: "removed" }];
   /// What a server with the fresh refusal answers it.
   const REFUSED: unknown[] = [hello(), errorFrame("attach-failed")];
-  /// How long the pump waits after such a resume for the rest of what the server wrote with it.
-  const BURST = 1000;
+  /// What a server answers an attach at the replica's position for a file that is there: a resume with nothing new, then the disk state.
+  const RESUMED: unknown[] = [hello(), resume(1), ...diskState()];
 
   /// A pump with "b" typed, on a socket or the sync route alone, whose check's GET answered 404 and whose fresh attach is out. The check began on a `removed`, or with `moved`, on a lookup the server refused after a word that the document moved.
   async function freshAttachOut(sync: boolean, movedFirst: boolean): Promise<Rig> {
@@ -692,44 +770,201 @@ describe("a check whose fresh attach after the 404 is resumed and then told remo
     });
   });
 
-  it("sends the queued edit once the resume's burst is read with no removed, and not before; a removed after that push proves nothing and is asked about in the attach backoff", async () => {
+  it("holds the queued edit through a resume with no removed behind it, asks the same attach-only request once over the sync route a second later, and ends the check when that answer has no removed: the socket dialed at once then sends the edit, once", async () => {
     const t = removedWhileTyping();
     await probed(t, "absent");
     const fresh = t.net.socket;
-    fresh.deliver(hello(), resume(1), ...diskState());
-    const answered = { said: said(t), pushed: fresh.pushes().length };
-    t.clock.advance(BURST - 1);
-    const before = fresh.pushes().length;
+    fresh.deliver(...RESUMED);
+    t.clock.advance(ASK_AFTER - 1);
+    const before = { said: said(t), syncs: t.net.syncs.length, pushed: fresh.pushes().length };
     t.clock.advance(1);
-    const pushed = fresh.pushes().map((p) => p.updates.map((u) => u.seq));
-    fresh.deliver({ type: "removed" });
-    const told = { said: said(t), probes: t.host.probes.length };
+    const asked = { said: said(t), syncs: t.net.syncs.length, closed: fresh.closed };
+    await answerExchange(t, RESUMED);
+    const ended = { said: said(t), sockets: t.net.sockets.length };
+    const next = t.net.socket;
+    next.deliver(...RESUMED);
 
-    expect({ answered, before, pushed, told }).toEqual({
-      answered: { said: { missing: false, unchecked: false, checking: false, stop: null }, pushed: 0 },
-      before: 0,
-      pushed: [[1]],
-      told: { said: CHECKING, probes: 1 },
+    expect({ before, asked, ended, pushed: [fresh.pushes().length, next.pushes().map((p) => p.updates.map((u) => u.seq))], carried: carried(t), probes: t.host.probes.length }).toEqual({
+      before: { said: CHECKING, syncs: 0, pushed: 0 },
+      asked: { said: CHECKING, syncs: 1, closed: true },
+      ended: { said: LIVE, sockets: 3 },
+      pushed: [0, [[1]]],
+      carried: [ATTACH_ONLY_BODY],
+      probes: 1,
     });
   });
 
-  it("holds a Save asked during the resume's burst, sending nothing, until the removed behind it answers it missing", async () => {
+  for (const movedFirst of [false, true]) {
+    const how = movedFirst ? "after a word that the document moved" : "after a removed";
+    it(`proves the file gone with the outcome the refusal has on the removed in the body of the request it asks a second after the resume, a removed on the socket after that counting for nothing, with nothing sent on either (${how})`, async () => {
+      const t = await freshAttachOut(false, movedFirst);
+      const refused = await freshAttachOut(false, movedFirst);
+      const fresh = t.net.socket;
+      fresh.deliver(...RESUMED);
+      const held = said(t);
+      t.clock.advance(1250);
+      fresh.deliver({ type: "removed" });
+      const late = { said: said(t), syncs: t.net.syncs.length };
+      await answerExchange(t, RESUMED_REMOVED);
+      await answerFresh(refused, false, REFUSED);
+      t.clock.advance(60_000);
+      await settle();
+      const r = t.pump.reading();
+
+      expect({
+        held,
+        late,
+        outcome: { stop: r.stop, unverified: r.unverified, missing: r.missing },
+        reading: r,
+        text: text(t),
+        stores: t.host.stores,
+        probes: t.host.probes.length,
+        sockets: t.net.sockets.length - refused.net.sockets.length,
+        pushed: pushedAfter(t),
+        carried: carried(t),
+      }).toEqual({
+        held: CHECKING,
+        late: { said: CHECKING, syncs: 1 },
+        outcome: movedFirst ? { stop: "moved", unverified: true, missing: false } : { stop: null, unverified: false, missing: true },
+        reading: refused.pump.reading(),
+        text: text(refused),
+        stores: refused.host.stores,
+        probes: 1,
+        sockets: 0,
+        pushed: 0,
+        carried: [ATTACH_ONLY_BODY],
+      });
+    });
+  }
+
+  it("proves the file gone after one GET and one request over the sync route when every removed behind a resume comes later than a second", async () => {
+    const t = removedWhileTyping();
+    let answered = 0;
+    for (let cycle = 0; cycle < 3 && !t.pump.reading().missing; cycle += 1) {
+      // The next cycle's GET goes after the attach backoff.
+      for (let i = 0; i < 64 && t.host.probes.length <= cycle; i += 1) t.clock.advance(500);
+      await probed(t, "absent");
+      if (t.net.syncs.length === answered) {
+        const s = t.net.socket;
+        s.deliver(...RESUMED);
+        t.clock.advance(1250);
+        s.deliver({ type: "removed" });
+      }
+      // The session is kept removed: every request over the sync route hears `removed` behind its resume.
+      for (const call of t.net.syncs.slice(answered)) reply(call, RESUMED_REMOVED);
+      answered = t.net.syncs.length;
+      await settle();
+    }
+
+    expect({ said: said(t), probes: t.host.probes.length, syncs: t.net.syncs.length, sockets: t.net.sockets.length, pushed: pushedAfter(t), carried: carried(t) })
+      .toEqual({ said: MISSING, probes: 1, syncs: 1, sockets: 2, pushed: 0, carried: [ATTACH_ONLY_BODY] });
+  });
+
+  for (const [how, fail, status] of [["is lost on the network", new Error("network down"), 200], ["answers 503", [], 503]] as const) {
+    it(`keeps the check when the request it asks a second after the resume ${how}: the next attach-only socket goes in the attach backoff, with no GET first`, async () => {
+      const t = removedWhileTyping();
+      await probed(t, "absent");
+      t.net.socket.deliver(...RESUMED);
+      t.clock.advance(ASK_AFTER);
+      await answerExchange(t, fail instanceof Error ? fail : [...fail], status);
+      const failed = { said: said(t), sockets: t.net.sockets.length };
+      t.clock.advance(ATTACH_RETRY_MIN_MS - 1);
+      const before = t.net.sockets.length;
+      t.clock.advance(1);
+
+      expect({ failed, before, sockets: t.net.sockets.length, probes: t.host.probes.length, pushed: pushedAfter(t), said: said(t) }).toEqual({
+        failed: { said: CHECKING, sockets: 2 },
+        before: 2,
+        sockets: 3,
+        probes: 1,
+        pushed: 0,
+        said: CHECKING,
+      });
+    });
+  }
+
+  it("takes the check up again in the attach backoff when the answer of the request it asks brings the replica a new version before its removed, and proves the file gone in the next cycle over the sync route, sending nothing", async () => {
+    const t = removedWhileTyping();
+    await probed(t, "absent");
+    t.net.socket.deliver(...RESUMED);
+    t.clock.advance(ASK_AFTER);
+    await answerExchange(t, [hello(), resume(1, L1, [peerEntry(1, { from: 0, insert: "x" })]), ...diskState(), { type: "removed" }]);
+    const told = { said: said(t), probes: t.host.probes.length };
+    t.clock.advance(ATTACH_RETRY_MIN_MS - 1);
+    const beforeGet = t.host.probes.length;
+    t.clock.advance(1);
+    await probed(t, "absent");
+    await answerExchange(t, [hello(), resume(2), ...diskState(), { type: "removed" }]);
+
+    expect({ told, beforeGet, said: said(t), probes: t.host.probes.length, syncs: t.net.syncs.length, text: text(t), pushed: pushedAfter(t), carried: carried(t) }).toEqual({
+      told: { said: CHECKING, probes: 1 },
+      beforeGet: 1,
+      said: MISSING,
+      probes: 2,
+      syncs: 2,
+      text: "xab",
+      pushed: 0,
+      carried: [ATTACH_ONLY_BODY, ATTACH_ONLY_BODY],
+    });
+  });
+
+  it("closes the socket it holds when the request cannot go a second after the resume, the page not holding the name, and dials attach-only again in the attach backoff once it does", async () => {
     const t = removedWhileTyping();
     await probed(t, "absent");
     const fresh = t.net.socket;
-    fresh.deliver(hello(), resume(1), ...diskState());
+    fresh.deliver(...RESUMED);
+    t.host.ownsIds = new Set();
+    t.clock.advance(ASK_AFTER);
+    const at = { said: said(t), closed: fresh.closed, syncs: t.net.syncs.length };
+    t.host.ownsIds = null;
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+    t.pump.kick();
+
+    expect({ at, sockets: t.net.sockets.length, probes: t.host.probes.length, pushed: pushedAfter(t), said: said(t) })
+      .toEqual({ at: { said: CHECKING, closed: true, syncs: 0 }, sockets: 3, probes: 1, pushed: 0, said: CHECKING });
+  });
+
+  it("voids the 404 on a wake while it holds the resume: the attach dialed then is not entitled, its resume ends the check, and a removed behind it is asked about in the attach backoff", async () => {
+    const t = removedWhileTyping();
+    await probed(t, "absent");
+    t.net.socket.deliver(...RESUMED);
+    t.pump.wake({ gapMs: 4000, suspended: false });
+    const woke = t.net.socket;
+    woke.deliver(...RESUMED_REMOVED);
+    const told = { said: said(t), probes: t.host.probes.length, syncs: t.net.syncs.length };
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+
+    expect({ told, probes: t.host.probes.length, sockets: t.net.sockets.length, pushed: t.net.sockets.map((s) => s.pushes().length) })
+      .toEqual({ told: { said: CHECKING, probes: 1, syncs: 0 }, probes: 2, sockets: 3, pushed: [1, 0, 1] });
+  });
+
+  it("proves the file gone on the refusal of its fresh attach at once, asking nothing over the sync route then or later (control)", async () => {
+    const t = removedWhileTyping();
+    await probed(t, "absent");
+    t.net.socket.deliver(...REFUSED);
+    t.clock.advance(60_000);
+    await settle();
+
+    expect({ said: said(t), syncs: t.net.syncs.length, sockets: t.net.sockets.length, pushed: pushedAfter(t) }).toEqual({ said: MISSING, syncs: 0, sockets: 2, pushed: 0 });
+  });
+
+  it("answers a Save asked while it holds the resume moving, sending nothing, and the removed behind the resume then marks the file missing", async () => {
+    const t = removedWhileTyping();
+    await probed(t, "absent");
+    const fresh = t.net.socket;
+    fresh.deliver(...RESUMED);
     let result: string | null = null;
     void t.pump.save().then((answered) => {
       result = answered;
     });
     await settle();
-    const during = { syncs: t.net.syncs.length, pushed: fresh.pushes().length };
+    const during = { result, syncs: t.net.syncs.length, pushed: fresh.pushes().length };
     fresh.deliver({ type: "removed" });
     await settle();
 
     expect({ during, result, said: said(t), syncs: t.net.syncs.length, pushed: fresh.pushes().length }).toEqual({
-      during: { syncs: 0, pushed: 0 },
-      result: "missing",
+      during: { result: "moving", syncs: 0, pushed: 0 },
+      result: "moving",
       said: MISSING,
       syncs: 0,
       pushed: 0,

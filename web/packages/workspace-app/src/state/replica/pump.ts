@@ -72,8 +72,8 @@ export const SYNC_TIMEOUT_MS = 8000;
 export const PROBE_TIMEOUT_MS = 8000;
 /// A socket of a follow or of an absence check that has not answered its attach by then is given up and dialed again in backoff: a clean load owes the server nothing, so no silence clock runs for it, and an unresolved check holds Save here back.
 const ATTACH_ONLY_DEADLINE_MS = 8000;
-/// How long a check's resumed attach waits for a `removed` behind its answer: the server writes the answer's whole burst under one lock, and on a socket nothing but `removed` ends it.
-const BURST_MS = 1000;
+/// How long after a resume of the check's fresh attach a 404 entitled the pump waits for a `removed` behind that answer before it asks over the sync route, whose answer is delimited: the server writes the answer's whole burst under one lock, but on a socket nothing marks its end. The span decides only when to ask: the check holds that socket, with nothing sent on it, until an answer settles it. A resume that ended its check at once takes the same span as the end of its burst.
+const ASK_AFTER_RESUME_MS = 1000;
 /// A socket batch fills to the target; one update alone may pass it, but stays strictly below 16 MiB.
 export const WS_TARGET = 8 * 1024 * 1024;
 export const WS_CEILING = 16 * 1024 * 1024 - 1;
@@ -341,11 +341,11 @@ interface Conn {
   check?: Check;
   /// The attempt is the check's fresh request after a current 404: its refusal proves the file gone.
   proves?: boolean;
-  /// The check the attempt dialed for, once the engine took its answer at the address and the check ended.
+  /// The check the attempt dialed for, once the engine took its answer at the address: the check ended there, or holds the socket a current 404 entitled until an answer settles it (`#resumed`).
   resumed?: Resumed;
 }
 
-/// A check whose attach the server resumed. `burst` holds while the frames the server wrote with that answer are still being read: a server that keeps a removed session ends them with `removed` where a later one refuses the attach.
+/// A check whose attach the server resumed. `burst` holds while the frames the server wrote with that answer may still be unread: a server that keeps a removed session ends them with `removed` where a later one refuses the attach. On the socket a check holds it lasts as long as that socket.
 interface Resumed {
   readonly check: Check;
   burst: boolean;
@@ -412,7 +412,7 @@ interface Check {
   stage: "deferred" | "get" | "attach";
   /// The transport its last attempt went over: the fresh request after a 404 goes the same way, so its proof needs no switch of transport.
   via: Via;
-  /// The attempt generation under which a current 404 was heard, until the fresh request it entitles goes out.
+  /// The attempt generation under which a current 404 was heard, until the fresh request it entitles goes out; set again when the check asks that request over the sync route after its socket's resume (`#askAfterResume`).
   entitled: number | null;
   /// What that 404 was bound to.
   proof: CheckBound | null;
@@ -844,8 +844,8 @@ class Pump implements ReplicaPump {
       this.#numberHeld();
       this.#proveRetirements();
     }
-    // Nothing goes, a push or a Save, while the fresh attach a 404 entitled may still hear `removed` behind its resume: that word proves the file gone only with nothing sent before it.
-    if (this.#ws?.conn.proves === true && this.#ws.conn.resumed?.burst === true) return;
+    // A live socket under a check is the fresh attach a 404 entitled, whose resume the check holds: nothing goes on it, a push or a Save, until an answer settles the check, since a `removed` behind that resume proves the file gone only with nothing sent before it.
+    if (this.#check !== null && this.#ws?.conn.phase === "live") return;
     // A Save on a stopped or frozen pump still answers, at dispatch.
     if (this.#saveWaiting !== null && this.#http === null) {
       this.#dispatchSave();
@@ -1413,14 +1413,17 @@ class Pump implements ReplicaPump {
       case "unverified":
         this.#stopUnverified();
         return true;
-      case "engine":
+      case "engine": {
         // Judged over the replica the attach would leave, before anything of it goes in.
         if (answer.kind === "state" && !this.#keepsColdText(conn, f, answer.evaluation)) return false;
-        this.#endFollow(conn);
-        if (check !== null) this.#resumed(conn, check);
+        // A resume of the socket a current 404 entitled may still have `removed` behind it, and nothing on a socket marks the end of that burst: the check holds that socket until an answer settles it (`#resumed`).
+        const holds = check !== null && conn.via === "ws" && conn.proves === true;
+        this.#endFollow(conn, holds);
+        if (check !== null) this.#resumed(conn, check, holds);
         this.#host.apply(attach!);
         this.#host.apply(noted!);
         return this.#answer(conn, f, true);
+      }
       case "stop":
         if (verdict.step === null) {
           this.#stopAs("version-overflow");
@@ -1462,9 +1465,10 @@ class Pump implements ReplicaPump {
     return handled;
   }
 
-  #endFollow(conn: Conn): void {
+  /// The attempt's answer ended its follow, and its check unless `keepCheck`.
+  #endFollow(conn: Conn, keepCheck = false): void {
     this.#follow = null;
-    if (conn.check !== undefined && this.#check === conn.check) this.#check = null;
+    if (!keepCheck && conn.check !== undefined && this.#check === conn.check) this.#check = null;
     conn.follow = undefined;
     conn.check = undefined;
     this.#disarm("deadline");
@@ -1544,12 +1548,14 @@ class Pump implements ReplicaPump {
   #answered(conn: Conn, f: Record<string, unknown>): void {
     conn.phase = "live";
     this.#resyncs = 0;
-    // An attach that stands takes the backoff back to its floor; a check's resumed attach stands only once its burst is read without `removed` (`#burstRead`).
+    // An attach that stands takes the backoff back to its floor. A check's resumed attach is not known to stand while a `removed` may still follow it: the cycle such a word starts goes in the backoff the attach found (`#burstRead`).
     if (conn.resumed === undefined) this.#attachDelay = ATTACH_RETRY_MIN_MS;
     this.#serverTooLarge = false;
-    // The server took the attach, so the file a refusal or a cold load left unchecked is there.
-    this.#unchecked = false;
-    this.#cold = false;
+    // The server took the attach, so the file a refusal or a cold load left unchecked is there; a resume on the socket a check holds settles nothing until an answer settles the check.
+    if (this.#check === null) {
+      this.#unchecked = false;
+      this.#cold = false;
+    }
     if (conn.via === "ws") {
       this.#silentRedials = 0;
       this.#wsDelay = WS_RETRY_MIN_MS;
@@ -1770,29 +1776,40 @@ class Pump implements ReplicaPump {
     else this.#checkCycle();
   }
 
-  /// The engine took a check's answer at the address and the check ended. A server that keeps a removed session resumes the check's attach and writes `removed` behind the answer, where a later one refuses the attach before registering it: until that burst is read, its `removed` still speaks for the check (`#removedAfterResume`), and the fresh attach a 404 entitled sends nothing.
-  #resumed(conn: Conn, check: Check): void {
+  /// The engine took a check's answer at the address. A server that keeps a removed session resumes the check's attach and writes `removed` behind the answer, where a later one refuses the attach before registering it, and on a socket nothing marks where that burst ends. On the socket a current 404 entitled (`holds`) the check stands and nothing is sent: a `removed` there speaks for it (`#removedAfterResume`), and with none by `ASK_AFTER_RESUME_MS` the check asks over the sync route (`#askAfterResume`). Any other resume ended the check; a `removed` in that span still carries the word of a move the check held.
+  #resumed(conn: Conn, check: Check, holds: boolean): void {
     conn.resumed = { check, burst: true };
-    this.#arm("deadline", BURST_MS, conn.gen, () => this.#burstRead(conn));
+    if (holds) this.#arm("deadline", ASK_AFTER_RESUME_MS, conn.gen, () => this.#askAfterResume(check));
+    else this.#arm("deadline", ASK_AFTER_RESUME_MS, conn.gen, () => this.#burstRead(conn));
   }
 
-  /// The burst of a resumed check's answer ended with no `removed`: the attach stands, so the backoff goes back to its floor, and the drive sends what waited.
+  /// No `removed` came on the socket the check holds. The same attach-only request goes once more over the sync route, whose answer is one delimited body: a `removed` or a refusal in it proves the file gone, and a resume read whole without either ends the check at the address, the socket dialed again at once when the exchange ends. Asking closes the held socket. A request that cannot go now (a name not held, nothing to be sent) ends that socket too, and the check dials attach-only in the backoff.
+  #askAfterResume(check: Check): void {
+    // The request carries the 404's entitlement: it is the same check's fresh request at the same address, asked again where its answer has an end, so it answers what the held socket could not delimit. It carries it only while nothing has changed since the 404: this timer runs only under the attempt the 404 entitled (no freeze, wake, move of the page's own, error or redial since), the bound the 404 was heard under (address, renames, base or question, captures) holds now with no such move out, and the answer proves only under that bound again (`#removedAfterResume`, `#checkRefused`). Any other change of transport voids the 404.
+    if (check.proof !== null && sameBound(check.proof, this.#checkBound()) && !this.#host.leaving()) check.entitled = this.#generation;
+    if (this.#exchange("fallback", null)) this.#wsDue = true;
+    else this.#redial("backoff");
+  }
+
+  /// The span after a resume that ended its check passed with no `removed`: the attach stood, so the backoff goes back to its floor, and a later `removed` there is a word of its own.
   #burstRead(conn: Conn): void {
     if (conn.resumed !== undefined) conn.resumed.burst = false;
     this.#attachDelay = ATTACH_RETRY_MIN_MS;
   }
 
-  /// A `removed` on an attempt whose answer ended a check. In that answer's burst, on the fresh request a current 404 entitled, under the same bound (no move of the page's own captured the load since the 404) and with no such move out, it is the refusal a later server sends there: the file is proved gone with that refusal's outcome. Nothing can come between: that attach sends nothing in its burst, and a live update moves the bound. Any other such word takes the check up again holding the word of a move it held, its GET after the attach backoff, which that answer did not reset: a session that keeps saying `removed` is asked in backoff, never at once.
+  /// A `removed` on an attempt whose answer the engine took for a check. On the fresh request a current 404 entitled (the socket the check holds, or the sync request that carries its entitlement), under the same bound (no move of the page's own captured the load since the 404) and with no such move out, it is the refusal a later server sends there: the file is proved gone with that refusal's outcome. Nothing can come between: such an attach sends nothing, and a live update moves the bound. Any other such word takes the check up again, its GET after the attach backoff, which that answer did not reset: a session that keeps saying `removed` is asked in backoff, never at once. The next cycle holds the word of a move the check held only while the answer's burst may still be read; after it the attach stood, and the word is a new one.
   #removedAfterResume(conn: Conn, resumed: Resumed): void {
     const check = resumed.check;
-    if (resumed.burst && conn.proves === true && check.proof !== null && sameBound(check.proof, this.#checkBound()) && !this.#host.leaving()) {
+    if (conn.proves === true && check.proof !== null && sameBound(check.proof, this.#checkBound()) && !this.#host.leaving()) {
       // Unresolved again until the proof settles it, as when a refusal comes.
       this.#unchecked = true;
       this.#invalidate();
       this.#provenGone(check);
       return;
     }
-    this.#beginCheck(check.follow.evidence, conn.via, true);
+    // A check still holding this socket ends with this cycle, so the next one begins afresh.
+    if (this.#check === check) this.#check = null;
+    this.#beginCheck(resumed.burst ? check.follow.evidence : "none", conn.via, true);
     // The server says the file is gone, so T may be its only copy: it is stored now, as a stop stores it, while the check finds out.
     this.#host.storeNow();
   }

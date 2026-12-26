@@ -519,7 +519,7 @@ describe("a move of this page's own sent while the pump's check is under way", (
     });
   });
 
-  test("in the burst behind a resume of the fresh attach, ending in it with nothing moved: a removed after it proves nothing, and the check asks again in the attach backoff", async () => {
+  test("while the check holds a resume of the fresh attach, ending with nothing moved: the check asks the address again at the move's end, and a removed on that socket after it proves nothing", async () => {
     await pumped();
     scheduleMissingFileCheck(TAB, A);
     await settle();
@@ -527,18 +527,24 @@ describe("a move of this page's own sent while the pump's check is under way", (
     const fresh = lastDocSocket();
     fresh.deliver(hello(), resume(1, L1));
     await settle();
+    const held = said();
     const move = sendMove([A]);
     endMove(move, A, { kind: "unmoved" });
     await settle();
+    const ended = { gets: gets.map((g) => g.path), closed: fresh.closed, said: said() };
     fresh.deliver({ type: "removed" });
     await settle();
-    const told = { said: said(), gets: gets.length };
-    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
-    const asked = gets.map((g) => g.path);
+    const late = { said: said(), gets: gets.length };
     await answerGet("absent");
-    await refuseFresh();
+    const freshAt = await refuseFresh();
 
-    expect({ told, asked, said: said() }).toEqual({ told: { said: CHECKING, gets: 1 }, asked: [A, A], said: MISSING });
+    expect({ held, ended, late, freshAt, said: said() }).toEqual({
+      held: CHECKING,
+      ended: { gets: [A, A], closed: true, said: CHECKING },
+      late: { said: CHECKING, gets: 2 },
+      freshAt: A,
+      said: MISSING,
+    });
   });
 });
 

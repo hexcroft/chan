@@ -23,7 +23,7 @@ import {
   type Page,
   type StorageWatch,
 } from "../__tests__/recoveryHarness";
-import { hello, L1, peer, resume, snapshot } from "../__tests__/replicaPump";
+import { diskState, hello, L1, peer, resume, snapshot } from "../__tests__/replicaPump";
 import type { FileResponse } from "../api/types";
 import { copyKey } from "./recoveryCodec";
 import type { CopyOffer } from "./recoveryOffers.svelte";
@@ -749,6 +749,40 @@ describe("a copy another window held at the load, granted once the tab's pump fo
     expect({ returned, after: after(b, pump, renames, x) }).toEqual({
       returned: { path: PATH, renames: 2, following: null },
       after: { pump: true, path: PATH, renames: 2, text: DISK, offered: expected, kept: true },
+    });
+  });
+});
+
+describe("a copy another window held at the load, granted while the tab's pump checks whether its file is gone", () => {
+  test("keeps the pump and its text through the resume of the attach the check's 404 entitled, and the removed behind that resume marks the tab missing with the copy offered", async () => {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    const x = planted(plantQueued("x"));
+    holdName(manager, "w", name("x"));
+    const b = await pumped();
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    await load(b);
+    const sync = b.sync!;
+    sync.lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle(b);
+    vi.spyOn(b.client.api, "probeFile").mockResolvedValue("absent");
+    sync.lastDocSocket().deliver({ type: "removed" });
+    await settle(b);
+    const fresh = sync.lastDocSocket();
+    fresh.deliver(hello(), resume(1, L1), ...diskState());
+    await settle(b);
+    const pump = b.tabDocs.pumpFor("t1");
+    const resumed = { checking: pump?.reading().checking, sockets: sync.docSockets.length };
+    manager.kill("w");
+    await settle(b);
+    const granted = { pump: b.tabDocs.pumpFor("t1") === pump, text: b.tabDocs.hubFor("t1")?.text(), offered: offered(b) };
+    fresh.deliver({ type: "removed" });
+    await settle(b);
+
+    expect({ resumed, granted, after: { pump: b.tabDocs.pumpFor("t1") === pump, missing: pump?.reading().missing, text: b.tabDocs.hubFor("t1")?.text(), offered: offered(b), kept: localStorage.getItem(x.key) === x.raw, pushed: fresh.pushes().length } }).toEqual({
+      resumed: { checking: true, sockets: 2 },
+      granted: { pump: true, text: DISK, offered: [`X${DISK}`] },
+      after: { pump: true, missing: true, text: DISK, offered: [`X${DISK}`], kept: true, pushed: 0 },
     });
   });
 });
