@@ -31,8 +31,14 @@ The walk reads every Rust file of the server crate without compiling it:
   is a profile, not a configuration: each configuration is evaluated under
   both profiles and reachability is the union (no `cfg` in the tree reads
   it today). An unknown key anywhere in a file, statements and `cfg!`
-  included, is a finding; a module whose `cfg` cannot be evaluated is taken
-  as reached, so its file is still read.
+  included, is a finding, in every spelling rustc accepts and whether or
+  not a traversal reaches the item: a raw `r#cfg`, `r#cfg_attr` or key, an
+  attribute inside `unsafe(..)`, each attribute a `cfg_attr` yields at any
+  depth, `cfg!` behind any path with `(..)`, `[..]` or `{..}`, and in
+  walked files a `cfg!` renamed by an import. A path to either attribute
+  (`core::cfg`) is not the built-in one and is a finding; a module whose
+  `cfg` cannot be evaluated is taken as reached, so its file is still
+  read.
 - Reachability follows `mod` declarations from the crate root in two
   traversals, production and test (the same configurations with `test`
   true), honouring `cfg`, `cfg_attr` (which may produce `cfg` and `path`)
@@ -44,8 +50,12 @@ The walk reads every Rust file of the server crate without compiling it:
   to that module's directory (the file's directory, the file's own module
   name when it is not a `mod.rs`, then each inline module's name), while a
   `#[path]` on an inline module names that module's directory. Both
-  candidates existing, or neither, is a finding, as is a module declared
-  inside a body or a macro and an `include!`.
+  candidates existing, or neither, is a finding, as is source the walk
+  cannot follow inside a body, a macro invocation, a `macro_rules!` body or
+  any item that is not a module: `mod name;`, a `#[path]` (also one a
+  `cfg_attr` yields), a `mod` keyword that opens no inline module (a macro
+  can splice it into `mod name;`) and `include!`, raw or behind any path;
+  in walked files an `include!` renamed by an import is one too.
 - Each file gets a class: probe-only when the one recognized probe-only
   declaration names it (`mod gate_probe;` in `routes/mod.rs` under exactly
   `#[cfg(any(chan_gate_probe = ".."))]` over the seven probe values);
@@ -160,10 +170,16 @@ The walk reads every Rust file of the server crate without compiling it:
   output) lists its occurrence; the destination is a call's first argument,
   a method's receiver, or for `OpenOptions`, `File::options` and
   `DirBuilder` the argument of the chain's `.open(..)` or `.create(..)`,
-  also through a `let` that stores the builder (several such calls are
-  joined with `;`). An occurrence that is not a call (an import) has the
-  empty destination. The same call on another destination keeps its
-  finding.
+  also through a `let` that stores the builder and through each local
+  bound to exactly that name, `&name` or `&mut name`, transitively
+  (several such calls are joined with `;`). A stored builder used any
+  other way than such a rebinding, a chain reaching the terminal call or
+  an option chain that is a statement of its own (passed as an argument,
+  returned, captured into a struct, bound to an option chain's result, or
+  used inside a closure, which may take its destination as a parameter) is
+  a finding where it escapes (`builder-escape`). An
+  occurrence that is not a call (an import) has the empty destination.
+  The same call on another destination keeps its finding.
 - Path-taking wrappers: a pinned write (a matched exception or a matched
   wrapper call) whose destination names a path parameter of its fn, other
   than `self` (declared `&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`,
@@ -1711,10 +1727,37 @@ def walk_items(items: Iterable[Item]) -> Iterator[Item]:
             yield from walk_items(item.items)
 
 
+INCLUDE_MESSAGE = "`include!` pulls in source the module walk cannot see"
+# std's and core's macros the structural pass checks by their own name in
+# every file: `include!` loads hidden source, `cfg!` holds a predicate. A
+# path spelled otherwise that resolves to one is the name rules' to check.
+_CHECKED_MACROS = frozenset({"include", "cfg"})
+
+
+def _yields_path(attr: Attribute) -> bool:
+    """Whether `attr` is `path`, or a `cfg_attr` that can yield one at any
+    depth under any predicate."""
+    if attr.path == "path":
+        return True
+    if attr.path != "cfg_attr":
+        return False
+    expansion = _cfg_attr_of(attr)
+    return expansion is not None and any(_yields_path(produced) for produced in expansion[1])
+
+
 def _hidden_module_findings(items: list[Item], rel: str) -> list[Finding]:
-    """`mod name;` inside a body or a macro, and `include!`, load source the
-    module walk cannot see."""
+    """Source the module walk cannot see, inside a body, a macro invocation,
+    a `macro_rules!` definition or any other item that is not a module:
+    `mod name;`, a `#[path]` attribute (also yielded by a `cfg_attr`), a
+    `mod` keyword that does not open an inline module (a macro can splice
+    it into `mod name;`, so a `#[path]` passed in as a fragment still
+    loads a file) and `include!`. The module walk follows `#[path]` only on
+    the `mod` items it reads; an `include!` renamed by an import is the
+    name rules' to find, since only they resolve paths."""
     found: list[Finding] = []
+
+    def report(token: Token, message: str) -> None:
+        found.append(Finding("hidden-module", rel, token.line, token.col, message))
 
     def scan(trees: list) -> None:
         for position, tree in enumerate(trees):
@@ -1725,34 +1768,34 @@ def _hidden_module_findings(items: list[Item], rel: str) -> list[Finding]:
                 rest = trees[position + 1 : position + 4]
                 if rest and _is_punct(rest[0], "$") and len(rest) > 1:
                     rest = rest[1:]
-                if (
-                    len(rest) >= 2
-                    and isinstance(rest[0], Token)
-                    and rest[0].kind in (IDENT, RAW_IDENT)
-                    and _is_punct(rest[1], ";")
-                ):
-                    found.append(
-                        Finding(
-                            "hidden-module",
-                            rel,
-                            tree.line,
-                            tree.col,
-                            "out-of-line `mod` inside a body or macro; the module walk "
-                            "cannot follow it",
-                        )
+                named = len(rest) >= 2 and isinstance(rest[0], Token) and rest[0].kind in (IDENT, RAW_IDENT)
+                if named and _is_punct(rest[1], ";"):
+                    report(tree, "out-of-line `mod` inside a body or macro; the module walk cannot follow it")
+                elif not (named and _is_group(rest[1], "{")):
+                    report(
+                        tree,
+                        "`mod` inside a body or macro that opens no inline module; a macro can make it "
+                        "an out-of-line `mod` the module walk cannot follow",
                     )
-            elif tree.kind == IDENT and tree.text == "include":
+            elif tree.kind == PUNCT and tree.text == "#":
                 nxt = trees[position + 1] if position + 1 < len(trees) else None
                 if _is_punct(nxt, "!"):
-                    found.append(
-                        Finding(
-                            "hidden-module",
-                            rel,
-                            tree.line,
-                            tree.col,
-                            "`include!` pulls in source the module walk cannot see",
-                        )
+                    nxt = trees[position + 2] if position + 2 < len(trees) else None
+                if not _is_group(nxt, "["):
+                    continue
+                try:
+                    attr = _attribute(nxt.children, False, tree)
+                except ParseError:
+                    continue
+                if _yields_path(attr):
+                    report(
+                        tree,
+                        "`#[path]` outside a module item the walk reads; the module walk cannot follow it",
                     )
+            elif tree.kind in (IDENT, RAW_IDENT) and ident_name(tree) == "include":
+                nxt = trees[position + 1] if position + 1 < len(trees) else None
+                if _is_punct(nxt, "!"):
+                    report(tree, INCLUDE_MESSAGE)
 
     def visit(item: Item) -> None:
         if item.kind in ("mod", "impl", "trait", "extern_block") and (item.inline or item.kind != "mod"):
@@ -1971,10 +2014,11 @@ def parse_cfg_predicate(trees: list, anchor: Token) -> CfgPredicate:
 
 def _cfg_predicate(trees: list, anchor: Token) -> CfgPredicate:
     head = trees[0]
-    if not (isinstance(head, Token) and head.kind == IDENT):
+    if not (isinstance(head, Token) and head.kind in (IDENT, RAW_IDENT)):
         line, col = tree_position(head)
         raise CfgError("expected a cfg key", line, col)
-    key = head.text
+    # rustc reads `r#unix` as `unix`, so a raw key is checked as its name.
+    key = ident_name(head)
     if len(trees) == 1:
         args, value, form = (), None, "bare"
     elif len(trees) == 2 and _is_group(trees[1], "("):
@@ -2126,21 +2170,75 @@ def item_active(attrs: list[Attribute], configs: Iterable[Configuration]) -> boo
     return any(attrs_active(attrs, config) for config in configs)
 
 
+# The attributes rustc reads as conditional compilation, by their plain name
+# only: a path to either (`core::cfg`) names the `cfg!` macro or nothing, and
+# is no `cfg` attribute.
+_CFG_ATTRIBUTES = ("cfg", "cfg_attr")
+
+
+def _attribute_name(children: list) -> str:
+    """The path the trees inside an attribute's brackets start with, read as
+    `_attribute` reads it (`unsafe(..)` unwrapped, `r#` dropped), for an
+    attribute it refuses; "" when they start with no path."""
+    if len(children) == 2 and _is_kw(children[0], "unsafe") and _is_group(children[1], "("):
+        children = children[1].children
+    prefix = ""
+    if children and _is_punct(children[0], "::"):
+        prefix, children = "::", children[1:]
+    segments: list[str] = []
+    expect_name = True
+    for tree in children:
+        if expect_name:
+            if not (isinstance(tree, Token) and tree.kind in (IDENT, RAW_IDENT)):
+                break
+            segments.append(ident_name(tree))
+        elif not _is_punct(tree, "::"):
+            break
+        expect_name = not expect_name
+    return prefix + "::".join(segments) if segments else ""
+
+
 def cfg_findings(trees: list, rel: str) -> list[Finding]:
     """Validate every `cfg` and `cfg_attr` attribute and `cfg!` in a file,
-    wherever it sits: items, fields, statements and macro bodies."""
+    wherever it sits: items, fields, statements and macro bodies, whether or
+    not a traversal reaches the item. Each spelling rustc accepts is read
+    as rustc reads it: a raw `r#cfg` or raw key, an attribute inside
+    `unsafe(..)`, every attribute a `cfg_attr` yields at any depth whatever
+    its predicate, and `cfg!` behind any path (`core::cfg!`) with any of
+    its three delimiters. A path to either attribute (`core::cfg`) is not
+    the built-in one and is a finding."""
     found: list[Finding] = []
 
     def check_attribute(children: list, anchor: Token) -> None:
-        if not children or not (isinstance(children[0], Token) and children[0].kind == IDENT):
+        try:
+            attr = _attribute(children, False, anchor)
+        except ParseError:
+            name = _attribute_name(children)
+            if name.rsplit("::", 1)[-1] in _CFG_ATTRIBUTES:
+                found.append(Finding("cfg", rel, anchor.line, anchor.col, f"malformed `{name}` attribute"))
             return
-        name = children[0].text
-        if name not in ("cfg", "cfg_attr"):
+        check_parsed(attr, anchor)
+
+    def check_parsed(attr: Attribute, anchor: Token) -> None:
+        name = attr.path
+        last = name.rsplit("::", 1)[-1]
+        if last not in _CFG_ATTRIBUTES:
             return
-        if len(children) != 2 or not _is_group(children[1], "("):
+        if name != last:
+            found.append(
+                Finding(
+                    "cfg",
+                    rel,
+                    anchor.line,
+                    anchor.col,
+                    f"`{name}` is not the built-in `{last}` attribute; only the plain name gates code",
+                )
+            )
+            return
+        if attr.args is None or attr.args.delim != "(":
             found.append(Finding("cfg", rel, anchor.line, anchor.col, f"malformed `{name}` attribute"))
             return
-        group = children[1]
+        group = attr.args
         if name == "cfg":
             check_predicate(group.children, group.open)
             return
@@ -2162,11 +2260,11 @@ def cfg_findings(trees: list, rel: str) -> list[Finding]:
                 continue
             sub_anchor = part[0] if isinstance(part[0], Token) else part[0].open
             try:
-                _attribute(part, False, sub_anchor)
+                produced = _attribute(part, False, sub_anchor)
             except ParseError as error:
                 found.append(Finding("cfg", rel, error.line, error.col, f"malformed attribute in `cfg_attr`: {error.message}"))
                 continue
-            check_attribute(part, sub_anchor)
+            check_parsed(produced, sub_anchor)
 
     def check_predicate(children: list, anchor: Token) -> None:
         try:
@@ -2186,9 +2284,9 @@ def cfg_findings(trees: list, rel: str) -> list[Finding]:
                     nxt = children[position + 2] if position + 2 < count else None
                 if _is_group(nxt, "["):
                     check_attribute(nxt.children, tree)
-            elif tree.kind == IDENT and tree.text == "cfg" and position + 2 < count:
-                if _is_punct(children[position + 1], "!") and _is_group(children[position + 2], "("):
-                    group = children[position + 2]
+            elif tree.kind in (IDENT, RAW_IDENT) and ident_name(tree) == "cfg" and position + 2 < count:
+                group = children[position + 2]
+                if _is_punct(children[position + 1], "!") and isinstance(group, Group):
                     check_predicate(group.children, group.open)
 
     scan(trees)
@@ -2397,7 +2495,9 @@ def _mentions_probe_key(attrs: list[Attribute], key: str) -> bool:
     for attr in attrs:
         if attr.path not in ("cfg", "cfg_attr") or attr.args is None:
             continue
-        if any(token.kind == IDENT and token.text == key for token in iter_tokens(attr.args.children)):
+        if any(
+            token.kind in (IDENT, RAW_IDENT) and ident_name(token) == key for token in iter_tokens(attr.args.children)
+        ):
             return True
     return False
 
@@ -4119,6 +4219,34 @@ class NameScan:
 
     # Names.
 
+    def _macro_call(self, trees: list, start: int, end: int, module: str, blocks: tuple) -> None:
+        """The macro invocation whose path is `trees[start:end]`, when it is
+        spelled other than `include` or `cfg` and resolves to std's or core's
+        macro of that name (`use std::include as inc;`, then `inc!(..)`):
+        the hidden-source finding a plain `include!` is, or the predicate
+        check a plain `cfg!` gets. The structural pass reads the plain
+        spellings in every file."""
+        path = _plain_path(trees[start:end])
+        if path is None or path[-1] in _CHECKED_MACROS:
+            return
+        if len(path) == 1 and not self.resolver.maybe_imported(path[0], module, blocks):
+            return
+        token = trees[end - 1]
+        reference = self.resolver.reference(path, self.rel, token.line, token.col, module, blocks, self.configs)
+        for meaning in reference.meanings:
+            resolved = meaning.path
+            if len(resolved) < 2 or resolved[0] not in ("std", "core") or resolved[-1] not in _CHECKED_MACROS:
+                continue
+            via = self._via(reference.text, meaning)
+            if resolved[-1] == "include":
+                self.report("hidden-module", token.line, token.col, f"`{reference.text}!`{via}: {INCLUDE_MESSAGE}")
+                continue
+            group = trees[end + 1]
+            try:
+                parse_cfg_predicate(group.children, group.open)
+            except CfgError as error:
+                self.report("cfg", error.line, error.col, f"{error.message} in `{reference.text}!`{via}")
+
     def scan_trees(
         self, trees: list, module: str, blocks: tuple, items: bool = True, storage: Optional[str] = None
     ) -> None:
@@ -4205,7 +4333,10 @@ class NameScan:
                     found = self._nested_fn(trees, index, module)
                     if found is not None:
                         nested[found[0]] = found[1]
+                start = index
                 index = self._path_at(trees, index, module, blocks, context, spans)
+                if index + 1 < count and _is_punct(trees[index], "!") and isinstance(trees[index + 1], Group):
+                    self._macro_call(trees, start, index, module, blocks)
             elif _is_punct(tree, "<") and _qualified_start(trees, index):
                 index = self._qualified_at(trees, index, module, blocks, context, spans)
             else:
@@ -4375,7 +4506,17 @@ class NameScan:
         for resolution in reference.meanings:
             for prefix, terminal in CHAIN_TERMINALS:
                 if resolution.path[: len(prefix)] == prefix:
-                    return _chain_destination(trees, start, position, terminal)
+                    destination, escapes = _chain_destination(trees, start, position, terminal)
+                    for token in escapes:
+                        self.report(
+                            "builder-escape",
+                            token.line,
+                            token.col,
+                            f"`{ident_name(token)}` holds the `{reference.text}` builder of line {reference.line} "
+                            f"and leaves its option and `.{terminal}(..)` chains here (an argument, a return, "
+                            "a capture or a bound result), so its destination cannot be pinned",
+                        )
+                    return destination
         if not call:
             return None
         args = call_arguments(trees[position])
@@ -4805,39 +4946,173 @@ def _stored_builder(trees: list, start: int) -> Optional[str]:
     return next(iter(names)) if len(names) == 1 else None
 
 
-def _binding_terminals(trees: list, name: str, terminal: str, out: list) -> None:
-    for index, tree in enumerate(trees):
+def _chain_end(trees: list, index: int) -> int:
+    """The index after the method chain that starts at `index` (the `.`
+    after a receiver): its `.name`, `.name(..)`, `?` and `.await` links."""
+    count = len(trees)
+    while index < count:
+        if _is_punct(trees[index], "?"):
+            index += 1
+            continue
+        if not _is_punct(trees[index], ".") or index + 1 >= count:
+            break
+        member = trees[index + 1]
+        if not _is_kw(member, "await") and _name_of(member) is None:
+            break
+        index += 2
+        if index < count and _is_group(trees[index], "("):
+            index += 1
+    return index
+
+
+def _rebound_name(initializer: list) -> Optional[Token]:
+    """The name an initializer that is exactly `NAME`, `&NAME` or `&mut NAME`
+    moves or borrows, else None."""
+    index = 0
+    if initializer and _is_punct(initializer[0], "&"):
+        index = 2 if len(initializer) > 1 and _is_kw(initializer[1], "mut") else 1
+    if index == len(initializer) - 1 and _name_of(initializer[index]) is not None:
+        return initializer[index]
+    return None
+
+
+# Keywords after which a `|` or `||` opens a closure rather than or-ing two
+# operands.
+_CLOSURE_LEADS = frozenset({"move", "async", "return", "in", "break", "yield", "else"})
+
+
+def _closure_tokens(trees: list, out: set) -> None:
+    """Add the id of every token in a closure's parameters and body among
+    `trees`, at any depth. A `|` or `||` opens a closure where an
+    expression starts (not after an operand); its body runs to the next `,`
+    or `;` at its level, or the end of the group."""
+    count = len(trees)
+    index = 0
+    while index < count:
+        tree = trees[index]
         if isinstance(tree, Group):
-            _binding_terminals(tree.children, name, terminal, out)
+            _closure_tokens(tree.children, out)
+            index += 1
             continue
         previous = trees[index - 1] if index else None
+        opens = tree.kind == PUNCT and tree.text in ("|", "||") and (
+            previous is None
+            or (isinstance(previous, Token) and previous.kind == PUNCT and previous.text != "?")
+            or (isinstance(previous, Token) and previous.kind == IDENT and previous.text in _CLOSURE_LEADS)
+        )
+        if not opens:
+            index += 1
+            continue
+        end = index + 1
+        if tree.text == "|":
+            # Past the parameters, whose patterns may hold commas.
+            while end < count and not _is_punct(trees[end], "|"):
+                end += 1
+            end += 1
+        while end < count and not (_is_punct(trees[end], ",") or _is_punct(trees[end], ";")):
+            end += 1
+        out.update(id(token) for token in iter_tokens(trees[index:end]))
+        index = end
+
+
+def _in_let_pattern(trees: list, index: int) -> bool:
+    """Whether the name at `index` is bound by a `let` pattern: a `let`
+    comes before it with no `=`, `;` or block between them."""
+    for tree in reversed(trees[:index]):
+        if _is_kw(tree, "let"):
+            return True
+        if _is_punct(tree, "=") or _is_punct(tree, ";") or _is_group(tree, "{"):
+            return False
+    return False
+
+
+def _builder_uses(trees: list, name: str, terminal: str) -> tuple[list, list[Token]]:
+    """What a builder stored in `name` does in `trees`, the statements after
+    its `let`. The names that hold it are `name` and every local bound to
+    exactly `NAME`, `&NAME` or `&mut NAME` of one of them, through the
+    bindings collect_bindings records, followed transitively. Each of their
+    occurrences is a rebinding, a method chain that reaches `.terminal(..)`
+    (its argument is one destination), an option chain that is a statement
+    of its own (`builder.mode(0o700);`), or an escape: passed as an
+    argument, returned, captured into a struct, bound to an option chain's
+    result, or used inside a closure at all, its chains included. Escapes
+    are returned so the caller can report them; a destination is never
+    guessed."""
+    bindings: dict = {}
+    collect_bindings(trees, bindings)
+    names = {name}
+    rebound: set[int] = set()
+    grown = True
+    while grown:
+        grown = False
+        for alias, initializers in bindings.items():
+            for initializer in initializers:
+                token = _rebound_name(initializer)
+                if token is not None and ident_name(token) in names:
+                    rebound.add(id(token))
+                    if alias not in names:
+                        names.add(alias)
+                        grown = True
+    closures: set[int] = set()
+    _closure_tokens(trees, closures)
+    destinations: list = []
+    escapes: list[Token] = []
+    _builder_occurrences(trees, frozenset(names), terminal, rebound, closures, destinations, escapes)
+    return destinations, escapes
+
+
+def _builder_occurrences(
+    trees: list, names: frozenset, terminal: str, rebound: set, closures: set, destinations: list, escapes: list
+) -> None:
+    count = len(trees)
+    for index, tree in enumerate(trees):
+        if isinstance(tree, Group):
+            _builder_occurrences(tree.children, names, terminal, rebound, closures, destinations, escapes)
+            continue
+        if tree.kind not in (IDENT, RAW_IDENT) or ident_name(tree) not in names or id(tree) in rebound:
+            continue
+        previous = trees[index - 1] if index else None
+        following = trees[index + 1] if index + 1 < count else None
+        # A member or path segment of that name, a macro, a field label, a
+        # type annotation, or a new binding of the name.
         if (
-            tree.kind in (IDENT, RAW_IDENT)
-            and ident_name(tree) == name
-            and not _is_punct(previous, ".")
-            and not _is_punct(previous, "::")
+            any(_is_punct(previous, text) for text in (".", "::", "$"))
+            or any(_is_punct(following, text) for text in ("::", "!", ":"))
+            or _in_let_pattern(trees, index)
         ):
-            found = _chain_terminal(trees, index + 1, terminal)
-            if found is not None:
-                out.append(found)
+            continue
+        # A closure may run its chain on a destination it takes as a
+        # parameter, which no fn parameter pins.
+        if id(tree) in closures:
+            escapes.append(tree)
+            continue
+        found = _chain_terminal(trees, index + 1, terminal)
+        if found is not None:
+            destinations.append(found)
+            continue
+        end = _chain_end(trees, index + 1)
+        statement = previous is None or _is_punct(previous, ";") or _is_group(previous, "{")
+        if statement and index + 1 < end < count and _is_punct(trees[end], ";"):
+            continue
+        escapes.append(tree)
 
 
-def _chain_destination(trees: list, start: int, position: int, terminal: str) -> list:
-    """The destination of a builder: the terminal call's argument in its own
-    chain, or, when `let NAME = ` stores the builder, of every terminal call
-    on `NAME` after that statement (each an alternative)."""
+def _chain_destination(trees: list, start: int, position: int, terminal: str) -> tuple[list, list[Token]]:
+    """The destination of a builder, and where a stored one escapes: the
+    terminal call's argument in its own chain, or, when `let NAME = ` stores
+    the builder, every terminal call it reaches through `NAME` and the locals
+    rebound to it after that statement (each an alternative), with each
+    escape of those names (see _builder_uses)."""
     found = _chain_terminal(trees, position, terminal)
     if found is not None:
-        return [found]
+        return [found], []
     name = _stored_builder(trees, start)
     if name is None:
-        return []
+        return [], []
     end = position
     while end < len(trees) and not _is_punct(trees[end], ";"):
         end += 1
-    alternatives: list = []
-    _binding_terminals(trees[end + 1 :], name, terminal, alternatives)
-    return alternatives
+    return _builder_uses(trees[end + 1 :], name, terminal)
 
 
 def value_names(trees: list) -> set[str]:

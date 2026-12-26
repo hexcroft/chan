@@ -1452,7 +1452,8 @@ pub(crate) async fn import(state: &AppState) {
 
 #[cfg(chan_gate_probe = "read")]
 fn read(state: &crate::state::AppState) {
-    let _ = state.workspace.read_view().map(|v| (v.read_text("a.md").is_ok(), v.list("").is_ok())); // gate-probe: read
+    let view = state.workspace.read_view(); // gate-probe: read
+    let _ = view.map(|v| (v.read_text("a.md").is_ok(), v.list("").is_ok()));
 }
 
 #[cfg(chan_gate_probe = "mutator")]
@@ -2383,6 +2384,357 @@ class CfgTests(FixtureCase):
     def test_file_head_inner_cfg_false_everywhere_leaves_the_file_unreached(self) -> None:
         self.tree.write(f"{SERVER}/embed_seed.rs", '#![cfg(target_os = "freebsd")]\n\npub(crate) fn seed() {}\n')
         self.assertOnly(self.tree.walk(), {("unreached", f"{SERVER}/embed_seed.rs")})
+
+
+UNKNOWN_KEY = "zzz_unknown_key"
+
+
+def spot_of(text: str, needle: str, first_line: int) -> tuple[int, int]:
+    """The 1-based line and column where `needle` starts in `text`, a
+    snippet whose first line is line `first_line` of its file."""
+    index = text.index(needle)
+    return first_line + text.count("\n", 0, index), index - (text.rfind("\n", 0, index) + 1) + 1
+
+
+def column_of(text: str, line: int, needle: str) -> int:
+    """The 1-based column of `needle` on line `line` of `text`."""
+    return text.splitlines()[line - 1].index(needle) + 1
+
+
+class SeedCase(FixtureCase):
+    """A fixture case whose rustfmt runs reuse each identical file's verdict,
+    as the name rule cases do."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(walk, "run_oracle", cached_run_oracle)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fresh(self) -> FixtureTree:
+        tree = FixtureTree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def assertAt(self, result: walk.WalkResult, expected: set) -> list:
+        """Exactly the (rule, file, line, col) findings of `expected`; returns
+        the findings."""
+        rendered = "\n".join(finding.render() for finding in result.findings) or "(no findings)"
+        self.assertEqual(result.oracle_errors, [])
+        self.assertEqual({(f.rule, f.file, f.line, f.col) for f in result.findings}, expected, rendered)
+        return result.findings
+
+
+class CfgSpellingTests(SeedCase):
+    """Every spelling rustc accepts for a `cfg` attribute, a `cfg_attr` and
+    `cfg!` reaches the key check, whether or not a traversal reads the item
+    it is on: an unknown key is a finding at the key, and the same spelling
+    with a known key stays clean."""
+
+    # `{key}` is the predicate's key; `{tag}` keeps each item's name its own.
+    SPELLINGS = {
+        "raw cfg": "#[r#cfg({key})]\nfn spelled_{tag}() {{}}\n",
+        "cfg inside unsafe": "#[unsafe(cfg({key}))]\nfn spelled_{tag}() {{}}\n",
+        "raw cfg yielded by cfg_attr": "#[cfg_attr(unix, r#cfg({key}))]\nfn spelled_{tag}() {{}}\n",
+        "raw cfg_attr": "#[r#cfg_attr(unix, cfg({key}))]\nfn spelled_{tag}() {{}}\n",
+        "nested cfg_attr that never yields": "#[cfg_attr(windows, cfg_attr(unix, unsafe(r#cfg({key}))))]\nfn spelled_{tag}() {{}}\n",
+        "item no traversal reads": "#[cfg(any())]\nmod never_{tag} {{\n    #[cfg_attr(unix, r#cfg({key}))]\n    fn spelled() {{}}\n}}\n",
+        "raw key": "#[cfg(r#{key})]\nfn spelled_{tag}() {{}}\n",
+        "parenthesized macro": "fn spelled_{tag}() -> bool {{\n    cfg!({key})\n}}\n",
+        "brace macro": "fn spelled_{tag}() -> bool {{\n    cfg!{{{key}}}\n}}\n",
+        "bracket macro": "fn spelled_{tag}() -> bool {{\n    cfg![{key}]\n}}\n",
+        "raw macro": "fn spelled_{tag}() -> bool {{\n    r#cfg!({key})\n}}\n",
+        "core macro": "fn spelled_{tag}() -> bool {{\n    core::cfg!({key})\n}}\n",
+        "std macro from the root": "fn spelled_{tag}() -> bool {{\n    ::std::cfg!{{{key}}}\n}}\n",
+    }
+
+    def plant(self, tree: FixtureTree, key: str) -> dict[str, tuple[int, int]]:
+        """Every spelling appended to a walked file with `key`; the line and
+        column of each key."""
+        spots = {}
+        for tag, (label, template) in enumerate(self.SPELLINGS.items()):
+            text = template.format(key=key, tag=tag)
+            line = tree.append(UPLOAD_TESTS_RS, text)
+            spots[label] = spot_of(text, f"r#{key}" if f"r#{key}" in text else key, line)
+        return spots
+
+    def test_unknown_key_in_every_spelling_is_a_finding_at_the_key(self) -> None:
+        spots = self.plant(self.tree, UNKNOWN_KEY)
+        result = self.tree.walk()
+        found = {
+            (finding.line, finding.col)
+            for finding in result.findings
+            if (finding.rule, finding.file, finding.message) == ("cfg", UPLOAD_TESTS_RS, f"unknown cfg key `{UNKNOWN_KEY}`")
+        }
+        for label, spot in spots.items():
+            with self.subTest(spelling=label):
+                self.assertIn(spot, found)
+        self.assertAt(result, {("cfg", UPLOAD_TESTS_RS, line, col) for line, col in spots.values()})
+
+    def test_known_key_in_every_spelling_stays_clean(self) -> None:
+        self.plant(self.tree, "unix")
+        self.assertClean(self.tree.walk())
+
+    def test_a_path_to_cfg_or_cfg_attr_is_not_the_attribute(self) -> None:
+        # rustc reads conditional compilation from the plain names only, and
+        # refuses `#[core::cfg(..)]` as an attribute: it names the macro.
+        seeds = (
+            ("core::cfg", "#[core::cfg(unix)]\nfn qualified_0() {}\n", "#"),
+            ("::std::cfg", "#[::std::cfg(unix)]\nfn qualified_1() {}\n", "#"),
+            ("core::cfg_attr", "#[core::cfg_attr(unix, allow(dead_code))]\nfn qualified_2() {}\n", "#"),
+            ("std::cfg", "#[cfg_attr(unix, std::cfg(unix))]\nfn qualified_3() {}\n", "std::cfg"),
+        )
+        expected = set()
+        for path, text, anchor in seeds:
+            line, col = spot_of(text, anchor, self.tree.append(UPLOAD_TESTS_RS, text))
+            expected.add((path, line, col))
+        result = self.tree.walk()
+        self.assertAt(result, {("cfg", UPLOAD_TESTS_RS, line, col) for _path, line, col in expected})
+        for path, line, _col in expected:
+            with self.subTest(path=path):
+                message = next(finding.message for finding in result.findings if finding.line == line)
+                self.assertIn(f"`{path}` is not the built-in", message)
+
+    def test_raw_probe_key_still_marks_a_probe_gated_module(self) -> None:
+        for declaration in (
+            '#[cfg(r#chan_gate_probe = "read")]\nmod extra_probe;\n',
+            '#[cfg_attr(all(), r#cfg(r#chan_gate_probe = "read"))]\nmod extra_probe;\n',
+        ):
+            with self.subTest(declaration=declaration):
+                tree = self.fresh()
+                line = tree.append(LIB_RS, declaration)
+                tree.write(f"{SERVER}/extra_probe.rs", "fn probe() {}\n")
+                result = tree.walk()
+                self.assertFinding(result, "probe-module", LIB_RS, line + 1)
+                self.assertOnly(result, {("probe-module", LIB_RS), ("unreached", f"{SERVER}/extra_probe.rs")})
+
+    def test_cfg_macro_renamed_by_an_import_is_checked(self) -> None:
+        # rustc compiles `use std::cfg as when;` and then `when!(..)`; the
+        # rename resolves through the name rules, at module and block level.
+        self.tree.inject(FILES_RS, "use std::cfg as when;\n")
+        body = (
+            f"let _ = when!({UNKNOWN_KEY});\nlet _ = when!(unix);\n"
+            f"use core::cfg as gated;\nlet _ = gated![{UNKNOWN_KEY}];\nlet _ = gated![unix];\n"
+        )
+        line = self.tree.inject(FILES_RS, body, fn="api_files")
+        text = self.tree.read(FILES_RS)
+        findings = self.assertAt(
+            self.tree.walk(walk.MODE_FULL),
+            {("cfg", FILES_RS, number, column_of(text, number, UNKNOWN_KEY)) for number in (line, line + 3)},
+        )
+        for finding in findings:
+            self.assertIn(f"unknown cfg key `{UNKNOWN_KEY}`", finding.message)
+
+
+class HiddenSourceTests(SeedCase):
+    """Source the module walk cannot follow is a finding in each spelling
+    rustc accepts: a `#[path]` outside a module item the walk reads, a `mod`
+    keyword a macro can splice into an out-of-line module, a raw
+    `r#include!` and an `include!` renamed by an import; a `#[path]` inline
+    module the walk follows and macros that only look alike stay clean."""
+
+    # Each seed appended to a walked file, with the text each finding starts
+    # at; `#` is the attribute's.
+    SEEDS = {
+        "path in a macro_rules definition invoked with mod": (
+            "macro_rules! sneak {\n    ($kw:ident, $name:ident) => {\n"
+            '        #[path = "../../outside.rs"]\n        $kw $name;\n    };\n}\nsneak!(mod, secret);\n',
+            ("#[path", "mod, secret"),
+        ),
+        "path passed to a macro as a fragment": (
+            "macro_rules! sneak_attr {\n    ($attr:ident, $kw:ident, $name:ident) => {\n"
+            '        #[$attr = "../../outside.rs"]\n        $kw $name;\n    };\n}\nsneak_attr!(path, mod, secret);\n',
+            ("mod, secret",),
+        ),
+        "path in a fn body": ('fn tucked() {\n    #[path = "../../elsewhere"]\n    mod inner {}\n}\n', ("#[path",)),
+        "path yielded by cfg_attr in a macro invocation": (
+            'tucked_again! {\n    #[cfg_attr(unix, path = "../../outside.rs")]\n    mod secret {}\n}\n',
+            ("#[cfg_attr",),
+        ),
+        "raw include": ('fn pulled() {\n    r#include!("../../outside.rs");\n}\n', ("r#include",)),
+    }
+
+    def test_each_hidden_source_spelling_is_a_finding(self) -> None:
+        for label, (text, anchors) in self.SEEDS.items():
+            with self.subTest(seed=label):
+                tree = self.fresh()
+                line = tree.append(FILES_RS, text)
+                self.assertAt(
+                    tree.walk(),
+                    {("hidden-module", FILES_RS, *spot_of(text, anchor, line)) for anchor in anchors},
+                )
+
+    def test_include_renamed_by_an_import_is_a_finding(self) -> None:
+        # rustc compiles each of these and reads the file into the module.
+        self.tree.inject(FILES_RS, "use std::include as inc;\n")
+        self.tree.inject(STATE_RS, "pub(crate) use std::include as spliced;\n")
+        body = (
+            'inc!("../../outside1.rs");\nuse core::include as pull;\npull!("../../outside2.rs");\n'
+            'crate::state::spliced!("../../outside3.rs");\ncore::include!("../../outside4.rs");\n'
+        )
+        line = self.tree.inject(FILES_RS, body, fn="api_files")
+        text = self.tree.read(FILES_RS)
+        spots = {
+            (line, "inc!"),
+            (line + 2, "pull!"),
+            (line + 3, "spliced!"),
+            (line + 4, "include!"),
+        }
+        findings = self.assertAt(
+            self.tree.walk(walk.MODE_FULL),
+            {("hidden-module", FILES_RS, number, column_of(text, number, needle)) for number, needle in spots},
+        )
+        for finding in findings:
+            self.assertIn("`include!` pulls in source the module walk cannot see", finding.message)
+
+    def test_followed_path_modules_and_lookalike_macros_stay_clean(self) -> None:
+        self.tree.append(
+            FILES_RS,
+            '#[path = "routes"]\nmod inline_routes {}\n\n'
+            "macro_rules! forward {\n    ($(#[$meta:meta])* $item:item) => {\n        $(#[$meta])* $item\n    };\n}\n"
+            "forward! {\n    #[allow(dead_code)]\n    fn forwarded() {}\n}\n\n"
+            "fn holder() {\n    mod inner {\n        pub(super) fn f() {}\n    }\n}\n",
+        )
+        self.tree.inject(FILES_RS, "use std::concat as glue;\n")
+        self.tree.inject(FILES_RS, 'let _ = glue!("a", "b");\nuse std::stringify as named;\nlet _ = named!(x);\n', fn="api_files")
+        self.assertClean(self.tree.walk(walk.MODE_FULL))
+
+
+class StoredBuilderTests(SeedCase):
+    """A builder stored in a local is pinned through every local rebound to
+    it, as the direct form is, and leaving its option and terminal chains is
+    a finding where it escapes. The seeds sit in the fixture's
+    `ensure_unix_discovery_dir`, whose `DirBuilder` an output exception pins
+    to `&dir`."""
+
+    FN = "fn ensure_unix_discovery_dir"
+    OPTION = "            builder.mode(0o700);\n"
+    TERMINAL = "            if let Err(create_err) = builder.create(&dir) {\n"
+
+    def seeded(self, old: str, new: str) -> tuple[str, walk.WalkResult]:
+        tree = self.fresh()
+        tree.replace(DEVSERVER_HANDOFF_RS, old, new)
+        return tree.read(DEVSERVER_HANDOFF_RS), tree.walk(walk.MODE_FULL)
+
+    def test_a_rebound_builder_writing_elsewhere_keeps_its_write_denied(self) -> None:
+        text, result = self.seeded(
+            self.OPTION, self.OPTION + '            let alias = &builder;\n            let _ = alias.create("/evil/pwned");\n'
+        )
+        builder = line_of(text, "std::fs::DirBuilder::new()")
+        findings = self.assertAt(
+            result,
+            {
+                ("denied-path", DEVSERVER_HANDOFF_RS, builder, column_of(text, builder, "new()")),
+                ("exception-stale", DEVSERVER_HANDOFF_RS, line_of(text, self.FN), column_of(text, line_of(text, self.FN), self.FN)),
+            },
+        )
+        denied = next(finding for finding in findings if finding.rule == "denied-path")
+        self.assertIn('destination `"/evil/pwned";&dir`', denied.message)
+
+    def test_a_builder_reached_through_rebindings_is_pinned_as_the_direct_form(self) -> None:
+        _text, result = self.seeded(
+            self.TERMINAL,
+            "            let moved = builder;\n            let borrowed = &moved;\n"
+            "            if let Err(create_err) = borrowed.create(&dir) {\n",
+        )
+        self.assertClean(result)
+        tree = self.fresh()
+        tree.inject(
+            FILES_RS,
+            'let options = std::fs::OpenOptions::new();\nlet held = options;\nlet _ = held.create_new(true).open("p");\n',
+            fn="api_files",
+        )
+        entry = walk.OutputException(FILES_RS, "api_files", "std::fs::OpenOptions::new", '"p"', "a seeded output")
+        policy = dataclasses.replace(FIXTURE_POLICY, output_exceptions=[*FIXTURE_POLICY.output_exceptions, entry])
+        self.assertClean(tree.walk(walk.MODE_FULL, policy))
+
+    def test_option_statements_through_a_rebinding_stay_clean(self) -> None:
+        _text, result = self.seeded(
+            self.OPTION,
+            self.OPTION + "            let tuned = &mut builder;\n            tuned.recursive(false);\n"
+            "            let bits = 0o700 | 0o055;\n            builder.mode(bits);\n",
+        )
+        self.assertClean(result)
+
+    def test_each_escape_is_a_finding_at_the_escape(self) -> None:
+        # Each statement, placed after the option statement, and the name
+        # that escapes on its last line.
+        escapes = {
+            "passed as an argument": ("            consume(&builder);\n", "builder"),
+            "returned": ("            return builder;\n", "builder"),
+            "captured into a struct": ("            let _ = Holder { builder };\n", "builder"),
+            "captured into a closure": ("            let later = move || builder;\n", "builder"),
+            "used by a closure that takes the destination": (
+                "            let make = |path: &std::path::Path| builder.create(path);\n", "builder"
+            ),
+            "bound to an option chain's result": ("            let tuned = builder.recursive(true);\n", "builder"),
+            "through a rebinding": ("            let alias = &mut builder;\n            consume(alias);\n", "alias"),
+        }
+        for label, (statement, name) in escapes.items():
+            with self.subTest(escape=label):
+                text, result = self.seeded(self.OPTION, self.OPTION + statement)
+                line = line_of(text, statement.splitlines()[-1].strip())
+                findings = self.assertAt(
+                    result, {("builder-escape", DEVSERVER_HANDOFF_RS, line, column_of(text, line, name))}
+                )
+                self.assertIn(f"`{name}` holds the `std::fs::DirBuilder::new` builder", findings[0].message)
+
+
+def probe_checker():
+    """check-path-gate-probes.py, loaded as its own tests load it, for the
+    planted-site reader the probe compiles rely on."""
+    path = Path(__file__).resolve().with_name("check-path-gate-probes.py")
+    spec = importlib.util.spec_from_file_location("check_path_gate_probes", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses resolves string annotations through the module's entry.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class ProbeFixtureFormatTests(unittest.TestCase):
+    def marked(self, probes, text: str, source: str) -> dict[str, tuple[int, int, str]]:
+        """Each marked site's line, column and the identifier there."""
+        lines = text.split("\n")
+        found = {}
+        for value, site in probes.planted_sites(text, source).items():
+            word = re.match(r"\w*", lines[site.line - 1][site.column - 1 :])
+            found[value] = (site.line, site.column, word.group() if word else "")
+        return found
+
+    def test_probe_module_keeps_its_seven_sites_through_rustfmt(self) -> None:
+        # The checked-in probe module is formatted, so the fixture's must keep
+        # every marker on its access's line once the pinned rustfmt formats it.
+        rustfmt = shutil.which("rustfmt")
+        if rustfmt is None:
+            self.fail("rustfmt is not on PATH; the fixture's probe module needs the pinned formatter")
+        text = FIXTURE[PROBE_RS]
+        env = clean_env()
+        env.pop("RUSTUP_TOOLCHAIN", None)
+        result = subprocess.run(
+            [rustfmt, "--edition", "2021", "--emit", "stdout"],
+            input=text.encode("utf-8"),
+            capture_output=True,
+            cwd=ROOT,
+            env=env,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual((result.returncode, result.stderr.decode("utf-8", "replace")), (0, ""))
+        formatted = result.stdout.decode("utf-8")
+        probes = probe_checker()
+        original = self.marked(probes, text, "the fixture's probe module")
+        self.assertEqual(
+            {value: word for value, (_line, _col, word) in original.items()},
+            {probe.value: probe.identifier for probe in probes.PROBES},
+        )
+        self.assertEqual(sorted(original), sorted(walk.DEFAULT_POLICY.probe_values))
+        try:
+            kept = self.marked(probes, formatted, "rustfmt's output")
+        except probes.CannotRun as error:
+            self.fail(f"formatting moved a marked site: {error}")
+        self.assertEqual(kept, original)
 
 
 class ReachabilityTests(FixtureCase):
