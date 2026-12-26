@@ -12,12 +12,14 @@ The walk reads every Rust file of the server crate without compiling it:
   file the walk enumerates as its own input: the file's bytes go to
   `rustfmt --edition 2021 --emit stdout` on stdin with no path argument, so
   no attribute can drop a child module from the parse and nothing is
-  written. Exit 0 with an empty stderr passes and stdout is discarded, so a
-  formatting difference never counts. Exit 1 with a parse diagnostic is a
-  finding at the diagnostic's line and column. rustfmt exits 101 after the
-  lexer's fatal diagnostics (E0748, E0758, E0762, E0763, E0765, E0766,
-  E0767: an unterminated string, char, byte or block comment), so that
-  status with one of those codes and no panic text is a finding too. Any
+  written. Exit 0 with a stderr that is exactly empty (not even a newline)
+  passes and stdout is discarded, so a formatting difference never counts.
+  Exit 1 with a parse diagnostic is a finding at the diagnostic's line and
+  column. rustfmt exits 101 after the lexer's fatal diagnostics (E0748,
+  E0758, E0762, E0763, E0765, E0766, E0767: an unterminated string, char,
+  byte or block comment), so that status with one of those codes and no
+  panic text is a finding too: rustfmt's parser rejected the input and
+  located the error, as on exit 1, and nothing malfunctioned. Any
   other status, an exit 1 without a parse diagnostic, stderr on exit 0 or a
   missing rustfmt cannot be trusted and exits 2. The set of files fed must
   equal the set of files read; a file that cannot be read is its own
@@ -51,13 +53,19 @@ The walk reads every Rust file of the server crate without compiling it:
   production traversal reaches it; test-only when only the test traversal
   does. A file no traversal reaches, another module gated on
   `chan_gate_probe` and a near miss of the probe-only declaration are
-  findings.
+  findings, as is a `use` or `mod` item anywhere in the probe-only file.
 - The writer inventory: every bare `pub fn` at depth one of an inherent
   `impl Workspace` block in the workspace crate must be listed in the
   policy's inventory table with its class, every listed name must exist,
-  and no `op_*` fn of an impl in a walked or trusted server file may share
-  a name with the inventory. `pub(crate)` and narrower are not part of the
-  public surface and are not counted.
+  and no `op_*` fn in a walked or trusted server file, free or of an impl
+  or trait, may share a name with the inventory. `pub(crate)` and narrower
+  are not part of the public surface and are not counted. A block counts
+  wherever it sits: at module level, in an inline module, or nested in a
+  fn body, a `const` or `static` initializer (`const _: () = { .. };`), a
+  block or a macro's tokens; a nested block that cannot be parsed is a
+  finding. A `use .. as` rename or a `type` alias of `Workspace` in the
+  workspace crate is a finding, since an `impl` through it would not name
+  `Workspace` and its methods would go uncounted.
 - The name rules read every walked item: an item of a walked file compiled
   in at least one production configuration, after its own `cfg` and those
   of the modules around it (so `#[cfg(test)] mod tests` is not read, while
@@ -101,8 +109,9 @@ The walk reads every Rust file of the server crate without compiling it:
   filesystem write by resolved path, an entry covering the paths under it
   (`denied-path`); `Library::open*`, any `Library` fn whose name starts with
   `open` (`denied-constructor`); the methods `.persist`,
-  `.persist_noclobber` and `.set_permissions` (`denied-method`); a glob over
-  `std::fs`, `tokio::fs`, `chan_workspace` or `crate::path_gate`
+  `.persist_noclobber`, `.set_permissions` and the tempfile builder's
+  `.tempfile_in`, `.tempdir_in` and `.make_in` (`denied-method`); a glob
+  over `std::fs`, `tokio::fs`, `chan_workspace` or `crate::path_gate`
   (`denied-glob`); a gate type in a field of a struct, union or enum, in the
   type of a `static` or `const`, in a collection type's generic arguments at
   any depth or inside `[..]` (`stored-gate-type`); and a body `use`,
@@ -1778,8 +1787,14 @@ def first_parse_diagnostic(stderr: str) -> Optional[tuple[str, str, int, int]]:
 
 
 def classify_oracle(rel: str, returncode: int, stderr: str) -> OracleOutcome:
+    """One rustfmt run as a pass, a syntax finding (`fail`) or an oracle
+    error. Exit 0 passes only when stderr is exactly empty: anything there,
+    a lone newline included, is output the oracle does not expect. A located
+    fatal lexer code on exit 101 with no panic text is a syntax finding, not
+    a malfunction: rustfmt's own parser rejected the input before formatting
+    began and reported where, as on exit 1, and only the status differs."""
     if returncode == 0:
-        if stderr.strip():
+        if stderr != "":
             return OracleOutcome(rel, "error", detail=f"rustfmt wrote to stderr on exit 0: {_first_line(stderr)}")
         return OracleOutcome(rel, "pass")
     diagnostic = first_parse_diagnostic(stderr)
@@ -2441,6 +2456,31 @@ def probe_only_file(
     return probe
 
 
+def probe_item_findings(source: SourceFile) -> list[Finding]:
+    """Every `use` and `mod` item of the probe-only file, at any depth. Each
+    probe names its subjects by path and rests on module privacy: an import
+    could rename what a probe names, and a child module would load source
+    that no traversal and no name rule reads. `use<..>` is a precise-capture
+    bound, not an item."""
+    found: list[Finding] = []
+    tokens = source.tokens if source.parsed and source.tokens else []
+    for index, token in enumerate(tokens):
+        if token.kind != IDENT or token.text not in ("use", "mod"):
+            continue
+        if token.text == "use" and index + 1 < len(tokens) and _is_punct(tokens[index + 1], "<"):
+            continue
+        found.append(
+            Finding(
+                "probe-item",
+                source.rel,
+                token.line,
+                token.col,
+                f"`{token.text}` item in the probe-only file; it imports nothing and declares no module",
+            )
+        )
+    return found
+
+
 def _under(module: str, prefix: str) -> bool:
     return module == prefix or module.startswith(prefix + "::")
 
@@ -2456,6 +2496,7 @@ def assign_classes(
                 findings.append(
                     Finding("class", source.rel, 0, 0, "the probe-only file is also reached by a module traversal")
                 )
+            findings.extend(probe_item_findings(source))
             continue
         if not reached:
             source.klass = CLASS_UNREACHED
@@ -2495,7 +2536,10 @@ class InventoryMethod:
 
 
 def is_workspace_self_type(trees: list, name: str = "Workspace") -> bool:
-    """`Workspace`, a path ending in it, or either with generic arguments."""
+    """`Workspace`, a path ending in it, or either with generic arguments or
+    in parentheses."""
+    while len(trees) == 1 and _is_group(trees[0], "("):
+        trees = trees[0].children
     if not trees:
         return False
     end = len(trees)
@@ -2513,9 +2557,185 @@ def inherent_workspace_impls(items: list[Item]) -> Iterator[Item]:
             yield item
 
 
+# Items the parser reads whole: a container's children are items the walk
+# yields itself, and a `use` or `type` item is read as its leaves or its
+# type, so only the groups inside them are left as token trees.
+_ITEMS_READ_WHOLE = frozenset({"mod", "impl", "trait", "extern_block", "use", "type"})
+
+
+def _body_levels(items: list[Item]) -> Iterator[tuple[list, Optional[Token]]]:
+    """Each run of sibling trees the item parser leaves as token trees, with
+    the token closing it: every tree of any other item (a fn with its
+    body, a `const` or `static` with its initializer, a macro invocation or
+    a `macro_rules!` body), the groups in an item it reads whole other
+    than a container's body, and every group inside those, at any depth."""
+
+    def descend(trees: list, end: Optional[Token]) -> Iterator[tuple[list, Optional[Token]]]:
+        yield trees, end
+        for tree in trees:
+            if isinstance(tree, Group):
+                yield from descend(tree.children, tree.close)
+
+    for item in walk_items(items):
+        if item.kind in _ITEMS_READ_WHOLE:
+            for tree in item.tokens:
+                if isinstance(tree, Group) and tree is not item.body:
+                    yield from descend(tree.children, tree.close)
+        else:
+            yield from descend(item.tokens, None)
+
+
+def _inherent_impl_head(trees: list, position: int) -> Optional[list]:
+    """The self type when the `impl` keyword at `trees[position]` heads an
+    inherent impl block, else None (a trait or negative impl, or `impl
+    Trait` in a type ending at `,`, `>` or `)`). `impl Trait` in a return
+    type is followed by the fn body and comes back too, naming a trait,
+    which the caller's `Workspace` test rejects."""
+    parser = _Parser(trees, None)
+    parser.index = position + 1
+    try:
+        if parser._impl_generics_follow():
+            parser.generics()
+        if _is_punct(parser.peek(), "!"):
+            return None
+        head = parser.take_until(frozenset({"where"}), frozenset({";"}), True)
+    except ParseError:
+        return None
+    if not head or not (_is_kw(parser.peek(), "where") or _is_group(parser.peek(), "{")):
+        return None
+    depth = 0
+    for tree in head:
+        if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in _ANGLE_DELTA:
+            depth += _ANGLE_DELTA[tree.text]
+        elif depth == 0 and _is_kw(tree, "for"):
+            return None
+    return head
+
+
+def _crate_rooted(trees: list) -> list:
+    """`trees` with each `$` before `crate` dropped: in a `macro_rules!`
+    body `$crate` is the crate root, so `$crate::Workspace` names it."""
+    return [
+        tree
+        for index, tree in enumerate(trees)
+        if not (_is_punct(tree, "$") and index + 1 < len(trees) and _is_kw(trees[index + 1], "crate"))
+    ]
+
+
+def nested_workspace_impls(items: list[Item], rel: str, findings: list[Finding]) -> list[Item]:
+    """The inherent `impl Workspace` blocks the item walk does not reach:
+    inside fn bodies, `const` and `static` initializers (`const _: () = {
+    .. };` included), nested blocks, closures and macro token trees, at any
+    depth. Each is parsed as an impl item, so its methods count at depth
+    one of their own block like any other; one that cannot be parsed is a
+    finding, since its methods cannot be counted."""
+    impls: list[Item] = []
+    for trees, end in _body_levels(items):
+        for position, tree in enumerate(trees):
+            if not _is_kw(tree, "impl"):
+                continue
+            head = _inherent_impl_head(trees, position)
+            if head is None or not is_workspace_self_type(_crate_rooted(head)):
+                continue
+            parser = _Parser(trees, end)
+            parser.index = position
+            impl = Item(kind="", name="", vis="", attrs=[], line=tree.line, col=tree.col)
+            try:
+                parser.parse_impl(impl)
+            except ParseError as error:
+                findings.append(
+                    Finding(
+                        "inventory-nested",
+                        rel,
+                        error.line,
+                        error.col,
+                        f"cannot read the `impl Workspace` block at {tree.line}:{tree.col} ({error.message}); "
+                        "the inventory cannot count its methods",
+                    )
+                )
+                continue
+            impls.append(impl)
+    return impls
+
+
+def _module_items(items: list[Item]) -> Iterator[Item]:
+    """The items of a file and of its inline modules, where a `type` is an
+    alias rather than an associated type."""
+    for item in items:
+        yield item
+        if item.kind == "mod" and item.inline:
+            yield from _module_items(item.items)
+
+
+def _names_workspace(trees: list) -> bool:
+    return any(token.kind in (IDENT, RAW_IDENT) and ident_name(token) == "Workspace" for token in iter_tokens(trees))
+
+
+def _renames_workspace(leaf: UseLeaf) -> bool:
+    path = leaf.path[:-1] if leaf.path and leaf.path[-1] == "self" else leaf.path
+    return bool(path) and path[-1] == "Workspace" and leaf.alias not in (None, "_", "Workspace")
+
+
+def _alias_finding(rel: str, line: int, col: int, spelling: str) -> Finding:
+    return Finding(
+        "inventory-alias",
+        rel,
+        line,
+        col,
+        f"{spelling} names `Workspace` another way; an `impl` block through it would hide its methods "
+        "from the inventory",
+    )
+
+
+def workspace_alias_findings(items: list[Item], rel: str) -> list[Finding]:
+    """`use .. as` renames of `Workspace` and `type` aliases of it, in
+    modules and in bodies. The inventory knows an `impl` block by the
+    literal `Workspace` it names, so a second name for the type would let
+    an `impl` through it add public methods unseen. An associated `type` of
+    an impl or trait at module level is no alias and is not read; one inside
+    a body is read as an alias, which only widens the check. A `use` or
+    `type` in a body that cannot be read and names `Workspace` is a finding
+    too."""
+    found: list[Finding] = []
+    for item in _module_items(items):
+        if item.kind == "use":
+            for leaf in item.use_leaves:
+                if _renames_workspace(leaf):
+                    found.append(_alias_finding(rel, leaf.line, leaf.col, f"`use .. as {leaf.alias}`"))
+        elif item.kind == "type" and item.name != "Workspace" and is_workspace_self_type(item.ty):
+            found.append(_alias_finding(rel, item.line, item.col, f"`type {item.name}`"))
+    for trees, end in _body_levels(items):
+        for start, stop, leaves, error in _use_declarations(trees):
+            if error is not None and _names_workspace(trees[start:stop]):
+                found.append(_alias_finding(rel, error.line, error.col, "a `use` that cannot be read"))
+            for leaf in leaves or ():
+                if _renames_workspace(leaf):
+                    found.append(_alias_finding(rel, leaf.line, leaf.col, f"`use .. as {leaf.alias}`"))
+        for position, tree in enumerate(trees):
+            if not _is_kw(tree, "type"):
+                continue
+            parser = _Parser(trees, end)
+            parser.index = position
+            alias = Item(kind="", name="", vis="", attrs=[], line=tree.line, col=tree.col)
+            try:
+                parser.parse_type_alias(alias, TRAIT)
+            except ParseError as error:
+                stop = position
+                while stop < len(trees) and not _is_punct(trees[stop], ";"):
+                    stop += 1
+                if _names_workspace(trees[position:stop]):
+                    found.append(_alias_finding(rel, error.line, error.col, "a `type` that cannot be read"))
+                continue
+            if alias.name != "Workspace" and is_workspace_self_type(_crate_rooted(alias.ty)):
+                found.append(_alias_finding(rel, tree.line, tree.col, f"`type {alias.name}`"))
+    return found
+
+
 def workspace_inventory(root: Path, policy: "PolicyConfig", findings: list[Finding]) -> tuple[list[InventoryMethod], int]:
     """The bare `pub fn`s at depth one of every inherent `impl Workspace`
-    block, and the number of files read."""
+    block, at module level, in inline modules and nested in bodies and
+    initializers, and the number of files read. A second name for
+    `Workspace` is a finding, since an `impl` through it would go uncounted."""
     methods: list[InventoryMethod] = []
     directory = root / policy.workspace_src
     files = sorted(directory.rglob("*.rs"))
@@ -2523,7 +2743,10 @@ def workspace_inventory(root: Path, policy: "PolicyConfig", findings: list[Findi
         source = load_source(root, path, findings)
         if not source.parsed:
             continue
-        for impl in inherent_workspace_impls(source.items):
+        findings.extend(workspace_alias_findings(source.items, source.rel))
+        impls = list(inherent_workspace_impls(source.items))
+        impls += nested_workspace_impls(source.items, source.rel, findings)
+        for impl in impls:
             for item in impl.items:
                 if item.kind == "macro_call":
                     findings.append(
@@ -2584,26 +2807,25 @@ def inventory_findings(methods: list[InventoryMethod], policy: "PolicyConfig") -
 def op_name_findings(
     sources: Iterable[SourceFile], inventory_names: set[str]
 ) -> list[Finding]:
-    """`op_*` fns of any impl in walked or trusted files whose name is also an
-    inventory name: the gated operations and the writers stay disjoint."""
+    """`op_*` fns in walked or trusted files whose name is also an inventory
+    name, free fns at module level and in inline modules as well as the fns
+    of impls and traits: the gated operations and the writers stay
+    disjoint."""
     found: list[Finding] = []
     for source in sources:
         if source.klass not in (CLASS_WALKED, CLASS_TRUSTED) or not source.parsed:
             continue
-        for impl in walk_items(source.items):
-            if impl.kind != "impl":
-                continue
-            for item in impl.items:
-                if item.kind == "fn" and item.name.startswith("op_") and item.name in inventory_names:
-                    found.append(
-                        Finding(
-                            "op-name",
-                            source.rel,
-                            item.line,
-                            item.col,
-                            f"`{item.name}` is both a gated operation and a writer inventory name",
-                        )
+        for item in walk_items(source.items):
+            if item.kind == "fn" and item.name.startswith("op_") and item.name in inventory_names:
+                found.append(
+                    Finding(
+                        "op-name",
+                        source.rel,
+                        item.line,
+                        item.col,
+                        f"`{item.name}` is both a gated operation and a writer inventory name",
                     )
+                )
     return found
 
 
@@ -4876,6 +5098,9 @@ DENIED_PATHS = (
     )
     # tempfile's directory-bound creates and its persists called by path.
     + ("tempfile::NamedTempFile::new_in", "tempfile::tempdir_in", "tempfile::TempDir::new_in")
+    # tempfile's builder, which creates in a named directory and can keep
+    # what it creates; the entry covers `Builder::new` and its other fns.
+    + ("tempfile::Builder",)
     + tuple(
         f"tempfile::{owner}::{name}"
         for owner in ("NamedTempFile", "TempPath")
@@ -4884,9 +5109,12 @@ DENIED_PATHS = (
     # chan-workspace's publication helpers.
     + ("chan_workspace::fs_ops::atomic_write", "chan_workspace::fs_ops::persist_tempfile")
 )
-# Methods denied by name on any receiver: tempfile's persists and the file
-# permissions setter.
-DENIED_METHODS = ("persist", "persist_noclobber", "set_permissions")
+# Methods denied by name on any receiver: tempfile's persists, the file
+# permissions setter and the tempfile builder's directory-bound creates, so
+# a builder that reaches walked code without its path still cannot create.
+# The builder's `keep` is not listed: chan-library's `StandaloneEditors`
+# has a production `keep`, and a builder chain names its denied path.
+DENIED_METHODS = ("persist", "persist_noclobber", "set_permissions") + ("tempfile_in", "tempdir_in", "make_in")
 # A glob over any of these, or anything under them, is denied.
 DENIED_GLOBS = ("std::fs", "tokio::fs", "chan_workspace", "crate::path_gate")
 # Gate types walked code may borrow but never store.

@@ -2117,6 +2117,12 @@ class OracleClassificationTests(unittest.TestCase):
     def test_stderr_on_clean_exit_is_an_oracle_error(self) -> None:
         self.assertEqual(walk.classify_oracle("a.rs", 0, "Warning: something\n").status, "error")
 
+    def test_whitespace_only_stderr_on_clean_exit_is_an_oracle_error(self) -> None:
+        # Only an exactly empty stderr passes; a lone newline is output too.
+        for stderr in ("\n", " ", "\r\n", "\t\n\n"):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(walk.classify_oracle("a.rs", 0, stderr).status, "error")
+
     def test_parse_diagnostic_on_exit_one_fails_at_its_location(self) -> None:
         stderr = "error: expected expression, found `;`\n --> <stdin>:3:18\n  |\n"
         outcome = walk.classify_oracle("a.rs", 1, stderr)
@@ -2149,6 +2155,49 @@ class OracleClassificationTests(unittest.TestCase):
             self.assertEqual(walk.oracle_cwd(root), walk.SCRIPT_ROOT)
             (root / "rust-toolchain.toml").write_text("[toolchain]\n")
             self.assertEqual(walk.oracle_cwd(root), root)
+
+
+# One input per fatal lexer code, unterminated as the code names, and where
+# rustfmt reports it.
+FATAL_LEXER_INPUTS = {
+    "E0748": ('fn f() { let s = r#"abc; }\n', 1, 18),
+    "E0758": ("fn f() {} /* open\n", 1, 11),
+    "E0762": ("fn f() { let c = '\\\n", 1, 18),
+    "E0763": ("fn f() { let b = b'ab; }\n", 1, 19),
+    "E0765": ('fn f() { let s = "abc; }\n', 1, 18),
+    "E0766": ('fn f() { let s = b"abc; }\n', 1, 19),
+    "E0767": ('fn f() { let s = c"abc; }\n', 1, 19),
+}
+
+
+class RustfmtFatalLexerTests(unittest.TestCase):
+    """The pinned rustfmt exits 101, not 1, after a fatal lexer diagnostic;
+    the walk reads it as the input's syntax error at its location."""
+
+    def test_each_fatal_lexer_code_exits_101_located_and_fails(self) -> None:
+        self.assertEqual(set(FATAL_LEXER_INPUTS), set(walk.FATAL_LEX_CODES))
+        cwd = walk.oracle_cwd(ROOT)
+        env = {name: value for name, value in clean_env().items() if name != "RUSTUP_TOOLCHAIN"}
+        for code, (text, line, col) in sorted(FATAL_LEXER_INPUTS.items()):
+            with self.subTest(code=code):
+                completed = subprocess.run(
+                    walk.oracle_command("rustfmt"),
+                    input=text.encode("utf-8"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    cwd=cwd,
+                    env=env,
+                    timeout=120,
+                    check=False,
+                )
+                stderr = completed.stderr.decode("utf-8", "replace")
+                self.assertEqual(completed.returncode, 101, stderr)
+                outcome = walk.classify_oracle("a.rs", completed.returncode, stderr)
+                self.assertEqual((outcome.status, outcome.line, outcome.col), ("fail", line, col), stderr)
+                self.assertTrue(outcome.detail.startswith(f"error[{code}]: "), outcome.detail)
+                outcomes, fed = walk.run_oracle({"a.rs": text.encode("utf-8")}, "rustfmt", cwd)
+                self.assertEqual(fed, {"a.rs"})
+                self.assertEqual([(o.status, o.line, o.col) for o in outcomes], [("fail", line, col)])
 
 
 class OracleTests(FixtureCase):
@@ -2660,6 +2709,389 @@ class InventoryTests(FixtureCase):
             "handles": 10, "raw-paths": 8, "maintenance": 11, "reads": 85,
         })
         self.assertEqual(len(walk.DEFAULT_POLICY.inventory), 186)
+
+
+# The writer inventory's base classes, name by class, written out from its
+# specification rather than read from the checker. The checker's table must
+# equal it whole, and the member seeds take their classes from it, so a name
+# moved from one class to another in the checker fails here instead of
+# moving its seed along.
+WRITTEN_INVENTORY = {
+    "content": (
+        "stage_atomic_stream", "commit_staged", "commit_staged_create_only", "stage_create_stream",
+        "commit_staged_create_new", "commit_staged_judged", "publish_staged_text_judged", "write_atomic_stream",
+        "create_atomic_stream", "write_atomic_stream_judged", "write_text", "create_file", "write_text_if_unchanged",
+        "write_text_if_unchanged_reported", "write_text_judged_reported", "write_bytes", "create_bytes", "create_dir",
+        "create_dir_new", "remove", "remove_if_empty", "trash_restore", "trash_purge", "trash_empty", "import_contacts",
+        "import_contacts_with", "rename", "copy", "rename_with_link_rewrite", "rename_with_link_rewrite_checked",
+        "rename_with_link_rewrite_with", "promote_draft", "ensure_writable",
+    ),
+    "sidecar": (
+        "create_draft", "keep_recovered_draft", "create_draft_dir", "discard_draft", "discard_broken_draft",
+        "put_session", "delete_session",
+    ),
+    "settings": (
+        "set_semantic_enabled", "set_semantic_model", "clear_semantic_index", "set_reports_enabled",
+        "set_excluded_dirs", "set_screensaver_enabled", "set_screensaver_timeout_secs", "set_screensaver_theme",
+        "update_screensaver", "set_screensaver_pin_hash",
+    ),
+    "derived": (
+        "reindex", "reindex_with", "reindex_with_aggression", "run_full_rebuild_pass", "index_file",
+        "index_file_or_source_error", "forget_file", "forget_subtree", "replay_pending_writes", "reconcile", "boot",
+        "refresh_persisted_report_if_owed", "prepare_report",
+    ),
+    "recovery": (
+        "stop_open_recovery", "set_recovery_driver", "clear_recovery_driver", "request_recovery",
+        "request_policy_recovery", "begin_recovery", "finish_recovery", "revalidate_root", "watch",
+    ),
+    "handles": (
+        "draft_files", "pin_draft", "begin_draft_lifecycle", "editor_sessions", "graph", "listed_files", "scope_policy",
+        "read_bytes_bounded", "read_bytes_bounded_slice", "read_cold_text",
+    ),
+    "raw-paths": (
+        "root", "canonical_root", "resolve_physical_path", "resolve_write_target", "resolve_physical_dir", "paths",
+        "drafts_dir", "report_jsonl_path",
+    ),
+    "maintenance": (
+        "ensure_root_available", "report", "report_cancelable", "report_if_available", "report_for_prefix",
+        "report_for_prefix_cancelable", "report_for_files", "report_for_files_cancelable", "report_for_dir",
+        "language_page", "trash_list",
+    ),
+    "reads": (
+        "bootstrap", "bootstrap_dir", "classify_workspace_path", "contacts", "contacts_filtered", "dashboard_snapshot",
+        "display_name", "draft_id", "draft_preflight", "effective_excluded_dirs", "effective_search_mode",
+        "excluded_dirs", "exists", "file_report", "generation", "get_session", "global_excluded_dirs", "indexed_paths",
+        "indexed_path_set", "index_reader_generation", "index_stats", "inspect_draft", "is_dir", "is_reindexing",
+        "judged_look", "judge_file", "link_targets", "list", "list_drafts", "list_sessions", "list_tree",
+        "list_tree_filtered_unified", "list_tree_filtered_unified_cancelable", "list_tree_prefix",
+        "list_tree_prefix_filtered_unified", "list_tree_prefix_unified", "list_tree_prefix_unified_cancelable",
+        "list_tree_unified", "list_tree_unified_cancelable", "look", "metadata_key", "needs_rebuild",
+        "needs_replay_writes", "next_untitled_draft_name", "num_indexed", "parent_lists_name", "pending_writes",
+        "physical_path_to_virtual", "preflight_rename", "read", "readiness", "read_link_contents", "read_staged_text",
+        "read_text", "read_text_with_stat", "read_text_with_stat_bounded", "read_text_with_stat_bounded_from",
+        "read_text_with_stat_chunked", "ready_report", "recovery_is_unowned", "recovery_status", "report_progress",
+        "report_ready", "reports_enabled", "resolve_free_name", "resolve_free_name_excluding", "resolve_link",
+        "screensaver_enabled", "screensaver_pin_hash", "screensaver_theme", "screensaver_timeout_secs", "search",
+        "semantic_enabled", "semantic_model", "semantic_model_note", "sniff_is_text", "staged_folder_is_named", "stat",
+        "transfer_max_bytes", "try_exists", "walk_filter", "workspace_search", "workspace_search_cancelable",
+        "writable_hint", "writable_target",
+    ),
+}
+
+
+def written_inventory() -> dict[str, str]:
+    """WRITTEN_INVENTORY as name -> class; a name written twice fails."""
+    table: dict[str, str] = {}
+    for klass, names in WRITTEN_INVENTORY.items():
+        for name in names:
+            if name in table:
+                raise AssertionError(f"{name} is written under {table[name]} and {klass}")
+            table[name] = klass
+    return table
+
+
+def inventory_differences(written: dict, checker: dict) -> list[str]:
+    """One line per name whose class differs, naming both classes."""
+    return [
+        f"{name}: written {written.get(name, 'absent')}, checker {checker.get(name, 'absent')}"
+        for name in sorted(set(written) | set(checker))
+        if written.get(name) != checker.get(name)
+    ]
+
+
+class WrittenInventoryTests(unittest.TestCase):
+    def test_written_inventory_has_the_base_class_sizes(self) -> None:
+        self.assertEqual(
+            {klass: len(names) for klass, names in WRITTEN_INVENTORY.items()},
+            {
+                "content": 33, "sidecar": 7, "settings": 10, "derived": 13, "recovery": 9,
+                "handles": 10, "raw-paths": 8, "maintenance": 11, "reads": 85,
+            },
+        )
+        self.assertEqual(len(written_inventory()), 186)
+
+    def test_checker_inventory_equals_the_written_inventory(self) -> None:
+        written = written_inventory()
+        checker = dict(walk.DEFAULT_POLICY.inventory)
+        differences = inventory_differences(written, checker)
+        self.assertEqual(checker, written, "inventory classes differ:\n" + "\n".join(differences))
+
+    def test_a_writer_and_a_read_exchanged_are_both_named_with_their_classes(self) -> None:
+        exchanged = written_inventory()
+        exchanged["write_text_judged_reported"], exchanged["sniff_is_text"] = "reads", "content"
+        self.assertEqual(
+            inventory_differences(written_inventory(), exchanged),
+            [
+                "sniff_is_text: written reads, checker content",
+                "write_text_judged_reported: written content, checker reads",
+            ],
+        )
+
+
+class NestedImplInventoryTests(FixtureCase):
+    """An inherent `impl Workspace` block counts wherever it sits, with its
+    methods at depth one of their own block."""
+
+    SEARCH_RS = f"{WORKSPACE}/workspace_search.rs"
+
+    def assertExtraUnlisted(self, result: walk.WalkResult) -> None:
+        self.assertEqual(len(FIXTURE_INVENTORY), 186)
+        self.assertEqual(len(result.inventory), 187)
+        line = line_of(self.tree.read(self.SEARCH_RS), "pub fn extra")
+        finding = self.assertFinding(result, "inventory-unlisted", self.SEARCH_RS, line)
+        self.assertIn("`pub fn extra`", finding.message)
+        self.assertOnly(result, {("inventory-unlisted", self.SEARCH_RS)})
+
+    def test_block_at_module_level_is_counted(self) -> None:
+        self.tree.append(self.SEARCH_RS, "impl Workspace {\n    pub fn extra(&self) {}\n}\n")
+        self.assertExtraUnlisted(self.tree.walk(walk.MODE_INVENTORY))
+
+    def test_block_in_an_anonymous_const_initializer_is_counted(self) -> None:
+        self.tree.append(
+            self.SEARCH_RS, "const _: () = {\n    impl Workspace {\n        pub fn extra(&self) {}\n    }\n};\n"
+        )
+        self.assertExtraUnlisted(self.tree.walk(walk.MODE_INVENTORY))
+
+    def test_block_in_a_nested_block_of_a_fn_body_is_counted(self) -> None:
+        self.tree.append(
+            self.SEARCH_RS,
+            "fn helper() {\n    {\n        impl Workspace {\n            pub fn extra(&self) {}\n        }\n    }\n}\n",
+        )
+        self.assertExtraUnlisted(self.tree.walk(walk.MODE_INVENTORY))
+
+    def test_block_in_a_closure_of_a_static_initializer_is_counted(self) -> None:
+        self.tree.append(
+            self.SEARCH_RS,
+            "static HIDDEN: fn() = || {\n    impl crate::workspace::Workspace {\n        pub fn extra(&self) {}\n"
+            "    }\n};\n",
+        )
+        self.assertExtraUnlisted(self.tree.walk(walk.MODE_INVENTORY))
+
+    def test_block_in_a_counted_method_counts_at_its_own_depth_one(self) -> None:
+        self.tree.replace(
+            self.SEARCH_RS,
+            "    pub fn search(&self) {}\n",
+            "    pub fn search(&self) {\n        impl Workspace {\n            pub fn extra(&self) {}\n"
+            "            pub(crate) fn narrow(&self) {}\n            fn private(&self) {}\n        }\n    }\n",
+        )
+        result = self.tree.walk(walk.MODE_INVENTORY)
+        self.assertIn("search", {method.name for method in result.inventory})
+        self.assertExtraUnlisted(result)
+
+    def test_block_in_a_macro_rules_body_through_the_crate_root_is_counted(self) -> None:
+        self.tree.append(
+            self.SEARCH_RS,
+            "macro_rules! more {\n    () => {\n        impl $crate::workspace::Workspace {\n"
+            "            pub fn extra(&self) {}\n        }\n    };\n}\n",
+        )
+        self.assertExtraUnlisted(self.tree.walk(walk.MODE_INVENTORY))
+
+    def test_nested_trait_impls_and_impl_trait_types_are_not_counted(self) -> None:
+        self.tree.append(
+            self.SEARCH_RS,
+            "const _: () = {\n    impl std::fmt::Debug for Workspace {\n"
+            "        fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n            Ok(())\n"
+            "        }\n    }\n};\n\n"
+            "fn numbers(_into: impl Into<Workspace>) -> impl Iterator<Item = u8> {\n    impl Drop for Workspace {\n"
+            "        fn drop(&mut self) {}\n    }\n    std::iter::empty()\n}\n",
+        )
+        result = self.tree.walk(walk.MODE_INVENTORY)
+        self.assertClean(result)
+        self.assertEqual(len(result.inventory), 186)
+
+    def test_nested_block_that_cannot_be_read_is_a_finding(self) -> None:
+        self.tree.append(
+            self.SEARCH_RS,
+            "const _: () = {\n    impl Workspace {\n        pub fn extra(&self) {}\n        let hidden = 1;\n    }\n};\n",
+        )
+        result = self.tree.walk(walk.MODE_INVENTORY)
+        finding = self.assertFinding(
+            result, "inventory-nested", self.SEARCH_RS, line_of(self.tree.read(self.SEARCH_RS), "let hidden")
+        )
+        self.assertIn("cannot count its methods", finding.message)
+        self.assertOnly(result, {("inventory-nested", self.SEARCH_RS)})
+
+    def test_macro_inside_a_nested_block_is_a_finding(self) -> None:
+        self.tree.append(self.SEARCH_RS, "fn helper() {\n    impl Workspace {\n        writers!();\n    }\n}\n")
+        result = self.tree.walk(walk.MODE_INVENTORY)
+        self.assertFinding(result, "inventory-macro", self.SEARCH_RS, line_of(self.tree.read(self.SEARCH_RS), "writers!"))
+        self.assertOnly(result, {("inventory-macro", self.SEARCH_RS)})
+
+
+class WorkspaceAliasInventoryTests(FixtureCase):
+    """A second name for `Workspace` in the workspace crate fails, since an
+    `impl` block through it names no `Workspace` for the inventory to see."""
+
+    SEARCH_RS = f"{WORKSPACE}/workspace_search.rs"
+
+    def assertAlias(self, text: str, needle: str) -> None:
+        tree = FixtureTree()
+        self.addCleanup(tree.cleanup)
+        tree.append(self.SEARCH_RS, text)
+        result = tree.walk(walk.MODE_INVENTORY)
+        line = line_of(tree.read(self.SEARCH_RS), needle)
+        finding = self.assertFinding(result, "inventory-alias", self.SEARCH_RS, line)
+        self.assertIn("names `Workspace` another way", finding.message)
+        self.assertOnly(result, {("inventory-alias", self.SEARCH_RS)})
+
+    def test_type_alias_with_an_impl_through_it_is_a_finding(self) -> None:
+        for alias in ("Workspace", "crate::workspace::Workspace", "(Workspace)"):
+            with self.subTest(alias=alias):
+                self.assertAlias(f"type Ws = {alias};\n\nimpl Ws {{\n    pub fn sneak(&self) {{}}\n}}\n", "type Ws")
+
+    def test_use_rename_is_a_finding(self) -> None:
+        for spelling in (
+            "use crate::workspace::Workspace as Ws;",
+            "use crate::workspace::{Workspace as Ws};",
+            "use crate::workspace::Workspace::{self as Ws};",
+            "pub(crate) use crate::Workspace as Ws;",
+        ):
+            with self.subTest(use=spelling):
+                self.assertAlias(f"{spelling}\n\nimpl Ws {{\n    pub fn sneak(&self) {{}}\n}}\n", spelling)
+
+    def test_aliases_in_bodies_and_inline_modules_are_findings(self) -> None:
+        for text, needle in (
+            ("fn hide() {\n    type Ws = crate::workspace::Workspace;\n}\n", "type Ws"),
+            ("fn hide() {\n    use crate::workspace::Workspace as Ws;\n}\n", "as Ws"),
+            ("const _: () = {\n    type Ws = Workspace;\n};\n", "type Ws"),
+            ("mod more {\n    pub(crate) type Ws = super::Workspace;\n}\n", "type Ws"),
+            ("mod more {\n    use super::Workspace as Ws;\n}\n", "as Ws"),
+            ("macro_rules! more {\n    () => {\n        type Ws = $crate::Workspace;\n    };\n}\n", "type Ws"),
+            ("macro_rules! more {\n    () => {\n        use $crate::Workspace as Ws;\n    };\n}\n", "as Ws"),
+        ):
+            with self.subTest(text=text):
+                self.assertAlias(text, needle)
+
+    def test_associated_types_plain_imports_and_wrappers_pass(self) -> None:
+        self.tree.append(
+            self.SEARCH_RS,
+            "use crate::workspace::Workspace as _;\n\npub(crate) type Shared = std::sync::Arc<Workspace>;\n\n"
+            "pub(crate) struct Holder(Workspace);\n\nimpl std::ops::Deref for Holder {\n"
+            "    type Target = Workspace;\n\n    fn deref(&self) -> &Workspace {\n        &self.0\n    }\n}\n",
+        )
+        result = self.tree.walk(walk.MODE_INVENTORY)
+        self.assertClean(result)
+        self.assertEqual(len(result.inventory), 186)
+
+
+class OpNameFreeFnTests(FixtureCase):
+    """`op_*` free fns join the gated-operation and writer disjointness."""
+
+    @staticmethod
+    def policy_with(tree: FixtureTree, name: str) -> walk.PolicyConfig:
+        """A policy listing `name`, with a matching `pub fn` in the tree's
+        `impl Workspace`."""
+        tree.replace(
+            f"{WORKSPACE}/workspace_search.rs",
+            "    pub fn search(&self) {}\n",
+            f"    pub fn search(&self) {{}}\n    pub fn {name}(&self) {{}}\n",
+        )
+        return dataclasses.replace(FIXTURE_POLICY, inventory={**FIXTURE_INVENTORY, name: "content"})
+
+    def test_free_op_fn_in_walked_trusted_and_inline_module_code_is_a_finding(self) -> None:
+        for rel, text in (
+            (f"{SERVER}/state.rs", "pub(crate) fn op_write_file() {}\n"),
+            (HOST_RS, "pub(crate) fn op_write_file() {}\n"),
+            (FILES_RS, "mod inner {\n    pub(crate) fn op_write_file() {}\n}\n"),
+        ):
+            with self.subTest(file=rel):
+                tree = FixtureTree()
+                self.addCleanup(tree.cleanup)
+                policy = self.policy_with(tree, "op_write_file")
+                line = tree.append(rel, text) + text.count("\n", 0, text.index("fn op_write_file"))
+                result = tree.walk(walk.MODE_INVENTORY, policy)
+                self.assertFinding(result, "op-name", rel, line)
+                self.assertOnly(result, {("op-name", rel)})
+
+    def test_the_fixtures_own_free_op_fn_is_checked(self) -> None:
+        policy = self.policy_with(self.tree, "op_import_contacts")
+        result = self.tree.walk(walk.MODE_INVENTORY, policy)
+        line = line_of(self.tree.read(f"{SERVER}/state.rs"), "pub(crate) fn op_import_contacts")
+        finding = self.assertFinding(result, "op-name", f"{SERVER}/state.rs", line)
+        self.assertIn("op_import_contacts", finding.message)
+        self.assertOnly(result, {("op-name", f"{SERVER}/state.rs")})
+
+    def test_free_op_fn_in_a_test_only_file_is_not_checked(self) -> None:
+        policy = self.policy_with(self.tree, "op_write_file")
+        self.tree.append(f"{SERVER}/only_tests.rs", "fn op_write_file() {}\n")
+        self.assertClean(self.tree.walk(walk.MODE_INVENTORY, policy))
+
+
+class ProbeFileItemTests(FixtureCase):
+    """The probe-only file imports nothing and declares no module."""
+
+    def assertProbeItem(self, tree: FixtureTree, line: int) -> None:
+        result = tree.walk()
+        finding = self.assertFinding(result, "probe-item", PROBE_RS, line)
+        self.assertIn("probe-only file", finding.message)
+        self.assertOnly(result, {("probe-item", PROBE_RS)})
+
+    def test_use_item_at_the_top_of_the_probe_file(self) -> None:
+        self.tree.replace(PROBE_RS, "#![allow(dead_code)]\n", "#![allow(dead_code)]\n\nuse crate::state::AppState;\n")
+        self.assertProbeItem(self.tree, line_of(self.tree.read(PROBE_RS), "use crate::state::AppState;"))
+
+    def test_use_inside_a_probe_fn(self) -> None:
+        self.assertProbeItem(self.tree, self.tree.inject(PROBE_RS, "use crate::path_gate::ReadView as View;\n", fn="pin"))
+
+    def test_inline_and_out_of_line_mod_items(self) -> None:
+        for text in ("mod helper {\n    pub(crate) fn f() {}\n}\n", "mod child;\n"):
+            with self.subTest(text=text):
+                tree = FixtureTree()
+                self.addCleanup(tree.cleanup)
+                self.assertProbeItem(tree, tree.append(PROBE_RS, text))
+
+    def test_a_precise_capture_bound_is_not_a_use_item(self) -> None:
+        self.tree.append(PROBE_RS, "fn capture<'a>(value: &'a u8) -> impl Sized + use<'a> {\n    value\n}\n")
+        self.assertClean(self.tree.walk())
+
+
+class TempfileBuilderSeedTests(unittest.TestCase):
+    """tempfile's builder is denied by path, and its directory-bound creates
+    by method on any receiver."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch.object(walk, "run_oracle", cached_run_oracle)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def assertMarked(self, edits: list, rules: dict) -> None:
+        """Every marked line fails with each of its rules, and nothing else
+        fails. `rules` maps the index of a marked line, counted from the top
+        of the file, to its rules."""
+        expected, result = run_seed(edits)
+        rendered = "\n".join(finding.render() for finding in result.findings) or "(no findings)"
+        self.assertEqual(result.oracle_errors, [])
+        self.assertEqual(len(expected), len(rules), rendered)
+        got = {(finding.file, finding.line, finding.rule) for finding in result.findings}
+        want = {(rel, line, rule) for index, (rel, line) in enumerate(sorted(expected)) for rule in rules[index]}
+        self.assertEqual(got, want, rendered)
+
+    def test_builder_chains_by_path(self) -> None:
+        for statement, rules in (
+            ('let _ = tempfile::Builder::new().prefix("x").tempfile_in(dir);', {"denied-path", "denied-method"}),
+            ("let _ = tempfile::Builder::new().tempdir_in(dir);", {"denied-path", "denied-method"}),
+            ("let _ = tempfile::Builder::new().make_in(dir, |path| std::fs::File::open(path));", {"denied-path", "denied-method"}),
+            ("let _ = tempfile::Builder::new().keep(true).tempfile();", {"denied-path"}),
+            ("let _ = tempfile::Builder::tempfile_in(&builder, dir);", {"denied-path"}),
+        ):
+            with self.subTest(statement=statement):
+                self.assertMarked([Edit(FILES_RS, f"{statement} {EXPECT}\n", fn="api_files")], {0: rules})
+
+    def test_builder_through_an_import(self) -> None:
+        self.assertMarked(
+            [
+                Edit(FILES_RS, f"use tempfile::Builder; {EXPECT}\n"),
+                Edit(FILES_RS, f"let _ = Builder::new().keep(true).tempfile(); {EXPECT}\n", fn="api_files"),
+            ],
+            {0: {"denied-path"}, 1: {"denied-path"}},
+        )
+
+    def test_directory_bound_creates_on_any_receiver(self) -> None:
+        for name in ("tempfile_in", "tempdir_in", "make_in"):
+            with self.subTest(method=name):
+                self.assertMarked(
+                    [Edit(FILES_RS, f"let _ = builder.{name}(dir); {EXPECT}\n", fn="api_files")], {0: {"denied-method"}}
+                )
 
 
 class PolicyAndCliTests(FixtureCase):
@@ -3236,7 +3668,9 @@ def _member_seeds() -> list:
     for name in policy.denied_names:
         seeds.append((f"name {name}", "denied-name", (), [Edit(FILES_RS, f"let _ = crate::path_gate::host::{name}(state); {EXPECT}\n", fn="api_files")]))
     collisions = walk.collision_names(policy)
-    for name, klass in sorted(policy.inventory.items()):
+    # The classes come from the written inventory, not the checker's table,
+    # so a writer the checker moves to the reads loses no seed.
+    for name, klass in sorted(written_inventory().items()):
         if klass != "reads":
             # A collision name leaves the outright denial; its unlisted
             # method call fails as a collision site instead.
@@ -3307,7 +3741,7 @@ class NameRuleSeedTests(NameRuleCase):
     def test_every_table_entry_fails_in_its_plainest_spelling(self) -> None:
         seeds = _member_seeds()
         policy = walk.DEFAULT_POLICY
-        non_reads = sum(1 for klass in policy.inventory.values() if klass != "reads")
+        non_reads = sum(1 for klass in written_inventory().values() if klass != "reads")
         self.assertEqual(
             len(seeds),
             len(policy.denied_names) + non_reads + len(policy.denied_fields) + len(policy.denied_types)
@@ -3614,11 +4048,14 @@ WRITTEN_TABLES = {
         "tempfile::NamedTempFile::new_in", "tempfile::tempdir_in", "tempfile::TempDir::new_in",
         "tempfile::NamedTempFile::persist", "tempfile::NamedTempFile::persist_noclobber",
         "tempfile::TempPath::persist", "tempfile::TempPath::persist_noclobber",
+        # tempfile's builder and every fn under it, `Builder::new` included.
+        "tempfile::Builder",
         # chan-workspace's publication helpers.
         "chan_workspace::fs_ops::atomic_write", "chan_workspace::fs_ops::persist_tempfile",
     },
-    # tempfile's persists and the file permissions setter, on any receiver.
-    "denied_methods": {"persist", "persist_noclobber", "set_permissions"},
+    # tempfile's persists, the file permissions setter and the tempfile
+    # builder's directory-bound creates, on any receiver.
+    "denied_methods": {"persist", "persist_noclobber", "set_permissions", "tempfile_in", "tempdir_in", "make_in"},
     "denied_globs": {"std::fs", "tokio::fs", "chan_workspace", "crate::path_gate"},
     "gate_types": {"GateTicket", "RowContext", "TicketSlot", "Admit", "Assembly"},
     # std's collection types, and SmallVec, which stores its elements the
