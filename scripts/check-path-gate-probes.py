@@ -264,7 +264,9 @@ def macro_input(code: Sequence[Token]) -> dict[int, Token]:
         if name is None:
             continue
         after = index + 2
-        if name.text == "macro_rules" and after < len(code) and code[after].kind == "ident":
+        # `macro_rules! r#fake` defines `fake` just as `macro_rules! fake` does.
+        named = after < len(code) and code[after].kind in ("ident", "raw_ident")
+        if name.text == "macro_rules" and named:
             after += 1
         if after < len(code) and code[after].kind == "open":
             opens[after] = name

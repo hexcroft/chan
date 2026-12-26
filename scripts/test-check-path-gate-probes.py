@@ -884,6 +884,47 @@ class MarkerTest(ProbeCheckTest):
         self.write_module(replaced(PROBE_TEXT, planted, body))
         self.assert_cannot_run("`.write_text` is input to `macro_rules!` from line 12, not code")
 
+    def test_planted_access_inside_a_raw_named_macro_rules_body(self) -> None:
+        # The macro is never invoked, so rustc compiles the control clean
+        # without reaching its access; cargo answers every compile as it would
+        # for this module.
+        planted = f"    {PROBES['read'][1]} // gate-probe: read\n    {FOLLOWING['read'][0]}"
+        body = (
+            "    #[allow(unused_macros)]\n"
+            "    macro_rules! r#fake {\n"
+            "        () => {\n"
+            "            let view = state.workspace.read_view(); // gate-probe: read\n"
+            "            let _ = view;\n"
+            "        };\n"
+            "    }"
+        )
+        text = replaced(PROBE_TEXT, planted, body)
+        self.write_module(text)
+        self.cargo.sites = sites_of(text)
+        self.assert_cannot_run(
+            "gate_probe.rs:9: the 'read' probe's `.read_view` is input to `macro_rules!` "
+            "from line 7, not code"
+        )
+
+    def test_raw_named_macro_on_a_planted_line(self) -> None:
+        # `r#fake!` invokes `fake!`, and `macro_rules! r#fake` defines it.
+        planted = 'let _ = view.write_text("a.md", "x");'
+        for line, invoked in (
+            ('let _ = r#fake!(view.write_text("a.md", "x"));', "r#fake"),
+            ('macro_rules! r#fake { () => { view.write_text("a.md", "x") }; }', "macro_rules"),
+        ):
+            with self.subTest(invoked=invoked):
+                self.write_module(replaced(PROBE_TEXT, planted, line))
+                self.assert_cannot_run(f"the 'mutator' probe's line invokes `{invoked}!`")
+
+    def test_planted_access_inside_a_raw_named_macro_opened_on_an_earlier_line(self) -> None:
+        planted = '    let _ = view.write_text("a.md", "x"); // gate-probe: mutator'
+        split = '    let _ = r#fake!(view\n        .write_text("a.md", "x")); // gate-probe: mutator'
+        self.write_module(replaced(PROBE_TEXT, planted, split))
+        self.assert_cannot_run(
+            "the 'mutator' probe's `.write_text` is input to `r#fake!` from line 12, not code"
+        )
+
     def test_a_keyword_before_a_bang_is_not_a_macro(self) -> None:
         planted = "if !false { let _ = &state.workspace.cell; }"
         text = replaced(PROBE_TEXT, "let _ = &state.workspace.cell;", planted)
