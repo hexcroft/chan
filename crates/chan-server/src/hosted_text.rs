@@ -9,18 +9,21 @@
 //! tenant's state for that call alone, takes the workspace and the gate's
 //! generation in one snapshot of the cell without waiting for it, and holds
 //! that workspace weak until it first uses it, so no reset's or import's
-//! drain waits for a call that is parked. Every admission of the call is
-//! checked against that generation. A wait before the call issues anything
-//! ends by [`HOSTED_ISSUE_WAIT`] from the call's start, answering busy with
-//! nothing issued, wherever ending it leaves nothing done; the few a cut
-//! could leave half done run on and are named where they wait (a settlement
-//! of a document session's standing intent, and on the disk path the job
-//! that opens the stage, the body's feed, the commit job's turn on the pool
-//! and its looks before its issue point, and the eviction or retirement
-//! before its publication), and each issue point reads the deadline again,
-//! so nothing issues past it. A disk-path write that published nothing takes
-//! back the folders it made under admissions of their own, bounded by their
-//! own waits and of no generation, after its answer is decided.
+//! drain waits for a call that is parked. A gate closed to the call answers
+//! it busy right after that snapshot, before anything of the workspace is
+//! looked at; one that closes later refuses the call's first admission.
+//! Every admission of the call is checked against that generation. A wait
+//! before the call issues anything ends by [`HOSTED_ISSUE_WAIT`] from the
+//! call's start, answering busy with nothing issued, wherever ending it
+//! leaves nothing done; the few a cut could leave half done run on and are
+//! named where they wait (a settlement of a document session's standing
+//! intent, and on the disk path the job that opens the stage, the body's
+//! feed, the commit job's turn on the pool and its looks before its issue
+//! point, and the eviction or retirement before its publication), and each
+//! issue point reads the deadline again, so nothing issues past it. A
+//! disk-path write that published nothing takes back the folders it made
+//! under admissions of their own, bounded by their own waits and of no
+//! generation, after its answer is decided.
 //!
 //! A read serves what holds the path: a live document's text, with its base
 //! and no time; a live drawing's scene view, with neither; and a cold file's
@@ -107,8 +110,11 @@ impl HostedAdapter {
 
     /// The frame of a call of `path` ([`Call`]), taken before it touches the
     /// path: the tenant's state, the path's key, one snapshot of the cell and
-    /// the gate's generation, and the call's deadline.
-    async fn call(&self, path: &str) -> Result<Call, HostedTextError> {
+    /// the gate's generation, and the call's deadline. A gate closed to `op`
+    /// is busy here, so the call asks for no inventory, look, lane slot or
+    /// admission; one that closes after this look refuses the call's first
+    /// admission.
+    async fn call(&self, path: &str, op: Op) -> Result<Call, HostedTextError> {
         let deadline = Instant::now() + HOSTED_ISSUE_WAIT;
         let state = self.state.upgrade().ok_or(HostedTextError::Closed)?;
         let key = crate::routes::session_path(path).map_err(other)?;
@@ -116,6 +122,9 @@ impl HostedAdapter {
             StateAccessError::Busy | StateAccessError::Reopening => HostedTextError::Busy,
             StateAccessError::Missing => HostedTextError::Closed,
         })?;
+        if !state.gate.admits(op) {
+            return Err(HostedTextError::Busy);
+        }
         #[cfg(test)]
         holds::SNAPSHOT
             .run_on_pool(&state.workspace_root, &key)
@@ -140,7 +149,7 @@ impl HostedText for HostedAdapter {
         _expected_base: Option<HostedBase>,
         _cancel: Arc<AtomicBool>,
     ) -> HostedFuture<'_, HostedPage> {
-        hosted(async move { self.call(&path).await?.read(offset).await })
+        hosted(async move { self.call(&path, Op::Read).await?.read(offset).await })
     }
 
     fn write(
@@ -152,7 +161,7 @@ impl HostedText for HostedAdapter {
         cancel: Arc<AtomicBool>,
     ) -> HostedFuture<'_, HostedWritten> {
         hosted(async move {
-            let call = self.call(&path).await?;
+            let call = self.call(&path, Op::Write).await?;
             call.write(content, expected_base, expected_mtime_ns, cancel)
                 .await
         })
@@ -593,11 +602,14 @@ impl Call {
     /// path. A publication not confirmed is unflushed with no base, and one
     /// whose call failed without telling is unrecorded; a commit that left
     /// nothing at the name, a failed look or stage is the workspace's error
-    /// as chan-llm converts it; a job of the write that did not return is
-    /// its words. The lane's refusals, a freeze (one the publication's
-    /// admission met included) and a deadline missed are busy; a cancel
-    /// flag read before the issue point, or at it, is cancelled. Its refusal is boxed, since a [`HostedTextError`] is large
-    /// to return by value.
+    /// as chan-llm converts it, the create-only refusal of an entry the
+    /// publication's admission found at the name included; a job of the
+    /// write that did not return is its words. The lane's refusals, a freeze
+    /// (one the publication's admission met included), a removed session
+    /// that admission cannot evict yet and a deadline missed are busy; a
+    /// cancel flag read before the issue point, or at it, is cancelled. Its
+    /// refusal is boxed, since a [`HostedTextError`] is large to return by
+    /// value.
     fn disk_answer(
         &self,
         written: Result<DiskWrite, DiskWriteError>,
@@ -2986,14 +2998,15 @@ mod tests {
     /// whatever its call's cancel flag says once its issue point passed (the
     /// test sets it right there): the written file's time where the one
     /// look after the publication held the file the write made and that
-    /// file holds the body, never the time of another file at the name
-    /// right after that look; no time where another file was renamed over
-    /// the name before that look, where another file held the name at the
-    /// look and the written one was put back right after it, or where the
-    /// file was rewritten in place with other bytes of the same length and
-    /// its time put back; unflushed with no base where the name was gone at
-    /// the look or the folder's sync failed; unrecorded where the
-    /// publication call itself failed. A write to a missing path creates
+    /// file holds the body, never the time of another file renamed over the
+    /// name between that look's open of the name and its stat, nor of one
+    /// at the name right after that look; no time where another file was
+    /// renamed over the name before that look, where another file held the
+    /// name at the look and the written one was put back right after it, or
+    /// where the file was rewritten in place with other bytes of the same
+    /// length and its time put back; unflushed with no base where the name
+    /// was gone at the look or the folder's sync failed; unrecorded where
+    /// the publication call itself failed. A write to a missing path creates
     /// only: a file another writer makes, and a page attaches to, while the
     /// write is held before its first admission, is kept and answered as
     /// the write conflict, whether it holds other text or the write's own,
@@ -3011,7 +3024,7 @@ mod tests {
         std::fs::create_dir(&notes).unwrap();
         let folder = durability_hooks::node(&notes).unwrap();
         for leaf in [
-            "a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md", "h.md",
+            "a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md", "h.md", "i.md",
         ] {
             std::fs::write(notes.join(leaf), "old\n").unwrap();
         }
@@ -3108,6 +3121,44 @@ mod tests {
             applied_base: None,
         }));
 
+        // Between the one look's open of the name and its stat, another file
+        // B of its own time is renamed over the name in the same folder, the
+        // written file A linked at another name first to be read after: the
+        // look's handle holds A, so only a stat read by name meets B. The
+        // link and the rename move A's change time before the look reads it
+        // through the handle, so the check of A against the body still holds.
+        let (kept, late) = (fx.root.path().join("i.kept"), fx.root.path().join("i.late"));
+        std::fs::write(&late, "late\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&late)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+            .unwrap();
+        let replace = chan_workspace::written_look_hooks::after_open(
+            &fx.workspace.root().join("notes/i.md"),
+            {
+                let (target, kept, late) = (path("i.md"), kept.clone(), late.clone());
+                move || {
+                    std::fs::hard_link(&target, &kept).unwrap();
+                    std::fs::rename(&late, &target).unwrap();
+                }
+            },
+        );
+        let (after_open, reached_i) = reported(&fx, "i.md", body, |_| Ok(())).await;
+        drop(replace);
+        let opened_file = (std::fs::read_to_string(&kept).ok(), fx.mtime_ns("i.kept"));
+        let name_time = fx.mtime_ns("notes/i.md");
+        assert!(
+            opened_file.0.as_deref() == Some(body) && opened_file.1 != name_time,
+            "fixture: A held the body, of another time than B's at the name once the write \
+             answered: {opened_file:?}, B's time {name_time}"
+        );
+        let opened_time = answer(&Ok(HostedWritten {
+            mtime_ns: Some(opened_file.1),
+            applied_base: None,
+        }));
+
         let in_place = after_publication(folder, "d.md", {
             let target = path("d.md");
             move || {
@@ -3158,6 +3209,12 @@ mod tests {
                     read("h.md")
                 ),
                 (
+                    "another file at the name between the look's open and its stat",
+                    after_open,
+                    reached_i,
+                    read("i.md")
+                ),
+                (
                     "rewritten in place, its time put back",
                     rewritten,
                     reached_d,
@@ -3201,6 +3258,12 @@ mod tests {
                     held_time,
                     true,
                     Some(body.to_owned())
+                ),
+                (
+                    "another file at the name between the look's open and its stat",
+                    opened_time,
+                    true,
+                    Some("late\n".to_owned())
                 ),
                 (
                     "rewritten in place, its time put back",
@@ -3350,18 +3413,21 @@ mod tests {
     /// A hosted write goes to the disk path where no document session takes
     /// its path: a session another program's removal of its file left
     /// removed, still registered, is evicted and the write lands create-only
-    /// with no `$mcp` update sent or recorded; a history retiring with no
-    /// file at its name is retired and the write lands create-only, and a
-    /// file another writer puts at the name before the commit, or before
-    /// the admission's own look at the name, is kept and answered as the
-    /// write conflict; a freeze that admission finds is busy at once, even
-    /// once it is let go before the write reads it. A write whose session a
-    /// close takes at each of its dispatches, a page attaching again between
-    /// them, is busy once they run out, nothing applied.
+    /// with no `$mcp` update sent or recorded, and one whose slot still owes
+    /// the store a step is busy, nothing written and the session left
+    /// registered; a history retiring with no file at its name is retired
+    /// and the write lands create-only, and a file another writer puts at
+    /// the name before the commit, or before the admission's own look at the
+    /// name, is kept and answered as the write conflict naming its time; a
+    /// freeze that admission finds is busy at once, even once it is let go
+    /// before the write reads it. A write whose session a close takes at
+    /// each of its dispatches, a page attaching again between them, is busy
+    /// once they run out, nothing applied.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_writes_take_a_removed_session_and_a_gone_history_to_the_disk_path() {
         let fx = Arc::new(fixture());
         a_removed_session_is_evicted_for_the_disk_path(&fx).await;
+        an_unsettled_removal_is_busy(&fx).await;
         a_gone_history_is_retired_for_the_disk_path(&fx).await;
         a_gone_history_meets_its_admission(&fx).await;
         sessions_closed_at_every_dispatch_answer_busy(&fx).await;
@@ -3429,6 +3495,48 @@ mod tests {
         );
     }
 
+    /// A clean session whose file another program removed, the removal
+    /// reconciled so the session is removed and still registered, whose slot
+    /// still owes the store a step, as a removal whose history's retirement
+    /// failed leaves it. Nothing here runs the step that would settle it, so
+    /// the disk path's admission cannot evict the session: the write is
+    /// busy, nothing written or recorded, and the session stays registered,
+    /// its slot as it was.
+    async fn an_unsettled_removal_is_busy(fx: &Fixture) {
+        use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
+        let docs = &fx.state.doc_sessions;
+        fx.put("u.md", "one\n");
+        let page = Page::attach(fx, "u.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        std::fs::remove_file(fx.root.path().join("u.md")).unwrap();
+        let removal = WatchEvent::file(WatchKind::Removed, "u.md", WorkspaceGeneration::default());
+        docs.reconcile_event(&fx.workspace, removal).await;
+        session.test_backdate_pending_removal();
+        docs.reconcile_pending(&fx.workspace).await;
+        session.test_unsettle_lineage();
+        let registered = || {
+            docs.get("u.md")
+                .is_some_and(|live| Arc::ptr_eq(&live, &session))
+        };
+        assert!(
+            session.is_removed() && registered() && session.test_lineage_unsettled(),
+            "fixture: the session is removed, still registered, its lineage unsettled"
+        );
+        let written = fx.write("u.md", "two\n", None, None).await;
+        assert_eq!(
+            (
+                answer(&written),
+                file_of(fx, "u.md").0,
+                mcp_records(fx),
+                registered(),
+                session.test_lineage_unsettled()
+            ),
+            (busy(), None, 0, true, true),
+            "an unsettled removal: (the answer, the file, the store's `$mcp` records, the \
+             session still registered, its lineage still unsettled)"
+        );
+    }
+
     /// A history retiring with no file at its name: the write lands
     /// create-only once it is retired; a file another writer puts at the
     /// name while the write is held at its commit's handover is kept.
@@ -3490,7 +3598,7 @@ mod tests {
     /// admission meets what the look at its history did not: a file another
     /// writer puts at the name before the admission's preparation looks
     /// there is kept, and the write, which creates only there, is the write
-    /// conflict, naming no time, since that look reads none; a freeze the
+    /// conflict, naming the time of the file that look found; a freeze the
     /// preparation finds, let go before the write reads what its admission
     /// answered, is busy at once, nothing written and the write not judged
     /// again.
@@ -3528,7 +3636,7 @@ mod tests {
         let frozen_meanwhile = fx.write("g4.md", "new\n", None, None).await;
 
         let conflict = answer(&Err(HostedTextError::Other(LlmError::WriteConflict {
-            current_mtime_ns: None,
+            current_mtime_ns: file_of(fx, "g3.md").1,
         })));
         assert_eq!(
             [
@@ -3725,9 +3833,10 @@ mod tests {
     }
 
     /// A read and a write while the gate is closed, as a reset's or an
-    /// import's root fence closes it: each busy at its admission, the read
-    /// reading no file, the write writing none and leaving nothing in the
-    /// folder or the store, and nothing holding the path.
+    /// import's root fence closes it: each busy at once, before the history
+    /// index is inventoried, the read reading no file, the write writing
+    /// none and leaving nothing in the folder or the store, and nothing
+    /// holding the path.
     async fn calls_through_a_closed_gate() -> Arm {
         let fx = fixture();
         fx.put("a.md", "kept\n");
@@ -3742,11 +3851,35 @@ mod tests {
                 answer(&written),
                 file_of(&fx, "a.md"),
                 fx.cold_reads("a.md"),
+                crate::doc_sessions::job_holds::inventories(fx.workspace.root()),
                 fx.store() == store,
                 temporaries(fx.root.path()),
                 fx.state.gate.test_users("a.md"),
             ),
-            (busy(), busy(), kept, 0, true, vec![], 0),
+            (busy(), busy(), kept, 0, 0, true, vec![], 0),
+        )
+    }
+
+    /// A read and a write while the gate is closed of a path whose folder on
+    /// the way is a file: each busy, as every call through a closed gate is,
+    /// never the failure a look at that path would answer, since no look is
+    /// made.
+    async fn calls_through_a_closed_gate_past_a_file() -> Arm {
+        let fx = fixture();
+        fx.put("f", "a file\n");
+        let kept = file_of(&fx, "f");
+        fx.state.gate.test_close();
+        let read = fx.read("f/a.md", 0).await;
+        let written = fx.write("f/a.md", "new\n", None, None).await;
+        arm(
+            "a closed gate, a file on the way",
+            (
+                read_answer(read),
+                answer(&written),
+                file_of(&fx, "f"),
+                crate::doc_sessions::job_holds::inventories(fx.workspace.root()),
+            ),
+            (busy(), busy(), kept, 0),
         )
     }
 
@@ -3797,17 +3930,18 @@ mod tests {
     }
 
     /// A hosted call answers by the tenant's state: closed where the
-    /// tenant's state is gone and busy where its workspace cell is held,
-    /// neither reaching the history index, the gate or the file; busy where
-    /// the gate is closed, the read reading no file and the write writing
-    /// nothing. A write whose session a close takes after its lookup is
-    /// judged again and lands on the disk path.
+    /// tenant's state is gone and busy where its workspace cell is held or
+    /// the gate is closed, none of them reaching the history index or the
+    /// file, the gate admitting nothing; busy through a closed gate also
+    /// where a look at the path would fail. A write whose session a close
+    /// takes after its lookup is judged again and lands on the disk path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hosted_calls_answer_closed_and_busy_by_state() {
         let arms = vec![
             calls_of_a_gone_state().await,
             calls_while_the_cell_is_held().await,
             calls_through_a_closed_gate().await,
+            calls_through_a_closed_gate_past_a_file().await,
             a_session_closed_after_its_lookup().await,
         ];
         let (seen, owed): (Vec<_>, Vec<_>) = arms.into_iter().unzip();
@@ -3815,10 +3949,11 @@ mod tests {
             seen, owed,
             "each arm: (a gone state, a held cell) the read's and the write's answers, the \
              file, the cold reads, the inventories begun, and for a held cell the gate's \
-             attempts; (a closed gate) the answers, the file, the cold reads, the store as it \
-             was, the temporaries left, the path's holders and waiters; (a session closed \
-             after its lookup) the answer, the times judged again, the file, the page's \
-             updates frames, the store's `$mcp` records"
+             attempts; (a closed gate) the answers, the file, the cold reads, the inventories \
+             begun, the store as it was, the temporaries left, the path's holders and \
+             waiters; (a closed gate, a file on the way) the answers, the file on the way, \
+             the inventories begun; (a session closed after its lookup) the answer, the times \
+             judged again, the file, the page's updates frames, the store's `$mcp` records"
         );
     }
 

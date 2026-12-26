@@ -452,6 +452,7 @@ impl DiskWriter {
 
 /// What a disk-path write's admission to its path answers where nothing
 /// refused it with an error ([`DocRegistry::disk_writer`]).
+#[must_use]
 pub(crate) enum DiskAdmission {
     /// The path is the disk path's: the publication runs under this lock.
     Writer(DiskWriter),
@@ -464,6 +465,32 @@ pub(crate) enum DiskAdmission {
     /// own look or by the destination's preparation, which leaves what
     /// [`Destination::Frozen`] says: nothing was published.
     Frozen,
+    /// A removed session at the path that the eviction cannot take yet: its
+    /// record slot owes the store a step that its repair settles once the
+    /// store answers (its lineage unsettled, a step in flight or unsettled,
+    /// a journal owed). Nothing was evicted, retired or published. A live
+    /// session at the name of a history proved gone that holds text its
+    /// file lacks ([`Destination::Occupied`]) is answered the same. A caller
+    /// that answers it as an error answers
+    /// [`DocRegistry::removal_unsettled`].
+    Unsettled,
+    /// An entry at the name of a history proved gone, where the publication
+    /// would create only, found by the look of the destination's
+    /// preparation, with the time of a regular file there and none for a
+    /// folder or another entry: nothing was retired or published. A caller
+    /// that answers it as an error answers [`ChanError::PathAlreadyExists`].
+    NameTaken { mtime_ns: Option<i64> },
+}
+
+/// What the end of a disk-path admission to a removed session's or a gone
+/// history's path answers where nothing refused it with an error
+/// ([`DocRegistry::retired_writer`]), each as the [`DiskAdmission`] of its
+/// name.
+enum Retired {
+    Writer(DiskWriter),
+    Frozen,
+    Unsettled,
+    NameTaken { mtime_ns: Option<i64> },
 }
 
 /// What an upload is admitted to at its path ([`DocRegistry::upload_writer`]).
@@ -6151,6 +6178,27 @@ impl DocSession {
                 .is_some_and(|held| held.note == IntentNote::MaybePublished)
         });
         (held, self.lock_state().intent_outstanding)
+    }
+
+    /// Leave this session's slot, free, with its lineage unsettled and its
+    /// record step owed, as a removal whose history's retirement failed
+    /// leaves it ([`DeleteHold::retire_removed`]): the slot is not reapable
+    /// until a record step settles it.
+    #[cfg(test)]
+    pub(crate) fn test_unsettle_lineage(&self) {
+        self.record_slot
+            .try_lock()
+            .expect("the slot is free")
+            .lineage_unsettled = true;
+        self.lock_state().recovery_pending = true;
+    }
+
+    /// Whether this session's slot, free, holds its lineage unsettled.
+    #[cfg(test)]
+    pub(crate) fn test_lineage_unsettled(&self) -> bool {
+        self.record_slot
+            .try_lock()
+            .is_ok_and(|slot| slot.lineage_unsettled)
     }
 
     /// Call `hook` with this session's path where its next push or
@@ -12498,9 +12546,12 @@ pub(crate) mod job_holds {
     /// path.
     pub(crate) static DESTINATION: Hold = Hold::new();
     /// In the disk path's admission ([`super::DocRegistry::disk_writer`]),
-    /// once a removed session's eviction or a gone history's retirement has
+    /// once its end at a removed session's or a gone history's path has
     /// answered with no error and before the admission answers, on the
-    /// admission's own task: a step there must not wait.
+    /// admission's own task: a step there must not wait. It runs whatever
+    /// that end answered: the path's lock once an eviction or a retirement
+    /// ran, or a freeze, an unsettled removal or a taken name it found
+    /// before either ran.
     pub(crate) static ADMITTED: Hold = Hold::new();
 
     static INVENTORIES: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
@@ -12882,6 +12933,8 @@ impl DocRegistry {
     }
 
     /// Evict `session`, removed, under `cover`, a lease that covers its path.
+    /// A removal that is not settled ([`Self::evict_settled`]) is the error
+    /// [`Self::removal_unsettled`].
     async fn evict_removed<G: Send + 'static>(
         &self,
         session: &Arc<DocSession>,
@@ -12889,6 +12942,23 @@ impl DocRegistry {
         cover: Lease,
         guards: G,
     ) -> Result<G, ChanError> {
+        self.evict_settled(session, workspace, cover, guards)
+            .await?
+            .ok_or_else(Self::removal_unsettled)
+    }
+
+    /// [`Self::evict_removed`], answering `None`, nothing taken, where the
+    /// removal is not settled: the session's record slot owes the store a
+    /// step that its repair settles (its lineage unsettled, a step in flight
+    /// or unsettled, a journal owed), or the session is no longer removed,
+    /// is closed, is marked by a move or is no longer registered.
+    async fn evict_settled<G: Send + 'static>(
+        &self,
+        session: &Arc<DocSession>,
+        workspace: &Arc<Workspace>,
+        cover: Lease,
+        guards: G,
+    ) -> Result<Option<G>, ChanError> {
         let io = session.lock_io(cover).await;
         let slot = session.hold_slot().await;
         if !slot.slot.reapable()
@@ -12899,7 +12969,7 @@ impl DocRegistry {
                 .get(&session.path)
                 .is_some_and(|s| Arc::ptr_eq(&s, session))
         {
-            return Err(Self::removal_unsettled());
+            return Ok(None);
         }
         let (_slot, _io, guards) = retire_history(
             workspace,
@@ -12922,7 +12992,7 @@ impl DocRegistry {
             session.attach_count.store(0, Ordering::Relaxed);
             sessions.remove(&session.path);
         }
-        Ok(guards)
+        Ok(Some(guards))
     }
 
     /// The error of a removal that is not settled: a session the eviction
@@ -12959,25 +13029,50 @@ impl DocRegistry {
         held: &Lease,
     ) -> Result<Destination, ChanError> {
         let cover = self.covering(held, path)?;
+        if self.look_at_destination(path, workspace).await?.is_some() {
+            return Err(ChanError::PathAlreadyExists(path.to_owned()));
+        }
+        self.prepare_looked(path, workspace, held, cover).await
+    }
+
+    /// The look of [`Self::prepare_destination`] at `path`, on the blocking
+    /// pool once the history index is inventoried: `None` where nothing has
+    /// the name, and for an entry there the time of a regular file, none
+    /// for a folder or another entry.
+    async fn look_at_destination(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+    ) -> Result<Option<Option<i64>>, ChanError> {
         self.ensure_inventory(workspace).await;
         let (ws, at) = (Arc::clone(workspace), path.to_owned());
         tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             job_holds::DESTINATION.run(ws.root(), &at);
-            if !matches!(
-                recovery::classify_recorded_file(&ws, &at)?,
-                WorkspacePath::Missing
-            ) {
-                return Err(ChanError::PathAlreadyExists(at));
-            }
-            match ws.look(&at) {
-                Look::Absent(_) => Ok(()),
-                Look::Present(_) => Err(ChanError::PathAlreadyExists(at)),
-                Look::NoLook(error) | Look::CannotBeRead { error, .. } => Err(error),
-            }
+            let mtime_ns = match recovery::classify_recorded_file(&ws, &at)? {
+                WorkspacePath::Missing => match ws.look(&at) {
+                    Look::Absent(_) => return Ok(None),
+                    Look::Present(looked) => looked.stat().mtime_ns,
+                    Look::NoLook(error) | Look::CannotBeRead { error, .. } => return Err(error),
+                },
+                WorkspacePath::Regular(stat) => stat.mtime_ns,
+                WorkspacePath::Directory(_) | WorkspacePath::Special(_) => None,
+            };
+            Ok(Some(mtime_ns))
         })
         .await
-        .map_err(|e| ChanError::Io(e.to_string()))??;
+        .map_err(|e| ChanError::Io(e.to_string()))?
+    }
+
+    /// [`Self::prepare_destination`] once its look found nothing at `path`,
+    /// under `held` and `cover`, a share of a lease that covers the path.
+    async fn prepare_looked(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+        held: &Lease,
+        cover: Lease,
+    ) -> Result<Destination, ChanError> {
         if self.freezes.held() {
             return Ok(Destination::Frozen);
         }
@@ -13394,11 +13489,12 @@ impl DocRegistry {
     /// Answers the path's lock ([`DiskAdmission::Writer`]) where no session
     /// and no stored history holds the path, or once a removed session is
     /// evicted or a history proved gone is retired; a session's
-    /// ([`DiskAdmission::Session`]) where one of those holds it; and the
-    /// freeze ([`DiskAdmission::Frozen`]) where the registry's editors were
-    /// found frozen before that eviction or retirement. A file found at the
-    /// name of a history proved gone is the error
-    /// [`ChanError::PathAlreadyExists`] ([`Self::prepare_destination`]).
+    /// ([`DiskAdmission::Session`]) where one of those holds it; the freeze
+    /// ([`DiskAdmission::Frozen`]) where the registry's editors were found
+    /// frozen before that eviction or retirement; an unsettled removal
+    /// ([`DiskAdmission::Unsettled`]) where the eviction cannot take the
+    /// removed session yet; and the name taken ([`DiskAdmission::NameTaken`])
+    /// where an entry is found at the name of a history proved gone.
     ///
     /// The eviction of a removed session or the retirement of a history
     /// proved gone is not cut by the cutoff, nor by a hosted call's cancel
@@ -13460,42 +13556,60 @@ impl DocRegistry {
         .map_err(Refused::Failed)?;
         #[cfg(test)]
         job_holds::ADMITTED.run(workspace.root(), path);
-        Ok(admitted.map_or(DiskAdmission::Frozen, DiskAdmission::Writer))
+        Ok(match admitted {
+            Retired::Writer(writer) => DiskAdmission::Writer(writer),
+            Retired::Frozen => DiskAdmission::Frozen,
+            Retired::Unsettled => DiskAdmission::Unsettled,
+            Retired::NameTaken { mtime_ns } => DiskAdmission::NameTaken { mtime_ns },
+        })
     }
 
     /// The end of an admission to a path whose session is removed
     /// (`retired`) or whose history is proved gone: the session evicted, or
     /// the history retired, and the path's lock answered for a publication
-    /// that creates the file unless one is back at the name. None while the
-    /// registry's editors are frozen: at its own look, or as the
+    /// that creates the file unless one is back at the name. Frozen while
+    /// the registry's editors are frozen: at its own look, or as the
     /// destination's preparation finds them ([`Destination::Frozen`]).
+    /// Unsettled where the eviction finds the removal not settled
+    /// ([`Self::evict_settled`]), or the preparation a live session at the
+    /// name that holds text its file lacks ([`Destination::Occupied`]). The
+    /// name taken, with the time of a regular file there, where the
+    /// preparation's look finds an entry at the name
+    /// ([`Self::look_at_destination`]). None of those publishes anything.
     async fn retired_writer(
         &self,
         workspace: &Arc<Workspace>,
         path: &str,
         retired: Option<DocWriter>,
         hold: PathHold,
-    ) -> Result<Option<DiskWriter>, ChanError> {
+    ) -> Result<Retired, ChanError> {
         if self.freezes.held() {
-            return Ok(None);
+            return Ok(Retired::Frozen);
         }
         let mut create_only = true;
+        let cover = self.covering(&hold.lease, path)?;
         if let Some(writer) = retired {
-            let cover = self.covering(&hold.lease, path)?;
-            self.evict_removed(&writer.session, workspace, cover, ())
+            let evicted = self
+                .evict_settled(&writer.session, workspace, cover, ())
                 .await?;
+            if evicted.is_none() {
+                return Ok(Retired::Unsettled);
+            }
             create_only = !file_is_back(workspace, path).await;
         } else {
+            if let Some(mtime_ns) = self.look_at_destination(path, workspace).await? {
+                return Ok(Retired::NameTaken { mtime_ns });
+            }
             match self
-                .prepare_destination(path, workspace, &hold.lease)
+                .prepare_looked(path, workspace, &hold.lease, cover)
                 .await?
             {
                 Destination::Ready => {}
-                Destination::Occupied => return Err(Self::removal_unsettled()),
-                Destination::Frozen => return Ok(None),
+                Destination::Occupied => return Ok(Retired::Unsettled),
+                Destination::Frozen => return Ok(Retired::Frozen),
             }
         }
-        Ok(Some(DiskWriter {
+        Ok(Retired::Writer(DiskWriter {
             _hold: hold,
             create_only,
         }))
@@ -13625,10 +13739,14 @@ impl DocRegistry {
                 }
             };
             let admitted = self.retired_writer(workspace, path, retired, hold).await;
-            return Ok(match admitted.map_err(UploadAdmitError::Disk)? {
-                Some(writer) => UploadWriter::Disk(writer),
-                None => UploadWriter::Unretired,
-            });
+            return match admitted.map_err(UploadAdmitError::Disk)? {
+                Retired::Writer(writer) => Ok(UploadWriter::Disk(writer)),
+                Retired::Frozen => Ok(UploadWriter::Unretired),
+                Retired::Unsettled => Err(UploadAdmitError::Disk(Self::removal_unsettled())),
+                Retired::NameTaken { .. } => Err(UploadAdmitError::Disk(
+                    ChanError::PathAlreadyExists(path.to_owned()),
+                )),
+            };
         }
         Err(UploadAdmitError::Busy)
     }

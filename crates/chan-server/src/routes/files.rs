@@ -2926,8 +2926,11 @@ pub(crate) enum DiskWrite {
     Frozen,
     /// The path gate did not admit the write in time: its stage, before
     /// anything was made, or its publication, at none of its admissions,
-    /// after which the folders it made were taken back. Nothing was written,
-    /// and the write is safe to send again.
+    /// after which the folders it made were taken back. For a hosted write
+    /// also a publication whose admission found a removed session at the
+    /// path that it cannot evict yet
+    /// ([`DiskAdmission::Unsettled`](crate::doc_sessions::DiskAdmission::Unsettled)).
+    /// Nothing was written, and the write is safe to send again.
     Busy,
     /// The write's request went before its commit began, or before its slot
     /// on the transfer lane was had: nothing was written, its staged body
@@ -4906,11 +4909,16 @@ fn open_text_stage(
 /// ([`DiskWrite::SessionTook`], or frozen where a close of the editors is
 /// under way). One that found the registry's editors frozen ends a hosted
 /// write as frozen at once, whatever the freeze is by then, as the lookup of
-/// its session answers a freeze, and a classic write as a session's. A file
-/// its look found at the name of a history proved gone, where the
+/// its session answers a freeze, and a classic write as a session's. One
+/// that cannot evict a removed session at the path yet, whose removal its
+/// repair has still to settle, ends a hosted write as busy and a classic
+/// write as that error
+/// ([`DocRegistry::removal_unsettled`](crate::doc_sessions::DocRegistry::removal_unsettled)).
+/// An entry its look found at the name of a history proved gone, where the
 /// publication would create only, is for a hosted write the create-only
-/// refusal, the write conflict, naming no time since that look reads none,
-/// and for a classic write that error. Each wait is raced against
+/// refusal, the write conflict, naming the time of a regular file there and
+/// none for a folder or another entry, and for a classic write the error
+/// that the path exists. Each wait is raced against
 /// `request` going, which is seen first where both are ready, and the
 /// request, and a hosted call's cancel flag, is looked at once more after
 /// the admission, just before the commit is handed to the blocking pool: a
@@ -4931,8 +4939,9 @@ fn open_text_stage(
 /// as late as they took: the file already holding the body (unchanged,
 /// nothing written), a refusal of the write (its conflict, its size, a
 /// look that failed) or a close of the editors (frozen). A write they let
-/// through reads the deadline at its issue point and publishes nothing,
-/// answering busy. A commit the pool does not run, on a runtime that has
+/// through reads its call's cancel flag at its issue point first, a set
+/// flag answering abandoned, then the deadline, answering busy, and
+/// publishes nothing. A commit the pool does not run, on a runtime that has
 /// begun its shutdown, lets the admission go and gives the body back, and
 /// the write lets the body go before it ends. A write that is not committed
 /// has its staged body removed before it ends ([`remove_staged`]): on the
@@ -4983,19 +4992,31 @@ async fn publish_text(
                 remove_staged(staged).await;
                 return Ok(ended);
             }
+            Ok(DiskAdmission::Unsettled) if hosted.is_some() => {
+                remove_staged(staged).await;
+                return Ok(DiskWrite::Busy);
+            }
+            Ok(DiskAdmission::Unsettled) => {
+                remove_staged(staged).await;
+                let unsettled = crate::doc_sessions::DocRegistry::removal_unsettled();
+                return Err(DiskWriteError::Stage(unsettled));
+            }
+            Ok(DiskAdmission::NameTaken { mtime_ns }) if hosted.is_some() => {
+                remove_staged(staged).await;
+                let refused = chan_workspace::ChanError::WriteConflict {
+                    current_mtime_ns: mtime_ns,
+                };
+                return Err(DiskWriteError::Stage(refused));
+            }
+            Ok(DiskAdmission::NameTaken { .. }) => {
+                remove_staged(staged).await;
+                let taken = chan_workspace::ChanError::PathAlreadyExists(path);
+                return Err(DiskWriteError::Stage(taken));
+            }
             Err(crate::path_gate::Refused::Busy) if attempts < DISK_WRITE_ADMISSIONS => {}
             Err(crate::path_gate::Refused::Busy) => {
                 remove_staged(staged).await;
                 return Ok(DiskWrite::Busy);
-            }
-            Err(crate::path_gate::Refused::Failed(
-                chan_workspace::ChanError::PathAlreadyExists(_),
-            )) if hosted.is_some() => {
-                remove_staged(staged).await;
-                let refused = chan_workspace::ChanError::WriteConflict {
-                    current_mtime_ns: None,
-                };
-                return Err(DiskWriteError::Stage(refused));
             }
             Err(crate::path_gate::Refused::Failed(error)) => {
                 remove_staged(staged).await;

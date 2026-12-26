@@ -1006,6 +1006,8 @@ impl RootedFs {
             };
         let looked = match open_to_look(folder, leaf) {
             Ok(file) => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                written_look_hooks::run_after_open(&self.root_path.join(rel));
                 let meta = file.metadata()?;
                 let id = crate::file_identity::file_of_open(&file, &meta)
                     .ok()
@@ -6482,19 +6484,25 @@ pub mod judged_publish_hooks {
     }
 }
 
-/// A test's step in a reported staged commit
+/// A test's steps in a reported staged commit
 /// ([`crate::Workspace::commit_staged`],
-/// [`crate::Workspace::commit_staged_create_only`]) right after its one look
-/// at the name it published, before the commit answers: a test acts there
-/// as another program between that look and its caller's later check of
-/// the written file ([`crate::WrittenFile::holds`]).
+/// [`crate::Workspace::commit_staged_create_only`]) in its one look at the
+/// name it published: right after the look opened the name and before it
+/// reads the stat of that handle
+/// ([`after_open`](written_look_hooks::after_open)), and right after the
+/// look, before the commit answers
+/// ([`after_look`](written_look_hooks::after_look)). A test acts there as
+/// another program: between the open and the stat, where only a stat read
+/// by name and not through the handle meets what it put at the name, and
+/// between that look and its caller's later check of the written file
+/// ([`crate::WrittenFile::holds`]).
 ///
 /// Compiled for this crate's tests and for downstream test builds that
 /// enable `test-hooks`. A hook is keyed by the target's path under the root
-/// the commit goes through ([`crate::Workspace::root`]), runs once, in the
-/// next such commit of that path, on the thread that makes the commit, and
-/// the guard [`after_look`](written_look_hooks::after_look) returns removes
-/// a hook no commit ran.
+/// the commit goes through ([`crate::Workspace::root`]) and its step, runs
+/// once, in the next such commit of that path, on the thread that makes the
+/// commit, and the guard either function returns removes a hook no commit
+/// ran.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod written_look_hooks {
@@ -6503,10 +6511,18 @@ pub mod written_look_hooks {
     use std::sync::{LazyLock, Mutex, PoisonError};
 
     type Hook = Box<dyn FnOnce() + Send>;
-    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+    type Key = (PathBuf, Step);
+    static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
+
+    /// Where in the look a hook runs.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Step {
+        AfterOpen,
+        AfterLook,
+    }
 
     /// Removes its hook if no commit ran it.
-    pub struct HookGuard(PathBuf);
+    pub struct HookGuard(Key);
 
     impl Drop for HookGuard {
         fn drop(&mut self) {
@@ -6517,21 +6533,40 @@ pub mod written_look_hooks {
         }
     }
 
+    /// Run `hook` once in the look the next reported staged commit of `path`
+    /// takes at its name, right after it opened the name and before it reads
+    /// the stat of that handle.
+    pub fn after_open(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        set((path.to_path_buf(), Step::AfterOpen), Box::new(hook))
+    }
+
     /// Run `hook` once right after the look the next reported staged commit
     /// of `path` takes at its name.
     pub fn after_look(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        set((path.to_path_buf(), Step::AfterLook), Box::new(hook))
+    }
+
+    fn set(key: Key, hook: Hook) -> HookGuard {
         HOOKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(path.to_path_buf(), Box::new(hook));
-        HookGuard(path.to_path_buf())
+            .insert(key.clone(), hook);
+        HookGuard(key)
+    }
+
+    pub(crate) fn run_after_open(path: &Path) {
+        take_and_run((path.to_path_buf(), Step::AfterOpen));
     }
 
     pub(crate) fn run(path: &Path) {
+        take_and_run((path.to_path_buf(), Step::AfterLook));
+    }
+
+    fn take_and_run(key: Key) {
         let hook = HOOKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(path);
+            .remove(&key);
         if let Some(hook) = hook {
             hook();
         }

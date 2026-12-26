@@ -648,6 +648,14 @@ impl PathGate {
         (op.lifecycle() || life.open).then_some(life.generation)
     }
 
+    /// Whether the gate admits `op` now, as far as its life goes: false while
+    /// it is closed to `op`. It takes nothing and waits for nothing, so a
+    /// caller can refuse before any other work; an admission after it judges
+    /// the life again, and is refused where the gate closed meanwhile.
+    pub(crate) fn admits(&self, op: Op) -> bool {
+        self.admitted(op).is_some()
+    }
+
     /// The generation the gate is in now. A hosted call reads it with its
     /// snapshot of the workspace cell
     /// ([`AppState::try_workspace_at`](crate::state::AppState::try_workspace_at))
