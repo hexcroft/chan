@@ -4902,8 +4902,8 @@ class ConfigurationResolutionTests(NameRuleCase):
                 None,
                 [
                     _top("#[cfg(test)]\nuse std::fs as extras;\n"),
-                    _tail("#[cfg(not(test))]\nmod extras {\n    pub(crate) fn copy(_from: &str, _to: &str) {}\n}\n"),
-                    _body('extras::copy("a", "b");\n'),
+                    _tail("#[cfg(not(test))]\nmod extras {\n    pub(crate) fn write(_path: &str, _bytes: &[u8]) {}\n}\n"),
+                    _body('extras::write("a", b"x");\n'),
                 ],
             ),
             "test-only fs alias left unused": (None, [_top("#[cfg(test)]\nuse std::fs as extras;\n")]),
@@ -4930,8 +4930,8 @@ class ConfigurationResolutionTests(NameRuleCase):
             "test-only block module over a module helper": (
                 None,
                 [
-                    _tail("mod helpers {\n    pub(crate) fn copy(_from: &str, _to: &str) {}\n}\n"),
-                    _body('#[cfg(test)]\nmod helpers {\n    pub(crate) use std::fs::copy;\n}\nhelpers::copy("a", "b");\n'),
+                    _tail("mod helpers {\n    pub(crate) fn write(_path: &str, _bytes: &[u8]) {}\n}\n"),
+                    _body('#[cfg(test)]\nmod helpers {\n    pub(crate) use std::fs::write;\n}\nhelpers::write("a", b"x");\n'),
                 ],
             ),
             # The platform fns' edits go first: each fn is found after the
@@ -5089,6 +5089,431 @@ class BlockItemResolutionTests(NameRuleCase):
             ),
         ])
         self.assertSeed(expected, result, "denied-path")
+
+
+# ---------------------------------------------------------------------------
+# Storage, qualified paths and path-form collision names, by resolution
+# ---------------------------------------------------------------------------
+
+# Each place a gate type is stored, with `{T}` where the type goes; one item
+# name per place so every place fits in one file.
+STORAGE_PLACES = (
+    "struct HeldField {\n    ticket: Option<{T}>, // expect\n}\n",
+    "enum HeldVariant {\n    One({T}), // expect\n}\n",
+    "union HeldUnion {\n    ticket: std::mem::ManuallyDrop<{T}>, // expect\n}\n",
+    "static HELD_STATIC: std::sync::Mutex<Option<{T}>> = std::sync::Mutex::new(None); // expect\n",
+    "const HELD_CONST: Option<{T}> = None; // expect\n",
+    "fn hold_element() {\n    let _held: Vec<{T}> = Vec::new(); // expect\n}\n",
+)
+# Spellings of the gate type `GateTicket` other than its own name: the edits
+# that bind the spelling, and the spelling.
+GATE_TYPE_SPELLINGS = {
+    "use .. as": ([_top("use crate::path_gate::GateTicket as Ticket;\n")], "Ticket"),
+    "pub use re-export": (
+        [Edit(ROUTES_RS, "pub(crate) use crate::path_gate::GateTicket as Ticket;\n"), _top("use super::Ticket;\n")],
+        "Ticket",
+    ),
+    "trusted re-export": ([Edit(GATE_MOD_RS, "pub(crate) use host::GateTicket as Pass;\n")], "crate::path_gate::Pass"),
+    "module type alias": ([_top("type Ticket = crate::path_gate::GateTicket;\n")], "Ticket"),
+    "generic type alias": ([_top("type Ticket<const N: usize = 0> = crate::path_gate::GateTicket;\n")], "Ticket<0>"),
+}
+# Spellings of a collection type other than its own name.
+COLLECTION_SPELLINGS = {
+    "use .. as": ([_top("use std::collections::VecDeque as Queue;\n")], "Queue"),
+    "generic type alias": ([_top("type Queue<T> = std::collections::VecDeque<T>;\n")], "Queue"),
+    "pub use re-export": (
+        [Edit(ROUTES_RS, "pub(crate) use std::collections::VecDeque as Queue;\n"), _top("use super::Queue;\n")],
+        "Queue",
+    ),
+}
+# Places a collection makes a gate type stored that are not storage
+# themselves: a local's type, a turbofish and a return type.
+COLLECTION_PLACES = (
+    "fn hold_local() {\n    let _held: {Q}<{T}> = todo!(); // expect\n}\n",
+    "fn hold_turbofish() {\n    let _held = {Q}::<{T}>::new(); // expect\n}\n",
+    "fn hold_returned() -> {Q}<{T}> { // expect\n    todo!()\n}\n",
+)
+
+
+def _placed(places: tuple, **names: str) -> str:
+    text = "\n".join(places)
+    for key, value in names.items():
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
+class StoredGateTypeResolutionTests(NameRuleCase):
+    """A gate type is stored whatever it is called: the storage check
+    resolves each type path in its own module or block, the stored type and
+    the collection around it alike, while a borrowed parameter stays clean."""
+
+    def test_a_renamed_gate_type_is_found_in_every_storage_place(self) -> None:
+        for label, (edits, spelling) in GATE_TYPE_SPELLINGS.items():
+            with self.subTest(spelling=label):
+                expected, result = run_seed([*edits, _tail(_placed(STORAGE_PLACES, T=spelling))])
+                self.assertEqual(len(expected), len(STORAGE_PLACES))
+                self.assertSeed(expected, result, "stored-gate-type")
+
+    def test_a_renamed_collection_makes_its_element_stored(self) -> None:
+        for label, (edits, collection) in COLLECTION_SPELLINGS.items():
+            for gate in ("crate::path_gate::GateTicket", "Ticket"):
+                with self.subTest(collection=label, gate=gate):
+                    renamed = [_top("use crate::path_gate::GateTicket as Ticket;\n")] if gate == "Ticket" else []
+                    expected, result = run_seed([*edits, *renamed, _tail(_placed(COLLECTION_PLACES, Q=collection, T=gate))])
+                    self.assertEqual(len(expected), len(COLLECTION_PLACES))
+                    self.assertSeed(expected, result, "stored-gate-type")
+
+    def test_block_level_renames_resolve_in_their_block(self) -> None:
+        cases = {
+            "block type alias in a block struct": "type Ticket = crate::path_gate::GateTicket;\n"
+            "struct Held {\n    ticket: Ticket, // expect\n}\n",
+            "block use .. as in a block static": "use crate::path_gate::GateTicket as Ticket;\n"
+            "static HELD: std::sync::Mutex<Option<Ticket>> = std::sync::Mutex::new(None); // expect\n",
+            "block collection rename": "use std::collections::HashMap as Map;\n"
+            "let _held: Map<u8, crate::path_gate::GateTicket> = todo!(); // expect\n",
+        }
+        for label, body in cases.items():
+            with self.subTest(case=label):
+                expected, result = run_seed([_body(body)])
+                self.assertSeed(expected, result, "stored-gate-type")
+
+    def test_an_alias_of_a_type_holding_a_gate_type_is_read_through(self) -> None:
+        cases = {
+            "an alias of a path with the gate type in its arguments": (
+                "type Held = Option<crate::path_gate::GateTicket>;\n\nstruct Stash {\n    held: Held, // expect\n}\n"
+            ),
+            "an alias of a tuple": (
+                "type Pair = (crate::path_gate::GateTicket, u8);\n\n"
+                "static HELD: std::sync::Mutex<Option<Pair>> = std::sync::Mutex::new(None); // expect\n"
+            ),
+            "a generic alias holding a collection": (
+                "type Many<T> = Option<Vec<T>>;\n\nfn hold() {\n    let _held: Many<crate::path_gate::GateTicket> = None; // expect\n}\n"
+            ),
+            "an alias of an alias": (
+                "type Inner = crate::path_gate::GateTicket;\ntype Held = Option<Inner>;\n\nconst HELD: Held = None; // expect\n"
+            ),
+        }
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                expected, result = run_seed([_tail(text)])
+                self.assertSeed(expected, result, "stored-gate-type")
+
+    def test_a_borrowed_gate_type_stays_clean_under_any_name(self) -> None:
+        borrow = (
+            "fn borrow(ticket: &Ticket) -> Option<&Ticket> {\n    let held: Option<&Ticket> = Some(ticket);\n    held\n}\n"
+        )
+        cases = {
+            "use .. as": [_top("use crate::path_gate::GateTicket as Ticket;\n"), _tail(borrow)],
+            "type alias": [_top("type Ticket = crate::path_gate::GateTicket;\n"), _tail(borrow)],
+            "block use .. as": [_body("use crate::path_gate::GateTicket as Ticket;\n" + borrow)],
+            "a renamed collection of something else": [
+                _top("use std::collections::VecDeque as Queue;\n"),
+                _tail("fn hold(ticket: &crate::path_gate::GateTicket) {\n    let _held: Queue<u8> = Queue::new();\n    let _ = ticket;\n}\n"),
+            ],
+            "a local generic type that is no collection": [
+                _tail(
+                    "struct Slot<T>(T);\n\nfn hold(ticket: &crate::path_gate::GateTicket) {\n"
+                    "    let _held: Slot<&crate::path_gate::GateTicket> = Slot(ticket);\n}\n"
+                ),
+            ],
+        }
+        for label, edits in cases.items():
+            with self.subTest(case=label):
+                expected, result = run_seed(edits)
+                self.assertEqual(expected, set())
+                self.assertPasses(result)
+
+
+# Owner-dependent names in their plain and inherent qualified forms: the
+# import that names the owner, the plain call, the qualified call and the
+# rule both must give.
+QUALIFIED_PAIRS = {
+    "File::options": ("use std::fs::File;\n", "File::options()", "<File>::options()", "denied-path"),
+    "File::create_new": ("use std::fs::File;\n", 'File::create_new("a.md")', '<File>::create_new("a.md")', "denied-path"),
+    "NamedTempFile::new_in": (
+        "use tempfile::NamedTempFile;\n", "NamedTempFile::new_in(dir)", "<NamedTempFile>::new_in(dir)", "denied-path"
+    ),
+    "File::set_permissions": (
+        "use std::fs::File;\n", "File::set_permissions(&file, perms)", "<File>::set_permissions(&file, perms)", "denied-path"
+    ),
+    "Library::open": ("use chan_workspace::Library;\n", "Library::open(path)", "<Library>::open(path)", "denied-constructor"),
+    "a path in the brackets": ("", "std::fs::File::options()", "<std::fs::File>::options()", "denied-path"),
+    "generic arguments": (
+        "",
+        "tempfile::NamedTempFile::<std::fs::File>::new_in(dir)",
+        "<tempfile::NamedTempFile<std::fs::File>>::new_in(dir)",
+        "denied-path",
+    ),
+    "tokio File::create": ("use tokio::fs::File;\n", 'File::create("a.md")', '<File>::create("a.md")', "denied-path"),
+}
+# The same members on an owner the walked file defines itself.
+UNRELATED_OWNER_CALLS = (
+    "Holder::options()",
+    'Holder::create_new("a.md")',
+    "Holder::new_in(dir)",
+    "Holder::set_permissions(&file, perms)",
+    "Holder::open(path)",
+    'Holder::create("a.md")',
+)
+
+
+class QualifiedPathTests(NameRuleCase):
+    """`<T>::m` is the inherent path `T::m`, checked as the plain form is;
+    `<T as Trait>::m` dispatches through `Trait::m`; a qualified form the
+    checker cannot read is a finding."""
+
+    def test_the_inherent_qualified_form_fails_exactly_as_the_plain_form(self) -> None:
+        for label, (top, plain, qualified, rule) in QUALIFIED_PAIRS.items():
+            for form, call in (("plain", plain), ("qualified", qualified)):
+                with self.subTest(pair=label, form=form):
+                    edits = ([_top(top)] if top else []) + [_body(f"let _ = {call}; {EXPECT}\n")]
+                    expected, result = run_seed(edits)
+                    self.assertSeed(expected, result, rule)
+
+    def test_a_qualified_form_in_a_windows_item(self) -> None:
+        expected, result = run_seed([_platform_note("#[cfg(windows)]", f"let _ = <std::fs::File>::options(); {EXPECT}\n")])
+        self.assertSeed(expected, result, "denied-path")
+
+    def test_an_unrelated_owner_with_the_same_member_passes_in_both_forms(self) -> None:
+        plain = "".join(f"let _ = {call};\n" for call in UNRELATED_OWNER_CALLS)
+        qualified = "".join(f"let _ = <{call.split('::', 1)[0]}>::{call.split('::', 1)[1]};\n" for call in UNRELATED_OWNER_CALLS)
+        expected, result = run_seed([_tail("struct Holder;\n"), _body(plain + qualified)])
+        self.assertEqual(expected, set())
+        self.assertPasses(result)
+
+    def test_trait_dispatch_resolves_through_the_trait(self) -> None:
+        clean = (
+            "let _ = <std::fs::File as Opener>::options();\n"
+            "let _ = <chan_workspace::Library as Opener>::open(path);\n"
+            "let _ = <std::fs::File as std::io::Write>::flush(&mut file);\n"
+        )
+        expected, result = run_seed([_body(clean)])
+        self.assertEqual(expected, set())
+        self.assertPasses(result)
+        expected, result = run_seed([
+            _top(f"use chan_workspace::Workspace as Tenant; {EXPECT}\n"),
+            _body(f"let _ = <Holder as Tenant>::open(path); {EXPECT}\n"),
+        ])
+        self.assertSeed(expected, result, "denied-type")
+
+    def test_a_qualified_form_it_cannot_read_is_a_finding(self) -> None:
+        cases = {
+            "nested qualification": f'let _ = <<std::fs::File as Opener>::Inner as Opener>::create("a.md"); {EXPECT}\n',
+            "a spaced nested qualification": f"let _ = < <Holder>::Inner>::options(); {EXPECT}\n",
+        }
+        for label, body in cases.items():
+            with self.subTest(case=label):
+                expected, result = run_seed([_body(body)])
+                self.assertSeed(expected, result, "qualified-path")
+
+    def test_a_path_after_a_closing_angle_is_read_from_its_root(self) -> None:
+        # After an `impl` or `for` generic list the path is rooted; after
+        # any other `>` it could follow a comparison, so it is a finding and
+        # is checked from its root too.
+        expected, result = run_seed([_tail(f"fn bounded()\nwhere\n    for<'a> ::std::fs::OpenOptions: Sized, {EXPECT}\n{{\n}}\n")])
+        self.assertSeed(expected, result, "denied-path")
+        expected, result = run_seed([_body(f'let _ = a < b && c > ::std::fs::write("a", b"x"); {EXPECT}\n')])
+        self.assertSeed(expected, result, "qualified-path", frozenset({"denied-path"}))
+        self.assertIn("denied-path", {finding.rule for finding in result.findings})
+        expected, result = run_seed([_tail("struct Holder<T>(T);\n\nimpl<T> ::std::fmt::Debug for Holder<T> {\n    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        Ok(())\n    }\n}\n")])
+        self.assertEqual(expected, set())
+        self.assertPasses(result)
+
+
+# Path forms of collision names that reach the raw workspace, the facade,
+# its read view or the standalone stores without a collision site.
+COLLISION_PATH_BYPASSES = {
+    "TenantWorkspace::write_text": [_body(f'let _ = crate::state::TenantWorkspace::write_text(&state.workspace, "a.md", "x"); {EXPECT}\n')],
+    "ReadView::ensure_writable": [_body(f'let _ = crate::path_gate::ReadView::ensure_writable(view, "a.md"); {EXPECT}\n')],
+    "ReadView::root": [_body(f"let _ = crate::path_gate::ReadView::root(view); {EXPECT}\n")],
+    "MiniWorkspace::create_file": [_body(f'let _ = chan_workspace::MiniWorkspace::create_file(&fs, "a.md", "x"); {EXPECT}\n')],
+    "DraftStore::create_draft": [_body(f'let _ = chan_workspace::DraftStore::create_draft(&store, "a", "b", "c"); {EXPECT}\n')],
+    "an imported owner": [
+        _top("use chan_workspace::MiniWorkspace;\n"),
+        _body(f'let _ = MiniWorkspace::write_text(&fs, "a.md", "x"); {EXPECT}\n'),
+    ],
+    "a renamed read view": [
+        _top("use crate::path_gate::ReadView as WorkspaceReadView;\n"),
+        _body(f"let _ = WorkspaceReadView::root(view); {EXPECT}\n"),
+    ],
+    "a type alias": [_body(f'type View = crate::path_gate::ReadView;\nlet _ = View::ensure_writable(view, "a.md"); {EXPECT}\n')],
+    "an inherent qualified path": [_body(f'let _ = <chan_workspace::MiniWorkspace>::create_dir(&fs, "a"); {EXPECT}\n')],
+    "trait dispatch": [_body(f'let _ = <chan_workspace::MiniWorkspace as Writer>::create_file(&fs, "a.md", "x"); {EXPECT}\n')],
+    "trait dispatch on an allowed owner": [
+        _body(f"let _ = <std::collections::HashMap<u8, u8> as Entries>::remove(&mut map, &1); {EXPECT}\n")
+    ],
+    "trait dispatch through a listed path": [
+        _body(f"let _ = <chan_workspace::MiniWorkspace as notify::Watcher>::watch(&mut fs, &dir, mode); {EXPECT}\n")
+    ],
+    "an owner that is no path": [_body(f"let _ = <[u8]>::copy(&bytes); {EXPECT}\n")],
+    "a fn value": [_body(f"let create = chan_workspace::MiniWorkspace::create_file; {EXPECT}\n")],
+    "a crate fn": [_body(f"let _ = crate::state::copy(&a, &b); {EXPECT}\n")],
+    "a use of a crate fn": [_top(f"use crate::state::remove; {EXPECT}\n")],
+    "an imported crate fn called by its name": [
+        _top(f"use crate::state::rename as move_note; {EXPECT}\n"),
+        _body(f'let _ = move_note("a", "b"); {EXPECT}\n'),
+    ],
+}
+# Path forms of collision names on external owners the walked tree uses.
+COLLISION_PATH_CONTROLS = {
+    "HashMap::remove": [
+        _body("let mut map = std::collections::HashMap::<u8, u8>::new();\nlet _ = std::collections::HashMap::remove(&mut map, &1);\n")
+    ],
+    "an imported HashMap, plain and qualified": [
+        _top("use std::collections::HashMap;\n"),
+        _body(
+            "let mut map = HashMap::<u8, u8>::new();\nlet _ = HashMap::remove(&mut map, &1);\n"
+            "let _ = <HashMap<u8, u8>>::remove(&mut map, &1);\n"
+        ),
+    ],
+    "WatchEvent::rename": [_body("let _ = chan_workspace::WatchEvent::rename(None, None);\n")],
+    "tokio::io::copy": [_body("let _ = tokio::io::copy(&mut reader, &mut writer);\n")],
+    "std::io::copy": [_body("let _ = std::io::copy(&mut reader, &mut writer);\n")],
+    "tokio::sync::watch": [_top("use tokio::sync::watch;\nuse tokio::sync::{self as sync, watch as channel};\n"), _body("let _ = watch::channel(0u8);\n")],
+    "notify::Watcher::watch": [_body("let _ = notify::Watcher::watch(&mut watcher, &dir, mode);\n")],
+    "a local fn called by its name": [_tail("fn copy() {}\n"), _body("copy();\n")],
+}
+# The real tree's external owners of path-form collision names, written out.
+WRITTEN_COLLISION_PATHS = {
+    "std::collections::HashMap::remove",
+    "chan_workspace::WatchEvent::rename",
+    "notify::Watcher::watch",
+    "tokio::io::copy",
+    "std::io::copy",
+    "tokio::sync::watch",
+}
+UFCS_READ = "Ok(MiniWorkspace::ensure_writable(fs, path).is_ok())"
+
+
+class CollisionPathTests(PinCase):
+    """A collision name in path form passes only through a listed external
+    owner or as a collision site with its first argument as the receiver."""
+
+    def walk_replaced(self, old: str, new: str, policy=FIXTURE_POLICY) -> walk.WalkResult:
+        tree = FixtureTree()
+        self.addCleanup(tree.cleanup)
+        tree.replace(STANDALONE_FS_RS, old, new)
+        return tree.walk(walk.MODE_FULL, policy)
+
+    def test_the_allowed_external_paths_match_their_written_copy(self) -> None:
+        self.assertEqual(set(getattr(walk.DEFAULT_POLICY, "collision_paths", ())), WRITTEN_COLLISION_PATHS)
+
+    def test_a_path_form_bypass_of_each_owner_fails(self) -> None:
+        for label, edits in COLLISION_PATH_BYPASSES.items():
+            with self.subTest(bypass=label):
+                self.assertMarked(edits, "collision-path")
+
+    def test_allowed_external_owners_pass(self) -> None:
+        for label, edits in COLLISION_PATH_CONTROLS.items():
+            with self.subTest(control=label):
+                expected, result = run_seed(edits)
+                self.assertEqual(expected, set())
+                self.assertPasses(result)
+
+    def test_a_denied_path_stays_with_its_own_rule(self) -> None:
+        self.assertMarked([_body(f'let _ = std::fs::rename("a", "b"); {EXPECT}\n')], "denied-path")
+        self.assertMarked([_body(f'let _ = chan_workspace::Workspace::remove(ws, "a"); {EXPECT}\n')], "denied-type")
+
+    def test_a_listed_site_in_path_form_takes_its_first_argument_as_the_receiver(self) -> None:
+        for call in (UFCS_READ, "Ok(<MiniWorkspace>::ensure_writable(&fs, path).is_ok())"):
+            with self.subTest(call=call):
+                self.assertPasses(self.walk_replaced("Ok(fs.ensure_writable(path).is_ok())", call))
+        line = line_of(FIXTURE[STANDALONE_FS_RS], "Ok(fs.ensure_writable(path).is_ok())")
+        result = self.walk_replaced("Ok(fs.ensure_writable(path).is_ok())", UFCS_READ.replace("(fs,", "(other,"))
+        self.assertFindings(result, {
+            ("collision-path", STANDALONE_FS_RS, line),
+            ("collision-stale", STANDALONE_FS_RS, def_line(STANDALONE_FS_RS, "standalone_read_sync")),
+        })
+        # A listed receiver and name in a fn whose site lists another name.
+        self.assertMarked(
+            [Edit(STANDALONE_FS_RS, f"let _ = MiniWorkspace::ensure_writable(&files.fs, rel); {EXPECT}\n", fn="attach_once")],
+            "collision-path",
+        )
+
+    def test_a_receiver_bound_from_a_denied_source_fails_in_path_form(self) -> None:
+        body = (
+            "let ws = crate::path_gate::host::live_workspace(state); // expect denied-name\n"
+            "let _ = MiniWorkspace::ensure_writable(&ws, path); // expect\n"
+        )
+        site = walk.CollisionSite(STANDALONE_FS_RS, "standalone_read_sync", "ws", "ensure_writable", "a seeded site")
+        _expected, result = run_seed([Edit(STANDALONE_FS_RS, body, fn="standalone_read_sync")], adding(FIXTURE_POLICY, "collision_sites", site))
+        marks = {}
+        for number, text in enumerate(insert_text(FIXTURE[STANDALONE_FS_RS], body, fn="standalone_read_sync")[0].splitlines(), 1):
+            if EXPECT in text:
+                marks[number] = text.split(EXPECT, 1)[1].strip() or "collision-receiver"
+        self.assertFindings(result, {(rule, STANDALONE_FS_RS, number) for number, rule in marks.items()})
+
+
+class ExternCrateSelfTests(NameRuleCase):
+    """`extern crate self as me;` binds `me` to the crate root, at module
+    and block level."""
+
+    def test_a_crate_root_rename_reaches_what_crate_reaches(self) -> None:
+        cases = {
+            "module-level glob": ("denied-glob", [_top(f"extern crate self as me;\nuse me::path_gate::*; {EXPECT}\n")]),
+            "module-level type path": (
+                "denied-type",
+                [_top("extern crate self as me;\n"), _body(f"let _held: Option<&me::path_gate::host::Workspace> = None; {EXPECT}\n")],
+            ),
+            "block-level type path": (
+                "denied-type",
+                [_body(f"extern crate self as me;\nlet _held: Option<&me::path_gate::host::Workspace> = None; {EXPECT}\n")],
+            ),
+            "block-level re-exported write": (
+                "denied-path",
+                [
+                    Edit(READ_RS, "pub(crate) use std::fs::write as store;\n"),
+                    _body(f'extern crate self as me;\nlet _ = me::path_gate::read::store("a", b"x"); {EXPECT}\n'),
+                ],
+            ),
+        }
+        for label, (rule, edits) in cases.items():
+            with self.subTest(case=label):
+                expected, result = run_seed(edits)
+                self.assertSeed(expected, result, rule)
+
+    def test_a_crate_root_rename_of_clean_items_and_a_local_named_alike_pass(self) -> None:
+        expected, result = run_seed([
+            _top("extern crate self as me;\n"),
+            _body("let _ = me::state::op_import_contacts;\nlet _held: Option<&me::path_gate::ReadView> = None;\n"),
+            Edit(DRAFTS_RS, "let me = 1u8;\nlet _ = me;\n", fn="promote"),
+        ])
+        self.assertEqual(expected, set())
+        self.assertPasses(result)
+
+
+class ValueNamespaceTests(NameRuleCase):
+    """A `fn`, `const` or `static` lives in the value namespace only, so it
+    never names the first segment of a longer path; modules and types still
+    do."""
+
+    def test_a_value_item_never_hides_a_path_prefix(self) -> None:
+        call = f'let _ = std::fs::write("a", b"x"); {EXPECT}\n'
+        cases = {
+            "module-level fn": [_tail("fn std() {}\n"), _body(call)],
+            "module-level const": [_tail("const std: u8 = 0;\n"), _body(call)],
+            "module-level static": [_tail("static std: u8 = 0;\n"), _body(call)],
+            "extern block fn": [_tail('extern "C" {\n    fn std();\n}\n'), _body(call)],
+            "a fn in a block-level module": [
+                _body("mod inner {\n    fn std() {}\n\n    pub(crate) fn store() {\n        " + call + "    }\n}\ninner::store();\n")
+            ],
+            # Block-level fns bind nothing, so this one passes either way.
+            "block-level fn": [_body("fn std() {}\n" + call)],
+        }
+        for label, edits in cases.items():
+            with self.subTest(case=label):
+                expected, result = run_seed(edits)
+                self.assertSeed(expected, result, "denied-path")
+
+    def test_a_value_item_keeps_its_own_name_and_a_module_still_shadows(self) -> None:
+        expected, result = run_seed([
+            _tail("fn std() -> u8 {\n    0\n}\n\nmod store {\n    pub(crate) mod fs {\n        pub(crate) fn write(_: &str, _: &[u8]) {}\n    }\n}\n"),
+            _body('let _ = std();\nlet _ = store::fs::write("a", b"x");\n'),
+            Edit(DRAFTS_RS, "mod std {\n    pub(crate) mod fs {\n        pub(crate) fn write(_: &str, _: &[u8]) {}\n    }\n}\n", at_end=True),
+            Edit(DRAFTS_RS, 'std::fs::write("a", b"x");\n', fn="promote"),
+        ])
+        self.assertEqual(expected, set())
+        self.assertPasses(result)
 
 
 if __name__ == "__main__":

@@ -82,23 +82,35 @@ The walk reads every Rust file of the server crate without compiling it:
   group holding a `use`, `type`, `extern crate` or inline `mod` item (a
   block scope, covering the group and the groups inside it) binds names
   through its `use` leaves (groups, `self`, `super`, `crate`, `::`, `as`
-  aliases; `as _` binds nothing), extern crate renames and type aliases of
-  a path (generic arguments on either side dropped), and defines its own
-  items. A block-level `mod` is a module of its own whose `super` is the
-  module around the block; the `type` items of an impl, a trait or an
-  extern block bind nothing. Every binding and definition holds under the
-  configurations its own `cfg` and those of its module or block leave it
-  in, both traversals counted, and a path resolves separately in each
+  aliases; `as _` binds nothing), extern crate renames (`extern crate self
+  as me` names the crate root) and type aliases of a path (generic arguments
+  on either side dropped), and defines its own items. A `fn`, `const` or
+  `static` lives in the value namespace only: it names a one-segment path
+  but never the first segment of a longer one, so a `fn std` does not hide
+  `std::fs`. A block-level `mod` is a module of its own whose `super` is the
+  module around the block; the `type` items of an impl, a trait or an extern
+  block bind nothing. Every binding and definition holds under the
+  configurations its own `cfg` and those of its module or block leave it in,
+  both traversals counted, and a path resolves separately in each
   configuration its site is read under: its first segment resolves in the
   innermost block, then the module, that binds or defines it in that
   configuration, else as an extern crate root, and the candidates of all
   those configurations are unioned. A crate-internal path descends child
   modules in the configurations they exist in and follows each module's
   bindings, `pub use` re-exports included, transitively and with a cycle
-  guard. A glob adds a candidate for a name its scope does not bind (a
-  crate module or enum only when it holds the name); a path may so have
-  several candidates, and a rule fires when any candidate is denied. A
-  finding through an import names the chain it resolved through.
+  guard. A glob adds a candidate for a name its scope does not bind (a crate
+  module or enum only when it holds the name); a path may so have several
+  candidates, and a rule fires when any candidate is denied. A finding
+  through an import names the chain it resolved through.
+- Qualified paths: `<T>::m` is the path `T::m` (the generic arguments and
+  a leading reference of `T` dropped) and is checked as that path is;
+  `<T as Trait>::m` dispatches through `Trait::m`, with `T` read as
+  written; a self type that is no path (`[u8]`, `dyn Any`) leaves `m`
+  without an owner. A `<..>` the checker cannot classify (nested
+  qualification, a macro metavariable, a self type or trait it cannot
+  read), and a `::` after a `>` that closes neither a qualified self type
+  nor an `impl` or `for<'a>` parameter list, are findings
+  (`qualified-path`); the latter is also read from the crate root.
 - Denied in walked items, each from a policy table: a denied name (the
   policy's list plus every writer inventory name not classed `reads` and
   not a collision name) as a method call, as the last segment of a
@@ -114,8 +126,11 @@ The walk reads every Rust file of the server crate without compiling it:
   over `std::fs`, `tokio::fs`, `chan_workspace` or `crate::path_gate`
   (`denied-glob`); a gate type in a field of a struct, union or enum, in the
   type of a `static` or `const`, in a collection type's generic arguments at
-  any depth or inside `[..]` (`stored-gate-type`); and a body `use`,
-  `type`, `extern crate` or `mod` item that cannot be read (`name-scope`).
+  any depth or inside `[..]` (`stored-gate-type`), each type path there
+  named as written or resolved in its own module and block (an import, a
+  re-export, a type alias, whose whole aliased type is read through), and a
+  collection likewise; and a body `use`, `type`, `extern crate` or `mod`
+  item that cannot be read (`name-scope`).
 - Each occurrence the pin tables govern is keyed by the innermost named fn
   around it, spelled `Type::fn` inside an impl (`impl Trait for Type`
   included) or a trait and `fn` otherwise; closures are transparent and a
@@ -124,14 +139,22 @@ The walk reads every Rust file of the server crate without compiling it:
   whitespace; a call is the path as written or `.name` for a method.
 - Collision rule: the collision names are the inventory names not classed
   `reads` that the checked-in method list holds (names other types have,
-  each with a note of one). They leave the outright denial: a path through
-  another type passes (`HashMap::remove`; `chan_workspace::Workspace`
-  paths stay denied as a type), and each method call must match a collision
-  site (file, fn, receiver, name, output) or fail (`collision-site`). A
-  method call fails whether listed or not when its receiver's root is a
-  parameter whose type, or a `let`, `if let`, `while let`, `let .. else` or
-  `match` binding whose initializer, holds anything the name rules deny,
-  followed through further bindings (`collision-receiver`).
+  each with a note of one). They leave the outright denial, and each
+  method call must match a collision site (file, fn, receiver, name,
+  output) or fail (`collision-site`). In path form (a path, a qualified
+  path, a `use` leaf or a one-segment path through an import, its last
+  segment a collision name as written or as resolved) one passes when each
+  meaning is a listed external path (`collision_paths`, such as
+  `HashMap::remove`) or is denied by another rule (a denied path, whose
+  output exceptions govern it, or a denied type such as
+  `chan_workspace::Workspace`), or when it is a call whose first argument,
+  without a leading `&`, matches a collision site as the receiver; trait
+  dispatch and a self type that is no path always need the site; anything
+  else fails (`collision-path`). A collision call fails whether listed or
+  not when its receiver's root is a parameter whose type, or a `let`,
+  `if let`, `while let`, `let .. else` or `match` binding whose
+  initializer, holds anything the name rules deny, followed through
+  further bindings (`collision-receiver`).
 - Output exceptions: a write the name rules deny (`denied-path`,
   `denied-method`) passes when an exception (file, fn, call, destination,
   output) lists its occurrence; the destination is a call's first argument,
@@ -189,9 +212,9 @@ the same name and any other key is refused:
   target_oses: list of strings; feature_sets: list of lists of strings
   probe_values, denied_names, denied_fields, denied_types,
       denied_type_paths, denied_paths, denied_constructors, denied_methods,
-      denied_globs, gate_types, collection_types, collision_names: lists of
-      strings (paths spelled `a::b`, constructors `Type::name` or
-      `Type::name*`)
+      denied_globs, gate_types, collection_types, collision_names,
+      collision_paths: lists of strings (paths spelled `a::b`,
+      constructors `Type::name` or `Type::name*`)
   inventory: object mapping a method name to its class, one of content,
       sidecar, settings, derived, recovery, handles, raw-paths,
       maintenance, plans, reads
@@ -2914,15 +2937,43 @@ class Binding:
 class Scope:
     """The names of one module or block: bindings by name, globs and the
     names of its own items, each with the mask of configurations it is
-    defined in. `key` is a module's path; a block's is its module's path
-    plus an anonymous `{line:col}` segment, under which its block-level
-    modules nest."""
+    defined in. `items` holds the items that can name a path's prefix
+    (modules, types, traits); `values` the `fn`, `const` and `static` items,
+    which live in the value namespace only. `key` is a module's path; a
+    block's is its module's path plus an anonymous `{line:col}` segment,
+    under which its block-level modules nest."""
 
     names: dict = field(default_factory=dict)
     globs: list = field(default_factory=list)
     items: dict = field(default_factory=dict)
+    values: dict = field(default_factory=dict)
     key: str = ""
     serial: int = field(default_factory=lambda: next(_SCOPE_SERIAL))
+
+
+# Item kinds in the value namespace only: a `fn`, `const` or `static` named
+# `std` does not hide the crate `std` in `std::fs::write`.
+_VALUE_ITEMS = frozenset({"fn", "const", "static"})
+
+
+def _defined(scope: Scope, name: str, last: bool) -> int:
+    """The configurations `scope` defines `name` in, as a path's last
+    segment (any item) or as a segment followed by `::` (an item that can
+    name a path prefix)."""
+    found = scope.items.get(name, 0)
+    return found | scope.values.get(name, 0) if last else found
+
+
+@dataclass(eq=False)
+class AliasType:
+    """A `type` alias's whole aliased type, read in the module and blocks it
+    is written in under its configurations: what an alias of a non-path
+    type, or of a path with generic arguments, holds."""
+
+    ty: tuple
+    module: str
+    blocks: tuple
+    configs: int
 
 
 def _path_display(path: tuple) -> str:
@@ -2990,8 +3041,10 @@ class NameResolver:
     under. A path resolves separately in each configuration of its site: the
     innermost scope that binds or defines its first segment in that
     configuration wins there, and the meanings of all its configurations are
-    unioned. A name no scope binds is an extern crate root; a glob adds its
-    target as a further candidate, so a path may have several meanings."""
+    unioned. A `fn`, `const` or `static` defines only a one-segment path's
+    name: it never stands for a longer path's first segment. A name no
+    scope binds is an extern crate root; a glob adds its target as a
+    further candidate, so a path may have several meanings."""
 
     def __init__(self, sources: Iterable[SourceFile], universe: Optional[Iterable[Configuration]] = None) -> None:
         sources = list(sources)
@@ -3005,6 +3058,10 @@ class NameResolver:
         self.modules: dict[str, Scope] = {}
         self.module_configs: dict[str, int] = {}
         self.variants: dict[str, frozenset] = {}
+        # Type aliases by the link an alias of a path adds to a chain and by
+        # the path an alias of anything else resolves to, each keyed again
+        # by its item's place so a block read twice records it once.
+        self.aliases: dict[object, dict] = {}
         self._memo: dict = {}
         self._masks: dict = {}
         self._blocks: set = set()
@@ -3061,30 +3118,34 @@ class NameResolver:
             return
         if kind == "extern_crate":
             name = item.rename or item.name
-            if name != "_" and item.name != "self":
+            if name not in ("_", "self"):
                 text = f"extern crate {item.name}" + (f" as {item.rename}" if item.rename else "")
+                # `extern crate self as me;` names this crate's root.
+                target = ("crate",) if item.name == "self" else ("::", item.name)
                 scope.names.setdefault(name, []).append(
-                    Binding(("::", item.name), ImportLink(rel, item.line, text), module, blocks, configs)
+                    Binding(target, ImportLink(rel, item.line, text), module, blocks, configs)
                 )
             return
         if kind == "extern_block":
             for child in item.items:
                 if child.name:
-                    self._define(scope, child.name, self.holds(child.attrs, configs))
+                    self._define(scope, child.name, self.holds(child.attrs, configs), child.kind not in _VALUE_ITEMS)
             return
         if kind in ("impl", "macro_call", "macro_rules"):
             return
         if item.name:
-            self._define(scope, item.name, configs)
+            self._define(scope, item.name, configs, kind not in _VALUE_ITEMS)
         if kind == "type":
+            alias = AliasType(tuple(item.ty), module, blocks, configs)
+            place = (rel, item.line, item.col)
+            self.aliases.setdefault(tuple(scope.key.split("::")) + (item.name,), {})[place] = alias
             # An alias of a path renames like `use .. as`, whatever generics
             # the alias or its target carries.
             target = _alias_target(item.ty)
             if target is not None:
-                text = f"type {item.name} = {_path_display(target)}"
-                scope.names.setdefault(item.name, []).append(
-                    Binding(target, ImportLink(rel, item.line, text), module, blocks, configs)
-                )
+                link = ImportLink(rel, item.line, f"type {item.name} = {_path_display(target)}")
+                scope.names.setdefault(item.name, []).append(Binding(target, link, module, blocks, configs))
+                self.aliases.setdefault(link, {})[place] = alias
         elif kind == "enum":
             self.variants[f"{scope.key}::{item.name}"] = frozenset(variant.name for variant in item.variants)
         elif kind == "mod" and item.inline:
@@ -3102,8 +3163,17 @@ class NameResolver:
             self._add_module(rel, f"{scope.key}::{item.name}", item.items, inner)
 
     @staticmethod
-    def _define(scope: Scope, name: str, configs: int) -> None:
-        scope.items[name] = scope.items.get(name, 0) | configs
+    def _define(scope: Scope, name: str, configs: int, prefix: bool) -> None:
+        table = scope.items if prefix else scope.values
+        table[name] = table.get(name, 0) | configs
+
+    def aliases_of(self, resolution: Resolution) -> list[AliasType]:
+        """The type aliases a meaning went through or is: an alias of a path
+        is a link of its chain, an alias of anything else its path."""
+        found: list[AliasType] = []
+        for key in (*resolution.chain, resolution.path):
+            found.extend(self.aliases.get(key, {}).values())
+        return found
 
     def maybe_imported(self, name: str, module: str, blocks: tuple) -> bool:
         """Whether some scope could resolve a one-segment `name` through an
@@ -3177,7 +3247,7 @@ class NameResolver:
         found, bound = self._named(scope, segments[0], segments[1:], configs, visiting)
         out.extend(found)
         remaining = configs & ~bound
-        defined = scope.items.get(segments[0], 0) & remaining
+        defined = _defined(scope, segments[0], len(segments) == 1) & remaining
         if defined and scope.key:
             out.extend(self._in_crate(tuple(scope.key.split("::")), segments, defined, visiting))
             remaining &= ~defined
@@ -3233,7 +3303,7 @@ class NameResolver:
         found, bound = self._named(scope, rest[0], rest[1:], configs, visiting)
         out = list(found)
         remaining = configs & ~bound
-        defined = scope.items.get(rest[0], 0) & remaining
+        defined = _defined(scope, rest[0], len(rest) == 1) & remaining
         if defined:
             out.append(Resolution(base + rest, configs=defined))
             remaining &= ~defined
@@ -3358,6 +3428,226 @@ def _angle_end(trees: list, start: int) -> int:
             if depth <= 0:
                 return position + 1
     return len(trees)
+
+
+def _angle_run(trees: list, start: int) -> tuple[list, int]:
+    """The trees inside the `<` at `start` and the index just past its
+    closing `>`; a run that never closes at this level (its `>` merged into
+    a `>>` outside `trees`) runs to the end."""
+    depth = 0
+    for position in range(start, len(trees)):
+        tree = trees[position]
+        if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in _ANGLE_DELTA:
+            depth += _ANGLE_DELTA[tree.text]
+            if depth <= 0:
+                return trees[start + 1 : position], position + 1
+    return trees[start + 1 :], len(trees)
+
+
+def _split_shifts(trees: list) -> list:
+    """`trees` with each `<<` read as two `<`: `Vec<<T as Trait>::Out>` and
+    `<<A as B>::C as D>::E` open two angles there. A shift is never inside
+    the angles that matter, and angle depth counts it as two anyway."""
+    if not any(isinstance(tree, Token) and tree.kind == PUNCT and tree.text == "<<" for tree in trees):
+        return trees
+    split: list = []
+    for tree in trees:
+        if isinstance(tree, Token) and tree.kind == PUNCT and tree.text == "<<":
+            split.append(Token(PUNCT, "<", tree.line, tree.col, tree.offset))
+            split.append(Token(PUNCT, "<", tree.line, tree.col + 1, tree.offset + 1))
+        else:
+            split.append(tree)
+    return split
+
+
+def _parameter_list(trees: list, index: int) -> bool:
+    """Whether the `<` at `index` opens an `impl`'s generic parameters or a
+    `for<'a>` lifetime binder (a `for` before a type is an impl's)."""
+    if index == 0:
+        return False
+    previous = trees[index - 1]
+    if _is_kw(previous, "impl"):
+        return True
+    following = trees[index + 1] if index + 1 < len(trees) else None
+    return _is_kw(previous, "for") and (
+        (isinstance(following, Token) and following.kind == LIFETIME) or _is_punct(following, ">")
+    )
+
+
+def _qualified_start(trees: list, index: int) -> bool:
+    """Whether the `<` at `index` may open a qualified self type: not the
+    generic arguments of a path segment or a turbofish, nor a parameter
+    list."""
+    previous = trees[index - 1] if index else None
+    if previous is None or isinstance(previous, Group):
+        return True
+    return _segment_name(previous) is None and not _is_punct(previous, "::") and not _parameter_list(trees, index)
+
+
+def _angle_opener(trees: list, close: int) -> Optional[int]:
+    """The index of the `<` that the `>` at `close` brings back to depth zero,
+    read backwards, or None when it opens before `trees`."""
+    depth = 0
+    for position in range(close, -1, -1):
+        tree = trees[position]
+        if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in _ANGLE_DELTA:
+            depth -= _ANGLE_DELTA[tree.text]
+            if depth <= 0:
+                return position
+    return None
+
+
+def _read_type_path(trees: list, index: int) -> tuple[Optional[tuple], int, list]:
+    """The type path starting at `index`: its segments with generic
+    arguments dropped (a leading `::` kept, `$crate` read as `crate`), the
+    index after it and the generic argument runs it dropped, a `Fn(..) -> T`
+    sugar's parameters and return type included; None segments when no
+    path starts there."""
+    segments: list[str] = []
+    runs: list[list] = []
+    count = len(trees)
+    if index + 1 < count and _is_punct(trees[index], "$") and _is_kw(trees[index + 1], "crate"):
+        index += 1
+    elif index < count and _is_punct(trees[index], "::"):
+        segments.append("::")
+        index += 1
+    while True:
+        name = _segment_name(trees[index]) if index < count else None
+        if name is None:
+            return None, index, runs
+        segments.append(name)
+        index += 1
+        if index + 1 < count and _is_punct(trees[index], "::") and _is_punct(trees[index + 1], "<"):
+            index += 1
+        if index < count and _is_punct(trees[index], "<"):
+            run, index = _angle_run(trees, index)
+            runs.append(run)
+        if index + 1 < count and _is_punct(trees[index], "::") and _segment_name(trees[index + 1]) is not None:
+            index += 1
+            continue
+        if index < count and _is_group(trees[index], "("):
+            runs.append([trees[index]])
+            index += 1
+            if index < count and _is_punct(trees[index], "->"):
+                runs.append(trees[index + 1 :])
+                index = count
+        return tuple(segments), index, runs
+
+
+@dataclass(frozen=True)
+class QualifiedSelf:
+    """What a `<..>` before `::` holds. `kind` is `inherent` (a path self
+    type: the member is that type's), `trait` (`<T as Trait>`: the member is
+    the trait's), `other` (a self type that is no path, as `[u8]` or
+    `dyn Any`) or `unread` (a form the checker cannot classify, `reason`
+    says why). `owner` is the path the member joins: the self type's or the
+    trait's. `written` holds the trees read as written paths, `text` the
+    form for messages."""
+
+    kind: str
+    owner: tuple
+    written: tuple
+    text: str
+    reason: str = ""
+
+
+def _qualified_self(inner: list) -> QualifiedSelf:
+    """Classify the trees between a qualified path's `<` and its `>`."""
+    depth = 0
+    split = None
+    for position, tree in enumerate(inner):
+        if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in _ANGLE_DELTA:
+            depth += _ANGLE_DELTA[tree.text]
+        elif depth == 0 and _is_kw(tree, "as"):
+            split = position
+            break
+    self_trees = inner if split is None else inner[:split]
+    trait_trees = [] if split is None else inner[split + 1 :]
+    _reference, bare = _strip_reference(self_trees)
+
+    def unread(reason: str) -> QualifiedSelf:
+        return QualifiedSelf("unread", (_QUALIFIED,), (inner,), "<..>", reason)
+
+    if not bare:
+        return unread("an empty self type")
+    if _is_punct(bare[0], "<"):
+        return unread("a nested qualified path")
+    if _is_punct(bare[0], "$") and not (len(bare) > 1 and _is_kw(bare[1], "crate")):
+        return unread("a macro metavariable as the self type")
+    self_path, end, self_runs = _read_type_path(bare, 0)
+    if self_path is not None and end != len(bare):
+        return unread("a self type it cannot read")
+    self_text = _path_display(self_path) if self_path is not None else ".."
+    if split is None:
+        if self_path is None:
+            return QualifiedSelf("other", (_QUALIFIED,), (inner,), "<..>")
+        return QualifiedSelf("inherent", self_path, tuple(self_runs), f"<{self_text}>")
+    trait_path, end, trait_runs = _read_type_path(trait_trees, 0)
+    if trait_path is None or end != len(trait_trees):
+        return unread("a trait it cannot read")
+    return QualifiedSelf("trait", trait_path, (self_trees, *trait_runs), f"<{self_text} as {_path_display(trait_path)}>")
+
+
+def _type_paths(trees: list) -> Iterator[tuple]:
+    """The paths written in a type, at any depth, each with its generic
+    arguments left out (the paths inside them come on their own)."""
+    tokens = list(iter_tokens(trees))
+    count = len(tokens)
+    index = 0
+    while index < count:
+        segments: list[str] = []
+        if index + 1 < count and _is_punct(tokens[index], "$") and _is_kw(tokens[index + 1], "crate"):
+            index += 1
+        elif index + 1 < count and _is_punct(tokens[index], "::") and _segment_name(tokens[index + 1]) is not None:
+            segments.append("::")
+            index += 1
+        name = _segment_name(tokens[index])
+        if name is None:
+            index += 1
+            continue
+        segments.append(name)
+        index += 1
+        while index + 1 < count and _is_punct(tokens[index], "::") and _segment_name(tokens[index + 1]) is not None:
+            segments.append(_segment_name(tokens[index + 1]))
+            index += 2
+        yield tuple(segments)
+
+
+def _storage_contexts(trees: list) -> tuple[dict, list]:
+    """Where a gate type in `trees`, at this level, is stored: by group
+    index, a struct, union or enum's fields and a `[..]` group (an array or
+    slice element; an attribute's brackets count too, which only widens the
+    check); and as (start, end, context) spans, a `static` or `const`'s
+    declared type."""
+    groups: dict[int, str] = {}
+    spans: list = []
+    for index, tree in enumerate(trees):
+        if isinstance(tree, Group):
+            if tree.delim == "[":
+                groups[index] = "as an array or slice element"
+            continue
+        if tree.kind != IDENT:
+            continue
+        if tree.text in ("struct", "enum", "union"):
+            fields = _item_fields(trees, index)
+            if fields is not None:
+                position = next(position for position in range(index + 1, len(trees)) if trees[position] is fields[1])
+                groups[position] = f"in a field of `{fields[0]}`"
+        elif tree.text in ("static", "const"):
+            declared = _declared_type(trees, index)
+            if declared is not None and declared[1]:
+                start = next(position for position in range(index + 1, len(trees)) if trees[position] is declared[1][0])
+                spans.append((start, start + len(declared[1]), f"in the type of {tree.text} `{declared[0]}`"))
+    return groups, spans
+
+
+def _context_at(spans: list, index: int) -> Optional[str]:
+    """The outermost storage span holding `index`."""
+    found = None
+    for start, end, context in spans:
+        if start <= index < end and (found is None or start < found[0]):
+            found = (start, context)
+    return found[1] if found is not None else None
 
 
 def _use_declarations(trees: list) -> list[tuple[int, int, Optional[list], Optional[ParseError]]]:
@@ -3709,7 +3999,6 @@ class NameScan:
         probe = NameScan(self.tables, self.resolver, self.rel, [])
         probe.configs = self.configs
         probe.scan_trees(trees, module, blocks)
-        probe.gate_storage(trees)
         return bool(probe.findings)
 
     def scan_items(self, items: list[Item], module: str, configs: frozenset, owner: tuple = ()) -> None:
@@ -3733,7 +4022,6 @@ class NameScan:
             if kind in ("impl", "trait", "extern_block"):
                 header = [tree for tree in item.tokens if tree is not item.body]
                 self.scan_trees(header, module, (), items=False)
-                self.gate_storage(header)
                 inner = _active_in(item.inner_attrs, active)
                 if inner:
                     if kind == "impl":
@@ -3752,12 +4040,10 @@ class NameScan:
                 )
                 try:
                     self.scan_trees(item.tokens, module, (), items=False)
-                    self.gate_storage(item.tokens)
                 finally:
                     self.fn = outer
             else:
                 self.scan_trees(item.tokens, module, (), items=False)
-                self.gate_storage(item.tokens)
         self.configs = outer_configs
 
     def _fn_context(
@@ -3833,7 +4119,9 @@ class NameScan:
 
     # Names.
 
-    def scan_trees(self, trees: list, module: str, blocks: tuple, items: bool = True) -> None:
+    def scan_trees(
+        self, trees: list, module: str, blocks: tuple, items: bool = True, storage: Optional[str] = None
+    ) -> None:
         """Every path, member access and block-level item among `trees`,
         recursing into groups. Each group holding a `use`, `type`,
         `extern crate` or inline `mod` item opens a block scope that covers
@@ -3841,7 +4129,11 @@ class NameScan:
         under its own `cfg` within the configurations being read, and is
         read itself only under those, as a module-level item is. `items` is
         false for an item's own trees and for an impl, trait or extern block
-        body, whose items are not block items."""
+        body, whose items are not block items. `storage` names the storage
+        context `trees` sit in, if any: every path in one is checked for a
+        gate type in the scope it is written in, as are the storage contexts
+        this level opens."""
+        trees = _split_shifts(trees)
         declarations = _block_declarations(trees) if items else []
         skip: dict[int, int] = {}
         if declarations:
@@ -3875,9 +4167,10 @@ class NameScan:
                     if inner:
                         self.scan_items(item.items, f"{scope.key}::{item.name}", self.resolver.configs_of(inner))
                 else:
-                    self.scan_trees(trees[declaration.start : declaration.end], module, blocks, items=False)
+                    self.scan_trees(trees[declaration.start : declaration.end], module, blocks, False, storage)
             self.configs = outer_configs
         bodies = _item_bodies(trees)
+        groups, spans = _storage_contexts(trees)
         nested: dict[int, FnContext] = {}
         count = len(trees)
         index = 0
@@ -3887,17 +4180,19 @@ class NameScan:
                 index = end
                 continue
             tree = trees[index]
+            context = storage or _context_at(spans, index)
             if isinstance(tree, Group):
+                context = context or groups.get(index)
                 inner = nested.get(index)
                 if inner is not None:
                     outer = self.fn
                     self.fn = inner
                     try:
-                        self.scan_trees(tree.children, module, blocks, index not in bodies)
+                        self.scan_trees(tree.children, module, blocks, index not in bodies, context)
                     finally:
                         self.fn = outer
                 else:
-                    self.scan_trees(tree.children, module, blocks, index not in bodies)
+                    self.scan_trees(tree.children, module, blocks, index not in bodies, context)
                 index += 1
             elif tree.kind in (IDENT, RAW_IDENT) or (tree.kind == PUNCT and tree.text in ("::", "$")):
                 if (
@@ -3910,13 +4205,28 @@ class NameScan:
                     found = self._nested_fn(trees, index, module)
                     if found is not None:
                         nested[found[0]] = found[1]
-                index = self._path_at(trees, index, module, blocks)
+                index = self._path_at(trees, index, module, blocks, context, spans)
+            elif _is_punct(tree, "<") and _qualified_start(trees, index):
+                index = self._qualified_at(trees, index, module, blocks, context, spans)
             else:
                 index += 1
 
-    def _path_at(self, trees: list, index: int, module: str, blocks: tuple) -> int:
+    def _path_at(
+        self,
+        trees: list,
+        index: int,
+        module: str,
+        blocks: tuple,
+        storage: Optional[str] = None,
+        spans: Optional[list] = None,
+        qualified: Optional[tuple[int, QualifiedSelf]] = None,
+    ) -> int:
         """Check the member access or path starting at `index`; returns the
-        index after it."""
+        index after it. `storage` is the storage context the path sits in,
+        if any, and a collection's generic arguments after it add a context
+        to `spans`. `qualified` is the start and the classified `<..>` of a
+        qualified path whose `::` is at `index`: the member joins its owner,
+        and the joined path is checked as the plain form would be."""
         tables = self.tables
         pins = self.pins
         count = len(trees)
@@ -3926,6 +4236,8 @@ class NameScan:
         if tree.kind != PUNCT and _is_punct(previous, "."):
             name = ident_name(tree)
             self._type_ident(tree)
+            if storage is not None and name in tables.gate_types:
+                self.report("stored-gate-type", tree.line, tree.col, f"gate type `{name}` is stored {storage}; it may only be borrowed")
             if _is_group(following, "(") or _is_punct(following, "::"):
                 if name in tables.names:
                     self.report("denied-name", tree.line, tree.col, f"method call `.{name}(..)`: `{name}` {tables.names[name]}")
@@ -3947,15 +4259,31 @@ class NameScan:
             return index + 1
         segments: list[str] = []
         tokens: list[Token] = []
+        start = index
+        owner: tuple = ()
+        form: Optional[QualifiedSelf] = None
         if tree.kind == PUNCT:
             name = _segment_name(following)
             if name is None:
                 return index + 1
             if tree.text == "$":
                 segments.append("crate" if name == "crate" else f"${name}")
-            elif isinstance(previous, Token) and previous.kind == PUNCT and previous.text in (">", ">>"):
-                segments.extend((_QUALIFIED, name))
+            elif qualified is not None:
+                start, form = qualified
+                owner = form.owner
+                segments.extend((*owner, name))
             else:
+                if isinstance(previous, Token) and previous.kind == PUNCT and previous.text in (">", ">>"):
+                    # Only a parameter list may sit right before a rooted
+                    # path; after any other `>` the path may continue a type's
+                    # generic arguments or follow a comparison.
+                    opener = _angle_opener(trees, index - 1)
+                    if opener is None or not _parameter_list(trees, opener):
+                        self.report(
+                            "qualified-path", following.line, following.col,
+                            f"`::{name}` follows a `>` that closes no qualified self type, so the checker cannot "
+                            "tell what it names; it is also read from the crate root",
+                        )
                 segments.extend(("::", name))
             tokens.append(following)
             position = index + 2
@@ -3970,7 +4298,8 @@ class NameScan:
             nxt = trees[position + 1] if position + 1 < count else None
             if _is_punct(nxt, "<"):
                 end = _angle_end(trees, position + 1)
-                self.scan_trees(trees[position + 2 : end], module, blocks)
+                held = storage or self._collection(tuple(segments), module, blocks)
+                self.scan_trees(trees[position + 2 : end], module, blocks, True, held)
                 position = end
                 continue
             name = _segment_name(nxt)
@@ -3985,22 +4314,59 @@ class NameScan:
         call = position < count and _is_group(trees[position], "(") and not _is_kw(previous, "fn")
         last = tokens[-1]
         path = tuple(segments)
+        text = _path_display(path) if form is None else form.text + "::" + "::".join(segments[len(owner) :])
+        if storage is not None:
+            self.gate_storage(path, tokens, module, blocks, storage)
+        if spans is not None and position < count and _is_punct(trees[position], "<"):
+            collection = self._collection(path, module, blocks)
+            if collection is not None:
+                spans.append((position, _angle_end(trees, position), f"as an element of {collection}"))
         if pins is None:
-            self.check_path(path, last.line, last.col, call, module, blocks, len(segments) > 1)
+            self.check_path(path, last.line, last.col, call, module, blocks, len(segments) > 1, text)
             return position
         self.pending = []
         try:
-            reference = self.check_path(path, last.line, last.col, call, module, blocks, len(segments) > 1)
+            reference = self.check_path(path, last.line, last.col, call, module, blocks, len(segments) > 1, text)
         finally:
             pending, self.pending = self.pending, None
         if pending:
             if reference is None:
                 reference = self.resolver.reference(path, self.rel, last.line, last.col, module, blocks, self.configs)
-            destination = self._destination(trees, index, position, reference, call)
+            destination = self._destination(trees, start, position, reference, call)
             pins.write(self, last.line, last.col, _path_display(path), destination, pending)
         if call:
             pins.path_call(self, path, trees[position], last, module, blocks)
+        pins.collision_path(
+            self, path, text, reference, trees[position] if call else None, last.line, last.col, module, blocks,
+            form is not None and form.kind == "trait",
+        )
         return position
+
+    def _qualified_at(self, trees: list, index: int, module: str, blocks: tuple, storage: Optional[str], spans: list) -> int:
+        """The qualified path whose `<` is at `index`: its `<..>` is
+        classified, the trees in it that are no owner are read as written,
+        and its member is checked joined to the owner. A `<..>` the checker
+        cannot classify is a finding. Returns the index after the path, or
+        after the `<` when no `::` member follows its `>`."""
+        count = len(trees)
+        inner, end = _angle_run(trees, index)
+        depth = sum(_ANGLE_DELTA.get(tree.text, 0) for tree in trees[index:end] if isinstance(tree, Token) and tree.kind == PUNCT)
+        if depth != 0 or end + 1 >= count or not _is_punct(trees[end], "::") or _segment_name(trees[end + 1]) is None:
+            return index + 1
+        form = _qualified_self(inner)
+        for token in iter_tokens(inner):
+            if token.kind in (IDENT, RAW_IDENT):
+                self._type_ident(token)
+        if form.kind == "unread":
+            member = trees[end + 1]
+            self.report(
+                "qualified-path", member.line, member.col,
+                f"`{form.text}::{_segment_name(member)}`: the checker cannot read {form.reason}, so it cannot tell "
+                f"whose `{_segment_name(member)}` this is",
+            )
+        for written in form.written:
+            self.scan_trees(list(written), module, blocks, False, storage)
+        return self._path_at(trees, end, module, blocks, storage, spans, (index, form))
 
     def _destination(self, trees: list, start: int, position: int, reference: Reference, call: bool) -> Optional[list]:
         """The written destination of a denied path occurrence: the argument
@@ -4032,11 +4398,13 @@ class NameScan:
                     continue
                 self.pending = []
                 try:
-                    self.check_path(target, leaf.line, leaf.col, True, module, blocks, True)
+                    reference = self.check_path(target, leaf.line, leaf.col, True, module, blocks, True)
                 finally:
                     pending, self.pending = self.pending, None
                 if pending:
                     self.pins.write(self, leaf.line, leaf.col, _path_display(target), None, pending)
+                text = _path_display(target)
+                self.pins.collision_path(self, target, text, reference, None, leaf.line, leaf.col, module, blocks, False)
                 continue
             text = _path_display(target)
             reference = self.resolver.reference(target, self.rel, leaf.line, leaf.col, module, blocks, self.configs)
@@ -4052,17 +4420,27 @@ class NameScan:
                     )
 
     def check_path(
-        self, segments: tuple, line: int, col: int, call: bool, module: str, blocks: tuple, multi: bool
+        self,
+        segments: tuple,
+        line: int,
+        col: int,
+        call: bool,
+        module: str,
+        blocks: tuple,
+        multi: bool,
+        text: Optional[str] = None,
     ) -> Optional[Reference]:
         """The literal checks of a path, then its resolved candidates under
         the configurations being read; returns the reference it resolved,
         None when it stopped before resolving. A one-segment path counts
         only through an import, and as a denied name only when it is
-        called."""
+        called. `text` is the path as written when it is not `segments`
+        (a qualified path's member joined to its owner)."""
         tables = self.tables
         self.paths += 1
         real = tuple(segment for segment in segments if segment not in ("::", _QUALIFIED))
-        text = _path_display(segments)
+        if text is None:
+            text = _path_display(segments)
         if multi:
             if real[-1] in tables.names:
                 self.report("denied-name", line, col, f"`{text}`: `{real[-1]}` {tables.names[real[-1]]}")
@@ -4109,46 +4487,82 @@ class NameScan:
 
     # Gate types.
 
-    def gate_storage(self, trees: list) -> None:
-        """A gate type in a field of a struct, union or enum, in the type of
-        a `static` or `const`, in a collection's generic arguments at any
-        depth, or inside `[..]` (an array or slice element; an attribute's
-        brackets count too, which only widens the check), anywhere in
-        `trees`."""
-        tables = self.tables
-        for index, tree in enumerate(trees):
-            if isinstance(tree, Group):
-                if tree.delim == "[":
-                    self._gate_idents(tree.children, "as an array or slice element")
-                self.gate_storage(tree.children)
-                continue
-            if tree.kind != IDENT:
-                continue
-            word = tree.text
-            if word in ("struct", "enum", "union"):
-                fields = _item_fields(trees, index)
-                if fields is not None:
-                    self._gate_idents(fields[1].children, f"in a field of `{fields[0]}`")
-            elif word in ("static", "const"):
-                declared = _declared_type(trees, index)
-                if declared is not None:
-                    self._gate_idents(declared[1], f"in the type of {word} `{declared[0]}`")
-            elif word in tables.collections:
-                position = index + 1
-                if position < len(trees) and _is_punct(trees[position], "::"):
-                    position += 1
-                if position < len(trees) and _is_punct(trees[position], "<"):
-                    self._gate_idents(trees[position + 1 : _angle_end(trees, position)], f"as an element of `{word}`")
+    def gate_storage(self, segments: tuple, tokens: list, module: str, blocks: tuple, context: str) -> None:
+        """A path written in the storage context `context`: it stores a gate
+        type when it names one as written, or when one of its meanings in
+        the module and blocks it is written in, under the configurations
+        being read, names one or goes through a type alias whose aliased
+        type holds one."""
+        gate_types = self.tables.gate_types
+        token = next((token for token in tokens if ident_name(token) in gate_types), None)
+        gate = ident_name(token) if token is not None else None
+        if token is None:
+            token = tokens[-1]
+            if segments[0] != _QUALIFIED:
+                reference = self.resolver.reference(segments, self.rel, token.line, token.col, module, blocks, self.configs)
+                gate = self._gate_in(reference.meanings, frozenset())
+        if gate is not None:
+            text = _path_display(segments)
+            written = "" if text == gate else f" (written `{text}`)"
+            self.report(
+                "stored-gate-type", token.line, token.col,
+                f"gate type `{gate}`{written} is stored {context}; it may only be borrowed",
+            )
 
-    def _gate_idents(self, trees: list, context: str) -> None:
-        for token in iter_tokens(trees):
-            if token.kind in (IDENT, RAW_IDENT) and ident_name(token) in self.tables.gate_types:
-                self.report(
-                    "stored-gate-type",
-                    token.line,
-                    token.col,
-                    f"gate type `{ident_name(token)}` is stored {context}; it may only be borrowed",
-                )
+    def _alias_paths(self, alias: AliasType, configs: int) -> Iterator[tuple[tuple, list]]:
+        """Each path written in an alias's type with its meanings where the
+        alias is written, under the configurations both hold in."""
+        held = alias.configs & configs or alias.configs
+        for segments in _type_paths(list(alias.ty)):
+            yield segments, self.resolver.resolve(segments, alias.module, alias.blocks, held)
+
+    def _gate_in(self, meanings: Iterable[Resolution], seen: frozenset) -> Optional[str]:
+        """The gate type a meaning names, or that a type alias it goes
+        through holds anywhere in its aliased type."""
+        gate_types = self.tables.gate_types
+        for meaning in meanings:
+            named = next((segment for segment in meaning.path if segment in gate_types), None)
+            if named is not None:
+                return named
+            for alias in self.resolver.aliases_of(meaning):
+                if id(alias) in seen:
+                    continue
+                for segments, inner in self._alias_paths(alias, meaning.configs):
+                    named = next((segment for segment in segments if segment in gate_types), None)
+                    named = named or self._gate_in(inner, seen | {id(alias)})
+                    if named is not None:
+                        return named
+        return None
+
+    def _collection(self, segments: tuple, module: str, blocks: tuple) -> Optional[str]:
+        """How a path that takes generic arguments names a collection, for a
+        message, or None: by its last segment as written or as resolved, or
+        through a type alias whose aliased type holds a collection anywhere
+        (the alias's arguments may land in it)."""
+        collections = self.tables.collections
+        text = _path_display(segments)
+        if segments[-1] in collections:
+            return f"`{text}`"
+        if segments[0] == _QUALIFIED:
+            return None
+        found = self._collection_in(self.resolver.resolve(segments, module, blocks, self.configs), frozenset())
+        return None if found is None else f"`{text}` (`{found}`)"
+
+    def _collection_in(self, meanings: Iterable[Resolution], seen: frozenset) -> Optional[str]:
+        collections = self.tables.collections
+        for meaning in meanings:
+            if meaning.path and meaning.path[-1] in collections:
+                return _path_display(meaning.path)
+            for alias in self.resolver.aliases_of(meaning):
+                if id(alias) in seen:
+                    continue
+                for segments, inner in self._alias_paths(alias, meaning.configs):
+                    if segments[-1] in collections:
+                        return _path_display(segments)
+                    found = self._collection_in(inner, seen | {id(alias)})
+                    if found is not None:
+                        return found
+        return None
 
 
 def _denial(text: str, via: str, path: tuple, prefix: tuple, what: str) -> str:
@@ -4739,6 +5153,7 @@ class Pins:
         self.tables = tables
         self.resolver = resolver
         self.collision_names = collision_names(policy)
+        self.collision_paths = frozenset(tuple(path.split("::")) for path in policy.collision_paths)
         self.sites = {(site.file, site.fn, site.receiver, site.name): site for site in policy.collision_sites}
         self.exceptions = {
             (entry.file, entry.fn, entry.call, entry.destination): entry for entry in policy.output_exceptions
@@ -4780,6 +5195,20 @@ class Pins:
         key = (scan.rel, _fn_name(ctx), text, name)
         entry = self.sites.get(key)
         self.occurrences.append(PinOccurrence("collision", scan.rel, token.line, token.col, key[1], name, text, entry))
+        self._receiver_source(scan, receiver, f"method call `{text}.{name}(..)`", name, token.line, token.col, module, blocks)
+        if entry is None:
+            self.findings.append(Finding(
+                "collision-site", scan.rel, token.line, token.col,
+                f"method call `{text}.{name}(..)`: `{name}` is a writer inventory name other types share; "
+                f"no collision site lists (fn `{key[1]}`, receiver `{text}`)",
+            ))
+
+    def _receiver_source(
+        self, scan: "NameScan", receiver: list, what: str, name: str, line: int, col: int, module: str, blocks: tuple
+    ) -> None:
+        """A collision call fails, listed or not, when its receiver's root is
+        bound from something the name rules deny."""
+        ctx = scan.fn
         root = receiver[0] if receiver else None
         if (
             ctx is not None
@@ -4792,16 +5221,86 @@ class Pins:
                 if len(source) > 80:
                     source = source[:77] + "..."
                 self.findings.append(Finding(
-                    "collision-receiver", scan.rel, token.line, token.col,
-                    f"method call `{text}.{name}(..)`: `{name}` is a collision name and the receiver "
+                    "collision-receiver", scan.rel, line, col,
+                    f"{what}: `{name}` is a collision name and the receiver "
                     f"`{ident_name(root)}` is bound from `{source}`, which the name rules deny",
                 ))
-        if entry is None:
-            self.findings.append(Finding(
-                "collision-site", scan.rel, token.line, token.col,
-                f"method call `{text}.{name}(..)`: `{name}` is a writer inventory name other types share; "
-                f"no collision site lists (fn `{key[1]}`, receiver `{text}`)",
-            ))
+
+    def _settled(self, path: tuple) -> bool:
+        """Whether a meaning of a path-form collision name needs no site: a
+        listed external path, or one another name rule already denies (a
+        denied path, whose output exceptions govern it, or a denied type)."""
+        tables = self.tables
+        return (
+            path in self.collision_paths
+            or _prefix_in(path, tables.paths) is not None
+            or _prefix_in(path, tables.type_paths) is not None
+            or any(segment in tables.types for segment in path)
+        )
+
+    def collision_path(
+        self,
+        scan: "NameScan",
+        path: tuple,
+        text: str,
+        reference: Optional[Reference],
+        args: Optional[Group],
+        line: int,
+        col: int,
+        module: str,
+        blocks: tuple,
+        dispatch: bool,
+    ) -> None:
+        """A path-form occurrence (a path, a qualified path or a `use` leaf)
+        whose last segment, as written or as resolved, is a collision name.
+        It passes when every meaning is settled (a listed external path, or
+        denied by another rule), or when it is a call whose first argument,
+        taken as the receiver, matches a collision site; trait dispatch and
+        an owner that is no path always need the site. A one-segment path
+        not imported names a local item and is not one."""
+        names = self.collision_names
+        meanings = reference.meanings if reference is not None else ()
+        if len(path) == 1:
+            # As in the name rules, a one-segment path counts only through
+            # an import.
+            meanings = tuple(meaning for meaning in meanings if meaning.imported)
+            if not meanings:
+                return
+        resolved = [meaning.path[-1] for meaning in meanings if meaning.path and meaning.path[-1] in names]
+        if path[-1] not in names and not resolved:
+            return
+        if reference is None and path[0] != _QUALIFIED:
+            return
+        if not self._first("collision-path", scan.rel, line, col):
+            return
+        if dispatch:
+            why = "trait dispatch through `<T as Trait>` names no owner the walk can list"
+        elif path[0] == _QUALIFIED:
+            why = "its qualified self type is no path"
+        else:
+            open_paths = sorted({_path_display(meaning.path) for meaning in meanings if not self._settled(meaning.path)})
+            if not open_paths:
+                return
+            why = f"`{open_paths[0]}` is no listed external path"
+        name = path[-1] if path[-1] in names else resolved[0]
+        arguments = call_arguments(args) if args is not None else []
+        receiver = _strip_reference(arguments[0])[1] if arguments and arguments[0] else []
+        listed = ""
+        if receiver:
+            receiver_text = joined_text(receiver)
+            key = (scan.rel, _fn_name(scan.fn), receiver_text, name)
+            entry = self.sites.get(key)
+            self.occurrences.append(PinOccurrence("collision", scan.rel, line, col, key[1], name, receiver_text, entry))
+            self._receiver_source(scan, receiver, f"`{text}({receiver_text}, ..)`", name, line, col, module, blocks)
+            if entry is not None:
+                return
+            listed = f"; no collision site lists (fn `{key[1]}`, receiver `{receiver_text}`)"
+        self.findings.append(Finding(
+            "collision-path", scan.rel, line, col,
+            f"`{text}`: `{name}` is a writer inventory name other types share, and in path form it passes only "
+            f"through a listed external path or as a collision site with its first argument as the receiver; "
+            f"{why}{listed}",
+        ))
 
     def write(
         self, scan: "NameScan", line: int, col: int, call: str, destination: Optional[list], pending: list
@@ -5191,6 +5690,19 @@ COLLISION_METHODS = (
     ("resolve_write_target", "MiniWorkspace::resolve_write_target"),
     ("create_draft", "DraftStore::create_draft"),
 )
+# The path forms of collision names walked code may write without a site:
+# each an external owner's fn or module, never the facade, the raw workspace,
+# its read view or the standalone stores, each with where it is used. Every
+# other owner of a collision name in path form needs a collision site, its
+# first argument read as the receiver.
+COLLISION_PATHS = (
+    ("std::collections::HashMap::remove", "a map entry removed by path, the same-name neighbor the walk keeps clean"),
+    ("chan_workspace::WatchEvent::rename", "the watch event a standalone move reports (routes/standalone_fs.rs, standalone_watch.rs)"),
+    ("notify::Watcher::watch", "the devserver's registry reload watcher (devserver.rs)"),
+    ("tokio::io::copy", "a byte stream copied between two handles (extensions.rs, mcp_bridge.rs)"),
+    ("std::io::copy", "a byte stream copied between two handles (chan-workspace drafts.rs, metadata_archive.rs)"),
+    ("tokio::sync::watch", "tokio's watch channel module, imported by name across the server"),
+)
 
 _SRC = "crates/chan-server/src/"
 
@@ -5492,6 +6004,8 @@ class PolicyConfig:
     # Method names other types share; the non-read inventory names among
     # them leave the outright denial.
     collision_names: list = field(default_factory=lambda: [name for name, _note in COLLISION_METHODS])
+    # External paths a collision name may take in path form without a site.
+    collision_paths: list = field(default_factory=lambda: [path for path, _note in COLLISION_PATHS])
     collision_sites: list = field(default_factory=lambda: list(COLLISION_SITES))
     output_exceptions: list = field(default_factory=lambda: list(OUTPUT_EXCEPTIONS))
     wrappers: list = field(default_factory=lambda: list(WRAPPERS))
@@ -5525,6 +6039,7 @@ _POLICY_FIELD_KINDS: dict[str, object] = {
     "gate_types": "list[str]",
     "collection_types": "list[str]",
     "collision_names": "list[str]",
+    "collision_paths": "list[str]",
     "collision_sites": CollisionSite,
     "output_exceptions": OutputException,
     "wrappers": Wrapper,
