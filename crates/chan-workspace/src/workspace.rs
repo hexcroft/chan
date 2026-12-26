@@ -35,7 +35,7 @@ use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
 use crate::{Report, ReportScope};
 
-pub use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink, Published, WriteFailure};
+pub use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink, Committed, Published, WriteFailure};
 pub use crate::rooted_fs::RenameDestination;
 
 #[path = "workspace_listed_files.rs"]
@@ -2672,22 +2672,46 @@ impl Workspace {
     }
 
     /// Publish a write [`stage_atomic_stream`](Self::stage_atomic_stream)
-    /// staged over its file, and stat the file. A write whose folder was
-    /// renamed aside, replaced or moved out of the root since it was staged
-    /// publishes nothing and is [`ChanError::WriteConflict`], naming the
-    /// time of the file at its path now.
-    pub fn commit_staged(&self, staged: StagedWrite) -> Result<FileStat> {
-        self.fs.commit_staged(staged, fs_ops::Publication::Replace)
+    /// staged over its file, and report what the name holds after. A write
+    /// whose folder was renamed aside, replaced or moved out of the root
+    /// since it was staged publishes nothing and is
+    /// [`ChanError::WriteConflict`], naming the time of the file at its path
+    /// now.
+    ///
+    /// Once the publication call returned success, the file's folder is
+    /// synced, the root is checked and the name is looked at once, through
+    /// one handle opened for reading without following a link: each passed
+    /// is [`Committed::Written`], with that look's stat and, where the handle
+    /// is the file the write made, the handle itself
+    /// ([`crate::WrittenFile`]); the first that failed is
+    /// [`Committed::Unconfirmed`] with its error, the root's loss first. A
+    /// failure carries its error and a [`Published`] status:
+    /// [`Published::No`] for every failure that left nothing at the name
+    /// (before the publication call, or a create the name refused), and
+    /// [`Published::Unknown`] for a publication call that failed without
+    /// telling.
+    pub fn commit_staged(
+        &self,
+        staged: StagedWrite,
+    ) -> std::result::Result<Committed, WriteFailure> {
+        self.fs
+            .commit_staged_reported(staged, fs_ops::Publication::Replace)
     }
 
     /// [`commit_staged`](Self::commit_staged) for a write judged
-    /// create-only: the file takes its name only where nothing has it, by a
-    /// rename that refuses an existing destination, so a file another
-    /// program put at the path after the caller's look is kept and the write
-    /// is [`ChanError::WriteConflict`], naming that file's time.
-    pub fn commit_staged_create_only(&self, staged: StagedWrite) -> Result<FileStat> {
+    /// create-only, with its answers: the file takes its name only where
+    /// nothing has it, by a rename that refuses an existing destination, so
+    /// a file another program put at the path after the caller's look is
+    /// kept and the write is [`ChanError::WriteConflict`], naming that
+    /// file's time, [`Published::No`]. A filesystem with neither the
+    /// no-replace rename nor hard links copies into a new file, which the
+    /// look never holds as the written file.
+    pub fn commit_staged_create_only(
+        &self,
+        staged: StagedWrite,
+    ) -> std::result::Result<Committed, WriteFailure> {
         self.fs
-            .commit_staged(staged, fs_ops::Publication::CreateOnly)
+            .commit_staged_reported(staged, fs_ops::Publication::CreateOnly)
     }
 
     /// [`stage_atomic_stream`](Self::stage_atomic_stream) for a file that

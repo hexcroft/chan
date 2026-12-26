@@ -4735,8 +4735,9 @@ async fn publish_text(
             workspace.commit_staged(staged)
         };
         match committed {
-            Ok(stat) => Ok(DiskWrite::Written(stat)),
-            Err(error) => {
+            Ok(chan_workspace::Committed::Written { stat, .. }) => Ok(DiskWrite::Written(stat)),
+            Ok(chan_workspace::Committed::Unconfirmed { error })
+            | Err(chan_workspace::WriteFailure { error, .. }) => {
                 state.self_writes.cancel(reservation);
                 Err(error)
             }

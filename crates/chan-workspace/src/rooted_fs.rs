@@ -5,7 +5,7 @@
 use std::sync::{Arc, RwLock};
 
 use crate::error::{ChanError, Result};
-use crate::file_identity::FileJudgment;
+use crate::file_identity::{FileJudgment, WrittenFile};
 use crate::fs_ops::{self, map_cap_err, AtomicWriteKind, AtomicWriteSink};
 use crate::workspace::{
     semantic_write_budget, BoundedFileReader, CopyOutcome, DirEntry, FileStat, TextReadEvent,
@@ -774,6 +774,28 @@ impl RootedFs {
         self.settle_commit(&rel, committed)
     }
 
+    /// [`commit_staged`](Self::commit_staged), reporting what it published
+    /// ([`fs_ops::Committed`]) in place of a bare stat: once the publication
+    /// call returned success, the folder's sync, the root's check and one
+    /// look at the name ([`written_look`](Self::written_look)) answer
+    /// [`fs_ops::Committed::Written`] where each passed and
+    /// [`fs_ops::Committed::Unconfirmed`] with the first failure otherwise.
+    /// A failure before the publication call, a refused create included, is
+    /// [`fs_ops::Published::No`], and a publication call that failed
+    /// [`fs_ops::Published::Unknown`]; a commit that published nothing
+    /// answers the root's loss, where the root is lost, and the write
+    /// conflict otherwise, as `commit_staged` does.
+    pub(crate) fn commit_staged_reported(
+        &self,
+        staged: StagedWrite,
+        publication: fs_ops::Publication,
+    ) -> std::result::Result<fs_ops::Committed, fs_ops::WriteFailure> {
+        let StagedWrite { rel, stream } = staged;
+        let (dir, _) = self.resolve_io(&rel).map_err(fs_ops::WriteFailure::none)?;
+        let committed = stream.commit_in_reported(&dir, publication, &self.publish_point(&rel));
+        self.settle_committed(&rel, committed)
+    }
+
     /// [`commit_staged`](Self::commit_staged) for a replace judged before
     /// its body streamed: the body replaces the file only while the path
     /// still names the file `judgment` saw, unwritten (the same file, the
@@ -894,17 +916,113 @@ impl RootedFs {
                     .map_err(WriteFailure::unknown)?;
                 self.stat(rel).map_err(WriteFailure::unknown)
             }
-            Ok(false) => {
-                self.ensure_root_available().map_err(WriteFailure::none)?;
-                Err(WriteFailure::none(ChanError::WriteConflict {
-                    current_mtime_ns: self.stat(rel).ok().and_then(|stat| stat.mtime_ns),
-                }))
-            }
-            Err(failure) => Err(WriteFailure {
-                error: self.ensure_root_available().err().unwrap_or(failure.error),
-                published: failure.published,
-            }),
+            Ok(false) => Err(self.unpublished(rel)),
+            Err(failure) => Err(self.root_loss_first(failure)),
         }
+    }
+
+    /// [`settle_reported`](Self::settle_reported) for a staged commit that
+    /// reports what it published: once it published, the root's check and
+    /// the one look at the name ([`written_look`](Self::written_look)) come
+    /// after the publication call, and so does a failed sync, so each of
+    /// their failures is [`fs_ops::Committed::Unconfirmed`], the root's loss
+    /// first; one that published nothing, and a failure at or before the
+    /// publication call, answer as there.
+    fn settle_committed(
+        &self,
+        rel: &str,
+        committed: std::result::Result<fs_ops::StagedCommit, fs_ops::PublishFailure>,
+    ) -> std::result::Result<fs_ops::Committed, fs_ops::WriteFailure> {
+        use fs_ops::{Committed, PublishFailure, StagedCommit};
+        let written = match committed {
+            Ok(StagedCommit::Published { written }) => written,
+            Ok(StagedCommit::Unnamed) => return Err(self.unpublished(rel)),
+            Err(PublishFailure::Call(failure)) => return Err(self.root_loss_first(failure)),
+            Err(PublishFailure::AfterCall(error)) => {
+                return Ok(Committed::Unconfirmed {
+                    error: self.ensure_root_available().err().unwrap_or(error),
+                })
+            }
+        };
+        Ok(
+            match self
+                .ensure_root_available()
+                .and_then(|()| self.written_look(rel, written))
+            {
+                Ok((stat, held)) => Committed::Written { stat, held },
+                Err(error) => Committed::Unconfirmed { error },
+            },
+        )
+    }
+
+    /// The failure of a write of `rel` that published nothing: the root's
+    /// loss where the root is lost, and otherwise the write conflict naming
+    /// the time of the file at the path now, [`fs_ops::Published::No`].
+    fn unpublished(&self, rel: &str) -> fs_ops::WriteFailure {
+        fs_ops::WriteFailure::none(self.ensure_root_available().err().unwrap_or_else(|| {
+            ChanError::WriteConflict {
+                current_mtime_ns: self.stat(rel).ok().and_then(|stat| stat.mtime_ns),
+            }
+        }))
+    }
+
+    /// `failure` with the root's loss as its error where the root is lost,
+    /// keeping whether the name may hold anything of the write.
+    fn root_loss_first(&self, failure: fs_ops::WriteFailure) -> fs_ops::WriteFailure {
+        fs_ops::WriteFailure {
+            error: self.ensure_root_available().err().unwrap_or(failure.error),
+            published: failure.published,
+        }
+    }
+
+    /// The one look a reported staged commit takes at the name `rel` once it
+    /// published there: the name is opened in its folder for reading,
+    /// without following a link and without blocking, and the stat and the
+    /// identity both come from that one handle, so no file put at the name
+    /// between two looks lends its time. The handle is kept as the written
+    /// file ([`WrittenFile`]) where it is the file `written` names, the
+    /// temporary as its own handle read it after its last sync. Where the
+    /// open is refused for the file's permissions alone (a replace keeps a
+    /// mode this process cannot read), the look reads the name's metadata
+    /// without following a link instead, and keeps nothing. Any other
+    /// failure (a folder on the way, a name gone, a symlink at the name) is
+    /// the error. An identity the handle cannot answer keeps nothing and
+    /// fails nothing, since it is evidence alone.
+    fn written_look(
+        &self,
+        rel: &str,
+        written: Option<crate::file_identity::FileId>,
+    ) -> Result<(FileStat, Option<WrittenFile>)> {
+        let (dir, rel_path) = self.resolve_io(rel)?;
+        let leaf = rel_path.file_name().ok_or(ChanError::PathEmpty)?;
+        let parent;
+        let folder: &cap_std::fs::Dir =
+            match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(path) => {
+                    parent = dir.open_dir(path)?;
+                    &parent
+                }
+                None => &dir,
+            };
+        let looked = match open_to_look(folder, leaf) {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                let id = crate::file_identity::file_of_open(&file, &meta)
+                    .ok()
+                    .flatten();
+                (
+                    file_stat_from_cap(&meta),
+                    WrittenFile::of_look(file, id, written),
+                )
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                (file_stat_from_cap(&folder.symlink_metadata(leaf)?), None)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        written_look_hooks::run(&self.root_path.join(rel));
+        Ok(looked)
     }
 
     /// The checks a conditional text write makes of its text, for `text`
@@ -1708,11 +1826,7 @@ impl RootedFs {
         offset: u64,
     ) -> Result<(String, FileStat)> {
         use std::io::{Read, Seek, SeekFrom};
-        if offset > 0 && max_bytes < 7 {
-            return Err(ChanError::Io(
-                "bounded text page needs at least seven bytes at a nonzero offset".to_string(),
-            ));
-        }
+        bounded_page_fits(max_bytes, offset)?;
         if !self.editable_text_gate(rel) {
             return Err(ChanError::NotEditableText(rel.to_string()));
         }
@@ -1726,43 +1840,12 @@ impl RootedFs {
             mtime_ns: mtime_ns_cap(&meta),
             is_dir: false,
         };
-        if offset >= stat.size {
-            return Ok((String::new(), stat));
-        }
-        // The window ends at the size the open handle reported, so bytes
-        // the file gains after the open are not read.
-        let start = offset.saturating_sub(3);
-        let limit = (stat.size - start).min(max_bytes as u64);
-        f.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::with_capacity(limit as usize);
-        f.take(limit).read_to_end(&mut bytes)?;
-        let prefix_len = (offset - start) as usize;
-        if bytes.len() <= prefix_len {
-            return Ok((String::new(), stat));
-        }
-        if offset > 0 && bytes[prefix_len] & 0xc0 == 0x80 {
-            let mut first = prefix_len;
-            while first > 0 && bytes[first] & 0xc0 == 0x80 {
-                first -= 1;
-            }
-            return Err(ChanError::Io(format!(
-                "offset {offset} falls inside a UTF-8 character starting at byte {}",
-                start + first as u64
-            )));
-        }
-        let cut = start + limit < stat.size && bytes.len() as u64 == limit;
-        if cut {
-            if let Err(error) = std::str::from_utf8(&bytes[prefix_len..]) {
-                // Only a character the cut splits ends the bytes early; an
-                // invalid byte before it is left for the check below.
-                if error.error_len().is_none() {
-                    bytes.truncate(prefix_len + error.valid_up_to());
-                }
-            }
-        }
-        // Validated as `read_text_with_stat` validates, with its error.
-        let mut text = String::with_capacity(bytes.len() - prefix_len);
-        (&bytes[prefix_len..]).read_to_string(&mut text)?;
+        let text = bounded_page(stat.size, max_bytes, offset, |start, limit| {
+            f.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::with_capacity(limit as usize);
+            f.take(limit).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?;
         Ok((text, stat))
     }
 
@@ -1944,6 +2027,29 @@ impl LargeTextReader {
             }
         }
         Ok(&self.stat)
+    }
+
+    /// One bounded UTF-8 page from the byte `offset`, cut from this
+    /// reader's handle, the file [`crate::Workspace::read_cold_text`]
+    /// admitted, and never by opening the name again: what holds the name
+    /// now does not change the page. The rules, the errors and the stat
+    /// answered are those of
+    /// [`crate::Workspace::read_text_with_stat_bounded_from`] over that
+    /// file, its stat being this reader's. The editable-text gate runs
+    /// first, as [`text_stat`](Self::text_stat) runs it, and the page is read
+    /// by reads that name their offset, so the bytes the gate's sniff took do
+    /// not move it. The page ends the reader.
+    pub fn read_bounded_from(
+        mut self,
+        max_bytes: usize,
+        offset: u64,
+    ) -> Result<(String, FileStat)> {
+        bounded_page_fits(max_bytes, offset)?;
+        self.text_stat()?;
+        let text = bounded_page(self.stat.size, max_bytes, offset, |start, limit| {
+            read_window_at(&self.file, start, limit)
+        })?;
+        Ok((text, self.stat))
     }
 
     /// Emit the opened file's metadata, UTF-8 chunks and, only after the
@@ -5981,6 +6087,89 @@ fn open_to_look(
     }
 }
 
+/// The cap a bounded text page needs: at a nonzero offset its window holds
+/// up to three bytes before the offset, so an offset inside a character can
+/// name that character's first byte, and at least one character of up to
+/// four bytes after it.
+fn bounded_page_fits(max_bytes: usize, offset: u64) -> Result<()> {
+    if offset > 0 && max_bytes < 7 {
+        return Err(ChanError::Io(
+            "bounded text page needs at least seven bytes at a nonzero offset".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// One bounded UTF-8 page of a file of `size` bytes from the byte `offset`
+/// ([`RootedFs::read_text_with_stat_bounded_from`]): empty at or past the
+/// end; otherwise `read` answers the window's bytes from its start, at most
+/// its length, the window starting up to three bytes before `offset` and
+/// holding at most `max_bytes`. The window ends at `size`, the stat of the
+/// handle read, so bytes the file gains after that stat are not read. An
+/// offset inside a character is an error naming that character's first
+/// byte. A cut inside a character ends the page at that character's first
+/// byte, and only the bytes read are validated, with the error
+/// `read_text_with_stat` gives.
+fn bounded_page(
+    size: u64,
+    max_bytes: usize,
+    offset: u64,
+    read: impl FnOnce(u64, u64) -> std::io::Result<Vec<u8>>,
+) -> Result<String> {
+    use std::io::Read;
+    if offset >= size {
+        return Ok(String::new());
+    }
+    let start = offset.saturating_sub(3);
+    let limit = (size - start).min(max_bytes as u64);
+    let mut bytes = read(start, limit)?;
+    let prefix_len = (offset - start) as usize;
+    if bytes.len() <= prefix_len {
+        return Ok(String::new());
+    }
+    if offset > 0 && bytes[prefix_len] & 0xc0 == 0x80 {
+        let mut first = prefix_len;
+        while first > 0 && bytes[first] & 0xc0 == 0x80 {
+            first -= 1;
+        }
+        return Err(ChanError::Io(format!(
+            "offset {offset} falls inside a UTF-8 character starting at byte {}",
+            start + first as u64
+        )));
+    }
+    let cut = start + limit < size && bytes.len() as u64 == limit;
+    if cut {
+        if let Err(error) = std::str::from_utf8(&bytes[prefix_len..]) {
+            // Only a character the cut splits ends the bytes early; an
+            // invalid byte before it is left for the check below.
+            if error.error_len().is_none() {
+                bytes.truncate(prefix_len + error.valid_up_to());
+            }
+        }
+    }
+    // Validated as `read_text_with_stat` validates, with its error.
+    let mut text = String::with_capacity(bytes.len() - prefix_len);
+    (&bytes[prefix_len..]).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// At most `limit` bytes of `file` from `start`, read by reads that name
+/// their offset and stop early only at the end of the file.
+fn read_window_at(file: &cap_std::fs::File, start: u64, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0u8; limit as usize];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match fs_ops::read_at(file, &mut bytes[filled..], start + filled as u64) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.truncate(filled);
+    Ok(bytes)
+}
+
 /// A write's budget and UTF-8 rule.
 struct WritePolicy {
     limit: u64,
@@ -6275,6 +6464,62 @@ pub mod judged_publish_hooks {
     /// Run `hook` once at the publish point of the next staged or streamed
     /// write, or exclusive directory create, at `path`.
     pub fn set(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), Box::new(hook));
+        HookGuard(path.to_path_buf())
+    }
+
+    pub(crate) fn run(path: &Path) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// A test's step in a reported staged commit
+/// ([`crate::Workspace::commit_staged`],
+/// [`crate::Workspace::commit_staged_create_only`]) right after its one look
+/// at the name it published, before the commit answers: a test acts there
+/// as another program between that look and its caller's later check of
+/// the written file ([`crate::WrittenFile::holds`]).
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by the target's path under the root
+/// the commit goes through ([`crate::Workspace::root`]), runs once, in the
+/// next such commit of that path, on the thread that makes the commit, and
+/// the guard [`after_look`](written_look_hooks::after_look) returns removes
+/// a hook no commit ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod written_look_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no commit ran it.
+    pub struct HookGuard(PathBuf);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once right after the look the next reported staged commit
+    /// of `path` takes at its name.
+    pub fn after_look(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
         HOOKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -10244,6 +10489,20 @@ mod create_and_judged_tests {
         MiniReplace,
     }
 
+    /// A reported staged commit's answer as the other forms answer: a
+    /// failure, and a publication whose look after it failed, are the
+    /// error.
+    #[cfg(unix)]
+    fn reported(
+        committed: std::result::Result<fs_ops::Committed, fs_ops::WriteFailure>,
+    ) -> Result<()> {
+        match committed {
+            Ok(fs_ops::Committed::Written { .. }) => Ok(()),
+            Ok(fs_ops::Committed::Unconfirmed { error })
+            | Err(fs_ops::WriteFailure { error, .. }) => Err(error),
+        }
+    }
+
     /// The facade a [`Form`] writes through.
     #[cfg(unix)]
     enum Facade {
@@ -10338,11 +10597,11 @@ mod create_and_judged_tests {
                 }
                 (Self::WorkspaceStagedCreateOnly, Facade::Workspace { workspace, .. }) => {
                     let staged = workspace.stage_atomic_stream(SWAPPED, BYTES, feed)?;
-                    workspace.commit_staged_create_only(staged).map(drop)
+                    reported(workspace.commit_staged_create_only(staged))
                 }
                 (Self::WorkspaceStagedReplace, Facade::Workspace { workspace, .. }) => {
                     let staged = workspace.stage_atomic_stream(SWAPPED, BYTES, feed)?;
-                    workspace.commit_staged(staged).map(drop)
+                    reported(workspace.commit_staged(staged))
                 }
                 (Self::WorkspaceStagedJudged, Facade::Workspace { workspace, .. }) => {
                     let judgment = workspace.judge_file(SWAPPED)?;

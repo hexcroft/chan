@@ -86,7 +86,7 @@ pub use draft_files::{DraftFiles, DraftLifecycle, DraftPin};
 pub use draft_store::{DraftStore, RecoveredDraft};
 pub use drafts::{DraftInspection, DraftPromoteMode, DraftPromoteReport, DraftRef};
 pub use error::{ChanError, Result};
-pub use file_identity::FileJudgment;
+pub use file_identity::{FileJudgment, WrittenFile};
 pub use fs_ops::{
     classify, classify_path, FileClass, IndexScopeDecision, IndexScopeExclusion, IndexScopePolicy,
     PathClass, PathKind, PathPermission, WalkFilter,
@@ -132,6 +132,9 @@ pub use rooted_fs::look_hooks;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use rooted_fs::staged_copy_hooks;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use rooted_fs::written_look_hooks;
 pub use rooted_fs::StagedWrite;
 pub use rooted_fs::{ColdTextRead, JudgedLook, LargeTextReader, Look, LookedFile};
 pub use rooted_fs::{CopyFolder, CopySource, StagedCopy};
@@ -151,10 +154,10 @@ pub use workspace::promotion_hooks;
 pub use workspace::removal_hooks;
 pub use workspace::ReconcileReport;
 pub use workspace::{
-    semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, CopyOutcome,
-    DirEntry, EmptyRemoval, FileStat, ForgetRemoved, ForgetSubtreeOutcome, Forgot, ListedFiles,
-    PromotionMode, PromotionPlan, PromotionRefusal, PromotionRetirement, PublishArm, Published,
-    PublishedPromotion, RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass,
+    semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, Committed,
+    CopyOutcome, DirEntry, EmptyRemoval, FileStat, ForgetRemoved, ForgetSubtreeOutcome, Forgot,
+    ListedFiles, PromotionMode, PromotionPlan, PromotionRefusal, PromotionRetirement, PublishArm,
+    Published, PublishedPromotion, RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass,
     RecoveryStatus, RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued, RemovalMode,
     RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, RenameOutcome, RenamePlan,
     ResolvedLink, RewriteCandidates, RewritePlan, RewriteStep, SearchOpts, SettledPromotion,
@@ -373,6 +376,61 @@ mod cold_text_tests {
         assert!(done);
         assert_eq!(first.size, bytes.len() as u64);
         assert_eq!(streamed.as_bytes(), bytes);
+    }
+
+    /// A page cut from a large file's admitted handle reads that file
+    /// wherever its name went: another file renamed over the name meanwhile
+    /// changes nothing. The page is the bounded read's of the same bytes,
+    /// read at its own offset though the text sniff already took the first
+    /// bytes, and an offset inside a character answers the bounded read's
+    /// error.
+    #[test]
+    fn cold_large_text_pages_the_admitted_handle_after_the_name_is_renamed_over() {
+        const PAGE: usize = 4096;
+        let (root, fs) = fixture();
+        let mut bytes = Vec::new();
+        let mut line = 0;
+        while bytes.len() as u64 <= TEXT_WRITE_LIMIT {
+            bytes.extend_from_slice(format!("{line:09}\n").as_bytes());
+            line += 1;
+        }
+        let inside = bytes.len() - 1_000;
+        bytes[inside - 1..=inside].copy_from_slice("\u{e9}".as_bytes());
+        let offset = TEXT_WRITE_LIMIT / 2 + 7;
+        for name in ["app.service", "copy.service"] {
+            fs::write(root.path().join(name), &bytes).unwrap();
+        }
+        let ColdTextRead::Large(reader) = fs.read_cold_text("app.service").unwrap() else {
+            panic!("large file was buffered");
+        };
+        let replacement = root.path().join("replacement");
+        fs::write(&replacement, "replacement\n").unwrap();
+        fs::rename(&replacement, root.path().join("app.service")).unwrap();
+        let (page, stat) = reader.read_bounded_from(PAGE, offset).unwrap();
+        let start = offset as usize;
+        assert_eq!(
+            (page.as_bytes(), stat.size),
+            (&bytes[start..start - 3 + PAGE], bytes.len() as u64)
+        );
+        let (bounded, bounded_stat) = fs
+            .read_text_with_stat_bounded_from("copy.service", PAGE, offset)
+            .unwrap();
+        assert_eq!((page, stat.size), (bounded, bounded_stat.size));
+
+        let ColdTextRead::Large(reader) = fs.read_cold_text("copy.service").unwrap() else {
+            panic!("large file was buffered");
+        };
+        let error = reader
+            .read_bounded_from(PAGE, inside as u64)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("falls inside a UTF-8 character"), "{error}");
+        assert_eq!(
+            error,
+            fs.read_text_with_stat_bounded_from("copy.service", PAGE, inside as u64)
+                .unwrap_err()
+                .to_string()
+        );
     }
 
     #[test]
