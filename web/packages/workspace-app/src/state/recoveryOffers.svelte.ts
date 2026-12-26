@@ -64,6 +64,7 @@ import {
   takeReloadReservation,
   trackLifetimeSet,
 } from "./recoveryCopies.svelte";
+import type { PumpAddress } from "./replica/pump";
 import { lineageOf, queueOf, replicaText, restoreFromRecovery } from "./replica/replica";
 import { readSpent, writeSpent } from "./replica/spent";
 import type { ReplicaCopy } from "./replica/wire";
@@ -104,6 +105,8 @@ interface LateResume {
   /// When the sweep ended, and the tab's local edit revision then; null while it runs.
   endedAt: number | null;
   editRevision: number;
+  /// The address of the load's pump when the sweep ended: its path and the renames its tab had followed. Null while the sweep runs, or where the tab held no pump then.
+  address: PumpAddress | null;
 }
 
 interface Claim {
@@ -1136,6 +1139,7 @@ export async function sweepAtInstall(s: InstallSweep): Promise<SweepEnd> {
     if (sweepTails.get(prefix) === tail) sweepTails.delete(prefix);
     const at = Date.now();
     const revision = localEditRevision(s.slot.lifetime);
+    const address = loadAddress(s.slot);
     for (const claim of late) {
       if (claim.late?.slot !== s.slot) continue;
       if (end === "ended" || end === "resumed") {
@@ -1145,6 +1149,7 @@ export async function sweepAtInstall(s: InstallSweep): Promise<SweepEnd> {
       } else {
         claim.late.endedAt = at;
         claim.late.editRevision = revision;
+        claim.late.address = address;
       }
     }
     handOn(state);
@@ -1194,7 +1199,7 @@ async function sweep(s: InstallSweep, state: SlotState, late: Claim[]): Promise<
     existing.redecide = true;
     if (existing.hold !== null) held.push(existing);
     else if (existing.take !== null && !state.verify && fullCopy(c) !== null) {
-      existing.late = { slot, endedAt: null, editRevision: 0 };
+      existing.late = { slot, endedAt: null, editRevision: 0, address: null };
       late.push(existing);
     }
   }
@@ -1270,7 +1275,7 @@ async function sweep(s: InstallSweep, state: SlotState, late: Claim[]): Promise<
     if (!state.verify && standing) {
       const entry = readEntry(claim.key);
       if (entry !== null && fullCopy(entry) !== null) {
-        claim.late = { slot, endedAt: null, editRevision: 0 };
+        claim.late = { slot, endedAt: null, editRevision: 0, address: null };
         late.push(claim);
       }
     }
@@ -1345,7 +1350,7 @@ function adoptHold(slot: LoadSlot, claim: Claim, value: ReplicaValue, raw: strin
   }
 }
 
-/// The grant of a copy a load could not take at once. Within `LATE_GRANT_MS` of that load's sweep, with the claim still that tab's and the tab untouched since (the same load's pump over an idle hub that resumed nothing, numbered nothing and asks nothing, no local edit, no save running or failed, no close that captured its text or discarded its copies), the copy resumes there: the load's pump is let go and a new one serves the resumed replica. Answers whether it settled the claim; a claim whose tab is gone is let go untouched. Otherwise the caller offers the copy.
+/// The grant of a copy a load could not take at once. Within `LATE_GRANT_MS` of that load's sweep, with the claim still that tab's and the tab untouched since (the same load's pump, at the address it held as the sweep ended, over an idle hub that resumed nothing, numbered nothing and asks nothing, no local edit, no save running or failed, no close that captured its text or discarded its copies), the copy resumes there: the load's pump is let go and a new one serves the resumed replica. A pump that follows its moved file or checks whether it is gone keeps the tab (`resumeTabDoc`). Answers whether it settled the claim; a claim whose tab is gone is let go untouched. Otherwise the caller offers the copy.
 function resumeLate(claim: Claim): boolean {
   const late = claim.late!;
   claim.late = null;
@@ -1358,7 +1363,7 @@ function resumeLate(claim: Claim): boolean {
   }
   if (late.endedAt === null || Date.now() - late.endedAt > LATE_GRANT_MS) return false;
   if (claim.lifetime !== slot.lifetime || resumedLoads.has(loadKey(slot))) return false;
-  if (localEditRevision(slot.lifetime) !== late.editRevision || !untouched(tab, slot)) return false;
+  if (localEditRevision(slot.lifetime) !== late.editRevision || !untouched(tab, slot, late.address)) return false;
   const entry = readEntry(claim.key);
   const value = entry === null ? null : fullCopy(entry);
   if (entry === null || value === null || scan().superseded.has(claim.key) || isOwnCopyId(value.id)) return false;
@@ -1373,12 +1378,15 @@ function resumeLate(claim: Claim): boolean {
   return true;
 }
 
-/// Whether the tab of a load is as that load left it: the load's pump still serves an idle hub that holds no number and asks nothing, with no save running, failed or stopped, and no close has captured the tab's text (its barrier) or discarded its copies (the write fence).
-function untouched(tab: FileTab, slot: LoadSlot): boolean {
+/// Whether the tab of a load is as that load left it: the load's pump still serves an idle hub that holds no number and asks nothing, at `address`, with no save running, failed or stopped, and no close has captured the tab's text (its barrier) or discarded its copies (the write fence).
+function untouched(tab: FileTab, slot: LoadSlot, address: PumpAddress | null): boolean {
   if (tab.loading || tab.saveError) return false;
   if (closeBarrierRefuses({ lifetimes: [slot.lifetime] }) || isWriteFenced(slot.lifetime)) return false;
   return untrack(() => {
-    if (pumpBindingOf(tab)?.version !== slot.version) return false;
+    const binding = pumpBindingOf(tab);
+    if (binding?.version !== slot.version) return false;
+    // A follow since moved the load's address, to another path or away and back: the tab no longer stands where the copy's text was written.
+    if (!sameAddress(binding.address(), address)) return false;
     const hub = hubFor(tab.id);
     if (hub === undefined || hub.busy()) return false;
     const r = hub.replica();
@@ -1387,6 +1395,18 @@ function untouched(tab: FileTab, slot: LoadSlot): boolean {
     if (reading === null || reading.recordFailure !== null || reading.flushError !== null || reading.conflict || reading.stop !== null) return false;
     return replicaSettled(tab.id) === true;
   });
+}
+
+/// The address of the pump bound to the tab of `slot`'s load, or null where it holds none.
+function loadAddress(slot: LoadSlot): PumpAddress | null {
+  const tab = tabOfLifetime(slot.lifetime);
+  const binding = tab === null ? null : untrack(() => pumpBindingOf(tab));
+  return binding === null ? null : { ...binding.address() };
+}
+
+/// Whether `a` names the path and rename count `b` names: a return to the same path by renames counts as another address.
+function sameAddress(a: PumpAddress, b: PumpAddress | null): boolean {
+  return b !== null && a.path === b.path && a.renames === b.renames;
 }
 
 /// A copy a load whose read found no file may follow that file from: a whole replica under its protected key at the path (`fullCopy`), the highest of its history and named by no other's `preds`, naming the epoch it was synced in (its question's other side, else the base of the text it holds), neither this page's own nor held for another load of the path. Null unless exactly one copy is such: two, of one history or two, leave the page no way to tell which is the file's.

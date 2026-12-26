@@ -321,11 +321,14 @@ export function loadMayBePumped(path: string, optedOut: boolean): boolean {
   return loadsPumped(optedOut) && windowCaps.workspace && !isDraftPath(path) && isEditableText(path) && !isExcalidraw(path);
 }
 
-/// Puts `replica`, rebuilt from a recovery copy, into the hub of `tab`'s pumped load `version` in place of what that load installed (a resume). The load's pump retires before the replica goes in, so nothing of it reads or sends over the new one, and a new pump is bound to the same load, started at once where the one it replaces had started; a load still sweeping starts it when the sweep ends (`startReplicaSync`). "busy" changes nothing and keeps the old binding: no pump of `tab`'s lifetime and of that load holds the tab's hub, the tab left the binding's address, or a view still composes or holds input CodeMirror has not read.
+/// Puts `replica`, rebuilt from a recovery copy, into the hub of `tab`'s pumped load `version` in place of what that load installed (a resume). The load's pump retires before the replica goes in, so nothing of it reads or sends over the new one, and a new pump is bound to the same load, started at once where the one it replaces had started; a load still sweeping starts it when the sweep ends (`startReplicaSync`). "busy" changes nothing and keeps the old binding: no pump of `tab`'s lifetime and of that load holds the tab's hub, the tab left the binding's address, the pump follows its moved file or checks whether it is gone, or a view still composes or holds input CodeMirror has not read.
 export function resumeTabDoc(tab: FileTab, replica: Replica, version: number): "resumed" | "busy" {
   const b = untrack(() => boundOf(tab.id));
   if (sync === null || b === undefined || b.lost || leftBinding(b)) return "busy";
   if (b.binding.tabLifetimeId !== tab.tabLifetimeId || b.binding.address().path !== tab.path || b.binding.version !== version) return "busy";
+  // A follow or an absence check under way is still deciding where the load's file is: a pump made now would end it with nothing proved and dial a place no answer confirmed.
+  if (b.pump.following() !== null) return "busy";
+  if (b.pump.reading().checking === true) return "busy";
   const hub = b.hub;
   if (hub.retired || hub.busy()) return "busy";
   // The conflict the pump being replaced holds, from its load's read or a frame since, is the freshest word of the server's: the new pump starts in it, never clean.

@@ -22,7 +22,7 @@ import {
   watchStorage,
   type Page,
 } from "../__tests__/recoveryHarness";
-import { hello, L1, peer, snapshot } from "../__tests__/replicaPump";
+import { hello, L1, peer, resume, snapshot } from "../__tests__/replicaPump";
 import type { FileResponse } from "../api/types";
 import { copyKey } from "./recoveryCodec";
 import type { CopyOffer } from "./recoveryOffers.svelte";
@@ -600,6 +600,148 @@ describe("a copy another window held at the load", () => {
     await settle(b);
 
     expect({ asking, queue: b.replica.queueOf(hub.replica()).length, offered: offered(b) }).toEqual({ asking: true, queue: 0, offered: [`X${DISK}`] });
+  });
+});
+
+describe("a copy another window held at the load, granted once the tab's pump follows its file", () => {
+  const MOVED = "notes/b.md";
+  const AWAY = "4d".repeat(16);
+  const BACK = "4e".repeat(16);
+
+  function moved(from: string, to: string, done: boolean, intent: string): Record<string, unknown> {
+    return { type: "moved", from, to, epoch: L1, intent_id: intent, done };
+  }
+
+  /// The copy x as it was planted: its key and its bytes.
+  interface Planted {
+    readonly key: string;
+    readonly raw: string | null;
+  }
+
+  /// Another load of PATH that runs while the copy's grant comes: a Reload of another tab whose read is still out (it fails once let go), or a place among the path's loads taken by hand.
+  type Other = "a Reload of another tab" | "a load slot taken by hand" | "none";
+
+  /// Page b with tab t1 of PATH loaded over DISK while window w holds the copy x it left there, so the sweep left x waiting for its grant; the pump has dialed PATH and its attach is not answered yet. With `other`, the second load of PATH has begun.
+  async function heldWhileLoaded(other: Other): Promise<{ b: Page; end: () => Promise<void>; x: Planted }> {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    const key = plantQueued("x");
+    const x = { key, raw: localStorage.getItem(key) };
+    holdName(manager, "w", name("x"));
+    const b = await pumped();
+    b.harness.resetLayout(other === "a Reload of another tab" ? [openingTab(b, "t1"), openingTab(b, "t2")] : [openingTab(b, "t1")]);
+    await settle(b);
+    await load(b);
+    if (other === "a load slot taken by hand") {
+      const slot = b.offers.beginLoadSlot("t2", "life2", 1, PATH);
+      return { b, end: async () => b.offers.endLoadSlot(slot), x };
+    }
+    if (other === "a Reload of another tab") {
+      let fail!: () => void;
+      vi.mocked(b.client.api.readStream).mockImplementationOnce(
+        () => new Promise((_resolve, reject) => (fail = () => reject(new b.client.ApiError(500, "unavailable")))),
+      );
+      const reading = b.tabs.reloadTabFromDisk("t2");
+      await settle(b);
+      return { b, end: async () => (fail(), await reading), x };
+    }
+    return { b, end: async () => {}, x };
+  }
+
+  /// The pump's first attach is answered by the word that the file moved to MOVED, so it probes there; `commit` answers the probe for the same document, so the tab moves there.
+  async function hop(b: Page, commit: boolean): Promise<void> {
+    b.sync!.lastDocSocket().deliver(hello(), moved(PATH, MOVED, true, AWAY));
+    await settle(b);
+    if (!commit) return;
+    b.sync!.lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle(b);
+  }
+
+  /// From MOVED, a live word that the file moves back to PATH: the follow looks it up at MOVED after its backoff, is redirected, and the probe at PATH resumes, so the tab is back at PATH with two renames followed.
+  async function back(b: Page): Promise<void> {
+    b.sync!.lastDocSocket().deliver(moved(MOVED, PATH, false, BACK));
+    await settle(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle(b);
+    b.sync!.lastDocSocket().deliver(hello(), moved(MOVED, PATH, true, BACK));
+    await settle(b);
+    b.sync!.lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle(b);
+  }
+
+  /// What the tab shows once everything ended: whether its pump is the one it had before the grant, where it is and how many renames it followed since the load, its text, what each tab of the layout is offered, and whether x is still stored as planted.
+  function after(b: Page, pump: unknown, renames: number, x: Planted) {
+    const tabs = Object.fromEntries((b.harness.readTab("t2") ? ["t1", "t2"] : ["t1"]).map((id) => [id, offered(b, id)]));
+    return {
+      pump: b.tabDocs.pumpFor("t1") === pump,
+      path: tab(b).path,
+      renames: b.tabs.renamesFollowed("t1") - renames,
+      text: b.tabDocs.hubFor("t1")?.text(),
+      offered: tabs,
+      kept: localStorage.getItem(x.key) === x.raw,
+    };
+  }
+
+  test("keeps the pump and its text while that pump probes the path the file moved to, and offers the copy there", async () => {
+    const { b, x } = await heldWhileLoaded("none");
+    const renames = b.tabs.renamesFollowed("t1");
+    await hop(b, false);
+    const pump = b.tabDocs.pumpFor("t1");
+    const probing = { following: pump?.following()?.target, dialed: b.sync!.lastDocSocket().param("path") };
+    manager.kill("w");
+    await settle(b);
+    const granted = { pump: b.tabDocs.pumpFor("t1") === pump, text: b.tabDocs.hubFor("t1")?.text(), offered: offered(b) };
+    b.sync!.lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle(b);
+
+    expect({ probing, granted, after: after(b, pump, renames, x) }).toEqual({
+      probing: { following: MOVED, dialed: MOVED },
+      granted: { pump: true, text: DISK, offered: [`X${DISK}`] },
+      after: { pump: true, path: MOVED, renames: 1, text: DISK, offered: { t1: [] }, kept: true },
+    });
+  });
+
+  // Each row holds the copy's path open by another load, which keeps the claim waiting while the tab is away; the controls hold nothing open, so the claim ends when the tab leaves the path and nothing is granted to it there.
+  test.each([
+    { name: "a Reload of another tab", other: "a Reload of another tab" as Other, offered: { t1: [], t2: [`X${DISK}`] } },
+    { name: "a load slot taken by hand", other: "a load slot taken by hand" as Other, offered: { t1: [] } },
+    { name: "nothing (control)", other: "none" as Other, offered: { t1: [] } },
+  ])("keeps the pump and its text once the tab followed its file to another path, with its old path held open by $name", async ({ other, offered: expected }) => {
+    const { b, end, x } = await heldWhileLoaded(other);
+    const renames = b.tabs.renamesFollowed("t1");
+    await hop(b, true);
+    const pump = b.tabDocs.pumpFor("t1");
+    manager.kill("w");
+    await settle(b);
+    const granted = { pump: b.tabDocs.pumpFor("t1") === pump, text: b.tabDocs.hubFor("t1")?.text() };
+    await end();
+    await settle(b);
+
+    expect({ granted, after: after(b, pump, renames, x) }).toEqual({
+      granted: { pump: true, text: DISK },
+      after: { pump: true, path: MOVED, renames: 1, text: DISK, offered: expected, kept: true },
+    });
+  });
+
+  test.each([
+    { name: "a Reload of another tab", other: "a Reload of another tab" as Other, offered: { t1: [`X${DISK}`], t2: [] } },
+    { name: "a load slot taken by hand", other: "a load slot taken by hand" as Other, offered: { t1: [`X${DISK}`] } },
+    { name: "nothing (control)", other: "none" as Other, offered: { t1: [`X${DISK}`] } },
+  ])("keeps the pump and its text once the tab followed its file away and back to its path, held open by $name, and offers the copy there", async ({ other, offered: expected }) => {
+    const { b, end, x } = await heldWhileLoaded(other);
+    const renames = b.tabs.renamesFollowed("t1");
+    await hop(b, true);
+    await back(b);
+    const pump = b.tabDocs.pumpFor("t1");
+    const returned = { path: tab(b).path, renames: b.tabs.renamesFollowed("t1") - renames, following: pump?.following() ?? null };
+    manager.kill("w");
+    await settle(b);
+    await end();
+    await settle(b);
+
+    expect({ returned, after: after(b, pump, renames, x) }).toEqual({
+      returned: { path: PATH, renames: 2, following: null },
+      after: { pump: true, path: PATH, renames: 2, text: DISK, offered: expected, kept: true },
+    });
   });
 });
 

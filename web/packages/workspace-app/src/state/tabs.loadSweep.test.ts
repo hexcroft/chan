@@ -461,4 +461,40 @@ describe("a resume into a load whose sweep has ended", () => {
     expect({ answered, pump: pumpFor(TAB) === pump, closed: docSockets.at(-1)?.closed, sockets: docSockets.length, text: hubFor(TAB)!.text() })
       .toEqual({ answered: "busy", pump: true, closed: false, sockets: 1, text: "hello\n" });
   });
+
+  // Where the load's file is, still being decided by its pump: a follow of the moved file, and a check whether it is gone with its GET still out.
+  test.each([
+    {
+      name: "follows its moved file",
+      word: () => {
+        lastDocSocket().deliver({ type: "moved", from: PATH, to: "notes/b.md", epoch: L1, intent_id: "4d".repeat(16), done: false });
+      },
+      reading: () => ({ following: pumpFor(TAB)?.following()?.target ?? null }),
+      held: { following: PATH },
+    },
+    {
+      name: "checks whether its file is gone",
+      word: () => {
+        vi.spyOn(api, "probeFile").mockImplementation(() => new Promise(() => {}));
+        lastDocSocket().deliver({ type: "removed" });
+      },
+      reading: () => ({ checking: pumpFor(TAB)?.reading().checking ?? null }),
+      held: { checking: true },
+    },
+  ])("while the tab's pump $name answers busy and keeps that pump, its text and what it is deciding", async ({ word, reading, held }) => {
+    await live();
+    const t = readTab(TAB)!;
+    const pump = pumpFor(TAB);
+    const binding = pumpBindingOf(t)!;
+    word();
+    await settle();
+    const sockets = docSockets.length;
+    const replica = restoreFromRecovery(queuedCopy("hello\n", "typed\n", "x"), hubFor(TAB)!.replica().clientId, [{ id: "x", upTo: 1 }]);
+
+    const answered = resumeTabDoc(readTab(TAB)!, replica, binding.version);
+    await settle();
+
+    expect({ answered, pump: pumpFor(TAB) === pump, sockets: docSockets.length - sockets, text: hubFor(TAB)!.text(), ...reading() })
+      .toEqual({ answered: "busy", pump: true, sockets: 0, text: "hello\n", ...held });
+  });
 });
