@@ -167,10 +167,15 @@ The walk reads every Rust file of the server crate without compiling it:
   further bindings (`collision-receiver`).
 - Output exceptions: a write the name rules deny (`denied-path`,
   `denied-method`) passes when an exception (file, fn, call, destination,
-  output) lists its occurrence; the destination is a call's first argument,
-  a method's receiver, or for `OpenOptions`, `File::options` and
-  `DirBuilder` the argument of the chain's `.open(..)` or `.create(..)`,
-  also through a `let` that stores the builder and through each local
+  output, and for a two-operand write its source) lists its occurrence;
+  the destination is a call's first argument, a method's receiver, a
+  two-operand write's output (the second argument of a rename, copy, link
+  or persist called by path, whose first is the source; the argument of a
+  `.persist(..)`, `.persist_noclobber(..)` or a tempfile builder's
+  `.tempfile_in(..)`, whose receiver is the source), or for `OpenOptions`,
+  `File::options` and `DirBuilder` the argument of the chain's
+  `.open(..)` or `.create(..)`, also through a `let` that stores the
+  builder and through each local
   bound to exactly that name, `&name` or `&mut name`, transitively
   (several such calls are joined with `;`). A stored builder used any
   other way than such a rebinding, a chain reaching the terminal call or
@@ -184,15 +189,22 @@ The walk reads every Rust file of the server crate without compiling it:
   wrapper call) whose destination names a path parameter of its fn, other
   than `self` (declared `&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`,
   `impl AsRef<Path>` or a generic bounded by `AsRef<Path>`), directly or
-  through those bindings followed transitively, makes the fn a wrapper. A
-  call of a wrapper is a path call that resolves to it (`Self` read as the
-  caller's impl type) or, for a method, a method call with its name and
-  argument count, since receivers are not typed; its destination is the
-  argument in the parameter's position, and it must match a wrapper-call
-  entry (file, fn, call, destination) (`wrapper-call`). The wrappers are
-  derived to a fixed point and must equal the wrapper table: a derived one
-  missing is `wrapper-unlisted`, a listed one not derived is
-  `wrapper-not-derived`.
+  through those bindings followed transitively, makes the fn a wrapper.
+  Parameter types and bounds are read where the fn is declared, so an
+  import or type alias of a path type counts as one. A call of a wrapper is
+  a path call whose callee resolves to it, however it is spelled (a
+  `use .. as` rename, a re-export, a parenthesized `(path)(..)`; `Self`
+  read as the caller's impl type) or, for a method, a method call with its
+  name and argument count, since receivers are not typed; its destination
+  is the argument in the parameter's position, and it must match a
+  wrapper-call entry (file, fn, call as written, destination)
+  (`wrapper-call`). A path naming a wrapper without calling it (a fn value,
+  an argument) is a finding (`wrapper-value`). The wrappers are the least
+  fixed point from the pinned writes, which a listed wrapper or call never
+  seeds, and must equal the wrapper table: a derived one missing is
+  `wrapper-unlisted`, a listed one not derived is `wrapper-not-derived`
+  (once per group of listed wrappers that wait on each other's
+  derivation).
 - A pin table entry that matches no occurrence is stale
   (`collision-stale`, `exception-stale`, `wrapper-call-stale`).
 
@@ -235,7 +247,8 @@ the same name and any other key is refused:
       sidecar, settings, derived, recovery, handles, raw-paths,
       maintenance, plans, reads
   collision_sites: list of {file, fn, receiver, name, output}
-  output_exceptions: list of {file, fn, call, destination, output}
+  output_exceptions: list of {file, fn, call, destination, output} and an
+      optional source, the other operand of a two-operand write
   wrappers: list of {file, fn, parameter}
   wrapper_calls: list of {file, fn, call, destination}
       (an entry listed twice, or a site or exception with an empty output,
@@ -3991,7 +4004,7 @@ def check_pin_entries(policy: "PolicyConfig") -> None:
     site or output exception without an output."""
     tables = (
         ("collision_sites", policy.collision_sites, lambda entry: (entry.file, entry.fn, entry.receiver, entry.name)),
-        ("output_exceptions", policy.output_exceptions, lambda entry: (entry.file, entry.fn, entry.call, entry.destination)),
+        ("output_exceptions", policy.output_exceptions, lambda entry: (entry.file, entry.fn, entry.call, entry.source, entry.destination)),
         ("wrappers", policy.wrappers, lambda entry: (entry.file, entry.fn, entry.parameter)),
         ("wrapper_calls", policy.wrapper_calls, lambda entry: (entry.file, entry.fn, entry.call, entry.destination)),
     )
@@ -4136,7 +4149,7 @@ class NameScan:
             elif kind == "fn" and self.pins is not None:
                 outer = self.fn
                 self.fn = self._fn_context(
-                    item.name, owner, module, item.params, item.generics, item.where, item.line, item.col, item.body
+                    item.name, owner, module, (), item.params, item.generics, item.where, item.line, item.col, item.body
                 )
                 try:
                     self.scan_trees(item.tokens, module, (), items=False)
@@ -4151,6 +4164,7 @@ class NameScan:
         name: str,
         owner: tuple,
         module: str,
+        blocks: tuple,
         params: list,
         generics: list,
         where: list,
@@ -4158,14 +4172,19 @@ class NameScan:
         col: int,
         body: Optional[Group],
     ) -> FnContext:
-        generic_paths = path_generics(generics, where)
+        """The context of a fn declared in `module` inside `blocks`, where
+        its parameter types and bounds are resolved."""
+        scope = TypeScope(self.resolver, module, blocks, self.configs)
+        generic_paths = path_generics(generics, where, scope)
         declared = []
+        bound: set[str] = set()
         for param in params:
             if param.is_self:
                 continue
             names = pattern_names(param.pattern)
+            bound |= names
             single = next(iter(names)) if len(names) == 1 else ""
-            declared.append((single, param.ty, bool(single) and is_path_type(param.ty, generic_paths)))
+            declared.append((single, param.ty, bool(single) and is_path_type(param.ty, generic_paths, scope)))
         ctx = FnContext(
             self.rel,
             "::".join(owner + (name,)),
@@ -4176,11 +4195,12 @@ class NameScan:
             line,
             col,
             [body] if body is not None else [],
+            param_names=frozenset(bound),
         )
         self.pins.add_fn(ctx)
         return ctx
 
-    def _nested_fn(self, trees: list, index: int, module: str) -> Optional[tuple[int, FnContext]]:
+    def _nested_fn(self, trees: list, index: int, module: str, blocks: tuple) -> Optional[tuple[int, FnContext]]:
         """A fn item inside a body or macro at `index` (its `fn`): the index
         of its body group and its context."""
         count = len(trees)
@@ -4214,7 +4234,7 @@ class NameScan:
         except ParseError:
             return None
         token = trees[index + 1]
-        ctx = self._fn_context(name, (), module, params, generics, where, token.line, token.col, trees[body])
+        ctx = self._fn_context(name, (), module, blocks, params, generics, where, token.line, token.col, trees[body])
         return body, ctx
 
     # Names.
@@ -4248,7 +4268,13 @@ class NameScan:
                 self.report("cfg", error.line, error.col, f"{error.message} in `{reference.text}!`{via}")
 
     def scan_trees(
-        self, trees: list, module: str, blocks: tuple, items: bool = True, storage: Optional[str] = None
+        self,
+        trees: list,
+        module: str,
+        blocks: tuple,
+        items: bool = True,
+        storage: Optional[str] = None,
+        callee: Optional[Group] = None,
     ) -> None:
         """Every path, member access and block-level item among `trees`,
         recursing into groups. Each group holding a `use`, `type`,
@@ -4260,7 +4286,9 @@ class NameScan:
         body, whose items are not block items. `storage` names the storage
         context `trees` sit in, if any: every path in one is checked for a
         gate type in the scope it is written in, as are the storage contexts
-        this level opens."""
+        this level opens. `callee` is the arguments of a call whose callee is
+        the parenthesized group `trees` fill (`(path)(..)`), so a path that
+        is the whole group is called like a plain one."""
         trees = _split_shifts(trees)
         declarations = _block_declarations(trees) if items else []
         skip: dict[int, int] = {}
@@ -4312,15 +4340,23 @@ class NameScan:
             if isinstance(tree, Group):
                 context = context or groups.get(index)
                 inner = nested.get(index)
+                called = None
+                if tree.delim == "(":
+                    following = trees[index + 1] if index + 1 < count else None
+                    if _is_group(following, "(") and _starts_operand(trees[index - 1] if index else None):
+                        called = following
+                    elif callee is not None and count == 1:
+                        # `((path))(..)`: the outer group holds only this one.
+                        called = callee
                 if inner is not None:
                     outer = self.fn
                     self.fn = inner
                     try:
-                        self.scan_trees(tree.children, module, blocks, index not in bodies, context)
+                        self.scan_trees(tree.children, module, blocks, index not in bodies, context, called)
                     finally:
                         self.fn = outer
                 else:
-                    self.scan_trees(tree.children, module, blocks, index not in bodies, context)
+                    self.scan_trees(tree.children, module, blocks, index not in bodies, context, called)
                 index += 1
             elif tree.kind in (IDENT, RAW_IDENT) or (tree.kind == PUNCT and tree.text in ("::", "$")):
                 if (
@@ -4330,15 +4366,15 @@ class NameScan:
                     and index + 1 < count
                     and _name_of(trees[index + 1]) is not None
                 ):
-                    found = self._nested_fn(trees, index, module)
+                    found = self._nested_fn(trees, index, module, blocks)
                     if found is not None:
                         nested[found[0]] = found[1]
                 start = index
-                index = self._path_at(trees, index, module, blocks, context, spans)
+                index = self._path_at(trees, index, module, blocks, context, spans, callee=callee)
                 if index + 1 < count and _is_punct(trees[index], "!") and isinstance(trees[index + 1], Group):
                     self._macro_call(trees, start, index, module, blocks)
             elif _is_punct(tree, "<") and _qualified_start(trees, index):
-                index = self._qualified_at(trees, index, module, blocks, context, spans)
+                index = self._qualified_at(trees, index, module, blocks, context, spans, callee)
             else:
                 index += 1
 
@@ -4351,13 +4387,16 @@ class NameScan:
         storage: Optional[str] = None,
         spans: Optional[list] = None,
         qualified: Optional[tuple[int, QualifiedSelf]] = None,
+        callee: Optional[Group] = None,
     ) -> int:
         """Check the member access or path starting at `index`; returns the
         index after it. `storage` is the storage context the path sits in,
         if any, and a collection's generic arguments after it add a context
         to `spans`. `qualified` is the start and the classified `<..>` of a
         qualified path whose `::` is at `index`: the member joins its owner,
-        and the joined path is checked as the plain form would be."""
+        and the joined path is checked as the plain form would be. `callee`
+        is the arguments of the call when `trees` is a parenthesized callee
+        (see scan_trees)."""
         tables = self.tables
         pins = self.pins
         count = len(trees)
@@ -4380,7 +4419,15 @@ class NameScan:
                         self.report("denied-method", tree.line, tree.col, message)
                     else:
                         receiver = receiver_trees(trees, index - 1)
-                        pins.write(self, tree.line, tree.col, f".{name}", [receiver], [("denied-method", tree.line, tree.col, message)])
+                        destination, source = [receiver], None
+                        if name in ARGUMENT_OUTPUT_METHODS:
+                            args = _method_arguments(trees, index)
+                            arguments = call_arguments(args) if args is not None else []
+                            destination, source = [arguments[0] if arguments else []], receiver
+                        pins.write(
+                            self, tree.line, tree.col, f".{name}", destination,
+                            [("denied-method", tree.line, tree.col, message)], source,
+                        )
                 if pins is not None:
                     args = _method_arguments(trees, index)
                     if args is not None:
@@ -4442,7 +4489,13 @@ class NameScan:
         for token in tokens:
             self._type_ident(token)
         # A fn's own name before its parameters is a definition, not a call.
-        call = position < count and _is_group(trees[position], "(") and not _is_kw(previous, "fn")
+        args: Optional[Group] = None
+        if not _is_kw(previous, "fn"):
+            if position < count and _is_group(trees[position], "("):
+                args = trees[position]
+            elif callee is not None and start == 0 and position == count:
+                args = callee
+        call = args is not None
         last = tokens[-1]
         path = tuple(segments)
         text = _path_display(path) if form is None else form.text + "::" + "::".join(segments[len(owner) :])
@@ -4463,17 +4516,29 @@ class NameScan:
         if pending:
             if reference is None:
                 reference = self.resolver.reference(path, self.rel, last.line, last.col, module, blocks, self.configs)
-            destination = self._destination(trees, start, position, reference, call)
-            pins.write(self, last.line, last.col, _path_display(path), destination, pending)
-        if call:
-            pins.path_call(self, path, trees[position], last, module, blocks)
+            destination, source = self._destination(trees, start, position, reference, args)
+            pins.write(self, last.line, last.col, _path_display(path), destination, pending, source)
+        resolved = reference or self.resolver.reference(path, self.rel, last.line, last.col, module, blocks, self.configs)
+        if args is not None:
+            pins.path_call(self, path, args, last, resolved)
+        elif _names_a_value(previous, trees[position] if position < count else None):
+            pins.path_value(self, path, text, last, resolved)
         pins.collision_path(
-            self, path, text, reference, trees[position] if call else None, last.line, last.col, module, blocks,
+            self, path, text, reference, args, last.line, last.col, module, blocks,
             form is not None and form.kind == "trait",
         )
         return position
 
-    def _qualified_at(self, trees: list, index: int, module: str, blocks: tuple, storage: Optional[str], spans: list) -> int:
+    def _qualified_at(
+        self,
+        trees: list,
+        index: int,
+        module: str,
+        blocks: tuple,
+        storage: Optional[str],
+        spans: list,
+        callee: Optional[Group] = None,
+    ) -> int:
         """The qualified path whose `<` is at `index`: its `<..>` is
         classified, the trees in it that are no owner are read as written,
         and its member is checked joined to the owner. A `<..>` the checker
@@ -4497,12 +4562,16 @@ class NameScan:
             )
         for written in form.written:
             self.scan_trees(list(written), module, blocks, False, storage)
-        return self._path_at(trees, end, module, blocks, storage, spans, (index, form))
+        return self._path_at(trees, end, module, blocks, storage, spans, (index, form), callee)
 
-    def _destination(self, trees: list, start: int, position: int, reference: Reference, call: bool) -> Optional[list]:
-        """The written destination of a denied path occurrence: the argument
-        of a builder chain's terminal call, else a call's first argument;
-        None when it is not a call."""
+    def _destination(
+        self, trees: list, start: int, position: int, reference: Reference, args: Optional[Group]
+    ) -> tuple[Optional[list], Optional[list]]:
+        """The written destination of a denied path occurrence and its
+        source. The destination is the argument of a builder chain's
+        terminal call, a two-operand write's second argument (its first is
+        the source) or a call's first argument; None when the occurrence is
+        no call. `args` is the call's arguments, None when it is no call."""
         for resolution in reference.meanings:
             for prefix, terminal in CHAIN_TERMINALS:
                 if resolution.path[: len(prefix)] == prefix:
@@ -4516,11 +4585,13 @@ class NameScan:
                             f"and leaves its option and `.{terminal}(..)` chains here (an argument, a return, "
                             "a capture or a bound result), so its destination cannot be pinned",
                         )
-                    return destination
-        if not call:
-            return None
-        args = call_arguments(trees[position])
-        return [args[0] if args else []]
+                    return destination, None
+        if args is None:
+            return None, None
+        arguments = call_arguments(args)
+        if any(resolution.path in TWO_OPERAND_WRITES for resolution in reference.meanings):
+            return [arguments[1] if len(arguments) > 1 else []], (arguments[0] if arguments else [])
+        return [arguments[0] if arguments else []], None
 
     def _type_ident(self, token: Token) -> None:
         name = ident_name(token)
@@ -4784,6 +4855,25 @@ CHAIN_TERMINALS = (
     (("std", "fs", "DirBuilder"), "create"),
     (("tokio", "fs", "DirBuilder"), "create"),
 )
+# Path writes with two operands, by resolved path: each moves, copies or
+# links its first argument (the source) to its second (the destination, the
+# output an exception pins and wrapper derivation follows). Every other path
+# write's output is its first argument.
+_TWO_OPERAND_FS_FNS = ("rename", "copy", "hard_link", "symlink", "symlink_dir", "symlink_file", "soft_link")
+TWO_OPERAND_WRITES = frozenset(
+    tuple(root) + (name,) for root in (("std", "fs"), ("tokio", "fs")) for name in _TWO_OPERAND_FS_FNS
+) | frozenset({
+    ("std", "os", "unix", "fs", "symlink"),
+    ("std", "os", "windows", "fs", "symlink_file"),
+    ("std", "os", "windows", "fs", "symlink_dir"),
+    ("chan_workspace", "fs_ops", "persist_tempfile"),
+    # A persist called by path takes its temporary first.
+    *(("tempfile", owner, name) for owner in ("NamedTempFile", "TempPath") for name in ("persist", "persist_noclobber")),
+})
+# Methods whose output is their first argument rather than the receiver: a
+# persist moves its receiver, a temporary, into place, and a tempfile
+# builder creates in the directory it is given. The receiver is the source.
+ARGUMENT_OUTPUT_METHODS = frozenset({"persist", "persist_noclobber", "tempfile_in", "tempdir_in", "make_in"})
 # Keywords that may sit in a receiver chain.
 _RECEIVER_KEYWORDS = frozenset({"self", "Self", "super", "crate", "await"})
 # Expressions that end at their block, so a `match` branch holding one needs
@@ -4901,6 +4991,38 @@ def _method_arguments(trees: list, index: int) -> Optional[Group]:
     return None
 
 
+def _starts_operand(previous: object) -> bool:
+    """Whether a group after `previous` starts an operand, as `(path)` in
+    `(path)(..)` does, rather than holding a call's arguments or a macro's
+    input: after nothing, an operator or a keyword that opens an
+    expression. After a `>`, which may close a turbofish, it does not."""
+    if previous is None:
+        return True
+    if isinstance(previous, Group):
+        return False
+    if previous.kind == PUNCT:
+        return previous.text not in (">", ">>", "?", "!", "$")
+    return previous.kind == IDENT and previous.text in KEYWORDS and previous.text not in _RECEIVER_KEYWORDS
+
+
+# Keywords after which a path is a name being defined or bound, or a type.
+_DEFINING_KEYWORDS = frozenset(
+    {"fn", "struct", "enum", "union", "trait", "type", "mod", "const", "static", "let", "for", "use", "as", "impl", "dyn"}
+)
+
+
+def _names_a_value(previous: object, following: object) -> bool:
+    """Whether a path that is not called stands for its value (`let f =
+    path;`, `.map(path)`): not a name an item, `let` or `for` defines, a
+    type, a macro's path or name, an assignment's target or a field label,
+    none of which a fn item can be."""
+    if _is_punct(previous, "!") or (
+        isinstance(previous, Token) and previous.kind == IDENT and previous.text in _DEFINING_KEYWORDS
+    ):
+        return False
+    return not any(_is_punct(following, text) for text in ("!", "=", ":"))
+
+
 def _chain_terminal(trees: list, index: int, terminal: str) -> Optional[list]:
     """Follow the method chain from `index` (a call's arguments or the `.`
     after a receiver) through `.name(..)`, `?` and `.await` to
@@ -4981,6 +5103,38 @@ def _rebound_name(initializer: list) -> Optional[Token]:
 _CLOSURE_LEADS = frozenset({"move", "async", "return", "in", "break", "yield", "else"})
 
 
+def _opens_closure(previous: object) -> bool:
+    """Whether a `|` or `||` after `previous` opens a closure: where an
+    expression starts, not after an operand."""
+    return (
+        previous is None
+        or (isinstance(previous, Token) and previous.kind == PUNCT and previous.text != "?")
+        or (isinstance(previous, Token) and previous.kind == IDENT and previous.text in _CLOSURE_LEADS)
+    )
+
+
+def _closure_and_loop_names(trees: list, out: set) -> None:
+    """Add the names closures' parameters and `for` patterns bind among
+    `trees`, at any depth."""
+    count = len(trees)
+    for index, tree in enumerate(trees):
+        if isinstance(tree, Group):
+            _closure_and_loop_names(tree.children, out)
+            continue
+        end = index + 1
+        if _is_kw(tree, "for") and not _is_punct(trees[end] if end < count else None, "<"):
+            while end < count and not _is_kw(trees[end], "in"):
+                end += 1
+            if end < count:
+                out |= pattern_names(trees[index + 1 : end])
+        elif _is_punct(tree, "|") and _opens_closure(trees[index - 1] if index else None):
+            while end < count and not _is_punct(trees[end], "|"):
+                end += 1
+            for part in split_top(trees[index + 1 : end], ","):
+                colon = next((position for position, piece in enumerate(part) if _is_punct(piece, ":")), len(part))
+                out |= pattern_names(part[:colon])
+
+
 def _closure_tokens(trees: list, out: set) -> None:
     """Add the id of every token in a closure's parameters and body among
     `trees`, at any depth. A `|` or `||` opens a closure where an
@@ -4995,11 +5149,7 @@ def _closure_tokens(trees: list, out: set) -> None:
             index += 1
             continue
         previous = trees[index - 1] if index else None
-        opens = tree.kind == PUNCT and tree.text in ("|", "||") and (
-            previous is None
-            or (isinstance(previous, Token) and previous.kind == PUNCT and previous.text != "?")
-            or (isinstance(previous, Token) and previous.kind == IDENT and previous.text in _CLOSURE_LEADS)
-        )
+        opens = tree.kind == PUNCT and tree.text in ("|", "||") and _opens_closure(previous)
         if not opens:
             index += 1
             continue
@@ -5256,50 +5406,103 @@ def _strip_reference(trees: list) -> tuple[bool, list]:
     return reference, trees
 
 
-def _bounds_as_ref_path(trees: list) -> bool:
-    """Whether a bound list holds `AsRef<Path>`."""
+@dataclass(frozen=True)
+class TypeScope:
+    """Where a declared type is written: the resolver, and the module,
+    blocks and configurations of its declaration, so a name an import or a
+    type alias gives there (`use std::path::Path as FsPath;`) is read as
+    what it names."""
+
+    resolver: NameResolver
+    module: str
+    blocks: tuple = ()
+    configs: Optional[int] = None
+
+    def meanings(self, path: tuple) -> list[Resolution]:
+        return self.resolver.resolve(path, self.module, self.blocks, self.configs)
+
+
+def _type_names(path: tuple, scope: Optional[TypeScope]) -> set[str]:
+    """The last segment of a type path as written and, in `scope`, of each
+    of its meanings."""
+    names = {path[-1]}
+    if scope is not None:
+        names |= {meaning.path[-1] for meaning in scope.meanings(path) if meaning.path}
+    return names
+
+
+def _bounds_as_ref_path(trees: list, scope: Optional[TypeScope] = None) -> bool:
+    """Whether a bound list holds `AsRef<Path>`, either name read in
+    `scope` when given."""
     for index, tree in enumerate(trees):
         if (
             isinstance(tree, Token)
             and tree.kind in (IDENT, RAW_IDENT)
-            and ident_name(tree) == "AsRef"
             and index + 1 < len(trees)
             and _is_punct(trees[index + 1], "<")
         ):
+            start = index
+            while start >= 2 and _is_punct(trees[start - 1], "::") and _segment_name(trees[start - 2]) is not None:
+                start -= 2
+            head = _plain_path(trees[start : index + 1])
+            if head is None or "AsRef" not in _type_names(head, scope):
+                continue
             end = _angle_end(trees, index + 1)
             # A generic list closed by `>>` leaves this `<` open once its
             # own `>` is stripped.
             inner = _plain_path(trees[index + 2 : end - 1] if end < len(trees) or _is_punct(trees[-1], ">") else trees[index + 2 :])
-            if inner is not None and inner[-1] == "Path":
+            if inner is not None and "Path" in _type_names(inner, scope):
                 return True
     return False
 
 
-def path_generics(generics: list, where: list) -> frozenset:
+def path_generics(generics: list, where: list, scope: Optional[TypeScope] = None) -> frozenset:
     """The generic parameters bounded by `AsRef<Path>`, inline or in the
     `where` clause."""
     found: set[str] = set()
     inner = generics[1:-1] if generics else []
     for part in split_top(inner, ",", angle=True) + split_top(where, ",", angle=True):
         if len(part) > 2 and _name_of(part[0]) is not None and _is_punct(part[1], ":"):
-            if _bounds_as_ref_path(part[2:]):
+            if _bounds_as_ref_path(part[2:], scope):
                 found.add(ident_name(part[0]))
     return frozenset(found)
 
 
-def is_path_type(ty: list, generic_paths: frozenset) -> bool:
+def is_path_type(ty: list, generic_paths: frozenset, scope: Optional[TypeScope] = None) -> bool:
     """`&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`, `impl AsRef<Path>`
-    or a generic bounded by `AsRef<Path>`, by reference or by value."""
-    reference, trees = _strip_reference(list(ty))
+    or a generic bounded by `AsRef<Path>`, by reference or by value. With
+    `scope`, a type's names are also read as what they resolve to there,
+    and a type alias of anything else as its aliased type where the alias
+    is written."""
+    return _names_path_type(list(ty), False, generic_paths, scope, frozenset())
+
+
+def _names_path_type(
+    ty: list, borrowed: bool, generic_paths: frozenset, scope: Optional[TypeScope], seen: frozenset
+) -> bool:
+    reference, trees = _strip_reference(ty)
+    reference = reference or borrowed
     if trees and _is_kw(trees[0], "impl"):
-        return _bounds_as_ref_path(trees[1:])
+        return _bounds_as_ref_path(trees[1:], scope)
     path = _plain_path(trees)
     if path is None:
         return False
     if len(path) == 1 and path[0] in generic_paths:
         return True
-    needs_reference = _PATH_TYPES.get(path[-1])
-    return needs_reference is not None and (reference or not needs_reference)
+    for name in _type_names(path, scope):
+        needs_reference = _PATH_TYPES.get(name)
+        if needs_reference is not None and (reference or not needs_reference):
+            return True
+    if scope is None:
+        return False
+    for meaning in scope.meanings(path):
+        for alias in scope.resolver.aliases_of(meaning):
+            if id(alias) in seen:
+                continue
+            inner = TypeScope(scope.resolver, alias.module, alias.blocks, alias.configs)
+            if _names_path_type(list(alias.ty), reference, frozenset(), inner, seen | {id(alias)}):
+                return True
+    return False
 
 
 def impl_type_name(self_type: list) -> str:
@@ -5327,6 +5530,10 @@ class FnContext:
     col: int
     body: list = field(default_factory=list, repr=False)
     _bindings: Optional[dict] = field(default=None, repr=False)
+    # Every name the parameter patterns bind, a pattern binding several
+    # included.
+    param_names: frozenset = field(default=frozenset(), repr=False)
+    _locals: Optional[frozenset] = field(default=None, repr=False)
 
     @property
     def short(self) -> str:
@@ -5345,6 +5552,18 @@ class FnContext:
             self._bindings = {}
             collect_bindings(self.body, self._bindings)
         return self._bindings
+
+    def local_names(self) -> frozenset:
+        """Every name the fn binds anywhere in it: its parameters, its
+        `let`, `if let`, `while let` and `match` bindings, its closures'
+        parameters and its `for` patterns. Any of them may shadow an item of
+        the same name where it is used."""
+        if self._locals is None:
+            found = set(self.param_names) | {name for name, _ty, _is_path in self.params if name}
+            found |= set(self.bindings())
+            _closure_and_loop_names(self.body, found)
+            self._locals = frozenset(found)
+        return self._locals
 
     def named_params(self, trees: list) -> frozenset:
         """The path parameters `trees` name directly or through bindings,
@@ -5403,16 +5622,30 @@ class PinOccurrence:
 
 @dataclass(eq=False)
 class CallOccurrence:
+    """A call a wrapper may govern: `text` is its callee as written (a path,
+    or `.name` for a method) and `args` its arguments."""
+
     rel: str
     line: int
     col: int
     text: str
     args: Group
     ctx: Optional[FnContext]
-    segments: tuple = ()
-    module: str = ""
-    blocks: tuple = ()
-    configs: int = EVERY_CONFIG
+
+
+@dataclass(eq=False)
+class ValueOccurrence:
+    """A path that names something without calling it, with the callables
+    it may name; `ctx` is the fn around it and `name` its one segment, if it
+    has only one, which a local of that fn may shadow."""
+
+    rel: str
+    line: int
+    col: int
+    text: str
+    paths: frozenset
+    ctx: Optional[FnContext]
+    name: str
 
 
 def _fn_name(ctx: Optional[FnContext]) -> str:
@@ -5431,7 +5664,7 @@ class Pins:
         self.collision_paths = frozenset(tuple(path.split("::")) for path in policy.collision_paths)
         self.sites = {(site.file, site.fn, site.receiver, site.name): site for site in policy.collision_sites}
         self.exceptions = {
-            (entry.file, entry.fn, entry.call, entry.destination): entry for entry in policy.output_exceptions
+            (entry.file, entry.fn, entry.call, entry.source, entry.destination): entry for entry in policy.output_exceptions
         }
         self.wrapper_calls = {(entry.file, entry.fn, entry.call, entry.destination): entry for entry in policy.wrapper_calls}
         self.wrappers = {(entry.file, entry.fn, entry.parameter): entry for entry in policy.wrappers}
@@ -5439,8 +5672,11 @@ class Pins:
         self.occurrences: list[PinOccurrence] = []
         self.fns: dict[tuple, list] = {}
         self.pinned: list[tuple] = []
-        self.path_calls: dict[str, list] = {}
+        # Path calls by each callable their callee resolves to, method calls
+        # by name, and paths named without a call.
+        self.path_calls: dict[tuple, list] = {}
         self.method_calls: dict[str, list] = {}
+        self.values: list[ValueOccurrence] = []
         # Each derived wrapper (file, fn, parameter) and where it was pinned.
         self.derived: dict[tuple, str] = {}
         # Occurrences already recorded, so a file reached as two modules
@@ -5578,19 +5814,29 @@ class Pins:
         ))
 
     def write(
-        self, scan: "NameScan", line: int, col: int, call: str, destination: Optional[list], pending: list
+        self,
+        scan: "NameScan",
+        line: int,
+        col: int,
+        call: str,
+        destination: Optional[list],
+        pending: list,
+        source: Optional[list] = None,
     ) -> None:
         """A write the name rules deny at one occurrence: covered when an
         output exception lists it, else each pending finding is reported.
         `destination` is a list of alternatives (several when a stored
         builder reaches its terminal call more than once), or None when the
-        occurrence is not a call."""
+        occurrence is not a call; `source` is a two-operand write's other
+        operand, which the entry pins as well. Only the destination can
+        make the enclosing fn a wrapper."""
         if not self._first("exception", scan.rel, line, col):
             return
         ctx = scan.fn
         alternatives = destination or []
         text = ";".join(joined_text(part) for part in alternatives)
-        key = (scan.rel, _fn_name(ctx), call, text)
+        source_text = joined_text(source) if source is not None else ""
+        key = (scan.rel, _fn_name(ctx), call, source_text, text)
         entry = self.exceptions.get(key)
         self.occurrences.append(PinOccurrence("exception", scan.rel, line, col, key[1], call, text, entry))
         if entry is not None:
@@ -5603,17 +5849,43 @@ class Pins:
         for rule, rule_line, rule_col, message in pending:
             scan.report(
                 rule, rule_line, rule_col,
-                f"{message}; no output exception lists (fn `{key[1]}`, call `{call}`, destination `{text}`)",
+                f"{message}; no output exception lists (fn `{key[1]}`, call `{call}`, {_operands(source_text, text)})",
             )
 
-    def path_call(self, scan: "NameScan", segments: tuple, args: Group, token: Token, module: str, blocks: tuple) -> None:
+    @staticmethod
+    def _identities(ctx: Optional[FnContext], reference: Reference) -> frozenset:
+        """The callables a path may name: each of its meanings, `Self` read
+        as the type of the impl around it."""
+        found = set()
+        for meaning in reference.meanings:
+            path = meaning.path
+            if not path:
+                continue
+            if path[0] == "Self" and ctx is not None and ctx.owner:
+                path = tuple(ctx.module.split("::")) + ctx.owner + path[1:]
+            found.add(path)
+        return frozenset(found)
+
+    def path_call(self, scan: "NameScan", segments: tuple, args: Group, token: Token, reference: Reference) -> None:
+        """A path call, filed under every callable its callee resolves to,
+        however the callee is spelled (a `use .. as` rename, a re-export);
+        its written spelling is what a wrapper-call entry names."""
         if not self._first("path-call", scan.rel, token.line, token.col):
             return
-        occurrence = CallOccurrence(
-            scan.rel, token.line, token.col, _path_display(segments), args, scan.fn, segments, module, blocks,
-            scan.configs,
-        )
-        self.path_calls.setdefault(segments[-1], []).append(occurrence)
+        occurrence = CallOccurrence(scan.rel, token.line, token.col, _path_display(segments), args, scan.fn)
+        for path in self._identities(scan.fn, reference):
+            self.path_calls.setdefault(path, []).append(occurrence)
+
+    def path_value(self, scan: "NameScan", segments: tuple, text: str, token: Token, reference: Reference) -> None:
+        """A path that names something without calling it, checked against
+        the wrappers once they are derived. A one-segment name the enclosing
+        fn binds itself is that local, whatever an item of the name is."""
+        if not self._first("path-value", scan.rel, token.line, token.col):
+            return
+        paths = self._identities(scan.fn, reference)
+        if paths:
+            name = segments[0] if len(segments) == 1 else ""
+            self.values.append(ValueOccurrence(scan.rel, token.line, token.col, text, paths, scan.fn, name))
 
     def method_call(self, scan: "NameScan", name: str, args: Group, token: Token) -> None:
         if not self._first("method-call", scan.rel, token.line, token.col):
@@ -5632,41 +5904,63 @@ class Pins:
 
     def _calls_of(self, key: tuple) -> Iterator[tuple[CallOccurrence, Optional[list], FnContext]]:
         """Every recorded call of the wrapper `key` with the argument in its
-        destination parameter's position: a path call that resolves to the
-        wrapper's path (`Self` read as the caller's impl type), and for a
-        method, a method call with its name and argument count."""
+        destination parameter's position: a path call filed under the
+        wrapper's path, and for a method, a method call with its name and
+        argument count."""
         rel, fn, parameter = key
         for ctx in self.fns.get((rel, fn), ()):
             names = [name for name, _ty, _is_path in ctx.params]
             if parameter not in names:
                 continue
             position = names.index(parameter)
-            target = ctx.full_path
-            for occurrence in self.path_calls.get(ctx.short, ()):
-                reference = self.resolver.reference(
-                    occurrence.segments, occurrence.rel, occurrence.line, occurrence.col, occurrence.module,
-                    occurrence.blocks, occurrence.configs,
-                )
-                for resolution in reference.meanings:
-                    path = resolution.path
-                    if path and path[0] == "Self" and occurrence.ctx is not None and occurrence.ctx.owner:
-                        path = tuple(occurrence.ctx.module.split("::")) + occurrence.ctx.owner + path[1:]
-                    if path == target:
-                        args = call_arguments(occurrence.args)
-                        offset = position + (1 if ctx.has_self else 0)
-                        yield occurrence, (args[offset] if offset < len(args) else None), ctx
-                        break
+            offset = position + (1 if ctx.has_self else 0)
+            for occurrence in self.path_calls.get(ctx.full_path, ()):
+                args = call_arguments(occurrence.args)
+                yield occurrence, (args[offset] if offset < len(args) else None), ctx
             if ctx.has_self:
                 for occurrence in self.method_calls.get(ctx.short, ()):
                     args = call_arguments(occurrence.args)
                     if len(args) == len(names):
                         yield occurrence, args[position], ctx
 
+    def _matched_calls(self, key: tuple, seen: set) -> Iterator[tuple[CallOccurrence, FnContext, list]]:
+        """Each call of the wrapper `key`, matched against the wrapper-call
+        entries once per occurrence and destination (an unlisted one is a
+        finding); yields each listed call with its caller and destination."""
+        for occurrence, destination, wrapper in self._calls_of(key):
+            text = joined_text(destination) if destination is not None else ""
+            caller = occurrence.ctx
+            entry_key = (occurrence.rel, _fn_name(caller), occurrence.text, text)
+            entry = self.wrapper_calls.get(entry_key)
+            marker = (occurrence.rel, occurrence.line, occurrence.col, text)
+            if marker not in seen:
+                seen.add(marker)
+                self.occurrences.append(PinOccurrence(
+                    "wrapper-call", occurrence.rel, occurrence.line, occurrence.col, entry_key[1],
+                    occurrence.text, text, entry,
+                ))
+                if entry is None:
+                    self.findings.append(Finding(
+                        "wrapper-call", occurrence.rel, occurrence.line, occurrence.col,
+                        f"`{occurrence.text}(..)` calls the path-taking wrapper `{wrapper.name}` ({wrapper.rel}, "
+                        f"parameter `{key[2]}`) with destination `{text}`; no wrapper-call entry lists "
+                        f"(fn `{entry_key[1]}`, call `{occurrence.text}`, destination `{text}`)",
+                    ))
+            if entry is not None and caller is not None and destination is not None:
+                yield occurrence, caller, destination
+
     def finish(self) -> None:
-        """The wrapper fixed point, then the wrapper table against it and the
-        stale entries of every table. Calls of a listed wrapper are checked
-        and derive their callers even when the wrapper itself is not
-        derived, so one missing pin is one finding, not a cascade."""
+        """The wrapper fixed point, then the wrapper table against it, the
+        value uses of wrappers and the stale entries of every table.
+
+        Derivation is the least fixed point from the pinned writes alone: a
+        listed call of a derived wrapper derives the caller's path
+        parameters its destination names. A listed wrapper derives nothing
+        by being listed. The calls of a listed wrapper the fixed point does
+        not reach are still matched against their entries afterwards, so a
+        listed call is not stale and an unlisted one is reported, and such
+        a wrapper that waits only on another one's derivation is left to
+        that one's finding, so one missing pin is one finding."""
         derived = self.derived
         for ctx, named, origin in self.pinned:
             for parameter in sorted(named):
@@ -5674,36 +5968,24 @@ class Pins:
         processed: set[tuple] = set()
         seen: set[tuple] = set()
         while True:
-            pending = [key for key in list(derived) + list(self.wrappers) if key not in processed]
+            pending = [key for key in derived if key not in processed]
             if not pending:
                 break
             for key in pending:
                 processed.add(key)
-                for occurrence, destination, wrapper in self._calls_of(key):
-                    text = joined_text(destination) if destination is not None else ""
-                    marker = (occurrence.rel, occurrence.line, occurrence.col, text)
-                    if marker in seen:
-                        continue
-                    seen.add(marker)
-                    caller = occurrence.ctx
-                    entry_key = (occurrence.rel, _fn_name(caller), occurrence.text, text)
-                    entry = self.wrapper_calls.get(entry_key)
-                    self.occurrences.append(PinOccurrence(
-                        "wrapper-call", occurrence.rel, occurrence.line, occurrence.col, entry_key[1],
-                        occurrence.text, text, entry,
-                    ))
-                    if entry is None:
-                        self.findings.append(Finding(
-                            "wrapper-call", occurrence.rel, occurrence.line, occurrence.col,
-                            f"`{occurrence.text}(..)` calls the path-taking wrapper `{wrapper.name}` ({wrapper.rel}, "
-                            f"parameter `{key[2]}`) with destination `{text}`; no wrapper-call entry lists "
-                            f"(fn `{entry_key[1]}`, call `{occurrence.text}`, destination `{text}`)",
-                        ))
-                    elif caller is not None and destination is not None:
-                        for parameter in sorted(caller.named_params(destination)):
-                            derived.setdefault(
-                                (caller.rel, caller.name, parameter), f"{occurrence.rel}:{occurrence.line}"
-                            )
+                for occurrence, caller, destination in self._matched_calls(key, seen):
+                    for parameter in sorted(caller.named_params(destination)):
+                        derived.setdefault((caller.rel, caller.name, parameter), f"{occurrence.rel}:{occurrence.line}")
+        # Each listed wrapper no pinned write reaches, with the ones among
+        # them its listed calls reach: it would be derived if they were.
+        waits: dict[tuple, set] = {key: set() for key in set(self.wrappers) - set(derived)}
+        for key in sorted(waits):
+            for _occurrence, caller, destination in self._matched_calls(key, seen):
+                for parameter in caller.named_params(destination):
+                    waiting = waits.get((caller.rel, caller.name, parameter))
+                    if waiting is not None:
+                        waiting.add(key)
+        reach = {key: _reachable(key, waits) for key in waits}
         for key in sorted(set(derived) - set(self.wrappers)):
             line, col = self._definition(key[0], key[1])
             self.findings.append(Finding(
@@ -5712,16 +5994,22 @@ class Pins:
                 "so it is a path-taking wrapper the wrapper table must list",
             ))
         for key in sorted(set(self.wrappers) - set(derived)):
+            # A wrapper it waits on that does not wait on it has the finding.
+            if any(key not in reach[other] for other in reach[key]):
+                continue
             line, col = self._definition(key[0], key[1])
+            cycle = ", ".join(f"`{other[1]}`" for other in sorted(reach[key]))
             self.findings.append(Finding(
                 "wrapper-not-derived", key[0], line, col,
                 f"the wrapper table lists fn `{key[1]}` (parameter `{key[2]}`), but no pinned write in it "
-                "reaches that parameter",
+                "reaches that parameter"
+                + (f"; its listed calls reach only {cycle}, which no pinned write reaches either" if cycle else ""),
             ))
+        self._value_uses()
         matched = {id(occurrence.entry) for occurrence in self.occurrences if occurrence.entry is not None}
         stale = (
             ("collision-stale", self.sites.values(), lambda e: f"collision site (fn `{e.fn}`, receiver `{e.receiver}`, name `{e.name}`)"),
-            ("exception-stale", self.exceptions.values(), lambda e: f"output exception (fn `{e.fn}`, call `{e.call}`, destination `{e.destination}`)"),
+            ("exception-stale", self.exceptions.values(), lambda e: f"output exception (fn `{e.fn}`, call `{e.call}`, {_operands(e.source, e.destination)})"),
             ("wrapper-call-stale", self.wrapper_calls.values(), lambda e: f"wrapper-call entry (fn `{e.fn}`, call `{e.call}`, destination `{e.destination}`)"),
         )
         for rule, entries, describe in stale:
@@ -5729,6 +6017,44 @@ class Pins:
                 if id(entry) not in matched:
                     line, col = self._definition(entry.file, entry.fn)
                     self.findings.append(Finding(rule, entry.file, line, col, f"the {describe(entry)} matches no occurrence"))
+
+    def _value_uses(self) -> None:
+        """A path naming a derived or listed wrapper without calling it (a
+        fn value, an argument such as `.map(wrapper)`) is a finding: no
+        wrapper-call entry can pin the destination of the calls it makes
+        elsewhere."""
+        wrappers: dict[tuple, tuple] = {}
+        for key in sorted(set(self.derived) | set(self.wrappers)):
+            for ctx in self.fns.get(key[:2], ()):
+                wrappers.setdefault(ctx.full_path, key)
+        for value in self.values:
+            key = next((wrappers[path] for path in sorted(value.paths) if path in wrappers), None)
+            if key is not None and not (value.name and value.ctx is not None and value.name in value.ctx.local_names()):
+                self.findings.append(Finding(
+                    "wrapper-value", value.rel, value.line, value.col,
+                    f"`{value.text}` names the path-taking wrapper `{key[1]}` ({key[0]}, parameter `{key[2]}`) "
+                    "without calling it; only a call can match a wrapper-call entry, so the destination it is "
+                    "later called with cannot be pinned",
+                ))
+
+
+def _operands(source: str, destination: str) -> str:
+    """The operands an output exception pins, as its messages name them."""
+    if source:
+        return f"source `{source}`, destination `{destination}`"
+    return f"destination `{destination}`"
+
+
+def _reachable(start: tuple, edges: dict) -> set:
+    """The keys reachable from `start` in one or more steps of `edges`."""
+    found: set = set()
+    pending = list(edges.get(start, ()))
+    while pending:
+        key = pending.pop()
+        if key not in found:
+            found.add(key)
+            pending.extend(edges.get(key, ()))
+    return found
 
 
 def collision_names(policy: "PolicyConfig") -> frozenset:
@@ -5911,13 +6237,18 @@ class CollisionSite:
 
 @dataclass(frozen=True)
 class OutputException:
-    """A production call allowed to write one named output."""
+    """A production call allowed to write one named output. `destination` is
+    the operand that output is written through; `source` is the other
+    operand of a two-operand write (the path a rename moves, the temporary
+    a persist moves, the builder that creates in a directory) and is empty
+    for a one-operand write."""
 
     file: str
     fn: str
     call: str
     destination: str
     output: str
+    source: str = ""
 
 
 @dataclass(frozen=True)
@@ -5982,14 +6313,17 @@ COLLISION_PATHS = (
 _SRC = "crates/chan-server/src/"
 
 
-def _exception(file: str, fn: str, call: str, destination: str, output: str) -> OutputException:
-    return OutputException(_SRC + file, fn, call, destination, output)
+def _exception(file: str, fn: str, call: str, destination: str, output: str, source: str = "") -> OutputException:
+    return OutputException(_SRC + file, fn, call, destination, output, source)
 
 
 # Production writes outside any workspace, each pinned to its fn, call and
 # destination. The destination is the call's first argument, a method's
 # receiver, or for a builder (`OpenOptions`, `File::options`, `DirBuilder`)
-# the argument of its `.open(..)` or `.create(..)`.
+# the argument of its `.open(..)` or `.create(..)`. A two-operand write
+# (TWO_OPERAND_WRITES, ARGUMENT_OUTPUT_METHODS) is pinned to both operands:
+# its destination is the second argument, or a method's first argument, and
+# its source the first argument or the receiver.
 OUTPUT_EXCEPTIONS = (
     # Socket nodes: unlinked at their handle's drop or before a fresh bind.
     _exception("control_socket.rs", "ControlHandle::drop", "std::fs::remove_file", "&self.socket_path",
@@ -6025,8 +6359,8 @@ OUTPUT_EXCEPTIONS = (
     _exception("handoff.rs", "claim_endpoint_at", "std::fs::create_dir_all", "&parent",
                "the desktop claim directory"),
     # Server state files and the directories their watches need.
-    _exception("devserver.rs", "DevserverStore::load_for_start", "std::fs::rename", "&self.path",
-               "the unparseable devserver config, set aside beside itself"),
+    _exception("devserver.rs", "DevserverStore::load_for_start", "std::fs::rename", "&aside",
+               "the unparseable devserver config, set aside beside itself", source="&self.path"),
     _exception("devserver.rs", "start_registry_reload_watcher", "std::fs::create_dir_all", "&dir",
                "the workspace registry's directory, so its watch registers"),
     _exception("config_watch.rs", "start", "std::fs::create_dir_all", "&dir",
@@ -6062,15 +6396,15 @@ OUTPUT_EXCEPTIONS = (
     _exception("atomic_file.rs", "write_inner_with_byte_producer", "tempfile::NamedTempFile::new_in", "dir",
                "a published file's temporary, beside it"),
     _exception("atomic_file.rs", "write_inner_with_byte_producer", "chan_workspace::fs_ops::persist_tempfile",
-               "tmp", "a published file, renamed into place"),
+               "path", "a published file, renamed into place", source="tmp"),
     _exception("atomic_file.rs", "set_unix_mode", ".set_permissions", "file",
                "a published file's temporary, its unix mode"),
     # The terminal tenant's external upload; the base has no `Outside`
     # destination, and its downloads write nothing.
     _exception("routes/transfer.rs", "terminal_upload_stream_sync", "tempfile::NamedTempFile::new_in", "abs_dir",
                "a terminal upload's temporary in its destination directory"),
-    _exception("routes/transfer.rs", "terminal_upload_stream_sync", ".persist_noclobber", "temp",
-               "a terminal upload, renamed into place without clobbering"),
+    _exception("routes/transfer.rs", "terminal_upload_stream_sync", ".persist_noclobber", "&target",
+               "a terminal upload, renamed into place without clobbering", source="temp"),
 )
 
 
@@ -6357,13 +6691,16 @@ def _policy_value(name: str, value: object) -> object:
             )
         return dict(value)
     assert isinstance(kind, type)
-    names = [entry.name for entry in dataclasses.fields(kind)]
+    fields = dataclasses.fields(kind)
+    names = [entry.name for entry in fields]
+    # A field with a default may be left out.
+    required = {entry.name for entry in fields if entry.default is dataclasses.MISSING}
     if not isinstance(value, list):
         raise PolicyError(f"policy field {name} must be a list of objects")
     entries = []
     for entry in value:
-        if not isinstance(entry, dict) or set(entry) != set(names) or not all(
-            isinstance(entry[key], str) for key in names
+        if not isinstance(entry, dict) or not required <= set(entry) <= set(names) or not all(
+            isinstance(entry[key], str) for key in entry
         ):
             raise PolicyError(f"each entry of policy field {name} must be an object with string fields {', '.join(names)}")
         entries.append(kind(**entry))

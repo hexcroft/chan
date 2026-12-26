@@ -4483,16 +4483,40 @@ def nth_of(entry) -> int:
     return 1 if (entry.file, entry.fn) in SECOND_FN and getattr(entry, "call", "") == "std::fs::create_dir_all" else 0
 
 
+# The default output exceptions on a write with two operands, each with its
+# source (the first argument, or a method's receiver) and its destination
+# (the output: the second argument, or a method's first) as the fixture and
+# the real tree write them. Each entry pins both.
+TWO_OPERAND_OUTPUTS = {
+    (DEVSERVER_RS, "DevserverStore::load_for_start", "std::fs::rename"): ("&self.path", "&aside"),
+    (ATOMIC_FILE_RS, "write_inner_with_byte_producer", "chan_workspace::fs_ops::persist_tempfile"): ("tmp", "path"),
+    (TRANSFER_RS, "terminal_upload_stream_sync", ".persist_noclobber"): ("temp", "&target"),
+}
+# The last path segment or method name of every write that takes a source
+# and a destination.
+TWO_OPERAND_NAMES = (
+    "rename", "copy", "hard_link", "soft_link", "symlink", "symlink_file", "symlink_dir", "persist_tempfile",
+    "persist", "persist_noclobber", "tempfile_in", "tempdir_in", "make_in",
+)
+
+
+def first_operand(entry: walk.OutputException) -> str:
+    """The text a default exception's call starts with: its source for a
+    two-operand write, else its destination."""
+    operands = TWO_OPERAND_OUTPUTS.get((entry.file, entry.fn, entry.call))
+    return operands[0] if operands else entry.destination
+
+
 def exception_lines(entry: walk.OutputException) -> list[int]:
     """Where the occurrences of a default output exception sit in the
     fixture: at the call's last path segment (a builder's `new`) or at the
     method name."""
     if entry.call.startswith("."):
-        needle = f"{entry.destination}{entry.call}("
+        needle = f"{first_operand(entry)}{entry.call}("
     elif entry.call.endswith(("OpenOptions::new", "DirBuilder::new")):
         needle = entry.call.rsplit("::", 2)[-2] + "::new("
     else:
-        needle = f"{entry.call.rsplit('::', 1)[-1]}({entry.destination}"
+        needle = f"{entry.call.rsplit('::', 1)[-1]}({first_operand(entry)}"
     return lines_in_fn(entry.file, entry.fn, (needle,), nth_of(entry))
 
 
@@ -4524,13 +4548,19 @@ ELSEWHERE = 'std::path::Path::new("/elsewhere")'
 
 
 def unlisted_destination_statement(entry: walk.OutputException) -> str:
-    """The same call as `entry` on a destination no exception lists."""
+    """The same call as `entry` on a destination no exception lists; a
+    two-operand write keeps its listed source and its arity."""
+    operands = TWO_OPERAND_OUTPUTS.get((entry.file, entry.fn, entry.call))
     if entry.call.startswith("."):
+        if operands:
+            return f"let _ = {operands[0]}{entry.call}({ELSEWHERE});"
         return f"let _ = elsewhere{entry.call}(perms);"
     if entry.call.endswith("OpenOptions::new"):
         return f"let _ = {entry.call}().write(true).open({ELSEWHERE});"
     if entry.call.endswith("DirBuilder::new"):
         return f"let _ = {entry.call}().create({ELSEWHERE});"
+    if operands:
+        return f"let _ = {entry.call}({operands[0]}, {ELSEWHERE});"
     return f"let _ = {entry.call}({ELSEWHERE});"
 
 
@@ -5866,6 +5896,358 @@ class ValueNamespaceTests(NameRuleCase):
         ])
         self.assertEqual(expected, set())
         self.assertPasses(result)
+
+
+# ---------------------------------------------------------------------------
+# Two-operand writes, wrapper calls by what they resolve to, and the wrapper
+# fixed point
+# ---------------------------------------------------------------------------
+
+
+def _changed(operand: str) -> str:
+    """`operand` with its last name renamed: the same shape, another value."""
+    return re.sub(r"(\w+)$", r"other_\1", operand)
+
+
+def two_operand_exception(file: str, fn: str, call: str, source: str, destination: str) -> walk.OutputException:
+    """A seeded output exception on a two-operand write, pinning both of its
+    operands; a checker whose exceptions name no source reads it as the
+    destination alone."""
+    if "source" in {entry.name for entry in dataclasses.fields(walk.OutputException)}:
+        return walk.OutputException(file, fn, call, destination, "a seeded output", source=source)
+    return walk.OutputException(file, fn, call, destination, "a seeded output")
+
+
+def run_replaced(rel: str, old: str, new: str, policy=FIXTURE_POLICY) -> walk.WalkResult:
+    """The full walk over the fixture with `old` replaced by `new`, once, in
+    the file `rel`."""
+    tree = FixtureTree()
+    try:
+        tree.replace(rel, old, new)
+        return tree.walk(walk.MODE_FULL, policy)
+    finally:
+        tree.cleanup()
+
+
+def _written(key: tuple, source: str, destination: str) -> str:
+    """A default two-operand exception's call as the fixture writes it."""
+    call = key[2]
+    if call.startswith("."):
+        return f"{source}{call}({destination})"
+    return f"{call.rsplit('::', 1)[-1]}({source}, {destination})"
+
+
+# Each write that takes a source and a destination, unlisted, with `"a"` as
+# its source and `"b"` as its destination.
+TWO_OPERAND_FORMS = {
+    "std::fs::rename": ('let _ = std::fs::rename("a", "b");', "denied-path"),
+    "std::fs::copy": ('let _ = std::fs::copy("a", "b");', "denied-path"),
+    "std::fs::hard_link": ('let _ = std::fs::hard_link("a", "b");', "denied-path"),
+    "std::fs::soft_link": ('let _ = std::fs::soft_link("a", "b");', "denied-path"),
+    "tokio::fs::rename": ('let _ = tokio::fs::rename("a", "b").await;', "denied-path"),
+    "tokio::fs::symlink": ('let _ = tokio::fs::symlink("a", "b").await;', "denied-path"),
+    "std::os::unix::fs::symlink": ('let _ = std::os::unix::fs::symlink("a", "b");', "denied-path"),
+    "std::os::windows::fs::symlink_dir": ('let _ = std::os::windows::fs::symlink_dir("a", "b");', "denied-path"),
+    "chan_workspace::fs_ops::persist_tempfile": ('let _ = chan_workspace::fs_ops::persist_tempfile("a", "b");', "denied-path"),
+    "tempfile::NamedTempFile::persist": ('let _ = tempfile::NamedTempFile::persist("a", "b");', "denied-path"),
+    "tempfile::TempPath::persist_noclobber": ('let _ = tempfile::TempPath::persist_noclobber("a", "b");', "denied-path"),
+    ".persist": ('let _ = "a".persist("b");', "denied-method"),
+    ".persist_noclobber": ('let _ = "a".persist_noclobber("b");', "denied-method"),
+    ".tempfile_in": ('let _ = "a".tempfile_in("b");', "denied-method"),
+}
+
+
+class TwoOperandOutputTests(PinCase):
+    """A write with a source and a destination is pinned on both operands,
+    and its destination is its output."""
+
+    def test_the_table_holds_every_default_two_operand_exception(self) -> None:
+        found = {
+            (entry.file, entry.fn, entry.call)
+            for entry in walk.DEFAULT_POLICY.output_exceptions
+            if entry.call.rsplit("::", 1)[-1].lstrip(".") in TWO_OPERAND_NAMES
+        }
+        self.assertEqual(found, set(TWO_OPERAND_OUTPUTS))
+
+    def test_changing_only_one_operand_of_each_listed_two_operand_write(self) -> None:
+        for key, (source, destination) in TWO_OPERAND_OUTPUTS.items():
+            rel, fn, call = key
+            rule = "denied-method" if call.startswith(".") else "denied-path"
+            old = _written(key, source, destination)
+            expected = {(rule, rel, line_of(FIXTURE[rel], old)), ("exception-stale", rel, def_line(rel, fn))}
+            for label, new in (
+                ("destination", _written(key, source, _changed(destination))),
+                ("source", _written(key, _changed(source), destination)),
+            ):
+                with self.subTest(exception=key, changed=label):
+                    self.assertFindings(run_replaced(rel, old, new), expected)
+
+    def test_each_two_operand_form_names_its_source_and_destination(self) -> None:
+        for label, (statement, rule) in TWO_OPERAND_FORMS.items():
+            with self.subTest(form=label):
+                result = self.assertMarked([_body(f"{statement} {EXPECT}\n")], rule)
+                self.assertIn(f'call `{label}`, source `"a"`, destination `"b"`)', result.findings[0].message)
+        # A one-operand write names its output alone.
+        for statement, rule, output in (
+            ('let _ = std::fs::write("b", "a");', "denied-path", '"b"'),
+            ('let _ = "b".set_permissions("a");', "denied-method", '"b"'),
+        ):
+            with self.subTest(form=statement):
+                result = self.assertMarked([_body(f"{statement} {EXPECT}\n")], rule)
+                self.assertTrue(result.findings[0].message.endswith(f", destination `{output}`)"), result.findings[0].message)
+
+    def test_a_wrapper_derives_from_the_destination_not_the_source(self) -> None:
+        for label, call, write in (
+            ("a path write", "std::fs::rename", "std::fs::rename({source}, {destination})"),
+            ("a method write", ".persist", "{source}.persist({destination})"),
+        ):
+            with self.subTest(form=label, parameter="destination"):
+                body = (
+                    "fn publish(dst: &std::path::Path) { // expect\n"
+                    f"    let _ = {write.format(source='tmp', destination='dst')};\n}}\n"
+                )
+                listed = adding(FIXTURE_POLICY, "output_exceptions", two_operand_exception(FILES_RS, "publish", call, "tmp", "dst"))
+                self.assertMarked([_tail(body)], "wrapper-unlisted", listed)
+                both = adding(listed, "wrappers", walk.Wrapper(FILES_RS, "publish", "dst"))
+                _seed, result = run_seed([_tail(body.replace(" // expect", ""))], both)
+                self.assertPasses(result)
+            with self.subTest(form=label, parameter="source"):
+                body = (
+                    "fn publish(src: &std::path::Path) {\n"
+                    f"    let _ = {write.format(source='src', destination='OUT')};\n}}\n"
+                )
+                listed = adding(FIXTURE_POLICY, "output_exceptions", two_operand_exception(FILES_RS, "publish", call, "src", "OUT"))
+                _seed, result = run_seed([_tail(body)], listed)
+                self.assertPasses(result)
+                self.assertNotIn((FILES_RS, "publish", "src"), result.wrappers)
+
+
+# A new fn with a path parameter whose body calls `store::save_toml`, spelled
+# another way each time: the edits its names need, a prelude at the top of
+# its body, the callee as written in the call and as a wrapper-call entry
+# names it.
+RESOLVED_WRAPPER_CALLS = {
+    "a renamed import": ([_top("use crate::store::save_toml as save_cfg;\n")], "", "save_cfg", "save_cfg"),
+    "a renamed block import": ([], "use crate::store::save_toml as save_cfg;\n", "save_cfg", "save_cfg"),
+    "a renamed import in a group": (
+        [_top("use crate::store::{load_toml, save_toml as save_cfg};\n")], "", "save_cfg", "save_cfg"
+    ),
+    "a re-export of a re-export": (
+        [Edit(LIB_RS, "pub(crate) use crate::store::save_toml;\n"), Edit(ROUTES_RS, "pub(crate) use crate::save_toml as put_toml;\n")],
+        "", "super::put_toml", "super::put_toml",
+    ),
+    "a parenthesized path": ([], "", "(crate::store::save_toml)", "crate::store::save_toml"),
+    "a doubly parenthesized rename": (
+        [_top("use crate::store::save_toml as save_cfg;\n")], "", "((save_cfg))", "save_cfg"
+    ),
+}
+# A new fn that passes its own path parameter to `store::save_toml`, the
+# parameter's type or bound spelled through a name its scope gives: the
+# text with `{header}` and `{call}` where a mark may go, the parameter and
+# the destination its call passes.
+ALIASED_PATH_PARAMETERS = {
+    "use .. as": (
+        "use std::path::Path as FsPath;\n\nfn save_note(path: &FsPath) -> Result<(), String> {{{header}\n"
+        "    crate::store::save_toml(path, &0u8){call}\n}}\n",
+        "path",
+    ),
+    "a type alias of the path": (
+        "type FsPath = std::path::Path;\n\nfn save_note(path: &FsPath) -> Result<(), String> {{{header}\n"
+        "    crate::store::save_toml(path, &0u8){call}\n}}\n",
+        "path",
+    ),
+    "a type alias of the reference": (
+        "type Dest = &'static std::path::Path;\n\nfn save_note(path: Dest) -> Result<(), String> {{{header}\n"
+        "    crate::store::save_toml(path, &0u8){call}\n}}\n",
+        "path",
+    ),
+    "an aliased bound": (
+        "use std::path::Path as FsPath;\n\nfn save_note<P: AsRef<FsPath>>(path: P) -> Result<(), String> {{{header}\n"
+        "    crate::store::save_toml(path.as_ref(), &0u8){call}\n}}\n",
+        "path.as_ref()",
+    ),
+    "an aliased impl bound": (
+        "use std::path::Path as FsPath;\n\nfn save_note(path: impl AsRef<FsPath>) -> Result<(), String> {{{header}\n"
+        "    crate::store::save_toml(path.as_ref(), &0u8){call}\n}}\n",
+        "path.as_ref()",
+    ),
+    "a block import around a nested fn": (
+        "fn outer() {{\n    use std::path::Path as FsPath;\n\n"
+        "    fn save_note(path: &FsPath) -> Result<(), String> {{{header}\n"
+        "        crate::store::save_toml(path, &0u8){call}\n    }}\n}}\n",
+        "path",
+    ),
+}
+# A derived wrapper named without being called: the file, the fn whose body
+# gets the statement, other edits, and the statement.
+WRAPPER_VALUES = {
+    "a fn value": (FILES_RS, "api_files", [], "let f = crate::auth::replace_token_at;"),
+    "an argument to map": (
+        FILES_RS, "api_files", [], 'let _ = Some(std::path::Path::new("/x")).map(crate::auth::replace_token_at);'
+    ),
+    "a renamed import": (FILES_RS, "api_files", [_top("use crate::auth::replace_token_at as replace;\n")], "let f = replace;"),
+    "a turbofish argument": (FILES_RS, "api_files", [], "let _ = std::thread::spawn(crate::store::save_toml::<u8>);"),
+    "a cast to a fn pointer": (
+        FILES_RS, "api_files", [], "let _ = crate::store::save_toml::<u8> as fn(&std::path::Path, &u8) -> Result<(), String>;"
+    ),
+    "a method wrapper by path": (FILES_RS, "api_files", [], "let _ = crate::config::ServerConfig::save_to;"),
+    "Self in the wrapper's impl": (CONFIG_RS, "save", [], "let _ = Self::save_to;"),
+    "a name in the wrapper's own module": (AUTH_RS, "load_or_create_token", [], "let _ = replace_token_at;"),
+}
+
+
+class WrapperResolutionTests(PinCase):
+    """A wrapper call is found by the callable it resolves to, however it is
+    spelled, and a wrapper named without a call is a finding."""
+
+    @staticmethod
+    def save_note(prelude: str, callee: str, mark: str) -> Edit:
+        header = f" {EXPECT}" if mark == "header" else ""
+        call = f" {EXPECT}" if mark == "call" else ""
+        indented = "".join(f"    {line}\n" for line in prelude.splitlines())
+        return _tail(f"fn save_note(path: &std::path::Path) -> Result<(), String> {{{header}\n{indented}    {callee}(path, &0u8){call}\n}}\n")
+
+    def assertListings(self, edits_for, written: str, destination: str) -> None:
+        """Unlisted, the call is a finding; with its call listed, its fn is a
+        derived wrapper the table lacks; with both listed, it passes."""
+        with self.subTest(listed="nothing"):
+            self.assertMarked(edits_for("call"), "wrapper-call")
+        listed = adding(FIXTURE_POLICY, "wrapper_calls", walk.WrapperCall(FILES_RS, "save_note", written, destination))
+        with self.subTest(listed="the call"):
+            self.assertMarked(edits_for("header"), "wrapper-unlisted", listed)
+        with self.subTest(listed="the call and the wrapper"):
+            _seed, result = run_seed(edits_for(""), adding(listed, "wrappers", walk.Wrapper(FILES_RS, "save_note", "path")))
+            self.assertPasses(result)
+            self.assertIn((FILES_RS, "save_note", "path"), result.wrappers)
+
+    def test_renamed_re_exported_and_parenthesized_wrapper_calls(self) -> None:
+        for label, (edits, prelude, callee, written) in RESOLVED_WRAPPER_CALLS.items():
+            with self.subTest(form=label):
+                self.assertListings(lambda mark: [*edits, self.save_note(prelude, callee, mark)], written, "path")
+
+    def test_path_parameters_typed_through_a_name_their_scope_gives(self) -> None:
+        for label, (template, destination) in ALIASED_PATH_PARAMETERS.items():
+            with self.subTest(form=label):
+                def edits_for(mark: str, template: str = template) -> list:
+                    header = f" {EXPECT}" if mark == "header" else ""
+                    call = f" {EXPECT}" if mark == "call" else ""
+                    return [_tail(template.format(header=header, call=call))]
+
+                self.assertListings(edits_for, "crate::store::save_toml", destination)
+
+    def test_a_wrapper_named_without_a_call(self) -> None:
+        for label, (rel, fn, edits, statement) in WRAPPER_VALUES.items():
+            with self.subTest(form=label):
+                self.assertMarked([*edits, Edit(rel, f"{statement} {EXPECT}\n", fn=fn)], "wrapper-value")
+        # No entry lists a value: one spelled like it is stale.
+        entry = walk.WrapperCall(FILES_RS, "api_files", "crate::auth::replace_token_at", "")
+        self.assertMarked(
+            [_body(f"let f = crate::auth::replace_token_at; {EXPECT}\n")],
+            "wrapper-value",
+            adding(FIXTURE_POLICY, "wrapper_calls", entry),
+            {("wrapper-call-stale", FILES_RS, def_line(FILES_RS, "api_files"))},
+        )
+
+    def test_locals_labels_and_macros_named_like_a_wrapper_pass(self) -> None:
+        body = (
+            "let write = 1u8;\nlet _ = write;\nlet _ = |write_inner: u8| write_inner;\n"
+            "for write_inner_with_byte_producer in [1u8] {\n    let _ = write_inner_with_byte_producer;\n}\n"
+            "let _ = Note { write: 1 };\ntracing::debug!(write = 1);\n"
+            'let _ = write!(out, "x");\n'
+        )
+        _seed, result = run_seed([Edit(ATOMIC_FILE_RS, body, fn="write_inner")])
+        self.assertPasses(result)
+
+    def test_the_wrapper_calls_and_values_of_one_route(self) -> None:
+        snippet = (
+            "use crate::store::save_toml as put_toml;\nuse crate::atomic_file::write as publish_bytes;\n"
+            'let p = std::path::Path::new("/elsewhere");\nlet _ = put_toml(p, &0u8);\n'
+            'let _ = publish_bytes(p, b"pwned", None);\nlet f = crate::auth::replace_token_at;\nlet _ = f(p);\n'
+            "let _ = (crate::store::save_toml)(p, &0u8);\n"
+        )
+        text, _line = insert_text(FIXTURE[FILES_RS], snippet, fn="api_files")
+        _seed, result = run_seed([_body(snippet)])
+        self.assertFindings(result, {
+            ("wrapper-call", FILES_RS, line_of(text, "put_toml(p")),
+            ("wrapper-call", FILES_RS, line_of(text, "publish_bytes(p")),
+            ("wrapper-value", FILES_RS, line_of(text, "let f =")),
+            ("wrapper-call", FILES_RS, line_of(text, "(crate::store::save_toml)(p")),
+        })
+
+
+def _recursive(name: str, callee: str, write: str = "", mark: bool = False) -> str:
+    """A fn passing its path parameter to `callee` while `more` lasts, with
+    `write` first."""
+    header = f" {EXPECT}" if mark else ""
+    return (
+        f"fn {name}(path: &std::path::Path, more: u8) {{{header}\n{write}"
+        f"    if more > 0 {{\n        {callee}(path, more - 1);\n    }}\n}}\n"
+    )
+
+
+REMOVE = "    let _ = std::fs::remove_file(path);\n"
+
+
+def _listed(policy, *wrappers: str, calls: tuple = (), writes: tuple = ()):
+    """`policy` with the fns of FILES_RS named in `wrappers` listed on
+    `path`, the (fn, callee) wrapper calls in `calls` and an output
+    exception for the `remove_file` of each fn in `writes`."""
+    policy = adding(policy, "wrappers", *(walk.Wrapper(FILES_RS, name, "path") for name in wrappers))
+    policy = adding(policy, "wrapper_calls", *(walk.WrapperCall(FILES_RS, fn, callee, "path") for fn, callee in calls))
+    return adding(
+        policy, "output_exceptions",
+        *(walk.OutputException(FILES_RS, fn, "std::fs::remove_file", "path", "a seeded output") for fn in writes),
+    )
+
+
+class WrapperFixedPointTests(PinCase):
+    """Wrappers are derived from pinned writes alone: being listed, or a
+    listed call between listed fns, derives nothing."""
+
+    def test_a_self_recursive_wrapper(self) -> None:
+        with self.subTest(case="no call and no write"):
+            body = f"fn recur(path: &std::path::Path, more: u8) {{ {EXPECT}\n    let _ = (path, more);\n}}\n"
+            self.assertMarked([_tail(body)], "wrapper-not-derived", _listed(FIXTURE_POLICY, "recur"))
+        with self.subTest(case="its listed self-call and no write"):
+            result = self.assertMarked(
+                [_tail(_recursive("recur", "recur", mark=True))], "wrapper-not-derived",
+                _listed(FIXTURE_POLICY, "recur", calls=(("recur", "recur"),)),
+            )
+            self.assertNotIn((FILES_RS, "recur", "path"), result.wrappers)
+            self.assertIn("`recur`, which no pinned write reaches either", result.findings[0].message)
+        with self.subTest(case="its listed self-call and a write"):
+            _seed, result = run_seed(
+                [_tail(_recursive("recur", "recur", REMOVE))],
+                _listed(FIXTURE_POLICY, "recur", calls=(("recur", "recur"),), writes=("recur",)),
+            )
+            self.assertPasses(result)
+            self.assertIn((FILES_RS, "recur", "path"), result.wrappers)
+
+    def test_two_mutually_recursive_wrappers(self) -> None:
+        calls = (("ping", "pong"), ("pong", "ping"))
+        with self.subTest(case="no write"):
+            result = self.assertMarked(
+                [_tail(_recursive("ping", "pong", mark=True)), _tail(_recursive("pong", "ping", mark=True))],
+                "wrapper-not-derived",
+                _listed(FIXTURE_POLICY, "ping", "pong", calls=calls),
+            )
+            self.assertEqual({key for key in result.wrappers if key[1] in ("ping", "pong")}, set())
+        with self.subTest(case="a write in one"):
+            _seed, result = run_seed(
+                [_tail(_recursive("ping", "pong")), _tail(_recursive("pong", "ping", REMOVE))],
+                _listed(FIXTURE_POLICY, "ping", "pong", calls=calls, writes=("pong",)),
+            )
+            self.assertPasses(result)
+            self.assertTrue({(FILES_RS, "ping", "path"), (FILES_RS, "pong", "path")} <= set(result.wrappers))
+
+    def test_a_listed_caller_of_an_underived_cycle_is_left_to_the_cycle(self) -> None:
+        outer = "fn outer(path: &std::path::Path) {\n    ping(path, 1);\n}\n"
+        result = self.assertMarked(
+            [_tail(outer), _tail(_recursive("ping", "pong", mark=True)), _tail(_recursive("pong", "ping", mark=True))],
+            "wrapper-not-derived",
+            _listed(FIXTURE_POLICY, "outer", "ping", "pong", calls=(("outer", "ping"), ("ping", "pong"), ("pong", "ping"))),
+        )
+        self.assertNotIn((FILES_RS, "outer", "path"), result.wrappers)
 
 
 if __name__ == "__main__":
