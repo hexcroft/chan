@@ -4127,7 +4127,7 @@ function fileBackUnderText(t: FileTab, path: string): void {
 ///
 /// A replacement the person chose throws away what the pump before had not confirmed. The lease's commit is told of it (`AllocatorLease.commit`): its own allocator's numbers, proved spent where its copy cannot be removed, and the runs it carried under other ids (a resumed copy's), whose spent records are proved under the names the lifetime holds, and owed, with each name kept, until storage takes them.
 ///
-/// `check` is the watcher's check of the file that this load answers (`resolveMissingFileCheck`). A read that finds no file marks the tab missing only while that check is still the tab's latest (`ownsFileCheck`): one answered or taken over while the load read (the watcher's word that the file is back, a later word or check) may be newer than the read, so its 404 marks nothing and follows no copy.
+/// `check` is the watcher's check of the file that this load answers (`resolveMissingFileCheck`). The load acts on its read only while that check is still the tab's latest (`ownsFileCheck`): one answered or taken over while the load read (the watcher's word that the file is back, a later word or check) may be newer than the read. A read that finds the file then installs nothing, and leaves the tab's text, banner and missing state as they are; a 404 marks nothing and follows no copy, and one whose claim of a copy was waiting as the check ended binds none and marks nothing.
 ///
 /// A load that may be pumped whose read finds no file, at a tab that had no hub, no bound pump and no buffer as it began (a first open, a restored layout), may have a closed page's copy of the file to follow it from: the file may have moved while no page held it. Where every other way a 404 is read has declined (a re-open, the page's own move, a verifying load, a pump before, a watcher's check taken over), the one such copy at the path is claimed and bound into a hub of the tab's own, and its pump looks the file up before anything else (`followFromCopy`); the load ends "installed", with no file token and the saved text it had. Where none can be, the tab reads missing as for any 404.
 async function loadTabContent(
@@ -4276,6 +4276,8 @@ async function loadTabContent(
     if (!t) return "ended";
     // A tab that followed a rename while the load read, back to this path included, is at the file that rename moved here, which the read is not of. Nothing after this line waits before the install, so nothing is installed, told to `verify` or said.
     if (renamesFollowed(t.id) !== renames) return "ended";
+    // The watcher's check this load answers was answered or taken over while it read: what ended it may be newer than the read, so nothing is installed, flagged or said.
+    if (check !== null && !ownsFileCheck(check)) return "ended";
     // A load that verifies a saved file keeps T, read as it installs: what the person typed while it read is T too.
     let verifies: string | null = null;
     if (verify) {
@@ -4463,13 +4465,17 @@ async function loadTabContent(
           clearTimeout(stallTimer);
           // The load's end starts the pump this follow binds only once the follow answers that its copy is adopted and stored: one that gives the copy back, or throws, starts nothing.
           startsNothing = true;
-          const followed = await followFromCopy(slot, path, loadVersion, renames, cold, live, byOp);
+          // The watcher's check this load answers stands for the load across the claim: one answered or taken over while the claim waits binds no copy.
+          const liveForCheck = (): FileTab | null => (check === null || ownsFileCheck(check) ? live() : null);
+          const followed = await followFromCopy(slot, path, loadVersion, renames, cold, liveForCheck, byOp);
           if (followed === "bound") {
             startsNothing = false;
             return live() === null ? "ended" : "installed";
           }
           if (followed === "given-back") return "ended";
           startsNothing = false;
+          // Nor does it mark the tab missing: what ended it while the claim waited may be newer than this 404.
+          if (check !== null && !ownsFileCheck(check)) return "ended";
           gone = choice.current();
           if (gone === null || renamesFollowed(gone.id) !== renames) return "ended";
         }
@@ -13356,7 +13362,7 @@ export function markTabFileMissing(tabId: string): void {
   // A workspace's draft did not move to another path of the workspace, so
   // no file of the workspace is suggested in its place.
   if (isDraftClientPath(found.tab.path)) return;
-  void runSuggestReopenLookup(tabId, found.tab.path);
+  void runSuggestReopenLookup(tabId, found.tab.path, found.tab.tabLifetimeId, missingMarks.get(tabId) ?? 0);
 }
 
 /// Mark as missing every open tab on a draft whose lifetime the drafts list
@@ -13411,8 +13417,8 @@ export function followPromotedDraft(source: string, destination: string): void {
 /// check long enough for the path to come back if it's going
 /// to, then resolve via a path stat.
 ///
-/// The wait is its check's: where a later check of the tab begins (`nextFileCheckGeneration`) or the check is answered (`fileCheckAnswered`), it ends unread.
-const pendingMissingChecks = new Map<string, ReturnType<typeof setTimeout>>();
+/// The wait holds its check (`FileCheck`), the one its end reads for: where a later check of the tab begins (`nextFileCheckGeneration`) or the check is answered (`fileCheckAnswered`), it ends unread.
+const pendingMissingChecks = new Map<string, { check: FileCheck; timer: ReturnType<typeof setTimeout> }>();
 const MISSING_CHECK_DEBOUNCE_MS = 150;
 
 /// A check of a tab's file whose read said nothing of the file (no answer
@@ -13423,7 +13429,7 @@ const MISSING_CHECK_DEBOUNCE_MS = 150;
 /// would read saved over no file. A read that answers ends it, and so does
 /// the watcher's word that the file is back (`cancelMissingFileCheck`).
 ///
-/// A word heard afresh that begins a later check of the tab ends the wait too, with the count of the waits it had (`armMissingFileCheck`, `checkFileIsThere`): the later check's first wait is the first one.
+/// A word heard afresh that begins a later check of the tab ends the wait too, with the count of the waits it had (`scheduleMissingFileCheck`, `checkFileIsThere`): the later check's first wait is the first one. A question that meets the tab's load reading takes the wait over with that count instead, and waits the load out (`checkFileIsThere`).
 const fileCheckRetries = new Map<string, { timer: ReturnType<typeof setTimeout> | null; attempts: number }>();
 const FILE_CHECK_RETRY_FIRST_MS = 1_000;
 const FILE_CHECK_RETRY_MAX_MS = 30_000;
@@ -13462,9 +13468,9 @@ function endAskAgainWait(tabId: string): void {
 
 /// Ends the wait of the watcher's word that the tab's file was removed (`pendingMissingChecks`), where one is armed: its check reads nothing.
 function endRemovalWait(tabId: string): void {
-  const timer = pendingMissingChecks.get(tabId);
-  if (timer === undefined) return;
-  clearTimeout(timer);
+  const pending = pendingMissingChecks.get(tabId);
+  if (pending === undefined) return;
+  clearTimeout(pending.timer);
   pendingMissingChecks.delete(tabId);
 }
 
@@ -13477,7 +13483,7 @@ function fileCheckAnswered(tabId: string): void {
   fileCheckGenerations.delete(tabId);
 }
 
-/// The generation of each tab's latest check at the files route (`FileCheck`), by tab id: set as such a check begins (`beginFileCheck`) or the watcher's word that the file was removed starts its wait (`armMissingFileCheck`), and gone once any check of the tab is answered (`fileCheckAnswered`), the watcher's word that the file is back included. A check whose generation is no longer here was answered or taken over by a later one: what it hears touches nothing of the tab's, not the record of checks unanswered, not the wait before asking again, not the missing mark, and its word's wait before it reads ends with it.
+/// The generation of each tab's latest check at the files route (`FileCheck`), by tab id: set as such a check begins (`beginFileCheck`), as a move's end or a refused attach asks (`checkFileIsThere`) or the watcher says the file was removed (`scheduleMissingFileCheck`), and gone once any check of the tab is answered (`fileCheckAnswered`), the watcher's word that the file is back included. A check whose generation is no longer here was answered or taken over by a later one: what it hears touches nothing of the tab's, not the record of checks unanswered, not the wait before asking again, not the missing mark, and its word's wait before it reads ends with it.
 const fileCheckGenerations = new Map<string, number>();
 let fileChecksBegun = 0;
 
@@ -13514,7 +13520,7 @@ function settleRemovalHeard(t: FileTab, answered: boolean): void {
 export function forgetFileChecksForTests(): void {
   for (const entry of fileCheckRetries.values()) if (entry.timer) clearTimeout(entry.timer);
   fileCheckRetries.clear();
-  for (const timer of pendingMissingChecks.values()) clearTimeout(timer);
+  for (const { timer } of pendingMissingChecks.values()) clearTimeout(timer);
   pendingMissingChecks.clear();
   fileChecksUnanswered.clear();
   fileCheckGenerations.clear();
@@ -13522,37 +13528,43 @@ export function forgetFileChecksForTests(): void {
   pathHeldChecks.clear();
 }
 
-/// The watcher's word that the file of the tab of `tabId` at `path` was removed, heard afresh (`armMissingFileCheck`).
+/// The watcher's word that the file of the tab of `tabId` at `path` was removed, heard afresh. A pump or a live session that holds the tab speaks for its path, and the word passes to it (`wordPassesToLiveWriter`), with the tab's check of that path under way, as a check asked again passes it (`askMissingFileCheckAgain`). A word of a path the tab has left names nothing of the tab's checks, and begins none. Otherwise the word begins the tab's latest check (`beginFileCheck`), of the tab as it stands now, and every step of that check carries it unchanged: the wait before it reads (`armMissingFileCheck`), its read or reload (`resolveMissingFileCheck`), and each wait to ask again (`askMissingFileCheckAgain`). It takes over from a check of the tab that waits to ask again: that wait ends, so a failed read of the new check waits the first wait.
 export function scheduleMissingFileCheck(tabId: string, path: string): void {
-  armMissingFileCheck(tabId, path, true);
+  const t = liveFileTabById(tabId);
+  if (t === null) return;
+  if (wordPassesToLiveWriter(t, path)) {
+    // The pump's own check, or the session that keeps the word (`removalsHeard`), speaks for the file the tab is at from here: a check of it still under way would ask again past the session's answer, and keep the tab's text unchecked after it.
+    if (t.path === path) fileCheckAnswered(tabId);
+    return;
+  }
+  // The tab's latest check is of the path it is at.
+  if (t.path !== path) return;
+  endAskAgainWait(tabId);
+  armMissingFileCheck(beginFileCheck(t));
 }
 
-/// Starts the wait before the watcher's check of the file of the tab of `tabId` at `path` reads (`resolveMissingFileCheck`). The word is heard `afresh` as the watcher says it, or again as the wait of its check to ask again runs out (`askMissingFileCheckAgain`). A word heard afresh takes over from a check of the tab that waits to ask again: that wait ends, so a failed read of the new check waits the first wait. A word heard again goes on with its check's waits, each twice the last.
-function armMissingFileCheck(tabId: string, path: string, afresh: boolean): void {
-  // An attached tab's authority owns the path lifecycle: the session's
-  // `removed` frame routes into the missing-file machinery directly, so
-  // a watcher-driven probe would double-fire and race the reconciler's
-  // rename handling. The removal is kept for the session's end
-  // (`settleRemovalHeard`).
-  const attached = findFileTabById(tabId);
-  // A pump speaks for its tab's path from its load to the tab's next load: the watcher's word starts its own check of the file, and nothing the watcher says replaces or reloads a pumped load.
-  if (attached && pumpedLoad(attached.tab)) {
-    pumpFor(tabId)?.absenceHint();
-    return;
+/// Whether a pump or a live session that holds `t` speaks for its path, and takes the watcher's word that the file at `path` was removed in place of a check at the files route. A pump starts its own check of the file. A session's `removed` frame routes into the missing-file machinery directly, so a watcher-driven probe would double-fire and race the reconciler's rename handling: the word is kept for the session's end (`settleRemovalHeard`), and the tab's text counts as unchecked meanwhile (`holdsUncheckedFileText`).
+function wordPassesToLiveWriter(t: FileTab, path: string): boolean {
+  // A pump speaks for its tab's path from its load to the tab's next load: nothing the watcher says replaces or reloads a pumped load.
+  if (pumpedLoad(t)) {
+    pumpFor(t.id)?.absenceHint();
+    return true;
   }
-  if (attached && isDocAttached(attached.tab)) {
-    removalsHeard.set(tabId, path);
-    return;
+  if (isDocAttached(t)) {
+    removalsHeard.set(t.id, path);
+    return true;
   }
-  fileChecksUnanswered.add(tabId);
-  if (afresh) endAskAgainWait(tabId);
-  // The word starts the tab's latest check, from its wait on: one asked before it, of a path the tab may have left since, answers nothing of this one's, the record of checks unanswered included.
-  const generation = nextFileCheckGeneration(tabId);
+  return false;
+}
+
+/// Starts the wait before the watcher's check `check` reads (`resolveMissingFileCheck`), as the word is heard afresh (`scheduleMissingFileCheck`) or again, once the check's wait to ask again ran out (`askMissingFileCheckAgain`). The wait holds the check itself, so its end reads for the tab as the word found it, never for whichever tab holds the id and path by then, and a word heard again goes on with its check's waits, each twice the last.
+function armMissingFileCheck(check: FileCheck): void {
+  fileChecksUnanswered.add(check.tabId);
   const timer = setTimeout(() => {
-    pendingMissingChecks.delete(tabId);
-    void resolveMissingFileCheck(tabId, path, generation);
+    pendingMissingChecks.delete(check.tabId);
+    void resolveMissingFileCheck(check);
   }, MISSING_CHECK_DEBOUNCE_MS);
-  pendingMissingChecks.set(tabId, timer);
+  pendingMissingChecks.set(check.tabId, { check, timer });
 }
 
 /// Cancel any pending missing-file check for `tabId`. Called
@@ -13903,48 +13915,46 @@ export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
 }
 
 /// Ask the files route whether the file of the tab at `path` is there, and
-/// mark the tab missing where it is not. Nothing is loaded. A tab that left
-/// the path or was marked missing has nothing left to ask, and the check
-/// ends. A tab whose load is reading is left to that load, which reads the
-/// file itself, unless a check of the tab already waits to ask again, which
-/// then waits on. Otherwise a check of the tab as it stands now begins, and
-/// every read it sends acts for that tab alone (`askFileRoute`).
+/// mark the tab missing where it is not. Nothing is loaded. A word asked of
+/// a path the tab has left asks nothing and ends none of the tab's checks:
+/// the tab's latest is of the path it is at. A tab that was marked missing
+/// has nothing left to ask, and the check ends. Otherwise a check of the tab
+/// as it stands now begins and takes over from any check of the tab under
+/// way (`beginFileCheck`), and every read it sends acts for that tab alone
+/// (`askFileRoute`). A tab whose load is reading has the check wait for that
+/// load: one that installs read the file itself and ends the check, and one
+/// that fails leaves the read to the check.
 ///
-/// `generation` is the tab's check the question stands for (`fileCheckGenerations`, null for none): the tab's latest as a word asks afresh (a move's end, a refused attach), and the check that waited where a wait asks it again (`waited`). A wait whose check a later word or check took over since does nothing. A check a word asked afresh begins takes over from one that waits to ask again, whose wait ends: a failed read of the new check waits the first wait. A check a wait's end begins goes on with the waits it had, each twice the last. A word asked afresh of a path the tab has left asks nothing and ends none of the tab's checks: the tab's latest is of the path it is at.
-function checkFileIsThere(tabId: string, path: string, generation: number | null = fileCheckGenerations.get(tabId) ?? null, waited = false): void {
-  // The check that took over owns the tab's record of checks unanswered and its wait, and a path the tab has left since names nothing of that check.
-  if ((fileCheckGenerations.get(tabId) ?? null) !== generation) return;
+/// The check takes over from one that waits to ask again, whose wait ends: a failed read of the new check waits the first wait. A check that meets a load reading takes that wait over instead, with the count of the waits it had, each twice the last.
+function checkFileIsThere(tabId: string, path: string): void {
   const before = findFileTabById(tabId);
   // A word asked afresh of a path the tab has left names nothing of the tab's checks.
-  if (!waited && before !== null && before.tab.path !== path) return;
+  if (before !== null && before.tab.path !== path) return;
   if (!before || before.tab.path !== path || before.tab.fileMissing) {
     fileCheckAnswered(tabId);
     return;
   }
-  if (before.tab.loading) {
-    if (fileCheckRetries.has(tabId)) askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path, generation, true));
-    return;
-  }
-  if (!waited) endAskAgainWait(tabId);
+  if (!before.tab.loading) endAskAgainWait(tabId);
   askFileRoute(beginFileCheck(before.tab));
 }
 
-/// What a read of whether a tab's file is there was asked for: the tab's id and life, the path asked of, the renames the tab had followed and the load whose text it held (`tabInstalledLoads`). The answer is of the file at that path then, and speaks for that tab alone (`askedTab`).
+/// What a read of whether a tab's file is there was asked for: the tab's id and life, the path asked of, the renames the tab had followed, the load whose text it held (`tabInstalledLoads`) and the times it had been told its file is gone (`missingMarks`). The answer is of the file at that path then, and speaks for that tab alone (`askedTab`).
 interface FileAsked {
   readonly tabId: string;
   readonly lifetime: string;
   readonly path: string;
   readonly renames: number;
   readonly installed: number | undefined;
+  readonly missingMark: number;
 }
 
-/// A check of whether a tab's file is there, at the files route (`checkFileIsThere`, and the watcher's read or reload of a tab in `resolveMissingFileCheck`): the tab as the check found it (`FileAsked`), and the check's generation (`fileCheckGenerations`). The check is asked only of a tab no pump holds, and a pump is bound only by a load that installs, so the load the tab holds stands for the tab's handle too.
+/// A check of whether a tab's file is there, at the files route (`checkFileIsThere`, and the watcher's read or reload of a tab in `resolveMissingFileCheck`): the tab as the check found it as it began (`FileAsked`), and the check's generation (`fileCheckGenerations`). It is built once, as the check begins (`beginFileCheck`), and every step of the check carries it unchanged: the watcher's wait before it reads, its read or reload, each wait to ask again and each wait for a load that is reading. The check is asked only of a tab no pump holds, and a pump is bound only by a load that installs, so the load the tab holds stands for the tab's handle too.
 interface FileCheck extends FileAsked {
   readonly generation: number;
 }
 
 function fileAsked(t: FileTab, path: string): FileAsked {
-  return { tabId: t.id, lifetime: t.tabLifetimeId, path, renames: renamesFollowed(t.id), installed: tabInstalledLoads.get(t.id) };
+  return { tabId: t.id, lifetime: t.tabLifetimeId, path, renames: renamesFollowed(t.id), installed: tabInstalledLoads.get(t.id), missingMark: missingMarks.get(t.id) ?? 0 };
 }
 
 /// The generation of a check of tab `tabId` that begins: the tab's latest from here, so a check begun before it hears nothing more of the tab's.
@@ -14037,45 +14047,45 @@ function noFileReadSaysGone(asked: FileAsked): boolean {
   return askedTab(asked) !== null && !ownMoveDefers(asked.tabId, asked.path);
 }
 
-/// The wait of the watcher's word that the file of the tab of `tabId` at `path` was removed ran out: the word's check reads the file, while `generation`, the check the word began (`armMissingFileCheck`), is still the tab's latest. One answered or taken over since owns nothing of the tab's, the record of checks unanswered and the wait of the check that took over included, so it does nothing.
-async function resolveMissingFileCheck(
-  tabId: string,
-  path: string,
-  generation: number,
-): Promise<void> {
+/// The wait of the watcher's word that the file of the tab of `check` was removed ran out, the word heard afresh or again (`armMissingFileCheck`): the word's check reads the file at the path it was of. It acts only while it is still the tab's latest (`ownsFileCheck`) and the tab stands as the word found it (`askedTab`): as the wait ends, once the tab's editor input is flushed, and as the read answers. One answered or taken over since owns nothing of the tab's, the record of checks unanswered and the wait of the check that took over included, so it does nothing. A tab that no longer stands as asked (closed or opened again under the id, renamed, back to the path included, or given a load's text) has nothing left to ask, and the check ends.
+async function resolveMissingFileCheck(check: FileCheck): Promise<void> {
+  const { tabId, path } = check;
   // A later word or check, or the watcher's word that the file is back, may have come while the word waited.
-  if (fileCheckGenerations.get(tabId) !== generation) return;
-  const before = findFileTabById(tabId);
-  // Watcher event was for a stale path that the tab no longer
-  // points at (rename rekey happened in between). Drop, with any check of
-  // the path the tab left that was to be asked again.
-  if (!before || before.tab.path !== path) {
+  if (!ownsFileCheck(check)) return;
+  const before = askedTab(check);
+  if (before === null) {
     fileCheckAnswered(tabId);
     return;
   }
-  // A load since the check was asked made a pump the tab's writer, and the pump speaks for the path (`armMissingFileCheck`).
-  if (pumpedLoad(before.tab)) {
+  // A load since the check was asked made a pump the tab's writer, and the pump speaks for the path (`wordPassesToLiveWriter`).
+  if (pumpedLoad(before)) {
     fileCheckAnswered(tabId);
     return;
   }
   // Input an editor still holds is not in the buffer yet, so the tab would
   // read clean and the reload below would replace what was just entered.
-  flushTabEdits([before.tab]);
+  flushTabEdits([before]);
   // What the flush ran may have answered the word or begun a later check.
-  if (fileCheckGenerations.get(tabId) !== generation) return;
-  const found = findFileTabById(tabId);
-  if (!found) {
+  if (!ownsFileCheck(check)) return;
+  // Or left no tab standing as the word found it: one renamed, closed or given a load's text.
+  const tab = askedTab(check);
+  if (tab === null) {
     fileCheckAnswered(tabId);
     return;
   }
-  const tab = found.tab;
   if (holdsUnsavedText(tab)) {
     // Buffer is dirty. Don't clobber the user's in-flight typing; just
-    // probe existence and clear / set fileMissing. The read is the tab's
-    // latest check as it goes out.
-    const check = beginFileCheck(tab);
+    // probe existence and clear / set fileMissing.
+    //
+    // A load reading the tab reads the file itself, and a read sent under it would be older than what the load installs or finds gone: the check waits the load out and asks again. One that installs ends the check (`askedTab`), and one that fails leaves the read to it.
+    if (tab.loading) {
+      askFileCheckAgain(tabId, () => askMissingFileCheckAgain(check));
+      return;
+    }
     // The tab's load counter as the read goes out: a load begun after it may have read the file after the read did.
     const loads = tabLoadVersions.get(tab.id);
+    // And the times the tab had been told its file is gone: a save that met the file gone, or a load that found none, may tell it again after the read went out.
+    const marks = missingMarks.get(tab.id) ?? 0;
     let read: "there" | "gone" | "unsaid";
     try {
       await api.read(path);
@@ -14100,6 +14110,8 @@ async function resolveMissingFileCheck(
     }
     fileCheckAnswered(tabId);
     if (read === "there") {
+      // A tab told after the read went out that its file is gone keeps that word: the read may have been answered before the file went.
+      if ((missingMarks.get(tabId) ?? 0) !== marks) return;
       // A load begun after the read went out read the file itself, and what it left stands, its missing mark included.
       if (tabLoadVersions.get(tabId) === loads) {
         current.fileMissing = null;
@@ -14118,37 +14130,57 @@ async function resolveMissingFileCheck(
   // other text (`fileBackUnderText`). A read that failed (no answer within
   // the load's bound, a transport error, another status) keeps the tab's
   // text and says nothing of the file, so the check is asked again. The
-  // reload is the tab's latest check as it goes out, and its 404 marks the
-  // tab missing only while it still is.
-  const check = beginFileCheck(tab);
-  const ended = await loadTabContent(tabId, path, undefined, undefined, false, undefined, false, false, null, check);
+  // reload answers the word's check: what it reads installs or marks the tab
+  // missing only while that check is still the tab's latest.
+  const reload = loadTabContent(tabId, path, undefined, undefined, false, undefined, false, false, null, check);
+  // The tab's load counter as the reload began, which it counts itself into before it reads: a load begun since superseded it.
+  const reloadLoads = tabLoadVersions.get(tabId);
+  const ended = await reload;
+  // A reload superseded before it heard of the file says nothing of it, as one that failed does, and the load that superseded it may install nothing either.
+  const superseded = ended === "ended" && tabLoadVersions.get(tabId) !== reloadLoads;
   // A check answered or taken over while the reload read owns nothing of the tab's: the watcher's word that the file is back, or a later word or check, may be newer than what the read heard.
   if (!ownsFileCheck(check)) return;
-  if (ended === "failed") {
-    // A tab that no longer stands as asked has nothing left to ask, and the check ends: the reload was of what the tab held before.
-    if (askedTab(check) === null) {
-      fileCheckAnswered(tabId);
-      return;
-    }
-    askFileCheckAgain(tabId, () => askMissingFileCheckAgain(check));
+  // A reload that said nothing of the file asks again while the tab stands as asked. A tab that no longer does has nothing left to ask, and the check ends: the reload was of what the tab held before.
+  if ((ended === "failed" || superseded) && askedTab(check) !== null) {
+    askFileCheckAgain(tabId, () => reloadCheckAgain(check));
     return;
   }
   fileCheckAnswered(tabId);
   // The file is looked up for the tab the reload marked missing alone: not one opened again under the id, nor one a rename took from the path.
   const live = liveFileTabById(tabId);
   if (live !== null && live.tabLifetimeId === check.lifetime && live.path === path && live.fileMissing) {
-    void runSuggestReopenLookup(tabId, path);
+    void runSuggestReopenLookup(tabId, path, check.lifetime, missingMarks.get(tabId) ?? 0);
   }
 }
 
-/// The wait of the watcher's check `check` to ask again ran out (`resolveMissingFileCheck`): while the check is still its tab's latest (`ownsFileCheck`) and the tab stands as asked (`askedTab`), the word is heard again, with the waits it had. A tab that no longer stands as asked has nothing left to ask, and the check ends.
-function askMissingFileCheckAgain(check: FileCheck): void {
-  if (!ownsFileCheck(check)) return;
-  if (askedTab(check) === null) {
+/// The wait of the watcher's check `check` to reload the tab again ran out (`resolveMissingFileCheck`), its last reload having said nothing of the file: it failed, or a load begun since superseded it before it heard. A load still reading the tab reads the file itself, so the check waits it out: one that installs ends the check (`askedTab`), and one that fails leaves the reload to the check. A tab told since the check began that its file is gone (`missingMarks`), by a load that found none or a save that met the file gone, has its answer, and the check ends. Otherwise the word is heard again (`askMissingFileCheckAgain`).
+function reloadCheckAgain(check: FileCheck): void {
+  const t = ownsFileCheck(check) ? askedTab(check) : null;
+  if (t?.loading) {
+    askFileCheckAgain(check.tabId, () => reloadCheckAgain(check));
+    return;
+  }
+  if (t !== null && (missingMarks.get(t.id) ?? 0) !== check.missingMark) {
     fileCheckAnswered(check.tabId);
     return;
   }
-  armMissingFileCheck(check.tabId, check.path, false);
+  askMissingFileCheckAgain(check);
+}
+
+/// The wait of the watcher's check `check` to ask again ran out (`resolveMissingFileCheck`): while the check is still its tab's latest (`ownsFileCheck`) and the tab stands as asked (`askedTab`), the word is heard again, the same check with the waits it had (`armMissingFileCheck`). A tab that no longer stands as asked has nothing left to ask, and the check ends. A pump or a live session that holds the tab now speaks for its path: the word passes to it (`wordPassesToLiveWriter`), and the check ends with it.
+function askMissingFileCheckAgain(check: FileCheck): void {
+  if (!ownsFileCheck(check)) return;
+  const stands = askedTab(check);
+  if (stands === null) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  if (wordPassesToLiveWriter(stands, check.path)) {
+    // The pump's own check speaks for the file now, or the session that keeps the word (`removalsHeard`), and with it the tab's text unchecked until it answers or ends: no record of this check is left behind it.
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  armMissingFileCheck(check);
 }
 
 /// Best-effort "did the file just move?" lookup. Runs after a
@@ -14156,9 +14188,13 @@ function askMissingFileCheckAgain(check: FileCheck): void {
 /// candidates and drops the original path; only surfaces a
 /// suggestion when there's a unique candidate. Ambiguous results leave
 /// `suggestedPath` null so the user is steered to Find.
+///
+/// The lookup is for the tab of life `lifetime` as it was told its file is gone, its count of such words (`missingMarks`) at `mark`: the search takes a round trip, and what it found is offered to that tab alone, still under that word. A tab closed and opened again under the id is another tab, and one told again has a lookup of its own.
 async function runSuggestReopenLookup(
   tabId: string,
   path: string,
+  lifetime: string,
+  mark: number,
 ): Promise<void> {
   const name = basename(path);
   if (!name) return;
@@ -14176,6 +14212,8 @@ async function runSuggestReopenLookup(
   const found = findFileTabById(tabId);
   if (!found || !found.tab.fileMissing) return;
   if (found.tab.path !== path) return;
+  if (found.tab.tabLifetimeId !== lifetime) return;
+  if ((missingMarks.get(tabId) ?? 0) !== mark) return;
   found.tab.fileMissing.suggestedPath =
     candidates.length === 1 ? candidates[0] : null;
 }
