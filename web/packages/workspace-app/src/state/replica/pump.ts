@@ -1264,7 +1264,8 @@ class Pump implements ReplicaPump {
       if (conn.phase !== "hello") return this.#refuse(conn);
       return conn.follow === undefined ? this.#hello(conn, caps) : this.#followHello(conn, caps);
     }
-    if (conn.phase === "hello") return this.#refuse(conn);
+    // Before its hello an attempt stands on nothing, but a move is still a word that the document may have moved: it takes the move's phase rules, which no frame ahead of the hello passes, never the backoff of a frame that says nothing.
+    if (conn.phase === "hello") return f.type === "moved" ? this.#moved(conn, f) : this.#refuse(conn);
     if (f.type === "removed") {
       // A follow or a check already speaks for the path: the word adds nothing to either.
       if (conn.follow !== undefined) return false;
@@ -1294,7 +1295,7 @@ class Pump implements ReplicaPump {
     return true;
   }
 
-  /// A move on an attempt outside a follow. Only two are words to follow: a `done:false` on a live attachment, for the path it dialed and the epoch the replica names now, and a `done:true` as the first answer to an attach, for the path it dialed and the epoch its query named (a redirect, which is confirmed). A replica that names no epoch has no history to follow: a frame well formed for its attempt's path and phase stops it as a move does, the text kept. Any other `moved`, malformed, for another path or epoch or in another phase, is invalid evidence of a move: the stop that keeps the text as unverified, which no later answer, a late 200 included, retargets.
+  /// A move on an attempt outside a follow, or on any attempt ahead of its hello. Only two are words to follow: a `done:false` on a live attachment, for the path it dialed and the epoch the replica names now, and a `done:true` as the first answer to an attach, for the path it dialed and the epoch its query named (a redirect, which is confirmed). A replica that names no epoch has no history to follow: a frame well formed for its attempt's path and phase stops it as a move does, the text kept. Any other `moved`, malformed, for another path or epoch or in another phase, ahead of the hello included, is invalid evidence of a move: the stop that keeps the text as unverified, which no later answer, a late 200 included, retargets.
   #moved(conn: Conn, f: Record<string, unknown>): boolean {
     const moved = readMovedFrame(f);
     const epoch = epochOf(this.#host.replica());

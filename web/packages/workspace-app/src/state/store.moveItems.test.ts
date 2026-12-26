@@ -1109,4 +1109,25 @@ describe("a pumped tab stopped because a move could not be verified", () => {
       gets: 0,
     });
   });
+
+  // Ahead of its socket's hello a `moved` is no word to follow either, and the stop it takes is unverified too.
+  test.each([
+    ["a moved with no fields", { type: "moved" }],
+    ["a done:true for its path", moved(A, B, true)],
+  ] as const)("stays where it stopped, its text kept, when the late 200 names the item with no intent recorded after %s ahead of its socket's hello", async (_what, frame) => {
+    const s = await pumped("p", A);
+    const move = await sendMove(A, B);
+    s.deliver(frame);
+    await settle();
+    const stopped = pumpOf("p");
+    const n = docSockets.length;
+    await move.answer(moveAnswer(A, B, [item(A, B, null)]));
+
+    expect({ stopped, p: pumpOf("p"), dials: dialsSince(n), gets: gets.length }).toEqual({
+      stopped: { path: A, stop: "moved", unverified: true, missing: false, checking: false, following: null, text: "hello\n" },
+      p: { path: A, stop: "moved", unverified: true, missing: false, checking: false, following: null, text: "hello\n" },
+      dials: [],
+      gets: 0,
+    });
+  });
 });

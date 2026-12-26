@@ -461,6 +461,95 @@ describe("a move outside a follow that is no word to follow, read as unverified"
   });
 });
 
+/// A replica loaded from a read that named no version of the file: it names no epoch.
+function noEpoch(): Replica {
+  return loadReplica({
+    workspaceWindow: true, draft: false, editableText: true, content: "a",
+    authorityEpoch: null, authorityVersion: null, mtimeNs: "100", maxEditableBytes: 2097152,
+  }, "c1");
+}
+
+describe("a move ahead of the hello of an attempt outside a follow, read as unverified", () => {
+  // No attempt stands before its hello, so no frame there is a word to follow, but a `moved` is still a word that the document may have moved: it takes the stop that keeps the text as unverified, which no later answer retargets, never the backoff of a frame that says nothing.
+  const stopped = (t: Rig) => ({ stop: t.pump.reading().stop, unverified: t.pump.reading().unverified, dials: t.net.dials.length, text: text(t), stores: t.host.stores });
+
+  it.each([
+    ["a moved with no fields", { type: "moved" }],
+    ["a done:true for the path it dialed", moved(A, B, true)],
+    ["a done:false for the path it dialed", moved(A, B, false)],
+  ])("%s on the first socket takes the unverified stop, its text stored and nothing dialed again", (_what, frame) => {
+    const t = at();
+    t.pump.start();
+    type(t, "b");
+    t.net.socket.deliver(frame);
+    t.clock.advance(60_000);
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: true, dials: 1, text: "ab", stores: 1 });
+  });
+
+  it("a moved with no fields on an ordinary reconnect's socket takes the unverified stop", () => {
+    const t = at();
+    const s = live(t);
+    type(t, "b");
+    s.drop();
+    waitForDial(t);
+    t.net.socket.deliver({ type: "moved" });
+    t.clock.advance(60_000);
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: true, dials: 2, text: "ab", stores: 1 });
+  });
+
+  it.each([
+    ["a done:true for the path it dialed", moved(A, B, true)],
+    ["a done:false for the path it dialed", moved(A, B, false)],
+  ])("%s takes the unverified stop on a replica that names no epoch", (_what, frame) => {
+    const t = at(noEpoch());
+    t.pump.start();
+    type(t, "b");
+    t.net.socket.deliver(frame);
+    t.clock.advance(60_000);
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: true, dials: 1, text: "ab", stores: 1 });
+  });
+
+  it("a moved with no fields at the head of an exchange's reply on the sync route takes the unverified stop, and no exchange follows", async () => {
+    const t = at(load("a"), true);
+    t.pump.start();
+    type(t, "b");
+    const dials = t.net.dials.length;
+    reply(t.net.sync, [{ type: "moved" }]);
+    await settle();
+    t.clock.advance(60_000);
+    await settle();
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: true, dials, text: "ab", stores: 1 });
+  });
+});
+
+describe("controls: a well-formed move in its own phase on a replica that names no epoch", () => {
+  // Each stops the load as a move does, not as unverified, on either leg of the rule: a `done:true` as the first answer to an attach, and a `done:false` on a live attachment. No answer leaves a live replica that names no epoch, so the live leg is reached by setting the replica so.
+  const stopped = (t: Rig) => ({ stop: t.pump.reading().stop, unverified: t.pump.reading().unverified, dials: t.net.dials.length });
+
+  it("a done:true as the first answer to an attach stops the load as a move does", () => {
+    const t = at(noEpoch());
+    t.pump.start();
+    t.net.socket.deliver(hello(), moved(A, B, true));
+    t.clock.advance(60_000);
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: false, dials: 1 });
+  });
+
+  it("a done:false on a live attachment stops the load as a move does", () => {
+    const t = at();
+    const s = live(t);
+    t.host.r = { ...t.host.r, base: null, synced: null };
+    s.deliver(moved(A, B, false));
+    t.clock.advance(60_000);
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: false, dials: 1 });
+  });
+});
+
 /// The replica `movedWhileTyping` leaves just before its `moved` arrives: the same steps on a fresh pump, stopped short of the frame.
 function movedWhileTypingBefore(): Replica {
   const t = at();
