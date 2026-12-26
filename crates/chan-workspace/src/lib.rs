@@ -92,8 +92,8 @@ pub use fs_ops::{
     PathClass, PathKind, PathPermission, WalkFilter,
 };
 pub use graph::{
-    ContactNode, Edge, EdgeKind, GraphView, HeadingRow, LinkTarget, LinkTargetKind, Mention,
-    NodeKind, Tag,
+    ContactNode, Edge, EdgeKind, GraphSnapshot, GraphView, HeadingRow, LinkTarget, LinkTargetKind,
+    Mention, NodeKind, Tag,
 };
 pub use graph_normalize::{
     normalize_graph_edges, resolve_link_target, GraphNormalization, LinkSpellings,

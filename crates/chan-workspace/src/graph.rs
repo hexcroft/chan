@@ -738,8 +738,46 @@ impl GraphView {
         self.edges_for_nodes("dst", nodes, kinds)
     }
 
+    /// Run `read` over one snapshot of the graph: one reader checkout,
+    /// waiting at most the pool's checkout bound (2 s), and one deferred
+    /// read transaction on it. The first read inside `read` pins the
+    /// transaction to the last commit before it, so every read inside
+    /// `read`, however many batches it takes, sees that point and no commit
+    /// after it. The transaction is ended (rolled back) before the checkout
+    /// goes back to the pool, so no snapshot outlives `read`, whose own
+    /// error answers first; a failed end after a `read` that succeeded is
+    /// the error.
+    pub fn snapshot<T>(&self, read: impl FnOnce(&GraphSnapshot<'_>) -> Result<T>) -> Result<T> {
+        let conn = self.reader()?;
+        let tx = conn.unchecked_transaction()?;
+        let answer = read(&GraphSnapshot { conn: &tx });
+        let ended = tx.rollback();
+        let answer = answer?;
+        ended?;
+        Ok(answer)
+    }
+
+    /// [`edges_for_nodes_on`](Self::edges_for_nodes_on) on a reader of its
+    /// own, which an empty frontier does not take.
     fn edges_for_nodes(
         &self,
+        column: &'static str,
+        nodes: &[String],
+        kinds: &[EdgeKind],
+    ) -> Result<Vec<Edge>> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        Self::edges_for_nodes_on(&*self.reader()?, column, nodes, kinds)
+    }
+
+    /// The semantic edges whose `column` (`src` or `dst`) is one of
+    /// `nodes`, of `kinds` (every kind where empty), read on `conn` in
+    /// batches within SQLite's bind budget and sorted by source, kind,
+    /// destination and anchor. On a connection in a read transaction every
+    /// batch reads at the transaction's point.
+    fn edges_for_nodes_on(
+        conn: &Connection,
         column: &'static str,
         nodes: &[String],
         kinds: &[EdgeKind],
@@ -764,7 +802,6 @@ impl GraphView {
             }
         }
         let chunk_size = SQLITE_BIND_BUDGET.saturating_sub(kind_names.len()).max(1);
-        let conn = self.reader()?;
         let mut out = Vec::new();
         for chunk in unique_nodes.chunks(chunk_size) {
             let node_params = std::iter::repeat_n("?", chunk.len())
@@ -1462,7 +1499,11 @@ impl GraphView {
     /// pill (e.g. contact pill vs generic doc link) on a wiki-link
     /// without re-parsing the target's frontmatter.
     pub fn node_kind(&self, rel: &str) -> Result<Option<NodeKind>> {
-        let conn = self.reader()?;
+        Self::node_kind_on(&*self.reader()?, rel)
+    }
+
+    /// [`node_kind`](Self::node_kind) read on `conn`.
+    fn node_kind_on(conn: &Connection, rel: &str) -> Result<Option<NodeKind>> {
         let mut stmt = conn.prepare_cached("SELECT kind FROM nodes WHERE rel_path = ?1")?;
         let row: Option<String> = stmt
             .query_row(params![rel], |r| r.get::<_, String>(0))
@@ -1674,6 +1715,56 @@ impl GraphView {
             out.push(row?);
         }
         Ok(out)
+    }
+}
+
+/// One snapshot of the graph, lent to the closure [`GraphView::snapshot`]
+/// runs: every read through it sees the point its first read pinned, and
+/// no commit after it.
+pub struct GraphSnapshot<'a> {
+    conn: &'a Connection,
+}
+
+impl GraphSnapshot<'_> {
+    /// [`GraphView::edges_to`] at this snapshot's point.
+    pub fn edges_to(&self, nodes: &[String], kinds: &[EdgeKind]) -> Result<Vec<Edge>> {
+        GraphView::edges_for_nodes_on(self.conn, "dst", nodes, kinds)
+    }
+}
+
+/// A read-only connection of its own to a graph database, outside any
+/// workspace's reader pool, so a test can watch what has been committed
+/// while the pool's readers are taken, one of them perhaps held in a
+/// [`GraphView::snapshot`]. Each read is a statement of its own and sees
+/// the latest commit.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub struct GraphObserver {
+    conn: Connection,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl GraphObserver {
+    /// Open the graph database at `graph_db` read-only, waiting on a busy
+    /// database as long as the pool's readers wait (`busy_timeout`).
+    pub fn open(graph_db: &Path) -> Result<Self> {
+        let conn =
+            Connection::open_with_flags(graph_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        Ok(Self { conn })
+    }
+
+    /// [`GraphView::edges_to`] at the latest commit.
+    pub fn edges_to(&self, nodes: &[String], kinds: &[EdgeKind]) -> Result<Vec<Edge>> {
+        GraphView::edges_for_nodes_on(&self.conn, "dst", nodes, kinds)
+    }
+
+    /// [`GraphView::node_kind`] at the latest commit.
+    pub fn node_kind(&self, rel: &str) -> Result<Option<NodeKind>> {
+        GraphView::node_kind_on(&self.conn, rel)
     }
 }
 
@@ -2013,6 +2104,63 @@ mod tests {
             .unwrap();
         assert_eq!(incoming, outgoing);
         assert!(g.backlinks("#shared").unwrap().is_empty());
+    }
+
+    /// Every read inside one snapshot sees the point its first read pinned:
+    /// a link committed after that read is found by an observer's own
+    /// connection while the snapshot is open, and by the pool once it has
+    /// ended, never by a second read inside it.
+    #[test]
+    fn a_graph_snapshot_reads_every_batch_at_the_point_its_first_read_pinned() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("g.sqlite");
+        let g = GraphView::open(&db).unwrap();
+        let link_to_target = |src: &str| {
+            g.replace_file(FileRecord {
+                rel: src,
+                title: None,
+                mtime: Some(1),
+                size: Some(1),
+                node_kind: NodeKind::File,
+                outgoing: &[Edge {
+                    src: src.to_string(),
+                    dst: "t.md".to_string(),
+                    kind: EdgeKind::Link,
+                    anchor: None,
+                }],
+                headings: &[],
+                emails: None,
+                aliases: None,
+            })
+        };
+        let target = ["t.md".to_string()];
+        let sources =
+            |edges: Vec<Edge>| -> Vec<String> { edges.into_iter().map(|edge| edge.src).collect() };
+        link_to_target("a.md").unwrap();
+
+        let (first, observed, second) = g
+            .snapshot(|snap| {
+                let first = snap.edges_to(&target, &[EdgeKind::Link])?;
+                link_to_target("b.md")?;
+                let observed = GraphObserver::open(&db)?.edges_to(&target, &[EdgeKind::Link])?;
+                let second = snap.edges_to(&target, &[EdgeKind::Link])?;
+                Ok((first, observed, second))
+            })
+            .unwrap();
+        let after = g.edges_to(&target, &[EdgeKind::Link]).unwrap();
+
+        assert_eq!(sources(first), ["a.md"]);
+        assert_eq!(
+            sources(observed),
+            ["a.md", "b.md"],
+            "the observer did not see the commit made after the snapshot's first read"
+        );
+        assert_eq!(
+            sources(second),
+            ["a.md"],
+            "a second read inside the snapshot saw a commit made after its first"
+        );
+        assert_eq!(sources(after), ["a.md", "b.md"]);
     }
 
     #[test]

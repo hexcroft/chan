@@ -1440,6 +1440,76 @@ pub mod listing_limit_test_hooks {
     }
 }
 
+/// One-shot steps inside a full rebuild ([`Workspace::reindex`] and its
+/// variants), for a test that changes or reads the rename log at a point
+/// the rebuild cannot be paused at from outside: once its graph is
+/// installed, and once it has passed its clear of the rename log, still
+/// holding `write_serial`.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by the workspace's graph directory
+/// and the step, runs once, on the rebuild's own thread, when a rebuild of
+/// that workspace reaches the step, and the guard [`at`] returns removes a
+/// hook no rebuild ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod rebuild_hooks {
+    use super::Workspace;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    /// Where in the rebuild a hook runs.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum Step {
+        /// After the rebuilt graph is installed, before the search build.
+        AfterGraph,
+        /// After the clear of the rename log, made or kept, before the
+        /// rebuild completes, `write_serial` still held.
+        AfterClear,
+    }
+
+    type Key = (PathBuf, Step);
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no rebuild ran it.
+    pub struct HookGuard(Key);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once when a full rebuild of `workspace` reaches `step`.
+    pub fn at(
+        workspace: &Workspace,
+        step: Step,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> HookGuard {
+        let key = (workspace.paths.graph_dir.clone(), step);
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        HookGuard(key)
+    }
+
+    pub(super) fn run(workspace: &Workspace, step: Step) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(workspace.paths.graph_dir.clone(), step));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 struct OpenRecoveryPause {
     reached: std::sync::mpsc::SyncSender<()>,
@@ -1707,10 +1777,17 @@ pub struct Workspace {
     /// Used by `rename_with_link_rewrite` to translate graph src
     /// columns (frozen at last reindex) to the source's current
     /// location, so a file moved in a prior rename still gets its
-    /// outgoing links rewritten in subsequent renames. Cleared by
-    /// `reindex` (which rebuilds the graph against the live tree,
-    /// making every translation a no-op).
+    /// outgoing links rewritten in subsequent renames. Cleared by a
+    /// `reindex` across a stable pass, one no change of the log crossed
+    /// (see `rename_log_revision`), which rebuilds the graph against the
+    /// live tree, making every translation recorded before it a no-op.
     rename_log: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The rename log's revision: even at rest, odd while a publication
+    /// into the log is reserved, and moved by two by every change of the
+    /// log but a record (`record_renames`), so its parity stays. It is read
+    /// with the map under the log's mutex, where every change of the map
+    /// is made. A reopened workspace starts it at 0 whatever log it loads.
+    rename_log_revision: Arc<std::sync::atomic::AtomicU64>,
     /// Pending per-file write journal. See `PENDING_WRITES_FILE`.
     /// Mutated under `write_serial` so the on-disk JSON always
     /// agrees with the in-memory map: every add-or-remove + persist
@@ -2072,6 +2149,7 @@ impl Workspace {
             graph: graph_cell,
             editor_sessions: std::sync::OnceLock::new(),
             rename_log: std::sync::Mutex::new(rename_log),
+            rename_log_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_writes: std::sync::Mutex::new(pending_writes),
             write_serial: Arc::new(std::sync::Mutex::new(())),
             dashboard_serial: std::sync::Mutex::new(()),
@@ -5137,6 +5215,9 @@ impl Workspace {
                      cross-process chain will rely on reindex to recover",
                 );
             }
+            // A change of the log outside a record moves its revision by
+            // two, under the mutex that holds the map.
+            self.rename_log_revision.fetch_add(2, Ordering::AcqRel);
         }
 
         let mut renamed: Vec<(String, String)> = mapping.into_iter().collect();
@@ -5152,7 +5233,8 @@ impl Workspace {
     /// renames that don't go through the directory-snapshot path (e.g.
     /// a file `from` that doesn't exist on disk; rename still fired
     /// and chan-workspace can't know what was on the other side without
-    /// re-reading the disk).
+    /// re-reading the disk). It moves the log's revision by two, under
+    /// the log's mutex, after the map changed and was persisted.
     fn rename_log_append(&self, old: &str, new: &str) {
         let mut log = self.rename_log.lock().unwrap();
         redirect(&mut log, old, new);
@@ -5169,6 +5251,7 @@ impl Workspace {
                 "failed to persist rename_log; cross-process chain will rely on reindex to recover",
             );
         }
+        self.rename_log_revision.fetch_add(2, Ordering::AcqRel);
     }
 
     /// Pre-rename snapshot of every concrete file under `from`, paired
@@ -5321,6 +5404,9 @@ impl Workspace {
     ) -> Result<BuildSummary> {
         let recovery = self.recovery_execution(RecoveryAction::FullRebuild);
         let _serial = self.write_serial.lock().unwrap();
+        // The rename log's revision before the graph walk, which the clear
+        // below compares against.
+        let log_revision = self.rename_log_revision.load(Ordering::Acquire);
         let policy = self.scope_policy();
 
         // Graph rebuild walks the tree once for headings + edges.
@@ -5346,6 +5432,8 @@ impl Workspace {
             }
             return Err(error);
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        rebuild_hooks::run(self, rebuild_hooks::Step::AfterGraph);
         let index = self.index()?;
         // Push the EFFECTIVE filter (global baseline unioned with this
         // workspace's `excluded_dirs` additions) to the index facade so the
@@ -5396,28 +5484,56 @@ impl Workspace {
         self.clear_rebuild_marker();
         // Sidecar drafts are excluded from BM25 and the content graph
         // until promotion. The main walk covers only the user root.
-        // Drop the cumulative rename log: the freshly-rebuilt graph
-        // already reflects every current path, so any prior in-process
-        // translation is now a no-op (and would be wrong if the user
-        // re-creates a file at a path we'd previously redirected).
-        // Clear the in-memory map and remove the persisted sidecar in
-        // the same critical section so a concurrent reader can't see
-        // an empty map while the file still claims entries (or vice
-        // versa).
+        // Drop the cumulative rename log only across a stable pass. The
+        // rebuilt graph reflects every current path, so a translation the
+        // log recorded before the walk began is a no-op (and would be
+        // wrong if the user re-creates a file at a path we'd previously
+        // redirected). A change of the log since the sample, or a
+        // publication reserved at it (an odd sample), may be a rename the
+        // rebuilt graph holds under its old name, whose redirect a later
+        // plan still needs, so then the log and its sidecar are kept. The
+        // compare-and-swap moves the revision by two from the sample only
+        // where the sample is even and nothing moved it since, and is made
+        // under the log's mutex, where every change of the map is made, so
+        // no change comes between it and the clear. The in-memory map and
+        // the persisted sidecar go in the same critical section so a
+        // concurrent reader can't see an empty map while the file still
+        // claims entries (or vice versa).
         {
             let mut log = self.rename_log.lock().unwrap();
-            log.clear();
-            let path = self.paths.graph_dir.join(RENAME_LOG_FILE);
-            if let Err(e) = std::fs::remove_file(&path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(
-                        path = %path.display(),
-                        ?e,
-                        "failed to remove persisted rename_log after reindex",
-                    );
+            let moved = if log_revision.is_multiple_of(2) {
+                self.rename_log_revision.compare_exchange(
+                    log_revision,
+                    log_revision + 2,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+            } else {
+                Err(self.rename_log_revision.load(Ordering::Acquire))
+            };
+            match moved {
+                Ok(_) => {
+                    log.clear();
+                    let path = self.paths.graph_dir.join(RENAME_LOG_FILE);
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            tracing::warn!(
+                                path = %path.display(),
+                                ?e,
+                                "failed to remove persisted rename_log after reindex",
+                            );
+                        }
+                    }
                 }
+                Err(found) => tracing::debug!(
+                    sample = log_revision,
+                    found,
+                    "reindex: rename log changed during the pass; kept with its sidecar",
+                ),
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        rebuild_hooks::run(self, rebuild_hooks::Step::AfterClear);
         recovery.complete()?;
         Ok(summary)
     }
@@ -9119,6 +9235,135 @@ mod tests {
             !log_path.exists(),
             "rename_log.json should be removed after reindex",
         );
+    }
+
+    /// The rename log's revision reads 0 on a fresh workspace and stays
+    /// there through a planned rename's record, and each of the one-call
+    /// rename's two changes of the log moves it by two: its mapped arm, for
+    /// a file, and its append, for an empty folder, whose mapping is empty.
+    #[test]
+    fn rename_log_changes_outside_a_record_move_its_revision_by_two() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["empty"],
+            &[("planned.md", b"# planned\n"), ("file.md", b"# file\n")],
+        );
+        let revision = || workspace.rename_log_revision.load(Ordering::Acquire);
+
+        let fresh = revision();
+        record_rename(&workspace, "planned.md", "recorded.md");
+        let after_record = revision();
+        let mapped = workspace
+            .rename_with_link_rewrite("file.md", "moved.md")
+            .unwrap();
+        let after_mapped = revision();
+        let appended = workspace
+            .rename_with_link_rewrite("empty", "emptied")
+            .unwrap();
+        let after_append = revision();
+        let (memory, disk) = rename_log_maps(&workspace);
+
+        assert_eq!(fresh, 0);
+        assert_eq!(after_record, 0, "a record moved the revision");
+        assert_eq!(
+            mapped.renamed,
+            [("file.md".to_string(), "moved.md".to_string())]
+        );
+        assert_eq!(
+            after_mapped, 2,
+            "the one-call rename's mapped arm did not move the revision by two"
+        );
+        assert_eq!(
+            appended.renamed,
+            [("empty".to_string(), "emptied".to_string())]
+        );
+        assert_eq!(
+            after_append, 4,
+            "the one-call rename's append did not move the revision by two"
+        );
+        let log = HashMap::from([
+            ("planned.md".to_string(), "recorded.md".to_string()),
+            ("file.md".to_string(), "moved.md".to_string()),
+            ("empty".to_string(), "emptied".to_string()),
+        ]);
+        assert_eq!((memory, disk), (log.clone(), Some(log)));
+    }
+
+    /// A full rebuild empties the rename log and removes its sidecar only
+    /// where the log's revision, sampled before its graph walk, was even and
+    /// nothing moved it since. A revision odd across the whole pass (a
+    /// publication reserved) keeps both and is left as it was; a change of
+    /// the log once the graph is installed keeps both, its pair beside the
+    /// earlier one, and the revision moved by that change alone; a stable
+    /// pass clears both and moves the revision by two, and has done so when
+    /// it passes its clear, still holding `write_serial`.
+    #[test]
+    fn a_rebuild_clears_the_rename_log_only_across_a_stable_pass() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# a\n")]);
+        record_rename(&workspace, "a.md", "b.md");
+        let revision = || workspace.rename_log_revision.load(Ordering::Acquire);
+        let one = HashMap::from([("a.md".to_string(), "b.md".to_string())]);
+        let recorded = rename_log_maps(&workspace);
+        let start = revision();
+        assert_eq!(recorded, (one.clone(), Some(one.clone())));
+        assert_eq!(start, 0);
+
+        // A publication reserved across the whole pass.
+        workspace.rename_log_revision.fetch_add(1, Ordering::AcqRel);
+        workspace.reindex(None).unwrap();
+        let reserved = rename_log_maps(&workspace);
+        let reserved_revision = revision();
+        workspace.rename_log_revision.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            reserved,
+            (one.clone(), Some(one.clone())),
+            "a rebuild cleared the rename log across a reserved publication"
+        );
+        assert_eq!(reserved_revision, start + 1);
+
+        // A change of the log once the rebuilt graph is installed.
+        let settled = revision();
+        let changer = Arc::clone(&workspace);
+        let hook = rebuild_hooks::at(&workspace, rebuild_hooks::Step::AfterGraph, move || {
+            changer.rename_log_append("c.md", "d.md");
+        });
+        workspace.reindex(None).unwrap();
+        drop(hook);
+        let changed = rename_log_maps(&workspace);
+        let changed_revision = revision();
+        let two = HashMap::from([
+            ("a.md".to_string(), "b.md".to_string()),
+            ("c.md".to_string(), "d.md".to_string()),
+        ]);
+        assert_eq!(
+            changed,
+            (two.clone(), Some(two)),
+            "a rebuild cleared the rename log across a change made during its pass"
+        );
+        assert_eq!(changed_revision, settled + 2);
+
+        // A stable pass, seen from its step after the clear.
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let serial = Arc::clone(&workspace.write_serial);
+        let sidecar = workspace.paths.graph_dir.join(RENAME_LOG_FILE);
+        let hook = rebuild_hooks::at(&workspace, rebuild_hooks::Step::AfterClear, move || {
+            let serial_held = serial.try_lock().is_err();
+            seen_tx.send((serial_held, sidecar.exists())).unwrap();
+        });
+        workspace.reindex(None).unwrap();
+        drop(hook);
+        let seen = seen_rx.try_recv();
+        let cleared = rename_log_maps(&workspace);
+        let cleared_revision = revision();
+        assert_eq!(
+            seen,
+            Ok((true, false)),
+            "after its clear the rebuild held write_serial (true) and no sidecar was left (false)"
+        );
+        assert_eq!(cleared, (HashMap::new(), None));
+        assert_eq!(cleared_revision, changed_revision + 2);
     }
 
     #[test]
