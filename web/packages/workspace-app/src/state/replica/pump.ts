@@ -1259,7 +1259,7 @@ class Pump implements ReplicaPump {
     return true;
   }
 
-  /// A move on an attempt outside a follow. Only two are words to follow: a `done:false` on a live attachment, for the path it dialed and the epoch the replica names now, and a `done:true` as the first answer to an attach, for the path it dialed and the epoch its query named (a redirect, which is confirmed). Any other `moved`, malformed, for another path or epoch or in another phase, is no move the page can follow: it stops the load as a move does, the text kept. So does a valid one for a replica that names no epoch, which has no history to follow.
+  /// A move on an attempt outside a follow. Only two are words to follow: a `done:false` on a live attachment, for the path it dialed and the epoch the replica names now, and a `done:true` as the first answer to an attach, for the path it dialed and the epoch its query named (a redirect, which is confirmed). A replica that names no epoch has no history to follow: a frame well formed for its attempt's path and phase stops it as a move does, the text kept. Any other `moved`, malformed, for another path or epoch or in another phase, is invalid evidence of a move: the stop that keeps the text as unverified, which no later answer, a late 200 included, retargets.
   #moved(conn: Conn, f: Record<string, unknown>): boolean {
     const moved = readMovedFrame(f);
     const epoch = epochOf(this.#host.replica());
@@ -1273,7 +1273,11 @@ class Pump implements ReplicaPump {
         return false;
       }
     }
-    this.#stopAs("moved");
+    if (epoch === null && moved !== null && moved.from === conn.path && ((conn.phase === "live" && !moved.done) || (conn.phase === "answer" && moved.done))) {
+      this.#stopAs("moved");
+      return true;
+    }
+    this.#stopUnverified();
     return true;
   }
 

@@ -1,4 +1,4 @@
-// A pumped document whose file moves on the server: the pump follows it to its new path instead of stopping. A `moved` with `done:false` on a live attachment starts the follow at the old path; that lookup, attach-only, is answered by a redirect (`moved` with `done:true`), and the probe of the destination, attach-only too, resumes the same history there, which commits: the host moves the load in one step and the edits typed meanwhile go out at the new path, each once. An ordinary reconnect that meets a redirect follows the same way. Busy answers and lost ones redial the phase in backoff, never asking the file route. Nothing is pushed or flushed until the follow ends, on either transport. A `moved` that is no word to follow (malformed, for another path or epoch, in the wrong phase, on an attempt already replaced) proves nothing: outside a follow it stops the load as a move does, and in a follow it takes the stop that keeps the text as unverified, as does the server's own `move-unverified`.
+// A pumped document whose file moves on the server: the pump follows it to its new path instead of stopping. A `moved` with `done:false` on a live attachment starts the follow at the old path; that lookup, attach-only, is answered by a redirect (`moved` with `done:true`), and the probe of the destination, attach-only too, resumes the same history there, which commits: the host moves the load in one step and the edits typed meanwhile go out at the new path, each once. An ordinary reconnect that meets a redirect follows the same way. Busy answers and lost ones redial the phase in backoff, never asking the file route. Nothing is pushed or flushed until the follow ends, on either transport. A `moved` that is no word to follow (malformed, for another path or epoch, in the wrong phase, on an attempt already replaced) proves nothing: in a follow and outside one it takes the stop that keeps the text as unverified, as does the server's own `move-unverified`. Only a well-formed frame for its attempt's path and phase on a replica that names no epoch, which has no history to follow, stops the load as a plain move does.
 
 import { describe, expect, it } from "vitest";
 import { ATTACH_RETRY_MAX_MS, ATTACH_RETRY_MIN_MS, createPump, type PumpSocket } from "./pump";
@@ -402,6 +402,62 @@ describe("controls: a move outside a follow that is no word to follow", () => {
     t.clock.advance(60_000);
 
     expect({ stop: t.pump.reading().stop, dials: t.net.dials.length, text: text(t) }).toEqual({ stop: "moved", dials: 1, text: "ab" });
+  });
+});
+
+describe("a move outside a follow that is no word to follow, read as unverified", () => {
+  // Outside a follow a `moved` the page cannot follow (for another epoch or path, in a phase that is not its own, with any field invalid) is still a word that the document may have moved: it takes the stop that keeps the text as unverified, which no later answer retargets. Only a well-formed frame for its attempt's path and phase stops a replica that names no epoch as a plain move (above).
+  const stopped = (t: Rig) => ({ stop: t.pump.reading().stop, unverified: t.pump.reading().unverified, dials: t.net.dials.length, text: text(t) });
+
+  it.each([
+    ["a done:true", moved(A, B, true)],
+    ["a done:false for another epoch", moved(A, B, false, { epoch: L2 })],
+    ["a done:false from another path", moved("docs/z.md", B, false)],
+    ["a done:false with no intent", moved(A, B, false, { intent_id: undefined })],
+  ])("%s on a live socket takes the unverified stop", (_what, frame) => {
+    const t = at();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(frame);
+    t.clock.advance(60_000);
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: true, dials: 1, text: "ab" });
+  });
+
+  it.each([
+    ["a done:false", moved(A, B, false)],
+    ["a done:true for another epoch", moved(A, B, true, { epoch: L2 })],
+    ["a done:true from another path", moved("docs/z.md", B, true)],
+    ["a done:true to a path that is not canonical", moved(A, "docs/../b.md", true)],
+    ["a moved with no fields", { type: "moved" }],
+  ])("%s answering an ordinary reconnect takes the unverified stop", (_what, frame) => {
+    const t = at();
+    const s = live(t);
+    type(t, "b");
+    s.drop();
+    waitForDial(t);
+    t.net.socket.deliver(hello(), frame);
+    t.clock.advance(60_000);
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: true, dials: 2, text: "ab" });
+  });
+
+  it.each([
+    ["a done:false as the first answer", moved(A, B, false)],
+    ["a done:true from another path", moved("docs/z.md", B, true)],
+    ["a done:true with no intent", moved(A, B, true, { intent_id: undefined })],
+  ])("%s takes the unverified stop on a replica that names no epoch", (_what, frame) => {
+    const r = loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content: "a",
+      authorityEpoch: null, authorityVersion: null, mtimeNs: "100", maxEditableBytes: 2097152,
+    }, "c1");
+    const t = at(r);
+    t.pump.start();
+    type(t, "b");
+    t.net.socket.deliver(hello(), frame);
+    t.clock.advance(60_000);
+
+    expect(stopped(t)).toEqual({ stop: "moved", unverified: true, dials: 1, text: "ab" });
   });
 });
 

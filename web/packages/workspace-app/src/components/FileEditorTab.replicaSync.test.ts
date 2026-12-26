@@ -120,7 +120,11 @@ const RECORD = "The server could not record your edits: quota. Retrying.";
 const FLUSH = "The server could not write the file: EIO.";
 const CONFLICT = "The file on disk changed outside the live document. Writing it is paused.";
 const SIZE = "This text is larger than the server keeps live. Shorten it, or save a copy.";
-const MOVED = `This file moved on the server. ${STILL}`;
+const UNVERIFIED = "The move could not be verified. Your edits are still in this tab. Save a copy or download them before reopening.";
+/// A read that names no version of the file: the pump's replica names no epoch.
+const NO_EPOCH: Partial<FileResponse> = { authority_version: undefined, authority_epoch: undefined };
+/// A redirect of the pumped file as the server's first answer, well formed for the path the pump dialed.
+const REDIRECT = { type: "moved", from: PATH, to: "notes/b.md", epoch: L1, intent_id: "1a".repeat(16), done: true };
 const MISSING = `This file is no longer on the server. ${STILL}`;
 const UNCHECKED = `Checking whether this file is still on the server. ${STILL}`;
 const REFUSED = `The server refused this tab's edits (HTTP 422). ${STILL}`;
@@ -376,23 +380,32 @@ async function answerQuestions(yes: boolean): Promise<string[]> {
 describe("the banner of a pumped tab, by its reading", () => {
   test.each([
     ["older-server", "This server cannot keep live edits for this file.", () => deliver(hello(["durable-ack"]))],
-    ["moved", "This file moved on the server.", async () => {
-      goLive();
-      await deliver({ type: "moved" });
-    }],
+    // A replica that names no epoch has no history to follow: a redirect as its first answer stops it as a move does.
+    ["moved", "This file moved on the server.", () => deliver(hello(), REDIRECT), NO_EPOCH],
     ["version-overflow", "The server cannot record more edits for this file.", async () => {
       goLive();
       await deliver(errorFrame("version-overflow"));
     }],
     ["crlf", "This file has Windows line endings, which live editing does not keep.", () =>
       deliver(hello(), snapshot("a\r\nb\r\n", 3, "first", "unknown"))],
-  ] as const)("a stop (%s) says why, keeps the text and offers Reload, Save a copy and Download", async (reason, words, stop) => {
-    const target = await pumpedTab({ live: false });
+  ] as const)("a stop (%s) says why, keeps the text and offers Reload, Save a copy and Download", async (reason, words, stop, extra?: Partial<FileResponse>) => {
+    const target = await pumpedTab({ live: false, extra });
     await stop();
 
     expect({ stop: replicaReading(TAB)?.stop, banners: banners(target), line: saveLine(target) }).toEqual({
       stop: reason,
       banners: [{ text: `${words} ${STILL}`, role: "alert", buttons: ["Reload", "Save a copy", "Download"] }],
+      line: null,
+    });
+  });
+
+  test("a move it cannot follow stops it as unverified: the banner says the move could not be verified, keeps the text and offers Reload, Save a copy and Download", async () => {
+    const target = await pumpedTab();
+    await deliver({ type: "moved" });
+
+    expect({ stop: replicaReading(TAB)?.stop, banners: banners(target), line: saveLine(target) }).toEqual({
+      stop: "moved",
+      banners: [{ text: UNVERIFIED, role: "alert", buttons: ["Reload", "Save a copy", "Download"] }],
       line: null,
     });
   });
@@ -552,7 +565,7 @@ describe("one banner at a time, by rank", () => {
     await deliver({ type: "moved" });
     seen.push(shown(target));
 
-    expect(seen).toEqual([[CONFLICT], [FLUSH], [RECORD], [MOVED]]);
+    expect(seen).toEqual([[CONFLICT], [FLUSH], [RECORD], [UNVERIFIED]]);
   });
 
   test("each latch that clears shows the one ranked under it", async () => {

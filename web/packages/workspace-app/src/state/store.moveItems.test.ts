@@ -750,4 +750,26 @@ describe("a pumped tab stopped because a move could not be verified", () => {
       gets: 0,
     });
   });
+
+  // A `moved` the pump cannot follow is a word that the document may have moved that nothing proves: the stop it takes is unverified too.
+  test.each([
+    ["a done:true on its live socket", moved(A, B, true)],
+    ["a done:false for another epoch", { ...moved(A, B, false), epoch: "2".repeat(32) }],
+    ["a done:false with no intent", { ...moved(A, B, false), intent_id: undefined }],
+  ] as const)("stays where it stopped, its text kept, when the late 200 names the item with no intent recorded after %s", async (_what, frame) => {
+    const s = await live("p", A);
+    const move = await sendMove(A, B);
+    s.deliver(frame);
+    await settle();
+    const stopped = pumpOf("p");
+    const n = docSockets.length;
+    await move.answer(moveAnswer(A, B, [item(A, B, null)]));
+
+    expect({ stopped, p: pumpOf("p"), dials: dialsSince(n), gets: gets.length }).toEqual({
+      stopped: { path: A, stop: "moved", unverified: true, missing: false, checking: false, following: null, text: "hello\n" },
+      p: { path: A, stop: "moved", unverified: true, missing: false, checking: false, following: null, text: "hello\n" },
+      dials: [],
+      gets: 0,
+    });
+  });
 });

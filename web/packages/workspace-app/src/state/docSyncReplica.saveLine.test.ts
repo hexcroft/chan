@@ -19,9 +19,10 @@ vi.mock("./recoveryCopies.svelte", async (importOriginal) => {
 
 import { replicaSaveOutcome } from "./docSyncReplica.svelte";
 import { errorFrame, flushFrame, hello, resume } from "../__tests__/replicaPump";
-import { blank, docSockets, goLive, installDocSockets, L1, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { blank, docSockets, goLive, installDocSockets, L1, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
+import type { FileResponse } from "../api/types";
 import { setSocketFactory } from "../api/transport";
 import { riskReasons } from "./closeState.svelte";
 import { replicaReading, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
@@ -116,7 +117,11 @@ describe("a pumped tab whose pump stops", () => {
       vi.spyOn(api, "docSync").mockResolvedValue({ status: 404, body: { error: "not found" } });
       await saveTab(readTab(TAB)!);
     }],
+    // A replica that names no epoch has no history to follow: a redirect as its first answer stops it as a move does.
     ["a moved frame", "moved", "live editing stopped: the file moved", async () => {
+      lastDocSocket().deliver(hello(), { type: "moved", from: PATH, to: "notes/b.md", epoch: L1, intent_id: "1a".repeat(16), done: true });
+    }, { authority_version: undefined, authority_epoch: undefined }],
+    ["a moved frame that is no word to follow", "moved", "live editing stopped: the move could not be verified", async () => {
       goLive().deliver({ type: "moved" });
     }],
     ["a version overflow", "version-overflow", "live editing stopped: the server cannot record more edits for this file", async () => {
@@ -124,9 +129,9 @@ describe("a pumped tab whose pump stops", () => {
     }],
   ] as const;
 
-  test.each(stops)("on %s keeps its text and copy, reads unsaved for the close, sends nothing more, and holds Save with the stop's words", async (_name, why, words, stop) => {
+  test.each(stops)("on %s keeps its text and copy, reads unsaved for the close, sends nothing more, and holds Save with the stop's words", async (_name, why, words, stop, extra?: Partial<FileResponse>) => {
     resetLayout([blank(TAB)]);
-    await load(TAB, "hello\n");
+    await load(TAB, "hello\n", extra);
     stores.calls.length = 0;
     await stop();
     await turns();
