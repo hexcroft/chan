@@ -305,7 +305,8 @@ pub use extensions::{
     api_extensions, extension_response_policy, proxy_extension, proxy_extension_root,
 };
 pub(crate) use files::{
-    admit_create, editors_closing, editors_frozen_response, session_path, upload_leaf_filename,
+    admit_create, editors_closing, editors_frozen_response, held_preconditions, session_path,
+    upload_leaf_filename, write_session_under, SessionWrite, WriteLease, SESSION_WRITE_DISPATCHES,
 };
 pub use files::{
     api_create_file, api_delete_file, api_fs_transfer, api_list_files, api_move, api_read_file,

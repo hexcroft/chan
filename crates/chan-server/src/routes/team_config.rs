@@ -1025,8 +1025,9 @@ impl FileWrites<'_> {
             ended => {
                 let may_have_applied = matches!(
                     ended,
-                    HeldReplace::Session(SessionWrite::Unflushed { .. } | SessionWrite::Unrecorded)
-                        | HeldReplace::Failed(_)
+                    HeldReplace::Session(
+                        SessionWrite::Unflushed { .. } | SessionWrite::Unrecorded { .. }
+                    ) | HeldReplace::Failed(_)
                 );
                 return match ended.refusal() {
                     None => Ok(()),

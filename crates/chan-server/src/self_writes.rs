@@ -93,6 +93,24 @@ pub(crate) struct WritePreconditions {
     /// looked for when the write names no file token
     /// ([`WritePreconditions::names_a_file_token`]).
     pub at_path: PathLook,
+    /// What a server author's write claims of the text it replaces, judged
+    /// by the session before anything else of the write. Set only by a
+    /// server author, whose write then names no token, version or object of
+    /// its own; never by a route that reads its conditions from a request.
+    pub claims: Option<AuthorClaims>,
+}
+
+/// What a server author's write claims of the text it replaces
+/// ([`WritePreconditions::claims`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AuthorClaims {
+    /// A hosted MCP write: the base its page named, the file time it was
+    /// given, each where supplied, and whether it creates only.
+    Hosted {
+        base: Option<chan_llm::HostedBase>,
+        mtime_ns: Option<i64>,
+        create_only: bool,
+    },
 }
 
 impl WritePreconditions {
@@ -122,17 +140,32 @@ impl WritePreconditions {
     }
 
     /// Whether the write names no condition at all: no session object, no
-    /// version, no file token of either kind, no base hash, and it does not
-    /// ask to create only. A document session with a stored history merges
-    /// such a write from its durable baseline, as it merges an edit another
-    /// program made to the file; a partial position or a base hash alone is
-    /// a condition, and too little of one.
+    /// version, no file token of either kind, no base hash, no claims, and
+    /// it does not ask to create only. A document session with a stored
+    /// history merges such a write from its durable baseline, as it merges
+    /// an edit another program made to the file; a partial position or a
+    /// base hash alone is a condition, and too little of one. The merge
+    /// judges no claim, so a write that makes any is never merged.
     pub(crate) fn names_nothing(&self) -> bool {
         self.authority_epoch.is_none()
             && self.authority_version.is_none()
             && !self.names_a_file_token()
             && self.base_sha256.is_none()
             && !self.if_absent
+            && self.claims.is_none()
+    }
+
+    /// Whether the write claims the time of the file it replaces
+    /// ([`AuthorClaims::Hosted`]'s `mtime_ns`): a session holds such a claim
+    /// only against a look at the file.
+    pub(crate) fn claims_a_file_time(&self) -> bool {
+        matches!(
+            self.claims,
+            Some(AuthorClaims::Hosted {
+                mtime_ns: Some(_),
+                ..
+            })
+        )
     }
 }
 

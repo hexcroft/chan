@@ -147,8 +147,8 @@ use crate::doc_sessions::recovery::{
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
 use crate::routes::doc::{PeerCursor, ServerFrame, WireUpdate};
 use crate::self_writes::{
-    check_write_preconditions_based, LiveAuthority, PathLook, SelfWrites, WritePreconditionError,
-    WritePreconditions,
+    check_write_preconditions_based, AuthorClaims, LiveAuthority, PathLook, SelfWrites,
+    WritePreconditionError, WritePreconditions,
 };
 use crate::state::StateAccessError;
 use crate::state::WorkspaceCellLock;
@@ -383,6 +383,25 @@ pub(crate) fn seed_cold_checkpoint(
 pub(crate) struct ReadHold {
     _pin: lineage::index::Pin,
     lease: Lease,
+}
+
+impl ReadHold {
+    /// The admission's lease on the path, whose shares the work it admits
+    /// runs under.
+    pub(crate) fn lease(&self) -> &Lease {
+        &self.lease
+    }
+}
+
+/// `lease`, where `generation`, a hosted call's, names the one it was
+/// admitted in, else let go as busy ([`Lease::in_generation`]); any lease
+/// where no generation is named. The one generation check of every hosted
+/// admission.
+fn in_generation(lease: Lease, generation: Option<u64>) -> Result<Lease, Busy> {
+    match generation {
+        Some(generation) => lease.in_generation(generation),
+        None => Ok(lease),
+    }
 }
 
 /// A classic writer needs the same session through its flush. It has no
@@ -2966,6 +2985,9 @@ impl WriteProof {
 /// a classic write's and a replacing upload's.
 pub(crate) const HTTP_CLIENT: &str = "$http";
 
+/// The author of the update a hosted MCP write through its session makes.
+pub(crate) const MCP_CLIENT: &str = "$mcp";
+
 /// The file a replacing upload judged, as one look through its judgment
 /// finds it now, by its time, size and raw SHA-256; none where the folder
 /// the body was staged in is no longer the one the path names
@@ -3045,14 +3067,26 @@ enum UploadStep {
 /// ([`DocSession::merge_whole_text`]).
 enum WholeTextMerge {
     /// Refused with this outcome under the session object `epoch`, nothing
-    /// of the write taken.
+    /// of the write taken, with what the session showed at the refusal.
     Refused {
         outcome: HttpReplaceOutcome,
         epoch: String,
+        seen: RefusedView,
     },
     /// The text to record and what it was merged from: the session's own
     /// text where the write changes nothing.
     Merged { text: String, base: MergeBase },
+}
+
+impl WholeTextMerge {
+    /// Refused with `outcome` under `st`, the state lock that judged it.
+    fn refused(st: &DocState, outcome: HttpReplaceOutcome) -> Self {
+        Self::Refused {
+            outcome,
+            epoch: st.image.id.clone(),
+            seen: DocSession::refused_view(st),
+        }
+    }
 }
 
 /// A caller's check of the text a whole-text write is merged into
@@ -3661,13 +3695,23 @@ pub enum PushError {
 /// Capture both coordinates of a document write before a push or rotation
 /// can change either of them during the forced flush.
 pub(crate) enum DocReplaceOutcome {
+    /// The session holds the write's text at `applied_version` of the
+    /// history `applied_epoch`. `applied_checkpoint` is the checkpoint of
+    /// the session's image read with them, under the state lock that
+    /// accepted the write: the file last proved on disk for the history at
+    /// that moment, which no later flush replaces here.
     Applied {
         applied_version: u64,
         applied_epoch: String,
+        applied_checkpoint: Option<chan_llm::HostedCheckpoint>,
     },
+    /// Refused with `outcome` by the session object `epoch`, nothing
+    /// applied, with what the session showed under the state lock that
+    /// refused it.
     Refused {
         outcome: HttpReplaceOutcome,
         epoch: String,
+        seen: RefusedView,
     },
 }
 
@@ -3676,6 +3720,81 @@ impl DocReplaceOutcome {
         Self::Applied {
             applied_version: st.image.version,
             applied_epoch: st.image.id.clone(),
+            applied_checkpoint: st.image.checkpoint.clone().map(hosted_checkpoint),
+        }
+    }
+}
+
+/// What a document session showed under the state lock that refused a
+/// whole-text write: its view, as a write's refusal names it, and the
+/// checkpoint of its image, which a hosted write's stale answer names with
+/// that view's version.
+pub(crate) struct RefusedView {
+    pub(crate) view: HttpWriteView,
+    pub(crate) checkpoint: Option<chan_llm::HostedCheckpoint>,
+}
+
+/// When a whole-text write through a session issues its step, and what
+/// stops it before then ([`DocSession::replace_document`]). A route's write
+/// is never cancelled and its waits end by the record deadline alone
+/// ([`Issue::unbounded`]); a hosted call's carries its request's flag and
+/// the call's issue deadline.
+#[derive(Clone, Copy)]
+pub(crate) struct Issue<'a> {
+    /// Set once the write's caller no longer waits for it: read at the issue
+    /// point, where a set flag answers [`HttpWriteError::Cancelled`] with
+    /// nothing stored, fanned or written.
+    pub(crate) cancel: &'a AtomicBool,
+    /// What every wait of the write before its issue point ends by (its io
+    /// lock, its looks at the file, its diff, the record slot and the slot's
+    /// repair), each answering [`HttpWriteError::Unrecorded`] with `issued`
+    /// false, and what the issue point reads again with the flag.
+    pub(crate) deadline: Option<Instant>,
+}
+
+impl Issue<'static> {
+    /// A route's write: a flag nobody sets, and no deadline beside the
+    /// record deadline.
+    pub(crate) fn unbounded() -> Self {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        Self {
+            cancel: &NEVER,
+            deadline: None,
+        }
+    }
+}
+
+impl Issue<'_> {
+    /// Whether the issue deadline has passed.
+    fn missed(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// `deadline`, or the issue deadline where that comes first: what a
+    /// wait before the issue point ends by.
+    fn by(&self, deadline: Instant) -> Instant {
+        self.deadline.map_or(deadline, |issue| issue.min(deadline))
+    }
+
+    /// The issue point: the flag, then the deadline, read once more
+    /// immediately before the write issues what it cannot take back.
+    fn point(&self) -> Result<(), HttpWriteError> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(HttpWriteError::Cancelled);
+        }
+        if self.missed() {
+            return Err(HttpWriteError::Unrecorded { issued: false });
+        }
+        Ok(())
+    }
+
+    /// `wait`, ended by the issue deadline where there is one: `None` past
+    /// it, `wait` dropped.
+    async fn wait<T>(&self, wait: impl std::future::Future<Output = T>) -> Option<T> {
+        match self.deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), wait).await.ok(),
+            None => Some(wait.await),
         }
     }
 }
@@ -3826,12 +3945,19 @@ pub(crate) enum HttpWriteError {
     Apply(#[from] ApplyError),
     /// The write was not recorded, so nothing of it was applied: its record
     /// slot was not taken by its deadline, the slot's repair was not done
-    /// (it failed, or did not end by the deadline), or its step did not
-    /// commit. Once its step's I/O began the store may hold it, so no
-    /// judgment's own answer is given, and the write is not judged again by
-    /// anything else that holds its path.
+    /// (it failed, or did not end by the deadline), a wait before its issue
+    /// point outlived the issue deadline ([`Issue::deadline`]), or its step
+    /// did not commit. Once its step's I/O began the store may hold it, so
+    /// no judgment's own answer is given, and the write is not judged again
+    /// by anything else that holds its path. `issued` says whether the step
+    /// was handed to its job: false, the store holds nothing of the write.
     #[error("the write was not recorded, so it was not applied")]
-    Unrecorded,
+    Unrecorded { issued: bool },
+    /// The write's caller let it go before its issue point
+    /// ([`Issue::cancel`]): nothing was stored, fanned or written, and the
+    /// record slot and the lease's share were let go.
+    #[error("the write was cancelled before it was issued, so it was not applied")]
+    Cancelled,
 }
 
 /// Why a step that carries new text was not recorded: what ended it, for
@@ -6240,7 +6366,10 @@ impl DocSession {
     /// Atomic PUT preflight view: authority, session token, and an
     /// outer conflict marker carrying the retained disk token.
     pub(crate) fn http_write_view(&self) -> HttpWriteView {
-        let st = self.lock_state();
+        Self::write_view(&self.lock_state())
+    }
+
+    fn write_view(st: &DocState) -> HttpWriteView {
         HttpWriteView {
             disk_mtime_ns: st.flushed_mtime_ns,
             authority_version: st.image.version,
@@ -6248,6 +6377,25 @@ impl DocSession {
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
             conflict_disk_side: st.session_state.conflict_disk_side(),
             write_budget: st.write_limit(),
+        }
+    }
+
+    /// What a whole-text write's refusal under `st`, the state lock that
+    /// refuses it, shows of the session ([`RefusedView`]).
+    fn refused_view(st: &DocState) -> RefusedView {
+        RefusedView {
+            view: Self::write_view(st),
+            checkpoint: st.image.checkpoint.clone().map(hosted_checkpoint),
+        }
+    }
+
+    /// A whole-text write refused with `outcome` under `st`, the state lock
+    /// that judged it.
+    fn refused(st: &DocState, outcome: HttpReplaceOutcome) -> DocReplaceOutcome {
+        DocReplaceOutcome::Refused {
+            outcome,
+            epoch: st.image.id.clone(),
+            seen: Self::refused_view(st),
         }
     }
 
@@ -6318,6 +6466,7 @@ impl DocSession {
                 length,
                 test_cover(&self.path).await,
                 None,
+                Issue::unbounded(),
             )
             .await?;
         Ok(match result {
@@ -6454,6 +6603,32 @@ impl DocSession {
     /// and a write applied here would give the session text the file lacks
     /// while that other write publishes the path, or answer 200 over no file.
     ///
+    /// A write that makes claims ([`WritePreconditions::claims`]) is held to
+    /// them at 1, 3 and 5 before its text is compared with the session's, so
+    /// an equal text is never taken over a claim that does not hold
+    /// ([`Self::claims_hold`]). Claims that hold stand for the position: the
+    /// stored history's rule and the matrix are not asked, a fresh session's
+    /// included. Only a route's look that found a file the session never met
+    /// comes first. A claimed file time is held against a look at the file,
+    /// as a write that names only a file token is over a stored history,
+    /// whatever the session holds: one look before 1 and another under the
+    /// slot.
+    ///
+    /// `issue` bounds what happens before the step is issued: each wait
+    /// before then (the io lock of a merge, a look at the file, the diff, the
+    /// record slot, the slot's repair) ends by its deadline as well as the
+    /// record deadline, and one that does not is
+    /// [`HttpWriteError::Unrecorded`] with nothing issued. Its flag and its
+    /// deadline are read again at the issue point, immediately before an
+    /// equal text is taken at 3 (whose forced flush writes a head left dirty)
+    /// and immediately before the step's job, 4: a set flag is
+    /// [`HttpWriteError::Cancelled`], nothing stored, fanned or written, the
+    /// slot let go. Past that point the write settles whatever the flag says.
+    ///
+    /// A refusal carries what the session showed under the state lock that
+    /// refused it ([`RefusedView`]), and an applied write the checkpoint of
+    /// the image under the lock that accepted it ([`DocReplaceOutcome`]).
+    ///
     /// `cover` is a share of the caller's lease on the session's path, which
     /// a merge takes the io lock under and holds as long as that lock; a write
     /// that takes no io lock lets it go at once, so the path is held no longer
@@ -6470,6 +6645,7 @@ impl DocSession {
         length: Duration,
         cover: Lease,
         accept: Option<&MergedCheck>,
+        issue: Issue<'_>,
     ) -> Result<DocReplaceOutcome, HttpWriteError> {
         // The body enters the authority as every other text does, its line
         // ends LF ([`normalize_lf`]): a CR would reach every page, and an
@@ -6482,31 +6658,41 @@ impl DocSession {
             new_text
         };
         // Whether, over a session that is `persisted`, the write is held
-        // against the file as a look at it finds it.
+        // against the file as a look at it finds it: a claimed file time is
+        // over any session.
         let looks_at_the_file = |persisted: bool| {
-            persisted
-                && preconditions.names_a_file_token()
-                && preconditions.authority_epoch.is_none()
-                && preconditions.authority_version.is_none()
+            preconditions.claims_a_file_time()
+                || (persisted
+                    && preconditions.names_a_file_token()
+                    && preconditions.authority_epoch.is_none()
+                    && preconditions.authority_version.is_none())
         };
+        let unissued = |why: &str| self.unissued(NotRecorded::new(why, None));
         let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
         let merged;
         let (new_text, proof, _io) = if persisted && preconditions.names_nothing() {
-            let io = self.lock_io(cover).await;
+            let Some(io) = issue.wait(self.lock_io(cover)).await else {
+                return Err(unissued("the io lock was not free by the issue deadline"));
+            };
             let (answer, io) = self
                 .merge_whole_text(workspace, self_writes, new_text, editors, io)
                 .await;
             match answer? {
-                WholeTextMerge::Refused { outcome, epoch } => {
-                    return Ok(DocReplaceOutcome::Refused { outcome, epoch });
+                WholeTextMerge::Refused {
+                    outcome,
+                    epoch,
+                    seen,
+                } => {
+                    return Ok(DocReplaceOutcome::Refused {
+                        outcome,
+                        epoch,
+                        seen,
+                    });
                 }
                 WholeTextMerge::Merged { text, base } => {
                     if accept.is_some_and(|accept| !accept(&text)) {
                         let st = self.lock_state();
-                        return Ok(DocReplaceOutcome::Refused {
-                            outcome: stale_outcome(&st),
-                            epoch: st.image.id.clone(),
-                        });
+                        return Ok(Self::refused(&st, stale_outcome(&st)));
                     }
                     merged = text;
                     (merged.as_str(), Some(WriteProof::Merged(base)), Some(io))
@@ -6514,7 +6700,9 @@ impl DocSession {
             }
         } else if looks_at_the_file(persisted) {
             drop(cover);
-            let file = self.look_at_file(workspace).await;
+            let Some(file) = issue.wait(self.look_at_file(workspace)).await else {
+                return Err(unissued("the file was not looked at by the issue deadline"));
+            };
             (new_text, Some(WriteProof::Looked(file)), None)
         } else {
             drop(cover);
@@ -6530,26 +6718,28 @@ impl DocSession {
                 persisted,
                 proof.as_ref(),
             )? {
-                return Ok(DocReplaceOutcome::Refused {
-                    outcome,
-                    epoch: st.image.id.clone(),
-                });
+                return Ok(Self::refused(&st, outcome));
             }
             (st.generation, st.image.version, st.text.clone())
         };
         let prepared = if new_text == authority {
             None
         } else {
-            self.diff_off_lock(version, authority, new_text.to_owned(), client_id)
-                .await
+            let diff = self.diff_off_lock(version, authority, new_text.to_owned(), client_id);
+            let Some(prepared) = issue.wait(diff).await else {
+                return Err(unissued("the diff did not end by the issue deadline"));
+            };
+            prepared
         };
         // The deadline counts from here: the diff holds neither the state lock
         // nor the record slot, and its time grows with the text, so the
-        // deadline bounds what waits for the slot or holds it.
+        // deadline bounds what waits for the slot or holds it. Before the
+        // step is issued the issue deadline bounds them too.
         let deadline = Instant::now() + length;
+        let before_issue = issue.by(deadline);
 
-        let Some(held) = self.slot_by(deadline).await else {
-            return Err(self.unrecorded(NotRecorded::new(
+        let Some(held) = self.slot_by(before_issue).await else {
+            return Err(self.unissued(NotRecorded::new(
                 "the record slot was not free by the deadline",
                 None,
             )));
@@ -6557,44 +6747,40 @@ impl DocSession {
         // A freeze or a close that began while the write waited for the slot
         // refuses it before the repair writes anything.
         if editors.held() {
-            return Ok(DocReplaceOutcome::Refused {
-                outcome: HttpReplaceOutcome::Frozen,
-                epoch: self.lock_state().image.id.clone(),
-            });
+            let st = self.lock_state();
+            return Ok(Self::refused(&st, HttpReplaceOutcome::Frozen));
         }
         if self.closed.load(Ordering::SeqCst) {
-            return Ok(DocReplaceOutcome::Refused {
-                outcome: HttpReplaceOutcome::Closed,
-                epoch: self.lock_state().image.id.clone(),
-            });
+            let st = self.lock_state();
+            return Ok(Self::refused(&st, HttpReplaceOutcome::Closed));
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= before_issue {
             let fault = held.slot.fault.clone();
             let missed = NotRecorded::new("the deadline passed before the write's step", fault);
-            return Err(self.unrecorded(missed));
+            return Err(self.unissued(missed));
         }
         let held = self
-            .repaired_by(held, workspace, deadline)
+            .repaired_by(held, workspace, before_issue)
             .await
-            .map_err(|missed| self.unrecorded(missed))?;
+            .map_err(|missed| self.unissued(missed))?;
 
         // Freeze this decision before issuing the step. Its own publication
         // can be the first one to put the path in the index.
         let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
-        // The file a write that names only a file token is held against is
-        // looked at again, with the slot held: the look before the first
-        // judgment is as old as the diff, and another program can rewrite
-        // the file meanwhile and put its time back.
+        // The file a write that names only a file token, or claims a file
+        // time, is held against is looked at again, with the slot held: the
+        // look before the first judgment is as old as the diff, and another
+        // program can rewrite the file meanwhile and put its time back.
         let proof = match proof {
             Some(WriteProof::Merged(base)) => Some(WriteProof::Merged(base)),
             _ if looks_at_the_file(persisted) => {
-                let file = self.look_at_file(workspace).await;
-                if Instant::now() >= deadline {
+                let file = issue.wait(self.look_at_file(workspace)).await;
+                let Some(file) = file.filter(|_| Instant::now() < before_issue) else {
                     let fault = held.slot.fault.clone();
                     let missed =
                         NotRecorded::new("the deadline passed before the write's step", fault);
-                    return Err(self.unrecorded(missed));
-                }
+                    return Err(self.unissued(missed));
+                };
                 Some(WriteProof::Looked(file))
             }
             _ => None,
@@ -6609,10 +6795,7 @@ impl DocSession {
                 persisted,
                 proof.as_ref(),
             )? {
-                return Ok(DocReplaceOutcome::Refused {
-                    outcome,
-                    epoch: st.image.id.clone(),
-                });
+                return Ok(Self::refused(&st, outcome));
             }
             let changed = new_text != st.text;
             // A changed write at this exact position carries the standing
@@ -6634,12 +6817,12 @@ impl DocSession {
                     .as_ref()
                     .is_some_and(|proof| !proof.admitted_by(&held.slot));
             if (changed && moved) || (unresolved && !carries_intent) {
-                return Ok(DocReplaceOutcome::Refused {
-                    outcome: stale_outcome(&st),
-                    epoch: st.image.id.clone(),
-                });
+                return Ok(Self::refused(&st, stale_outcome(&st)));
             }
             if !changed {
+                // The issue point of an equal text: its forced flush writes
+                // a head left dirty.
+                issue.point()?;
                 return Ok(DocReplaceOutcome::applied(&st));
             }
             let changes = match prepared {
@@ -6677,6 +6860,8 @@ impl DocSession {
             }
         };
         let version = job.version;
+        // The issue point: past it the step is the store's to hold.
+        issue.point()?;
         let end = job.landed().await;
         #[cfg(test)]
         changes::add_walk_counts(self.push_hooks.take_walked());
@@ -6741,15 +6926,27 @@ impl DocSession {
         Ok(DocReplaceOutcome::applied(&st))
     }
 
-    /// Refuse a whole-text write as not recorded, logging why.
+    /// Refuse a whole-text write whose step was issued as not recorded,
+    /// logging why: the store may hold it.
     fn unrecorded(&self, missed: NotRecorded) -> HttpWriteError {
+        self.log_unrecorded(&missed);
+        HttpWriteError::Unrecorded { issued: true }
+    }
+
+    /// Refuse a whole-text write as not recorded before its step was issued,
+    /// logging why: the store holds nothing of it.
+    fn unissued(&self, missed: NotRecorded) -> HttpWriteError {
+        self.log_unrecorded(&missed);
+        HttpWriteError::Unrecorded { issued: false }
+    }
+
+    fn log_unrecorded(&self, missed: &NotRecorded) {
         tracing::warn!(
             path = self.path,
             why = missed.why,
             fault = missed.fault.as_deref(),
             "a whole-text write was not recorded and is refused"
         );
-        HttpWriteError::Unrecorded
     }
 
     /// The answer an HTTP replacement gets from the session's lifecycle
@@ -6781,8 +6978,16 @@ impl DocSession {
     /// preconditions that do not hold, or a text past the write budget. None
     /// lets it apply. `proof` is what the write is held against beside its
     /// conditions: the look at the file of a write that names only a file
-    /// token, or the base of a merged one, which stands in place of any
-    /// condition.
+    /// token or claims a file time, or the base of a merged one, which
+    /// stands in place of any condition.
+    ///
+    /// A write's claims ([`WritePreconditions::claims`]) are judged right
+    /// after a file the route found at the path and the session never met,
+    /// and before anything compares the write's text with the session's: a
+    /// write that creates only is refused as a file at the path, and claims
+    /// that do not hold ([`Self::claims_hold`]) as stale. Claims that hold
+    /// stand for the position the write names, in place of the stored
+    /// history's rule ([`Self::check_history`]) and the matrix.
     fn http_replace_refusal(
         &self,
         st: &DocState,
@@ -6811,6 +7016,18 @@ impl DocSession {
                 }));
             }
         }
+        if let Some(claims) = &preconditions.claims {
+            let AuthorClaims::Hosted { create_only, .. } = claims;
+            if *create_only {
+                return Ok(Some(HttpReplaceOutcome::FileAtPath {
+                    current_version: st.image.version,
+                    disk_mtime_ns: st.flushed_mtime_ns,
+                }));
+            }
+            if !self.claims_hold(st, claims, proof.and_then(WriteProof::looked)) {
+                return Ok(Some(stale_outcome(st)));
+            }
+        }
         let fenced = st
             .snapshot_fence
             .is_some_and(|at| preconditions.arrived.is_some_and(|arrived| arrived <= at));
@@ -6824,7 +7041,7 @@ impl DocSession {
         let base_matches = preconditions
             .base_sha256
             .map(|base| chan_workspace::loaded_text_sha256(&st.text) == base);
-        let checked = if merged.is_some() {
+        let checked = if preconditions.claims.is_some() || merged.is_some() {
             Ok(())
         } else if persisted && !content_equal {
             Self::check_history(
@@ -6876,6 +7093,48 @@ impl DocSession {
             });
         }
         Ok(None)
+    }
+
+    /// Whether a server author's `claims` hold over `st`. A base holds only
+    /// where it names this session's path, its object, its head and the
+    /// whole checkpoint of its image, nulls included: the page the base was
+    /// read with was cut from exactly this text. A file time holds only
+    /// where the session is clean at its head, its checkpoint is at that
+    /// head and names that time, and `file`, a look at the file taken for
+    /// the write ([`Self::look_at_file`]), found a regular file of the
+    /// checkpoint's size and SHA-256 at that time: never by the checkpoint
+    /// alone, whose time a flush takes from a stat by name, which can be
+    /// another program's file. Each claim made must hold.
+    fn claims_hold(&self, st: &DocState, claims: &AuthorClaims, file: Option<&Checkpoint>) -> bool {
+        let AuthorClaims::Hosted { base, mtime_ns, .. } = claims;
+        if let Some(base) = base {
+            let names_the_head = base.path == self.path
+                && base.epoch == st.image.id
+                && base.version == st.image.version
+                && base.checkpoint == st.image.checkpoint.clone().map(hosted_checkpoint);
+            if !names_the_head {
+                return false;
+            }
+        }
+        if let Some(mtime_ns) = mtime_ns {
+            let named = Some(mtime_ns.to_string());
+            let Some(checkpoint) = st.image.checkpoint.as_ref() else {
+                return false;
+            };
+            let file_holds = file.is_some_and(|file| {
+                file.mtime_ns == named
+                    && file.size == checkpoint.size
+                    && file.sha256 == checkpoint.sha256
+            });
+            if !matches!(st.session_state, SessionState::Clean)
+                || checkpoint.version != Some(st.image.version)
+                || checkpoint.mtime_ns != named
+                || !file_holds
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// A base digest may narrow a proved position. It cannot identify a
@@ -6986,8 +7245,7 @@ impl DocSession {
                 None => None,
             };
             if let Some(outcome) = refused {
-                let epoch = st.image.id.clone();
-                return (Ok(WholeTextMerge::Refused { outcome, epoch }), io);
+                return (Ok(WholeTextMerge::refused(&st, outcome)), io);
             }
             let base = MergeBase::of(&st);
             if incoming == st.text {
@@ -6995,8 +7253,7 @@ impl DocSession {
                 return (Ok(WholeTextMerge::Merged { text, base }), io);
             }
             if !file_proved(&st) {
-                let (outcome, epoch) = (stale_outcome(&st), st.image.id.clone());
-                return (Ok(WholeTextMerge::Refused { outcome, epoch }), io);
+                return (Ok(WholeTextMerge::refused(&st, stale_outcome(&st))), io);
             }
             (
                 base,
@@ -7015,8 +7272,7 @@ impl DocSession {
         // A job that failed merged nothing, as a merge with no result.
         let Some(text) = merged.flatten() else {
             let st = self.lock_state();
-            let (outcome, epoch) = (stale_outcome(&st), st.image.id.clone());
-            return (Ok(WholeTextMerge::Refused { outcome, epoch }), io);
+            return (Ok(WholeTextMerge::refused(&st, stale_outcome(&st))), io);
         };
         if text.len() as u64 > limit {
             let bytes = text.len() as u64;
@@ -7157,7 +7413,7 @@ impl DocSession {
             Err(HttpWriteError::Apply(error)) => {
                 return UploadEnd::Refused(UploadRefusal::Workspace(text_too_large(error)));
             }
-            Err(HttpWriteError::Unrecorded) => {
+            Err(HttpWriteError::Unrecorded { .. } | HttpWriteError::Cancelled) => {
                 return UploadEnd::Refused(UploadRefusal::Unrecorded);
             }
         };
@@ -11824,6 +12080,8 @@ fn attach_load(
     notices: &Mutex<Vec<KeptNotice>>,
     index: &lineage::index::Index,
 ) -> Result<DocSession, AttachError> {
+    #[cfg(test)]
+    attach_loads::note(ws.root(), path);
     match load_pair(ws, path, Loader::Attach, notices, index) {
         Loaded::Refused(error) => Err(error),
         Loaded::Left => Err(AttachError::Task(
@@ -11831,6 +12089,35 @@ fn attach_load(
         )),
         Loaded::NoPair { slot } => build_from_file(ws, index, path, seed_read(ws, path)?, slot),
         Loaded::Built(session, _) => Ok(*session),
+    }
+}
+
+/// How many loads of each path [`attach_load`] began, by workspace root: a
+/// load a deadline skipped never begins.
+#[cfg(test)]
+pub(crate) mod attach_loads {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    static BEGUN: Mutex<BTreeMap<(PathBuf, String), usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn note(root: &Path, path: &str) {
+        *BEGUN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((root.to_path_buf(), path.to_owned()))
+            .or_default() += 1;
+    }
+
+    /// How many loads of `path` under `root` began.
+    pub(crate) fn begun(root: &Path, path: &str) -> usize {
+        BEGUN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(root.to_path_buf(), path.to_owned()))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -12342,10 +12629,7 @@ impl DocRegistry {
         generation: Option<u64>,
     ) -> Result<DocRead, Busy> {
         let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Read, path, cutoff)).await?;
-        let lease = match generation {
-            Some(generation) => lease.in_generation(generation)?,
-            None => lease,
-        };
+        let lease = in_generation(lease, generation)?;
         let hold = ReadHold { lease, _pin: pin };
         let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
         let sessions = self.lock_sessions();
@@ -12540,24 +12824,37 @@ impl DocRegistry {
     /// Resolve and PUT use the attach loader without registering a client.
     /// A PUT with no indexed history can start staging immediately. Its
     /// final admission checks the sidecars under the path guard regardless.
+    ///
+    /// A hosted call passes its issue deadline as `cutoff` and the
+    /// `generation` it took its workspace in: each admission ends by the
+    /// cutoff and is let go where it is of another generation
+    /// ([`in_generation`]), and a detached load reads the cutoff before it
+    /// loads anything ([`Self::load_guarded`]), each answering
+    /// [`AttachError::Busy`]. A route passes neither.
     pub(crate) async fn http_writer(
         &self,
         workspace: &Arc<Workspace>,
         path: &str,
         may_stage: bool,
+        cutoff: Option<tokio::time::Instant>,
+        generation: Option<u64>,
     ) -> Result<Option<DocWriter>, AttachError> {
         if let Some(writer) = self.pin_writer(path) {
             return Ok(Some(writer));
         }
         self.ensure_inventory(workspace).await;
+        if cutoff.is_some_and(|cutoff| tokio::time::Instant::now() >= cutoff) {
+            return Err(AttachError::Busy);
+        }
         if may_stage && !self.histories.persisted(path) && !recovery::marked(workspace, path) {
             return Ok(None);
         }
         loop {
             let (guard, pin) = self
-                .admit_pinned(Op::Write, path, None)
+                .admit_pinned(Op::Write, path, cutoff)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
+            let guard = in_generation(guard, generation).map_err(|Busy| AttachError::Busy)?;
             if let Some(writer) = self.pin_writer(path) {
                 return Ok(Some(writer));
             }
@@ -12570,11 +12867,29 @@ impl DocRegistry {
             if self.freezes.held() {
                 return Err(AttachError::Task("document editors are frozen".into()));
             }
-            let (_guard, _session) = self.load_guarded(workspace, path, guard, pin).await?;
+            let loaded = self.load_guarded(workspace, path, guard, pin, cutoff);
+            let (_guard, _session) = loaded.await?;
             if let Some(writer) = self.pin_writer(path) {
                 return Ok(Some(writer));
             }
         }
+    }
+
+    /// The admission of a hosted call's whole-text write to `path`, once its
+    /// session is pinned ([`Self::http_writer`]): `Op::Write` with the path's
+    /// history pin, tried until `cutoff`, and let go as [`Busy`] where it is
+    /// of another `generation` than the call's ([`in_generation`]). The
+    /// write's look, merge, step and forced flush run under shares of this
+    /// one lease ([`ReadHold::lease`]), and nothing is admitted again.
+    pub(crate) async fn admit_write(
+        &self,
+        path: &str,
+        cutoff: Option<tokio::time::Instant>,
+        generation: Option<u64>,
+    ) -> Result<ReadHold, Busy> {
+        let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Write, path, cutoff)).await?;
+        let lease = in_generation(lease, generation)?;
+        Ok(ReadHold { lease, _pin: pin })
     }
 
     /// What holds `path` for a whole-text replacement under `held`, a lease
@@ -12792,7 +13107,7 @@ impl DocRegistry {
                                 return Ok(UploadWriter::Unloaded);
                             }
                             let (guard, _session) = self
-                                .load_guarded(workspace, path, guard, pin)
+                                .load_guarded(workspace, path, guard, pin, None)
                                 .await
                                 .map_err(UploadAdmitError::Load)?;
                             #[cfg(test)]
@@ -12838,12 +13153,18 @@ impl DocRegistry {
 
     /// Cold readers and writers share this path-guarded load. The job owns
     /// the guard and pin until all blocking work has ended even on cancellation.
+    ///
+    /// With a `deadline`, a hosted write's, the caller waits for the job
+    /// until then, and the job reads it immediately before it loads: one the
+    /// pool starts after it loads nothing and lets the guard and the pin go.
+    /// Either answers [`AttachError::Busy`].
     async fn load_guarded(
         &self,
         workspace: &Arc<Workspace>,
         path: &str,
         guard: Lease,
         pin: lineage::index::Pin,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(Lease, Arc<DocSession>), AttachError> {
         #[cfg(test)]
         self.wait_at_read_gate().await;
@@ -12851,7 +13172,10 @@ impl DocRegistry {
         let at = path.to_owned();
         let notices = Arc::clone(&self.notices);
         let index = self.histories.clone();
-        let (guard, session) = tokio::task::spawn_blocking(move || {
+        let job = tokio::task::spawn_blocking(move || {
+            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                return (guard, Err(AttachError::Busy));
+            }
             let built = attach_load(&ws, &at, &notices, &index).map(|mut session| {
                 session.history_pin = Some(pin);
                 session.histories = index;
@@ -12861,9 +13185,14 @@ impl DocRegistry {
                 Arc::new(session)
             });
             (guard, built)
-        })
-        .await
-        .map_err(|e| AttachError::Task(e.to_string()))?;
+        });
+        let loaded = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, job)
+                .await
+                .map_err(|_| AttachError::Busy)?,
+            None => job.await,
+        };
+        let (guard, session) = loaded.map_err(|e| AttachError::Task(e.to_string()))?;
         let session = session?;
         #[cfg(test)]
         self.wait_at_build_gate().await;
@@ -12914,7 +13243,7 @@ impl DocRegistry {
             let (guard, pin) = guards;
             let (lease, session) = match self.get(path) {
                 Some(session) => (guard, session),
-                None => self.load_guarded(workspace, path, guard, pin).await?,
+                None => self.load_guarded(workspace, path, guard, pin, None).await?,
             };
             // Unnamed registration needs no settlement. A named attach
             // takes the slot through the exact point its answer is queued.
@@ -17219,7 +17548,7 @@ pub(crate) async fn characterization_http_trace(
     registry.ensure_inventory(&workspace).await;
     let (guard, pin) = registry.pin_path("a.md").await;
     let (_, session) = registry
-        .load_guarded(&workspace, "a.md", guard, pin)
+        .load_guarded(&workspace, "a.md", guard, pin, None)
         .await
         .expect("load document");
     let initial_token = session.http_write_view().disk_mtime_ns;
@@ -20563,6 +20892,7 @@ mod tests {
                 PUSH_RECORD_DEADLINE,
                 test_cover("a.md").await,
                 Some(&check as &MergedCheck),
+                Issue::unbounded(),
             )
             .await;
         let refused = matches!(
@@ -37149,7 +37479,7 @@ mod tests {
                     if writer == "push" {
                         "Err(NotRecorded)"
                     } else {
-                        "Err(Unrecorded)"
+                        "Err(Unrecorded { issued: false })"
                     }
                 );
                 assert!(recovery::marked(&fx.workspace, PATH));
@@ -50212,6 +50542,7 @@ mod tests {
                 Ok(HttpReplaceOutcome::Closed) => "closed".to_string(),
                 Ok(HttpReplaceOutcome::Stale { .. }) => "stale".to_string(),
                 Ok(_) => "another answer".to_string(),
+                Err(HttpWriteError::Unrecorded { .. }) => "Unrecorded".to_string(),
                 Err(error) => format!("{error:?}"),
             }
         }
@@ -52864,7 +53195,7 @@ mod tests {
             // its job returns. Count its store operations too.
             let settled = settled_text(session).await;
             drop(counting);
-            assert!(matches!(answer, Err(HttpWriteError::Unrecorded)));
+            assert!(matches!(answer, Err(HttpWriteError::Unrecorded { .. })));
             assert_eq!(settled, ("hello".to_string(), 0));
             assert_eq!(reached.load(Ordering::SeqCst), 0, "store stages reached");
         }

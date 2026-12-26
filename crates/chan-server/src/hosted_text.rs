@@ -2,7 +2,8 @@
 //! `write_file` of a [`chan_llm::mcp::Server::hosted`] server, never answered
 //! through the workspace resolver. A read is answered through the document
 //! and drawing registries and the path gate, as the tenant's pages and
-//! routes are answered; a write answers busy and issues nothing.
+//! routes are answered; a write goes through the live document session that
+//! holds its path, as one `$mcp` update recorded before any page hears it.
 //!
 //! Each call is one top-level operation of the path gate. It holds the
 //! tenant's state for that call alone, takes the workspace and the gate's
@@ -19,6 +20,16 @@
 //! A cold file whose recovery is not settled is refused with no page. A key
 //! chan-llm would not take as a base's path is served with no base and no
 //! time on every surface.
+//!
+//! A write runs in a task of its own to its end, so a dropped call ends only
+//! its wait. It is dispatched as `PUT` dispatches one: to the document
+//! session that holds the path, loaded detached where a stored history holds
+//! it, judged again where a close took the session. A base or a file time it
+//! names are its claims, which the session judges before anything else of
+//! the write; a write that names neither is merged into a session with a
+//! stored history, and otherwise names the head of the session's view,
+//! judged again on a head that moved under it until its deadline. A path no
+//! live document session takes answers busy.
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
@@ -27,12 +38,20 @@ use std::time::Duration;
 
 use chan_llm::mcp::{HostedFuture, HostedPage, HostedText, HostedTextError, HostedWritten};
 use chan_llm::tools::{text_page, READ_FILE_CAP_BYTES};
-use chan_llm::{HostedBase, LlmError};
+use chan_llm::{HostedBase, HostedCheckpoint, LlmError};
 use chan_workspace::{ChanError, ColdTextRead, Workspace};
 use tokio::time::Instant;
 
-use crate::doc_sessions::{classify_cold, ColdAuthority, DocRead, ReadHold};
+use crate::doc_sessions::{
+    classify_cold, AttachError, ColdAuthority, DocRead, DocSession, HttpReplaceOutcome, Issue,
+    ReadHold, MCP_CLIENT,
+};
 use crate::path_gate;
+use crate::routes::{
+    editors_closing, held_preconditions, write_session_under, SessionWrite, WriteLease,
+    SESSION_WRITE_DISPATCHES,
+};
+use crate::self_writes::{AuthorClaims, WritePreconditions};
 use crate::state::{AppState, StateAccessError};
 
 /// How long a hosted call may wait before it issues anything, counted from
@@ -43,6 +62,13 @@ pub(crate) const HOSTED_ISSUE_WAIT: Duration = Duration::from_secs(2);
 /// What a cold read of a file whose recovery is not settled answers, in
 /// place of a page.
 const UNSETTLED: &str = "the file's recovery is not settled";
+
+/// What a write whose look at the path did not return answers.
+const LOOK_FAILED: &str = "the look at the path did not return";
+
+/// How long a write that named nothing waits before its session judges it
+/// again, after a refusal of the head it named: the gate's own pace.
+const REJUDGE_PACE: Duration = Duration::from_millis(10);
 
 /// The tenant's [`HostedText`] adapter. It holds the tenant's state weak: a
 /// call that finds it gone answers [`HostedTextError::Closed`].
@@ -93,18 +119,18 @@ impl HostedText for HostedAdapter {
         hosted(async move { self.call(&path).await?.read(offset).await })
     }
 
-    /// Nothing is issued: a write answers busy once its frame is taken.
     fn write(
         &self,
         path: String,
-        _content: String,
-        _expected_base: Option<HostedBase>,
-        _expected_mtime_ns: Option<i64>,
-        _cancel: Arc<AtomicBool>,
+        content: String,
+        expected_base: Option<HostedBase>,
+        expected_mtime_ns: Option<i64>,
+        cancel: Arc<AtomicBool>,
     ) -> HostedFuture<'_, HostedWritten> {
         hosted(async move {
-            let _call = self.call(&path).await?;
-            Err(HostedTextError::Busy)
+            let call = self.call(&path).await?;
+            call.write(content, expected_base, expected_mtime_ns, cancel)
+                .await
         })
     }
 }
@@ -201,6 +227,232 @@ impl Call {
             Ok(Err(failed)) => Err(other(ChanError::Io(failed.to_string()))),
             Err(_) => Err(HostedTextError::Busy),
         }
+    }
+
+    /// Replace the text of the path with `content`, applying only while the
+    /// `base` and the file time `mtime_ns` it names, each where given, are
+    /// current ([`AuthorClaims::Hosted`]). The write runs in a task of its
+    /// own to its end ([`crate::routes::run_to_end`]), which this awaits: a
+    /// dropped call ends only the wait, and the task reads `cancel` at the
+    /// write's issue point, where a set flag answers cancelled with nothing
+    /// stored, fanned or written ([`Issue`]). A task that did not return may
+    /// have issued its step, so its outcome is not known.
+    async fn write(
+        self,
+        content: String,
+        base: Option<HostedBase>,
+        mtime_ns: Option<i64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<HostedWritten, HostedTextError> {
+        let claims = (base.is_some() || mtime_ns.is_some()).then_some(AuthorClaims::Hosted {
+            base,
+            mtime_ns,
+            create_only: false,
+        });
+        let written = crate::routes::run_to_end("mcp write", async move {
+            self.dispatch(&content, claims.as_ref(), &cancel).await
+        })
+        .await;
+        written.unwrap_or(Err(HostedTextError::Unrecorded))
+    }
+
+    /// The write's dispatch, as `PUT` dispatches one: to the live document
+    /// session that holds the path, pinned or loaded detached from a stored
+    /// history by the call's deadline in its generation
+    /// ([`crate::doc_sessions::DocRegistry::http_writer`]), and written
+    /// through under one admission of the path ([`Self::session_write`]). A
+    /// session a close took first is looked up again, at most
+    /// [`SESSION_WRITE_DISPATCHES`] times, then busy; so is a close of the
+    /// editors under way. A path no live document session takes (a removed
+    /// session, a drawing's, or no session and no stored history) answers
+    /// busy, nothing issued.
+    async fn dispatch(
+        &self,
+        content: &str,
+        claims: Option<&AuthorClaims>,
+        cancel: &AtomicBool,
+    ) -> Result<HostedWritten, HostedTextError> {
+        let issue = Issue {
+            cancel,
+            deadline: Some(self.deadline.into_std()),
+        };
+        for dispatch in 0..SESSION_WRITE_DISPATCHES {
+            if dispatch > 0 && editors_closing(&self.state) {
+                return Err(HostedTextError::Busy);
+            }
+            let workspace = self.workspace.upgrade().ok_or(HostedTextError::Busy)?;
+            let writer = self
+                .state
+                .doc_sessions
+                .http_writer(
+                    &workspace,
+                    &self.key,
+                    true,
+                    Some(self.deadline),
+                    Some(self.generation),
+                )
+                .await
+                .map_err(|error| self.lookup_refused(error))?;
+            let Some(writer) = writer.filter(|writer| writer.session.diverts_http_write()) else {
+                return Err(HostedTextError::Busy);
+            };
+            let hold = self
+                .state
+                .doc_sessions
+                .admit_write(&self.key, Some(self.deadline), Some(self.generation))
+                .await
+                .map_err(|path_gate::Busy| HostedTextError::Busy)?;
+            let written = self
+                .session_write(&workspace, &writer.session, &hold, content, claims, issue)
+                .await?;
+            if let Some(written) = written {
+                return Ok(written);
+            }
+        }
+        Err(HostedTextError::Busy)
+    }
+
+    /// The write through `session` under `hold`, the write's admission of
+    /// the path, whose shares its look, merge, step and forced flush run
+    /// under ([`write_session_under`]), as one update of [`MCP_CLIENT`]. Its
+    /// `claims` are its conditions; without them it names what
+    /// [`held_preconditions`] reads, nothing over a stored history, which
+    /// the session merges, and otherwise the head of the session's view,
+    /// read again where the session refused the head it named, until the
+    /// call's deadline: a write that named nothing is never answered stale.
+    /// `None` where a close took the session first, nothing applied.
+    async fn session_write(
+        &self,
+        workspace: &Arc<Workspace>,
+        session: &Arc<DocSession>,
+        hold: &ReadHold,
+        content: &str,
+        claims: Option<&AuthorClaims>,
+        issue: Issue<'_>,
+    ) -> Result<Option<HostedWritten>, HostedTextError> {
+        loop {
+            let preconditions = match claims {
+                Some(claims) => WritePreconditions {
+                    claims: Some(claims.clone()),
+                    ..WritePreconditions::default()
+                },
+                None => held_preconditions(session),
+            };
+            let written = write_session_under(
+                &self.state,
+                workspace,
+                session,
+                preconditions,
+                content,
+                WriteLease::Held(hold.lease().share()),
+                None,
+                MCP_CLIENT,
+                issue,
+            )
+            .await;
+            let refused = match written {
+                SessionWrite::Written {
+                    version,
+                    epoch,
+                    checkpoint,
+                    ..
+                } => {
+                    return Ok(Some(HostedWritten {
+                        mtime_ns: None,
+                        applied_base: self.base(epoch, version, checkpoint),
+                    }));
+                }
+                SessionWrite::Unflushed {
+                    version,
+                    epoch,
+                    checkpoint,
+                } => {
+                    return Err(HostedTextError::Unflushed {
+                        applied_base: self.base(epoch, version, checkpoint),
+                    });
+                }
+                SessionWrite::Refused {
+                    outcome,
+                    epoch,
+                    view,
+                    checkpoint,
+                } => match outcome {
+                    HttpReplaceOutcome::Stale { .. }
+                    | HttpReplaceOutcome::PreconditionRequired { .. } => {
+                        let current_base = self.base(epoch, view.authority_version, checkpoint);
+                        HostedTextError::Stale { current_base }
+                    }
+                    HttpReplaceOutcome::Conflicted { disk_mtime_ns, .. }
+                    | HttpReplaceOutcome::FileAtPath { disk_mtime_ns, .. } => {
+                        return Err(HostedTextError::Other(LlmError::WriteConflict {
+                            current_mtime_ns: disk_mtime_ns,
+                        }));
+                    }
+                    HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed => return Ok(None),
+                    HttpReplaceOutcome::Frozen | HttpReplaceOutcome::Applied { .. } => {
+                        return Err(HostedTextError::Busy);
+                    }
+                },
+                SessionWrite::Frozen | SessionWrite::Unrecorded { issued: false } => {
+                    return Err(HostedTextError::Busy);
+                }
+                SessionWrite::Unrecorded { issued: true } => {
+                    return Err(HostedTextError::Unrecorded);
+                }
+                SessionWrite::Cancelled => return Err(HostedTextError::Cancelled),
+                SessionWrite::TooLarge(words) => {
+                    return Err(HostedTextError::Other(LlmError::Core(words)));
+                }
+                SessionWrite::Look(error) => return Err(other(error)),
+                SessionWrite::Task(_) => {
+                    return Err(HostedTextError::Other(LlmError::Core(LOOK_FAILED.into())));
+                }
+                SessionWrite::Gone => return Ok(None),
+            };
+            if claims.is_some() {
+                return Err(refused);
+            }
+            if Instant::now() >= self.deadline {
+                return Err(HostedTextError::Busy);
+            }
+            tokio::time::sleep(REJUDGE_PACE).await;
+        }
+    }
+
+    /// What a refused lookup of the path's session answers: busy while a
+    /// close of the editors is under way, whatever the error, since the path
+    /// may be served again once it ends; else by the error.
+    fn lookup_refused(&self, error: AttachError) -> HostedTextError {
+        if editors_closing(&self.state) {
+            return HostedTextError::Busy;
+        }
+        match error {
+            AttachError::Busy => HostedTextError::Busy,
+            AttachError::Workspace(error) => other(error),
+            error @ (AttachError::Task(_)
+            | AttachError::Unsettled(_)
+            | AttachError::RecordTooLarge) => {
+                HostedTextError::Other(LlmError::Core(error.to_string()))
+            }
+        }
+    }
+
+    /// The base `{key, epoch, version, checkpoint}` as it leaves the adapter,
+    /// by the rule a page's base leaves by ([`Served::page`]): none where the
+    /// key may not name one, else as chan-llm decodes it.
+    fn base(
+        &self,
+        epoch: String,
+        version: u64,
+        checkpoint: Option<HostedCheckpoint>,
+    ) -> Option<HostedBase> {
+        let base = HostedBase {
+            path: self.key.clone(),
+            epoch,
+            version,
+            checkpoint,
+        };
+        self.portable.then(|| decoded(base)).flatten()
     }
 }
 
@@ -441,17 +693,29 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    use chan_llm::mcp::{HostedPage, HostedText, HostedTextError};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use chan_llm::mcp::{HostedPage, HostedText, HostedTextError, HostedWritten};
     use chan_llm::tools::READ_FILE_CAP_BYTES;
     use chan_llm::{HostedBase, HostedCheckpoint, LlmError};
     use chan_workspace::Workspace;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
+    use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{holds, HostedAdapter, UNSETTLED};
-    use crate::doc_sessions::seed_cold_checkpoint;
+    use crate::doc_sessions::changes::{ChangeSetJson, Section, UpdateJson};
+    use crate::doc_sessions::{
+        seed_cold_checkpoint, DocAttachHandle, OutItem, RecordGate, Resume, MCP_CLIENT,
+    };
+    use crate::routes::doc::WireUpdate;
     use crate::state::AppState;
+
+    /// How long a test waits for a step it expects.
+    const BOUND: Duration = Duration::from_secs(10);
 
     /// A tenant over a workspace of its own, and its hosted adapter.
     struct Fixture {
@@ -519,6 +783,331 @@ mod tests {
         fn cold_reads(&self, rel: &str) -> usize {
             holds::cold_reads(self.root.path(), rel)
         }
+
+        /// What the hosted write of `content` over `rel` answers, naming
+        /// `base` and `mtime_ns` where given.
+        async fn write(
+            &self,
+            rel: &str,
+            content: &str,
+            base: Option<HostedBase>,
+            mtime_ns: Option<i64>,
+        ) -> Result<HostedWritten, HostedTextError> {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.adapter
+                .write(rel.to_owned(), content.to_owned(), base, mtime_ns, cancel)
+                .await
+        }
+
+        /// The base the hosted read of `rel` serves.
+        async fn base(&self, rel: &str) -> HostedBase {
+            let page = self.page(rel, 0).await;
+            page.base
+                .unwrap_or_else(|| panic!("the hosted read of {rel} served no base"))
+        }
+
+        fn text(&self, rel: &str) -> String {
+            std::fs::read_to_string(self.root.path().join(rel)).unwrap()
+        }
+
+        /// Every file of the editor-session store, by its path in the store.
+        fn store(&self) -> BTreeMap<String, Vec<u8>> {
+            let mut files = BTreeMap::new();
+            let store = self.workspace.paths().editor_sessions.clone();
+            collect(&store, &store, &mut files);
+            files
+        }
+
+        /// The text the first attach of `rel` is served over a copy of the
+        /// workspace and its editor-session store, as a process that
+        /// crashed now would load it, and the frames an attach that resumes
+        /// at `resume` (a version and its history) there is served.
+        async fn loaded_copy(
+            &self,
+            rel: &str,
+            resume: Option<(u64, &str)>,
+        ) -> (String, Vec<Value>) {
+            let copy = fixture();
+            copy_tree(self.root.path(), copy.root.path());
+            copy_tree(
+                &self.workspace.paths().editor_sessions,
+                &copy.workspace.paths().editor_sessions,
+            );
+            let docs = &copy.state.doc_sessions;
+            let mut first = docs
+                .attach(&copy.workspace, rel, "w-copy", None)
+                .await
+                .unwrap();
+            let served = drained(first.take_frames());
+            let doc = served
+                .first()
+                .and_then(|frame| frame["doc"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let Some((version, epoch)) = resume else {
+                return (doc, vec![]);
+            };
+            let resume = Resume {
+                version,
+                epoch: Some(epoch),
+            };
+            let mut resumed = docs
+                .attach(&copy.workspace, rel, "w-resumed", Some(resume))
+                .await
+                .unwrap();
+            (doc, drained(resumed.take_frames()))
+        }
+    }
+
+    fn collect(store: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(store, &path, files);
+            } else {
+                let name = path.strip_prefix(store).unwrap().display().to_string();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        let Ok(entries) = std::fs::read_dir(from) else {
+            return;
+        };
+        for entry in entries {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// Every frame `frames` holds now.
+    fn drained(mut frames: UnboundedReceiver<String>) -> Vec<Value> {
+        let mut drained = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            drained.push(serde_json::from_str(&frame).unwrap());
+        }
+        drained
+    }
+
+    /// A page attached to a document: named, with its client id and its
+    /// frames on the wire stream, or not.
+    struct Page {
+        handle: DocAttachHandle,
+        frames: Frames,
+        client: &'static str,
+        seq: u64,
+    }
+
+    enum Frames {
+        Text(UnboundedReceiver<String>),
+        Wire(UnboundedReceiver<OutItem>),
+    }
+
+    impl Page {
+        /// A page of `rel`, its first frames taken.
+        async fn attach(fx: &Fixture, rel: &str, named: Option<&'static str>) -> Self {
+            let docs = &fx.state.doc_sessions;
+            let mut page = match named {
+                Some(client) => {
+                    let mut handle = docs
+                        .attach_wire(&fx.workspace, rel, client, None, Some(client), None, false)
+                        .await
+                        .unwrap();
+                    let frames = Frames::Wire(handle.take_items());
+                    Page {
+                        handle,
+                        frames,
+                        client,
+                        seq: 0,
+                    }
+                }
+                None => {
+                    let mut handle = docs.attach(&fx.workspace, rel, "w", None).await.unwrap();
+                    let frames = Frames::Text(handle.take_frames());
+                    Page {
+                        handle,
+                        frames,
+                        client: "unnamed",
+                        seq: 0,
+                    }
+                }
+            };
+            page.frames();
+            page
+        }
+
+        /// Every frame the page was sent since its last look.
+        fn frames(&mut self) -> Vec<Value> {
+            let mut frames = Vec::new();
+            loop {
+                let frame = match &mut self.frames {
+                    Frames::Text(rx) => rx.try_recv().ok(),
+                    Frames::Wire(rx) => rx.try_recv().ok().map(|item| match item {
+                        OutItem::Frame(frame) => frame,
+                        OutItem::ErrorClose { frame, .. } => frame,
+                    }),
+                };
+                let Some(frame) = frame else {
+                    return frames;
+                };
+                frames.push(serde_json::from_str(&frame).unwrap());
+            }
+        }
+
+        /// Push one edit, `text` inserted at `at` of a text `len` long, at
+        /// `version`; a named page numbers it, the same number again for an
+        /// edit sent again.
+        async fn push(&mut self, fx: &Fixture, version: u64, at: u64, len: u64, text: &str) {
+            let changes = insertion(at, len, text);
+            let epoch = self.handle.session().epoch();
+            let read = std::time::Instant::now();
+            let workspace = Ok(&fx.workspace);
+            let pushed = if matches!(self.frames, Frames::Wire(_)) {
+                let update = WireUpdate {
+                    client_id: self.client.to_owned(),
+                    changes,
+                    seq: Some(json!(self.seq + 1)),
+                };
+                let pushed =
+                    self.handle
+                        .push_wire_at(read, workspace, version, Some(&epoch), vec![update]);
+                pushed
+                    .await
+                    .map(drop)
+                    .map_err(|refused| format!("{:?}", refused.error()))
+            } else {
+                let update = UpdateJson {
+                    client_id: self.client.to_owned(),
+                    changes,
+                };
+                let pushed = self
+                    .handle
+                    .push(workspace, version, Some(&epoch), vec![update]);
+                pushed.await.map(drop).map_err(|error| format!("{error:?}"))
+            };
+            pushed.unwrap_or_else(|error| panic!("{}'s push answered {error}", self.client));
+        }
+
+        /// A push that landed: the next one is numbered after it.
+        fn landed(&mut self) {
+            self.seq += 1;
+        }
+    }
+
+    /// The change set that inserts `text` at `at` of a text `len` long.
+    fn insertion(at: u64, len: u64, text: &str) -> ChangeSetJson {
+        let mut sections = Vec::new();
+        if at > 0 {
+            sections.push(Section::Retain(at));
+        }
+        sections.push(Section::Edit {
+            del: 0,
+            lines: vec![text.to_owned()],
+        });
+        if len > at {
+            sections.push(Section::Retain(len - at));
+        }
+        ChangeSetJson { sections }
+    }
+
+    /// `at` mapped through `changes`, as a page maps the position of an
+    /// edit it has not pushed: a position inside or at the start of a
+    /// replaced span, or at an insertion, goes before what was inserted
+    /// there. ASCII text, so a byte is a UTF-16 unit.
+    fn mapped(at: u64, changes: &ChangeSetJson) -> u64 {
+        let (mut old, mut new) = (0, 0);
+        for section in &changes.sections {
+            match section {
+                Section::Retain(len) => {
+                    if old + len > at {
+                        return new + (at - old);
+                    }
+                    old += len;
+                    new += len;
+                }
+                Section::Edit { del, lines } => {
+                    if old + del > at || (*del == 0 && old == at) {
+                        return new;
+                    }
+                    let inserted = lines.iter().map(|line| line.len() as u64).sum::<u64>()
+                        + lines.len().saturating_sub(1) as u64;
+                    old += del;
+                    new += inserted;
+                }
+            }
+        }
+        new + (at - old)
+    }
+
+    /// The change set of the one update of an `updates` frame.
+    fn changes_of(frame: &Value) -> ChangeSetJson {
+        serde_json::from_value(frame["updates"][0]["changes"].clone()).unwrap()
+    }
+
+    /// A frame as a test compares it: its type, the version it names, and
+    /// for an `updates` frame each update's author and whether it carries a
+    /// number.
+    type Kind = (String, Option<u64>, Vec<(String, bool)>);
+
+    /// Each frame as a test compares it ([`Kind`]).
+    fn kinds(frames: &[Value]) -> Vec<Kind> {
+        frames
+            .iter()
+            .map(|frame| {
+                let updates = frame["updates"]
+                    .as_array()
+                    .map(|updates| {
+                        updates
+                            .iter()
+                            .map(|update| {
+                                let author = update["clientID"].as_str().unwrap_or_default();
+                                (author.to_owned(), update.get("seq").is_some())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let kind = frame["type"].as_str().unwrap_or_default().to_owned();
+                (kind, frame["version"].as_u64(), updates)
+            })
+            .collect()
+    }
+
+    /// One frame of each kind as `kinds` shows it.
+    fn frame(kind: &str, version: u64, updates: &[(&str, bool)]) -> Kind {
+        let updates = updates
+            .iter()
+            .map(|(author, numbered)| (author.to_string(), *numbered))
+            .collect();
+        (kind.to_owned(), Some(version), updates)
+    }
+
+    /// A forced flush's frame as `kinds` shows it.
+    fn flushed() -> Kind {
+        ("flush".to_owned(), None, vec![])
+    }
+
+    /// The `updates` and `snapshot` frames of an attach's catch-up.
+    fn catch_up(frames: &[Value]) -> Vec<Value> {
+        frames
+            .iter()
+            .filter(|frame| matches!(frame["type"].as_str(), Some("updates" | "snapshot")))
+            .cloned()
+            .collect()
+    }
+
+    /// A hosted write's answer as a test compares it.
+    fn answer(written: &Result<HostedWritten, HostedTextError>) -> String {
+        format!("{written:?}")
     }
 
     fn sha256(bytes: &[u8]) -> String {
@@ -915,5 +1504,406 @@ mod tests {
             return;
         }
         assert!(unsettled(&locked), "the unreadable store: {locked:?}");
+    }
+
+    /// A hosted write through a live document is one `$mcp` update,
+    /// recorded before any page hears it. Held at its commit once its step
+    /// is `Done`, neither a named nor an unnamed page has a frame, the
+    /// session still holds the old text, and a load over a copy taken then
+    /// serves the new one. Released, each page has exactly one `updates`
+    /// frame, from H to H+1, of one `$mcp` update with no number, then the
+    /// forced flush's; the file holds the text; and the applied base names
+    /// H+1 with the checkpoint the session held when it took the write, not
+    /// the one its flush left. An equal text sends no frame and answers the
+    /// head as its base.
+    ///
+    /// Over pushed, unflushed edits on the line the write changes, the
+    /// write lands once; a page detached before it resumes with the `$mcp`
+    /// update among its `updates`, no snapshot; no page hears a conflict
+    /// held or a snapshot (a resume restates the conflict state, none held).
+    /// Each page holds an edit on that line it never pushed: pushed at the
+    /// old head it is stale, and mapped through the frames the page heard
+    /// since, as a page maps it, it lands, and the head, a load over a copy
+    /// and the file after the next flush hold the write's text with both
+    /// edits, the record the write's step and then theirs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_write_records_one_mcp_update_before_echo() {
+        let fx = Arc::new(fixture());
+        let old = "alpha\nbeta\ngamma\n";
+        let new = "alpha\nBETA\ngamma\n";
+        fx.put("a.md", old);
+        let mut named = Page::attach(&fx, "a.md", Some("named")).await;
+        let mut unnamed = Page::attach(&fx, "a.md", None).await;
+        let session = Arc::clone(named.handle.session());
+        let epoch = session.epoch();
+        let read = fx.base("a.md").await;
+
+        let (entered, at_commit) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        session.test_hold_next_push_commit(RecordGate {
+            entered,
+            release: released,
+        });
+        let mut writing = tokio::spawn({
+            let (fx, read) = (Arc::clone(&fx), read.clone());
+            async move { fx.write("a.md", new, Some(read), None).await }
+        });
+        let ended_first = tokio::time::timeout(BOUND, async {
+            tokio::select! {
+                at = at_commit => at.ok().map(|()| None),
+                ended = &mut writing => Some(Some(answer(&ended.unwrap()))),
+            }
+        })
+        .await
+        .expect("the write reaches its commit or ends");
+        let while_held = (
+            ended_first,
+            named.frames(),
+            unnamed.frames(),
+            session.http_read_view().content,
+            fx.loaded_copy("a.md", None).await.0,
+        );
+        assert_eq!(
+            while_held,
+            (Some(None), vec![], vec![], old.to_owned(), new.to_owned()),
+            "held at its commit: (the write had not ended, each page's frames, the head, a \
+             load over a copy)"
+        );
+        release.send(()).expect("the write waits at its commit");
+        let written = tokio::time::timeout(BOUND, writing)
+            .await
+            .expect("the write ends once its commit is let go")
+            .unwrap();
+        let applied = HostedBase {
+            version: 1,
+            ..read.clone()
+        };
+        let landed_once = vec![frame("updates", 0, &[(MCP_CLIENT, false)]), flushed()];
+        assert_eq!(
+            (
+                answer(&written),
+                kinds(&named.frames()),
+                kinds(&unnamed.frames()),
+                fx.text("a.md"),
+            ),
+            (
+                answer(&Ok(HostedWritten {
+                    mtime_ns: None,
+                    applied_base: Some(applied),
+                })),
+                landed_once.clone(),
+                landed_once,
+                new.to_owned(),
+            ),
+            "released: (the answer, each page's frames, the file)"
+        );
+
+        let head = fx.base("a.md").await;
+        let equal = fx.write("a.md", new, Some(head.clone()), None).await;
+        assert_eq!(
+            (
+                answer(&equal),
+                named.frames(),
+                unnamed.frames(),
+                fx.base("a.md").await
+            ),
+            (
+                answer(&Ok(HostedWritten {
+                    mtime_ns: None,
+                    applied_base: Some(head.clone()),
+                })),
+                vec![],
+                vec![],
+                head.clone()
+            ),
+            "an equal text: (the answer, each page's frames, the head)"
+        );
+
+        // A page detached at the head; both pages push an edit to the line
+        // the write changes, unflushed.
+        let detached_at = head.version;
+        drop(Page::attach(&fx, "a.md", None).await);
+        named.push(&fx, 1, 10, 17, "n").await;
+        named.landed();
+        unnamed.frames();
+        unnamed.push(&fx, 2, 11, 18, "u").await;
+        named.frames();
+        unnamed.frames();
+        let pushed = "alpha\nBETAnu\ngamma\n";
+        assert_eq!(
+            (session.http_read_view().content, fx.text("a.md")),
+            (pushed.to_owned(), new.to_owned()),
+            "fixture: both pushes are in the head and not in the file"
+        );
+        // Each page's edit on that line, never pushed.
+        let (named_at, unnamed_at) = (8, 9);
+
+        let author = "alpha\nBETAnu!\ngamma\n";
+        let read = fx.base("a.md").await;
+        assert_eq!(read.version, 3, "fixture: the head after both pushes");
+        let written = fx.write("a.md", author, Some(read.clone()), None).await;
+        let named_heard = named.frames();
+        let unnamed_heard = unnamed.frames();
+        let mut resumed = fx
+            .state
+            .doc_sessions
+            .attach(
+                &fx.workspace,
+                "a.md",
+                "w-resumed",
+                Some(Resume {
+                    version: detached_at,
+                    epoch: Some(&epoch),
+                }),
+            )
+            .await
+            .unwrap();
+        let resumed_frames = drained(resumed.take_frames());
+        let landed_once = vec![frame("updates", 3, &[(MCP_CLIENT, false)]), flushed()];
+        assert_eq!(
+            (
+                answer(&written),
+                kinds(&named_heard),
+                kinds(&unnamed_heard),
+                fx.text("a.md"),
+                kinds(&catch_up(&resumed_frames)),
+            ),
+            (
+                answer(&Ok(HostedWritten {
+                    mtime_ns: None,
+                    applied_base: Some(HostedBase {
+                        version: 4,
+                        ..read.clone()
+                    }),
+                })),
+                landed_once.clone(),
+                landed_once,
+                author.to_owned(),
+                vec![frame(
+                    "updates",
+                    detached_at,
+                    &[("named", true), ("unnamed", false), (MCP_CLIENT, false)],
+                )],
+            ),
+            "over pushed edits: (the answer, each page's frames, the file, the updates and \
+             snapshots of a page that resumes at the version it detached at)"
+        );
+
+        // The edits the pages never pushed, sent at the old head, then
+        // mapped through what each page heard since and sent again.
+        let by_author = changes_of(&named_heard[0]);
+        let author_len = author.len() as u64;
+        unnamed
+            .push(&fx, 3, unnamed_at, pushed.len() as u64, "U")
+            .await;
+        named.push(&fx, 3, named_at, pushed.len() as u64, "N").await;
+        let named_stale = named.frames();
+        let unnamed_stale = unnamed.frames();
+        let named_to = mapped(named_at, &by_author);
+        named.push(&fx, 4, named_to, author_len, "N").await;
+        named.landed();
+        let named_landed = named.frames();
+        let unnamed_heard_named = unnamed.frames();
+        let by_named = changes_of(&unnamed_heard_named[0]);
+        let unnamed_to = mapped(mapped(unnamed_at, &by_author), &by_named);
+        unnamed.push(&fx, 5, unnamed_to, author_len + 1, "U").await;
+        let unnamed_landed = unnamed.frames();
+        let mut expected = author.to_owned();
+        expected.insert(named_to as usize, 'N');
+        expected.insert(unnamed_to as usize, 'U');
+        let (loaded, copy_resumed) = fx.loaded_copy("a.md", Some((3, &epoch))).await;
+        let head = session.http_read_view().content;
+        let flushed_now =
+            crate::doc_sessions::flush_session(&session, &fx.workspace, &fx.state.self_writes)
+                .await;
+        let heard: Vec<Value> = [
+            &named_heard,
+            &unnamed_heard,
+            &resumed_frames,
+            &named_stale,
+            &unnamed_stale,
+            &named_landed,
+            &unnamed_heard_named,
+            &unnamed_landed,
+            &named.frames(),
+            &unnamed.frames(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        let conflicts_and_snapshots = heard
+            .iter()
+            .filter(|frame| match frame["type"].as_str() {
+                Some("snapshot") => true,
+                Some("conflict") => frame["active"] == json!(true),
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            (
+                kinds(&named_stale),
+                kinds(&unnamed_stale),
+                kinds(&named_landed),
+                kinds(&unnamed_landed),
+                head,
+                loaded,
+                kinds(&catch_up(&copy_resumed)),
+                flushed_now,
+                fx.text("a.md"),
+                conflicts_and_snapshots,
+            ),
+            (
+                vec![frame("push-stale", 4, &[])],
+                vec![frame("push-stale", 4, &[])],
+                vec![
+                    frame("updates", 4, &[("named", true)]),
+                    frame("push-ok", 5, &[])
+                ],
+                vec![
+                    frame("updates", 5, &[("unnamed", false)]),
+                    frame("push-ok", 6, &[])
+                ],
+                expected.clone(),
+                expected.clone(),
+                vec![frame(
+                    "updates",
+                    3,
+                    &[(MCP_CLIENT, false), ("named", true), ("unnamed", false)]
+                )],
+                true,
+                expected,
+                0,
+            ),
+            "the pages' unpushed edits: (each page's answer at the old head, then once \
+             mapped, the head, a load over a copy, the updates and snapshots of a resume \
+             at the write's head there, the next flush, the file, the conflicts and \
+             snapshots any page heard)"
+        );
+    }
+
+    /// What a hosted write of `text` naming `base` answers over the session
+    /// of `a.md`, which `page` is attached to, beside what a stale answer
+    /// with the live base read before it would be: each with whether the
+    /// session's version and its record are as they were, and the page's
+    /// frames since.
+    async fn judged(
+        fx: &Fixture,
+        page: &mut Page,
+        label: &'static str,
+        text: &str,
+        base: HostedBase,
+    ) -> (Judged, Judged) {
+        let session = Arc::clone(page.handle.session());
+        let before = (session.http_read_view().authority_version, fx.store());
+        let live = fx.base("a.md").await;
+        let written = fx.write("a.md", text, Some(base), None).await;
+        let after = (session.http_read_view().authority_version, fx.store());
+        let stale = Err(HostedTextError::Stale {
+            current_base: Some(live),
+        });
+        (
+            (label, answer(&written), after == before, page.frames()),
+            (label, answer(&stale), true, vec![]),
+        )
+    }
+
+    /// A write's answer, whether the session's version and record are as
+    /// they were, and the page's frames since.
+    type Judged = (&'static str, String, bool, Vec<Value>);
+
+    /// A hosted write's base must name the live head whole: another history,
+    /// another version, another spelling of the key, or the same head with
+    /// another checkpoint (a flush landed between the read and the write),
+    /// and a base a page's push left behind, each answer stale with the
+    /// live base; a session in conflict answers a write conflict. In each
+    /// the session's version, its record and the page's frames are as they
+    /// were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_write_judges_the_whole_base() {
+        let fx = fixture();
+        fx.put("a.md", "one\ntwo\n");
+        let mut page = Page::attach(&fx, "a.md", None).await;
+        let session = Arc::clone(page.handle.session());
+        let text = "one\nTWO\n";
+        let mut seen = Vec::new();
+        let mut owed = Vec::new();
+
+        let live = fx.base("a.md").await;
+        for (label, base) in [
+            (
+                "another history",
+                HostedBase {
+                    epoch: "f".repeat(32),
+                    ..live.clone()
+                },
+            ),
+            (
+                "another version",
+                HostedBase {
+                    version: live.version + 1,
+                    ..live.clone()
+                },
+            ),
+            (
+                "another spelling of the key",
+                HostedBase {
+                    path: "A.md".into(),
+                    ..live.clone()
+                },
+            ),
+        ] {
+            let (judged, stale) = judged(&fx, &mut page, label, text, base).await;
+            seen.push(judged);
+            owed.push(stale);
+        }
+        assert_eq!(
+            seen, owed,
+            "each base of another head: (the answer, version and record as they were, the \
+             page's frames)"
+        );
+        let (mut seen, mut owed) = (Vec::new(), Vec::new());
+
+        page.push(&fx, 0, 3, 8, "!").await;
+        page.frames();
+        let dirty = fx.base("a.md").await;
+        let flushed_now =
+            crate::doc_sessions::flush_session(&session, &fx.workspace, &fx.state.self_writes)
+                .await;
+        page.frames();
+        let flushed = fx.base("a.md").await;
+        assert_eq!(
+            (flushed_now, dirty.version, dirty.epoch == flushed.epoch),
+            (true, flushed.version, true),
+            "fixture: the flush landed and moved the checkpoint alone"
+        );
+        assert_ne!(dirty.checkpoint, flushed.checkpoint);
+        let (judged_now, stale) = judged(&fx, &mut page, "another checkpoint", text, dirty).await;
+        seen.push(judged_now);
+        owed.push(stale);
+
+        page.push(&fx, 1, 0, 9, "0").await;
+        page.frames();
+        let (judged_now, stale) =
+            judged(&fx, &mut page, "a page's push since", text, flushed).await;
+        seen.push(judged_now);
+        owed.push(stale);
+
+        let stat = fx.workspace.stat("a.md").unwrap();
+        session.test_force_conflict("other\n".into(), &stat);
+        page.frames();
+        let live = fx.base("a.md").await;
+        let (judged_now, _) = judged(&fx, &mut page, "a conflicted session", text, live).await;
+        seen.push(judged_now);
+        let conflict = Err(HostedTextError::Other(LlmError::WriteConflict {
+            current_mtime_ns: stat.mtime_ns,
+        }));
+        owed.push(("a conflicted session", answer(&conflict), true, vec![]));
+
+        assert_eq!(
+            seen, owed,
+            "each base the head left behind, and a conflict: (the answer, version and record \
+             as they were, the page's frames)"
+        );
     }
 }

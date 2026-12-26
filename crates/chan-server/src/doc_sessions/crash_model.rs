@@ -1413,7 +1413,7 @@ impl Run {
                 };
                 self.note(ix, &answer);
             }
-            Err(HttpWriteError::Unrecorded) => {
+            Err(HttpWriteError::Unrecorded { .. }) => {
                 self.note(ix, "unrecorded");
                 if let Some(step) = during.step {
                     self.model.unknown.push(step);

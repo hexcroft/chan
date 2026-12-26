@@ -17,7 +17,7 @@ use crate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
 use crate::doc_sessions::{
-    flush_session_under, flush_written_under, DocSession, HttpWriteError, Unflushed,
+    flush_session_under, flush_written_under, DocSession, HttpWriteError, Issue, Unflushed,
 };
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
@@ -4963,6 +4963,7 @@ pub async fn api_write_file(
         if_absent: query_flag(&query.if_absent),
         arrived: Some(arrived),
         at_path: PathLook::NotLooked,
+        claims: None,
     };
     if query.root == Some(FileRoot::Draft) {
         return write_draft_file(
@@ -5196,7 +5197,10 @@ pub(crate) async fn document_writer(
             Arc::clone(workspace),
             path.to_owned(),
         );
-        async move { docs.http_writer(&workspace, &path, may_stage).await }
+        async move {
+            docs.http_writer(&workspace, &path, may_stage, None, None)
+                .await
+        }
     })
     .await;
     match load {
@@ -5261,7 +5265,7 @@ async fn unconflicted_view(
 
 /// How many times a classic write is dispatched to the session that holds
 /// its path, when each one it meets is closed by the time it applies.
-const SESSION_WRITE_DISPATCHES: usize = 4;
+pub(crate) const SESSION_WRITE_DISPATCHES: usize = 4;
 
 /// The workspace a classic write whose session a close took, or turned
 /// removed, is judged again through: the one the tenant's cell holds now.
@@ -5615,33 +5619,48 @@ fn session_write_flush_response(
 pub(crate) enum SessionWrite {
     /// The session holds the text at `version` of the history `epoch`, and
     /// its file holds it: `mtime_ns` is the session's file time once the
-    /// forced flush ended.
+    /// forced flush ended. `checkpoint` is the checkpoint of the session's
+    /// image read with the pair when the session accepted the write, never
+    /// the one its forced flush left.
     Written {
         version: u64,
         epoch: String,
         mtime_ns: Option<i64>,
+        checkpoint: Option<chan_llm::HostedCheckpoint>,
     },
     /// The session holds the text at that pair, and its file is not known
     /// to: the forced flush failed or was not admitted in time, or it found
     /// the session with nothing unwritten and a read of the file did not
     /// give the session's text (the file gone, a look or a read that
     /// failed, another text), or the session turned removed by its end.
-    Unflushed { version: u64, epoch: String },
+    /// `checkpoint` is as [`Self::Written`]'s.
+    Unflushed {
+        version: u64,
+        epoch: String,
+        checkpoint: Option<chan_llm::HostedCheckpoint>,
+    },
     /// The session's own refusal, nothing applied: its outcome, the id of
-    /// the session object that judged the write, and the session's view
-    /// read at the refusal.
+    /// the session object that judged the write, and the session's view and
+    /// the checkpoint of its image, read under the state lock that refused
+    /// it.
     Refused {
         outcome: HttpReplaceOutcome,
         epoch: String,
         view: HttpWriteView,
+        checkpoint: Option<chan_llm::HostedCheckpoint>,
     },
     /// The editors were frozen at the write's first look, before the
     /// session was asked anything.
     Frozen,
     /// The session did not confirm the write as recorded
-    /// ([`HttpWriteError::Unrecorded`]): nothing applied, and the store may
-    /// hold it.
-    Unrecorded,
+    /// ([`HttpWriteError::Unrecorded`]): nothing applied, and where its step
+    /// was `issued` the store may hold it. A write whose waits before its
+    /// issue point outlived its issue deadline ([`Issue::deadline`]) ends
+    /// here too, `issued` false.
+    Unrecorded { issued: bool },
+    /// The write's caller let it go before its issue point
+    /// ([`HttpWriteError::Cancelled`]): nothing stored, applied or written.
+    Cancelled,
     /// The text is past the session's limit, as its error says.
     TooLarge(String),
     /// The look at the path failed.
@@ -5658,8 +5677,10 @@ impl SessionWrite {
     /// pair and the file's time for [`Self::Written`], 503
     /// `write_unflushed` with the pair for [`Self::Unflushed`], the
     /// session's refusal as [`session_replace_response`] answers it, 503
-    /// with `Retry-After` for frozen editors, 503 `write_unrecorded`, 413,
-    /// the look's error, the failed job's 500, and `None` for
+    /// with `Retry-After` for frozen editors, 503 `write_unrecorded` for a
+    /// write not recorded, issued or not, and for one its caller let go
+    /// (which a route's write never is: nothing was applied either way),
+    /// 413, the look's error, the failed job's 500, and `None` for
     /// [`Self::Gone`]: the route judges the write again by what holds the
     /// path now.
     pub(crate) fn into_response(self) -> Option<Response> {
@@ -5668,13 +5689,14 @@ impl SessionWrite {
                 version,
                 epoch,
                 mtime_ns,
+                ..
             } => Some(session_write_flush_response(
                 true,
                 version,
                 || ended_write_view(version, mtime_ns),
                 Some(epoch),
             )),
-            Self::Unflushed { version, epoch } => Some(session_write_flush_response(
+            Self::Unflushed { version, epoch, .. } => Some(session_write_flush_response(
                 false,
                 version,
                 || ended_write_view(version, None),
@@ -5684,9 +5706,10 @@ impl SessionWrite {
                 outcome,
                 epoch,
                 view,
+                ..
             } => session_replace_response(outcome, Some(&epoch), || view),
             Self::Frozen => Some(editors_frozen_response("write")),
-            Self::Unrecorded => Some(write_unrecorded_response()),
+            Self::Unrecorded { .. } | Self::Cancelled => Some(write_unrecorded_response()),
             Self::TooLarge(error) => Some(err(StatusCode::PAYLOAD_TOO_LARGE, error)),
             Self::Look(error) => Some(err_from(&error)),
             Self::Task(failed) => Some(failed.into_response()),
@@ -5712,7 +5735,7 @@ fn ended_write_view(version: u64, mtime_ns: Option<i64>) -> HttpWriteView {
 
 /// Whose lease a whole-text write through a document session runs under
 /// ([`write_session_under`]).
-enum WriteLease {
+pub(crate) enum WriteLease {
     /// The write's own admission to the session's path: kept through the
     /// forced flush where the session holds no file time, else let go after
     /// the identity check, the forced flush then admitted to the path again.
@@ -5757,16 +5780,19 @@ async fn write_via_session(
         content,
         WriteLease::Admitted(held),
         None,
+        crate::doc_sessions::HTTP_CLIENT,
+        Issue::unbounded(),
     )
     .await
     .into_response()
 }
 
 /// Write `content` through `session` under `lease`: CAS against the
-/// session token, apply as a `$http` update, force and await a flush, and
-/// end with the post-flush token. The classic write answers each end
-/// ([`SessionWrite::into_response`]) in the disk path's status shapes (200
-/// WriteResponse, 409 WriteConflictBody); a failed forced flush is
+/// session token, apply as one update of `author` (a classic write's
+/// `$http`), force and await a flush, and end with the post-flush token.
+/// The classic write answers each end ([`SessionWrite::into_response`]) in
+/// the disk path's status shapes (200 WriteResponse, 409
+/// WriteConflictBody); a failed forced flush is
 /// [`SessionWrite::Unflushed`], 503 with the content retained in the
 /// session. As on the disk path, a stale token whose body is byte-identical
 /// to the authority text is written (token-adopt) instead of refused,
@@ -5826,7 +5852,13 @@ async fn write_via_session(
 /// caller's check of the merged text (`accept`, [`replace_held_validated`])
 /// is handed to the session, which asks it of that merge alone: its refusal
 /// is [`SessionWrite::Refused`] with the stale outcome, nothing applied.
-async fn write_session_under(
+///
+/// `issue` is the session's ([`Issue`]): a route's write passes
+/// [`Issue::unbounded`]. With a deadline, the look at the path ends by it
+/// too, past it [`SessionWrite::Unrecorded`] with nothing issued; a set flag
+/// at the session's issue point is [`SessionWrite::Cancelled`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_session_under(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<DocSession>,
@@ -5834,6 +5866,8 @@ async fn write_session_under(
     content: &str,
     lease: WriteLease,
     accept: Option<&crate::doc_sessions::MergedCheck>,
+    author: &str,
+    issue: Issue<'_>,
 ) -> SessionWrite {
     use crate::doc_sessions::DocReplaceOutcome;
 
@@ -5857,8 +5891,14 @@ async fn write_session_under(
                 let _cover = cover;
                 workspace.classify_workspace_path(&path)
             }
-        })
-        .await;
+        });
+        let look = match issue.deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline.into(), look).await {
+                Ok(look) => look,
+                Err(_) => return SessionWrite::Unrecorded { issued: false },
+            },
+            None => look.await,
+        };
         preconditions.at_path = match look {
             Ok(Ok(chan_workspace::WorkspacePath::Regular(stat))) => PathLook::File {
                 mtime_ns: stat.mtime_ns,
@@ -5886,13 +5926,14 @@ async fn write_session_under(
         .replace_document(
             workspace,
             &state.self_writes,
-            crate::doc_sessions::HTTP_CLIENT,
+            author,
             content,
             preconditions,
             state.doc_sessions.freezes(),
             state.doc_sessions.write_deadline_length(),
             cover,
             accept,
+            issue,
         )
         .await
     {
@@ -5906,18 +5947,27 @@ async fn write_session_under(
             // session takes the text whole and applies no change set.
             return SessionWrite::TooLarge(e.to_string());
         }
-        Err(HttpWriteError::Unrecorded) => return SessionWrite::Unrecorded,
+        Err(HttpWriteError::Unrecorded { issued }) => {
+            return SessionWrite::Unrecorded { issued };
+        }
+        Err(HttpWriteError::Cancelled) => return SessionWrite::Cancelled,
     };
-    let (applied, epoch) = match outcome {
+    let (applied, epoch, checkpoint) = match outcome {
         DocReplaceOutcome::Applied {
             applied_version,
             applied_epoch,
-        } => (applied_version, applied_epoch),
-        DocReplaceOutcome::Refused { outcome, epoch } => {
+            applied_checkpoint,
+        } => (applied_version, applied_epoch, applied_checkpoint),
+        DocReplaceOutcome::Refused {
+            outcome,
+            epoch,
+            seen,
+        } => {
             return SessionWrite::Refused {
                 outcome,
                 epoch,
-                view: session.http_write_view(),
+                view: seen.view,
+                checkpoint: seen.checkpoint,
             };
         }
     };
@@ -5944,11 +5994,13 @@ async fn write_session_under(
             version: applied,
             epoch,
             mtime_ns: session.http_write_view().disk_mtime_ns,
+            checkpoint,
         }
     } else {
         SessionWrite::Unflushed {
             version: applied,
             epoch,
+            checkpoint,
         }
     }
 }
@@ -6146,6 +6198,8 @@ async fn replace_held_checked(
                 &text,
                 WriteLease::Held(cover),
                 accept.as_deref(),
+                crate::doc_sessions::HTTP_CLIENT,
+                Issue::unbounded(),
             )
             .await;
             HeldReplace::Session(written)
@@ -6180,7 +6234,7 @@ async fn replace_held_checked(
 /// head nothing was typed over. Read the other way round, a push landing in
 /// between would give a view that names the typed text's own version, and
 /// the write would replace that text unseen.
-fn held_preconditions(session: &DocSession) -> WritePreconditions {
+pub(crate) fn held_preconditions(session: &DocSession) -> WritePreconditions {
     let view = session.http_write_view();
     if session.holds_history() {
         return WritePreconditions::default();
@@ -43998,7 +44052,7 @@ mod text_safety_tests {
             HeldReplace::Session(SessionWrite::Written { version, epoch, .. }) => {
                 format!("written at {version} of {epoch}")
             }
-            HeldReplace::Session(SessionWrite::Unflushed { version, epoch }) => {
+            HeldReplace::Session(SessionWrite::Unflushed { version, epoch, .. }) => {
                 format!("unflushed at {version} of {epoch}")
             }
             HeldReplace::Session(SessionWrite::Refused { outcome, .. }) => match outcome {
@@ -44013,7 +44067,8 @@ mod text_safety_tests {
             }
             .to_string(),
             HeldReplace::Session(SessionWrite::Frozen) => "the session's editors frozen".into(),
-            HeldReplace::Session(SessionWrite::Unrecorded) => "unrecorded".into(),
+            HeldReplace::Session(SessionWrite::Unrecorded { .. }) => "unrecorded".into(),
+            HeldReplace::Session(SessionWrite::Cancelled) => "cancelled".into(),
             HeldReplace::Session(SessionWrite::TooLarge(error)) => format!("too large: {error}"),
             HeldReplace::Session(SessionWrite::Look(error)) => format!("look failed: {error}"),
             HeldReplace::Session(SessionWrite::Task(_)) => "the look's job failed".into(),
