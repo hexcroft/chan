@@ -1,0 +1,2949 @@
+#!/usr/bin/env python3
+"""Walk the chan-server sources and check the path gate's structural rules.
+
+The walk reads every Rust file of the server crate without compiling it:
+
+- A Rust token lexer and an item parser read each file. An unterminated
+  literal or comment, an unknown character, an unbalanced delimiter, invalid
+  item syntax or an item form the parser does not know is a finding: the
+  walk fails closed rather than skip text it cannot read.
+- Item bodies stay token trees, so the toolchain's `rustfmt` parses every
+  file the walk enumerates as its own input: the file's bytes go to
+  `rustfmt --edition 2021 --emit stdout` on stdin with no path argument, so
+  no attribute can drop a child module from the parse and nothing is
+  written. Exit 0 with an empty stderr passes and stdout is discarded, so a
+  formatting difference never counts. Exit 1 with a parse diagnostic is a
+  finding at the diagnostic's line and column. rustfmt exits 101 after the
+  lexer's fatal diagnostics (E0748, E0758, E0762, E0763, E0765, E0766,
+  E0767: an unterminated string, char, byte or block comment), so that
+  status with one of those codes and no panic text is a finding too. Any
+  other status, an exit 1 without a parse diagnostic, stderr on exit 0 or a
+  missing rustfmt cannot be trusted and exits 2. The set of files fed must
+  equal the set of files read; a file that cannot be read is its own
+  finding and is not fed.
+- `cfg` and `cfg_attr` predicates are evaluated over the production
+  configurations: linux, macos and windows, each with no default features,
+  with `embeddings` and with `embeddings` plus `embed-model`, with `test`
+  false, `panic = "unwind"` and `chan_gate_probe` unset. `debug_assertions`
+  is a profile, not a configuration: each configuration is evaluated under
+  both profiles and reachability is the union (no `cfg` in the tree reads
+  it today). An unknown key anywhere in a file, statements and `cfg!`
+  included, is a finding; a module whose `cfg` cannot be evaluated is taken
+  as reached, so its file is still read.
+- Reachability follows `mod` declarations from the crate root in two
+  traversals, production and test (the same configurations with `test`
+  true), honouring `cfg`, `cfg_attr` (which may produce `cfg` and `path`)
+  and a file-head `#![cfg]`. Out-of-line modules resolve as rustc resolves
+  them: `mod c;` in a crate root, a `mod.rs` or a `#[path]` file means
+  `<dir>/c.rs` or `<dir>/c/mod.rs`, in any other `a/b.rs` it means
+  `a/b/c.rs` or `a/b/c/mod.rs`; an inline `mod x` adds `x/`; `#[path]` is
+  relative to the declaring file's directory, and inside an inline module
+  to that module's directory (the file's directory, the file's own module
+  name when it is not a `mod.rs`, then each inline module's name), while a
+  `#[path]` on an inline module names that module's directory. Both
+  candidates existing, or neither, is a finding, as is a module declared
+  inside a body or a macro and an `include!`.
+- Each file gets a class: probe-only when the one recognized probe-only
+  declaration names it (`mod gate_probe;` in `routes/mod.rs` under exactly
+  `#[cfg(any(chan_gate_probe = ".."))]` over the seven probe values);
+  trusted when its module path is under `crate::path_gate`; walked when the
+  production traversal reaches it; test-only when only the test traversal
+  does. A file no traversal reaches, another module gated on
+  `chan_gate_probe` and a near miss of the probe-only declaration are
+  findings.
+- The writer inventory: every bare `pub fn` at depth one of an inherent
+  `impl Workspace` block in the workspace crate must be listed in the
+  policy's inventory table with its class, every listed name must exist,
+  and no `op_*` fn of an impl in a walked or trusted server file may share
+  a name with the inventory. `pub(crate)` and narrower are not part of the
+  public surface and are not counted.
+
+Usage:
+
+  check-path-gate-walk.py [--root DIR] [--policy FILE] [--rustfmt CMD]
+                          [--check-inventory-only | --check-structure-only]
+                          [-v]
+
+  --root DIR       repository root to walk (default: this script's repo)
+  --policy FILE    JSON object overriding fields of the default policy
+  --rustfmt CMD    rustfmt command (default `rustfmt`), run with the root as
+                   its working directory when the root holds
+                   rust-toolchain.toml, else this script's repository, so
+                   the pinned toolchain parses fixture trees too;
+                   RUSTUP_TOOLCHAIN is removed from its environment so the
+                   toolchain file decides
+  --check-structure-only   lexer, parser, rustfmt, cfg, reachability and
+                   classes only
+  --check-inventory-only   the writer inventory only (the server crate is
+                   still parsed for its `op_*` names)
+  -v               per-pass counts and timings on stderr
+
+The policy file is one JSON object; each key replaces the default field of
+the same name and any other key is refused:
+
+  server_src, crate_root, workspace_src, trusted_module, probe_file,
+  probe_parent_module, probe_module: strings (paths are
+      repository-relative with `/`)
+  target_oses: list of strings; feature_sets: list of lists of strings
+  probe_values, denied_names, denied_fields, denied_types, denied_paths,
+      collision_names: lists of strings
+  inventory: object mapping a method name to its class, one of content,
+      sidecar, settings, derived, recovery, handles, raw-paths,
+      maintenance, plans, reads
+  collision_sites: list of {file, fn, receiver, name, output}
+  output_exceptions: list of {file, fn, call, destination, output}
+  wrappers: list of {file, fn, parameter}
+  wrapper_calls: list of {file, fn, call, destination}
+
+Exits 0 when everything passes, 1 with one line per finding otherwise, and 2
+when it cannot run (bad arguments or policy, a missing crate root, rustfmt
+missing or failing in a way that is not a parse diagnostic).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import dataclasses
+import gc
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Iterator, Optional, Union
+
+SCRIPT_ROOT = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------------------
+# Findings
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule: str
+    file: str
+    line: int
+    col: int
+    message: str
+
+    def sort_key(self) -> tuple[str, int, int, str, str]:
+        return (self.file, self.line, self.col, self.rule, self.message)
+
+    def render(self) -> str:
+        return f"{self.file}:{self.line}:{self.col}: {self.rule}: {self.message}"
+
+
+class CannotRun(Exception):
+    """The walk cannot run: the exit-2 case."""
+
+
+def print_findings(findings: Iterable[Finding], stream=None) -> None:
+    out = stream if stream is not None else sys.stderr
+    for finding in sorted(findings, key=Finding.sort_key):
+        print(f"error: {finding.render()}", file=out)
+
+
+# ---------------------------------------------------------------------------
+# Lexer
+# ---------------------------------------------------------------------------
+
+IDENT = "ident"
+RAW_IDENT = "raw_ident"
+LIFETIME = "lifetime"
+CHAR = "char"
+BYTE = "byte"
+STR = "str"
+BYTE_STR = "byte_str"
+C_STR = "c_str"
+RAW_STR = "raw_str"
+RAW_BYTE_STR = "raw_byte_str"
+RAW_C_STR = "raw_c_str"
+INT = "int"
+FLOAT = "float"
+PUNCT = "punct"
+OPEN = "open"
+CLOSE = "close"
+DOC_OUTER = "doc_outer"
+DOC_INNER = "doc_inner"
+
+STRING_KINDS = frozenset({STR, BYTE_STR, C_STR, RAW_STR, RAW_BYTE_STR, RAW_C_STR})
+LITERAL_KINDS = STRING_KINDS | {CHAR, BYTE, INT, FLOAT}
+
+
+@dataclass(slots=True)
+class Token:
+    kind: str
+    text: str
+    line: int
+    col: int
+    offset: int
+
+
+class LexError(Exception):
+    def __init__(self, message: str, line: int, col: int) -> None:
+        super().__init__(f"{line}:{col}: {message}")
+        self.message = message
+        self.line = line
+        self.col = col
+
+
+class DelimiterError(LexError):
+    """Unbalanced or mismatched delimiters."""
+
+
+# One alternation tried at every position. The literal forms with a prefix
+# come before identifiers so `b"x"` is not read as `b` then a string, char
+# literals come before lifetimes so `'a'` is a char, and each unterminated
+# form has its own alternative so it fails by name instead of falling
+# through to punctuation.
+_LEXER = re.compile(
+    r"""
+    (?P<ws>[ \t\n\r\x0b\x0c\x85\u200e\u200f\u2028\u2029]+)
+  | (?P<lc>//[^\n]*)
+  | (?P<bc>/\*)
+  | (?P<rawstr>(?:br|cr|r)(?P<hashes>\#*)"(?s:.*?)"(?P=hashes))
+  | (?P<rawbad>(?:br|cr|r)\#*")
+  | (?P<str>[bc]?"[^"\\]*(?:\\(?s:.)[^"\\]*)*")
+  | (?P<strbad>[bc]?")
+  | (?P<byte>b'(?:[^'\\\n\r\t]|\\(?:x[0-9a-fA-F]{2}|[^\n]))')
+  | (?P<bytebad>b')
+  | (?P<char>'(?:[^'\\\n\r\t]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]*\}|[^\n]))')
+  | (?P<lifetime>'(?:r\#)?[^\W\d]\w*)
+  | (?P<charbad>')
+  | (?P<rawident>r\#[^\W\d]\w*)
+  | (?P<ident>[^\W\d]\w*)
+  | (?P<num>(?:0b[0-9_]*|0o[0-9_]*|0x[0-9a-fA-F_]*|[0-9][0-9_]*)
+        (?P<frac>\.(?![.]|[^\W\d])(?:[0-9][0-9_]*(?:[eE][+-]?[0-9_]*)?)?
+               |[eE][+-]?[0-9_]*)?
+        (?:[^\W\d]\w*)?)
+  | (?P<punct>>>=|<<=|\.\.\.|\.\.=|::|->|=>|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|/=
+        |%=|\^=|&=|\|=|<<|>>|\.\.|[-+*/%^!&|=<>@.,;:\#$?~])
+  | (?P<open>[(\[{])
+  | (?P<close>[)\]}])
+  | (?P<bad>(?s:.))
+    """,
+    re.VERBOSE,
+)
+_BLOCK_MARK = re.compile(r"/\*|\*/")
+_UNTERMINATED = {
+    "rawbad": "unterminated raw string",
+    "strbad": "unterminated string",
+    "bytebad": "unterminated byte literal",
+    "charbad": "unterminated or invalid character literal",
+}
+_STRING_PREFIX = {"b": BYTE_STR, "c": C_STR}
+_RAW_PREFIX = {"br": RAW_BYTE_STR, "cr": RAW_C_STR}
+
+
+def _block_comment_end(text: str, start: int) -> int:
+    """The offset just past the block comment opening at `start`, counting
+    nested comments, or -1 when it never closes."""
+    depth = 0
+    pos = start
+    while True:
+        mark = _BLOCK_MARK.search(text, pos)
+        if mark is None:
+            return -1
+        depth += 1 if mark.group() == "/*" else -1
+        pos = mark.end()
+        if depth == 0:
+            return pos
+
+
+def lex(text: str) -> list[Token]:
+    """Every token of `text` except whitespace and plain comments; doc
+    comments stay as tokens since they are attributes."""
+    tokens: list[Token] = []
+    append = tokens.append
+    pos = 1 if text.startswith("\ufeff") else 0
+    end_of_text = len(text)
+    line = 1
+    line_start = pos
+    while pos < end_of_text:
+        restart = -1
+        for match in _LEXER.finditer(text, pos):
+            kind = match.lastgroup
+            start = match.start()
+            if kind == "ws":
+                value = match.group()
+                newlines = value.count("\n")
+                if newlines:
+                    line += newlines
+                    line_start = start + value.rfind("\n") + 1
+                continue
+            col = start - line_start + 1
+            if kind == "ident":
+                append(Token(IDENT, match.group(), line, col, start))
+            elif kind == "punct":
+                append(Token(PUNCT, match.group(), line, col, start))
+            elif kind == "open":
+                append(Token(OPEN, match.group(), line, col, start))
+            elif kind == "close":
+                append(Token(CLOSE, match.group(), line, col, start))
+            elif kind == "lc":
+                value = match.group()
+                if value.startswith("///") and not value.startswith("////"):
+                    append(Token(DOC_OUTER, value, line, col, start))
+                elif value.startswith("//!"):
+                    append(Token(DOC_INNER, value, line, col, start))
+            elif kind == "num":
+                value = match.group()
+                if match.group("frac") is not None:
+                    number_kind = FLOAT
+                elif value[:2] in ("0x", "0b", "0o"):
+                    number_kind = INT
+                elif value.endswith(("f32", "f64")):
+                    number_kind = FLOAT
+                else:
+                    number_kind = INT
+                append(Token(number_kind, value, line, col, start))
+            elif kind == "str" or kind == "rawstr":
+                value = match.group()
+                if kind == "str":
+                    literal_kind = _STRING_PREFIX.get(value[0], STR)
+                else:
+                    literal_kind = _RAW_PREFIX.get(value[:2], RAW_STR)
+                append(Token(literal_kind, value, line, col, start))
+                newlines = value.count("\n")
+                if newlines:
+                    line += newlines
+                    line_start = start + value.rfind("\n") + 1
+            elif kind == "lifetime":
+                append(Token(LIFETIME, match.group(), line, col, start))
+            elif kind == "char":
+                append(Token(CHAR, match.group(), line, col, start))
+            elif kind == "byte":
+                append(Token(BYTE, match.group(), line, col, start))
+            elif kind == "rawident":
+                append(Token(RAW_IDENT, match.group(), line, col, start))
+            elif kind == "bc":
+                close = _block_comment_end(text, start)
+                if close < 0:
+                    raise LexError("unterminated block comment", line, col)
+                value = text[start:close]
+                if value.startswith("/*!"):
+                    append(Token(DOC_INNER, value, line, col, start))
+                elif value.startswith("/**") and value[3:4] not in ("*", "/"):
+                    append(Token(DOC_OUTER, value, line, col, start))
+                newlines = value.count("\n")
+                if newlines:
+                    line += newlines
+                    line_start = start + value.rfind("\n") + 1
+                restart = close
+                break
+            elif kind in _UNTERMINATED:
+                raise LexError(_UNTERMINATED[kind], line, col)
+            else:
+                raise LexError(f"unknown character {match.group()!r}", line, col)
+        else:
+            break
+        pos = restart
+    return tokens
+
+
+def ident_name(token: Token) -> str:
+    """An identifier's name, without the `r#` of a raw identifier."""
+    return token.text[2:] if token.kind == RAW_IDENT else token.text
+
+
+# ---------------------------------------------------------------------------
+# Token trees
+# ---------------------------------------------------------------------------
+
+_CLOSER = {"(": ")", "[": "]", "{": "}"}
+
+
+@dataclass(slots=True)
+class Group:
+    open: Token
+    close: Token
+    children: list
+
+    @property
+    def delim(self) -> str:
+        return self.open.text
+
+
+Tree = Union[Token, Group]
+
+
+def build_trees(tokens: list[Token]) -> list[Tree]:
+    """Group tokens into delimited groups; unbalanced or mismatched
+    delimiters fail."""
+    stack: list[list[Tree]] = [[]]
+    opens: list[Token] = []
+    for token in tokens:
+        kind = token.kind
+        if kind == OPEN:
+            opens.append(token)
+            stack.append([])
+        elif kind == CLOSE:
+            if not opens:
+                raise DelimiterError(
+                    f"unexpected closing delimiter `{token.text}`", token.line, token.col
+                )
+            opener = opens.pop()
+            if _CLOSER[opener.text] != token.text:
+                raise DelimiterError(
+                    f"mismatched closing delimiter `{token.text}` for `{opener.text}` "
+                    f"opened at {opener.line}:{opener.col}",
+                    token.line,
+                    token.col,
+                )
+            children = stack.pop()
+            stack[-1].append(Group(opener, token, children))
+        else:
+            stack[-1].append(token)
+    if opens:
+        opener = opens[-1]
+        raise DelimiterError(f"unclosed delimiter `{opener.text}`", opener.line, opener.col)
+    return stack[0]
+
+
+def tree_position(tree: Tree) -> tuple[int, int]:
+    token = tree.open if isinstance(tree, Group) else tree
+    return token.line, token.col
+
+
+def iter_tokens(trees: Iterable[Tree]) -> Iterator[Token]:
+    """Every token of `trees` in source sequence, delimiters included."""
+    for tree in trees:
+        if isinstance(tree, Group):
+            yield tree.open
+            yield from iter_tokens(tree.children)
+            yield tree.close
+        else:
+            yield tree
+
+
+def split_top(trees: list[Tree], separator: str = ",", angle: bool = False) -> list[list[Tree]]:
+    """Split `trees` on a top-level punctuation token. With `angle`, a
+    separator inside `<...>` does not split, for type and parameter lists."""
+    parts: list[list[Tree]] = [[]]
+    depth = 0
+    for tree in trees:
+        if isinstance(tree, Token) and tree.kind == PUNCT:
+            if angle and tree.text in _ANGLE_DELTA:
+                depth = max(0, depth + _ANGLE_DELTA[tree.text])
+            elif tree.text == separator and depth == 0:
+                parts.append([])
+                continue
+        parts[-1].append(tree)
+    return parts
+
+
+# The change in angle-bracket depth a punctuation token makes, counting
+# each `<` or `>` it holds, so `>>` closes two generic lists.
+_ANGLE_DELTA = {"<": 1, "<<": 2, "<=": 1, "<<=": 2, ">": -1, ">>": -2, ">=": -1, ">>=": -2}
+
+
+# ---------------------------------------------------------------------------
+# Item parser
+# ---------------------------------------------------------------------------
+
+
+class ParseError(Exception):
+    def __init__(self, message: str, line: int, col: int) -> None:
+        super().__init__(f"{line}:{col}: {message}")
+        self.message = message
+        self.line = line
+        self.col = col
+
+
+@dataclass
+class Attribute:
+    inner: bool
+    path: str
+    args: Optional[Group]
+    value: list
+    line: int
+    col: int
+    doc: bool = False
+    # Parsed `cfg` predicate or `cfg_attr` expansion, filled on first use.
+    cache: object = field(default=None, repr=False, compare=False)
+
+
+@dataclass
+class Param:
+    attrs: list
+    pattern: list
+    ty: list
+    is_self: bool
+    line: int
+    col: int
+
+
+@dataclass
+class Field:
+    name: str
+    vis: str
+    attrs: list
+    ty: list
+    line: int
+    col: int
+
+
+@dataclass
+class Variant:
+    name: str
+    attrs: list
+    shape: str
+    fields: list
+    discriminant: list
+    line: int
+    col: int
+
+
+@dataclass
+class UseLeaf:
+    """One imported path of a `use` tree: its segments (a leading `::`
+    segment marks a path from the extern prelude, and a group's `self`
+    stays as the last segment, so `use a::{self}` is `a`, `self`), its `as`
+    name (`_` for `as _`) and whether it is a glob."""
+
+    path: tuple
+    alias: Optional[str]
+    glob: bool
+    line: int
+    col: int
+
+
+@dataclass
+class Item:
+    kind: str
+    name: str
+    vis: str
+    attrs: list
+    line: int
+    col: int
+    end_line: int = 0
+    # Every tree of the item, its outer attributes included.
+    tokens: list = field(default_factory=list, repr=False)
+    inner_attrs: list = field(default_factory=list)
+    # Children of an inline `mod`, an `impl`, a `trait` or an `extern` block.
+    items: list = field(default_factory=list)
+    inline: bool = False
+    # A fn body, a macro invocation's group or a `macro_rules!` body.
+    body: Optional[Group] = field(default=None, repr=False)
+    generics: list = field(default_factory=list, repr=False)
+    where: list = field(default_factory=list, repr=False)
+    params: list = field(default_factory=list, repr=False)
+    ret: list = field(default_factory=list, repr=False)
+    qualifiers: tuple = ()
+    abi: Optional[str] = None
+    self_type: list = field(default_factory=list, repr=False)
+    trait_ref: list = field(default_factory=list, repr=False)
+    negative: bool = False
+    shape: str = ""
+    fields: list = field(default_factory=list)
+    variants: list = field(default_factory=list)
+    use_leaves: list = field(default_factory=list)
+    ty: list = field(default_factory=list, repr=False)
+    value: list = field(default_factory=list, repr=False)
+    bounds: list = field(default_factory=list, repr=False)
+    macro_path: str = ""
+    rename: Optional[str] = None
+
+
+# Strict and reserved keywords of edition 2021: never a name unless raw.
+KEYWORDS = frozenset(
+    """as async await break const continue crate dyn else enum extern false fn
+    for if impl in let loop match mod move mut pub ref return self Self static
+    struct super trait true type unsafe use where while abstract become box do
+    final macro override priv try typeof unsized virtual yield""".split()
+)
+
+MODULE = "module"
+IMPL = "impl"
+TRAIT = "trait"
+EXTERN = "extern"
+
+
+def _is_kw(tree: object, word: str) -> bool:
+    return isinstance(tree, Token) and tree.kind == IDENT and tree.text == word
+
+
+def _is_punct(tree: object, text: str) -> bool:
+    return isinstance(tree, Token) and tree.kind == PUNCT and tree.text == text
+
+
+def _is_group(tree: object, delim: str) -> bool:
+    return isinstance(tree, Group) and tree.open.text == delim
+
+
+def _name_of(tree: object) -> Optional[str]:
+    """The name a token spells when it can name an item, else None."""
+    if isinstance(tree, Token):
+        if tree.kind == RAW_IDENT:
+            return tree.text[2:]
+        if tree.kind == IDENT and tree.text not in KEYWORDS and tree.text != "_":
+            return tree.text
+    return None
+
+
+def str_value(token: object) -> Optional[str]:
+    """The text of a plain or raw string literal without escapes, else None."""
+    if not isinstance(token, Token):
+        return None
+    if token.kind == STR:
+        inner = token.text[1:-1]
+        return None if "\\" in inner else inner
+    if token.kind == RAW_STR:
+        hashes = len(token.text) - len(token.text.lstrip("r#")) - 1
+        return token.text[2 + hashes : len(token.text) - 1 - hashes]
+    return None
+
+
+def _attribute(children: list, inner: bool, anchor: Token) -> Attribute:
+    """An attribute from the trees inside its brackets: a path, then nothing,
+    `= value` or one delimited group. `unsafe(..)` wraps another attribute."""
+    if (
+        len(children) == 2
+        and _is_kw(children[0], "unsafe")
+        and _is_group(children[1], "(")
+    ):
+        children = children[1].children
+    index = 0
+    segments: list[str] = []
+    if children and _is_punct(children[0], "::"):
+        segments.append("")
+        index = 1
+    while True:
+        if index >= len(children) or not isinstance(children[index], Token):
+            raise ParseError("expected an attribute path", anchor.line, anchor.col)
+        token = children[index]
+        if token.kind not in (IDENT, RAW_IDENT):
+            raise ParseError("expected an attribute path", token.line, token.col)
+        segments.append(ident_name(token))
+        index += 1
+        if index < len(children) and _is_punct(children[index], "::"):
+            index += 1
+            continue
+        break
+    path = "::".join(segments)
+    args: Optional[Group] = None
+    value: list = []
+    if index < len(children):
+        rest = children[index]
+        if _is_punct(rest, "="):
+            value = children[index + 1 :]
+            if not value:
+                raise ParseError(f"attribute `{path}` has `=` and no value", anchor.line, anchor.col)
+        elif isinstance(rest, Group) and index == len(children) - 1:
+            args = rest
+        else:
+            line, col = tree_position(rest)
+            raise ParseError(f"unexpected token in attribute `{path}`", line, col)
+    return Attribute(inner, path, args, value, anchor.line, anchor.col)
+
+
+def _doc_attribute(token: Token) -> Attribute:
+    return Attribute(token.kind == DOC_INNER, "doc", None, [token], token.line, token.col, doc=True)
+
+
+class _Parser:
+    def __init__(self, trees: list, end: Optional[Token]) -> None:
+        self.trees = trees
+        self.index = 0
+        self.end = end
+
+    def peek(self, offset: int = 0) -> Optional[Tree]:
+        position = self.index + offset
+        return self.trees[position] if position < len(self.trees) else None
+
+    def take(self) -> Tree:
+        tree = self.trees[self.index]
+        self.index += 1
+        return tree
+
+    def at_end(self) -> bool:
+        return self.index >= len(self.trees)
+
+    def error(self, message: str, tree: Optional[Tree] = None) -> ParseError:
+        if tree is None:
+            tree = self.peek()
+        if tree is None:
+            if self.end is not None:
+                return ParseError(message, self.end.line, self.end.col)
+            last = self.trees[-1] if self.trees else None
+            line, col = tree_position(last) if last is not None else (1, 1)
+            return ParseError(message, line, col)
+        line, col = tree_position(tree)
+        return ParseError(message, line, col)
+
+    def describe(self) -> str:
+        tree = self.peek()
+        if tree is None:
+            return "the end of the block"
+        if isinstance(tree, Group):
+            return f"`{tree.open.text}`"
+        return f"`{tree.text}`"
+
+    def expect_kw(self, word: str) -> Token:
+        tree = self.peek()
+        if not _is_kw(tree, word):
+            raise self.error(f"expected `{word}`, found {self.describe()}")
+        self.index += 1
+        return tree
+
+    def expect_punct(self, text: str) -> Token:
+        tree = self.peek()
+        if not _is_punct(tree, text):
+            raise self.error(f"expected `{text}`, found {self.describe()}")
+        self.index += 1
+        return tree
+
+    def expect_name(self, what: str) -> str:
+        name = _name_of(self.peek())
+        if name is None:
+            raise self.error(f"expected {what} name, found {self.describe()}")
+        self.index += 1
+        return name
+
+    def inner_attributes(self) -> list[Attribute]:
+        attrs: list[Attribute] = []
+        while True:
+            tree = self.peek()
+            if isinstance(tree, Token) and tree.kind == DOC_INNER:
+                attrs.append(_doc_attribute(tree))
+                self.index += 1
+            elif (
+                _is_punct(tree, "#")
+                and _is_punct(self.peek(1), "!")
+                and _is_group(self.peek(2), "[")
+            ):
+                group = self.peek(2)
+                attrs.append(_attribute(group.children, True, tree))
+                self.index += 3
+            else:
+                return attrs
+
+    def outer_attributes(self) -> list[Attribute]:
+        attrs: list[Attribute] = []
+        while True:
+            tree = self.peek()
+            if isinstance(tree, Token) and tree.kind == DOC_OUTER:
+                attrs.append(_doc_attribute(tree))
+                self.index += 1
+            elif isinstance(tree, Token) and tree.kind == DOC_INNER:
+                raise self.error("an inner doc comment is only allowed at the start of a block")
+            elif _is_punct(tree, "#") and _is_group(self.peek(1), "["):
+                attrs.append(_attribute(self.peek(1).children, False, tree))
+                self.index += 2
+            elif _is_punct(tree, "#") and _is_punct(self.peek(1), "!"):
+                raise self.error("an inner attribute is only allowed at the start of a block")
+            else:
+                return attrs
+
+    def visibility(self) -> str:
+        if not _is_kw(self.peek(), "pub"):
+            return ""
+        group = self.peek(1)
+        if _is_group(group, "("):
+            inner = group.children
+            if len(inner) == 1 and isinstance(inner[0], Token) and inner[0].text in (
+                "crate",
+                "self",
+                "super",
+            ) and inner[0].kind == IDENT:
+                self.index += 2
+                return f"pub({inner[0].text})"
+            if inner and _is_kw(inner[0], "in"):
+                path = _path_text(inner[1:])
+                if path is None:
+                    raise self.error("expected a module path after `pub(in`", group)
+                self.index += 2
+                return f"pub(in {path})"
+        self.index += 1
+        return "pub"
+
+    def take_until(self, stop_words: frozenset, stop_puncts: frozenset, stop_brace: bool) -> list:
+        """Trees up to a stop keyword, punctuation or brace group at angle
+        depth zero; generics keep their `<...>` together."""
+        taken: list = []
+        depth = 0
+        while not self.at_end():
+            tree = self.peek()
+            if depth == 0:
+                if isinstance(tree, Token) and tree.kind == IDENT and tree.text in stop_words:
+                    break
+                if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in stop_puncts:
+                    break
+                if stop_brace and _is_group(tree, "{"):
+                    break
+            if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in _ANGLE_DELTA:
+                depth += _ANGLE_DELTA[tree.text]
+                if depth < 0:
+                    raise self.error(f"unbalanced `{tree.text}`", tree)
+                if depth == 0 and tree.text.endswith("="):
+                    raise self.error(
+                        f"`{tree.text}` closes a generic list and starts an `=`; "
+                        "write the `=` apart",
+                        tree,
+                    )
+            taken.append(tree)
+            self.index += 1
+        if depth != 0:
+            raise self.error("unclosed `<`")
+        return taken
+
+    def generics(self) -> list:
+        if not _is_punct(self.peek(), "<"):
+            return []
+        taken: list = []
+        depth = 0
+        while not self.at_end():
+            tree = self.take()
+            taken.append(tree)
+            if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in _ANGLE_DELTA:
+                depth += _ANGLE_DELTA[tree.text]
+                if depth < 0:
+                    raise self.error(f"unbalanced `{tree.text}` in generics", tree)
+                if depth == 0:
+                    if tree.text.endswith("="):
+                        raise self.error(
+                            f"`{tree.text}` closes generics and starts an `=`; write the `=` apart",
+                            tree,
+                        )
+                    return taken
+        raise self.error("unclosed generic parameter list")
+
+    def where_clause(self, stop_puncts: frozenset = frozenset({";"})) -> list:
+        if not _is_kw(self.peek(), "where"):
+            return []
+        self.index += 1
+        return self.take_until(frozenset(), stop_puncts | {"="}, True)
+
+    def semicolon(self, what: str) -> None:
+        if not _is_punct(self.peek(), ";"):
+            raise self.error(f"expected `;` after {what}, found {self.describe()}")
+        self.index += 1
+
+    # Items.
+
+    def item(self, context: str) -> Item:
+        start = self.index
+        attrs = self.outer_attributes()
+        if self.at_end():
+            raise self.error("expected an item after its attributes or doc comment")
+        first = self.peek()
+        line, col = tree_position(first)
+        vis = self.visibility()
+        item = Item(kind="", name="", vis=vis, attrs=attrs, line=line, col=col)
+        self._dispatch(item, context)
+        if vis and item.kind in ("impl", "macro_call", "macro_rules", "extern_block"):
+            raise ParseError(f"`{vis}` is not allowed on {item.kind.replace('_', ' ')}", line, col)
+        if vis and context == TRAIT:
+            raise ParseError("trait items take no visibility", line, col)
+        item.tokens = self.trees[start : self.index]
+        last = self.trees[self.index - 1]
+        item.end_line = (last.close if isinstance(last, Group) else last).line
+        return item
+
+    def _dispatch(self, item: Item, context: str) -> None:
+        tree = self.peek()
+        word = tree.text if isinstance(tree, Token) and tree.kind == IDENT else None
+        nxt = self.peek(1)
+        module = context == MODULE
+        if word == "use" and module:
+            self.parse_use(item)
+        elif word == "mod" and module:
+            self.parse_mod(item)
+        elif word == "extern" and _is_kw(nxt, "crate") and module:
+            self.parse_extern_crate(item)
+        elif word == "extern" and module and (
+            _is_group(nxt, "{")
+            or (isinstance(nxt, Token) and nxt.kind in (STR, RAW_STR) and _is_group(self.peek(2), "{"))
+        ):
+            self.parse_extern_block(item)
+        elif word == "unsafe" and module and _is_kw(nxt, "extern") and (
+            _is_group(self.peek(2), "{")
+            or (
+                isinstance(self.peek(2), Token)
+                and self.peek(2).kind in (STR, RAW_STR)
+                and _is_group(self.peek(3), "{")
+            )
+        ):
+            self.parse_extern_block(item)
+        elif word == "impl" and module:
+            self.parse_impl(item)
+        elif word == "unsafe" and _is_kw(nxt, "impl") and module:
+            self.parse_impl(item)
+        elif module and (
+            word == "trait"
+            or (word in ("unsafe", "auto") and _is_kw(nxt, "trait"))
+            or (word == "unsafe" and _is_kw(nxt, "auto") and _is_kw(self.peek(2), "trait"))
+        ):
+            self.parse_trait(item)
+        elif word == "struct" and module:
+            self.parse_struct(item)
+        elif word == "enum" and module:
+            self.parse_enum(item)
+        elif word == "union" and module and _name_of(nxt) is not None:
+            self.parse_union(item)
+        elif word == "type" and context != EXTERN:
+            self.parse_type_alias(item, context)
+        elif word == "const" and (_name_of(nxt) is not None or _is_kw(nxt, "_")) and context != EXTERN:
+            self.parse_const(item, context)
+        elif word == "static" and context in (MODULE, EXTERN):
+            self.parse_static(item, context)
+        elif word in ("safe", "unsafe") and context == EXTERN and _is_kw(nxt, "static"):
+            self.index += 1
+            item.qualifiers = (word,)
+            self.parse_static(item, context)
+        elif word in ("const", "async", "unsafe", "extern", "fn") or (
+            word == "safe" and context == EXTERN
+        ):
+            self.parse_fn(item, context)
+        elif word == "macro_rules" and _is_punct(nxt, "!") and module and _name_of(self.peek(2)):
+            self.parse_macro_rules(item)
+        elif self._looks_like_macro_call():
+            self.parse_macro_call(item)
+        else:
+            raise self.error(f"expected an item, found {self.describe()}")
+
+    def _looks_like_macro_call(self) -> bool:
+        offset = 0
+        if _is_punct(self.peek(), "::"):
+            offset = 1
+        while True:
+            tree = self.peek(offset)
+            if not (isinstance(tree, Token) and tree.kind in (IDENT, RAW_IDENT)):
+                return False
+            offset += 1
+            if _is_punct(self.peek(offset), "::"):
+                offset += 1
+                continue
+            return _is_punct(self.peek(offset), "!") and isinstance(self.peek(offset + 1), Group)
+
+    def parse_use(self, item: Item) -> None:
+        self.expect_kw("use")
+        tree: list = []
+        while not self.at_end() and not _is_punct(self.peek(), ";"):
+            tree.append(self.take())
+        self.semicolon("a `use` tree")
+        if not tree:
+            raise self.error("empty `use`", self.trees[self.index - 1])
+        item.kind = "use"
+        item.value = tree
+        item.use_leaves = _UseTree(tree, self.trees[self.index - 1]).parse()
+
+    def parse_mod(self, item: Item) -> None:
+        self.expect_kw("mod")
+        item.kind = "mod"
+        item.name = self.expect_name("a module")
+        tree = self.peek()
+        if _is_punct(tree, ";"):
+            self.index += 1
+            return
+        if not _is_group(tree, "{"):
+            raise self.error(f"expected `;` or `{{` after `mod {item.name}`, found {self.describe()}")
+        self.index += 1
+        item.inline = True
+        item.body = tree
+        item.inner_attrs, item.items = parse_items(tree.children, MODULE, tree.close)
+
+    def parse_extern_crate(self, item: Item) -> None:
+        self.expect_kw("extern")
+        self.expect_kw("crate")
+        item.kind = "extern_crate"
+        if _is_kw(self.peek(), "self"):
+            self.index += 1
+            item.name = "self"
+        else:
+            item.name = self.expect_name("a crate")
+        if _is_kw(self.peek(), "as"):
+            self.index += 1
+            if _is_kw(self.peek(), "_"):
+                self.index += 1
+                item.rename = "_"
+            else:
+                item.rename = self.expect_name("an `as`")
+        self.semicolon("`extern crate`")
+
+    def parse_extern_block(self, item: Item) -> None:
+        qualifiers = []
+        if _is_kw(self.peek(), "unsafe"):
+            self.index += 1
+            qualifiers.append("unsafe")
+        self.expect_kw("extern")
+        tree = self.peek()
+        if isinstance(tree, Token) and tree.kind in (STR, RAW_STR):
+            item.abi = tree.text
+            self.index += 1
+        body = self.take()
+        item.kind = "extern_block"
+        item.qualifiers = tuple(qualifiers)
+        item.body = body
+        item.inner_attrs, item.items = parse_items(body.children, EXTERN, body.close)
+
+    def parse_impl(self, item: Item) -> None:
+        qualifiers = []
+        if _is_kw(self.peek(), "unsafe"):
+            self.index += 1
+            qualifiers.append("unsafe")
+        self.expect_kw("impl")
+        item.kind = "impl"
+        item.qualifiers = tuple(qualifiers)
+        if self._impl_generics_follow():
+            item.generics = self.generics()
+        if _is_punct(self.peek(), "!"):
+            self.index += 1
+            item.negative = True
+        head = self.take_until(frozenset({"where"}), frozenset({";"}), True)
+        if not head:
+            raise self.error(f"expected a type after `impl`, found {self.describe()}")
+        if _is_kw(head[0], "const"):
+            raise self.error("`impl const` is not supported", head[0])
+        if _is_kw(head[0], "for"):
+            raise self.error("expected a trait before `for` in `impl`", head[0])
+        split = None
+        depth = 0
+        for position, tree in enumerate(head):
+            if isinstance(tree, Token) and tree.kind == PUNCT and tree.text in _ANGLE_DELTA:
+                depth += _ANGLE_DELTA[tree.text]
+            elif depth == 0 and _is_kw(tree, "for"):
+                split = position
+                break
+        if split is None:
+            if item.negative:
+                raise self.error("a negative `impl` needs a trait", head[0])
+            item.self_type = head
+        else:
+            item.trait_ref = head[:split]
+            item.self_type = head[split + 1 :]
+            if not item.self_type:
+                raise self.error("expected a type after `for` in `impl`", head[split])
+        item.where = self.where_clause()
+        body = self.peek()
+        if not _is_group(body, "{"):
+            raise self.error(f"expected the `impl` body, found {self.describe()}")
+        self.index += 1
+        item.body = body
+        item.inner_attrs, item.items = parse_items(body.children, IMPL, body.close)
+
+    def _impl_generics_follow(self) -> bool:
+        """rustc's test for `impl<` opening generics rather than a qualified
+        self type such as `impl <T as Trait>::Out`."""
+        if not _is_punct(self.peek(), "<"):
+            return False
+        nxt = self.peek(1)
+        if _is_punct(nxt, ">") or _is_punct(nxt, "#") or _is_kw(nxt, "const"):
+            return True
+        if isinstance(nxt, Token) and nxt.kind == LIFETIME:
+            return True
+        if isinstance(nxt, Token) and nxt.kind in (IDENT, RAW_IDENT):
+            after = self.peek(2)
+            return any(_is_punct(after, text) for text in (">", ",", ":", "=", ">>"))
+        return False
+
+    def parse_trait(self, item: Item) -> None:
+        qualifiers = []
+        for word in ("unsafe", "auto"):
+            if _is_kw(self.peek(), word):
+                self.index += 1
+                qualifiers.append(word)
+        self.expect_kw("trait")
+        item.kind = "trait"
+        item.qualifiers = tuple(qualifiers)
+        item.name = self.expect_name("a trait")
+        item.generics = self.generics()
+        if _is_punct(self.peek(), ":"):
+            self.index += 1
+            item.bounds = self.take_until(frozenset({"where"}), frozenset({";", "="}), True)
+        if _is_punct(self.peek(), "="):
+            raise self.error("trait aliases are not supported")
+        item.where = self.where_clause()
+        body = self.peek()
+        if not _is_group(body, "{"):
+            raise self.error(f"expected the trait body, found {self.describe()}")
+        self.index += 1
+        item.body = body
+        item.inner_attrs, item.items = parse_items(body.children, TRAIT, body.close)
+
+    def parse_struct(self, item: Item) -> None:
+        self.expect_kw("struct")
+        item.kind = "struct"
+        item.name = self.expect_name("a struct")
+        item.generics = self.generics()
+        item.where = self.where_clause()
+        tree = self.peek()
+        if _is_punct(tree, ";"):
+            self.index += 1
+            item.shape = "unit"
+        elif _is_group(tree, "{"):
+            self.index += 1
+            item.shape = "named"
+            item.body = tree
+            item.fields = _named_fields(tree)
+        elif _is_group(tree, "(") and not item.where:
+            self.index += 1
+            item.shape = "tuple"
+            item.body = tree
+            item.fields = _tuple_fields(tree)
+            item.where = self.where_clause()
+            self.semicolon(f"tuple struct `{item.name}`")
+        else:
+            raise self.error(f"expected `;`, `{{` or `(` after struct `{item.name}`, found {self.describe()}")
+
+    def parse_union(self, item: Item) -> None:
+        self.expect_kw("union")
+        item.kind = "union"
+        item.name = self.expect_name("a union")
+        item.generics = self.generics()
+        item.where = self.where_clause()
+        tree = self.peek()
+        if not _is_group(tree, "{"):
+            raise self.error(f"expected the fields of union `{item.name}`, found {self.describe()}")
+        self.index += 1
+        item.shape = "named"
+        item.body = tree
+        item.fields = _named_fields(tree)
+
+    def parse_enum(self, item: Item) -> None:
+        self.expect_kw("enum")
+        item.kind = "enum"
+        item.name = self.expect_name("an enum")
+        item.generics = self.generics()
+        item.where = self.where_clause()
+        tree = self.peek()
+        if not _is_group(tree, "{"):
+            raise self.error(f"expected the variants of enum `{item.name}`, found {self.describe()}")
+        self.index += 1
+        item.body = tree
+        item.variants = _variants(tree)
+
+    def parse_type_alias(self, item: Item, context: str) -> None:
+        self.expect_kw("type")
+        item.kind = "type"
+        item.name = self.expect_name("a type")
+        item.generics = self.generics()
+        if _is_punct(self.peek(), ":"):
+            if context != TRAIT:
+                raise self.error("bounds on a type alias are only allowed in a trait")
+            self.index += 1
+            item.bounds = self.take_until(frozenset({"where"}), frozenset({";", "="}), False)
+        item.where = self.where_clause()
+        if _is_punct(self.peek(), "="):
+            self.index += 1
+            item.ty = self.take_until(frozenset({"where"}), frozenset({";"}), False)
+            if not item.ty:
+                raise self.error(f"expected a type after `type {item.name} =`")
+            item.where = item.where + self.where_clause()
+        elif context != TRAIT:
+            raise self.error(f"type alias `{item.name}` has no type")
+        self.semicolon(f"type `{item.name}`")
+
+    def parse_const(self, item: Item, context: str) -> None:
+        self.expect_kw("const")
+        item.kind = "const"
+        if _is_kw(self.peek(), "_"):
+            self.index += 1
+            item.name = "_"
+        else:
+            item.name = self.expect_name("a const")
+        self._typed_value(item, context == TRAIT, f"const `{item.name}`")
+
+    def parse_static(self, item: Item, context: str) -> None:
+        self.expect_kw("static")
+        item.kind = "static"
+        if _is_kw(self.peek(), "mut"):
+            self.index += 1
+            item.qualifiers = item.qualifiers + ("mut",)
+        item.name = self.expect_name("a static")
+        self._typed_value(item, context == EXTERN, f"static `{item.name}`")
+        if context == EXTERN and item.value:
+            raise ParseError(f"static `{item.name}` in an extern block has a value", item.line, item.col)
+
+    def _typed_value(self, item: Item, value_optional: bool, what: str) -> None:
+        self.expect_punct(":")
+        item.ty = self.take_until(frozenset(), frozenset({"=", ";"}), False)
+        if not item.ty:
+            raise self.error(f"expected a type for {what}")
+        if _is_punct(self.peek(), "="):
+            self.index += 1
+            value: list = []
+            while not self.at_end() and not _is_punct(self.peek(), ";"):
+                value.append(self.take())
+            if not value:
+                raise self.error(f"expected a value for {what}")
+            item.value = value
+        elif not value_optional:
+            raise self.error(f"{what} has no value")
+        self.semicolon(what)
+
+    def parse_fn(self, item: Item, context: str) -> None:
+        qualifiers = []
+        for word in ("const", "async"):
+            if _is_kw(self.peek(), word):
+                self.index += 1
+                qualifiers.append(word)
+        if _is_kw(self.peek(), "unsafe") or (context == EXTERN and _is_kw(self.peek(), "safe")):
+            qualifiers.append(self.take().text)
+        if _is_kw(self.peek(), "extern"):
+            self.index += 1
+            qualifiers.append("extern")
+            tree = self.peek()
+            if isinstance(tree, Token) and tree.kind in (STR, RAW_STR):
+                item.abi = tree.text
+                self.index += 1
+        self.expect_kw("fn")
+        item.kind = "fn"
+        item.qualifiers = tuple(qualifiers)
+        item.name = self.expect_name("a fn")
+        item.generics = self.generics()
+        params = self.peek()
+        if not _is_group(params, "("):
+            raise self.error(f"expected the parameters of fn `{item.name}`, found {self.describe()}")
+        self.index += 1
+        item.params = _params(params, context)
+        if _is_punct(self.peek(), "->"):
+            arrow = self.take()
+            item.ret = self.take_until(frozenset({"where"}), frozenset({";"}), True)
+            if not item.ret:
+                raise self.error(f"expected a return type for fn `{item.name}`", arrow)
+        item.where = self.where_clause()
+        tree = self.peek()
+        if _is_group(tree, "{"):
+            if context == EXTERN:
+                raise self.error(f"fn `{item.name}` in an extern block has a body")
+            self.index += 1
+            item.body = tree
+        elif _is_punct(tree, ";"):
+            if context in (MODULE, IMPL):
+                raise self.error(f"fn `{item.name}` has no body")
+            self.index += 1
+        else:
+            raise self.error(f"expected the body of fn `{item.name}`, found {self.describe()}")
+
+    def parse_macro_rules(self, item: Item) -> None:
+        self.index += 2
+        item.kind = "macro_rules"
+        item.macro_path = "macro_rules"
+        item.name = self.expect_name("a macro")
+        body = self.peek()
+        if not isinstance(body, Group):
+            raise self.error(f"expected the rules of macro `{item.name}`, found {self.describe()}")
+        self.index += 1
+        item.body = body
+        if body.delim != "{":
+            self.semicolon(f"macro `{item.name}`")
+
+    def parse_macro_call(self, item: Item) -> None:
+        segments = []
+        if _is_punct(self.peek(), "::"):
+            self.index += 1
+            segments.append("")
+        while True:
+            segments.append(ident_name(self.take()))
+            if _is_punct(self.peek(), "::"):
+                self.index += 1
+                continue
+            break
+        self.expect_punct("!")
+        body = self.take()
+        item.kind = "macro_call"
+        item.macro_path = "::".join(segments)
+        item.name = item.macro_path
+        item.body = body
+        if body.delim != "{":
+            self.semicolon(f"macro `{item.macro_path}!`")
+
+
+def _path_text(trees: list) -> Optional[str]:
+    """`a::b::c` as text when `trees` is exactly a simple path, else None."""
+    if not trees:
+        return None
+    parts: list[str] = []
+    expect_segment = True
+    for tree in trees:
+        if expect_segment:
+            if not (isinstance(tree, Token) and tree.kind in (IDENT, RAW_IDENT)):
+                return None
+            parts.append(ident_name(tree))
+        elif not _is_punct(tree, "::"):
+            return None
+        expect_segment = not expect_segment
+    return "::".join(parts) if not expect_segment else None
+
+
+def _leading_attributes(trees: list, anchor: Token) -> tuple[list[Attribute], int]:
+    attrs: list[Attribute] = []
+    index = 0
+    while index < len(trees):
+        tree = trees[index]
+        if isinstance(tree, Token) and tree.kind == DOC_OUTER:
+            attrs.append(_doc_attribute(tree))
+            index += 1
+        elif _is_punct(tree, "#") and index + 1 < len(trees) and _is_group(trees[index + 1], "["):
+            attrs.append(_attribute(trees[index + 1].children, False, tree))
+            index += 2
+        else:
+            break
+    return attrs, index
+
+
+def _chunks(group: Group, angle: bool, what: str) -> list[list]:
+    """The comma-separated entries of `group`; one trailing comma is allowed,
+    an empty entry anywhere else is not."""
+    if not group.children:
+        return []
+    parts = split_top(group.children, ",", angle)
+    if parts and not parts[-1]:
+        parts.pop()
+        if not parts:
+            raise ParseError(f"stray `,` in {what}", group.open.line, group.open.col)
+    for part in parts:
+        if not part:
+            raise ParseError(f"empty entry in {what}", group.open.line, group.open.col)
+    return parts
+
+
+def _visibility_in(trees: list, index: int) -> tuple[str, int]:
+    parser = _Parser(trees, None)
+    parser.index = index
+    vis = parser.visibility()
+    return vis, parser.index
+
+
+def _named_fields(group: Group) -> list[Field]:
+    fields: list[Field] = []
+    for part in _chunks(group, True, "field list"):
+        attrs, index = _leading_attributes(part, group.open)
+        vis, index = _visibility_in(part, index)
+        if index >= len(part):
+            raise ParseError("expected a field after its attributes", group.open.line, group.open.col)
+        name_token = part[index]
+        name = _name_of(name_token)
+        line, col = tree_position(name_token)
+        if name is None:
+            raise ParseError("expected a field name", line, col)
+        if index + 1 >= len(part) or not _is_punct(part[index + 1], ":"):
+            raise ParseError(f"expected `:` after field `{name}`", line, col)
+        ty = part[index + 2 :]
+        if not ty:
+            raise ParseError(f"field `{name}` has no type", line, col)
+        if len(split_top(ty, "=", angle=True)) > 1:
+            raise ParseError(f"field `{name}` has a default value", line, col)
+        fields.append(Field(name, vis, attrs, ty, line, col))
+    return fields
+
+
+def _tuple_fields(group: Group) -> list[Field]:
+    fields: list[Field] = []
+    for position, part in enumerate(_chunks(group, True, "tuple field list")):
+        attrs, index = _leading_attributes(part, group.open)
+        vis, index = _visibility_in(part, index)
+        ty = part[index:]
+        if not ty:
+            raise ParseError("tuple field has no type", group.open.line, group.open.col)
+        line, col = tree_position(ty[0])
+        fields.append(Field(str(position), vis, attrs, ty, line, col))
+    return fields
+
+
+def _variants(group: Group) -> list[Variant]:
+    variants: list[Variant] = []
+    for part in _chunks(group, False, "variant list"):
+        attrs, index = _leading_attributes(part, group.open)
+        _vis, index = _visibility_in(part, index)
+        if index >= len(part):
+            raise ParseError("expected a variant after its attributes", group.open.line, group.open.col)
+        name_token = part[index]
+        name = _name_of(name_token)
+        line, col = tree_position(name_token)
+        if name is None:
+            raise ParseError("expected a variant name", line, col)
+        index += 1
+        shape = "unit"
+        fields: list[Field] = []
+        if index < len(part) and _is_group(part[index], "("):
+            shape = "tuple"
+            fields = _tuple_fields(part[index])
+            index += 1
+        elif index < len(part) and _is_group(part[index], "{"):
+            shape = "named"
+            fields = _named_fields(part[index])
+            index += 1
+        discriminant: list = []
+        if index < len(part):
+            if not _is_punct(part[index], "="):
+                line, col = tree_position(part[index])
+                raise ParseError(f"unexpected token after variant `{name}`", line, col)
+            discriminant = part[index + 1 :]
+            if not discriminant:
+                raise ParseError(f"variant `{name}` has `=` and no value", line, col)
+        variants.append(Variant(name, attrs, shape, fields, discriminant, line, col))
+    return variants
+
+
+def _params(group: Group, context: str) -> list[Param]:
+    params: list[Param] = []
+    for position, part in enumerate(_chunks(group, True, "parameter list")):
+        attrs, index = _leading_attributes(part, group.open)
+        rest = part[index:]
+        if not rest:
+            raise ParseError("expected a parameter after its attributes", group.open.line, group.open.col)
+        line, col = tree_position(rest[0])
+        colon = next(
+            (k for k, tree in enumerate(rest) if _is_punct(tree, ":")),
+            None,
+        )
+        head = rest if colon is None else rest[:colon]
+        self_index = _self_param(head)
+        if self_index:
+            if position != 0:
+                raise ParseError("`self` must be the first parameter", line, col)
+            ty = [] if colon is None else rest[colon + 1 :]
+            if colon is not None and not ty:
+                raise ParseError("expected a type for `self`", line, col)
+            params.append(Param(attrs, head, ty, True, line, col))
+            continue
+        if context == EXTERN and len(rest) == 1 and _is_punct(rest[0], "..."):
+            params.append(Param(attrs, [], rest, False, line, col))
+            continue
+        if colon is None:
+            raise ParseError("expected `:` and a type in parameter", line, col)
+        pattern, ty = rest[:colon], rest[colon + 1 :]
+        if not pattern:
+            raise ParseError("parameter has no pattern", line, col)
+        if not ty:
+            raise ParseError("parameter has no type", line, col)
+        params.append(Param(attrs, pattern, ty, False, line, col))
+    return params
+
+
+def _self_param(head: list) -> bool:
+    """`self`, `mut self`, `&self`, `&mut self`, `&'a self` or `&'a mut self`."""
+    if not head or not _is_kw(head[-1], "self"):
+        return False
+    before = head[:-1]
+    if not before:
+        return True
+    if len(before) == 1 and _is_kw(before[0], "mut"):
+        return True
+    if not _is_punct(before[0], "&"):
+        return False
+    rest = before[1:]
+    if rest and isinstance(rest[0], Token) and rest[0].kind == LIFETIME:
+        rest = rest[1:]
+    return not rest or (len(rest) == 1 and _is_kw(rest[0], "mut"))
+
+
+class _UseTree:
+    def __init__(self, trees: list, anchor: Token) -> None:
+        self.trees = trees
+        self.anchor = anchor
+        self.leaves: list[UseLeaf] = []
+
+    def parse(self) -> list[UseLeaf]:
+        end = self.tree(self.trees, 0, (), True)
+        if end != len(self.trees):
+            line, col = tree_position(self.trees[end])
+            raise ParseError("unexpected token in `use` tree", line, col)
+        return self.leaves
+
+    def fail(self, trees: list, index: int, message: str) -> ParseError:
+        if index < len(trees):
+            line, col = tree_position(trees[index])
+        else:
+            line, col = (self.anchor.line, self.anchor.col)
+        return ParseError(message, line, col)
+
+    def segment(self, tree: object, path: tuple, lone_in_group: bool) -> Optional[str]:
+        if not isinstance(tree, Token):
+            return None
+        if tree.kind == RAW_IDENT:
+            return tree.text[2:]
+        if tree.kind != IDENT or tree.text == "_":
+            return None
+        word = tree.text
+        if word not in KEYWORDS:
+            return word
+        real = [segment for segment in path if segment != "::"]
+        if word == "crate" and not path:
+            return word
+        if word == "self" and (not path or lone_in_group):
+            return word
+        if word == "super" and all(segment in ("self", "super") for segment in real) and (
+            not path or path[-1] != "::"
+        ):
+            return word
+        return None
+
+    def tree(self, trees: list, index: int, prefix: tuple, top: bool) -> int:
+        path = prefix
+        if index < len(trees) and _is_punct(trees[index], "::"):
+            if prefix:
+                raise self.fail(trees, index, "`::` inside a `use` group")
+            path = ("::",)
+            index += 1
+        if index < len(trees) and _is_group(trees[index], "{"):
+            self.group(trees[index], path)
+            return index + 1
+        if index < len(trees) and _is_punct(trees[index], "*"):
+            if not path or path == ("::",):
+                raise self.fail(trees, index, "a glob `use` needs a path")
+            token = trees[index]
+            self.leaves.append(UseLeaf(path, None, True, token.line, token.col))
+            return index + 1
+        first = True
+        last_token: Optional[Token] = None
+        while True:
+            if index >= len(trees):
+                raise self.fail(trees, index, "expected a path segment in `use`")
+            lone = (
+                not top
+                and first
+                and path == prefix
+                and _is_kw(trees[index], "self")
+                and (index + 1 == len(trees) or _is_kw(trees[index + 1], "as"))
+            )
+            segment = self.segment(trees[index], path, lone)
+            if segment is None:
+                raise self.fail(trees, index, "expected a path segment in `use`")
+            last_token = trees[index]
+            path = path + (segment,)
+            index += 1
+            first = False
+            if index < len(trees) and _is_punct(trees[index], "::"):
+                index += 1
+                if index < len(trees) and _is_group(trees[index], "{"):
+                    self.group(trees[index], path)
+                    return index + 1
+                if index < len(trees) and _is_punct(trees[index], "*"):
+                    token = trees[index]
+                    self.leaves.append(UseLeaf(path, None, True, token.line, token.col))
+                    return index + 1
+                continue
+            break
+        alias: Optional[str] = None
+        if index < len(trees) and _is_kw(trees[index], "as"):
+            index += 1
+            if index < len(trees) and _is_kw(trees[index], "_"):
+                alias = "_"
+            else:
+                alias = _name_of(trees[index]) if index < len(trees) else None
+                if alias is None:
+                    raise self.fail(trees, index, "expected a name after `as`")
+            index += 1
+        assert last_token is not None
+        self.leaves.append(UseLeaf(path, alias, False, last_token.line, last_token.col))
+        return index
+
+    def group(self, group: Group, path: tuple) -> None:
+        parts = split_top(group.children, ",")
+        if parts and not parts[-1]:
+            parts.pop()
+            if not parts and group.children:
+                raise ParseError("stray `,` in `use` group", group.open.line, group.open.col)
+        for part in parts:
+            if not part:
+                raise ParseError("empty entry in `use` group", group.open.line, group.open.col)
+            end = self.tree(part, 0, path, False)
+            if end != len(part):
+                line, col = tree_position(part[end])
+                raise ParseError("unexpected token in `use` group", line, col)
+
+
+def parse_items(trees: list, context: str, end: Optional[Token] = None) -> tuple[list[Attribute], list[Item]]:
+    """The inner attributes and items of a file or a block of items."""
+    parser = _Parser(trees, end)
+    inner = parser.inner_attributes()
+    items: list[Item] = []
+    while not parser.at_end():
+        items.append(parser.item(context))
+    return inner, items
+
+
+def parse_file_text(text: str) -> tuple[list[Token], list[Tree], list[Attribute], list[Item]]:
+    """Lex, group and parse one file; raises LexError or ParseError."""
+    tokens = lex(text)
+    trees = build_trees(tokens)
+    inner, items = parse_items(trees, MODULE)
+    return tokens, trees, inner, items
+
+
+def walk_items(items: Iterable[Item]) -> Iterator[Item]:
+    """Every item, and the items inside inline modules, impls, traits and
+    extern blocks, depth first."""
+    for item in items:
+        yield item
+        if item.items:
+            yield from walk_items(item.items)
+
+
+def _hidden_module_findings(items: list[Item], rel: str) -> list[Finding]:
+    """`mod name;` inside a body or a macro, and `include!`, load source the
+    module walk cannot see."""
+    found: list[Finding] = []
+
+    def scan(trees: list) -> None:
+        for position, tree in enumerate(trees):
+            if isinstance(tree, Group):
+                scan(tree.children)
+                continue
+            if tree.kind == IDENT and tree.text == "mod":
+                rest = trees[position + 1 : position + 4]
+                if rest and _is_punct(rest[0], "$") and len(rest) > 1:
+                    rest = rest[1:]
+                if (
+                    len(rest) >= 2
+                    and isinstance(rest[0], Token)
+                    and rest[0].kind in (IDENT, RAW_IDENT)
+                    and _is_punct(rest[1], ";")
+                ):
+                    found.append(
+                        Finding(
+                            "hidden-module",
+                            rel,
+                            tree.line,
+                            tree.col,
+                            "out-of-line `mod` inside a body or macro; the module walk "
+                            "cannot follow it",
+                        )
+                    )
+            elif tree.kind == IDENT and tree.text == "include":
+                nxt = trees[position + 1] if position + 1 < len(trees) else None
+                if _is_punct(nxt, "!"):
+                    found.append(
+                        Finding(
+                            "hidden-module",
+                            rel,
+                            tree.line,
+                            tree.col,
+                            "`include!` pulls in source the module walk cannot see",
+                        )
+                    )
+
+    def visit(item: Item) -> None:
+        if item.kind in ("mod", "impl", "trait", "extern_block") and (item.inline or item.kind != "mod"):
+            for child in item.items:
+                visit(child)
+        elif item.kind != "mod":
+            scan(item.tokens)
+
+    for item in items:
+        visit(item)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Body syntax oracle
+# ---------------------------------------------------------------------------
+
+ORACLE_ARGS = ("--edition", "2021", "--emit", "stdout")
+ORACLE_WORKERS = 4
+ORACLE_TIMEOUT = 600
+# rustfmt exits 101 instead of 1 after these fatal lexer diagnostics.
+FATAL_LEX_CODES = frozenset({"E0748", "E0758", "E0762", "E0763", "E0765", "E0766", "E0767"})
+_CRASH_MARKERS = ("panicked", "internal compiler error", "RUST_BACKTRACE")
+_DIAGNOSTIC = re.compile(r"^error(?:\[(?P<code>E\d{4})\])?: (?P<message>.*)$")
+_LOCATION = re.compile(r"^\s*--> <stdin>:(?P<line>\d+):(?P<col>\d+)\s*$")
+
+
+@dataclass(frozen=True)
+class OracleOutcome:
+    rel: str
+    status: str
+    line: int = 0
+    col: int = 0
+    detail: str = ""
+
+
+def first_parse_diagnostic(stderr: str) -> Optional[tuple[str, str, int, int]]:
+    """The first `error` diagnostic as (code, message, line, col) when rustfmt
+    located it in its stdin input, else None."""
+    lines = stderr.splitlines()
+    for index, text in enumerate(lines):
+        match = _DIAGNOSTIC.match(text)
+        if match is None:
+            continue
+        location = _LOCATION.match(lines[index + 1]) if index + 1 < len(lines) else None
+        if location is None:
+            return None
+        return (
+            match.group("code") or "",
+            match.group("message"),
+            int(location.group("line")),
+            int(location.group("col")),
+        )
+    return None
+
+
+def classify_oracle(rel: str, returncode: int, stderr: str) -> OracleOutcome:
+    if returncode == 0:
+        if stderr.strip():
+            return OracleOutcome(rel, "error", detail=f"rustfmt wrote to stderr on exit 0: {_first_line(stderr)}")
+        return OracleOutcome(rel, "pass")
+    diagnostic = first_parse_diagnostic(stderr)
+    crashed = any(marker in stderr for marker in _CRASH_MARKERS)
+    if diagnostic is not None and not crashed:
+        code, message, line, col = diagnostic
+        if returncode == 1 or (returncode == 101 and code in FATAL_LEX_CODES):
+            label = f"error[{code}]" if code else "error"
+            return OracleOutcome(rel, "fail", line, col, f"{label}: {message}")
+    return OracleOutcome(
+        rel, "error", detail=f"rustfmt exited {returncode} without a parse diagnostic: {_first_line(stderr)}"
+    )
+
+
+def _first_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return "(no output)"
+
+
+def oracle_command(rustfmt: str) -> list[str]:
+    return shlex.split(rustfmt) + list(ORACLE_ARGS)
+
+
+def oracle_cwd(root: Path) -> Path:
+    """The root when it pins a toolchain, else this script's repository, so
+    the pinned rustfmt parses fixture trees too."""
+    return root if (root / "rust-toolchain.toml").is_file() else SCRIPT_ROOT
+
+
+def _oracle_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("RUSTUP_TOOLCHAIN", None)
+    return env
+
+
+def rustfmt_version(rustfmt: str, cwd: Path) -> str:
+    """`rustfmt --version`, or CannotRun when it is missing or fails."""
+    command = shlex.split(rustfmt) + ["--version"]
+    try:
+        result = subprocess.run(
+            command, cwd=cwd, env=_oracle_env(), capture_output=True, timeout=ORACLE_TIMEOUT, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise CannotRun(f"cannot run {shlex.join(command)}: {error}") from error
+    if result.returncode != 0:
+        detail = _first_line(result.stderr.decode("utf-8", "replace"))
+        raise CannotRun(f"{shlex.join(command)} exited {result.returncode}: {detail}")
+    return result.stdout.decode("utf-8", "replace").strip()
+
+
+def run_oracle(
+    inputs: dict[str, bytes],
+    rustfmt: str,
+    cwd: Path,
+    drop: frozenset = frozenset(),
+) -> tuple[list[OracleOutcome], set[str]]:
+    """Feed each file's bytes to rustfmt on stdin; returns each file's
+    outcome and the set of files fed. `drop` leaves files out, so a test can
+    see the coverage check fire."""
+    command = oracle_command(rustfmt)
+    env = _oracle_env()
+    fed: set[str] = set()
+
+    def feed(rel: str) -> OracleOutcome:
+        fed.add(rel)
+        try:
+            result = subprocess.run(
+                command,
+                input=inputs[rel],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                timeout=ORACLE_TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return OracleOutcome(rel, "error", detail=f"rustfmt took over {ORACLE_TIMEOUT} s")
+        except OSError as error:
+            return OracleOutcome(rel, "error", detail=f"cannot run {shlex.join(command)}: {error}")
+        return classify_oracle(rel, result.returncode, result.stderr.decode("utf-8", "replace"))
+
+    # Largest first, so one big file does not start last and set the wall time.
+    names = sorted((rel for rel in inputs if rel not in drop), key=lambda rel: -len(inputs[rel]))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=ORACLE_WORKERS) as pool:
+        outcomes = list(pool.map(feed, names))
+    return outcomes, fed
+
+
+# ---------------------------------------------------------------------------
+# cfg evaluation
+# ---------------------------------------------------------------------------
+
+CFG_BARE_KEYS = frozenset({"test", "unix", "windows", "debug_assertions"})
+CFG_VALUE_KEYS = frozenset({"feature", "target_os", "target_family", "panic"})
+CFG_PROBE_KEY = "chan_gate_probe"
+PANIC_STRATEGY = "unwind"
+
+
+@dataclass(frozen=True)
+class Configuration:
+    os: str
+    features: frozenset
+    test: bool
+    debug_assertions: bool
+
+    @property
+    def family(self) -> str:
+        return "windows" if self.os == "windows" else "unix"
+
+
+@dataclass(frozen=True)
+class CfgPredicate:
+    op: str
+    value: Optional[str]
+    args: tuple
+    line: int
+    col: int
+
+
+class CfgError(Exception):
+    def __init__(self, message: str, line: int, col: int) -> None:
+        super().__init__(f"{line}:{col}: {message}")
+        self.message = message
+        self.line = line
+        self.col = col
+
+
+def configurations(policy: "PolicyConfig", test: bool) -> list[Configuration]:
+    """Each target OS with each feature set, under both debug_assertions
+    profiles."""
+    return [
+        Configuration(os_name, frozenset(features), test, debug)
+        for os_name in policy.target_oses
+        for features in policy.feature_sets
+        for debug in (False, True)
+    ]
+
+
+def parse_cfg_predicate(trees: list, anchor: Token) -> CfgPredicate:
+    """The one predicate inside `cfg(...)`; raises CfgError."""
+    parts = split_top(trees, ",")
+    if len(parts) == 2 and not parts[1]:
+        parts.pop()
+    if len(parts) != 1 or not parts[0]:
+        raise CfgError("`cfg` takes exactly one predicate", anchor.line, anchor.col)
+    return _cfg_predicate(parts[0], anchor)
+
+
+def _cfg_predicate(trees: list, anchor: Token) -> CfgPredicate:
+    head = trees[0]
+    if not (isinstance(head, Token) and head.kind == IDENT):
+        line, col = tree_position(head)
+        raise CfgError("expected a cfg key", line, col)
+    key = head.text
+    if len(trees) == 1:
+        args, value, form = (), None, "bare"
+    elif len(trees) == 2 and _is_group(trees[1], "("):
+        form = "list"
+        value = None
+        parts = split_top(trees[1].children, ",")
+        if parts and not parts[-1]:
+            parts.pop()
+        if any(not part for part in parts):
+            raise CfgError(f"empty predicate in `{key}(..)`", head.line, head.col)
+        args = tuple(_cfg_predicate(part, anchor) for part in parts)
+    elif len(trees) == 3 and _is_punct(trees[1], "="):
+        form = "value"
+        args = ()
+        value = str_value(trees[2])
+        if value is None:
+            line, col = tree_position(trees[2])
+            raise CfgError(f"`{key} = ..` needs a plain string literal", line, col)
+    else:
+        raise CfgError(f"malformed cfg predicate `{key}`", head.line, head.col)
+    if key in ("all", "any"):
+        if form != "list":
+            raise CfgError(f"`{key}` takes a predicate list", head.line, head.col)
+    elif key == "not":
+        if form != "list" or len(args) != 1:
+            raise CfgError("`not` takes exactly one predicate", head.line, head.col)
+    elif key in CFG_BARE_KEYS:
+        if form != "bare":
+            raise CfgError(f"`{key}` takes no value", head.line, head.col)
+    elif key in CFG_VALUE_KEYS:
+        if form != "value":
+            raise CfgError(f"`{key}` needs `= \"..\"`", head.line, head.col)
+    elif key == CFG_PROBE_KEY:
+        if form == "list":
+            raise CfgError(f"`{key}` takes no predicate list", head.line, head.col)
+    else:
+        raise CfgError(f"unknown cfg key `{key}`", head.line, head.col)
+    return CfgPredicate(key, value, args, head.line, head.col)
+
+
+def cfg_holds(predicate: CfgPredicate, config: Configuration) -> bool:
+    op = predicate.op
+    if op == "all":
+        return all(cfg_holds(arg, config) for arg in predicate.args)
+    if op == "any":
+        return any(cfg_holds(arg, config) for arg in predicate.args)
+    if op == "not":
+        return not cfg_holds(predicate.args[0], config)
+    if op == "test":
+        return config.test
+    if op == "unix":
+        return config.family == "unix"
+    if op == "windows":
+        return config.family == "windows"
+    if op == "debug_assertions":
+        return config.debug_assertions
+    if op == "feature":
+        return predicate.value in config.features
+    if op == "target_os":
+        return predicate.value == config.os
+    if op == "target_family":
+        return predicate.value == config.family
+    if op == "panic":
+        return predicate.value == PANIC_STRATEGY
+    if op == CFG_PROBE_KEY:
+        return False
+    raise AssertionError(f"unvalidated cfg key {op}")
+
+
+_INVALID = "invalid"
+
+
+def _cfg_of(attr: Attribute) -> Optional[CfgPredicate]:
+    """The predicate of a `cfg` attribute, or None when it is malformed (the
+    cfg scan reports it)."""
+    if attr.cache is None:
+        try:
+            if attr.args is None or attr.args.delim != "(":
+                raise CfgError("`cfg` needs `(..)`", attr.line, attr.col)
+            attr.cache = parse_cfg_predicate(attr.args.children, attr.args.open)
+        except CfgError:
+            attr.cache = _INVALID
+    return None if attr.cache is _INVALID else attr.cache
+
+
+def _cfg_attr_of(attr: Attribute) -> Optional[tuple[Optional[CfgPredicate], list[Attribute]]]:
+    """A `cfg_attr`'s predicate (None when malformed) and the attributes it
+    yields, or None when the attribute list itself cannot be read."""
+    if attr.cache is None:
+        attr.cache = _read_cfg_attr(attr)
+    return None if attr.cache is _INVALID else attr.cache
+
+
+def _read_cfg_attr(attr: Attribute) -> object:
+    if attr.args is None or attr.args.delim != "(":
+        return _INVALID
+    parts = split_top(attr.args.children, ",")
+    if len(parts) < 2 or not parts[0]:
+        return _INVALID
+    if not parts[-1]:
+        parts.pop()
+    try:
+        predicate: Optional[CfgPredicate] = _cfg_predicate(parts[0], attr.args.open)
+    except CfgError:
+        predicate = None
+    produced: list[Attribute] = []
+    for part in parts[1:]:
+        if not part:
+            return _INVALID
+        anchor = part[0] if isinstance(part[0], Token) else part[0].open
+        try:
+            produced.append(_attribute(part, attr.inner, anchor))
+        except ParseError:
+            return _INVALID
+    return (predicate, produced)
+
+
+def effective_attrs(attrs: list[Attribute], config: Configuration) -> list[Attribute]:
+    """`attrs` with each `cfg_attr` replaced by what it yields under
+    `config`, nested ones included. A malformed predicate yields its
+    attributes, so the module it guards is still walked."""
+    out: list[Attribute] = []
+    for attr in attrs:
+        if attr.path != "cfg_attr":
+            out.append(attr)
+            continue
+        expansion = _cfg_attr_of(attr)
+        if expansion is None:
+            continue
+        predicate, produced = expansion
+        if predicate is None or cfg_holds(predicate, config):
+            out.extend(effective_attrs(produced, config))
+    return out
+
+
+def attrs_active(attrs: list[Attribute], config: Configuration) -> bool:
+    """Whether every `cfg` among `attrs`, after `cfg_attr` expansion, holds
+    under `config`; a malformed `cfg` counts as holding."""
+    for attr in effective_attrs(attrs, config):
+        if attr.path == "cfg":
+            predicate = _cfg_of(attr)
+            if predicate is not None and not cfg_holds(predicate, config):
+                return False
+    return True
+
+
+def item_active(attrs: list[Attribute], configs: Iterable[Configuration]) -> bool:
+    """Whether an item with `attrs` is compiled in at least one of `configs`."""
+    return any(attrs_active(attrs, config) for config in configs)
+
+
+def cfg_findings(trees: list, rel: str) -> list[Finding]:
+    """Validate every `cfg` and `cfg_attr` attribute and `cfg!` in a file,
+    wherever it sits: items, fields, statements and macro bodies."""
+    found: list[Finding] = []
+
+    def check_attribute(children: list, anchor: Token) -> None:
+        if not children or not (isinstance(children[0], Token) and children[0].kind == IDENT):
+            return
+        name = children[0].text
+        if name not in ("cfg", "cfg_attr"):
+            return
+        if len(children) != 2 or not _is_group(children[1], "("):
+            found.append(Finding("cfg", rel, anchor.line, anchor.col, f"malformed `{name}` attribute"))
+            return
+        group = children[1]
+        if name == "cfg":
+            check_predicate(group.children, group.open)
+            return
+        parts = split_top(group.children, ",")
+        if len(parts) < 2 or not parts[0]:
+            found.append(
+                Finding("cfg", rel, anchor.line, anchor.col, "`cfg_attr` needs a predicate and an attribute list")
+            )
+            return
+        if not parts[-1]:
+            parts.pop()
+        try:
+            _cfg_predicate(parts[0], group.open)
+        except CfgError as error:
+            found.append(Finding("cfg", rel, error.line, error.col, error.message))
+        for part in parts[1:]:
+            if not part:
+                found.append(Finding("cfg", rel, group.open.line, group.open.col, "empty attribute in `cfg_attr`"))
+                continue
+            sub_anchor = part[0] if isinstance(part[0], Token) else part[0].open
+            try:
+                _attribute(part, False, sub_anchor)
+            except ParseError as error:
+                found.append(Finding("cfg", rel, error.line, error.col, f"malformed attribute in `cfg_attr`: {error.message}"))
+                continue
+            check_attribute(part, sub_anchor)
+
+    def check_predicate(children: list, anchor: Token) -> None:
+        try:
+            parse_cfg_predicate(children, anchor)
+        except CfgError as error:
+            found.append(Finding("cfg", rel, error.line, error.col, error.message))
+
+    def scan(children: list) -> None:
+        count = len(children)
+        for position, tree in enumerate(children):
+            if isinstance(tree, Group):
+                scan(tree.children)
+                continue
+            if tree.kind == PUNCT and tree.text == "#":
+                nxt = children[position + 1] if position + 1 < count else None
+                if _is_punct(nxt, "!"):
+                    nxt = children[position + 2] if position + 2 < count else None
+                if _is_group(nxt, "["):
+                    check_attribute(nxt.children, tree)
+            elif tree.kind == IDENT and tree.text == "cfg" and position + 2 < count:
+                if _is_punct(children[position + 1], "!") and _is_group(children[position + 2], "("):
+                    group = children[position + 2]
+                    check_predicate(group.children, group.open)
+
+    scan(trees)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Reachability and classes
+# ---------------------------------------------------------------------------
+
+CLASS_TRUSTED = "trusted"
+CLASS_PROBE = "probe-only"
+CLASS_WALKED = "walked"
+CLASS_TEST = "test-only"
+CLASS_UNREACHED = "unreached"
+CLASSES = (CLASS_WALKED, CLASS_TEST, CLASS_TRUSTED, CLASS_PROBE, CLASS_UNREACHED)
+
+
+@dataclass
+class SourceFile:
+    """One Rust file the walk enumerated: its bytes, parse and reach."""
+
+    rel: str
+    path: Path
+    data: Optional[bytes] = field(default=None, repr=False)
+    text: Optional[str] = field(default=None, repr=False)
+    tokens: Optional[list] = field(default=None, repr=False)
+    trees: Optional[list] = field(default=None, repr=False)
+    inner_attrs: list = field(default_factory=list, repr=False)
+    items: list = field(default_factory=list, repr=False)
+    readable: bool = False
+    parsed: bool = False
+    module_paths: set = field(default_factory=set)
+    prod_configs: set = field(default_factory=set, repr=False)
+    test_configs: set = field(default_factory=set, repr=False)
+    klass: str = CLASS_UNREACHED
+
+    @property
+    def prod(self) -> bool:
+        return bool(self.prod_configs)
+
+    @property
+    def test(self) -> bool:
+        return bool(self.test_configs)
+
+
+def relative_name(root: Path, path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return Path(os.path.relpath(path, root)).as_posix()
+
+
+def load_source(root: Path, path: Path, findings: list[Finding]) -> SourceFile:
+    """Read, lex and parse one file, recording a finding for each failure."""
+    rel = relative_name(root, path)
+    source = SourceFile(rel, path)
+    try:
+        source.data = path.read_bytes()
+        source.text = source.data.decode("utf-8")
+    except OSError as error:
+        findings.append(Finding("unreadable", rel, 0, 0, f"cannot read: {error.strerror or error}"))
+        source.data = None
+        return source
+    except UnicodeDecodeError as error:
+        findings.append(Finding("unreadable", rel, 0, 0, f"not UTF-8: {error.reason} at byte {error.start}"))
+        source.data = None
+        return source
+    source.readable = True
+    try:
+        source.tokens, source.trees, source.inner_attrs, source.items = parse_file_text(source.text)
+    except DelimiterError as error:
+        findings.append(Finding("delimiter", rel, error.line, error.col, error.message))
+        return source
+    except LexError as error:
+        findings.append(Finding("lex", rel, error.line, error.col, error.message))
+        return source
+    except ParseError as error:
+        findings.append(Finding("parse", rel, error.line, error.col, error.message))
+        return source
+    source.parsed = True
+    return source
+
+
+class ModuleWalk:
+    """The module tree from the crate root under each configuration."""
+
+    def __init__(self, root: Path, policy: "PolicyConfig", sources: dict[Path, SourceFile], findings: list[Finding]) -> None:
+        self.root = root
+        self.policy = policy
+        self.sources = sources
+        self.findings = findings
+        self.reported: set[Finding] = set()
+        self.exists: dict[Path, bool] = {}
+
+    def source(self, path: Path) -> SourceFile:
+        if path not in self.sources:
+            self.sources[path] = load_source(self.root, path, self.findings)
+        return self.sources[path]
+
+    def is_file(self, path: Path) -> bool:
+        if path not in self.exists:
+            self.exists[path] = path.is_file()
+        return self.exists[path]
+
+    def report(self, finding: Finding) -> None:
+        if finding not in self.reported:
+            self.reported.add(finding)
+            self.findings.append(finding)
+
+    def traverse(self, config: Configuration) -> None:
+        crate_root = Path(os.path.normpath(self.root / self.policy.crate_root))
+        stack: list[tuple[Path, str, Path, Optional[str], tuple]] = [
+            (crate_root, "crate", crate_root.parent, None, ())
+        ]
+        while stack:
+            path, module, directory, relative, ancestors = stack.pop()
+            source = self.source(path)
+            if source.parsed and not attrs_active(source.inner_attrs, config):
+                continue
+            source.module_paths.add(module)
+            (source.test_configs if config.test else source.prod_configs).add(config)
+            if source.parsed:
+                self.visit(source, source.items, module, directory, relative, ancestors + (path,), config, stack)
+
+    def visit(
+        self,
+        source: SourceFile,
+        items: list[Item],
+        module: str,
+        directory: Path,
+        relative: Optional[str],
+        ancestors: tuple,
+        config: Configuration,
+        stack: list,
+    ) -> None:
+        for item in items:
+            if item.kind != "mod" or not attrs_active(item.attrs, config):
+                continue
+            attrs = effective_attrs(item.attrs, config)
+            path_attr = next((attr for attr in attrs if attr.path == "path"), None)
+            child = f"{module}::{item.name}"
+            location = None
+            if path_attr is not None:
+                location = str_value(path_attr.value[0]) if len(path_attr.value) == 1 else None
+                if not location:
+                    self.report(
+                        Finding("module", source.rel, path_attr.line, path_attr.col, "`#[path]` needs a plain string")
+                    )
+                    continue
+            if item.inline:
+                if not attrs_active(item.inner_attrs, config):
+                    continue
+                if location is not None:
+                    inner_dir = directory / location
+                else:
+                    inner_dir = (directory / relative if relative else directory) / item.name
+                self.visit(source, item.items, child, inner_dir, None, ancestors, config, stack)
+                continue
+            if location is not None:
+                target = Path(os.path.normpath(directory / location))
+                if not self.is_file(target):
+                    self.report(
+                        Finding(
+                            "module",
+                            source.rel,
+                            item.line,
+                            item.col,
+                            f"`#[path]` of `mod {item.name}` names no file: {relative_name(self.root, target)}",
+                        )
+                    )
+                    continue
+                child_relative = None
+            else:
+                base = directory / relative if relative else directory
+                flat = Path(os.path.normpath(base / f"{item.name}.rs"))
+                nested = Path(os.path.normpath(base / item.name / "mod.rs"))
+                flat_exists, nested_exists = self.is_file(flat), self.is_file(nested)
+                if flat_exists == nested_exists:
+                    state = "both" if flat_exists else "neither of"
+                    self.report(
+                        Finding(
+                            "module",
+                            source.rel,
+                            item.line,
+                            item.col,
+                            f"`mod {item.name};` resolves to {state} "
+                            f"{relative_name(self.root, flat)} and {relative_name(self.root, nested)}",
+                        )
+                    )
+                    continue
+                target = flat if flat_exists else nested
+                child_relative = item.name if flat_exists else None
+            if target in ancestors:
+                self.report(
+                    Finding("module", source.rel, item.line, item.col, f"`mod {item.name}` loads its own ancestor")
+                )
+                continue
+            stack.append((target, child, target.parent, child_relative, ancestors))
+
+
+def _mentions_probe_key(attrs: list[Attribute], key: str) -> bool:
+    for attr in attrs:
+        if attr.path not in ("cfg", "cfg_attr") or attr.args is None:
+            continue
+        if any(token.kind == IDENT and token.text == key for token in iter_tokens(attr.args.children)):
+            return True
+    return False
+
+
+def _probe_declaration_problem(source: SourceFile, item: Item, top_level: bool, policy: "PolicyConfig") -> Optional[str]:
+    """Why `item` is not the one probe-only declaration, or None when it is."""
+    if source.rel != policy.probe_file or not top_level:
+        return f"only `mod {policy.probe_module};` at the top of {policy.probe_file} may be gated on `{CFG_PROBE_KEY}`"
+    if policy.probe_parent_module not in source.module_paths:
+        return f"{policy.probe_file} is not module `{policy.probe_parent_module}`"
+    if item.name != policy.probe_module or item.inline:
+        return f"only `mod {policy.probe_module};` may be gated on `{CFG_PROBE_KEY}`"
+    if item.vis:
+        return f"`mod {policy.probe_module};` takes no visibility"
+    cfgs = [attr for attr in item.attrs if attr.path == "cfg"]
+    if any(attr.path in ("cfg_attr", "path") for attr in item.attrs) or len(cfgs) != 1:
+        return f"`mod {policy.probe_module};` needs exactly one `cfg` and no `cfg_attr` or `path`"
+    predicate = _cfg_of(cfgs[0])
+    expected = sorted(policy.probe_values)
+    if predicate is None or predicate.op != "any":
+        return f"the `cfg` of `mod {policy.probe_module};` must be `any(..)` over {CFG_PROBE_KEY} values"
+    values = []
+    for arg in predicate.args:
+        if arg.op != CFG_PROBE_KEY or arg.value is None:
+            return f"the `any(..)` of `mod {policy.probe_module};` holds `{arg.op}`; only `{CFG_PROBE_KEY} = \"..\"` is allowed"
+        values.append(arg.value)
+    if len(values) != len(set(values)):
+        return f"the `any(..)` of `mod {policy.probe_module};` repeats a value"
+    if sorted(values) != expected:
+        return (
+            f"the `any(..)` of `mod {policy.probe_module};` must hold exactly "
+            f"{', '.join(expected)}; it holds {', '.join(sorted(values)) or 'nothing'}"
+        )
+    return None
+
+
+def probe_only_file(
+    root: Path, policy: "PolicyConfig", sources: dict[Path, SourceFile], findings: list[Finding]
+) -> Optional[Path]:
+    """The file the one probe-only declaration names; every other module
+    gated on the probe key is a finding."""
+    probe: Optional[Path] = None
+    for source in list(sources.values()):
+        if not source.parsed:
+            continue
+        stack: list[tuple[Item, bool]] = [(item, True) for item in source.items]
+        while stack:
+            item, top_level = stack.pop()
+            if item.kind == "mod" and item.inline:
+                stack.extend((child, False) for child in item.items)
+            if item.kind != "mod" or not (
+                _mentions_probe_key(item.attrs, CFG_PROBE_KEY)
+                or _mentions_probe_key(item.inner_attrs, CFG_PROBE_KEY)
+            ):
+                continue
+            problem = _probe_declaration_problem(source, item, top_level, policy)
+            if problem is None and probe is not None:
+                problem = "a second probe-only declaration"
+            if problem is not None:
+                findings.append(Finding("probe-module", source.rel, item.line, item.col, problem))
+                continue
+            directory = source.path.parent
+            flat = Path(os.path.normpath(directory / f"{item.name}.rs"))
+            nested = Path(os.path.normpath(directory / item.name / "mod.rs"))
+            if flat.is_file() == nested.is_file():
+                state = "both" if flat.is_file() else "neither of"
+                findings.append(
+                    Finding(
+                        "module",
+                        source.rel,
+                        item.line,
+                        item.col,
+                        f"`mod {item.name};` resolves to {state} "
+                        f"{relative_name(root, flat)} and {relative_name(root, nested)}",
+                    )
+                )
+                continue
+            probe = flat if flat.is_file() else nested
+    return probe
+
+
+def _under(module: str, prefix: str) -> bool:
+    return module == prefix or module.startswith(prefix + "::")
+
+
+def assign_classes(
+    sources: dict[Path, SourceFile], probe: Optional[Path], policy: "PolicyConfig", findings: list[Finding]
+) -> None:
+    for path, source in sources.items():
+        reached = source.prod or source.test
+        if probe is not None and path == probe:
+            source.klass = CLASS_PROBE
+            if reached:
+                findings.append(
+                    Finding("class", source.rel, 0, 0, "the probe-only file is also reached by a module traversal")
+                )
+            continue
+        if not reached:
+            source.klass = CLASS_UNREACHED
+            findings.append(
+                Finding("unreached", source.rel, 0, 0, "no `mod` declaration reaches this file in any configuration")
+            )
+            continue
+        trusted = [module for module in source.module_paths if _under(module, policy.trusted_module)]
+        if trusted and len(trusted) == len(source.module_paths):
+            source.klass = CLASS_TRUSTED
+            continue
+        if trusted:
+            findings.append(
+                Finding(
+                    "class",
+                    source.rel,
+                    0,
+                    0,
+                    f"mounted both inside and outside {policy.trusted_module}: "
+                    + ", ".join(sorted(source.module_paths)),
+                )
+            )
+        source.klass = CLASS_WALKED if source.prod else CLASS_TEST
+
+
+# ---------------------------------------------------------------------------
+# Writer inventory
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InventoryMethod:
+    name: str
+    rel: str
+    line: int
+    col: int
+
+
+def is_workspace_self_type(trees: list, name: str = "Workspace") -> bool:
+    """`Workspace`, a path ending in it, or either with generic arguments."""
+    if not trees:
+        return False
+    end = len(trees)
+    for position, tree in enumerate(trees):
+        if _is_punct(tree, "<"):
+            end = position
+            break
+    path = _path_text(trees[:end])
+    return path is not None and path.split("::")[-1] == name
+
+
+def inherent_workspace_impls(items: list[Item]) -> Iterator[Item]:
+    for item in walk_items(items):
+        if item.kind == "impl" and not item.trait_ref and not item.negative and is_workspace_self_type(item.self_type):
+            yield item
+
+
+def workspace_inventory(root: Path, policy: "PolicyConfig", findings: list[Finding]) -> tuple[list[InventoryMethod], int]:
+    """The bare `pub fn`s at depth one of every inherent `impl Workspace`
+    block, and the number of files read."""
+    methods: list[InventoryMethod] = []
+    directory = root / policy.workspace_src
+    files = sorted(directory.rglob("*.rs"))
+    for path in files:
+        source = load_source(root, path, findings)
+        if not source.parsed:
+            continue
+        for impl in inherent_workspace_impls(source.items):
+            for item in impl.items:
+                if item.kind == "macro_call":
+                    findings.append(
+                        Finding(
+                            "inventory-macro",
+                            source.rel,
+                            item.line,
+                            item.col,
+                            f"macro `{item.macro_path}!` inside `impl Workspace` may define methods the inventory cannot see",
+                        )
+                    )
+                elif item.kind == "fn" and item.vis == "pub":
+                    methods.append(InventoryMethod(item.name, source.rel, item.line, item.col))
+    return methods, len(files)
+
+
+def inventory_findings(methods: list[InventoryMethod], policy: "PolicyConfig") -> list[Finding]:
+    found: list[Finding] = []
+    seen: dict[str, InventoryMethod] = {}
+    for method in methods:
+        first = seen.get(method.name)
+        if first is not None:
+            found.append(
+                Finding(
+                    "inventory-duplicate",
+                    method.rel,
+                    method.line,
+                    method.col,
+                    f"`pub fn {method.name}` is also defined at {first.rel}:{first.line}",
+                )
+            )
+            continue
+        seen[method.name] = method
+        if method.name not in policy.inventory:
+            found.append(
+                Finding(
+                    "inventory-unlisted",
+                    method.rel,
+                    method.line,
+                    method.col,
+                    f"`pub fn {method.name}` of `impl Workspace` is not in the inventory table; class it",
+                )
+            )
+    for name, klass in sorted(policy.inventory.items()):
+        if name not in seen:
+            found.append(
+                Finding(
+                    "inventory-stale",
+                    policy.workspace_src,
+                    0,
+                    0,
+                    f"inventory entry `{name}` ({klass}) names no `pub fn` of an `impl Workspace` block",
+                )
+            )
+    return found
+
+
+def op_name_findings(
+    sources: Iterable[SourceFile], inventory_names: set[str]
+) -> list[Finding]:
+    """`op_*` fns of any impl in walked or trusted files whose name is also an
+    inventory name: the gated operations and the writers stay disjoint."""
+    found: list[Finding] = []
+    for source in sources:
+        if source.klass not in (CLASS_WALKED, CLASS_TRUSTED) or not source.parsed:
+            continue
+        for impl in walk_items(source.items):
+            if impl.kind != "impl":
+                continue
+            for item in impl.items:
+                if item.kind == "fn" and item.name.startswith("op_") and item.name in inventory_names:
+                    found.append(
+                        Finding(
+                            "op-name",
+                            source.rel,
+                            item.line,
+                            item.col,
+                            f"`{item.name}` is both a gated operation and a writer inventory name",
+                        )
+                    )
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Policy
+# ---------------------------------------------------------------------------
+
+# Base classes of the `impl Workspace` public methods.
+INVENTORY_CONTENT = (
+    "stage_atomic_stream", "commit_staged", "commit_staged_create_only", "stage_create_stream",
+    "commit_staged_create_new", "commit_staged_judged", "publish_staged_text_judged",
+    "write_atomic_stream", "create_atomic_stream", "write_atomic_stream_judged", "write_text",
+    "create_file", "write_text_if_unchanged", "write_text_if_unchanged_reported",
+    "write_text_judged_reported", "write_bytes", "create_bytes", "create_dir", "create_dir_new",
+    "remove", "remove_if_empty", "trash_restore", "trash_purge", "trash_empty", "import_contacts",
+    "import_contacts_with", "rename", "copy", "rename_with_link_rewrite",
+    "rename_with_link_rewrite_checked", "rename_with_link_rewrite_with", "promote_draft",
+    # A write preflight: it creates missing parent folders and an atomic temporary.
+    "ensure_writable",
+)
+INVENTORY_SIDECAR = (
+    "create_draft", "keep_recovered_draft", "create_draft_dir", "discard_draft",
+    "discard_broken_draft", "put_session", "delete_session",
+)
+INVENTORY_SETTINGS = (
+    "set_semantic_enabled", "set_semantic_model", "clear_semantic_index", "set_reports_enabled",
+    "set_excluded_dirs", "set_screensaver_enabled", "set_screensaver_timeout_secs",
+    "set_screensaver_theme", "update_screensaver", "set_screensaver_pin_hash",
+)
+INVENTORY_DERIVED = (
+    "reindex", "reindex_with", "reindex_with_aggression", "run_full_rebuild_pass", "index_file",
+    "index_file_or_source_error", "forget_file", "forget_subtree", "replay_pending_writes",
+    "reconcile", "boot", "refresh_persisted_report_if_owed", "prepare_report",
+)
+INVENTORY_RECOVERY = (
+    "stop_open_recovery", "set_recovery_driver", "clear_recovery_driver", "request_recovery",
+    "request_policy_recovery", "begin_recovery", "finish_recovery", "revalidate_root", "watch",
+)
+INVENTORY_HANDLES = (
+    "draft_files", "pin_draft", "begin_draft_lifecycle", "editor_sessions", "graph",
+    "listed_files", "scope_policy", "read_bytes_bounded", "read_bytes_bounded_slice",
+    "read_cold_text",
+)
+INVENTORY_RAW_PATHS = (
+    "root", "canonical_root", "resolve_physical_path", "resolve_write_target",
+    "resolve_physical_dir", "paths", "drafts_dir", "report_jsonl_path",
+)
+INVENTORY_MAINTENANCE = (
+    "ensure_root_available", "report", "report_cancelable", "report_if_available",
+    "report_for_prefix", "report_for_prefix_cancelable", "report_for_files",
+    "report_for_files_cancelable", "report_for_dir", "language_page",
+    # It sweeps expired trash entries before it lists.
+    "trash_list",
+)
+INVENTORY_READS = (
+    "bootstrap", "bootstrap_dir", "classify_workspace_path", "contacts", "contacts_filtered",
+    "dashboard_snapshot", "display_name", "draft_id", "draft_preflight", "effective_excluded_dirs",
+    "effective_search_mode", "excluded_dirs", "exists", "file_report", "generation", "get_session",
+    "global_excluded_dirs", "indexed_paths", "indexed_path_set", "index_reader_generation",
+    "index_stats", "inspect_draft", "is_dir", "is_reindexing", "judged_look", "judge_file",
+    "link_targets", "list", "list_drafts", "list_sessions", "list_tree",
+    "list_tree_filtered_unified", "list_tree_filtered_unified_cancelable", "list_tree_prefix",
+    "list_tree_prefix_filtered_unified", "list_tree_prefix_unified",
+    "list_tree_prefix_unified_cancelable", "list_tree_unified", "list_tree_unified_cancelable",
+    "look", "metadata_key", "needs_rebuild", "needs_replay_writes", "next_untitled_draft_name",
+    "num_indexed", "parent_lists_name", "pending_writes", "physical_path_to_virtual",
+    "preflight_rename", "read", "readiness", "read_link_contents", "read_staged_text", "read_text",
+    "read_text_with_stat", "read_text_with_stat_bounded", "read_text_with_stat_bounded_from",
+    "read_text_with_stat_chunked", "ready_report", "recovery_is_unowned", "recovery_status",
+    "report_progress", "report_ready", "reports_enabled", "resolve_free_name",
+    "resolve_free_name_excluding", "resolve_link", "screensaver_enabled", "screensaver_pin_hash",
+    "screensaver_theme", "screensaver_timeout_secs", "search", "semantic_enabled",
+    "semantic_model", "semantic_model_note", "sniff_is_text", "staged_folder_is_named", "stat",
+    "transfer_max_bytes", "try_exists", "walk_filter", "workspace_search",
+    "workspace_search_cancelable", "writable_hint", "writable_target",
+)
+INVENTORY_TABLE = (
+    ("content", INVENTORY_CONTENT),
+    ("sidecar", INVENTORY_SIDECAR),
+    ("settings", INVENTORY_SETTINGS),
+    ("derived", INVENTORY_DERIVED),
+    ("recovery", INVENTORY_RECOVERY),
+    ("handles", INVENTORY_HANDLES),
+    ("raw-paths", INVENTORY_RAW_PATHS),
+    ("maintenance", INVENTORY_MAINTENANCE),
+    ("reads", INVENTORY_READS),
+)
+# Every class an inventory entry may carry; `plans` (trusted-only reads that
+# plan a write) joins the table once such methods exist.
+INVENTORY_CLASSES = tuple(name for name, _ in INVENTORY_TABLE) + ("plans",)
+
+TARGET_OSES = ("linux", "macos", "windows")
+# chan-server's feature sets: none, the default `embeddings`, and the
+# release build's `embed-model`, which implies `embeddings`.
+FEATURE_SETS = ((), ("embeddings",), ("embeddings", "embed-model"))
+PROBE_VALUES = ("read", "mutator", "getter", "cell", "pin", "capability", "scope")
+
+
+@dataclass(frozen=True)
+class CollisionSite:
+    """A legitimate call of a name the inventory shares with another type."""
+
+    file: str
+    fn: str
+    receiver: str
+    name: str
+    output: str
+
+
+@dataclass(frozen=True)
+class OutputException:
+    """A production call allowed to write one named output."""
+
+    file: str
+    fn: str
+    call: str
+    destination: str
+    output: str
+
+
+@dataclass(frozen=True)
+class Wrapper:
+    """A fn whose write destination comes from one of its path parameters."""
+
+    file: str
+    fn: str
+    parameter: str
+
+
+@dataclass(frozen=True)
+class WrapperCall:
+    """A walked call of a wrapper with its fixed destination."""
+
+    file: str
+    fn: str
+    call: str
+    destination: str
+
+
+def _default_inventory() -> dict[str, str]:
+    table: dict[str, str] = {}
+    for klass, names in INVENTORY_TABLE:
+        for name in names:
+            if name in table:
+                raise AssertionError(f"inventory name {name} listed under {table[name]} and {klass}")
+            table[name] = klass
+    return table
+
+
+@dataclass(frozen=True)
+class PolicyConfig:
+    server_src: str = "crates/chan-server/src"
+    crate_root: str = "crates/chan-server/src/lib.rs"
+    workspace_src: str = "crates/chan-workspace/src"
+    target_oses: list = field(default_factory=lambda: list(TARGET_OSES))
+    feature_sets: list = field(default_factory=lambda: [list(features) for features in FEATURE_SETS])
+    trusted_module: str = "crate::path_gate"
+    probe_file: str = "crates/chan-server/src/routes/mod.rs"
+    probe_parent_module: str = "crate::routes"
+    probe_module: str = "gate_probe"
+    probe_values: list = field(default_factory=lambda: list(PROBE_VALUES))
+    inventory: dict = field(default_factory=_default_inventory)
+    denied_names: list = field(default_factory=list)
+    denied_fields: list = field(default_factory=list)
+    denied_types: list = field(default_factory=list)
+    denied_paths: list = field(default_factory=list)
+    collision_names: list = field(default_factory=list)
+    collision_sites: list = field(default_factory=list)
+    output_exceptions: list = field(default_factory=list)
+    wrappers: list = field(default_factory=list)
+    wrapper_calls: list = field(default_factory=list)
+
+
+DEFAULT_POLICY = PolicyConfig()
+
+# How a policy file's value for each field is read: a scalar kind or the
+# dataclass each list entry becomes.
+_POLICY_FIELD_KINDS: dict[str, object] = {
+    "server_src": "str",
+    "crate_root": "str",
+    "workspace_src": "str",
+    "target_oses": "list[str]",
+    "feature_sets": "list[list[str]]",
+    "trusted_module": "str",
+    "probe_file": "str",
+    "probe_parent_module": "str",
+    "probe_module": "str",
+    "probe_values": "list[str]",
+    "inventory": "dict[str,str]",
+    "denied_names": "list[str]",
+    "denied_fields": "list[str]",
+    "denied_types": "list[str]",
+    "denied_paths": "list[str]",
+    "collision_names": "list[str]",
+    "collision_sites": CollisionSite,
+    "output_exceptions": OutputException,
+    "wrappers": Wrapper,
+    "wrapper_calls": WrapperCall,
+}
+
+
+class PolicyError(Exception):
+    """A policy file that cannot be used: the exit-2 case."""
+
+
+def _is_str_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(entry, str) for entry in value)
+
+
+def _policy_value(name: str, value: object) -> object:
+    kind = _POLICY_FIELD_KINDS[name]
+    if kind == "str":
+        if not isinstance(value, str):
+            raise PolicyError(f"policy field {name} must be a string")
+        return value
+    if kind == "list[str]":
+        if not _is_str_list(value):
+            raise PolicyError(f"policy field {name} must be a list of strings")
+        return list(value)
+    if kind == "list[list[str]]":
+        if not isinstance(value, list) or not all(_is_str_list(entry) for entry in value):
+            raise PolicyError(f"policy field {name} must be a list of lists of strings")
+        return [list(entry) for entry in value]
+    if kind == "dict[str,str]":
+        if not isinstance(value, dict) or not all(
+            isinstance(key, str) and isinstance(entry, str) for key, entry in value.items()
+        ):
+            raise PolicyError(f"policy field {name} must map strings to strings")
+        unknown = sorted({entry for entry in value.values() if entry not in INVENTORY_CLASSES})
+        if unknown:
+            raise PolicyError(
+                f"policy field {name} has unknown classes {', '.join(unknown)}; "
+                f"known: {', '.join(INVENTORY_CLASSES)}"
+            )
+        return dict(value)
+    assert isinstance(kind, type)
+    names = [entry.name for entry in dataclasses.fields(kind)]
+    if not isinstance(value, list):
+        raise PolicyError(f"policy field {name} must be a list of objects")
+    entries = []
+    for entry in value:
+        if not isinstance(entry, dict) or set(entry) != set(names) or not all(
+            isinstance(entry[key], str) for key in names
+        ):
+            raise PolicyError(f"each entry of policy field {name} must be an object with string fields {', '.join(names)}")
+        entries.append(kind(**entry))
+    return entries
+
+
+def load_policy(path: Path, base: PolicyConfig = DEFAULT_POLICY) -> PolicyConfig:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PolicyError(f"cannot read policy {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise PolicyError(f"policy {path} must be a JSON object")
+    unknown = sorted(set(data) - set(_POLICY_FIELD_KINDS))
+    if unknown:
+        raise PolicyError(f"policy {path} has unknown fields: {', '.join(unknown)}")
+    return dataclasses.replace(base, **{name: _policy_value(name, value) for name, value in data.items()})
+
+
+# ---------------------------------------------------------------------------
+# The walk and its command line
+# ---------------------------------------------------------------------------
+
+MODE_FULL = "full"
+MODE_STRUCTURE = "structure"
+MODE_INVENTORY = "inventory"
+
+
+@dataclass
+class WalkResult:
+    findings: list
+    oracle_errors: list
+    sources: dict
+    inventory: list
+    stats: list
+    fed: set
+
+    def by_rel(self) -> dict[str, SourceFile]:
+        return {source.rel: source for source in self.sources.values()}
+
+
+def run_walk(
+    root: Path,
+    policy: PolicyConfig = DEFAULT_POLICY,
+    mode: str = MODE_FULL,
+    rustfmt: str = "rustfmt",
+    oracle_drop: frozenset = frozenset(),
+) -> WalkResult:
+    """Run the walk over the repository at `root`. Raises CannotRun when the
+    crate root is missing or rustfmt cannot be used. `oracle_drop` names
+    files to leave out of the rustfmt pass, so a test can see the coverage
+    check fire."""
+    # The walk keeps millions of token objects alive and builds no reference
+    # cycles, so the cyclic collector would only rescan them, at about a
+    # third of the run's time.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        return _walk(root, policy, mode, rustfmt, oracle_drop)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def _walk(root: Path, policy: PolicyConfig, mode: str, rustfmt: str, oracle_drop: frozenset) -> WalkResult:
+    root = Path(os.path.normpath(root.resolve()))
+    findings: list[Finding] = []
+    stats: list[tuple[str, str]] = []
+    oracle_errors: list[str] = []
+    fed: set[str] = set()
+    inventory: list[InventoryMethod] = []
+    structure = mode in (MODE_FULL, MODE_STRUCTURE)
+    crate_root = root / policy.crate_root
+    if not crate_root.is_file():
+        raise CannotRun(f"no crate root at {crate_root}")
+    if mode != MODE_STRUCTURE and not (root / policy.workspace_src).is_dir():
+        raise CannotRun(f"no workspace sources at {root / policy.workspace_src}")
+
+    clock = time.perf_counter()
+    server_findings: list[Finding] = []
+    src = root / policy.server_src
+    sources: dict[Path, SourceFile] = {}
+    for path in sorted(src.rglob("*.rs")):
+        path = Path(os.path.normpath(path))
+        sources[path] = load_source(root, path, server_findings)
+    walk = ModuleWalk(root, policy, sources, server_findings)
+    for test in (False, True):
+        for config in configurations(policy, test):
+            walk.traverse(config)
+    probe = probe_only_file(root, policy, sources, server_findings)
+    if probe is not None and probe not in sources:
+        sources[probe] = load_source(root, probe, server_findings)
+    assign_classes(sources, probe, policy, server_findings)
+    for source in sources.values():
+        if source.parsed:
+            server_findings.extend(cfg_findings(source.trees, source.rel))
+            server_findings.extend(_hidden_module_findings(source.items, source.rel))
+    elapsed = time.perf_counter() - clock
+    counts = {klass: 0 for klass in CLASSES}
+    for source in sources.values():
+        counts[source.klass] += 1
+    tokens = sum(len(source.tokens or ()) for source in sources.values())
+    stats.append(
+        (
+            "files",
+            f"{len(sources)} enumerated, {tokens} tokens, "
+            + ", ".join(f"{klass} {counts[klass]}" for klass in CLASSES)
+            + f" ({elapsed:.2f} s for read, lex, parse, cfg and module walk)",
+        )
+    )
+    if structure:
+        findings.extend(server_findings)
+    else:
+        # The `op_*` check needs the classes; a server file that cannot be
+        # read or parsed hides its fns, so those failures still count.
+        findings.extend(
+            finding for finding in server_findings if finding.rule in ("unreadable", "lex", "delimiter", "parse")
+        )
+
+    if structure:
+        clock = time.perf_counter()
+        cwd = oracle_cwd(root)
+        version = rustfmt_version(rustfmt, cwd)
+        inputs = {source.rel: source.data for source in sources.values() if source.readable and source.data is not None}
+        outcomes, fed = run_oracle(inputs, rustfmt, cwd, oracle_drop)
+        for outcome in outcomes:
+            if outcome.status == "fail":
+                findings.append(Finding("oracle", outcome.rel, outcome.line, outcome.col, f"rustfmt: {outcome.detail}"))
+            elif outcome.status == "error":
+                oracle_errors.append(f"{outcome.rel}: {outcome.detail}")
+        for rel in sorted(set(inputs) - fed):
+            findings.append(Finding("oracle-coverage", rel, 0, 0, "enumerated but not fed to rustfmt"))
+        for rel in sorted(fed - set(inputs)):
+            findings.append(Finding("oracle-coverage", rel, 0, 0, "fed to rustfmt but not enumerated"))
+        stats.append(
+            (
+                "oracle",
+                f"{len(fed)} of {len(inputs)} files fed to {version} in {cwd} "
+                f"({time.perf_counter() - clock:.2f} s, {ORACLE_WORKERS} workers)",
+            )
+        )
+
+    if mode in (MODE_FULL, MODE_INVENTORY):
+        clock = time.perf_counter()
+        inventory, read = workspace_inventory(root, policy, findings)
+        findings.extend(inventory_findings(inventory, policy))
+        names = set(policy.inventory) | {method.name for method in inventory}
+        findings.extend(op_name_findings(sources.values(), names))
+        stats.append(
+            (
+                "inventory",
+                f"{len(inventory)} pub methods in {read} files, {len(policy.inventory)} listed "
+                f"({time.perf_counter() - clock:.2f} s)",
+            )
+        )
+
+    unique = sorted(set(findings), key=Finding.sort_key)
+    return WalkResult(unique, oracle_errors, sources, inventory, stats, fed)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="check-path-gate-walk.py",
+        description="Walk the chan-server sources and check the path gate's structural rules.",
+    )
+    parser.add_argument("--root", type=Path, default=SCRIPT_ROOT, help="repository root to walk")
+    parser.add_argument("--policy", type=Path, help="JSON object overriding default policy fields")
+    parser.add_argument("--rustfmt", default="rustfmt", help="rustfmt command (default: rustfmt)")
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--check-inventory-only", action="store_true", help="run only the writer inventory")
+    only.add_argument("--check-structure-only", action="store_true", help="run only the structural checks")
+    parser.add_argument("-v", "--verbose", action="store_true", help="per-pass counts and timings on stderr")
+    args = parser.parse_args(argv)
+    if args.check_inventory_only:
+        mode = MODE_INVENTORY
+    elif args.check_structure_only:
+        mode = MODE_STRUCTURE
+    else:
+        mode = MODE_FULL
+    try:
+        policy = load_policy(args.policy) if args.policy else DEFAULT_POLICY
+        result = run_walk(args.root, policy, mode, args.rustfmt)
+    except (PolicyError, CannotRun) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    if args.verbose:
+        for label, value in result.stats:
+            print(f"path-gate walk: {label}: {value}", file=sys.stderr)
+    print_findings(result.findings)
+    if result.oracle_errors:
+        for error in result.oracle_errors:
+            print(f"error: rustfmt cannot be trusted: {error}", file=sys.stderr)
+        return 2
+    if result.findings:
+        print(f"path-gate walk: FAIL: {len(result.findings)} findings", file=sys.stderr)
+        return 1
+    print(f"path-gate walk: PASS ({mode})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
