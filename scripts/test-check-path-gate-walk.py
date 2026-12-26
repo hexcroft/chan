@@ -3605,7 +3605,7 @@ WRITTEN_TABLES = {
     # so it is denied by path: at chan-workspace's root and in its public
     # `workspace` module.
     "denied_type_paths": {"chan_workspace::Workspace", "chan_workspace::workspace::Workspace"},
-    "denied_constructors": {"Library::open", "Library::open_*"},
+    "denied_constructors": {"Library::open*"},
     "denied_paths": {f"{root}::{name}" for root in ("std::fs", "tokio::fs") for name in _WRITTEN_FS_CALLS}
     | {
         "std::os::unix::fs::symlink", "std::os::windows::fs::symlink_file", "std::os::windows::fs::symlink_dir",

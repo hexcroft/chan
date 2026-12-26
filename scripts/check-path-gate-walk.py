@@ -88,14 +88,14 @@ The walk reads every Rust file of the server crate without compiling it:
   by `(` or `::` (`denied-field`); a denied type as any identifier, and
   `chan_workspace::Workspace` by resolved path (`denied-type`); a
   filesystem write by resolved path, an entry covering the paths under it
-  (`denied-path`); `Library::open` and `Library::open_*`
-  (`denied-constructor`); the methods `.persist`, `.persist_noclobber` and
-  `.set_permissions` (`denied-method`); a glob over `std::fs`, `tokio::fs`,
-  `chan_workspace` or `crate::path_gate` (`denied-glob`); a gate type in a
-  field of a struct, union or enum, in the type of a `static` or `const`,
-  in a collection type's generic arguments at any depth or inside `[..]`
-  (`stored-gate-type`); and a body `use` that cannot be read
-  (`name-scope`).
+  (`denied-path`); `Library::open*`, any `Library` fn whose name starts with
+  `open` (`denied-constructor`); the methods `.persist`,
+  `.persist_noclobber` and `.set_permissions` (`denied-method`); a glob over
+  `std::fs`, `tokio::fs`, `chan_workspace` or `crate::path_gate`
+  (`denied-glob`); a gate type in a field of a struct, union or enum, in the
+  type of a `static` or `const`, in a collection type's generic arguments at
+  any depth or inside `[..]` (`stored-gate-type`); and a body `use` that
+  cannot be read (`name-scope`).
 - Each occurrence the pin tables govern is keyed by the innermost named fn
   around it, spelled `Type::fn` inside an impl (`impl Trait for Type`
   included) or a trait and `fn` otherwise; closures are transparent and a
@@ -4443,7 +4443,7 @@ DENIED_TYPES = (
 DENIED_TYPE_PATHS = ("chan_workspace::Workspace", "chan_workspace::workspace::Workspace")
 # `Type::name` or `Type::name*`, matched against a path's last two segments
 # as written and as resolved.
-DENIED_CONSTRUCTORS = ("Library::open", "Library::open_*")
+DENIED_CONSTRUCTORS = ("Library::open*",)
 _FS_WRITE_FNS = (
     "write", "rename", "remove_file", "remove_dir", "remove_dir_all", "create_dir", "create_dir_all",
     "copy", "hard_link", "set_permissions", "soft_link", "symlink", "symlink_file", "symlink_dir",
