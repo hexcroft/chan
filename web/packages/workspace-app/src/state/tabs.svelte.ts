@@ -9751,11 +9751,14 @@ export type UnsavedMarkEnd = "written" | "chosen" | "classic-save";
 /// that still holds stays, and a drawing keeps its line as it is, but for
 /// the failure of a write its session took unflushed, still on the line as
 /// that write's own (`unflushedWriteLines`): the flush wrote that text. A
-/// chosen text or an accepted save leaves nothing to say.
+/// chosen text or an accepted save leaves nothing to say. That write's
+/// entry goes only with the mark of its own life: a closed life's session
+/// ends the mark on its closed copy of the tab (`layoutTabOfLife`), and a
+/// tab reopened under the id keeps its write's entry for its own flush.
 function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
   t.unresolvedLiveSave = false;
   const unflushed = unflushedWriteLines.get(t.id);
-  unflushedWriteLines.delete(t.id);
+  if (unflushed?.lifetime === t.tabLifetimeId) unflushedWriteLines.delete(t.id);
   if (cause !== "written") {
     t.saveError = null;
     return;

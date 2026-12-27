@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A live board closed the same way and reopened inside the linger with no canvas taking a session takes nothing from the closed life's session: its wait for a push's answer protects, stamps and holds nothing of the reopened tab, and its flush, its word that the file was removed and its refused attach leave the reopened tab's marks, file and tokens as they are, while a board that leaves for Source with no close still waits for its push's answer. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
+// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A live board closed the same way and reopened inside the linger with no canvas taking a session takes nothing from the closed life's session: its wait for a push's answer protects, stamps and holds nothing of the reopened tab, and its flush, its word that the file was removed and its refused attach leave the reopened tab's marks, file and tokens as they are, so the reopened board's own session that later says its write is in the file ends its unsaved mark and that write's save line together, while a board that leaves for Source with no close still waits for its push's answer. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
 //
 // Each write goes through the real files client, with fetch answered by hand. Run as a peer window, on fake time.
 
@@ -1043,6 +1043,33 @@ describe("a live board closed with its session left to the release's linger and 
     return { reopened, sock };
   }
 
+  /// The tab's save line, and whether it reads unsaved.
+  const lineOf = (tab: FileTab) => ({ line: readTab(tab.id)?.saveError ?? null, unsaved: readTab(tab.id)?.unresolvedLiveSave === true });
+
+  /// The reopened tab's Cmd+S of the text typed, which the server's session takes and cannot write yet: what the tab shows after it, unsaved with that write's save line.
+  async function unflushedCmdS(reopened: FileTab): Promise<{ line: string | null; unsaved: boolean }> {
+    filesRoute({ status: 503, body: { error: "the file could not be written", code: "write_unflushed", authority_version: 9 } });
+    expect(setTabContentByPerson(readTab(reopened.id)!, TYPED)).toBe("applied");
+    await cmdS(reopened);
+    const written = lineOf(reopened);
+    expect({ line: written.line !== null, unsaved: written.unsaved }, "fixture: the write left the reopened tab unsaved with its line").toEqual({ line: true, unsaved: true });
+    return written;
+  }
+
+  /// Past the linger, the reopened board on its canvas takes a session of its own with a board bound to it, and that session's socket opens and is greeted: the socket.
+  function ownSessionPastLinger(reopened: FileTab, closed: FakeSceneSocket): FakeSceneSocket {
+    vi.advanceTimersByTime(300);
+    expect(sceneSessionFor(reopened.id), "fixture: the closed tab's session ended with its linger").toBeUndefined();
+    const session = acquireSceneSession(readTab(reopened.id)!);
+    expect(session, "fixture: the reopened board takes a session").not.toBeNull();
+    bindFakeCanvas(session!);
+    const sock = lastSceneSocket();
+    expect(sock === closed, "fixture: the reopened board dials a socket of its own").toBe(false);
+    sock.open();
+    sock.hello();
+    return sock;
+  }
+
   test.each([
     ["a stroke's push on the wire", "on the wire", ["unsaved-text"]],
     ["a stroke's push acked as changing the scene and not yet written", "acked unwritten", []],
@@ -1082,6 +1109,28 @@ describe("a live board closed with its session left to the release's linger and 
     sock.frame({ type: "flush", dirty: false, mtime_ns: "6000000000" });
 
     expect({ line: readTab(reopened.id)?.saveError ?? null, unsaved: readTab(reopened.id)?.unresolvedLiveSave === true }).toEqual(written);
+  });
+
+  test("a live board with a stroke's push acked as changing the scene and not yet written, all its pane's tabs closed at once, its canvas left to the release's linger, then reopened inside the linger, a Cmd+S of its text that the server's session takes and cannot write yet, and a flush heard on the closed tab's socket; past the linger the reopened board takes a session of its own whose first snapshot is clean and holds that text: the tab reads unsaved with that write's save line until then, and after it shows no save line and no unsaved mark", async () => {
+    const { reopened, sock } = await reopenedInsideLinger("acked unwritten");
+    const written = await unflushedCmdS(reopened);
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "6000000000" });
+    const closedFlush = lineOf(reopened);
+    const own = ownSessionPastLinger(reopened, sock);
+    own.frame(echoedSnapshot(own, [], { appState: BLUE }));
+
+    expect({ closedFlush, confirmed: lineOf(reopened) }).toEqual({ closedFlush: written, confirmed: { line: null, unsaved: false } });
+  });
+
+  test("a live board with a stroke's push acked as changing the scene and not yet written, all its pane's tabs closed at once, its canvas left to the release's linger, then reopened inside the linger, and a Cmd+S of its text that the server's session takes and cannot write yet; past the linger the reopened board takes a session of its own whose first snapshot says that text is not written, and that session's flush then says it is: the tab reads unsaved with that write's save line until the flush, and after it shows no save line and no unsaved mark (control)", async () => {
+    const { reopened, sock } = await reopenedInsideLinger("acked unwritten");
+    const written = await unflushedCmdS(reopened);
+    const own = ownSessionPastLinger(reopened, sock);
+    own.frame(echoedSnapshot(own, [], { appState: BLUE, dirty: true }));
+    const attached = lineOf(reopened);
+    own.frame({ type: "flush", dirty: false, mtime_ns: "6000000000" });
+
+    expect({ attached, flushed: lineOf(reopened) }).toEqual({ attached: written, flushed: { line: null, unsaved: false } });
   });
 
   test.each([
