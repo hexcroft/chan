@@ -1148,6 +1148,7 @@ describe("an opted-in board whose move is answered before its first snapshot", (
 
   test.each([
     ["its move answered with a durable item after its hello: its session looks the old path up with the same id and resume=1", "after-hello"],
+    ["its move's answer lost on its way after its hello: its session looks the old path up with the same id and resume=1", "lost"],
     ["in Source, its move answered with a durable item and its record's lookup echoed at the old path: back on its canvas, its session dials the old path with the same id and resume=1", "record-abort"],
     ["in Source, its move answered with a durable item and its record's lookup greeted: back on its canvas, its session takes the lookup over at the old path with the same id and resume=1", "takeover"],
     ["its move answered with an item that moved with no intent recorded after its hello: the session its host takes at the destination dials it with the same id and resume=1", "no-intent"],
@@ -1158,7 +1159,7 @@ describe("an opted-in board whose move is answered before its first snapshot", (
     if (how === "echoed") sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
     if (how === "record-abort" || how === "takeover") toSource(tab);
     const move = await sendMove();
-    await move.answer(how === "no-intent" ? "null" : "durable");
+    await move.answer(how === "no-intent" ? "null" : how === "lost" ? "lost" : "durable");
     let dial: FakeSceneSocket;
     if (how === "no-intent") {
       hostAcquires(tab);
@@ -1215,6 +1216,29 @@ describe("an opted-in board whose move is answered before its first snapshot", (
 
     expect({ lookup: dialOf(lookup), handed: canvas.snapshots.at(-1)?.elements.map((el) => el.id), state: readTab(tab.id)?.doc?.state })
       .toEqual({ lookup: followDial(A, client), handed: ["there"], state: "attached" });
+  });
+
+  test("its move answered by a server that names no items after its hello: a lookup snapshot that echoes nothing runs the board legacy, not stopped (regression control)", async () => {
+    const tab = installBoard();
+    const session = acquireSceneSession(readTab(tab.id)!)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    const move = await sendMove();
+    await move.answer("older");
+    const lookup = nextDial();
+    lookup.open();
+    lookup.hello();
+    lookup.frame(sceneSnapshot([sceneElement("other")], { path: A }));
+
+    expect({
+      path: dialOf(lookup).path,
+      handed: canvas.snapshots.at(-1)?.elements.map((el) => el.id),
+      state: readTab(tab.id)?.doc?.state,
+      unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
+      line: readTab(tab.id)?.saveError != null,
+    }).toEqual({ path: A, handed: ["other"], state: "attached", unsaved: false, line: false });
   });
 
   test("its move answered with a durable item after its socket opened and before its hello: a second drawing opened later takes a live session and dials", async () => {

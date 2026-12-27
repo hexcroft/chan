@@ -9846,8 +9846,8 @@ export type LiveSessionKind = {
   moveHandle?: (tabId: string) => BoardMoveHandle | null;
   /// Whether the board of tab `tabId`'s life `lifetime` stopped for that life: nothing proved where its file went, and no later answer of a move moves it (`stoppedUnverified`).
   boardStopped?: (tabId: string, lifetime: string) => boolean;
-  /// The answer of a move this page asked for that captured tab `tabId`'s opted-in board as `handle` may have moved its file, with `evidence` the answer's word of it: the board looks its file up at the path it is at, with its id, on the session `handle` names or, with none, on its life's own socket. The kind answers true where the board's lookup runs from here, begun now or already under way, which then says whether the file is still there.
-  moveHinted?: (tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => boolean;
+  /// The answer of a move this page asked for that captured tab `tabId`'s opted-in board as `handle` may have moved its file, with `evidence` the answer's word of it: the board looks its file up at the path it is at, with its id, on the session `handle` names or, with none, on its life's own socket. `binds` says whether the server that answered may hold the board's id bound: false for a server whose answer names no items, which binds no id. The kind answers true where the board's lookup runs from here, begun now or already under way, which then says whether the file is still there.
+  moveHinted?: (tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none", binds: boolean) => boolean;
   /// The answer of a move this page asked for takes tab `tabId`, whose opted-in board it captured as `handle`, to the destination by the legacy rekey, which keeps the board's id: every later dial of the board's life resumes that id.
   boardRekeyed?: (tabId: string, handle: BoardMoveHandle) => void;
   /// The entry of a move this page asked for that captured tab `tabId`'s board as `handle` is released with the tab where it was (`releaseEntries`): a word that the board's file went, held for that move by the session `handle` names or by the board's record (`heldByOwnMoveWith`), is asked again. The kind answers true where the board itself goes on asking about its file: its lookup still runs, or the session dialed again.
@@ -9883,7 +9883,7 @@ const classicWriteHolds: ((tabId: string, lifetime: string, saveHere: boolean) =
 const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; taken: (token: unknown, outcome: SourceWriteOutcome) => void }[] = [];
 const moveHandleQueries: ((tabId: string) => BoardMoveHandle | null)[] = [];
 const boardStopQueries: ((tabId: string, lifetime: string) => boolean)[] = [];
-const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => boolean)[] = [];
+const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none", binds: boolean) => boolean)[] = [];
 const boardRekeyHooks: ((tabId: string, handle: BoardMoveHandle) => void)[] = [];
 const entryReleasedHooks: ((tabId: string, handle: BoardMoveHandle) => boolean)[] = [];
 
@@ -13908,7 +13908,7 @@ export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvide
   }
 }
 
-/// The answer of `move` says `evidence` of the source `from` of the opted-in board `e` captured. An item that moved with no intent recorded takes the legacy rekey, which keeps the board's id: the session the board takes at the new path resumes it there (`LiveSessionKind.boardRekeyed`). Any other word that the item may have moved, a durable intent, an older server's 200 or an answer the page cannot stand on, has the board look its file up at the path it is at, with its id, provisionally for a durable item (`LiveSessionKind.moveHinted`), and its entry is held for its release. Nothing moved leaves the board where it is.
+/// The answer of `move` says `evidence` of the source `from` of the opted-in board `e` captured. An item that moved with no intent recorded takes the legacy rekey, which keeps the board's id: the session the board takes at the new path resumes it there (`LiveSessionKind.boardRekeyed`). Any other word that the item may have moved, a durable intent, an older server's 200 or an answer the page cannot stand on, has the board look its file up at the path it is at, with its id, provisionally for a durable item (`LiveSessionKind.moveHinted`), and its entry is held for its release. An older server's answer names no items and binds no id; the page cannot tell which server gave an answer it cannot stand on, which may have bound it. Nothing moved leaves the board where it is.
 function answerBoardEntry(move: OwnMove, e: OwnMoveEntry, from: string, evidence: SourceEvidence): void {
   switch (evidence.kind) {
     case "legacy":
@@ -13916,13 +13916,13 @@ function answerBoardEntry(move: OwnMove, e: OwnMoveEntry, from: string, evidence
       mapEntry(move, e, mappedPath(e.path, from, evidence.to));
       return;
     case "durable":
-      hintBoardEntry(e, "provisional");
+      hintBoardEntry(e, "provisional", true);
       return;
     case "older":
-      hintBoardEntry(e, "none");
+      hintBoardEntry(e, "none", false);
       return;
     case "unknown":
-      hintBoardEntry(e, "none");
+      hintBoardEntry(e, "none", true);
       return;
     case "unmoved":
       e.unmoved = true;
@@ -13930,9 +13930,9 @@ function answerBoardEntry(move: OwnMove, e: OwnMoveEntry, from: string, evidence
   }
 }
 
-/// The board `e` captured looks its file up at the path it is at, with `evidence` the answer's word of the move (`LiveSessionKind.moveHinted`). Where that lookup runs, the entry is marked: its release leaves the file's absence to the lookup (`releaseEntries`).
-function hintBoardEntry(e: OwnMoveEntry, evidence: "provisional" | "none"): void {
-  for (const hinted of moveHintHooks) if (hinted(e.tabId, e.board!, evidence)) e.lookedUp = true;
+/// The board `e` captured looks its file up at the path it is at, with `evidence` the answer's word of the move and `binds` whether the server that answered may hold the board's id bound (`LiveSessionKind.moveHinted`). Where that lookup runs, the entry is marked: its release leaves the file's absence to the lookup (`releaseEntries`).
+function hintBoardEntry(e: OwnMoveEntry, evidence: "provisional" | "none", binds: boolean): void {
+  for (const hinted of moveHintHooks) if (hinted(e.tabId, e.board!, evidence, binds)) e.lookedUp = true;
 }
 
 /// The tab `e` captured moves where the answer of `move` took its item, and a word that its file went, heard from the path it left while the move was out, ends in that turn (`clearMovedTabMissing`).
