@@ -61,6 +61,7 @@ import {
   renamesFollowed,
   scheduleAutosave,
   setTabDocState,
+  tabBufferReplacementsOf,
   tabInstalledLoadOf,
   tabLoadOf,
   UNRESOLVED_LIVE_PUSH_REASON,
@@ -4169,8 +4170,11 @@ class RecordFollow {
   /// probe proved nothing there, which stops the board with the tab where it
   /// is. Any other answer, one that comes after the attempt, the target,
   /// the tab's address or its count changed, after a load of the tab began
-  /// (`tabLoadOf`), which read the file itself, or after a load already
+  /// (`tabLoadOf`), which read the file itself, after a load already
   /// reading as the read went out installed its text (`tabInstalledLoadOf`),
+  /// or after a resolution's answer replaced the tab's buffer with the text
+  /// the person chose (`tabBufferReplacementsOf`), as a Reload of a
+  /// conflicted tab does through the resolve route,
   /// proves nothing, and the phase is dialed again in backoff. So does a read with no answer within the
   /// attach bound: the attempt passes, and an answer that comes later is of
   /// none.
@@ -4185,6 +4189,7 @@ class RecordFollow {
     const renames = renamesFollowed(tab.id);
     const loads = tabLoadOf(tab.id);
     const installed = tabInstalledLoadOf(tab.id);
+    const replaced = tabBufferReplacementsOf(tab.id);
     this.closeSocket();
     this.clearAttachTimer();
     const attempt = ++this.attempts;
@@ -4200,7 +4205,9 @@ class RecordFollow {
         renamesFollowed(now.id) === renames && tabLoadOf(now.id) === loads;
       // A Reload begun before the read went out counts as the same load, and may have installed the file's text since.
       const reloaded = now !== null && tabInstalledLoadOf(now.id) !== installed;
-      if (!gone || !current || reloaded) this.redial();
+      // A Reload taken through the resolve route runs no load at all: its answer replaced the buffer with the text the person chose.
+      const resolved = now !== null && tabBufferReplacementsOf(now.id) !== replaced;
+      if (!gone || !current || reloaded || resolved) this.redial();
       else if (follow.phase === "probe") stopRecord(record);
       else this.absentAtOldPath();
     });

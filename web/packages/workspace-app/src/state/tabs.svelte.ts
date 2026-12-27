@@ -10725,6 +10725,11 @@ type SentOver = {
 /// sent over.
 const tabBufferReplacements = new Map<string, number>();
 
+/// How many times a resolution's answer has replaced tab `tabId`'s buffer (`tabBufferReplacements`), undefined before the first. A read of the tab's file asked before such an install says nothing of the text the person chose there, which neither `tabLoadOf` nor `tabInstalledLoadOf` tells.
+export function tabBufferReplacementsOf(tabId: string): number | undefined {
+  return tabBufferReplacements.get(tabId);
+}
+
 /// Whether `now` still holds the buffer a classic write was sent over, so
 /// that write's answer is this tab's to take: its saved text, token and
 /// version, the end of its marks and of its missing state. The request takes

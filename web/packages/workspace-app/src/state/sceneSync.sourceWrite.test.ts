@@ -907,6 +907,44 @@ describe("a board's pushes and claims around a Reload", () => {
   });
 });
 
+describe("a board's record whose read of a refused attach is out as Reload from disk resolves the disk conflict", () => {
+  test.each([
+    ["of the old path", false],
+    ["of the destination its lookup named, as a probe", true],
+  ] as const)("a conflicted board's stroke acked, a move on its way heard and the board left for Source, then a refused attach %s, whose read is out as Reload from disk installs the disk's text through the resolve route: the read's 404 leaves the tab with its file and the Reload's file time, stops nothing, and the tab reads saved", async (_case, probe) => {
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
+    const reads: { path: string; gone(): void }[] = [];
+    vi.mocked(api.read).mockImplementation((path: string) => new Promise<FileResponse>((_resolve, reject) => {
+      reads.push({ path, gone: () => reject(new ApiError(404, `not found: ${path}`)) });
+    }));
+    vi.spyOn(api, "search").mockResolvedValue([]);
+    const tab = installBoard();
+    const { sock } = strokeOnTheWire(tab);
+    const client = dialOf(sock).client;
+    sock.frame({ type: "push-ok", changed: false, version: 1 });
+    sock.frame(moved(A, B, client, intent(1), false));
+    toSource(tab);
+    let refused = greetedFollowDial(nextDial(), A, client);
+    if (probe) {
+      refused.frame(moved(A, B, client, intent(1), true));
+      refused = greetedFollowDial(nextDial(), B, client);
+    }
+    refused.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    refused.closeFromServer(1008);
+    await vi.advanceTimersByTimeAsync(0);
+    expect({ reads: reads.map((r) => r.path), conflicted: readTab(tab.id)?.diskConflicted }, "fixture: the refusal's read is out on a conflicted tab")
+      .toEqual({ reads: [probe ? B : A], conflicted: true });
+    await reloadFromDisk(tab);
+    expect({ resolved: resolve.mock.calls.map((c) => c[1]), token: readTab(tab.id)?.savedMtimeNs }, "fixture: the Reload installed the disk's text")
+      .toEqual({ resolved: ["reload"], token: "4000000000" });
+    reads[0]!.gone();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ token: readTab(tab.id)?.savedMtimeNs, missing: readTab(tab.id)?.fileMissing != null, line: readTab(tab.id)?.saveError ?? null, unsaved: markedUnsaved(tab) })
+      .toEqual({ token: "4000000000", missing: false, line: null, unsaved: false });
+  });
+});
+
 /// Whether the save line of `tab`, as the layout holds it, says a classic save failed.
 const saysSaveFailed = (tab: FileTab) => readTab(tab.id)?.saveError?.startsWith("the save request failed (") === true;
 
