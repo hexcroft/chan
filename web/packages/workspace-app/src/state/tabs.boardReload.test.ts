@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session.
+// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
 //
 // Each write goes through the real files client, with fetch answered by hand. Run as a peer window, on fake time.
 
@@ -1012,5 +1012,107 @@ describe("a board stopped for its tab's life, closed with its session left to th
     vi.advanceTimersByTime(5_000);
 
     expect({ same: live === session, dialed: sceneSockets.length - dials, line: readTab(tab.id)?.saveError ?? null }).toEqual({ same: true, dialed: 0, line: stopLine });
+  });
+});
+
+describe("a board that follows a move of its file, closed and reopened", () => {
+  const B = "moved/a.excalidraw";
+
+  /// Move time on until a socket is dialed after the ones there are now, and hand it back.
+  function nextDial(): FakeSceneSocket {
+    const dials = sceneSockets.length;
+    for (let waited = 0; sceneSockets.length === dials && waited < 30_000; waited += 50) vi.advanceTimersByTime(50);
+    expect(sceneSockets.length).toBe(dials + 1);
+    return lastSceneSocket();
+  }
+
+  /// A move's intent id, 32 lowercase hex.
+  const intent = (n: number) => n.toString(16).padStart(32, "0");
+
+  /// A scene `moved` as a server that takes a board's opt-in sends it.
+  const moved = (from: string, to: string, client: string | null, id: string, done: boolean) => ({ type: "moved", from, to, client, intent_id: id, done });
+
+  /// A board at A taken live, its first snapshot echoed, then told its file is moving to B, and its lookup of A dialed with its id and greeted: the session, its board, the first socket's id and the lookup.
+  function following(tab: FileTab): { session: SceneSession; canvas: FakeCanvas; client: string | null; lookup: FakeSceneSocket } {
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
+    const client = sock.query().get("client");
+    sock.frame(moved(A, B, client, intent(1), false));
+    const lookup = nextDial();
+    expect({ path: lookup.query().get("path"), client: lookup.query().get("client"), resume: lookup.query().get("resume") }, "fixture: the board looks its file up at A with its id").toEqual({ path: A, client, resume: "1" });
+    lookup.open();
+    lookup.hello();
+    return { session, canvas, client, lookup };
+  }
+
+  /// The tab closed and reopened under its id: the reopened tab as the layout holds it.
+  async function closeAndReopen(tab: FileTab): Promise<FileTab> {
+    const life = tab.tabLifetimeId;
+    await closeTab(PANE, tab.id, { force: true });
+    expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    expect({ newLife: reopened.tabLifetimeId !== life, loading: reopened.loading }, "fixture: the reopened tab is another life, done loading").toEqual({ newLife: true, loading: false });
+    return reopened;
+  }
+
+  /// The tab's save line, and whether it reads unsaved.
+  const lineOf = (tab: FileTab) => ({ line: readTab(tab.id)?.saveError ?? null, unsaved: readTab(tab.id)?.unresolvedLiveSave === true });
+
+  test("a board that follows a move of its file, a stroke drawn and the Cmd+S held by the follow with its line saying why, closed and reopened: the reopened tab shows no save line, and shows none once its new session attaches, while a stroke's push is out, or once that stroke is flushed", async () => {
+    const puts = filesRoute({ status: 200, body: { mtime: 5, mtime_ns: "5000000000" } });
+    const tab = installBoard();
+    const { canvas } = following(tab);
+    canvas.pending = [sceneElement("stroke", 2)];
+    readTab(tab.id)!.content = drawing(WHITE, "stroke");
+    await cmdS(tab);
+    expect({ line: readTab(tab.id)?.saveError != null, puts }, "fixture: the follow held the Cmd+S and its line says why").toEqual({ line: true, puts: [] });
+    const reopened = await closeAndReopen(tab);
+    const atReopen = lineOf(reopened);
+    const live = acquireSceneSession(readTab(tab.id)!);
+    expect(live, "fixture: the reopened board takes a session").not.toBeNull();
+    const board = bindFakeCanvas(live!);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
+    const attached = lineOf(reopened);
+    board.pending = [sceneElement("after", 3)];
+    board.flushPendingLocal();
+    expect(sock.frames("push").length, "fixture: the stroke's push is out").toBe(1);
+    const strokeOut = lineOf(reopened);
+    sock.frame({ type: "push-ok", changed: true, version: 1 });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "5000000000" });
+
+    const none = { line: null, unsaved: false };
+    expect({ atReopen, attached, strokeOut, flushed: lineOf(reopened) }).toEqual({ atReopen: none, attached: none, strokeOut: none, flushed: none });
+  });
+
+  test("a board that follows a move of its file from Source, text typed there and its lookup finding the file gone from A, an autosave held with the line saying the file is gone, closed and reopened: the reopened tab is still missing its file and keeps that line (control)", async () => {
+    const puts = filesRoute({ status: 200, body: { mtime: 5, mtime_ns: "5000000000" } });
+    const tab = installBoard();
+    const { session, canvas, client } = following(tab);
+    expect(client, "fixture: the board opted in with an id").not.toBeNull();
+    session.unbindCanvas(canvas);
+    toSource(tab);
+    expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+    const lookup = nextDial();
+    lookup.open();
+    lookup.hello();
+    lookup.frame(echoedSnapshot(lookup, [sceneElement("there")], { mtime_ns: null }));
+    vi.advanceTimersByTime(1_000);
+    lookup.frame({ type: "removed" });
+    await vi.advanceTimersByTimeAsync(0);
+    scheduleAutosave(PANE, tab.id);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const gone = readTab(tab.id)?.saveError ?? null;
+    expect({ missing: readTab(tab.id)?.fileMissing != null, line: gone !== null, puts }, "fixture: the tab is missing its file and its autosave is held with a line").toEqual({ missing: true, line: true, puts: [] });
+    const reopened = await closeAndReopen(tab);
+
+    expect({ missing: reopened.fileMissing != null, line: lineOf(reopened).line }).toEqual({ missing: true, line: gone });
   });
 });

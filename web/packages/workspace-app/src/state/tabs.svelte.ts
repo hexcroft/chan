@@ -1879,11 +1879,16 @@ function tabForReopen(src: Tab): Tab {
     // loads again, and that load sets the marker from what it finds.
     tab.openedEmpty = undefined;
     // The stop's line says to reopen the tab to edit it live again, and the
-    // reopened tab is a new life no stop holds, so the line goes. A push the
-    // closed life left in doubt is still in doubt, and the line says so, as
+    // reopened tab is a new life no stop holds, so the line goes. So does a
+    // follow's line: no follow carries on into the new life, so nothing
+    // would take it off once the board is live again. A push the closed
+    // life left in doubt is still in doubt, and the line says so, as
     // `withholdUnresolvedLiveSave` writes it on a tab no stop holds. Any
     // other line states what still holds of the file or the text, and stays.
     if (tab.saveError === BOARD_STOPPED_REASON) {
+      tab.saveError = tab.unresolvedLivePush === true ? UNRESOLVED_LIVE_PUSH_REASON : null;
+    }
+    if (tab.saveError === BOARD_FOLLOW_REASON) {
       tab.saveError = tab.unresolvedLivePush === true ? UNRESOLVED_LIVE_PUSH_REASON : null;
     }
     // `loading` stays as the close found it. A finished load's buffer is
@@ -9685,6 +9690,12 @@ export const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been 
 /// a new life no stop holds, so the reopen takes it off (`tabForReopen`).
 export const BOARD_STOPPED_REASON =
   "the server could not confirm this drawing's live session, so its edits stay in this tab; close and reopen it to edit it live again";
+
+/// The save line of a write a board's follow of a move holds
+/// (`boardRefusesClassicWrite`), until the follow proves where the file is.
+/// A reopened tab is a new life no follow carries on into, so the reopen
+/// takes it off (`tabForReopen`).
+export const BOARD_FOLLOW_REASON = "this drawing's file is moving, so its edits stay in this tab until the server says where it is";
 
 /// The object the layout holds now for `t`'s tab, which a move may have
 /// put in the place of `t`, or `t` itself once the layout holds no tab of

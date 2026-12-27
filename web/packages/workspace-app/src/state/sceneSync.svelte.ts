@@ -42,6 +42,7 @@ import { windowCaps } from "./windowCaps";
 import type { FollowPhase, MoveEvidence } from "./replica/follow";
 import { isCanonicalPath, isIntentId } from "./replica/wire";
 import {
+  BOARD_FOLLOW_REASON,
   BOARD_STOPPED_REASON,
   DOC_SAVE_SENTENCES,
   liveFileTabById,
@@ -344,10 +345,6 @@ const PERMANENT_ERROR_REASONS = new Set(["attach-failed", "doc-too-large"]);
 /// (`stopOnRecord`) with what it claims kept, which is why neither is a
 /// permanent error, whose stop ends the claims. `path-busy` is transient.
 const BOARD_STOP_REASONS = new Set(["move-unverified", "client-id-in-use"]);
-
-/// The save line of a write a board's follow of a move holds
-/// (`boardRefusesClassicWrite`), until the follow proves where the file is.
-const BOARD_FOLLOW_REASON = "this drawing's file is moving, so its edits stay in this tab until the server says where it is";
 
 /// The save line of an automatic write a board's absent file holds
 /// (`BoardRecord.absent`), while the tab is still missing that file.
