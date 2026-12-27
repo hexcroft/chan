@@ -39,11 +39,14 @@ import { newUuid } from "./ids";
 import { isExcalidraw } from "./fileTypes";
 import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
+import type { FollowPhase, MoveEvidence } from "./replica/follow";
+import { isCanonicalPath, isIntentId } from "./replica/wire";
 import {
   DOC_SAVE_SENTENCES,
   liveFileTabById,
   checkFileAfterRefusedAttach,
   draftHoldsClosedFileTab,
+  followTabToPath,
   isAtOrUnder,
   isClassicSaveRunning,
   leavesByOwnMove,
@@ -53,6 +56,7 @@ import {
   layout,
   noteSavedStat,
   registerLiveSessionKind,
+  renamesFollowed,
   scheduleAutosave,
   setTabDocState,
   UNRESOLVED_LIVE_PUSH_REASON,
@@ -243,7 +247,7 @@ type ServerFrame =
   /// opted in: `from` is the path that socket dialed, `to` the file's own
   /// destination, `client` the board's id, `intent_id` the move's intent, and
   /// `done` says whether the move is answered at Done (a lookup's first
-  /// answer) or still on its way. `onFrame` has no arm for it.
+  /// answer) or still on its way (`judgeBoardAnswer`).
   | { type: "moved"; from: string; to: string; client: string; intent_id: string; done: boolean }
   | { type: "error"; message: string; reason?: string }
   | { type: "closed"; reason?: string };
@@ -454,15 +458,17 @@ function resolutionOutAt(path: string, out: boolean): void {
 ///
 /// The record also holds what every dial of the life opts in with
 /// (`boardDial`): the board's client id, whether a server ever echoed it,
-/// whether the life runs as a legacy board, and the terminal stop.
+/// whether the life runs as a legacy board, and the terminal stop. And the
+/// board's follow of a move of its file, which a session of the life that
+/// takes the board after a switch to Source or a remount goes on with.
 type BoardRecord = {
   readonly tabId: string;
   readonly lifetime: string;
   appStateClaim: WireAppState | null;
   /// The client id the life's board dials with; null before its first dial.
   client: string | null;
-  /// A socket's first snapshot echoed `client`: the server bound it, so
-  /// every later dial resumes it.
+  /// A socket's first snapshot echoed `client`, or a move frame named it:
+  /// the server bound it, so every later dial resumes it.
   admitted: boolean;
   /// The life's board opted in at a work-free open the server never
   /// admitted, and its first snapshot echoed nothing: an older server's.
@@ -471,7 +477,109 @@ type BoardRecord = {
   /// The server could not bind the board's id (`stopOnRecord`): no session
   /// of the life dials again.
   stopped: boolean;
+  /// The move of the board's file the life follows, null with none.
+  follow: BoardFollow | null;
 };
+
+/// A board's follow of a move of its file. It starts from the server's word
+/// that the file moved: a `moved` still on its way on a socket the board took
+/// (the old path is looked up), or one answered at Done as a dial's first
+/// answer (its destination is probed). Each dial of a follow is attach-only:
+/// the board's id with `resume=1`, nothing sent before the socket's first
+/// snapshot echoes it. The follow ends at the first snapshot it takes: one at
+/// the path the tab is at says the file is there (the move aborted, or the
+/// probe came back to it), and one at a destination moves the board and its
+/// tab there in one turn (`settleFollow`). Anything that proves neither stops
+/// the board (`stopOnRecord`).
+type BoardFollow = {
+  /// The path the tab was at when the follow started, and the renames it had
+  /// followed then: the address a commit moves. A tab that is no longer there
+  /// has left the follow behind.
+  readonly from: string;
+  readonly renames: number;
+  phase: FollowPhase;
+  /// The path the current phase dials: the old path, then the destination
+  /// the last confirmed answer named.
+  target: string;
+  /// The intent of each move answered at Done, in order.
+  readonly hops: string[];
+  evidence: MoveEvidence;
+};
+
+/// A follow takes at most this many moves answered at Done: a ninth distinct
+/// one stops the board, as a document's follow stops.
+const BOARD_FOLLOW_MAX_HOPS = 8;
+
+/// One socket of a board, as its answers are read: the path it dialed, the
+/// client id it opted in with, whether the frame read is its first answer
+/// after the hello, and whether its first snapshot was taken.
+type BoardAttempt = {
+  readonly path: string;
+  readonly client: string | null;
+  readonly firstAnswer: boolean;
+  readonly answered: boolean;
+};
+
+/// What a board does with an answer on a socket while it follows a move, or
+/// with a `moved` at any time:
+/// - `hop`: a move answered at Done, as the dial's first answer: its
+///   destination is probed next.
+/// - `redial`: the phase is dialed again in backoff; with `hint`, a move still
+///   on its way on a socket the board took, whose old path is looked up.
+/// - `abort`: a snapshot at the path the tab is at: the file is there, and the
+///   follow ends with nothing moved.
+/// - `commit`: a snapshot at a destination: the board and its tab move there.
+/// - `absent`: the old path says its file went, or refuses the attach: the
+///   follow ends, and the board takes the answer as it would with no follow.
+/// - `stop`: nothing proves where the file is (`stopOnRecord`).
+type BoardFollowVerdict =
+  | { readonly kind: "hop"; readonly to: string; readonly intent: string }
+  | { readonly kind: "redial"; readonly hint: boolean }
+  | { readonly kind: "abort" | "commit" | "absent" | "stop" };
+
+const FOLLOW_STOP: BoardFollowVerdict = { kind: "stop" };
+
+/// Reads `f` on the socket `attempt` describes, for a board following
+/// `follow` (null with no follow). Null where the frame is not the follow's
+/// to read, and the board takes it as it would with no follow. A snapshot is
+/// read here only once its echo and the no-file rule passed (`onSnapshot`).
+function judgeBoardAnswer(follow: BoardFollow | null, attempt: BoardAttempt, f: ServerFrame): BoardFollowVerdict | null {
+  switch (f.type) {
+    case "moved":
+      return judgeBoardMoved(follow, attempt, f);
+    case "snapshot":
+      if (follow === null) return null;
+      if (f.path !== attempt.path) return FOLLOW_STOP;
+      return follow.phase === "old-path" || attempt.path === follow.from ? { kind: "abort" } : { kind: "commit" };
+    case "removed":
+      if (follow === null) return null;
+      // A destination that holds no file proves nothing there.
+      return follow.phase === "probe" ? FOLLOW_STOP : { kind: "absent" };
+    case "error":
+      if (follow === null) return null;
+      if (f.reason === "path-busy") return { kind: "redial", hint: false };
+      if (f.reason !== "attach-failed" && f.reason !== "removed") return null;
+      // A refused attach at a destination proves nothing there, and the file
+      // route is not asked of a path the tab is not at.
+      return follow.phase === "probe" ? FOLLOW_STOP : { kind: "absent" };
+    default:
+      return null;
+  }
+}
+
+/// A `moved` is word of a move only with every field well formed, the board's
+/// own id and the path its socket dialed as `from`. Answered at Done it is
+/// only ever a dial's first answer; on its way, only on a socket whose first
+/// snapshot the board took, and never moves a probe back to the old path. Any
+/// other is no word the board can stand on.
+function judgeBoardMoved(follow: BoardFollow | null, attempt: BoardAttempt, f: Extract<ServerFrame, { type: "moved" }>): BoardFollowVerdict {
+  if (f.client !== attempt.client || f.from !== attempt.path || !isIntentId(f.intent_id) || !isCanonicalPath(f.to) ||
+      f.to === f.from || typeof f.done !== "boolean") {
+    return FOLLOW_STOP;
+  }
+  if (f.done) return attempt.firstAnswer ? { kind: "hop", to: f.to, intent: f.intent_id } : FOLLOW_STOP;
+  return attempt.answered && follow?.phase !== "probe" ? { kind: "redial", hint: true } : FOLLOW_STOP;
+}
 
 /// Board records by tab life.
 const boardRecords = new Map<string, BoardRecord>();
@@ -480,7 +588,7 @@ const boardRecords = new Map<string, BoardRecord>();
 function boardRecordOf(tab: FileTab): BoardRecord {
   let record = boardRecords.get(tab.tabLifetimeId);
   if (record === undefined) {
-    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, client: null, admitted: false, legacy: false, stopped: false };
+    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, client: null, admitted: false, legacy: false, stopped: false, follow: null };
     boardRecords.set(tab.tabLifetimeId, record);
   }
   return record;
@@ -660,7 +768,11 @@ function holdsNoFile(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
 
 export class SceneSession {
   readonly tabId: string;
-  readonly path: string;
+  /// The path the session holds its tab's board at. A follow that proves the
+  /// board's file at a destination moves it there, with the tab, in one turn
+  /// (`settleFollow`), so the host's acquire for the tab's new path finds
+  /// this session and keeps it.
+  path: string;
   /// The record of the tab life this session was made for.
   private readonly record: BoardRecord;
   /// The tab handed to the constructor. Read only through `tab`, which
@@ -685,6 +797,12 @@ export class SceneSession {
   /// path it dialed. Null for a socket that opted in to nothing, and from
   /// the first snapshot of one an older server answered (`takesBoardEcho`).
   private optIn: { client: string; path: string } | null = null;
+  /// The path the current socket dialed: the session's, or the target of the
+  /// phase its board's follow is in.
+  private dialedPath = "";
+  /// The frames past the hello the current socket has brought: a move
+  /// answered at Done is word of the move only as the first.
+  private answersOnSocket = 0;
   private closedByUs = false;
   private retryStopped = false;
   private backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
@@ -892,6 +1010,10 @@ export class SceneSession {
     this.record = boardRecordOf(tab);
     this.appStateClaim = this.record.appStateClaim;
     this.record.appStateClaim = null;
+    // A follow of a tab that has left its address since, by a rename the
+    // page followed, is of another file than this session's.
+    const follow = this.record.follow;
+    if (follow !== null && (follow.from !== this.path || follow.renames !== renamesFollowed(this.tabId))) this.record.follow = null;
     this.mirror();
     this.disposeWake = installResumeWakeListeners(() => this.expediteReconnectAfterWake());
     this.disposeTransportReplaced = onMobileTransportReplaced(() =>
@@ -1821,11 +1943,13 @@ export class SceneSession {
   }
 
   /// Whether the session sends no push for now and its board keeps what it
-  /// offers: a resolution's request for its path is out, or it holds the
+  /// offers: a resolution's request for its path is out, it holds the
   /// server's word that its file went while the page's own move was taking
-  /// the path away. A save asked for meanwhile falls back to no classic write.
+  /// the path away, or its board follows a move of its file, whose sockets
+  /// take nothing until a snapshot proves where the file is. A save asked for
+  /// meanwhile falls back to no classic write.
   holdsPushes(): boolean {
-    return resolutionsOut.has(this.path) || this.removedHeld;
+    return resolutionsOut.has(this.path) || this.removedHeld || this.record.follow !== null;
   }
 
   /// The person's edits of the board, as its offers bring them: an element
@@ -2101,13 +2225,15 @@ export class SceneSession {
   /// The server could not bind the board's client id to the scene it
   /// dialed: a first snapshot that echoes another id, echoes none on a life
   /// a server admitted or on a board that holds work, or names another
-  /// path, or a refusal of the id
-  /// (`BOARD_STOP_REASONS`). The board stops for its tab's life, a session
+  /// path, a refusal of the id (`BOARD_STOP_REASONS`), or a word of a move
+  /// that proves nothing (`judgeBoardAnswer`). The board stops for its tab's life, a session
   /// the life takes later included, until the person reopens the tab, whose
   /// new life dials with an id of its own, or a load installs the file's
   /// text in it (`bufferEnded`), after which the life mints a new id.
   private stopOnRecord(): void {
     this.record.stopped = true;
+    // The stop is terminal: no later answer moves the board.
+    this.record.follow = null;
     this.haltStopped();
   }
 
@@ -2128,6 +2254,111 @@ export class SceneSession {
     withholdLiveSave(this.tab, BOARD_STOPPED_REASON);
   }
 
+  // ---- a board's follow of a move ----------------------------------------
+
+  /// The current socket as its answers are read (`judgeBoardAnswer`).
+  private attempt(): BoardAttempt {
+    return { path: this.dialedPath, client: this.record.client, firstAnswer: this.answersOnSocket === 1, answered: this.haveSnapshot };
+  }
+
+  /// A `moved` on the current socket. A board that opted in to nothing never
+  /// follows one: a conforming server sends it none, so one that comes is no
+  /// word of a move.
+  private onMoved(f: Extract<ServerFrame, { type: "moved" }>): void {
+    if (this.optIn === null) return;
+    this.takeFollowVerdict(judgeBoardAnswer(this.record.follow, this.attempt(), f)!);
+  }
+
+  /// Act on a verdict read off the current socket other than a snapshot's.
+  /// The answer ends the socket's attempt: whatever comes after it on that
+  /// socket is not read, and the next dial is the follow's current phase.
+  private takeFollowVerdict(verdict: BoardFollowVerdict): void {
+    const record = this.record;
+    switch (verdict.kind) {
+      case "hop": {
+        const follow = record.follow ?? this.startFollow("none");
+        if (follow.hops.includes(verdict.intent) || follow.hops.length >= BOARD_FOLLOW_MAX_HOPS) {
+          this.stopOnRecord();
+          return;
+        }
+        follow.hops.push(verdict.intent);
+        follow.phase = "probe";
+        follow.target = verdict.to;
+        follow.evidence = "done";
+        // The server resolved the move by the board's id: it bound that id.
+        record.admitted = true;
+        this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+        this.endAttempt();
+        return;
+      }
+      case "redial":
+        if (verdict.hint) {
+          if (record.follow === null) this.startFollow("provisional");
+          else if (record.follow.evidence === "none") record.follow.evidence = "provisional";
+        }
+        this.endAttempt();
+        return;
+      case "stop":
+        this.stopOnRecord();
+        return;
+      case "abort":
+      case "commit":
+      case "absent":
+        return;
+    }
+  }
+
+  /// Start the record's follow at the path the session holds.
+  private startFollow(evidence: MoveEvidence): BoardFollow {
+    const follow: BoardFollow = { from: this.path, renames: renamesFollowed(this.tabId), phase: "old-path", target: this.path, hops: [], evidence };
+    this.record.follow = follow;
+    return follow;
+  }
+
+  /// End the current socket's attempt and dial the follow's phase in backoff.
+  private endAttempt(): void {
+    this.closeSocket();
+    this.onSocketClosed();
+  }
+
+  /// A follow's first snapshot on a socket, its echo and the no-file rule
+  /// passed. One at the path the session holds ends the follow with nothing
+  /// moved, and is taken as any socket's first. One at a destination moves
+  /// the board in one turn: the tab follows the file there (its path, its
+  /// rename count, its caret and its missing mark), the session takes the
+  /// destination as its path, and the appState keys this window picked that
+  /// the snapshot already holds at the same values stop being claims, so
+  /// only what the authority lacks is offered once the snapshot is applied.
+  /// A tab no longer where the follow started takes nothing, and the session
+  /// dials again where it is. Answers whether the snapshot is taken.
+  private settleFollow(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
+    const follow = this.record.follow!;
+    const verdict = judgeBoardAnswer(follow, this.attempt(), f);
+    if (verdict?.kind === "stop") {
+      this.stopOnRecord();
+      return false;
+    }
+    this.record.follow = null;
+    if (verdict?.kind !== "commit") return true;
+    if (renamesFollowed(this.tabId) !== follow.renames ||
+        !followTabToPath(this.tabId, this.record.lifetime, this.path, follow.target)) {
+      this.endAttempt();
+      return false;
+    }
+    this.path = follow.target;
+    this.dropHeldAppStateClaim(f.appState);
+    return true;
+  }
+
+  /// Drop each key of this window's appState claim that `held` holds at the
+  /// same value: the authority has it, and nothing is left to offer of it.
+  private dropHeldAppStateClaim(held: WireAppState): void {
+    const claim = this.appStateClaim;
+    if (claim === null) return;
+    const left = Object.entries(claim).filter(([key, value]) => JSON.stringify(held[key]) !== JSON.stringify(value));
+    if (left.length < Object.keys(claim).length) this.appStateClaim = left.length > 0 ? Object.fromEntries(left) : null;
+  }
+
   // ---- socket lifecycle ------------------------------------------------
 
   private dial(): void {
@@ -2137,16 +2368,20 @@ export class SceneSession {
     if (this.pushInFlight) this.clearPushInFlight("unresolved");
     this.closeSocket();
     this.sawFrameOnSocket = false;
+    this.answersOnSocket = 0;
     const optIn = this.boardDial();
+    // A board that follows a move dials its current phase.
+    const path = this.record.follow?.target ?? this.path;
     let ws: WebSocket;
     try {
-      ws = createSocket(sceneWsUrl(this.path, optIn));
+      ws = createSocket(sceneWsUrl(path, optIn));
     } catch {
       this.onSocketClosed();
       return;
     }
     this.ws = ws;
-    this.optIn = optIn === undefined ? null : { client: optIn.client, path: this.path };
+    this.dialedPath = path;
+    this.optIn = optIn === undefined ? null : { client: optIn.client, path };
     this.attachTimer = setTimeout(() => {
       // No frame within the window: count the dial as failed.
       if (!this.sawFrameOnSocket) this.closeSocket(), this.onSocketClosed();
@@ -2175,6 +2410,7 @@ export class SceneSession {
       } else {
         this.clearAttachTimer();
       }
+      if (frame.type !== "hello") this.answersOnSocket += 1;
       this.settleCheckDepth += 1;
       try {
         this.onFrame(frame);
@@ -2267,7 +2503,23 @@ export class SceneSession {
       this.onFrameAfterRelease(f);
       return;
     }
+    // While the board follows a move, an answer that says where its file is
+    // not, or that the phase is to be dialed again, is the follow's. The old
+    // path's word that its file is gone ends the follow, and is taken below as
+    // any session takes it.
+    if (this.record.follow !== null && f.type !== "snapshot" && f.type !== "moved") {
+      const verdict = judgeBoardAnswer(this.record.follow, this.attempt(), f);
+      if (verdict?.kind === "absent") {
+        this.record.follow = null;
+      } else if (verdict !== null) {
+        this.takeFollowVerdict(verdict);
+        return;
+      }
+    }
     switch (f.type) {
+      case "moved":
+        this.onMoved(f);
+        return;
       case "snapshot":
         this.onSnapshot(f);
         return;
@@ -2437,6 +2689,7 @@ export class SceneSession {
       return;
     }
     this.endNoFileWait();
+    if (!later && this.record.follow !== null && !this.settleFollow(f)) return;
     this.shadowElements = new Map();
     for (const el of f.elements) this.foldIntoShadow(el);
     this.shadowAppState = f.appState;
