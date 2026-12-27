@@ -2696,13 +2696,15 @@ impl RootedFs {
             )));
         }
         let writable = self.ensure_writable(rel).map_err(WriteFailure::none)?;
-        let (current, exists) = match writable.stat.as_ref() {
-            Some(stat) => (stat.mtime_ns, true),
-            None => (None, false),
+        let (current, size) = match writable.stat.as_ref() {
+            Some(stat) => (stat.mtime_ns, Some(stat.size)),
+            None => (None, None),
         };
-        let conflict = match (expected_mtime_ns, exists) {
-            (None, false) => false,
-            (Some(m), true) => current != Some(m) || !self.disk_still_holds(rel, expected_disk),
+        let conflict = match (expected_mtime_ns, size) {
+            (None, None) => false,
+            (Some(m), Some(size)) => {
+                current != Some(m) || !self.disk_still_holds(rel, size, expected_disk)
+            }
             _ => true,
         };
         if conflict {
@@ -2727,16 +2729,61 @@ impl RootedFs {
         )
     }
 
-    /// Whether the file still carries the bytes a CAS caller last
-    /// observed. No belief to check means nothing to contradict, so
-    /// the mtime stands alone. An unreadable disk answers false: a
-    /// write that cannot be shown to be safe is refused rather than
-    /// risked.
-    fn disk_still_holds(&self, rel: &str, expected_disk: Option<&str>) -> bool {
-        let Some(expected) = expected_disk else {
+    /// Whether the file still carries exactly the bytes a CAS caller last
+    /// observed, `size` being the length the write's look at the name
+    /// found. No belief to check means nothing to contradict, so the mtime
+    /// stands alone. A size other than the belief's length answers false
+    /// with nothing opened or read. Otherwise the name is opened once
+    /// through its folder as a look opens it, following no final symlink
+    /// and never blocking on a FIFO, only a regular file is read, and at
+    /// most one byte past the belief's length is read through that handle:
+    /// the file holds only for exactly the belief's bytes followed by its
+    /// end. The bytes are compared, not a decoded text. The bound holds
+    /// whatever the file has become since the look, a far larger file or
+    /// one grown in place past the belief, so another program's file costs
+    /// the write a few bytes read, never a whole read that a caller holding
+    /// its own locks across the write would wait on. An open, a stat or a
+    /// read that fails answers false: a write that cannot be shown to be
+    /// safe is refused rather than risked.
+    fn disk_still_holds(&self, rel: &str, size: u64, expected_disk: Option<&str>) -> bool {
+        use std::io::Read;
+        let Some(expected) = expected_disk.map(str::as_bytes) else {
             return true;
         };
-        self.read_text(rel).is_ok_and(|disk| disk == expected)
+        if size != expected.len() as u64 {
+            return false;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        read_counts::run_after_size_check(&self.root_path.join(rel));
+        let Ok((dir, rel_path)) = self.resolve_io(rel) else {
+            return false;
+        };
+        let Some(leaf) = rel_path.file_name() else {
+            return false;
+        };
+        let folder = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => dir.open_dir(parent),
+            None => dir.try_clone(),
+        };
+        let Ok(file) = folder.and_then(|folder| open_to_look(&folder, leaf)) else {
+            return false;
+        };
+        if !file
+            .metadata()
+            .is_ok_and(|meta| regular_file(&meta, &rel_path).is_ok())
+        {
+            return false;
+        }
+        let bound = (expected.len() as u64).saturating_add(1);
+        let mut bytes = Vec::with_capacity(expected.len().saturating_add(1));
+        let read = file.take(bound).read_to_end(&mut bytes);
+        #[cfg(any(test, feature = "test-hooks"))]
+        read_counts::add(
+            &self.root_path.join(rel),
+            read_counts::Count::BaselineBytes,
+            bytes.len() as u64,
+        );
+        read.is_ok() && bytes == expected
     }
 
     /// Atomically write raw bytes.
@@ -7238,10 +7285,13 @@ pub mod look_hooks {
 /// A test's counts of what reads a file: the whole reads of the
 /// editable-text read with its stat
 /// ([`crate::Workspace::read_text_with_stat`]), the reads of the text
-/// sniff ([`crate::Workspace::sniff_is_text`]), and the opens of a side's
-/// look ([`crate::Workspace::classify_side`]) and the bytes it read. A test
-/// reads a count before and after the one call it proves and compares the
-/// two.
+/// sniff ([`crate::Workspace::sniff_is_text`]), the opens of a side's look
+/// ([`crate::Workspace::classify_side`]) and the bytes it read, and the
+/// bytes the baseline comparison of a compare-and-swap text write
+/// ([`crate::Workspace::write_text_if_unchanged`]) read. A test reads a
+/// count before and after the one call it proves and compares the two. It
+/// also holds a step inside that comparison ([`after_size_check`]), where
+/// a test acts as another program once the file's size was compared.
 ///
 /// Compiled for this crate's tests and for downstream test builds that
 /// enable `test-hooks`; other builds count nothing. A count is keyed by the
@@ -7267,6 +7317,9 @@ pub mod read_counts {
         SideOpen,
         /// The bytes a side's look read.
         SideBytes,
+        /// The bytes the baseline comparison of a compare-and-swap text
+        /// write read.
+        BaselineBytes,
     }
 
     static COUNTS: LazyLock<Mutex<HashMap<(PathBuf, Count), u64>>> =
@@ -7308,6 +7361,50 @@ pub mod read_counts {
     /// How many bytes of `path` a side's look read.
     pub fn side_bytes(path: &Path) -> u64 {
         get(path, Count::SideBytes)
+    }
+
+    /// How many bytes of `path` the baseline comparison of a
+    /// compare-and-swap text write read.
+    pub fn baseline_bytes(path: &Path) -> u64 {
+        get(path, Count::BaselineBytes)
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static AFTER_SIZE_CHECK: LazyLock<Mutex<HashMap<PathBuf, Hook>>> =
+        LazyLock::new(Default::default);
+
+    /// Removes its hook if no comparison ran it.
+    pub struct HookGuard(PathBuf);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            AFTER_SIZE_CHECK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once in the next baseline comparison of the file at
+    /// `path` that finds the file's size equal to the baseline's length,
+    /// after that size comparison and before the file is opened, on the
+    /// thread that makes the comparison.
+    pub fn after_size_check(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        AFTER_SIZE_CHECK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), Box::new(hook));
+        HookGuard(path.to_path_buf())
+    }
+
+    pub(crate) fn run_after_size_check(path: &Path) {
+        let hook = AFTER_SIZE_CHECK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 

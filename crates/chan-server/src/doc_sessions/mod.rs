@@ -24765,6 +24765,153 @@ mod tests {
         );
     }
 
+    /// A forced flush of a session dirty over the verbatim baseline `"a\n"`
+    /// whose file another program changed, giving it back the session's
+    /// token, its modification time. The write compares the baseline with
+    /// the file by the file's size first, reading nothing where it is not
+    /// the baseline's length, and then by at most one byte past the
+    /// baseline. Replaced by a 51 MiB file, the flush is refused as a write
+    /// conflict with nothing read; replaced by `"b\n"`, refused with at
+    /// most three bytes read; grown in place to `"a\n"` and 51 MiB once its
+    /// size was compared, the baseline kept as its prefix, refused with at
+    /// most three bytes read, which only the read's bound gives, since its
+    /// size passed. Each refusal leaves the file as the other program left
+    /// it.
+    #[tokio::test]
+    async fn a_forced_flushs_baseline_comparison_is_bounded() {
+        use std::io::{Read as _, Write as _};
+
+        const LARGE: u64 = 51 << 20;
+        /// What another program does to the file the session flushed.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Change {
+            /// Replaced by a 51 MiB file at the token.
+            ReplacedByLarge,
+            /// Replaced by `"b\n"` at the token.
+            ReplacedBySameSize,
+            /// Grown in place to `"a\n"` and 51 MiB, at the token, once the
+            /// comparison found its size equal to the baseline's length.
+            GrownAfterTheSizeCheck,
+        }
+        // The file's length, modification time and first four bytes.
+        let on_disk = |path: &std::path::Path| {
+            let mut file = std::fs::File::open(path).unwrap();
+            let meta = file.metadata().unwrap();
+            let modified = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+            let mut first = Vec::new();
+            (&mut file).take(4).read_to_end(&mut first).unwrap();
+            (meta.len(), modified.as_nanos() as i64, first)
+        };
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        let mut reads = Vec::new();
+        for change in [
+            Change::ReplacedByLarge,
+            Change::ReplacedBySameSize,
+            Change::GrownAfterTheSizeCheck,
+        ] {
+            let fx = fixture(&[("a.md", "seed\n")]);
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            drain(&mut rxa);
+            // Only a committed write leaves a verbatim baseline, which is
+            // offered to the write with the token.
+            ha.session()
+                .apply_replace("c1", "a\n")
+                .expect("seed the flushed baseline");
+            backdate_dirty(ha.session());
+            assert!(flush_session(ha.session(), &fx.workspace, &fx.self_writes).await);
+            let token = ha
+                .session()
+                .lock_state()
+                .flushed_mtime_ns
+                .expect("the flush stamps a token");
+            ha.session()
+                .apply_replace("c1", "local\n")
+                .expect("local edit");
+            drain(&mut rxa);
+
+            let path = fx.workspace.root().join("a.md");
+            let stamp = UNIX_EPOCH + Duration::from_nanos(token as u64);
+            let replace = |fill: &dyn Fn(&mut std::fs::File) -> std::io::Result<()>| {
+                let incoming = fx.workspace.root().join("incoming");
+                let mut file = std::fs::File::create(&incoming).unwrap();
+                fill(&mut file).unwrap();
+                file.set_modified(stamp).unwrap();
+                drop(file);
+                std::fs::rename(&incoming, &path).unwrap();
+            };
+            let grown = Arc::new(AtomicBool::new(false));
+            let _hook = match change {
+                Change::ReplacedByLarge => {
+                    replace(&|file| file.set_len(LARGE));
+                    None
+                }
+                Change::ReplacedBySameSize => {
+                    replace(&|file| file.write_all(b"b\n"));
+                    None
+                }
+                Change::GrownAfterTheSizeCheck => {
+                    let (at, grown) = (path.clone(), Arc::clone(&grown));
+                    Some(chan_workspace::read_counts::after_size_check(
+                        &path,
+                        move || {
+                            let file = std::fs::OpenOptions::new().write(true).open(&at).unwrap();
+                            file.set_len(2 + LARGE).unwrap();
+                            file.set_modified(stamp).unwrap();
+                            grown.store(true, Ordering::SeqCst);
+                        },
+                    ))
+                }
+            };
+            let before = chan_workspace::read_counts::baseline_bytes(&path);
+
+            let frame = path_gate::top_level(fx.registry.forced_flush(
+                ha.session(),
+                &fx.workspace,
+                &fx.self_writes,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            ))
+            .await;
+
+            let read = chan_workspace::read_counts::baseline_bytes(&path) - before;
+            let bound = if change == Change::ReplacedByLarge {
+                0
+            } else {
+                3
+            };
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            reads.push((change, read));
+            answers.push((
+                change,
+                frame["type"].clone(),
+                frame["dirty"].clone(),
+                frame["error"].clone(),
+                grown.load(Ordering::SeqCst),
+                on_disk(&path),
+                read <= bound,
+            ));
+            expected.push((
+                change,
+                json!("flush"),
+                json!(true),
+                Value::Null,
+                change == Change::GrownAfterTheSizeCheck,
+                match change {
+                    Change::ReplacedByLarge => (LARGE, token, vec![0; 4]),
+                    Change::ReplacedBySameSize => (2, token, b"b\n".to_vec()),
+                    Change::GrownAfterTheSizeCheck => (2 + LARGE, token, b"a\n\0\0".to_vec()),
+                },
+                true,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the change, the flush frame's type, dirty and error, the file grown by the step \
+             after the size comparison, the file's length, time and first bytes, the bytes the \
+             comparison read within 0 for the large file and 3 otherwise); bytes read: {reads:?}"
+        );
+    }
+
     #[tokio::test]
     async fn flush_cas_conflict_enters_conflicted_after_corroboration() {
         let fx = fixture(&[("a.md", "base")]);

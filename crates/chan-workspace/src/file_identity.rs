@@ -61,6 +61,28 @@ impl FileId {
         self.node == other.node && self.len == other.len && self.modified == other.modified
     }
 
+    /// Whether `other` is the same file with the same length, modification
+    /// time and change time, both change times readable. A write in place
+    /// that keeps the length and puts the modification time back moves the
+    /// change time, and so does a rename or a link of the file by anyone,
+    /// the caller included. A change time that cannot be read never holds.
+    pub(crate) fn same_file_unchanged(&self, other: &Self) -> bool {
+        self.same_file_unwritten(other)
+            && self.change_time_readable()
+            && other.change_time_readable()
+            && self.changed == other.changed
+    }
+
+    /// Whether the look read a change time. Zero is none: Windows answers a
+    /// `ChangeTime` of zero where the file system keeps no change time (a
+    /// failed query is an error, and no identity at all), and a Unix change
+    /// time is stamped from the clock and cannot be set by a program, so no
+    /// file carries zero as a real one either; the rule is the same on every
+    /// target.
+    fn change_time_readable(&self) -> bool {
+        self.changed != (0, 0)
+    }
+
     pub(crate) fn node(&self) -> NodeId {
         self.node
     }
@@ -273,11 +295,12 @@ pub struct FileNode(NodeId);
 /// A replace that streams its body before it publishes takes this first and
 /// publishes only while the name still holds this file, unwritten: the same
 /// device or volume and inode or file index, the same length and the same
-/// modification time. The handle the identity was read from is kept for as
-/// long as the judgment lives, so the inode or file index cannot be freed and
-/// given to another file in between; that is why a judgment is neither
-/// `Clone` nor `Copy`, and why it should be dropped as soon as it has been
-/// used.
+/// modification time. A judgment made [`strict`](Self::strict) asks the
+/// same change time as well. The handle the identity was read from is kept
+/// for as long as the judgment lives, so the inode or file index cannot be
+/// freed and given to another file in between; that is why a judgment is
+/// neither `Clone` nor `Copy`, and why it should be dropped as soon as it
+/// has been used.
 ///
 /// - Unix: the name is opened once, without following a final symlink and
 ///   without blocking on a special file (`O_PATH` on Linux and Android,
@@ -291,6 +314,8 @@ pub struct FileNode(NodeId);
 #[derive(Debug)]
 pub struct FileJudgment {
     id: FileId,
+    /// Whether a later look must also find the judged change time.
+    strict: bool,
     _handle: std::fs::File,
 }
 
@@ -302,7 +327,26 @@ impl FileJudgment {
     pub(crate) fn of_handle(handle: std::fs::File, id: FileId) -> Self {
         Self {
             id,
+            strict: false,
             _handle: handle,
+        }
+    }
+
+    /// This judgment, made strict: every look that compares it with the
+    /// name (the judged look, the judged replace's last look) then also
+    /// asks the change time the judgment read (the inode's change time on
+    /// Unix, `ChangeTime` on Windows). A write in place that keeps the
+    /// length and puts the modification time back moves the change time,
+    /// so the file it leaves is not the judged file, and neither is the
+    /// judged file renamed or linked since, by the caller or anyone else. A
+    /// change time that cannot be read, on either side, is not the judged
+    /// file. A judgment not made strict compares the file, its length and
+    /// its modification time alone, so a caller's own rename of the file
+    /// away and back still finds it.
+    pub fn strict(self) -> Self {
+        Self {
+            strict: true,
+            ..self
         }
     }
 
@@ -320,9 +364,15 @@ impl FileJudgment {
     }
 
     /// Whether `current`, a later look at the name, is the judged file,
-    /// unwritten.
+    /// unwritten: the same file, length and modification time
+    /// ([`FileId::same_file_unwritten`]), and for a strict judgment the same
+    /// readable change time too ([`FileId::same_file_unchanged`]).
     pub(crate) fn still_holds(&self, current: &FileId) -> bool {
-        self.id.same_file_unwritten(current)
+        if self.strict {
+            self.id.same_file_unchanged(current)
+        } else {
+            self.id.same_file_unwritten(current)
+        }
     }
 
     /// The judged file's metadata now, read from the judgment's own handle
@@ -598,7 +648,11 @@ pub(crate) fn reopen(
     }
     match read_digest(&file, record.raw_len.saturating_add(1), cancelled) {
         Digested::Read { len, sha256 } if len == record.raw_len && sha256 == record.sha256 => {
-            Some(FileJudgment { id, _handle: file })
+            Some(FileJudgment {
+                id,
+                strict: false,
+                _handle: file,
+            })
         }
         Digested::Read { .. } | Digested::Cancelled | Digested::Failed => None,
     }
@@ -651,6 +705,7 @@ pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged
         match FileId::from_std_metadata(&meta).map(seen) {
             Some(id) => Ok(FileJudgment {
                 id,
+                strict: false,
                 _handle: handle,
             }),
             None => Err(Unjudged::Special(crate::fs_ops::describe_file_kind(
@@ -663,6 +718,7 @@ pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged
         let (handle, id) = windows::judge(parent, leaf)?;
         Ok(FileJudgment {
             id,
+            strict: false,
             _handle: handle,
         })
     }
@@ -1347,6 +1403,164 @@ mod tests {
         let written = file_at(&dir, OsStr::new("b")).unwrap().unwrap();
         assert_eq!(first.node(), written.node());
         assert!(!first.same_file_unwritten(&written));
+    }
+
+    /// The strict comparison asks the change time beside the file, its
+    /// length and its modification time, and a change time of zero, which
+    /// is unreadable, never holds; the ordinary comparison leaves the change
+    /// time out.
+    #[test]
+    fn a_strict_comparison_asks_a_readable_change_time() {
+        let at = FileId {
+            node: NodeId {
+                #[cfg(unix)]
+                dev: 1,
+                #[cfg(unix)]
+                ino: 2,
+                #[cfg(windows)]
+                volume: 1,
+                #[cfg(windows)]
+                index: 2,
+            },
+            len: 3,
+            modified: (4, 5),
+            changed: (6, 7),
+        };
+        let changed = FileId {
+            changed: (6, 8),
+            ..at
+        };
+        let retimed = FileId {
+            modified: (4, 6),
+            ..at
+        };
+        let unreadable = FileId {
+            changed: (0, 0),
+            ..at
+        };
+        let compare = |a: &FileId, b: &FileId| (a.same_file_unwritten(b), a.same_file_unchanged(b));
+
+        assert_eq!(
+            [
+                compare(&at, &at),
+                compare(&at, &changed),
+                compare(&at, &retimed),
+                compare(&at, &unreadable),
+                compare(&unreadable, &at),
+                compare(&unreadable, &unreadable),
+            ],
+            [
+                (true, true),
+                (true, false),
+                (false, false),
+                (true, false),
+                (true, false),
+                (true, false),
+            ],
+            "(ordinary, strict) for: the same marks, another change time, another \
+             modification time, an unreadable change time later, earlier, and on both"
+        );
+    }
+
+    /// Write `body`, of the file's length, over the file at `path` in place
+    /// and put its modification time back, until a look at the name reads
+    /// another change time than `judged`'s, and answer that look. A file
+    /// system whose change-time clock is coarser than the time since the
+    /// judgment (Windows, a coarse clock) can stamp the first write with the
+    /// judged change time, so the same write is repeated until it moves, for
+    /// at most 2 s; the caller asserts it moved.
+    fn rewrite_in_place_keeping_the_time(
+        dir: &Dir,
+        path: &std::path::Path,
+        body: &[u8],
+        judged: FileId,
+    ) -> FileId {
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+
+        let modified = stdfs::metadata(path).unwrap().modified().unwrap();
+        let leaf = path.file_name().unwrap();
+        let bound = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut file = stdfs::OpenOptions::new().write(true).open(path).unwrap();
+            file.write_all(body).unwrap();
+            file.set_modified(modified).unwrap();
+            drop(file);
+            let now = file_at(dir, leaf).unwrap().unwrap();
+            if now.changed != judged.changed || Instant::now() >= bound {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A write in place that keeps the file's length and puts its
+    /// modification time back moves only its change time. A strict judgment
+    /// refuses that file at both looks that compare a judgment, the judged
+    /// look and the judged replace's last look, and its replace leaves the
+    /// rewritten bytes at the name; an ordinary judgment of the same file
+    /// takes it for the judged file at both, and its replace lands.
+    #[test]
+    fn a_strict_judgment_refuses_a_rewrite_in_place_with_its_time_put_back() {
+        use crate::rooted_fs::{JudgedLook, RootedFs};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.txt");
+        stdfs::write(&path, "judged").unwrap();
+        let rooted = RootedFs::open(tmp.path().to_path_buf(), 1 << 20).unwrap();
+        let ordinary = rooted.judge_file("a.txt").unwrap();
+        let strict = rooted.judge_file("a.txt").unwrap().strict();
+        assert_eq!(
+            strict.id, ordinary.id,
+            "two judgments of one unwritten file"
+        );
+
+        let rewritten = rewrite_in_place_keeping_the_time(&open(&tmp), &path, b"JUDGED", strict.id);
+        assert_eq!(
+            (
+                ordinary.id.same_file_unwritten(&rewritten),
+                rewritten.changed == ordinary.id.changed,
+            ),
+            (true, false),
+            "(the same file, length and modification time; the same change time) after the \
+             rewrite: {:?} then {rewritten:?}",
+            ordinary.id
+        );
+
+        let looks = (
+            matches!(rooted.judged_look("a.txt", &strict), Ok(JudgedLook::Moved)),
+            matches!(
+                rooted.judged_look("a.txt", &ordinary),
+                Ok(JudgedLook::Live { .. })
+            ),
+        );
+        let stage = |body: &'static [u8]| {
+            rooted
+                .stage_atomic_stream("a.txt", crate::AtomicWriteKind::Bytes, move |sink| {
+                    sink.write_chunk(body)
+                })
+                .unwrap()
+        };
+        let strict_replace = rooted.commit_staged_judged(stage(b"strict"), strict);
+        let after_strict = stdfs::read_to_string(&path).unwrap();
+        let ordinary_replace = rooted
+            .commit_staged_judged(stage(b"plain!"), ordinary)
+            .map(|stat| stat.size)
+            .map_err(|error| error.to_string());
+        let after_ordinary = stdfs::read_to_string(&path).unwrap();
+
+        assert_eq!(
+            (
+                looks,
+                matches!(strict_replace, Err(crate::ChanError::WriteConflict { .. })),
+                after_strict.as_str(),
+                ordinary_replace,
+                after_ordinary.as_str(),
+            ),
+            ((true, true), true, "JUDGED", Ok(6), "plain!"),
+            "((the strict look moved, the ordinary look live), the strict replace refused as \
+             a conflict, the file after it, the ordinary replace's size, the file after it)"
+        );
     }
 
     /// Another file takes the name between the judgment's open and its read
