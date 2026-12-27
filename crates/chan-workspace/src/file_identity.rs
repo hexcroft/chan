@@ -346,6 +346,12 @@ impl FileJudgment {
             Err(unsupported())
         }
     }
+
+    /// The identity the judgment's look read, as it read it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn id(&self) -> FileId {
+        self.id
+    }
 }
 
 /// The file a staged commit wrote, held open by the one look the commit
@@ -425,6 +431,168 @@ impl WrittenFile {
     }
 }
 
+/// Open `leaf` in `parent` to read it, without following a final symlink
+/// and without blocking on a FIFO put there since it was looked at. On
+/// Windows open a reparse point itself so the identity read from the handle
+/// can refuse it.
+pub(crate) fn open_to_read(parent: &Dir, leaf: &OsStr) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            parent,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use cap_std::fs::OpenOptionsExt as _;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        Ok(parent.open_with(leaf, &options)?.into_std())
+    }
+}
+
+/// What one read of a regular file through one handle found ([`record`]):
+/// the identity read from that handle (node, length, modification time and
+/// change time), and the length and SHA-256 of the raw bytes read through
+/// it. It holds no handle.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContentRecord {
+    id: FileId,
+    raw_len: u64,
+    sha256: [u8; 32],
+}
+
+/// The answer of [`record`].
+#[derive(Debug)]
+pub(crate) enum Recorded {
+    /// The file's record.
+    Kept(ContentRecord),
+    /// No record: no regular file at the name, a file over the limit, or an
+    /// open, a look or a read that failed.
+    Refused,
+    /// The cancel callback answered yes before a chunk was read.
+    Cancelled,
+}
+
+/// What a read through a handle found ([`read_digest`]).
+enum Digested {
+    /// How many bytes were read, and their SHA-256.
+    Read { len: u64, sha256: [u8; 32] },
+    /// The cancel callback answered yes before a chunk.
+    Cancelled,
+    /// A read failed.
+    Failed,
+}
+
+/// Read at most `bound` bytes through `file`, a handle opened for this read
+/// and so standing at the file's start, in chunks, `cancelled` asked before
+/// each, and digest what was read (SHA-256).
+fn read_digest(file: &std::fs::File, bound: u64, cancelled: &dyn Fn() -> bool) -> Digested {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    const CHUNK: usize = 64 * 1024;
+    let size = |left: u64| usize::try_from(left).map_or(CHUNK, |left| left.min(CHUNK));
+    let mut chunk = vec![0u8; size(bound)];
+    let mut digest = Sha256::new();
+    let mut reader = file;
+    let mut read: u64 = 0;
+    while read < bound {
+        if cancelled() {
+            return Digested::Cancelled;
+        }
+        let want = size(bound - read);
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(got) => {
+                digest.update(&chunk[..got]);
+                read += got as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Digested::Failed,
+        }
+    }
+    Digested::Read {
+        len: read,
+        sha256: digest.finalize().into(),
+    }
+}
+
+/// Read the regular file `leaf` names in `parent` once, through one handle,
+/// and record what it held ([`ContentRecord`]), the handle dropped before
+/// the answer. The name is opened as [`open_to_read`] opens it and the
+/// identity is read from that handle: anything but a regular file is
+/// refused, and so is a file whose length is over `limit`, before any of
+/// its bytes is read. Then at most `limit` + 1 bytes are read through the
+/// handle and digested in chunks, `cancelled` asked before each, a yes
+/// being [`Recorded::Cancelled`]; more than `limit` bytes are refused, and
+/// so is any open, look or read that fails.
+pub(crate) fn record(
+    parent: &Dir,
+    leaf: &OsStr,
+    limit: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Recorded {
+    let Ok(file) = open_to_read(parent, leaf) else {
+        return Recorded::Refused;
+    };
+    let Ok(Some(id)) = file_of_handle(&file) else {
+        return Recorded::Refused;
+    };
+    if id.len > limit {
+        return Recorded::Refused;
+    }
+    match read_digest(&file, limit.saturating_add(1), cancelled) {
+        Digested::Read { len, sha256 } if len <= limit => Recorded::Kept(ContentRecord {
+            id,
+            raw_len: len,
+            sha256,
+        }),
+        Digested::Read { .. } | Digested::Failed => Recorded::Refused,
+        Digested::Cancelled => Recorded::Cancelled,
+    }
+}
+
+/// Open the name again as [`record`] opened it and keep that read handle as
+/// a [`FileJudgment`] only where it is the file `record` describes, holding
+/// what it held: the identity read from the handle equal to the record's in
+/// all four fields (node, length, modification time and change time), and
+/// at most the record's length + 1 bytes read through the handle, in chunks
+/// with `cancelled` asked before each, being exactly that length with that
+/// SHA-256. The four fields alone prove no continuity across the record's
+/// dropped handle, since a file number can be given to another file and a
+/// change time can be set, so the bytes are compared as well. A yes from
+/// `cancelled`, any other file or other bytes, and any open, look or read
+/// that fails are `None`.
+pub(crate) fn reopen(
+    parent: &Dir,
+    leaf: &OsStr,
+    record: &ContentRecord,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<FileJudgment> {
+    let file = open_to_read(parent, leaf).ok()?;
+    let id = file_of_handle(&file).ok()??;
+    if id != record.id {
+        return None;
+    }
+    match read_digest(&file, record.raw_len.saturating_add(1), cancelled) {
+        Digested::Read { len, sha256 } if len == record.raw_len && sha256 == record.sha256 => {
+            Some(FileJudgment { id, _handle: file })
+        }
+        Digested::Read { .. } | Digested::Cancelled | Digested::Failed => None,
+    }
+}
+
 /// Why the entry at a name is not a file a judgment can be made of.
 #[derive(Debug)]
 pub(crate) enum Unjudged {
@@ -469,7 +637,7 @@ pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged
         if file_type.is_dir() {
             return Err(Unjudged::Directory);
         }
-        match FileId::from_std_metadata(&meta) {
+        match FileId::from_std_metadata(&meta).map(seen) {
             Some(id) => Ok(FileJudgment {
                 id,
                 _handle: handle,
@@ -576,6 +744,166 @@ pub(crate) mod pin_hooks {
             .get(scope)
             .map_or(0, Vec::len)
     }
+
+    /// Whether a live pin registered under any scope holds `node`.
+    pub(crate) fn holds(node: NodeId) -> bool {
+        PINS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|nodes| nodes.contains(&node))
+    }
+}
+
+/// Test-only: a simulated reuse of a freed file number. While the guard
+/// [`arm`](reuse_hooks::arm) returns lives, and while no live pin
+/// ([`pin_hooks`]) holds the moved file's node, every identity look whose
+/// node, as the platform read it, is the replacement file's answers the
+/// moved file's node, its change time or both, as armed; the length and the
+/// modification time stay the replacement's own, and a look at any other
+/// file answers what it read. It is applied where each platform first reads
+/// an identity ([`seen`], [`seen_node`]), never to the node a pin registers
+/// ([`FileJudgment::held_node`]), so a pin of the replacement leaves it
+/// armed. With nothing armed a look takes no lock.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) mod reuse_hooks {
+    use super::{FileId, NodeId};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    /// One armed reuse, by its guard's key.
+    #[derive(Clone, Copy)]
+    struct Reuse {
+        key: u64,
+        moved: FileId,
+        replacement: NodeId,
+        node: bool,
+        changed: bool,
+    }
+
+    static ARMED: AtomicUsize = AtomicUsize::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static REUSES: LazyLock<Mutex<Vec<Reuse>>> = LazyLock::new(Default::default);
+
+    /// One armed reuse; dropping it disarms the reuse.
+    #[derive(Debug)]
+    pub(crate) struct ReuseGuard(u64);
+
+    impl Drop for ReuseGuard {
+        fn drop(&mut self) {
+            let mut reuses = REUSES.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(at) = reuses.iter().position(|reuse| reuse.key == self.0) {
+                reuses.swap_remove(at);
+                ARMED.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Arm a reuse of `moved`'s file number by the file `replacement` was
+    /// read of, until the guard drops: `node` answers `moved`'s node in
+    /// place of the replacement's, `changed` its change time.
+    pub(crate) fn arm(moved: FileId, replacement: FileId, node: bool, changed: bool) -> ReuseGuard {
+        let key = NEXT.fetch_add(1, Ordering::Relaxed);
+        REUSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Reuse {
+                key,
+                moved,
+                replacement: replacement.node,
+                node,
+                changed,
+            });
+        ARMED.fetch_add(1, Ordering::AcqRel);
+        ReuseGuard(key)
+    }
+
+    /// The reuse armed for the file whose node a look read as `read`, while
+    /// no live pin holds its moved file's node.
+    fn active(read: NodeId) -> Option<Reuse> {
+        if ARMED.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let reuse = REUSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|reuse| reuse.replacement == read)
+            .copied()?;
+        (!super::pin_hooks::holds(reuse.moved.node)).then_some(reuse)
+    }
+
+    /// `id`, the identity a look read, as the reuse armed for its file
+    /// answers it.
+    pub(crate) fn file(id: FileId) -> FileId {
+        let Some(reuse) = active(id.node) else {
+            return id;
+        };
+        FileId {
+            node: if reuse.node {
+                reuse.moved.node
+            } else {
+                id.node
+            },
+            changed: if reuse.changed {
+                reuse.moved.changed
+            } else {
+                id.changed
+            },
+            ..id
+        }
+    }
+
+    /// `node`, the node a look read, as the reuse armed for its file
+    /// answers it.
+    pub(crate) fn node(node: NodeId) -> NodeId {
+        match active(node) {
+            Some(reuse) if reuse.node => reuse.moved.node,
+            _ => node,
+        }
+    }
+}
+
+/// Test-only readings of an identity's marks.
+#[cfg(any(test, feature = "test-hooks"))]
+impl FileId {
+    /// The modification time as the look read it: seconds and nanoseconds
+    /// on Unix, the `FILETIME` value and 0 on Windows.
+    pub(crate) fn modified_mark(&self) -> (i64, i64) {
+        self.modified
+    }
+
+    /// The change time as the look read it, spelled as
+    /// [`modified_mark`](Self::modified_mark) is.
+    pub(crate) fn changed_mark(&self) -> (i64, i64) {
+        self.changed
+    }
+}
+
+/// The identity a look read, as the file-number reuse seam answers it in a
+/// test build ([`reuse_hooks`]), and the identity itself in any other.
+#[cfg(any(unix, windows))]
+fn seen(id: FileId) -> FileId {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        reuse_hooks::file(id)
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        id
+    }
+}
+
+/// The node a look read, as [`seen`] answers an identity.
+#[cfg(any(unix, windows))]
+fn seen_node(node: NodeId) -> NodeId {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        reuse_hooks::node(node)
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        node
+    }
 }
 
 /// Whether an open with `O_NOFOLLOW` was refused because the name is a
@@ -603,7 +931,7 @@ pub(crate) fn names_a_symlink(errno: rustix::io::Errno) -> bool {
 pub(crate) fn file_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<FileId>> {
     #[cfg(unix)]
     {
-        Ok(FileId::from_metadata(&parent.symlink_metadata(leaf)?))
+        Ok(FileId::from_metadata(&parent.symlink_metadata(leaf)?).map(seen))
     }
     #[cfg(windows)]
     {
@@ -622,7 +950,7 @@ pub(crate) fn file_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<FileId>> 
 pub(crate) fn file_of_handle(file: &std::fs::File) -> io::Result<Option<FileId>> {
     #[cfg(unix)]
     {
-        Ok(FileId::from_std_metadata(&file.metadata()?))
+        Ok(FileId::from_std_metadata(&file.metadata()?).map(seen))
     }
     #[cfg(windows)]
     {
@@ -648,7 +976,7 @@ pub(crate) fn file_of_open(
     #[cfg(unix)]
     {
         let _ = file;
-        Ok(FileId::from_metadata(meta))
+        Ok(FileId::from_metadata(meta).map(seen))
     }
     #[cfg(windows)]
     {
@@ -667,7 +995,7 @@ pub(crate) fn file_of_open(
 pub(crate) fn node_of(file: &cap_std::fs::File) -> io::Result<NodeId> {
     #[cfg(unix)]
     {
-        Ok(NodeId::from_metadata(&file.metadata()?))
+        Ok(seen_node(NodeId::from_metadata(&file.metadata()?)))
     }
     #[cfg(windows)]
     {
@@ -887,16 +1215,16 @@ mod windows {
         }
         let written = (i64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
             | i64::from(info.ftLastWriteTime.dwLowDateTime);
-        Ok(Some(FileId {
+        Ok(Some(super::seen(FileId {
             node: node(&info),
             len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
             modified: (written, 0),
             changed: (basic.ChangeTime, 0),
-        }))
+        })))
     }
 
     pub(super) fn node_of(file: &impl AsRawHandle) -> io::Result<NodeId> {
-        Ok(node(&information(file)?))
+        Ok(super::seen_node(node(&information(file)?)))
     }
 
     /// Which entry the handle `file` is, read straight from its file

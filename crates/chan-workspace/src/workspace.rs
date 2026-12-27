@@ -591,9 +591,11 @@ const REWRITE_KEYS_PER_QUERY: usize = 500;
 /// the publication of the move's record where nothing changed the log since
 /// planning read it, and [`project`](Self::project) answers the notes to
 /// visit once the renames that answered true are recorded, each with its
-/// identity. It takes no lock. It holds the open handles of its identity
-/// pins until it is dropped, or projected, which hands each kept note's pin
-/// to its target and lets the others go.
+/// identity; on the Windows folder path
+/// [`reopen_after_record`](Self::reopen_after_record) runs once the renames
+/// are recorded, before the projection. It takes no lock. It holds the open handles of its identity pins until
+/// it is dropped, or projected, which hands each kept note's pin to its
+/// target and lets the others go.
 ///
 /// A candidate keeps its path at planning, `now`: a backlink's source taken
 /// through the log as planning read it, a moved file's old path, or a
@@ -608,12 +610,23 @@ const REWRITE_KEYS_PER_QUERY: usize = 500;
 /// session it captured at planning. Any other is pinned where planning found
 /// a regular file at its path within the allowance: planning's judgment of
 /// that file kept open, so the file's number is given to no other file
-/// while the pin lives. It is absent where planning found no regular file
-/// there, and unpinned where the allowance had run out or the look failed.
-/// Pins are given in the order of the candidates' planned paths, a moved
-/// file's and a destination's included, each taking one of the allowance
-/// planning read at its start. A moved file, never live, keeps its pin
-/// across its rename, since a rename keeps a file's node.
+/// while the pin lives. It is unpinned, holding nothing to compare with,
+/// where planning found no regular file there, where the allowance had run
+/// out and where the look failed. Pins are given in the order of the
+/// candidates' planned paths, a moved file's and a destination's included,
+/// each taking one of the allowance planning read at its start. A moved
+/// file, never live, keeps its pin across its rename, since a rename keeps
+/// a file's node.
+///
+/// The one exception is the Windows folder path: a file a folder item of
+/// the move holds, on Windows alone, since only there a handle open inside
+/// a folder refuses the folder's rename. Planning records it in place of
+/// pinning it, within the allowance as a pin is: it reads the file through
+/// one handle, keeps the identity read from that handle and the length and
+/// SHA-256 of the bytes read through it, and drops the handle.
+/// [`reopen_after_record`](Self::reopen_after_record) opens it again after
+/// the renames and keeps that handle as its pin only where it is still the
+/// file recorded, holding the bytes recorded.
 #[derive(Debug)]
 pub struct RewritePreview {
     /// The rename log's revision, read with the log under its mutex.
@@ -627,12 +640,14 @@ pub struct RewritePreview {
 }
 
 /// A planned item of a [`RewritePreview`]: its plan's source and
-/// destination, which match it to a recorded plan, and the plan's pairs.
+/// destination, which match it to a recorded plan, the plan's pairs, and
+/// whether its source is a folder.
 #[derive(Debug)]
 struct PlannedItem {
     from: String,
     to: String,
     pairs: Vec<(String, String)>,
+    folder: bool,
 }
 
 /// A candidate of a [`RewritePreview`]: its path at planning, how planning
@@ -669,11 +684,15 @@ enum Identity {
     Live,
     /// The regular file planning judged at its path, held open.
     Pinned(IdentityPin),
-    /// Planning found no regular file at its path: no entry, a folder or a
-    /// special file.
-    Absent,
-    /// Nothing to compare with: the allowance had run out, the look failed,
-    /// or the pin was let go.
+    /// On the Windows folder path, what planning read of the file at its
+    /// path through a handle it dropped, until
+    /// [`RewritePreview::reopen_after_record`] reopens it as a pin or leaves
+    /// it unpinned.
+    Recorded(crate::file_identity::ContentRecord),
+    /// Nothing to compare with: planning found no regular file at its path
+    /// (no entry, a folder or a special file), the allowance had run out,
+    /// the look or the record failed, the reopen refused the record, or the
+    /// pin was let go.
     #[default]
     Unpinned,
 }
@@ -725,6 +744,31 @@ fn moved_path<'a>(moves: &HashMap<&str, &'a str>, path: &'a str) -> &'a str {
     moves.get(path).copied().unwrap_or(path)
 }
 
+/// Which of `items` renamed, each matched to a plan of `renamed` by its
+/// source and destination, and the new path of each old path of the pairs
+/// of those that did ([`pair_moves`]).
+fn renamed_moves<'a>(
+    items: &'a [PlannedItem],
+    renamed: &[&RenamePlan],
+) -> (Vec<bool>, HashMap<&'a str, &'a str>) {
+    let recorded: HashSet<(&str, &str)> = renamed
+        .iter()
+        .map(|plan| (plan.from_path(), plan.to_path()))
+        .collect();
+    let item_renamed: Vec<bool> = items
+        .iter()
+        .map(|item| recorded.contains(&(item.from.as_str(), item.to.as_str())))
+        .collect();
+    let moves = pair_moves(
+        items
+            .iter()
+            .zip(&item_renamed)
+            .filter(|(_, renamed)| **renamed)
+            .map(|(item, _)| item),
+    );
+    (item_renamed, moves)
+}
+
 impl RewritePreview {
     /// Reserve the publication of the move's record where nothing changed
     /// the rename log since planning read it: one compare-and-swap of the
@@ -767,24 +811,10 @@ impl RewritePreview {
     /// candidates come to one path the moved file of an item that renamed is
     /// kept, else the first by path at planning. Each target takes its
     /// candidate's identity, its pin included, and a candidate left out lets
-    /// its pin go. It reads and writes no file.
+    /// its pin go; a record [`reopen_after_record`](Self::reopen_after_record)
+    /// did not reopen is unpinned. It reads and writes no file.
     pub fn project(self, renamed: &[&RenamePlan]) -> Vec<RewriteTarget> {
-        let recorded: HashSet<(&str, &str)> = renamed
-            .iter()
-            .map(|plan| (plan.from_path(), plan.to_path()))
-            .collect();
-        let item_renamed: Vec<bool> = self
-            .items
-            .iter()
-            .map(|item| recorded.contains(&(item.from.as_str(), item.to.as_str())))
-            .collect();
-        let moves = pair_moves(
-            self.items
-                .iter()
-                .zip(&item_renamed)
-                .filter(|(_, renamed)| **renamed)
-                .map(|(item, _)| item),
-        );
+        let (item_renamed, moves) = renamed_moves(&self.items, renamed);
         let mut targets: Vec<(bool, RewriteTarget)> = Vec::new();
         for candidate in self.candidates {
             let moved_here = candidate.moved.iter().any(|&item| item_renamed[item]);
@@ -795,11 +825,15 @@ impl RewritePreview {
             if !fs_ops::is_indexable_text(&path) {
                 continue;
             }
+            let identity = match candidate.identity {
+                Identity::Recorded(_) => Identity::Unpinned,
+                identity => identity,
+            };
             let target = RewriteTarget {
                 path,
                 planned_at: candidate.now,
                 live: candidate.live,
-                identity: candidate.identity,
+                identity,
             };
             targets.push((moved_here, target));
         }
@@ -811,6 +845,72 @@ impl RewritePreview {
         });
         targets.dedup_by(|(_, later), (_, kept)| later.path == kept.path);
         targets.into_iter().map(|(_, target)| target).collect()
+    }
+
+    /// Reopen each candidate planning recorded in place of pinning it, in
+    /// the order of the planned paths, and keep the reopened handle as its
+    /// identity pin where it is still the file planning read. Planning
+    /// records a file only on the Windows folder path: a file a folder item
+    /// of the move holds, on Windows alone, since only there a handle open
+    /// inside a folder refuses the folder's rename. It read the file through
+    /// one handle opened for reading without following a link, kept the
+    /// identity read from that handle (node, length, modification time and
+    /// change time) and the length and SHA-256 of the bytes read through it,
+    /// and dropped the handle. The caller runs this once
+    /// [`Workspace::record_renames`] has returned for the renames that
+    /// answered true, still under the move's share and fences and within
+    /// its cutoff, `renamed` holding those plans as
+    /// [`project`](Self::project) takes them; on any other platform than
+    /// Windows, where no test seam selects the Windows folder path, planning
+    /// records nothing and this has nothing to do.
+    ///
+    /// Each record is opened again, the same way, at its path at planning
+    /// taken through the pairs of the items in `renamed`, matched to them as
+    /// `project` matches them: its new name where its item renamed, its old
+    /// name otherwise, never its planned destination, which another writer
+    /// may hold. The handle becomes the candidate's pin only where the
+    /// identity read from it equals the record's in all four fields and at
+    /// most the record's length + 1 bytes read through it are exactly that
+    /// length with that SHA-256. Anything else (another file at the name, a
+    /// change time that cannot be read, a field that differs, other bytes, an
+    /// open or a read that fails) leaves the candidate unpinned, and its
+    /// visit refuses it. `cancelled` is asked before each record and before
+    /// each chunk read; once it answers yes, that record and every later one
+    /// are left unpinned, with no error, since the renames stand by then. It
+    /// never fails and touches no other candidate.
+    pub fn reopen_after_record(
+        &mut self,
+        workspace: &Workspace,
+        renamed: &[&RenamePlan],
+        cancelled: &dyn Fn() -> bool,
+    ) {
+        let (_, moves) = renamed_moves(&self.items, renamed);
+        let stopped = std::cell::Cell::new(false);
+        let stop = || {
+            if !stopped.get() && cancelled() {
+                stopped.set(true);
+            }
+            stopped.get()
+        };
+        for candidate in &mut self.candidates {
+            let Identity::Recorded(record) = candidate.identity else {
+                continue;
+            };
+            candidate.identity = Identity::Unpinned;
+            if stop() {
+                continue;
+            }
+            let name = moved_path(&moves, &candidate.now);
+            let pin = workspace
+                .open_folder_of(name)
+                .and_then(|(folder, leaf)| {
+                    crate::file_identity::reopen(&folder, &leaf, &record, &stop)
+                })
+                .and_then(|judgment| IdentityPin::hold(workspace, judgment));
+            if let Some(pin) = pin {
+                candidate.identity = Identity::Pinned(pin);
+            }
+        }
     }
 }
 
@@ -856,12 +956,14 @@ impl Drop for RenameReservation {
 
 /// A note a move's link rewrite visits ([`RewritePreview::project`]), with
 /// the identity planning took of it: live (the caller compares the session
-/// it captured at planning), pinned (planning's judgment of the file at its
-/// path held open, whose node [`pin_node`](Self::pin_node) answers), absent
-/// (no regular file at its path at planning,
-/// [`is_absent`](Self::is_absent)), or none of these, which holds nothing
-/// to compare with. A moved file's pin is the file planning judged at its
-/// old path, which keeps its node across the rename. The pin's handle stays
+/// it captured at planning), pinned (a handle of the file planning found at
+/// its path held open, whose node [`pin_node`](Self::pin_node) answers), or
+/// neither, which holds nothing to compare with: no regular file at its
+/// path at planning, no pin within the allowance, a look that failed, a
+/// record the reopen refused, or a pin let go. A moved file's pin is the
+/// file planning judged at its old path, which keeps its node across the
+/// rename, or on the Windows folder path the handle
+/// [`RewritePreview::reopen_after_record`] opened. The pin's handle stays
 /// open until [`let_go_pin`](Self::let_go_pin) or the target's drop.
 #[derive(Debug)]
 pub struct RewriteTarget {
@@ -896,34 +998,26 @@ impl RewriteTarget {
     /// pin ([`FileNode`](crate::FileNode)): the visit's own judgment of
     /// [`path`](Self::path) is the file planning judged only where it
     /// answers this node, and any other file there holds nothing planning
-    /// saw. `None` for a live target, an absent one, one planning left
-    /// unpinned (the allowance had run out or its look failed), and one
-    /// whose pin was let go.
+    /// saw. `None` for a live target, and for one that holds nothing to
+    /// compare with: planning found no regular file at its path, the
+    /// allowance had run out, its look failed, the reopen refused its
+    /// record, or its pin was let go.
     pub fn pin_node(&self) -> Option<crate::FileNode> {
         match &self.identity {
             Identity::Pinned(pin) => Some(pin.judgment.node()),
-            Identity::Live | Identity::Absent | Identity::Unpinned => None,
+            Identity::Live | Identity::Recorded(_) | Identity::Unpinned => None,
         }
     }
 
     /// Let the identity pin go, closing its handle: once the visit has
     /// compared its own judgment with it, the pin keeps nothing the visit
     /// needs. [`pin_node`](Self::pin_node) answers `None` after, and the
-    /// target, neither live nor absent, holds nothing to compare with. A
-    /// target that holds no pin is left as it is.
+    /// target, not live, holds nothing to compare with. A target that holds
+    /// no pin is left as it is.
     pub fn let_go_pin(&mut self) {
         if matches!(self.identity, Identity::Pinned(_)) {
             self.identity = Identity::Unpinned;
         }
-    }
-
-    /// Whether planning found no regular file at its path (no entry, a
-    /// folder or a special file), and so holds nothing of it to compare
-    /// with. Its visit answers it missing where its path still holds no
-    /// regular file, and refuses it as a conflict where a file appeared
-    /// there since, which planning cannot tell from any other file.
-    pub fn is_absent(&self) -> bool {
-        matches!(self.identity, Identity::Absent)
     }
 }
 
@@ -1957,21 +2051,30 @@ pub mod rewrite_preview_hooks {
 
 /// Test seams of the identity pins a move's link rewrite takes at planning
 /// ([`Workspace::preview_rewrite`]): an allowance set in place of the one
-/// the descriptor table gives, and the count of the pins that are live.
+/// the descriptor table gives, the count of the pins that are live, a
+/// selector of the Windows folder path on any platform, a look at the
+/// identity a judgment reads, a simulated reuse of a freed file number, and
+/// the wait for a file system's clock to pass a file's times.
 ///
 /// Compiled for this crate's tests and for downstream test builds that
-/// enable `test-hooks`. Both are keyed by the workspace's graph directory.
-/// An allowance holds for every planning of that workspace that starts
-/// while the guard [`budget`] returns lives.
+/// enable `test-hooks`. The allowance, the count and the selector are keyed
+/// by the workspace's graph directory: an allowance holds for every
+/// planning of that workspace that starts while the guard [`budget`]
+/// returns lives, and the selector for every planning that runs while the
+/// guard [`windows_folder_path`] returns lives. A reuse is keyed by the
+/// file it was armed for, whatever its workspace.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod rewrite_pin_hooks {
     use super::Workspace;
-    use std::collections::HashMap;
-    use std::path::PathBuf;
+    use crate::error::Result;
+    use crate::file_identity::{reuse_hooks, FileId};
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex, PoisonError};
 
     static BUDGETS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+    static SELECTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
     /// Lifts its allowance.
     pub struct BudgetGuard(PathBuf);
@@ -2010,6 +2113,110 @@ pub mod rewrite_pin_hooks {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&workspace.paths.graph_dir)
             .copied()
+    }
+
+    /// Lifts its selection.
+    pub struct SelectorGuard(PathBuf);
+
+    impl Drop for SelectorGuard {
+        fn drop(&mut self) {
+            SELECTED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Make every planning of `workspace` that runs while the guard lives
+    /// take the Windows folder path, whatever the platform: a file a folder
+    /// item of the move holds is recorded in place of pinned, for
+    /// [`RewritePreview::reopen_after_record`](super::RewritePreview::reopen_after_record).
+    pub fn windows_folder_path(workspace: &Workspace) -> SelectorGuard {
+        let key = workspace.paths.graph_dir.clone();
+        SELECTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone());
+        SelectorGuard(key)
+    }
+
+    /// Whether [`windows_folder_path`] selected the Windows folder path for
+    /// `workspace`.
+    pub(super) fn selected(workspace: &Workspace) -> bool {
+        SELECTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&workspace.paths.graph_dir)
+    }
+
+    /// The identity a judgment of a path read ([`identity`]).
+    #[derive(Clone, Copy, Debug)]
+    pub struct IdentityLook(FileId);
+
+    impl IdentityLook {
+        /// Whether `other` read the same node: device and inode on Unix,
+        /// volume serial number and file index on Windows.
+        pub fn same_node(&self, other: &IdentityLook) -> bool {
+            self.0.node() == other.0.node()
+        }
+
+        /// The length the look read.
+        pub fn size(&self) -> u64 {
+            self.0.len()
+        }
+
+        /// The modification time the look read: seconds and nanoseconds on
+        /// Unix, the `FILETIME` value and 0 on Windows.
+        pub fn modified(&self) -> (i64, i64) {
+            self.0.modified_mark()
+        }
+
+        /// The change time the look read, spelled as
+        /// [`modified`](Self::modified) is.
+        pub fn changed(&self) -> (i64, i64) {
+            self.0.changed_mark()
+        }
+    }
+
+    /// The identity a judgment of `rel` reads now
+    /// ([`Workspace::judge_file`]), as a reuse armed by [`reuse`] answers it.
+    pub fn identity(workspace: &Workspace, rel: &str) -> Result<IdentityLook> {
+        Ok(IdentityLook(workspace.judge_file(rel)?.id()))
+    }
+
+    /// What a simulated reuse of a file number ([`reuse`]) answers in place
+    /// of the replacement's own: the moved file's node, its change time, or
+    /// both.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Reuse {
+        pub node: bool,
+        pub changed: bool,
+    }
+
+    /// Disarms its reuse.
+    pub struct ReuseGuard {
+        _armed: reuse_hooks::ReuseGuard,
+    }
+
+    /// Simulate the reuse of `moved`'s file number by the file `replacement`
+    /// was taken of, both taken by [`identity`], until the guard drops:
+    /// while no live pin holds `moved`'s node, every identity look at that
+    /// file, a judgment's, a judged read's and a judged publication's
+    /// included, answers `moved`'s node where `how.node` asks, and its
+    /// change time where `how.changed` asks, its length and modification
+    /// time staying its own.
+    pub fn reuse(moved: &IdentityLook, replacement: &IdentityLook, how: Reuse) -> ReuseGuard {
+        ReuseGuard {
+            _armed: reuse_hooks::arm(moved.0, replacement.0, how.node, how.changed),
+        }
+    }
+
+    /// Wait until the file system holding `target` stamps a file written
+    /// now later than every time it stamped on `target`, its change time
+    /// included, as this crate's own tests wait; a clock that does not move
+    /// within five seconds panics.
+    pub fn wait_until_writes_are_stamped_after(target: &Path) {
+        super::wait_until_writes_are_stamped_after(target);
     }
 }
 
@@ -5216,11 +5423,26 @@ impl Workspace {
     ///   before each look. A regular file is pinned, the judgment kept open,
     ///   while the pins taken are fewer than the allowance, and is unpinned
     ///   past it, the judgment let go at once; no entry, a folder or a
-    ///   special file makes it absent, and a look that fails leaves it
-    ///   unpinned. Only a pin uses the allowance;
+    ///   special file, and a look that fails, leave it unpinned too. Only a
+    ///   pin, or a record below, uses the allowance;
+    /// - on the Windows folder path (on Windows alone, where a handle open
+    ///   inside a folder refuses the folder's rename), a file a folder item
+    ///   of the plans moves is recorded in place of judged, while the pins
+    ///   and records taken are fewer than the allowance: its folder is opened
+    ///   through the root handle, the file is opened for reading without
+    ///   following a link or blocking, the identity is read from that handle
+    ///   (node, length, modification time and change time), a length over
+    ///   [`RECOVERY_RECORD_LIMIT`] is refused before any byte is read, and at
+    ///   most that limit + 1 bytes are read through the handle and hashed
+    ///   (SHA-256) in chunks, `cancelled` asked before each (a yes is
+    ///   [`ChanError::Cancelled`]); the handle is dropped, and the identity,
+    ///   the length read and the hash are the record, which uses one of the
+    ///   allowance. A refusal (no regular file, a file over the limit, an open
+    ///   or a read that fails) leaves it unpinned, using none. A record is no
+    ///   pin until [`RewritePreview::reopen_after_record`] reopens it;
     /// - a destination that is nothing else and not live is left out where
-    ///   it is absent, and kept otherwise, a look that fails included, for
-    ///   its visit to refuse.
+    ///   no regular file is at its path, and kept otherwise, a look that
+    ///   fails included, for its visit to refuse.
     ///
     /// A destination is decided by the disk and `live` alone and reads no
     /// graph state: a rename is recorded without telling the graph, and a
@@ -5230,11 +5452,13 @@ impl Workspace {
     /// sees no sessions. A moved file, never live, is pinned while the
     /// allowance lasts and keeps its pin across its rename, so its visit
     /// compares the file planning saw at its old path, whatever another
-    /// writer puts at its new one. It changes nothing: no file, no graph
-    /// row, neither the log nor its revision. Its cost is one graph
-    /// statement per 500 keys, all on the one checkout, which waits at most
-    /// 2 s, then one look per candidate that is not live; it holds at most
-    /// the allowance of open handles, until the preview and its targets let
+    /// writer puts at its new one; on the Windows folder path the reopen
+    /// after the renames compares it with its record instead. It changes
+    /// nothing: no file, no graph row, neither the log nor its revision. Its
+    /// cost is one graph statement per 500 keys, all on the one checkout,
+    /// which waits at most 2 s, then one look per candidate that is not
+    /// live, and a read of each recorded file; it holds at most the
+    /// allowance of open handles, until the preview and its targets let
     /// them go.
     pub fn preview_rewrite(
         &self,
@@ -5263,6 +5487,7 @@ impl Workspace {
                 from: plan.from.clone(),
                 to: plan.to.clone(),
                 pairs: plan.renamed.clone(),
+                folder: plan.is_folder(),
             })
             .collect();
 
@@ -5326,6 +5551,7 @@ impl Workspace {
 
         // Identities, in planned-path order, once the graph snapshot has
         // ended, so no handle is opened inside its read transaction.
+        let folder_exception = self.folder_exception();
         let mut pins = 0;
         let mut candidates = Vec::with_capacity(ordered.len());
         for (_, mut candidate) in ordered {
@@ -5336,6 +5562,22 @@ impl Workspace {
             }
             if cancelled() {
                 return Err(ChanError::Cancelled);
+            }
+            if folder_exception && candidate.moved.iter().any(|&item| items[item].folder) {
+                if pins < allowance {
+                    candidate.identity = match self.record_identity(&candidate.now, cancelled) {
+                        crate::file_identity::Recorded::Kept(record) => {
+                            pins += 1;
+                            Identity::Recorded(record)
+                        }
+                        crate::file_identity::Recorded::Refused => Identity::Unpinned,
+                        crate::file_identity::Recorded::Cancelled => {
+                            return Err(ChanError::Cancelled)
+                        }
+                    };
+                }
+                candidates.push(candidate);
+                continue;
             }
             candidate.identity = match self.fs.judge_name(&candidate.now) {
                 Ok((_, crate::rooted_fs::Judged::File(judgment))) if pins < allowance => {
@@ -5348,11 +5590,11 @@ impl Workspace {
                     }
                 }
                 Ok((_, crate::rooted_fs::Judged::File(_))) | Err(_) => Identity::Unpinned,
-                Ok(_) => Identity::Absent,
+                // No regular file at the path: a destination that is
+                // nothing else is left out.
+                Ok(_) if candidate.only_destination() => continue,
+                Ok(_) => Identity::Unpinned,
             };
-            if candidate.only_destination() && matches!(candidate.identity, Identity::Absent) {
-                continue;
-            }
             candidates.push(candidate);
         }
         Ok(RewritePreview {
@@ -5361,6 +5603,53 @@ impl Workspace {
             items,
             candidates,
         })
+    }
+
+    /// Whether a link rewrite's planning takes the Windows folder path,
+    /// recording a file a folder item of the move holds in place of pinning
+    /// it: on Windows, where a handle open inside a folder refuses the
+    /// folder's rename, and in a test build where
+    /// `rewrite_pin_hooks::windows_folder_path` selects it.
+    fn folder_exception(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if rewrite_pin_hooks::selected(self) {
+            return true;
+        }
+        cfg!(windows)
+    }
+
+    /// The record of the regular file at `rel` for the Windows folder path
+    /// (`file_identity::record`), bounded by [`RECOVERY_RECORD_LIMIT`], as a
+    /// judged read is: a folder that cannot be opened, the root's error
+    /// included, is a refusal.
+    fn record_identity(
+        &self,
+        rel: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> crate::file_identity::Recorded {
+        match self.open_folder_of(rel) {
+            Some((folder, leaf)) => {
+                crate::file_identity::record(&folder, &leaf, RECOVERY_RECORD_LIMIT, cancelled)
+            }
+            None => crate::file_identity::Recorded::Refused,
+        }
+    }
+
+    /// The folder of `rel`, opened through the root handle once the root is
+    /// checked, and its leaf, as [`judge_file`](Self::judge_file) resolves a
+    /// path; `None` where the root, the path or the folder fails.
+    fn open_folder_of(&self, rel: &str) -> Option<(cap_std::fs::Dir, std::ffi::OsString)> {
+        self.fs.ensure_root_available().ok()?;
+        let (dir, rel_path) = self.fs.resolve_io(rel).ok()?;
+        let leaf = rel_path.file_name()?.to_owned();
+        let folder = match rel_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            Some(parent) => dir.open_dir(parent).ok()?,
+            None => dir.try_clone().ok()?,
+        };
+        Some((folder, leaf))
     }
 
     /// The files a link rewrite of `plan` visits ([`RewriteCandidates`]):
@@ -8818,7 +9107,7 @@ pub(crate) fn rename_case_only(dir: &Path, from: &str, to: &str) {
 /// all, the change time included, which the standard library does not read
 /// on every platform. The probe is removed, and a clock that does not move
 /// within five seconds fails the test.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn wait_until_writes_are_stamped_after(target: &Path) {
     use std::time::{Duration, Instant};
     let leaf = target
@@ -16091,17 +16380,14 @@ mod tests {
         );
     }
 
-    /// Each target's `(path, is_live, is_absent, pin_node)`, in its order.
-    fn identity_rows(
-        targets: &[RewriteTarget],
-    ) -> Vec<(String, bool, bool, Option<crate::FileNode>)> {
+    /// Each target's `(path, is_live, pin_node)`, in its order.
+    fn identity_rows(targets: &[RewriteTarget]) -> Vec<(String, bool, Option<crate::FileNode>)> {
         targets
             .iter()
             .map(|target| {
                 (
                     target.path().to_string(),
                     target.is_live(),
-                    target.is_absent(),
                     target.pin_node(),
                 )
             })
@@ -16161,9 +16447,9 @@ mod tests {
         assert_eq!(
             identity_rows(&targets),
             [
-                ("a.md".to_string(), false, false, Some(a)),
-                ("b.md".to_string(), false, false, None),
-                ("u/t.md".to_string(), false, false, None),
+                ("a.md".to_string(), false, Some(a)),
+                ("b.md".to_string(), false, None),
+                ("u/t.md".to_string(), false, None),
             ],
             "the pin went to a candidate other than the first by planned path"
         );
@@ -16174,7 +16460,9 @@ mod tests {
 
     /// A moved file keeps the pin planning took of it across its rename:
     /// with another file renamed over its new name after the rename, its
-    /// target's pin is still the moved file's, not the file the name holds.
+    /// target's pin is still the moved file's, not the file the name holds,
+    /// and the reopen the caller runs after the record, which reopens only
+    /// a record, leaves it so.
     #[test]
     fn a_moved_source_keeps_its_planning_pin_across_its_rename() {
         let (_cfg, root, workspace) = fixture();
@@ -16183,7 +16471,7 @@ mod tests {
         let plan = workspace
             .plan_rename("t.md", "u/t.md", None, &never_cancelled)
             .unwrap();
-        let preview = workspace
+        let mut preview = workspace
             .preview_rewrite(std::slice::from_ref(&plan), &|_| false, &never_cancelled)
             .unwrap();
         assert_eq!(
@@ -16196,22 +16484,23 @@ mod tests {
         std::fs::write(root.path().join("x.md"), b"# X\n").unwrap();
         std::fs::rename(root.path().join("x.md"), root.path().join("u/t.md")).unwrap();
         drop(workspace.record_renames(&[&plan]));
+        preview.reopen_after_record(&workspace, &[&plan], &never_cancelled);
         let targets = preview.project(&[&plan]);
         let there = workspace.judge_file("u/t.md").unwrap().node();
         assert_ne!(there, moved);
         assert_eq!(
             identity_rows(&targets),
-            [("u/t.md".to_string(), false, false, Some(moved))],
+            [("u/t.md".to_string(), false, Some(moved))],
             "the moved file's target lost its planning pin"
         );
     }
 
     /// A live candidate takes no pin and a moved file, never live, always
-    /// takes one. With an allowance of none, a backlink with a file is
-    /// neither absent nor pinned, and one whose file is gone from the disk
-    /// is absent. With `live` taking a backlink and the moved file, only the
-    /// moved file is pinned, and the backlink whose file is gone is listed,
-    /// not live, absent and with no pin.
+    /// takes one. With an allowance of none, a backlink with a file and one
+    /// whose file is gone from the disk are both listed, not live, with no
+    /// pin. With `live` taking a backlink and the moved file, only the moved
+    /// file is pinned, and the backlink whose file is gone is listed, not
+    /// live, with no pin, as one past the allowance is.
     #[test]
     fn a_live_candidate_takes_no_pin_and_a_moved_source_always_does() {
         let (_cfg, root, workspace) = fixture();
@@ -16241,10 +16530,10 @@ mod tests {
         assert_eq!(
             identity_rows(&unpinned.project(&[])),
             [
-                ("gone.md".to_string(), false, true, None),
-                ("n.md".to_string(), false, false, None),
+                ("gone.md".to_string(), false, None),
+                ("n.md".to_string(), false, None),
             ],
-            "a backlink with no allowance was taken as absent, or one with no file as present"
+            "a backlink with no allowance, or one with no file, was left out, live or pinned"
         );
 
         let moved = workspace.judge_file("t.md").unwrap().node();
@@ -16265,10 +16554,405 @@ mod tests {
         assert_eq!(
             identity_rows(&preview.project(&[&plan])),
             [
-                ("gone.md".to_string(), false, true, None),
-                ("n.md".to_string(), true, false, None),
-                ("u/t.md".to_string(), false, false, Some(moved)),
+                ("gone.md".to_string(), false, None),
+                ("n.md".to_string(), true, None),
+                ("u/t.md".to_string(), false, Some(moved)),
             ]
+        );
+    }
+
+    /// Each of `files` planted under `root` beside the folders `d` and `e`,
+    /// and `d` planned to `e/d` and previewed with the Windows folder path
+    /// selected.
+    fn folder_preview(
+        root: &Path,
+        workspace: &Workspace,
+        files: &[(&str, &[u8])],
+    ) -> (RenamePlan, RewritePreview) {
+        plant(root, &["d", "e"], files);
+        let plan = workspace
+            .plan_rename("d", "e/d", None, &never_cancelled)
+            .unwrap();
+        let _windows = rewrite_pin_hooks::windows_folder_path(workspace);
+        let preview = workspace
+            .preview_rewrite(std::slice::from_ref(&plan), &|_| false, &never_cancelled)
+            .unwrap();
+        (plan, preview)
+    }
+
+    /// The pin node of the target at `path` among `targets`.
+    fn pin_at(targets: &[RewriteTarget], path: &str) -> Option<crate::FileNode> {
+        targets
+            .iter()
+            .find(|target| target.path() == path)
+            .unwrap_or_else(|| panic!("no target at {path}"))
+            .pin_node()
+    }
+
+    /// Put `modified` back as the modification time of the file at `path`.
+    fn put_back_modified(path: &Path, modified: std::time::SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    /// On the Windows folder path a file a folder item of the move holds is
+    /// recorded at planning, not pinned, and reopened after the record as
+    /// its pin: (a) a folder's file holds no live pin after the preview and
+    /// one once reopened at its new name, the file judged there; (b) the
+    /// moved file of a file item is pinned at planning, as on any other
+    /// path; (c) in a transfer whose folder did not rename, the folder's
+    /// file, also a backlink of the file that did, is reopened at its old
+    /// name, never at its planned one, which another writer's file holds.
+    #[test]
+    fn a_folder_descendant_is_recorded_unpinned_and_reopened_as_its_pin() {
+        {
+            let (_cfg, root, workspace) = fixture();
+            let (plan, mut preview) =
+                folder_preview(root.path(), &workspace, &[("d/a.md", b"[x](../x.md)\n")]);
+            assert_eq!(
+                rewrite_pin_hooks::live_pins(&workspace),
+                0,
+                "a folder's file was pinned at planning on the Windows folder path"
+            );
+            assert!(workspace.rename_planned(&plan).unwrap());
+            drop(workspace.record_renames(&[&plan]));
+            preview.reopen_after_record(&workspace, &[&plan], &never_cancelled);
+            assert_eq!(
+                rewrite_pin_hooks::live_pins(&workspace),
+                1,
+                "the reopen kept no pin of the recorded file"
+            );
+            let targets = preview.project(&[&plan]);
+            assert_eq!(
+                pin_at(&targets, "e/d/a.md"),
+                Some(workspace.judge_file("e/d/a.md").unwrap().node()),
+                "the reopened pin is not the file at the folder file's new name"
+            );
+        }
+
+        {
+            let (_cfg, root, workspace) = fixture();
+            plant(root.path(), &["u"], &[("t.md", b"# T\n")]);
+            let plan = workspace
+                .plan_rename("t.md", "u/t.md", None, &never_cancelled)
+                .unwrap();
+            let _windows = rewrite_pin_hooks::windows_folder_path(&workspace);
+            let preview = workspace
+                .preview_rewrite(std::slice::from_ref(&plan), &|_| false, &never_cancelled)
+                .unwrap();
+            assert_eq!(
+                rewrite_pin_hooks::live_pins(&workspace),
+                1,
+                "a file move's moved file was recorded in place of pinned"
+            );
+            drop(preview);
+        }
+
+        {
+            let (_cfg, root, workspace) = fixture();
+            plant(
+                root.path(),
+                &["d", "e"],
+                &[("t.md", b"# T\n"), ("d/a.md", b"[t](../t.md)\n")],
+            );
+            workspace.reindex(None).unwrap();
+            let plans = [
+                workspace
+                    .plan_rename("t.md", "e/t.md", None, &never_cancelled)
+                    .unwrap(),
+                workspace
+                    .plan_rename("d", "e/d", None, &never_cancelled)
+                    .unwrap(),
+            ];
+            let windows = rewrite_pin_hooks::windows_folder_path(&workspace);
+            let mut preview = workspace
+                .preview_rewrite(&plans, &|_| false, &never_cancelled)
+                .unwrap();
+            drop(windows);
+            assert!(workspace.rename_planned(&plans[0]).unwrap());
+            plant(root.path(), &["e/d"], &[("e/d/a.md", b"[x](../x.md)\n")]);
+            drop(workspace.record_renames(&[&plans[0]]));
+            preview.reopen_after_record(&workspace, &[&plans[0]], &never_cancelled);
+            let targets = preview.project(&[&plans[0]]);
+            assert_eq!(
+                pin_at(&targets, "d/a.md"),
+                Some(workspace.judge_file("d/a.md").unwrap().node()),
+                "the folder's file was not reopened at its old name"
+            );
+        }
+    }
+
+    /// On the Windows folder path the reopen refuses another file at the
+    /// name that reads the recorded file's length, modification time and
+    /// change time: a file of the same bytes, its modification time put
+    /// back, renamed over the moved file's new name, with the reuse seam
+    /// answering the moved file's change time, reads every field the moved
+    /// file read but its node, and the target is left unpinned.
+    #[test]
+    fn a_folder_descendant_on_another_node_is_refused() {
+        let (_cfg, root, workspace) = fixture();
+        let body: &[u8] = b"[x](../x.md)\n";
+        let (plan, mut preview) = folder_preview(root.path(), &workspace, &[("d/a.md", body)]);
+        assert!(workspace.rename_planned(&plan).unwrap());
+        let at = root.path().join("e/d/a.md");
+        let identity = || rewrite_pin_hooks::identity(&workspace, "e/d/a.md").unwrap();
+        let moved = identity();
+        let modified = std::fs::metadata(&at).unwrap().modified().unwrap();
+        let staged = root.path().join("e/a.md.new");
+        std::fs::write(&staged, body).unwrap();
+        put_back_modified(&staged, modified);
+        std::fs::rename(&staged, &at).unwrap();
+        let other = identity();
+        let _reuse = rewrite_pin_hooks::reuse(
+            &moved,
+            &other,
+            rewrite_pin_hooks::Reuse {
+                node: false,
+                changed: true,
+            },
+        );
+        let seen = identity();
+        assert_eq!(seen.size(), moved.size(), "the lengths differ");
+        assert_eq!(
+            seen.modified(),
+            moved.modified(),
+            "the modification times differ"
+        );
+        assert_eq!(seen.changed(), moved.changed(), "the change times differ");
+        assert!(
+            !seen.same_node(&moved),
+            "the replacement is on the moved node"
+        );
+
+        drop(workspace.record_renames(&[&plan]));
+        preview.reopen_after_record(&workspace, &[&plan], &never_cancelled);
+        let targets = preview.project(&[&plan]);
+        assert_eq!(
+            pin_at(&targets, "e/d/a.md"),
+            None,
+            "a file on another node was reopened as the moved file's pin"
+        );
+        assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 0);
+    }
+
+    /// On the Windows folder path the reopen refuses a file whose change
+    /// time is not the recorded one: the moved file unlinked once the
+    /// clock has passed its times and a note of the same bytes made at its
+    /// name, its modification time put back, with the reuse seam answering
+    /// the moved file's node, reads the moved file's node, length and
+    /// modification time and another change time, and the target is left
+    /// unpinned.
+    #[test]
+    fn a_folder_descendant_whose_change_time_differs_is_refused() {
+        let (_cfg, root, workspace) = fixture();
+        let body: &[u8] = b"[x](../x.md)\n";
+        let (plan, mut preview) = folder_preview(root.path(), &workspace, &[("d/a.md", body)]);
+        assert!(workspace.rename_planned(&plan).unwrap());
+        let at = root.path().join("e/d/a.md");
+        let identity = || rewrite_pin_hooks::identity(&workspace, "e/d/a.md").unwrap();
+        let moved = identity();
+        let modified = std::fs::metadata(&at).unwrap().modified().unwrap();
+        rewrite_pin_hooks::wait_until_writes_are_stamped_after(&at);
+        std::fs::remove_file(&at).unwrap();
+        std::fs::write(&at, body).unwrap();
+        put_back_modified(&at, modified);
+        let other = identity();
+        let _reuse = rewrite_pin_hooks::reuse(
+            &moved,
+            &other,
+            rewrite_pin_hooks::Reuse {
+                node: true,
+                changed: false,
+            },
+        );
+        let seen = identity();
+        assert!(
+            seen.same_node(&moved),
+            "the new note is not on the moved node"
+        );
+        assert_eq!(seen.size(), moved.size(), "the lengths differ");
+        assert_eq!(
+            seen.modified(),
+            moved.modified(),
+            "the modification times differ"
+        );
+        assert_ne!(
+            seen.changed(),
+            moved.changed(),
+            "the change times are the same"
+        );
+
+        drop(workspace.record_renames(&[&plan]));
+        preview.reopen_after_record(&workspace, &[&plan], &never_cancelled);
+        let targets = preview.project(&[&plan]);
+        assert_eq!(
+            pin_at(&targets, "e/d/a.md"),
+            None,
+            "a file with another change time was reopened as the moved file's pin"
+        );
+        assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 0);
+    }
+
+    /// On the Windows folder path the reopen refuses other bytes even where
+    /// all four fields of the identity are the recorded ones: a note of
+    /// other bytes of the same length, among them a link the move would
+    /// rewrite, made at the moved file's name after its unlink, its
+    /// modification time put back, with the reuse seam answering the moved
+    /// file's node and change time, reads the moved file's node, length,
+    /// modification time and change time, and the target is left unpinned.
+    #[test]
+    fn a_folder_descendant_with_other_bytes_and_all_four_fields_is_refused() {
+        let (_cfg, root, workspace) = fixture();
+        let body: &[u8] = b"[x](../x.md)\n";
+        let other_body: &[u8] = b"[y](../x.md)\n";
+        assert_eq!(body.len(), other_body.len());
+        let (plan, mut preview) = folder_preview(root.path(), &workspace, &[("d/a.md", body)]);
+        assert!(workspace.rename_planned(&plan).unwrap());
+        let at = root.path().join("e/d/a.md");
+        let identity = || rewrite_pin_hooks::identity(&workspace, "e/d/a.md").unwrap();
+        let moved = identity();
+        let modified = std::fs::metadata(&at).unwrap().modified().unwrap();
+        rewrite_pin_hooks::wait_until_writes_are_stamped_after(&at);
+        std::fs::remove_file(&at).unwrap();
+        std::fs::write(&at, other_body).unwrap();
+        put_back_modified(&at, modified);
+        let other = identity();
+        let _reuse = rewrite_pin_hooks::reuse(
+            &moved,
+            &other,
+            rewrite_pin_hooks::Reuse {
+                node: true,
+                changed: true,
+            },
+        );
+        let seen = identity();
+        assert!(
+            seen.same_node(&moved),
+            "the new note is not on the moved node"
+        );
+        assert_eq!(seen.size(), moved.size(), "the lengths differ");
+        assert_eq!(
+            seen.modified(),
+            moved.modified(),
+            "the modification times differ"
+        );
+        assert_eq!(seen.changed(), moved.changed(), "the change times differ");
+
+        drop(workspace.record_renames(&[&plan]));
+        preview.reopen_after_record(&workspace, &[&plan], &never_cancelled);
+        let targets = preview.project(&[&plan]);
+        assert_eq!(
+            pin_at(&targets, "e/d/a.md"),
+            None,
+            "a file of other bytes was reopened as the moved file's pin"
+        );
+        assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 0);
+        assert_eq!(std::fs::read(&at).unwrap(), other_body);
+    }
+
+    /// On the Windows folder path a folder's file over the record bound
+    /// takes no record: the preview stands, and once renamed, recorded and
+    /// reopened the file's target is left unpinned.
+    #[test]
+    fn a_folder_descendant_over_the_record_bound_is_refused() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["d", "e"], &[]);
+        std::fs::File::create(root.path().join("d/big.md"))
+            .unwrap()
+            .set_len(RECOVERY_RECORD_LIMIT + 1)
+            .unwrap();
+        let plan = workspace
+            .plan_rename("d", "e/d", None, &never_cancelled)
+            .unwrap();
+        let windows = rewrite_pin_hooks::windows_folder_path(&workspace);
+        let planned =
+            workspace.preview_rewrite(std::slice::from_ref(&plan), &|_| false, &never_cancelled);
+        drop(windows);
+        assert!(
+            planned.is_ok(),
+            "a file over the record bound failed the planning: {planned:?}"
+        );
+        let mut preview = planned.unwrap();
+        assert!(workspace.rename_planned(&plan).unwrap());
+        drop(workspace.record_renames(&[&plan]));
+        preview.reopen_after_record(&workspace, &[&plan], &never_cancelled);
+        let targets = preview.project(&[&plan]);
+        assert_eq!(
+            pin_at(&targets, "e/d/big.md"),
+            None,
+            "a file over the record bound was reopened as its pin"
+        );
+    }
+
+    /// A reopen whose cancel answers yes, as at the move's cutoff, refuses
+    /// every record and fails nothing: no live pin, and every recorded
+    /// target unpinned.
+    #[test]
+    fn a_reopen_past_its_cutoff_refuses_every_record() {
+        let (_cfg, root, workspace) = fixture();
+        let (plan, mut preview) = folder_preview(
+            root.path(),
+            &workspace,
+            &[("d/a.md", b"[x](../x.md)\n"), ("d/b.md", b"[x](../x.md)\n")],
+        );
+        assert!(workspace.rename_planned(&plan).unwrap());
+        drop(workspace.record_renames(&[&plan]));
+        preview.reopen_after_record(&workspace, &[&plan], &|| true);
+        assert_eq!(
+            rewrite_pin_hooks::live_pins(&workspace),
+            0,
+            "a reopen past its cutoff kept a pin"
+        );
+        assert_eq!(
+            identity_rows(&preview.project(&[&plan])),
+            [
+                ("e/d/a.md".to_string(), false, None),
+                ("e/d/b.md".to_string(), false, None),
+            ]
+        );
+    }
+
+    /// The reuse seam answers the moved file's node only once no live pin
+    /// holds that node: with the moved file's planning pin held, a note
+    /// made at its name after its unlink reads its own node, and once the
+    /// preview holding the pin is dropped it reads the moved file's.
+    #[test]
+    fn the_reuse_seam_waits_for_the_moved_notes_pins_to_go() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["u"], &[("t.md", b"# T\n")]);
+        let plan = workspace
+            .plan_rename("t.md", "u/t.md", None, &never_cancelled)
+            .unwrap();
+        let preview = workspace
+            .preview_rewrite(std::slice::from_ref(&plan), &|_| false, &never_cancelled)
+            .unwrap();
+        assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 1);
+        assert!(workspace.rename_planned(&plan).unwrap());
+        let identity = || rewrite_pin_hooks::identity(&workspace, "u/t.md").unwrap();
+        let moved = identity();
+        std::fs::remove_file(root.path().join("u/t.md")).unwrap();
+        std::fs::write(root.path().join("u/t.md"), b"# T, again\n").unwrap();
+        let other = identity();
+        let _reuse = rewrite_pin_hooks::reuse(
+            &moved,
+            &other,
+            rewrite_pin_hooks::Reuse {
+                node: true,
+                changed: false,
+            },
+        );
+        assert!(
+            !identity().same_node(&moved),
+            "the seam answered the moved file's node while its pin was live"
+        );
+        drop(preview);
+        assert!(
+            identity().same_node(&moved),
+            "the seam did not answer the moved file's node once its pin was let go"
         );
     }
 
