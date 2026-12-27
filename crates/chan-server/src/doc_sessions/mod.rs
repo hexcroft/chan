@@ -13312,6 +13312,14 @@ impl DocRegistry {
         self.histories.pinned(path)
     }
 
+    /// How many history pins `path` holds: a live session's own and each
+    /// admission's that took one, which [`Self::has_read_pin`] cannot tell
+    /// apart.
+    #[cfg(test)]
+    pub(crate) fn read_pin_count(&self, path: &str) -> usize {
+        self.histories.pin_count(path)
+    }
+
     /// Mark `path`'s history retiring, as a retirement whose pair is
     /// invalidated and whose selector is not yet removed leaves it.
     #[cfg(test)]

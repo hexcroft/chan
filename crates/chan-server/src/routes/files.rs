@@ -3991,10 +3991,14 @@ pub(super) mod delete_gap_hold {
 /// of its own the visit runs in, once the pass's look at the move's cutoff
 /// let the note on and before the note's admission ([`rewrite_note`]), so a
 /// test can act while the rewrite waits there between two notes: the
-/// rewrite holds no thread and nothing of the gate meanwhile. A visit held
-/// there past the cutoff is unanswered, which ends the pass, and goes on
-/// waiting by itself. It says it is there and waits for its release, and an
-/// end the test dropped lets it go.
+/// rewrite holds no thread and nothing of the gate meanwhile. A note visited
+/// as pinned is held there once the session at it is looked up and, where
+/// a stored history holds it with no live session, loaded from that history,
+/// whose admission the load lets go as it returns: the visit then holds only
+/// the writer pin of the session it found or loaded, which keeps it from the
+/// reaper. A visit held there past the cutoff is unanswered, which ends the
+/// pass, and goes on waiting by itself. It says it is there and waits for
+/// its release, and an end the test dropped lets it go.
 #[cfg(test)]
 pub(super) mod move_rewrite_hold {
     use std::collections::HashMap;
@@ -17920,49 +17924,57 @@ struct MovedLinks {
 /// visit where that is the same object, as one `$links` update over the head
 /// it reads there; one not live that holds its identity pin (the file
 /// planning judged at its path, held open, a moved file's across its rename)
-/// is visited only as the file that pin holds, and written through the live
+/// is first loaded from its stored history where one holds it with no live
+/// session
+/// ([`DocRegistry::http_writer`](crate::doc_sessions::DocRegistry::http_writer)),
+/// then visited only as the file that pin holds, and written through the live
 /// session the registry holds at its path at its visit where there is one,
-/// else on the disk, never on the disk beside that session; and one neither
+/// one so loaded among them, else on the disk where no history holds it,
+/// never on the disk beside that session or past a history; and one neither
 /// live nor pinned (no regular file at its path at planning, no pin within
 /// the allowance, a look that failed, or a record the reopen after the
 /// renames refused) holds nothing to compare with, so it is in `conflicts`
 /// with no visit and no admission, costing nothing of the gate or the cutoff,
 /// even where a live document is at its path, since nothing planning holds
-/// proves that document's file, and so is a live one with no object
-/// captured, which planning never leaves. The live notes come first, the
-/// live targets and the live documents together, sorted by path, then the
-/// others in the targets' order, which is by path. A live target holds no
-/// pin and is let go as its object is taken; any other keeps its pin until
-/// its visit has compared it. Each note is visited once, in that order and
-/// one at a time, and never again: its visit ([`rewrite_note`]), from before
-/// its admission to the end of its write, is one task of its own that owns
-/// its target and what it takes, run as an operation of its own
+/// proves that document's file, and so is a live one with no object captured,
+/// which planning never leaves. The live notes come first, the live targets
+/// and the live documents together, sorted by path, then the others in the
+/// targets' order, which is by path. A live target holds no pin and is let go
+/// as its object is taken; any other keeps its pin until its visit has
+/// compared it. Each note is visited once, in that order and one at a time,
+/// and never again: its visit ([`rewrite_note`]), from before its admission
+/// to the end of its write, is one task of its own that owns its target and
+/// what it takes, run as an operation of its own
 /// ([`crate::path_gate::top_level`]), whose leases a test build counts apart
 /// from every other visit's, and costs one admission of the note's key and
-/// one lookup of the session at it, so every live document costs the pass a
-/// visit, and a read of its session's view where that is still the object
-/// met, whether its text names an old path or not. This waits for each visit
-/// no longer than the cutoff and holds nothing of the gate itself, between
-/// two notes or while it waits. A note rewritten, on the disk or through its
-/// session with its file written, is in `rewritten`; a note not admitted (by
-/// its deadline, at once past the cutoff or in a closed gate, or in another
-/// generation), whose session lookup did not answer by the cutoff or failed,
-/// whose job began past the cutoff, with no regular file its visit could
-/// judge at its name, pinned and not the file its pin holds, changed by
-/// another writer, whose rewrite failed, or after whose failure the new text
-/// may have landed, is in `conflicts`, and so is a live note whose session
-/// lookup found no live session or found one that is not the object met, and
-/// a note written through its session whose write, at its first try or a try
-/// again on a head a push moved, found the cutoff passed, or whose write was
-/// refused (its head moved since the rewrite read it and, by pushes on the
-/// same object, at each try again until the cutoff, among others), did not
-/// reach its file, was not recorded or failed; a note left as it is, not
-/// indexed or not UTF-8 is in neither.
+/// one lookup of the session at it, and a pinned note a stored history holds
+/// one admission more, its load's, let go before the note's own, so every
+/// live document costs the pass a visit, and a read of its session's view
+/// where that is still the object met, whether its text names an old path or
+/// not. This waits for each visit no longer than the cutoff and holds nothing
+/// of the gate itself, between two notes or while it waits. A note rewritten,
+/// on the disk or through its session with its file written, is in
+/// `rewritten`; a note not admitted (by its deadline, at once past the cutoff
+/// or in a closed gate, or in another generation), whose stored history's
+/// load did not answer by the cutoff, was refused or failed, whose session
+/// lookup did not answer by the cutoff or failed, whose job began past the
+/// cutoff, with no regular file its visit could judge at its name, pinned and
+/// not the file its pin holds, pinned and held at its visit by a removed
+/// session or by a history with no live session, changed by another writer,
+/// whose rewrite failed, or after whose failure the new text may have landed,
+/// is in `conflicts`, and so is a live note whose session lookup found no
+/// live session or found one that is not the object met, and a note written
+/// through its session whose write, at its first try or a try again on a head
+/// a push moved, found the cutoff passed, or whose write was refused (its
+/// head moved since the rewrite read it and, by pushes on the same object, at
+/// each try again until the cutoff, among others), did not reach its file,
+/// was not recorded or failed; a note left as it is, not indexed or not
+/// UTF-8, on the disk or by its history's load, is in neither.
 ///
 /// Three things end the pass early, each leaving the note at hand and every
 /// note after it in `conflicts`, none of those after it admitted: a close of
-/// the editors found at a note, at its job's look or by its write through
-/// its session, the note admitted and nothing of it written; the cutoff
+/// the editors found at a note, by its history's load, at its job's look or
+/// by its write through its session, nothing of the note written; the cutoff
 /// passed at the look taken before each note, the note at hand not admitted
 /// either; and a note's visit not answered by the cutoff, which is left to
 /// its own end in its task, under the note's lease once admitted, so that
@@ -18065,7 +18077,9 @@ async fn rewrite_moved_links(
             NoteRewrite::Visited(
                 RewriteStep::Unchanged | RewriteStep::NotIndexable | RewriteStep::NotUtf8,
             ) => {}
-            NoteRewrite::Busy | NoteRewrite::Unmatched => links.conflicts.push(path),
+            NoteRewrite::Busy | NoteRewrite::Unmatched | NoteRewrite::Unsettled => {
+                links.conflicts.push(path)
+            }
             NoteRewrite::Session(SessionWrite::Unflushed { .. }) => {
                 tracing::warn!(
                     %path,
@@ -18136,16 +18150,23 @@ enum Expected {
     Live(std::sync::Weak<DocSession>),
     /// The note is not live and this target holds its identity pin: the
     /// visit's judgment of the name must answer the pin's node, which no
-    /// other file can have while the pin holds the file open. The note so
-    /// proved is written through the live session the registry holds at its
-    /// name at its visit where there is one, whichever object it is, and
-    /// otherwise on the disk.
+    /// other file can have while the pin holds the file open. Its visit first
+    /// loads its stored history where one holds it with no live session. The
+    /// note so proved is written through the live session the registry holds
+    /// at its name at its visit where there is one, whichever object it is,
+    /// one so loaded among them, and otherwise on the disk where no history
+    /// holds it.
     Pinned(chan_workspace::RewriteTarget),
 }
 
 /// What [`rewrite_note`] did with one note of a move's link rewrite.
 enum NoteRewrite {
-    /// The note was not admitted: its key and its history pin were not had
+    /// The load of the note's stored history was not had: its admission was
+    /// not had by its deadline, as the note's own below, or was let go in
+    /// another generation, its wait for the history index's inventory or its
+    /// look at the history had not answered by the cutoff, or its job read
+    /// the cutoff passed before it loaded; the note was not admitted. Or the
+    /// note was not admitted: its key and its history pin were not had
     /// by its deadline, the earlier of one admission wait and the move's
     /// cutoff (another operation held the key, a fence covered it, or a
     /// prefix claim over the path refused the pin, which the gate asks again
@@ -18172,21 +18193,34 @@ enum NoteRewrite {
     /// view of the session its write went through named no object, which a
     /// document session's never does. Nothing was noted or written.
     Unmatched,
-    /// A close of the editors was under way at the look in the note's job:
-    /// nothing was noted or read.
+    /// The note was visited as pinned and a history holds it that its visit
+    /// could not write through: the load of its stored history failed
+    /// (logged at warn), or what held the note under its admission was a
+    /// removed session, a stored history with no live session or a history
+    /// at a name whose file is gone. Nothing was written: a note a history
+    /// holds is never written on the disk.
+    Unsettled,
+    /// A close of the editors was under way at the look in the note's job,
+    /// nothing noted or read, or at the load of its stored history, nothing
+    /// loaded.
     Frozen,
-    /// The note's visit, the task it runs in from before its admission to
-    /// the end of its job, had not answered by the move's cutoff. It goes on
-    /// to its own end: an admission still waiting is busy by its deadline,
-    /// and a job admitted goes on under the note's lease, rewrites the note
-    /// or not, withdraws its reservation by its own rule and lets the lease
-    /// and the pin go; a note's write through its session goes on under the
-    /// note's lease, its waits before its issue point ending by the cutoff.
+    /// The note's visit, the task it runs in from before its history's load
+    /// to the end of its job, had not answered by the move's cutoff. It goes
+    /// on to its own end: an admission still waiting is busy by its deadline,
+    /// a load of its history whose job reads the cutoff once it has passed
+    /// loads nothing, and one whose job read it before builds a session that
+    /// is dropped, never registered, and a job admitted goes on under the
+    /// note's lease, rewrites the note or not, withdraws its reservation by
+    /// its own rule and lets the lease and the pin go; a note's write through
+    /// its session goes on under the note's lease, its waits before its issue
+    /// point ending by the cutoff.
     Unanswered,
-    /// The note was visited under its key: what its rewrite on the disk did,
+    /// The note was visited: what its rewrite on the disk did under its key,
     /// or, for a note written through its session whose text the rewrite
     /// leaves as it is, [`chan_workspace::RewriteStep::Unchanged`], nothing
-    /// written.
+    /// written, or, for a note whose bytes the load of its stored history
+    /// read and found not UTF-8, [`chan_workspace::RewriteStep::NotUtf8`],
+    /// nothing written and the note not admitted.
     Visited(chan_workspace::RewriteStep),
     /// The note's rewrite was written through the live session the registry
     /// held at it at its visit, the object met there for a live note, and
@@ -18202,9 +18236,10 @@ enum NoteRewrite {
 /// The visit of one note, at `path`, of a move's link rewrite by its recorded
 /// renames (`rewrite`), compared as `expected`, what planning took of the
 /// note, says: one task of its own, which owns every argument and all it
-/// takes ([`rewrite_moved_links`]), in this order. The test seams
-/// `move_rewrite_hold`, then `move_rewrite_pin_drop`, which lets a pinned
-/// target's pin go, with nothing of the gate held. One admission of
+/// takes ([`rewrite_moved_links`]), in this order. A note visited as pinned
+/// is first loaded where a stored history holds it (below). Then the test
+/// seams `move_rewrite_hold`, then `move_rewrite_pin_drop`, which lets a
+/// pinned target's pin go, with nothing of the gate held. One admission of
 /// the note's exact key alone with the path's history pin
 /// ([`DocRegistry::admit_write`](crate::doc_sessions::DocRegistry::admit_write):
 /// [`crate::path_gate::Op::Write`], no folder's key, no claim), made in
@@ -18216,6 +18251,34 @@ enum NoteRewrite {
 /// after a reset or an import, and let go, is [`NoteRewrite::Busy`] and
 /// never asked again. The pass waits for the task no longer than the
 /// cutoff.
+///
+/// A note visited as pinned is first looked up for its write before anything
+/// of the gate is had for it
+/// ([`DocRegistry::http_writer`](crate::doc_sessions::DocRegistry::http_writer)):
+/// a live session at it, a removed one included, is pinned at once; a path
+/// with no stored history and no recovery mark is answered with nothing
+/// admitted; and a stored history with no live session is loaded detached, by
+/// one admission of its own of the note's key with the path's history pin
+/// ([`crate::path_gate::Op::Write`]) in `generation`, whose deadline is the
+/// earlier of one admission wait and the cutoff, its wait for the history
+/// index's inventory and its look at the path's history ended by the cutoff,
+/// and its load's job reading the cutoff immediately before it loads, so a
+/// job the pool starts past it loads nothing. That admission is let go as the
+/// lookup returns, the loaded session keeping its own history pin, before the
+/// note's own admission is taken, so the visit never holds two admissions at
+/// once. The writer pin of the session it found or loaded is kept until the
+/// visit ends, so the reaper leaves that session meanwhile, and the note is
+/// written through it (below). Each of the lookup's waits ends by the cutoff,
+/// and a cut wait leaves nothing done but a load its job began, whose session
+/// is dropped, never registered: a lookup cut so, its admission not had, or
+/// its job past the deadline, is [`NoteRewrite::Busy`]; one that met the
+/// editors' freeze is [`NoteRewrite::Frozen`], which ends the pass; a load
+/// whose read of the note finds its bytes not UTF-8 is
+/// [`chan_workspace::RewriteStep::NotUtf8`], in neither list, nothing
+/// written; and any other failure is [`NoteRewrite::Unsettled`], logged at
+/// warn, nothing written. A live note is never loaded: its visit compares the
+/// session object planning or the pass met at it, which a load could only
+/// replace.
 ///
 /// A live note is then looked up under that admission
 /// ([`DocRegistry::held_writer`](crate::doc_sessions::DocRegistry::held_writer)),
@@ -18245,19 +18308,21 @@ enum NoteRewrite {
 /// waited for no longer than the cutoff, before its job and not after it, so
 /// a note written on the disk is written in the one job that read the
 /// cutoff as it began: a lookup not answered by then is `Busy`, and one that
-/// failed is `Unmatched`, logged at warn, each with nothing written. Then
-/// one job of the blocking pool owns that admission, the target `expected`
-/// holds and the writer of the live session the lookup found, if it found
-/// one, from the job's start. Where it found none (no session, a removed
-/// one, a stored history, or nothing), the job owns the admission to its end
-/// and lets the key, the history pin and any identity pin go as it ends, so
-/// a write, a flush, an attach or a watcher's reconcile of the note waits
-/// from the job's start to the end of its write. Where it found a live
-/// session, the job owns the admission until it answers that the note is
-/// the file its pin holds, and that answer hands the admission and the
-/// writer back to the visit, which keeps them across the write through that
-/// session to its end; at no point does nothing own the admission. The task
-/// waits for the job to its end.
+/// failed is `Unmatched`, logged at warn, each with nothing written. A
+/// removed session, a stored history still not loaded or a history at a name
+/// whose file is gone is [`NoteRewrite::Unsettled`], nothing written, since
+/// no note a history holds is written on the disk. Then one job of the
+/// blocking pool owns that admission, the target `expected` holds and the
+/// writer of the live session the lookup found, if it found one, from the
+/// job's start. Where it found nothing (no session, no history and no
+/// recovery mark), the job owns the admission to its end and lets the key,
+/// the history pin and any identity pin go as it ends, so a write, a flush,
+/// an attach or a watcher's reconcile of the note waits from the job's start
+/// to the end of its write. Where it found a live session, the job owns the
+/// admission until it answers that the note is the file its pin holds, and
+/// that answer hands the admission and the writer back to the visit, which
+/// keeps them across the write through that session to its end; at no point
+/// does nothing own the admission. The task waits for the job to its end.
 ///
 /// The job reads the cutoff as it starts, and one that began past it is
 /// `Busy`, nothing looked at. It judges the note at its name
@@ -18294,9 +18359,37 @@ async fn rewrite_note(
     generation: u64,
     cutoff: tokio::time::Instant,
 ) -> Result<NoteRewrite, crate::routes::BlockingTaskFailed> {
-    use crate::doc_sessions::HeldWriter;
-    use chan_workspace::RewriteStep;
+    use crate::doc_sessions::{AttachError, HeldWriter};
+    use chan_workspace::{ChanError, RewriteStep};
     use std::ops::ControlFlow;
+    // A pinned note a stored history holds with no live session is loaded
+    // from it first, by an admission of its own in the move's generation
+    // that the load lets go as it returns, so the note's own admission
+    // below is never taken under it. The session it pins, found or loaded,
+    // is kept until the visit ends.
+    let _loaded = if matches!(expected, Expected::Pinned(_)) {
+        let loaded = state
+            .doc_sessions
+            .http_writer(&workspace, &path, true, Some(cutoff), Some(generation))
+            .await;
+        match loaded {
+            Ok(writer) => writer,
+            Err(AttachError::Busy) => return Ok(NoteRewrite::Busy),
+            Err(AttachError::Frozen) => return Ok(NoteRewrite::Frozen),
+            // The load's read of a note whose bytes are not UTF-8.
+            Err(AttachError::Workspace(ChanError::Io(message)))
+                if message == "document is not UTF-8" =>
+            {
+                return Ok(NoteRewrite::Visited(RewriteStep::NotUtf8));
+            }
+            Err(error) => {
+                tracing::warn!(%path, %error, "a move's link rewrite could not load a note");
+                return Ok(NoteRewrite::Unsettled);
+            }
+        }
+    } else {
+        None
+    };
     #[cfg(test)]
     {
         move_rewrite_hold::run(workspace.root(), &path).await;
@@ -18359,7 +18452,10 @@ async fn rewrite_note(
     let writer = match tokio::time::timeout_at(cutoff, lookup).await {
         Err(_) => return Ok(NoteRewrite::Busy),
         Ok(Ok(HeldWriter::Session(writer))) => Some(writer),
-        Ok(Ok(HeldWriter::Unsettled | HeldWriter::Free)) => None,
+        // A removed session, or a history still not loaded: no note is
+        // written on the disk past a history.
+        Ok(Ok(HeldWriter::Unsettled)) => return Ok(NoteRewrite::Unsettled),
+        Ok(Ok(HeldWriter::Free)) => None,
         Ok(Err(error)) => {
             tracing::warn!(%path, %error, "a move's link rewrite of a note failed");
             return Ok(NoteRewrite::Unmatched);
@@ -18564,16 +18660,18 @@ fn no_regular_file_at(
 /// the move's lease was admitted in, read just before that lease goes, a live
 /// one compared with the session object planning met at it, taken out of the
 /// turned move, or the pass met there, and written through that object as one
-/// `$links` update where the registry still holds it, a pinned one compared
-/// with its pin and written through the live session the registry holds at
-/// it, else on the disk, and every other one listed unvisited, by the cutoff,
-/// whatever the settle answered and whatever was refused after them
-/// ([`rewrite_moved_links`]). The answer is, in this order of precedence: the
-/// settle's error; the first refused rename's answer
-/// ([`MoveRenames::refusal`]), with no partial array, the items before it
-/// moved, settled, recorded and rewritten; the failed task of a note's visit
-/// or of its job of the rewrite. Otherwise it is the plans, the renames and
-/// the rewrite's lists, for the route to answer from.
+/// `$links` update where the registry still holds it, a pinned one first
+/// loaded from its stored history where one holds it with no live session, by
+/// an admission of its own let go before the note's, compared with its pin
+/// and written through the live session the registry holds at it, one so
+/// loaded among them, else on the disk where no history holds it, and every
+/// other one listed unvisited, by the cutoff, whatever the settle answered
+/// and whatever was refused after them ([`rewrite_moved_links`]). The answer
+/// is, in this order of precedence: the settle's error; the first refused
+/// rename's answer ([`MoveRenames::refusal`]), with no partial array, the
+/// items before it moved, settled, recorded and rewritten; the failed task of
+/// a note's visit or of its job of the rewrite. Otherwise it is the plans,
+/// the renames and the rewrite's lists, for the route to answer from.
 async fn finish_move(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -18927,7 +19025,7 @@ pub(crate) struct TransferResponse {
     pub(crate) moved: Vec<TransferItem>,
     /// Sources skipped because the destination is their current parent (a no-op move). An error fails the batch with no partial response: a move's items renamed before one refused at its rename stay applied, a move one of whose items its seal could not plan renamed nothing, and a copy's earlier items stay published only where its publication failed, a copy refused before it publishes having published nothing.
     pub(crate) skipped: Vec<String>,
-    /// Link-rewrite conflicts of the move's one link rewrite over all its moved entries, in the order it visits its notes: first those a live session held when the move planned or holds once it lets go, then the others, each group sorted by path, the notes a stop of the pass left unvisited following in that order. A conflict is a note another writer changed, one gone, one planning left with nothing to compare its file with (no regular file at planning, or no identity pin), listed unvisited even where a live session holds it once the move lets go, one not admitted by its deadline, refused at once in a gate a reset or an import has closed or admitted in another generation than the move's, one whose lookup of the session at it did not answer by the cutoff or failed, one whose rewrite failed or may have landed unconfirmed, a live one whose session at its visit was not the object planning, or the link rewrite as it began, met (none, or one closed and attached again since), one whose write through its session was refused (its head moved since the rewrite read it and, by pushes on the same object, at each try again until the cutoff, among others), did not reach its file or was not recorded, one a close of the editors or the move's cutoff left unvisited, and one whose visit had not answered by the cutoff, which may hold the new text a moment after the answer.
+    /// Link-rewrite conflicts of the move's one link rewrite over all its moved entries, in the order it visits its notes: first those a live session held when the move planned or holds once it lets go, then the others, each group sorted by path, the notes a stop of the pass left unvisited following in that order. A conflict is a note another writer changed, one gone, one planning left with nothing to compare its file with (no regular file at planning, or no identity pin), listed unvisited even where a live session holds it once the move lets go, one not admitted by its deadline, refused at once in a gate a reset or an import has closed or admitted in another generation than the move's, one whose stored history's load did not answer by the cutoff, was refused or failed, one whose lookup of the session at it did not answer by the cutoff or failed, a pinned one a removed session or a history with no live session held at its visit, one whose rewrite failed or may have landed unconfirmed, a live one whose session at its visit was not the object planning, or the link rewrite as it began, met (none, or one closed and attached again since), one whose write through its session was refused (its head moved since the rewrite read it and, by pushes on the same object, at each try again until the cutoff, among others), did not reach its file or was not recorded, one a close of the editors or the move's cutoff left unvisited, and one whose visit had not answered by the cutoff, which may hold the new text a moment after the answer.
     pub(crate) conflicts: Vec<String>,
 }
 
@@ -54317,6 +54415,343 @@ mod text_safety_tests {
              the look is parked, the gate holding nothing once it is let go, c.md) with no \
              session at c.md; (the rewrite held at c.md, the same readings) with the session \
              planning met closed there)"
+        );
+    }
+
+    // ---- a note a stored history holds, loaded for its rewrite -------------
+
+    /// How many files of `workspace`'s editor-session store hold the
+    /// `$links` author.
+    fn links_records(workspace: &chan_workspace::Workspace) -> usize {
+        fn holding(dir: &std::path::Path, author: &[u8]) -> usize {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return 0;
+            };
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        holding(&path, author)
+                    } else {
+                        let bytes = std::fs::read(&path).unwrap_or_default();
+                        usize::from(bytes.windows(author.len()).any(|at| at == author))
+                    }
+                })
+                .sum()
+        }
+        holding(
+            &workspace.paths().editor_sessions,
+            crate::doc_sessions::LINKS_CLIENT.as_bytes(),
+        )
+    }
+
+    /// Give `note` of `workspace` a stored history of its file's own bytes
+    /// and time, as a session that flushed it and closed leaves one, with no
+    /// session. Called before anything takes the registry's inventory of the
+    /// history index (the first attach, or any route's admission of a
+    /// mutation), since the index answers only what that inventory found.
+    fn store_history(workspace: &chan_workspace::Workspace, note: &str) {
+        let bytes = std::fs::read(workspace.root().join(note)).unwrap();
+        let stat = workspace.stat(note).unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(workspace, note, &bytes, stat.mtime_ns, 7);
+    }
+
+    /// A move's link rewrite writes each note by what holds it: a moved
+    /// file's relative link and a note with no history on the disk, and a
+    /// note a stored history holds, with no session, through the session its
+    /// visit loads from that history, as one `$links` step of it. The folder
+    /// `d`, holding `d/t.md`, which links to `x.md` above it, and `d/b.md`,
+    /// whose bytes are not UTF-8, moves into `e`; `c.md`, `m.md` and `n.md`
+    /// link to `d/t.md`, indexed, `m.md` and `n.md` with stored histories of
+    /// those bytes, and `m.md`'s file then holds bytes that are not UTF-8.
+    /// The move answers 200 with `c.md`, `e/d/t.md` and `n.md` rewritten and
+    /// nothing in `conflicts`; `e/d/t.md` names `x.md` from its new folder,
+    /// `c.md` and `n.md` name the new path, and the store, which held no
+    /// `$links` author before the move, holds one after it; `e/d/b.md`, and
+    /// `m.md`, whose load its bytes refuse, are in neither list and
+    /// byte-unchanged.
+    #[tokio::test]
+    async fn links_rewrite_moved_sources_dormant_and_cold_notes() {
+        const NOTE: &str = "see [t](d/t.md)\n";
+        const NOT_UTF8: &[u8] = b"see \xff\xfe\n";
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("x.md", "x\n").unwrap();
+        workspace.create_dir("d").unwrap();
+        workspace.create_dir("e").unwrap();
+        workspace.write_text("d/t.md", "[x](../x.md)\n").unwrap();
+        std::fs::write(root.path().join("d/b.md"), NOT_UTF8).unwrap();
+        for note in ["c.md", "m.md", "n.md"] {
+            workspace.write_text(note, NOTE).unwrap();
+            workspace.index_file(note).unwrap();
+        }
+        store_history(&workspace, "m.md");
+        store_history(&workspace, "n.md");
+        std::fs::write(root.path().join("m.md"), NOT_UTF8).unwrap();
+        let before = links_records(&workspace);
+
+        let moved = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            http(&state, "POST", "/api/move", r#"{"from":"d","to":"e/d"}"#),
+        )
+        .await
+        .ok()
+        .map(|(status, answer)| {
+            (
+                status,
+                answer["rewritten"].clone(),
+                answer["conflicts"].clone(),
+            )
+        });
+        let read = |path: &str| std::fs::read(root.path().join(path)).ok();
+        let rewritten = b"see [t](e/d/t.md)\n".to_vec();
+        assert_eq!(
+            (
+                moved,
+                before,
+                links_records(&workspace) > 0,
+                read("e/d/t.md"),
+                read("c.md"),
+                read("n.md"),
+                read("e/d/b.md"),
+                read("m.md"),
+            ),
+            (
+                Some((
+                    StatusCode::OK,
+                    json!(["c.md", "e/d/t.md", "n.md"]),
+                    json!([])
+                )),
+                0,
+                true,
+                Some(b"[x](../../x.md)\n".to_vec()),
+                Some(rewritten.clone()),
+                Some(rewritten),
+                Some(NOT_UTF8.to_vec()),
+                Some(NOT_UTF8.to_vec()),
+            ),
+            "((the status, rewritten, conflicts) of the move, the store's files holding the \
+             `$links` author before the move, the store holding one after it, e/d/t.md, c.md, \
+             n.md, e/d/b.md, m.md)"
+        );
+    }
+
+    /// The cutoff ends a move's link rewrite at the first visit it leaves
+    /// unanswered, the rest listed, and work already issued goes on to its
+    /// end. Each move in a fresh app moves `t.md` to `u/t.md`, cut three
+    /// seconds of the real clock after its request. In the first, `l.md` is
+    /// live (a page attached before the move), `d.md` has a stored history
+    /// and no session, and `e.md` has no history, each linking to `t.md`,
+    /// indexed; `d.md` sorts before `l.md`, so only live notes coming first
+    /// visit `l.md` before it. The load of `d.md`'s history, in its job, is
+    /// parked before it reads its deadline until the test lets it go: the
+    /// park is reached; while it holds, the move answers 200 with `l.md`
+    /// rewritten and `d.md`, `e.md` and `u/t.md` in `conflicts`; let go, once
+    /// the job has let `d.md`'s key go, no load of `d.md` began and no
+    /// session is at it, and `d.md` and `e.md` are byte-unchanged. In the
+    /// second, `c.md`, with no history, links to `t.md`, and the step in its
+    /// visit's job, after its comparison and before its write, waits for the
+    /// test past the cutoff: the step is reached; the move answers 200 with
+    /// nothing rewritten and `c.md` and `u/t.md` in `conflicts`; let go, the
+    /// job writes `c.md`'s new link.
+    #[tokio::test]
+    async fn links_cutoff_lists_the_rest_and_leaves_issued_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        const NOTE: &str = "see [t](t.md)\n";
+
+        /// A fresh app holding `t.md` and each of `notes` linking to it,
+        /// indexed, its moves cut three seconds after their request.
+        fn noted(notes: &[&str]) -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
+            let (cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("t.md", "t\n").unwrap();
+            for note in notes {
+                workspace.write_text(note, NOTE).unwrap();
+                workspace.index_file(note).unwrap();
+            }
+            workspace.create_dir("u").unwrap();
+            super::move_cutoff_length::set(workspace.root(), std::time::Duration::from_secs(3));
+            (cfg, root, state)
+        }
+
+        /// A step that says it was reached and waits until the test lets it
+        /// go: whether it was reached, the end that lets it go once dropped,
+        /// and the step.
+        fn parked() -> (
+            Arc<AtomicBool>,
+            mpsc::Sender<()>,
+            impl FnOnce() + Send + 'static,
+        ) {
+            let reached = Arc::new(AtomicBool::new(false));
+            let (release, park) = mpsc::channel::<()>();
+            let step = {
+                let reached = Arc::clone(&reached);
+                move || {
+                    reached.store(true, Ordering::SeqCst);
+                    let _ = park.recv();
+                }
+            };
+            (reached, release, step)
+        }
+
+        // A load parked in its job before it reads its deadline.
+        let loading = {
+            let (_cfg, root, state) = noted(&["d.md", "e.md", "l.md"]);
+            let workspace = state.try_workspace().unwrap();
+            store_history(&workspace, "d.md");
+            let (_page, _frames, _) = attach_page(&state, "l.md", "w-page").await;
+            let (reached, release, step) = parked();
+            crate::doc_sessions::job_holds::LOAD.set(workspace.root(), "d.md", step);
+            let moved = move_answer(move_t(&state)).await;
+            let reached = reached.load(Ordering::SeqCst);
+            drop(release);
+            let ended = within_ten_seconds(|| state.gate.test_users("d.md") == 0).await;
+            let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+            (
+                reached,
+                moved,
+                ended,
+                crate::doc_sessions::attach_loads::begun(workspace.root(), "d.md"),
+                state.doc_sessions.get("d.md").is_none(),
+                read("d.md"),
+                read("e.md"),
+            )
+        };
+
+        // An issued job held in its step past the cutoff.
+        let issued = {
+            let (_cfg, root, state) = noted(&["c.md"]);
+            let workspace = state.try_workspace().unwrap();
+            let (reached, release, step) = parked();
+            super::move_rewrite_step::set(workspace.root(), "c.md", Box::new(step));
+            let moved = move_answer(move_t(&state)).await;
+            let reached = reached.load(Ordering::SeqCst);
+            drop(release);
+            let landed = within_ten_seconds(|| {
+                std::fs::read_to_string(root.path().join("c.md")).ok()
+                    == Some("see [t](u/t.md)\n".to_owned())
+            })
+            .await;
+            (reached, moved, landed)
+        };
+
+        assert_eq!(
+            (loading, issued),
+            (
+                (
+                    true,
+                    moved_t(&["l.md"], &["d.md", "e.md", "u/t.md"]),
+                    true,
+                    0,
+                    true,
+                    Some(NOTE.to_owned()),
+                    Some(NOTE.to_owned()),
+                ),
+                (true, moved_t(&[], &["c.md", "u/t.md"]), true),
+            ),
+            "((d.md's load parked, (the status, the answer) of the move while it is parked, \
+             d.md's key let go once the load is let go, the loads of d.md begun, no session at \
+             d.md, d.md, e.md) with d.md's load parked; (c.md's step reached, (the status, the \
+             answer) of the move while it waits, c.md's new link written once it is let go) \
+             with c.md's job held in its step)"
+        );
+    }
+
+    /// Each note a move's link rewrite visits holds its history pin only
+    /// inside its visit, and a note loaded from a stored history for its
+    /// visit keeps its session's own pin after it. In a fresh app `t.md`
+    /// moves to `u/t.md`; `a.md` is live (a page attached before the move),
+    /// `b.md` has a stored history and no session, and `c.md` has no history,
+    /// each linking to `t.md`, indexed. The rewrite is held before each
+    /// note's admission and its step runs inside the writes of `a.md` and
+    /// `b.md`, each reading the notes' pin counts: `a.md`'s count at its step
+    /// is one more than at its hold; at `b.md`'s hold, `a.md`'s count is back
+    /// to what it was at its own hold and nothing holds `a.md`'s key,
+    /// `b.md`'s session is loaded, and `b.md`'s count at its step is one more
+    /// than at that hold; at `c.md`'s hold, `b.md`'s count is back to what it
+    /// was at its own hold and nothing holds `b.md`'s key. The move answers
+    /// 200 with all three rewritten.
+    #[tokio::test]
+    async fn links_candidates_hold_their_history_pin() {
+        type Counts = Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, usize>>>;
+        const NOTE: &str = "see [t](t.md)\n";
+        let (_cfg, _root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        for note in ["a.md", "b.md", "c.md"] {
+            workspace.write_text(note, NOTE).unwrap();
+            workspace.index_file(note).unwrap();
+        }
+        workspace.create_dir("u").unwrap();
+        store_history(&workspace, "b.md");
+        let (_page, _frames, _) = attach_page(&state, "a.md", "w-page").await;
+        // Each step reads its note's pin count inside the note's write.
+        let at_steps: Counts = Arc::default();
+        for note in ["a.md", "b.md"] {
+            let (state, at_steps) = (Arc::downgrade(&state), Arc::clone(&at_steps));
+            super::move_rewrite_step::set(
+                workspace.root(),
+                note,
+                Box::new(move || {
+                    if let Some(state) = state.upgrade() {
+                        let count = state.doc_sessions.read_pin_count(note);
+                        at_steps.lock().unwrap().insert(note, count);
+                    }
+                }),
+            );
+        }
+        let holds = ["a.md", "b.md", "c.md"]
+            .map(|note| super::move_rewrite_hold::hold(workspace.root(), note));
+        let moving = move_t(&state);
+        let pins = |path: &str| state.doc_sessions.read_pin_count(path);
+        let users = |path: &str| state.gate.test_users(path);
+        // At each hold: whether it was reached, then `a.md`'s count and
+        // users, `b.md`'s count and users, and whether a session is at
+        // `b.md`.
+        let mut at_holds = Vec::new();
+        for (mut at, release) in holds {
+            let held = held_before_moved(&mut at, &moving).await;
+            at_holds.push((
+                held,
+                pins("a.md"),
+                users("a.md"),
+                pins("b.md"),
+                users("b.md"),
+                state.doc_sessions.get("b.md").is_some(),
+            ));
+            let _ = release.send(());
+        }
+        let moved = move_answer(moving).await;
+        let at_steps = at_steps.lock().unwrap().clone();
+
+        let (at_a, at_b, at_c) = (at_holds[0], at_holds[1], at_holds[2]);
+        let (n_a, n_b) = (at_a.1, at_b.3);
+        let from = |count: usize, n: usize| count as i64 - n as i64;
+        let step = |note: &str, n: usize| at_steps.get(note).map(|&count| from(count, n));
+        assert_eq!(
+            (
+                (at_a.0, at_b.0, at_c.0),
+                step("a.md", n_a),
+                (from(at_b.1, n_a), at_b.2, at_b.5),
+                step("b.md", n_b),
+                (from(at_c.3, n_b), at_c.4),
+                moved,
+            ),
+            (
+                (true, true, true),
+                Some(1),
+                (0, 0, true),
+                Some(1),
+                (0, 0),
+                moved_t(&["a.md", "b.md", "c.md"], &[]),
+            ),
+            "((each hold reached), a.md's count at its step less n_a, (a.md's count at b.md's \
+             hold less n_a, a.md's users there, a session at b.md there), b.md's count at its \
+             step less n_b, (b.md's count at c.md's hold less n_b, b.md's users there), (the \
+             status, the answer) of the move), n_a {n_a} (a.md's count at its hold), n_b {n_b} \
+             (b.md's count at its hold)"
         );
     }
 

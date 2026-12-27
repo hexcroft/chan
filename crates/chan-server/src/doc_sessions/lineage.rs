@@ -1621,6 +1621,14 @@ pub(super) mod index {
             self.lock().rows.get(path).is_some_and(|row| row.pins > 0)
         }
 
+        /// How many pins hold `path`'s history ([`Self::try_pin`]): a
+        /// session's own and each admission's that took one, 0 for a path
+        /// with no row.
+        #[cfg(test)]
+        pub(crate) fn pin_count(&self, path: &str) -> usize {
+            self.lock().rows.get(path).map_or(0, |row| row.pins)
+        }
+
         pub(crate) fn touch(&self, path: &str, now: u64) {
             self.lock()
                 .edit(path, |row| row.last_attach = row.last_attach.max(now));
