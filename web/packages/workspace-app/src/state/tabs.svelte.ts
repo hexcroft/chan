@@ -9848,10 +9848,15 @@ export type LiveSessionKind = {
   boardStopped?: (tabId: string, lifetime: string) => boolean;
   /// The answer of a move this page asked for that captured tab `tabId`'s opted-in board as `handle` may have moved its file, with `evidence` the answer's word of it: the board looks its file up at the path it is at, with its id, on the session `handle` names or, with none, on its life's own socket.
   moveHinted?: (tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => void;
+  /// The entry of a move this page asked for that captured tab `tabId`'s board as `handle` is released with the tab where it was (`releaseEntries`): a word that the board's file went, held for that move by the session `handle` names or by the board's record (`heldByOwnMoveWith`), is asked again.
+  entryReleased?: (tabId: string, handle: BoardMoveHandle) => void;
 };
 
 /// What holds a drawing tab's board, as a move this page asked for captures it (`LiveSessionKind.moveHandle`): its live session, opaque here, or null with none; the client id the board dials with, null before its first dial; and whether the board's life opts in to move frames (an id minted, and the life no legacy board).
 export type BoardMoveHandle = { readonly session: object | null; readonly client: string | null; readonly opted: boolean };
+
+/// A board as a word that its file went names it (`heldByOwnMoveWith`, `checkFileAfterRefusedAttach`): the session that heard it, or null for the board's record, and the board's client id.
+export type BoardHolder = Pick<BoardMoveHandle, "session" | "client">;
 
 /// How a fenced classic write was taken (`LiveSessionKind.sourceWriteTaken`).
 export type SourceWriteOutcome = "written" | "unflushed";
@@ -9877,6 +9882,7 @@ const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; t
 const moveHandleQueries: ((tabId: string) => BoardMoveHandle | null)[] = [];
 const boardStopQueries: ((tabId: string, lifetime: string) => boolean)[] = [];
 const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => void)[] = [];
+const entryReleasedHooks: ((tabId: string, handle: BoardMoveHandle) => void)[] = [];
 
 /// What holds tab `tabId`'s board now (`LiveSessionKind.moveHandle`), null for a tab no kind keeps a board for.
 function boardHandleOf(tabId: string): BoardMoveHandle | null {
@@ -9955,6 +9961,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.moveHandle) moveHandleQueries.push(kind.moveHandle);
   if (kind.boardStopped) boardStopQueries.push(kind.boardStopped);
   if (kind.moveHinted) moveHintHooks.push(kind.moveHinted);
+  if (kind.entryReleased) entryReleasedHooks.push(kind.entryReleased);
 }
 
 /// Receives a file's modified time (a nanosecond token) and, when known, its
@@ -13733,6 +13740,7 @@ export function forgetFileChecksForTests(): void {
   watcherFileChecks.clear();
   removalsHeard.clear();
   pathHeldChecks.clear();
+  boardFileChecks.clear();
 }
 
 /// The watcher's word that the file of the tab of `tabId` at `path` was removed, heard afresh. A pump or a live session that holds the tab speaks for its path, and the word passes to it (`wordPassesToLiveWriter`), with the tab's check of that path under way, as a check asked again passes it (`askMissingFileCheckAgain`). A word of a path the tab has left names nothing of the tab's checks, and begins none. Otherwise the word begins the tab's latest check (`beginFileCheck`), of the tab as it stands now, and every step of that check carries it unchanged: the wait before it reads (`armMissingFileCheck`), its read or reload (`resolveMissingFileCheck`), and each wait to ask again (`askMissingFileCheckAgain`). It takes over from a check of the tab that waits to ask again: that wait ends, so a failed read of the new check waits the first wait.
@@ -14024,6 +14032,7 @@ function releaseEntries(): void {
     heldEntries.delete(e);
     const t = entryTab(e);
     if (t === null) continue;
+    if (e.board !== null) for (const released of entryReleasedHooks) released(t.id, e.board);
     const cut = takeCut(e);
     const putOff = takePutOff(e) || (pumpedLoad(t) && untrack(() => replicaReadingOf(t))?.checking === true);
     if (cut && !holdsOwnBuffer(t)) {
@@ -14103,6 +14112,17 @@ export function heldByOwnMove(tabId: string): boolean {
   return false;
 }
 
+/// Whether a move this page asked for that captured the tab of `tabId` still holds it as captured (`heldByOwnMove`), with its board held by `holder`: the same session object, or, for the board's record (a holder with no session), no session and the same client id. A word that the board's file went, heard through that holder while the move takes the path away, is the move's own, and the entry's release asks again (`LiveSessionKind.entryReleased`). A board opened or reopened after the send, one whose session changed since, and a word that names no holder have no such entry: what is said of the path is said of them.
+export function heldByOwnMoveWith(tabId: string, holder: BoardHolder | undefined): boolean {
+  if (holder === undefined) return false;
+  for (const e of heldEntries) {
+    if (e.tabId !== tabId || e.board === null) continue;
+    const held = holder.session !== null ? e.board.session === holder.session : e.board.session === null && e.board.client === holder.client;
+    if (held && entryTab(e) !== null) return true;
+  }
+  return false;
+}
+
 /// Whether load `loads` of `t`, which found no file, is one a move this page asked for captured at its send and still takes the path of away (`heldByOwnMove`). Such a load is recorded as cut short by the move, for the tab's entry to take up.
 function cutByOwnMove(t: FileTab, loads: number): boolean {
   if (tabLoadVersions.get(t.id) !== loads || !heldByOwnMove(t.id)) return false;
@@ -14152,13 +14172,31 @@ export function isAtOrUnder(path: string, root: string): boolean {
 /// so: the files route is asked whether the file is there, and a tab whose
 /// file is not is marked missing. Nothing is loaded: a file that is there
 /// was refused for another reason, which a load would only meet again at the
-/// attach it leads to. A refusal heard while a move of this page's takes the
-/// path away is the move's own (no file is left there, and the answer takes
-/// the tab to where it is), so nothing is asked then: the move's end asks
-/// about a tab it left at the path (`ownMoveDefers`).
-export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
-  if (ownMoveDefers(tabId, path)) return;
+/// attach it leads to. A refusal of the board `holder` names, heard while a
+/// move of this page's that captured the tab with that board still takes the
+/// path away (`heldByOwnMoveWith`), is the move's own (no file is left there,
+/// and the answer takes the tab to where it is), so nothing is asked then:
+/// the entry's release asks about a tab it left at the path
+/// (`ownMoveDefers`). Any other refusal, one that names no holder included,
+/// is checked at once, a move out or not, and its check's answer is judged
+/// by the same holder (`boardFileChecks`).
+export function checkFileAfterRefusedAttach(tabId: string, path: string, holder?: BoardHolder): void {
+  if (heldByOwnMoveWith(tabId, holder) && ownMoveDefers(tabId, path)) return;
+  const before = fileCheckGenerations.get(tabId);
   checkFileIsThere(tabId, path);
+  const generation = fileCheckGenerations.get(tabId);
+  if (generation !== undefined && generation !== before) boardFileChecks.set(tabId, { generation, holder });
+}
+
+/// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation and the holder the refusal named. Only the tab's check of that generation is a board's.
+const boardFileChecks = new Map<string, { generation: number; holder: BoardHolder | undefined }>();
+
+/// Whether a read `check` sent that found no file says the tab's file is gone. A board's refused attach's check (`boardFileChecks`) leaves its 404 to the tab's entry in a move this page asked for only while that entry still holds the board as the refusal's holder did (`heldByOwnMoveWith`), whose release asks again, and otherwise says the file is gone, a move out or not. Any other check is judged by its path (`noFileReadSaysGone`).
+function fileReadSaysGone(check: FileCheck): boolean {
+  const board = boardFileChecks.get(check.tabId);
+  if (board === undefined || board.generation !== check.generation) return noFileReadSaysGone(check);
+  boardFileChecks.delete(check.tabId);
+  return askedTab(check) !== null && !(heldByOwnMoveWith(check.tabId, board.holder) && ownMoveDefers(check.tabId, check.path));
 }
 
 /// Ask the files route whether the file of the tab at `path` is there, and
@@ -14276,7 +14314,7 @@ function answerFileCheck(check: FileCheck, loads: number | undefined, read: "the
     return;
   }
   fileCheckAnswered(check.tabId);
-  if (!noFileReadSaysGone(check)) return;
+  if (!fileReadSaysGone(check)) return;
   const found = findFileTabById(check.tabId);
   if (found && !found.tab.fileMissing) markTabFileMissing(check.tabId);
 }

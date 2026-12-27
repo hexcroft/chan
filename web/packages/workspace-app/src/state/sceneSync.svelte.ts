@@ -47,10 +47,9 @@ import {
   checkFileAfterRefusedAttach,
   draftHoldsClosedFileTab,
   followTabToPath,
-  isAtOrUnder,
+  heldByOwnMoveWith,
   isClassicSaveRunning,
   isMissingFileError,
-  leavesByOwnMove,
   markTabFileMissing,
   missingSpellOf,
   allPaneTabs,
@@ -65,6 +64,7 @@ import {
   UNRESOLVED_LIVE_PUSH_REASON,
   withholdLiveSave,
   withholdUnresolvedLiveSave,
+  type BoardHolder,
   type BoardMoveHandle,
   type DocSyncStatus,
   type FileTab,
@@ -1202,13 +1202,14 @@ export class SceneSession {
   /// the last such request for the path is dealt with (`resolutionSettled`).
   private heldForResolution = false;
   /// The server said this session's file went while a move this page asked
-  /// for was taking the path away (`leavesByOwnMove`): the word of that
-  /// move's own rename, which chan-server says before it answers the move,
-  /// or its refusal as `removed` of a push it read after the move's write.
-  /// The file is where the move put it and the answer takes the tab there, so
-  /// nothing is marked and nothing the tab names is dropped (`fileWent`).
-  /// Nothing more is sent here either, where a push would be refused, and a
-  /// move that ends with the tab still at this path has the server asked
+  /// for, which captured the tab with this session holding its board, was
+  /// taking the path away (`heldByOwnMoveWith`): the word of that move's own
+  /// rename, which chan-server says before it answers the move, or its
+  /// refusal as `removed` of a push it read after the move's write. The file
+  /// is where the move put it and the answer takes the tab there, so nothing
+  /// is marked and nothing the tab names is dropped (`fileWent`). Nothing more
+  /// is sent here either, where a push would be refused, and the release of
+  /// that move's entry with the tab still at this path has the server asked
   /// again (`ownMoveEnded`).
   private removedHeld = false;
   /// Elements and files released without a canvas survive until a new
@@ -2412,21 +2413,25 @@ export class SceneSession {
   /// the person's way to write it again. A push whose socket was lost before
   /// this one is answered by nothing heard here, and stays in doubt.
   ///
-  /// While a move this page asked for is taking the path away, that word is
-  /// the move's own: chan-server says it on the path the file left once the
-  /// rename is done, before it answers the move, and refuses as `removed` a
-  /// push it reads after the move's write. The file is where the move put it
-  /// and the answer takes the tab there, so the tab is not marked missing and
-  /// keeps the file time and version it names. The word is held instead
-  /// (`removedHeld`): the session sends nothing more, and what it had on the
-  /// wire or queued goes back to the board, which offers it to the session at
-  /// the tab's next path, or to this one where the move ends with the tab
-  /// still here (`ownMoveEnded`). Until then that stroke is the tab's unsaved
-  /// scene by the tab's own text.
+  /// While a move this page asked for, which captured the tab with this
+  /// session holding its board, is taking the path away
+  /// (`heldByOwnMoveWith`), that word is the move's own: chan-server says it
+  /// on the path the file left once the rename is done, before it answers the
+  /// move, and refuses as `removed` a push it reads after the move's write.
+  /// The file is where the move put it and the answer takes the tab there, so
+  /// the tab is not marked missing and keeps the file time and version it
+  /// names. The word is held instead (`removedHeld`): the session sends
+  /// nothing more, and what it had on the wire or queued goes back to the
+  /// board, which offers it to the session at the tab's next path, or to this
+  /// one where the move's entry is released with the tab still here
+  /// (`ownMoveEnded`). Until then that stroke is the tab's unsaved scene by
+  /// the tab's own text. Any other session at a path such a move takes away,
+  /// one taken after the send or whose tab no entry holds included, reads the
+  /// word as any session does: no entry ends a hold of it.
   private fileWent(): void {
     this.endNoFileWait();
     if (this.pushInFlight) this.clearPushInFlight("settled");
-    if (leavesByOwnMove(this.path)) {
+    if (heldByOwnMoveWith(this.tabId, this.holder())) {
       this.removedHeld = true;
       this.releaseUnaccepted();
       this.queued = null;
@@ -2438,16 +2443,22 @@ export class SceneSession {
     markTabFileMissing(this.tabId);
   }
 
-  /// A move of this page's that was taking this session's path away has
-  /// ended and left the tab here: refused, failed, or answered where the page
-  /// could not hear it. A word that the file went, held meanwhile
-  /// (`removedHeld`), was of a moment that has passed, so the session asks
-  /// again, by a dial, which every scene socket answers with a snapshot: a
-  /// session whose file did go says so once more, and the tab is then missing
-  /// its file with its scene; one a failed rename left as it was answers as
-  /// before the move, and the board offers it the strokes it refused. A
-  /// session that has stopped for good dials nothing, and the files route is
-  /// asked about its tab.
+  /// The board as a word that its file went names it: this session, with the
+  /// life's client id (`heldByOwnMoveWith`, `checkFileAfterRefusedAttach`).
+  private holder(): BoardHolder {
+    return { session: this, client: this.record.client };
+  }
+
+  /// The entry of a move of this page's that captured the tab with this
+  /// session holding its board was released with the tab here: the move was
+  /// refused, failed, or answered where the page could not hear it. A word
+  /// that the file went, held meanwhile (`removedHeld`), was of a moment that
+  /// has passed, so the session asks again, by a dial, which every scene
+  /// socket answers with a snapshot: a session whose file did go says so once
+  /// more, and the tab is then missing its file with its scene; one a failed
+  /// rename left as it was answers as before the move, and the board offers
+  /// it the strokes it refused. A session that has stopped for good dials
+  /// nothing, and the files route is asked about its tab.
   ownMoveEnded(): void {
     if (!this.removedHeld) return;
     this.removedHeld = false;
@@ -2976,7 +2987,7 @@ export class SceneSession {
             this.degrade();
           }
           // An attach refused for good can be one that found no file.
-          if (f.reason === "attach-failed") checkFileAfterRefusedAttach(this.tabId, this.path);
+          if (f.reason === "attach-failed") checkFileAfterRefusedAttach(this.tabId, this.path, this.holder());
         }
         // The server closes the socket after an error frame; transient
         // reasons recover through the reconnect + snapshot path.
@@ -3673,6 +3684,12 @@ class RecordFollow {
   /// the close: an answer of an attempt that is no longer the current one is
   /// of no attempt the record makes.
   private attempts = 0;
+  /// The old path said its file went, by a `removed` or a refused attach,
+  /// while a move this page asked for still held the tab with the board as
+  /// the record holds it (`heldByOwnMoveWith`): the word is that move's own,
+  /// and the record keeps its follow with no socket open until the move's
+  /// entry is released and asks again (`askAgain`).
+  private absenceHeld = false;
 
   constructor(private readonly record: BoardRecord, refused: boolean) {
     // A refusal the session heard is read first. Otherwise the first dial
@@ -3709,6 +3726,13 @@ class RecordFollow {
       this.leave();
       return;
     }
+    // A word held for a move of the page's waits for its entry's release,
+    // which asks again; a tab the move took elsewhere has left the follow.
+    if (this.absenceHeld && heldByOwnMoveWith(record.tabId, this.holder())) {
+      this.redial();
+      return;
+    }
+    this.absenceHeld = false;
     if (clientDetached()) return;
     this.attempts += 1;
     this.sawFrame = false;
@@ -3814,7 +3838,7 @@ class RecordFollow {
         stopRecord(record);
         return;
       case "absent":
-        this.absent();
+        this.absentAtOldPath();
         return;
       case "redial":
         this.redial();
@@ -3823,6 +3847,41 @@ class RecordFollow {
       case "commit":
         return;
     }
+  }
+
+  /// The board as the record holds it: no session, the life's client id
+  /// (`heldByOwnMoveWith`).
+  private holder(): BoardHolder {
+    return { session: null, client: this.record.client };
+  }
+
+  /// Whether a word that the file went from the old path is held for a move
+  /// of this page's that still holds the tab with the board as the record
+  /// holds it (`heldByOwnMoveWith`), whose own rename leaves no file there:
+  /// the socket goes, and nothing is dialed until the move's entry is
+  /// released (`askAgain`).
+  private holdsAbsence(): boolean {
+    if (!heldByOwnMoveWith(this.record.tabId, this.holder())) return false;
+    this.absenceHeld = true;
+    this.redial();
+    return true;
+  }
+
+  /// The old path said its file went: the tab is missing it (`absent`),
+  /// unless the word is held for a move of this page's (`holdsAbsence`).
+  private absentAtOldPath(): void {
+    if (!this.holdsAbsence()) this.absent();
+  }
+
+  /// The entry of the move that held this record's word that the file went
+  /// was released with the tab where it was (`entryReleased`): the record
+  /// asks again, by a dial now, which a tab the move took elsewhere ends.
+  askAgain(): void {
+    if (!this.absenceHeld) return;
+    this.absenceHeld = false;
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+    this.dial();
   }
 
   /// A first snapshot on the record's socket. Only one that echoes the
@@ -3873,6 +3932,9 @@ class RecordFollow {
   private checkRefusal(target: string): void {
     const record = this.record;
     const follow = record.follow!;
+    // A refusal at the old path under a move of the page's that holds the
+    // board as the record holds it is left unread, as a session's is.
+    if (follow.phase === "old-path" && this.holdsAbsence()) return;
     const tab = tabOfRecord(record)!;
     const address = tab.path;
     const renames = renamesFollowed(tab.id);
@@ -3892,7 +3954,7 @@ class RecordFollow {
         renamesFollowed(now.id) === renames && tabLoadOf(now.id) === loads;
       if (!gone || !current) this.redial();
       else if (follow.phase === "probe") stopRecord(record);
-      else this.absent();
+      else this.absentAtOldPath();
     });
   }
 
@@ -4109,9 +4171,6 @@ registerLiveSessionKind({
   resolving(path: string, out: boolean) {
     resolutionOutAt(path, out);
   },
-  ownMoveEnded(source: string) {
-    for (const session of [...registry.values()]) if (isAtOrUnder(session.path, source)) session.ownMoveEnded();
-  },
   savePaused(tabId: string) {
     return registry.get(tabId)?.isOutagePaused() ?? false;
   },
@@ -4229,6 +4288,20 @@ registerLiveSessionKind({
     record.follow = { from: tab.path, renames: renamesFollowed(tabId), phase: "old-path", target: tab.path, hops: [], evidence };
     releasedAwaitingAnswer.get(tabId)?.endAnswerWait();
     followOnRecord(record);
+  },
+  // A move's entry that captured a board as `handle` was released with the
+  // tab where it was: a word that the file went, held for that move by the
+  // session the handle names, or by the record where it names none, is asked
+  // again.
+  entryReleased(tabId: string, handle: BoardMoveHandle) {
+    const session = registry.get(tabId);
+    if (handle.session !== null) {
+      if (session === handle.session) session.ownMoveEnded();
+      return;
+    }
+    const tab = liveFileTabById(tabId);
+    const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
+    if (record !== undefined && record.client === handle.client) record.own?.askAgain();
   },
   // The file's text the person chose replaced the buffer the claims of that
   // very life were picked on, so none of them is offered again. A newer life

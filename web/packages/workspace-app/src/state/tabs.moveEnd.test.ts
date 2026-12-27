@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The end of a move this page asked for asks again about every tab whose file a word said was gone while the move took the tab's path away, and that the move did not capture as it was sent: a classic tab's check of its file, a board's refused attach, and a live session kind's word held for the move (`ownMoveEnded`). A tab the move captured is asked again by its own entry, once. A pumped tab the move did not capture is checked as the word comes, the move still out. Through the real tab, store and sync modules, with every request answered by hand.
+// The end of a move this page asked for asks again about every tab whose file a word said was gone while the move took the tab's path away, and that the move did not capture as it was sent: a classic tab's check of its file, and a live session kind's word held for the move (`ownMoveEnded`). A tab the move captured is asked again by its own entry, once. A pumped tab, and a board's refused attach, that the move did not capture are checked as the word comes, the move still out. Through the real tab, store and sync modules, with every request answered by hand.
 
 import { vi } from "vitest";
 
@@ -185,7 +185,7 @@ describe("the end of a move this page asked for", () => {
     });
   });
 
-  test("asks again about a board opened at the path after the send, whose refused attach was put off while the move took the path away, and the board reads missing", async () => {
+  test("checks at once a board opened at the path after the send whose attach was refused, and the board reads missing", async () => {
     const move = await sendMove("notes", "archive");
     place("board", BOARD, "{}");
     checkFileAfterRefusedAttach("board", BOARD);
@@ -194,7 +194,7 @@ describe("the end of a move this page asked for", () => {
     await move.end();
 
     expect({ during, checked, missing: missing("board") }).toEqual({
-      during: { checked: [], missing: false },
+      during: { checked: [BOARD], missing: true },
       checked: [BOARD],
       missing: true,
     });

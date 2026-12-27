@@ -31,6 +31,7 @@ import {
   acquireSceneSession,
   releaseSceneSession,
   resetSceneSyncForTests,
+  sceneBoardBack,
   sceneBoardLeft,
   sceneSessionFor,
   SCENE_FALLBACK_SETTLE_MS,
@@ -40,7 +41,9 @@ import {
 import { fileOps } from "./store.svelte";
 import {
   clearRecentlyClosedTabsForTest,
+  closeTab,
   forgetFileChecksForTests,
+  holdsUncheckedFileText,
   layout,
   reloadTabFromDisk,
   renamesFollowed,
@@ -63,6 +66,8 @@ const TYPED = JSON.stringify({ type: "excalidraw", version: 2, source: "test", e
 type Held = { from: string; to: string; answer(response: MoveResponse): void; fail(reason: unknown): void };
 
 let moves: Held[];
+/// The moves sent and not yet ended, each ended after its test, a failed one included, so no path stays leaving into the next test.
+let unended: { end(): Promise<void> }[];
 /// Every read of a whole file the page asks for, by path.
 let reads: string[];
 /// The paths a read finds no file at.
@@ -76,6 +81,7 @@ beforeEach(() => {
   localStorage.setItem("chan.scenesync", "1");
   workspace.info = { root: "/w", label: "w" } as never;
   moves = [];
+  unended = [];
   reads = [];
   gone = new Set();
   setNotifyHandler(() => {});
@@ -96,6 +102,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  for (const move of unended.splice(0)) await move.end();
   resetSceneSyncForTests();
   removeSceneSockets();
   forgetFileChecksForTests();
@@ -204,14 +211,16 @@ async function cmdS(tab: FileTab): Promise<void> {
 const item = (to: string, id: string | null) => ({ from: { root: "workspace", path: A }, to: { root: "workspace", path: to }, intent_id: id });
 
 /// How the move's request is answered.
-type Answer = "older" | "durable" | "null" | "malformed" | "lost";
+type Answer = "older" | "durable" | "null" | "malformed" | "noop" | "lost" | "refused";
 
-/// The server's answer of each kind, for the move of A to B; "lost" fails the request on its way.
-function answerOf(how: Exclude<Answer, "lost">): MoveResponse {
+/// The server's answer of each kind, for the move of A to B; "lost" fails the request on its way and "refused" answers it 409.
+function answerOf(how: Exclude<Answer, "lost" | "refused">): MoveResponse {
   const older: MoveResponse = { renamed: [[A, B]], rewritten: [], conflicts: [] };
   switch (how) {
     case "older":
       return older;
+    case "noop":
+      return { renamed: [], rewritten: [], conflicts: [], items: [] } as MoveResponse;
     case "durable":
       return { ...older, items: [item(B, intent(1))] } as MoveResponse;
     case "null":
@@ -227,9 +236,13 @@ async function sendMove(): Promise<{ answer(how: Answer): Promise<void> }> {
   await settle();
   const request = moves.at(-1);
   expect(request && [request.from, request.to], "fixture: the move is sent").toEqual([A, B]);
+  const pending = { end: async () => { request!.fail(new ApiError(409, "refused")); await done; } };
+  unended.push(pending);
   return {
     answer: async (how) => {
+      unended.splice(unended.indexOf(pending), 1);
       if (how === "lost") request!.fail(new TypeError("Failed to fetch"));
+      else if (how === "refused") request!.fail(new ApiError(409, "refused"));
       else request!.answer(answerOf(how));
       await done;
       await settle();
@@ -425,5 +438,326 @@ describe("a board in Source whose move gets no answer", () => {
 
     expect({ missing: readTab(tab.id)?.fileMissing != null, content: readTab(tab.id)?.content, writes: write.mock.calls.length, dialed: sceneSockets.length - dials })
       .toEqual({ missing: true, content: TYPED, writes: 0, dialed: 0 });
+  });
+});
+
+/// Whether the tab of `id`, as the layout holds it, is missing its file.
+const missing = (id: string) => readTab(id)?.fileMissing != null;
+
+/// The board back on its canvas from Source, its host taking a session for it, with a canvas bound: the session and its socket, not yet opened.
+function backOnCanvas(tab: FileTab): { session: SceneSession; sock: FakeSceneSocket } {
+  readTab(tab.id)!.mode = "canvas";
+  sceneBoardBack(readTab(tab.id)!);
+  const session = acquireSceneSession(readTab(tab.id)!)!;
+  bindFakeCanvas(session);
+  return { session, sock: lastSceneSocket() };
+}
+
+/// The tab closed and a board opened again under its id, a new life of the tab.
+async function reopen(tab: FileTab): Promise<FileTab> {
+  await closeTab(PANE, tab.id, { force: true });
+  const again = boardTab({ id: tab.id, path: tab.path });
+  const pane = layout.nodes[PANE] as LeafNode | undefined;
+  if (pane === undefined) resetLayout([again], { id: PANE });
+  else pane.tabs.push(again);
+  expect(readTab(tab.id)?.tabLifetimeId, "fixture: the reopen is another life").not.toBe(tab.tabLifetimeId);
+  return readTab(tab.id)!;
+}
+
+/// A board taken live whose first dial the server refuses for good: no file to attach.
+function refusedAttach(tab: FileTab): FakeSceneSocket {
+  const session = acquireSceneSession(readTab(tab.id)!)!;
+  bindFakeCanvas(session);
+  const sock = lastSceneSocket();
+  sock.open();
+  sock.hello();
+  sock.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+  sock.closeFromServer(1008);
+  return sock;
+}
+
+describe("a board whose session changed while this page's move is out", () => {
+  test.each([
+    ["the new session hears that its file went: the tab is missing its file with its text kept", "removed"],
+    ["the new session's attach is refused: the old path is read at once, and the tab is missing its file with its text kept", "refused"],
+  ] as const)("a board the move captured, back from Source while the move is out so that a new session holds it: %s", async (_case, how) => {
+    gone.add(A);
+    const tab = installBoard();
+    liveBoard(tab);
+    const text = readTab(tab.id)?.content;
+    const move = await sendMove();
+    toSource(tab);
+    const { sock } = backOnCanvas(tab);
+    sock.open();
+    sock.hello();
+    if (how === "removed") {
+      sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
+      sock.frame({ type: "removed" });
+    } else {
+      sock.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+      sock.closeFromServer(1008);
+    }
+    await settle();
+    const during = { reads: [...reads], missing: missing(tab.id), content: readTab(tab.id)?.content };
+    await move.answer("lost");
+
+    expect(during).toEqual({ reads: how === "refused" ? [A] : [], missing: true, content: text });
+  });
+});
+
+describe("a board reopened at the old path while this page's move is out", () => {
+  test("its attach refused with no word that its file went: its read of the old path answers 404 before the move ends, and the tab is missing its file with its text kept", async () => {
+    gone.add(A);
+    const first = installBoard();
+    liveBoard(first);
+    const move = await sendMove();
+    const again = await reopen(first);
+    const text = again.content;
+    refusedAttach(again);
+    await settle();
+    const during = { reads: [...reads], missing: missing(again.id), content: readTab(again.id)?.content };
+    await move.answer("lost");
+
+    expect(during).toEqual({ reads: [A], missing: true, content: text });
+  });
+});
+
+/// Every read of a whole file parked until answered by hand: found, 404, or a failure that says nothing.
+function parkReads(): { path: string; answer(how: "found" | "gone" | "failed"): void }[] {
+  const parked: { path: string; answer(how: "found" | "gone" | "failed"): void }[] = [];
+  vi.mocked(api.read).mockImplementation((path: string) => new Promise<FileResponse>((resolve, reject) => {
+    parked.push({
+      path,
+      answer: (how) => {
+        if (how === "found") resolve({ path, content: TYPED, mtime: 1, mtime_ns: "1000000000" } as FileResponse);
+        else reject(how === "gone" ? new ApiError(404, `not found: ${path}`) : new ApiError(500, "disk on fire"));
+      },
+    });
+  }));
+  return parked;
+}
+
+/// What the tab of `id` shows of its file's check: whether it holds text a check has not answered for, and whether it is missing its file.
+const checkOf = (id: string) => ({ unchecked: holdsUncheckedFileText(readTab(id)!), missing: missing(id) });
+
+/// The first wait before a check whose read said nothing asks again.
+const FIRST_RETRY_MS = 1_000;
+
+describe("a board's refused attach checked under a tab id another life took", () => {
+  test("the first life's read still out when the tab is reopened under its id and the new board's attach is refused too: the first read's 404 neither ends the new board's check nor marks the tab, and nothing is asked again for it; the new board's own 404 marks the tab missing (control)", async () => {
+    const parked = parkReads();
+    const first = installBoard();
+    refusedAttach(first);
+    const again = await reopen(first);
+    refusedAttach(again);
+    await settle();
+    expect(parked.map((r) => r.path), "fixture: both reads are out").toEqual([A, A]);
+    const before = checkOf(again.id);
+    parked[0]!.answer("gone");
+    await settle();
+    const afterFirst = checkOf(again.id);
+    vi.advanceTimersByTime(FIRST_RETRY_MS * 4);
+    await settle();
+    const asked = parked.length;
+    parked[1]!.answer("gone");
+    await settle();
+
+    expect({ before, afterFirst, asked, afterOwn: checkOf(again.id) }).toEqual({
+      before: { unchecked: true, missing: false },
+      afterFirst: { unchecked: true, missing: false },
+      asked: 2,
+      afterOwn: { unchecked: false, missing: true },
+    });
+  });
+
+  test("the first life's read failing with no 404 before the reopen, its wait to ask again armed: past that wait it reads nothing, and the new board's read failing too asks again after the first wait (control)", async () => {
+    const parked = parkReads();
+    const first = installBoard();
+    refusedAttach(first);
+    await settle();
+    parked[0]!.answer("failed");
+    await settle();
+    const again = await reopen(first);
+    refusedAttach(again);
+    await settle();
+    const before = { ...checkOf(again.id), reads: parked.length };
+    vi.advanceTimersByTime(FIRST_RETRY_MS);
+    await settle();
+    const pastFirstWait = { ...checkOf(again.id), reads: parked.length };
+    parked[1]!.answer("failed");
+    await settle();
+    vi.advanceTimersByTime(FIRST_RETRY_MS);
+    await settle();
+
+    expect({ before, pastFirstWait, ownRetry: { ...checkOf(again.id), reads: parked.length } }).toEqual({
+      before: { unchecked: true, missing: false, reads: 2 },
+      pastFirstWait: { unchecked: true, missing: false, reads: 2 },
+      ownRetry: { unchecked: true, missing: false, reads: 3 },
+    });
+  });
+});
+
+describe("a board in Source whose record follows a move while this page's move is out", () => {
+  test.each([
+    ["a word that its file went", "removed"],
+    ["a refused attach", "refused"],
+  ] as const)("its push's socket, kept as it left for Source, hears the move on its way, and the record's lookup of the old path meets %s: the tab is not missing and nothing is dialed or read until the move's end, which asks again by a lookup with the board's id, and the same answer then leaves the tab missing its file", async (_case, how) => {
+    // A refusal is read at the files route, which finds no file; a word that the file went is the record's alone, the move's end finding a file there.
+    if (how === "refused") gone.add(A);
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke", 2)];
+    canvas.flushPendingLocal();
+    toSource(tab);
+    expect(sock.closedByClient, "fixture: the socket stays for the push's answer").toBe(false);
+    const move = await sendMove();
+    sock.frame({ type: "moved", from: A, to: B, client, intent_id: intent(1), done: false });
+    const lookup = nextDial();
+    expect(dialOf(lookup)).toEqual(followDial(A, client));
+    lookup.open();
+    lookup.hello();
+    const goneThere = (at: FakeSceneSocket) => {
+      if (how === "removed") at.frame({ type: "removed" });
+      else at.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    };
+    goneThere(lookup);
+    await settle();
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+    await settle();
+    const during = { missing: missing(tab.id), dialed: sceneSockets.length - dials, reads: [...reads] };
+    await move.answer("lost");
+    const again = lastSceneSocket();
+    const asked = { dialed: sceneSockets.length - dials, dial: dialOf(again) };
+    again.open();
+    again.hello();
+    goneThere(again);
+    await settle();
+
+    expect({ during, asked, missing: missing(tab.id) })
+      .toEqual({ during: { missing: false, dialed: 0, reads: [] }, asked: { dialed: 1, dial: followDial(A, client) }, missing: true });
+  });
+});
+
+describe("a degraded board whose session held its file's removal for this page's move", () => {
+  test.each([
+    ["answered with an empty list of items, nothing moved", "noop"],
+    ["refused", "refused"],
+  ] as const)("the move %s: the old path is not read, and at the move's end the session dials the old path again", async (_case, how) => {
+    const tab = installBoard();
+    const { session, sock } = liveBoard(tab);
+    session.degrade();
+    const move = await sendMove();
+    sock.frame({ type: "removed" });
+    expect(missing(tab.id), "fixture: the word is held for the move").toBe(false);
+    const dials = sceneSockets.length;
+    await move.answer(how);
+
+    expect({ reads, dialed: sceneSockets.slice(dials).map((s) => dialOf(s).path), missing: missing(tab.id) })
+      .toEqual({ reads: [], dialed: [A], missing: false });
+  });
+});
+
+/// The board picks a background on its canvas, which its session pushes.
+function pickRed(canvas: FakeCanvas): void {
+  canvas.pendingAppState = { viewBackgroundColor: "#ff0000" };
+  canvas.flushPendingLocal();
+}
+
+/// Whether a push sent on `sock` carries the red background.
+const pushesRed = (sock: FakeSceneSocket) => sock.frames("push").some((f) => (f.appState as Record<string, unknown> | undefined)?.viewBackgroundColor === "#ff0000");
+
+describe("a legacy board around this page's move", () => {
+  test("its session hears its file went while the move is out, and the move is answered with an item that moved with no intent recorded: the tab is not missing meanwhile, takes the destination, and the session its host takes there dials it opting in to nothing and pushes the background the board picked (control)", async () => {
+    const tab = installBoard();
+    const session = legacyBoard(tab);
+    const canvas = bindFakeCanvas(session);
+    const move = await sendMove();
+    pickRed(canvas);
+    lastSceneSocket().frame({ type: "removed" });
+    const during = missing(tab.id);
+    await move.answer("null");
+    const place = placeOf(tab);
+    hostAcquires(tab);
+    const there = lastSceneSocket();
+    there.open();
+    there.hello();
+    there.frame(sceneSnapshot([sceneElement("there")], { path: B }));
+
+    expect({ during, place, dial: dialOf(there), red: pushesRed(there) })
+      .toEqual({ during: false, place: { path: B, renames: 1 }, dial: plainDial(B), red: true });
+  });
+
+  test("its session hears its file went with no move of this page's: the tab is missing its file with its text kept (control)", async () => {
+    const tab = installBoard();
+    legacyBoard(tab);
+    const text = readTab(tab.id)?.content;
+    lastSceneSocket().frame({ type: "removed" });
+    await settle();
+
+    expect({ missing: missing(tab.id), content: readTab(tab.id)?.content }).toEqual({ missing: true, content: text });
+  });
+
+  test("the server closes its socket while the move is out, and the move is refused: no word that its file went, and the source is dialed again (control)", async () => {
+    const tab = installBoard();
+    legacyBoard(tab);
+    const move = await sendMove();
+    lastSceneSocket().closeFromServer(1006);
+    const redial = nextDial();
+    redial.open();
+    redial.hello();
+    redial.frame(sceneSnapshot([sceneElement("there")], { path: A }));
+    await move.answer("refused");
+
+    expect({ dial: dialOf(redial), missing: missing(tab.id), reads, ...placeOf(tab) })
+      .toEqual({ dial: plainDial(A), missing: false, reads: [], path: A, renames: 0 });
+  });
+
+  test("its session hears its file went while the move is out, and the move gets no answer: at the move's end the session asks again by a dial of the source (control)", async () => {
+    const tab = installBoard();
+    legacyBoard(tab);
+    const move = await sendMove();
+    lastSceneSocket().frame({ type: "removed" });
+    const during = missing(tab.id);
+    const dials = sceneSockets.length;
+    await move.answer("lost");
+
+    expect({ during, dialed: sceneSockets.slice(dials).map(dialOf), reads, ...placeOf(tab) })
+      .toEqual({ during: false, dialed: [plainDial(A)], reads: [], path: A, renames: 0 });
+  });
+});
+
+describe("a board whose push is refused as its file moves", () => {
+  test.each([
+    ["a legacy board (control)", "legacy"],
+    ["an opted-in board, each dial again with its id and resume=1", "opted"],
+  ] as const)("%s: while this page's move is out, its stroke's push refused as moving closes the socket and goes back to the board, the next dial meets the busy path and dials again, and the source's snapshot has the stroke pushed again", async (_case, kind) => {
+    const tab = installBoard();
+    let canvas: FakeCanvas;
+    let client: string | null = null;
+    if (kind === "legacy") canvas = bindFakeCanvas(legacyBoard(tab));
+    else ({ canvas, client } = liveBoard(tab));
+    const first = lastSceneSocket();
+    const move = await sendMove();
+    canvas.pending = [sceneElement("stroke", 2)];
+    canvas.flushPendingLocal();
+    expect(first.frames("push").length, "fixture: the stroke's push is on the wire").toBe(1);
+    first.frame({ type: "error", reason: "moving", message: "moving" });
+    const refused = { closed: first.closedByClient, pending: canvas.pending.map((el) => el.id) };
+    const busy = nextDial();
+    busy.open();
+    busy.hello();
+    busy.frame({ type: "error", reason: "path-busy", message: "path-busy" });
+    busy.closeFromServer(1008);
+    const source = nextDial();
+    source.open();
+    source.hello();
+    source.frame(kind === "legacy" ? sceneSnapshot([sceneElement("there")], { path: A }) : echoedSnapshot(source, [sceneElement("there")]));
+    const pushedAgain = source.frames("push").some((f) => (f.elements as { id: string }[]).some((el) => el.id === "stroke"));
+    await move.answer("refused");
+    const dial = kind === "legacy" ? plainDial(A) : followDial(A, client);
+
+    expect({ refused, dials: [dialOf(busy), dialOf(source)], pushedAgain })
+      .toEqual({ refused: { closed: true, pending: ["stroke"] }, dials: [dial, dial], pushedAgain: true });
   });
 });
