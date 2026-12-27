@@ -2037,6 +2037,12 @@ export class SceneSession {
     }
   }
 
+  /// End a pending lingered release now, as its linger's end would. A
+  /// session with no release pending, its canvas still bound, stays.
+  endLinger(): void {
+    if (this.releaseTimer !== null) this.destroy();
+  }
+
   // ---- outbound plumbing ---------------------------------------------------
 
   private isReadOnlyAttach(): boolean {
@@ -2752,8 +2758,9 @@ export class SceneSession {
   /// path, a refusal of the id (`BOARD_STOP_REASONS`), or a word of a move
   /// that proves nothing (`judgeBoardAnswer`). The board stops for its tab's life, a session
   /// the life takes later included, until the person reopens the tab, whose
-  /// new life dials with an id of its own, or a load installs the file's
-  /// text in it (`bufferEnded`), after which the life mints a new id.
+  /// new life dials with an id of its own, or a load or a Reload's answer
+  /// installs the file's text in it (`bufferEnded`), after which the life
+  /// mints a new id.
   private stopOnRecord(): void {
     this.record.stopped = true;
     // The stop is terminal: no later answer moves the board.
@@ -4205,7 +4212,7 @@ class RecordFollow {
         renamesFollowed(now.id) === renames && tabLoadOf(now.id) === loads;
       // A Reload begun before the read went out counts as the same load, and may have installed the file's text since.
       const reloaded = now !== null && tabInstalledLoadOf(now.id) !== installed;
-      // A Reload taken through the resolve route runs no load at all: its answer replaced the buffer with the text the person chose.
+      // A resolution's install through the resolve route, a Reload's or an Overwrite's, runs no load at all: its answer replaced the buffer.
       const resolved = now !== null && tabBufferReplacementsOf(now.id) !== replaced;
       if (!gone || !current || reloaded || resolved) this.redial();
       else if (follow.phase === "probe") stopRecord(record);
@@ -4498,16 +4505,24 @@ registerLiveSessionKind({
     const record = boardRecords.get(lifetime);
     return record !== undefined && record.tabId === tabId && boardRefusesClassicWrite(record, saveHere);
   },
-  // A load keeps the tab's life and its record; a close ends both. A load
-  // installs the file's text the person chose, which, beside a reopen, is
-  // how a stopped board edits live again: the life's next dial mints an id
-  // of its own. It also ends the hold of a file the follow found gone.
+  // A load keeps the tab's life and its record; a close ends both. A load,
+  // or a Reload's answer from the resolve route, installs the file's text
+  // the person chose, which, beside a reopen, is how a stopped board edits
+  // live again: the life's next dial mints an id of its own. It also ends
+  // the hold of a file the follow found gone.
   bufferEnded(tabId: string) {
+    const life = liveFileTabById(tabId)?.tabLifetimeId;
+    const record = life === undefined ? undefined : boardRecords.get(life);
+    // A session of the stopped life let go with the linger ends first, so a
+    // remount at once takes a fresh session, as one past the linger does,
+    // and what its end hands on of a push of its own goes with the buffer.
+    if (record?.stopped === true) {
+      const session = registry.get(tabId);
+      if (session?.isOfRecord(record) === true) session.endLinger();
+    }
     forgetReleasedPush(tabId);
     endAbsentHold(tabId);
-    const life = liveFileTabById(tabId)?.tabLifetimeId;
     dropEndedBoardRecords(tabId, life);
-    const record = life === undefined ? undefined : boardRecords.get(life);
     if (record?.stopped === true) {
       record.stopped = false;
       record.client = null;
