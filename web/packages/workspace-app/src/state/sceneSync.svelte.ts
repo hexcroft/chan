@@ -2779,7 +2779,7 @@ export class SceneSession {
   /// End the current socket's attempt and dial the follow's phase in backoff.
   private endAttempt(): void {
     this.closeSocket();
-    this.onSocketClosed();
+    this.onSocketClosed(true);
   }
 
   /// A follow's first snapshot on a socket, its echo and the no-file rule
@@ -2893,7 +2893,10 @@ export class SceneSession {
     this.droppedAt = 0;
   }
 
-  private onSocketClosed(): void {
+  /// The current socket closed, or was let go. `local` says the session let
+  /// it go itself to dial again (`endAttempt`), which says nothing of
+  /// whether the server speaks scene sync.
+  private onSocketClosed(local = false): void {
     if (this.answerWait !== null) {
       this.ws = null;
       this.endAnswerWait();
@@ -2908,7 +2911,7 @@ export class SceneSession {
     if (this.closedByUs || this.retryStopped) return;
     // Capability probe: the first scene-ws connect that closes before
     // any frame means an old server; latch module-wide and go quiet.
-    if (serverSupportsSceneSync === null && !this.sawFrameOnSocket) {
+    if (!local && serverSupportsSceneSync === null && !this.sawFrameOnSocket) {
       serverSupportsSceneSync = false;
     }
     if (serverSupportsSceneSync === false) {

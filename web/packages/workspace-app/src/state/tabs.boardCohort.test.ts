@@ -1193,4 +1193,40 @@ describe("an opted-in board whose move is answered before its first snapshot", (
       line: readTab(tab.id)?.saveError != null,
     }).toEqual({ handed: false, unsaved: true, line: true });
   });
+
+  /// A board taken live whose first socket is open with no frame yet: the id it dialed with and the canvas bound.
+  function openedBoard(tab: FileTab): { client: string | null; canvas: FakeCanvas } {
+    const session = acquireSceneSession(readTab(tab.id)!)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    return { client: dialOf(sock).client, canvas };
+  }
+
+  test("its move answered with a durable item after its socket opened and before its hello: its session looks the old path up with the same id and resume=1, and takes the board live once the lookup's snapshot echoes it there", async () => {
+    const tab = installBoard();
+    const { client, canvas } = openedBoard(tab);
+    const move = await sendMove();
+    await move.answer("durable");
+    const lookup = nextDial();
+    lookup.open();
+    lookup.hello();
+    lookup.frame(echoedSnapshot(lookup, [sceneElement("there")]));
+
+    expect({ lookup: dialOf(lookup), handed: canvas.snapshots.at(-1)?.elements.map((el) => el.id), state: readTab(tab.id)?.doc?.state })
+      .toEqual({ lookup: followDial(A, client), handed: ["there"], state: "attached" });
+  });
+
+  test("its move answered with a durable item after its socket opened and before its hello: a second drawing opened later takes a live session and dials", async () => {
+    const tab = installBoard();
+    openedBoard(tab);
+    const move = await sendMove();
+    await move.answer("durable");
+    await vi.advanceTimersByTimeAsync(1_000);
+    const other = installBoard("boards/other.excalidraw");
+    const dials = sceneSockets.length;
+    const live = acquireSceneSession(readTab(other.id)!);
+
+    expect({ live: live !== null, dialed: sceneSockets.slice(dials).map((s) => dialOf(s).path) }).toEqual({ live: true, dialed: ["boards/other.excalidraw"] });
+  });
 });
