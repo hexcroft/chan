@@ -1323,6 +1323,28 @@ describe("an opted-in board whose move is answered before its first snapshot", (
       .toEqual({ atLookup: { unsaved: false, line: false }, writes: [{ path: A, text: TYPED }], dialed: [plainDial(A)] });
   });
 
+  test("in Source before its first snapshot, its move answered by a server that names no items, and text typed in Source before its record's lookup snapshot that echoes nothing: that snapshot stops the board, so its stop line shows, a Cmd+S writes nothing, and back on its canvas the board dials nothing (control)", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { client } = greetedBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("older");
+    const lookup = recordLookup(client);
+    typeInSource(tab);
+    lookup.frame(sceneSnapshot([sceneElement("there")], { path: A }));
+    await settle();
+    const atLookup = { unsaved: readTab(tab.id)?.unresolvedLiveSave === true, line: readTab(tab.id)?.saveError != null };
+    await cmdS(tab);
+    readTab(tab.id)!.mode = "canvas";
+    sceneBoardBack(readTab(tab.id)!);
+    const dials = sceneSockets.length;
+    hostAcquires(tab);
+
+    expect({ atLookup, writes: write.mock.calls.length, dialed: sceneSockets.slice(dials).map(dialOf) })
+      .toEqual({ atLookup: { unsaved: true, line: true }, writes: 0, dialed: [] });
+  });
+
   test("in Source before its first snapshot, its move answered with a durable item: its record looks the old path up with the same id and resume=1, and a lookup snapshot that echoes nothing stops the board (control)", async () => {
     const write = spyWrites();
     const tab = installBoard();
