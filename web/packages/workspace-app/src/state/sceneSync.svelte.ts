@@ -3689,6 +3689,25 @@ export class SceneSession {
 
   private onFrameAfterRelease(f: ServerFrame): void {
     const wait = this.answerWait!;
+    // A socket that opted in is still the board's word on its tab while the
+    // wait speaks for it, and the hold lifted at the wait's end lets the
+    // text typed in Source go to the path the socket dialed. So the board's
+    // terminal answers are read here first, as a live session reads them: a
+    // refusal of the id, or a first snapshot that does not echo the id and
+    // the path dialed, stops the board for the life before the wait ends, and
+    // no write goes to a path nothing bound. A wait that no longer speaks
+    // for its tab reads neither: the session that took the tab reads its own
+    // sockets.
+    if (this.optIn !== null && this.speaksForTab()) {
+      const refused = f.type === "error" && f.reason !== undefined && BOARD_STOP_REASONS.has(f.reason);
+      const unechoed = f.type === "snapshot" && this.snapshotSocket !== this.ws && this.noFileSnapshot === null &&
+        (f.client !== this.optIn.client || f.path !== this.optIn.path);
+      if (refused || unechoed) {
+        this.endAnswerWait();
+        stopRecord(this.record);
+        return;
+      }
+    }
     switch (f.type) {
       case "retry-push": {
         if (wait.answered) return;
