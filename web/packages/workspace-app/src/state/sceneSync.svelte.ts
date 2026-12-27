@@ -2966,7 +2966,10 @@ export class SceneSession {
         serverSupportsSceneSync = true;
         this.clearAttachTimer();
         this.onChannelUp();
-        if (frame.type === "hello") {
+        // A socket a release kept for its push's answer arms no bound on its
+        // snapshot: the session is gone, and a degrade at that bound would
+        // give its tab a session's state again.
+        if (frame.type === "hello" && !this.closedByUs) {
           this.attachTimer = setTimeout(() => {
             console.warn("[chan] scene session: no snapshot after the hello, degrading", this.path);
             this.degrade();
