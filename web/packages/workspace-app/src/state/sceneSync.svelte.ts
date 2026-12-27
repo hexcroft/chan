@@ -426,6 +426,10 @@ const registry = new Map<string, SceneSession>();
 /// effect does not make that effect depend on it.
 let registryRevision = $state(0);
 let registryMoves = 0;
+/// Counts the sessions made: each takes the count as its serial, which names
+/// it to its tab life's record without the record holding it
+/// (`BoardRecord.loadSession`).
+let sessionsMade = 0;
 
 /// The paths a resolution's request to the resolve route (a Reload's or an
 /// Overwrite's) is out for, each with the number of such requests. The server
@@ -511,10 +515,12 @@ type BoardRecord = {
   /// the life is live (`followOnRecord`), null with none.
   own: RecordFollow | null;
   /// The first session the life took under a load of its tab: that load's
-  /// counter (`tabLoadOf`) and the session, null before the life took any.
-  /// A session taken later under the same load, as after a switch to Source
-  /// and back, is not the one that load led to (`moveHandle`).
-  loadSession: { readonly loads: number | undefined; readonly session: SceneSession } | null;
+  /// counter (`tabLoadOf`) and the session's serial, null before the life
+  /// took any. A session taken later under the same load, as after a switch
+  /// to Source and back, is not the one that load led to (`moveHandle`). The
+  /// serial names the session without keeping it, or its scene, past its
+  /// teardown.
+  loadSession: { readonly loads: number | undefined; readonly serial: number } | null;
   /// The record's follow proved the file gone from the path the tab is at
   /// (`RecordFollow.absent`), null otherwise: the tab is missing it, and
   /// every automatic write of the tab's text is held, since it would put the
@@ -1021,6 +1027,9 @@ function holdsNoFile(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
 
 export class SceneSession {
   readonly tabId: string;
+  /// This session among every session made (`sessionsMade`): how its tab
+  /// life's record names it.
+  readonly serial = ++sessionsMade;
   /// The path the session holds its tab's board at. A follow that proves the
   /// board's file at a destination moves it there, with the tab, in one turn
   /// (`settleFollow`), so the host's acquire for the tab's new path finds
@@ -1265,7 +1274,7 @@ export class SceneSession {
     this.boundTab = tab;
     this.record = boardRecordOf(tab);
     const loads = tabLoadOf(tab.id);
-    if (this.record.loadSession === null || this.record.loadSession.loads !== loads) this.record.loadSession = { loads, session: this };
+    if (this.record.loadSession === null || this.record.loadSession.loads !== loads) this.record.loadSession = { loads, serial: this.serial };
     this.appStateClaim = this.record.appStateClaim;
     this.record.appStateClaim = null;
     this.unboundClaims = this.record.unboundClaims;
@@ -4009,8 +4018,10 @@ class RecordFollow {
   }
 
   /// The tab left the follow behind, by a rename the page followed or its
-  /// close: the follow ends with nothing published.
-  private leave(): void {
+  /// close: the follow ends with nothing published. A move's answer that
+  /// finds the follow so left ends it here before the board looks its file
+  /// up again (`moveHinted`).
+  leave(): void {
     this.close();
     this.record.follow = null;
     followEnded(this.record);
@@ -4274,8 +4285,8 @@ registerLiveSessionKind({
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
     if (record === undefined) return null;
     const session = registry.get(tabId) ?? null;
-    const first = record.loadSession !== null && record.loadSession.loads === tabLoadOf(tabId) ? record.loadSession.session : null;
-    return { session, client: record.client, opted: record.client !== null && !record.legacy, ofLoad: session === first };
+    const first = record.loadSession !== null && record.loadSession.loads === tabLoadOf(tabId) ? record.loadSession.serial : null;
+    return { session, client: record.client, opted: record.client !== null && !record.legacy, ofLoad: (session?.serial ?? null) === first };
   },
   boardStopped(tabId: string, lifetime: string) {
     const record = boardRecords.get(lifetime);
@@ -4286,8 +4297,12 @@ registerLiveSessionKind({
   // id, on the session the handle names where that session still carries
   // the life's follows, else on the record's own socket, which a release's
   // wait for a push's answer lets go of first, so one socket carries the id.
-  // A follow already running keeps its phase, and a stopped life, a legacy
-  // one or another id starts nothing. True where the lookup runs.
+  // A follow already running of the file the tab is at keeps its phase. One
+  // the tab has left, by a rename the page followed since, asks about the
+  // file at another address: it ends as the record ends such a follow, and
+  // the lookup starts afresh at the tab's path, so a hint never stands on a
+  // follow that will end with nothing asked. A stopped life, a legacy one or
+  // another id starts nothing. True where the lookup runs.
   moveHinted(tabId: string, handle: BoardMoveHandle, evidence: MoveEvidence) {
     const tab = liveFileTabById(tabId);
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
@@ -4298,7 +4313,8 @@ registerLiveSessionKind({
       return true;
     }
     if (session !== undefined && session !== handle.session) return false;
-    if (record.follow !== null) {
+    if (record.follow !== null && !followIsCurrent(record)) record.own?.leave();
+    if (record.follow !== null && followIsCurrent(record)) {
       if (evidence === "provisional" && record.follow.evidence === "none") record.follow.evidence = evidence;
       return true;
     }
@@ -4312,7 +4328,9 @@ registerLiveSessionKind({
   // session the handle names, or by the record for that session or for none
   // (a session that stopped retrying hands its follow to the record), is
   // asked again. True where the board goes on asking about its file: the
-  // session dialed again, or the life's follow still runs.
+  // session dialed again, or the life's follow of the file the tab is at
+  // still runs (`followIsCurrent`). A follow the tab has left asks nothing
+  // about the file at the tab's path and ends at its next step.
   entryReleased(tabId: string, handle: BoardMoveHandle) {
     const session = registry.get(tabId) ?? null;
     if (session !== handle.session) return false;
@@ -4321,7 +4339,7 @@ registerLiveSessionKind({
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
     if (record === undefined || record.client !== handle.client) return dialed;
     record.own?.askAgain();
-    return dialed || record.follow !== null;
+    return dialed || followIsCurrent(record);
   },
   // The file's text the person chose replaced the buffer the claims of that
   // very life were picked on, so none of them is offered again. A newer life

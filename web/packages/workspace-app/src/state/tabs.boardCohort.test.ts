@@ -1022,3 +1022,62 @@ describe("a board whose session's lookup of a move on its way is refused while t
     expect(during).toEqual({ reads: [A], missing: true, content: text });
   });
 });
+
+describe("a board in Source whose record still follows a move from a path its tab has left", () => {
+  const C = "again/b.excalidraw";
+
+  /// The file browser moves B, where the tab is now, to C, the request answered with a durable item, and the move's end waited on.
+  async function moveOnDurably(): Promise<void> {
+    const done = fileOps.moveTo(B, C);
+    await settle();
+    const request = moves.at(-1);
+    expect(request && [request.from, request.to], "fixture: the move is sent").toEqual([B, C]);
+    const moved = { from: { root: "workspace", path: B }, to: { root: "workspace", path: C }, intent_id: intent(2) };
+    request!.answer({ renamed: [[B, C]], rewritten: [], conflicts: [], items: [moved] } as MoveResponse);
+    await done;
+    await settle();
+  }
+
+  /// Move time on, up to the longest reconnect backoff, until a socket is dialed past the first `dials`, and hand it back; undefined where none is.
+  function dialPast(dials: number): FakeSceneSocket | undefined {
+    for (let waited = 0; sceneSockets.length === dials && waited < WS_RECONNECT_BACKOFF_MAX_MS; waited += 50) vi.advanceTimersByTime(50);
+    return sceneSockets[dials];
+  }
+
+  test("its move's answer lost, so that the record looks the old path up, and the move sent again answered with an item that moved with no intent recorded while that lookup waits: a move of the destination answered with a durable item has the record let the old path's lookup go and look the destination up with the board's id, nothing is read at the move's end and the tab is not missing, and that lookup answered at Done, then the next destination's snapshot, moves the tab there", async () => {
+    const tab = installBoard();
+    const { client } = liveBoard(tab);
+    toSource(tab);
+    const lost = await sendMove();
+    await lost.answer("lost");
+    const stale = nextDial();
+    expect(dialOf(stale), "fixture: the record looks the old path up").toEqual(followDial(A, client));
+    stale.open();
+    stale.hello();
+    const again = await sendMove();
+    await again.answer("null");
+    expect(placeOf(tab), "fixture: the tab took the destination while the record's lookup of the old path waits").toEqual({ path: B, renames: 1 });
+    const dials = sceneSockets.length;
+    await moveOnDurably();
+    const end = { reads: [...reads], missing: missing(tab.id), oldLookupClosed: stale.closedByClient };
+    const lookup = dialPast(dials);
+    expect(lookup && dialOf(lookup), "the record looks up the path the tab is at").toEqual(followDial(B, client));
+    lookup!.open();
+    lookup!.hello();
+    lookup!.frame({ type: "moved", from: B, to: C, client, intent_id: intent(2), done: true });
+    const probe = nextDial();
+    probe.open();
+    probe.hello();
+    probe.frame(echoedSnapshot(probe, [sceneElement("there")]));
+    await settle();
+
+    expect({ end, probe: dialOf(probe), ...placeOf(tab), reads, missing: missing(tab.id) }).toEqual({
+      end: { reads: [], missing: false, oldLookupClosed: true },
+      probe: followDial(C, client),
+      path: C,
+      renames: 2,
+      reads: [],
+      missing: false,
+    });
+  });
+});
