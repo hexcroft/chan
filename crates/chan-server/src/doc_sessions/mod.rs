@@ -381,7 +381,8 @@ pub(crate) fn seed_cold_checkpoint(
 }
 
 /// An admission of a path with its history pin, kept by the work it admits:
-/// a cold read's, a disk-path publication's, or a hosted write's.
+/// a cold read's, a disk-path publication's, a hosted write's, or a move's
+/// link rewrite's visit of one note.
 pub(crate) struct PathHold {
     _pin: lineage::index::Pin,
     lease: Lease,
@@ -395,10 +396,11 @@ impl PathHold {
     }
 }
 
-/// `lease`, where `generation`, a hosted call's, names the one it was
-/// admitted in, else let go as busy ([`Lease::in_generation`]); any lease
-/// where no generation is named. The one generation check of every hosted
-/// admission.
+/// `lease`, where `generation`, a hosted call's or a move's link rewrite's,
+/// names the one it was admitted in, else let go as busy
+/// ([`Lease::in_generation`]); any lease where no generation is named. The
+/// one generation check of every hosted admission and of every admission of
+/// a move's link rewrite.
 pub(crate) fn in_generation(lease: Lease, generation: Option<u64>) -> Result<Lease, Busy> {
     match generation {
         Some(generation) => lease.in_generation(generation),
@@ -13520,22 +13522,23 @@ impl DocRegistry {
     /// final admission checks the sidecars under the path guard regardless.
     ///
     /// A hosted call passes its issue deadline as `cutoff` and the
-    /// `generation` it took its workspace in: the wait for the history
-    /// index's inventory, each admission and each look at the path's history
-    /// end by the cutoff, each admission is let go where it is of another
-    /// generation ([`in_generation`]), and a detached load reads the cutoff
-    /// before it loads anything ([`Self::load_guarded`]), each answering
-    /// [`AttachError::Busy`]. A cut wait for the inventory or for a look at
-    /// the path's history leaves nothing done: the inventory goes on in its
-    /// own task for the next caller ([`Self::ensure_inventory`]), and a
-    /// look's job only reads. A detached load whose job read the cutoff
+    /// `generation` it took its workspace in, and a move's link rewrite its
+    /// cutoff and the generation the move was admitted in: the wait for the
+    /// history index's inventory, each admission and each look at the path's
+    /// history end by the cutoff, each admission is let go where it is of
+    /// another generation ([`in_generation`]), and a detached load reads the
+    /// cutoff before it loads anything ([`Self::load_guarded`]), each
+    /// answering [`AttachError::Busy`]. A cut wait for the inventory or for a
+    /// look at the path's history leaves nothing done: the inventory goes on
+    /// in its own task for the next caller ([`Self::ensure_inventory`]), and
+    /// a look's job only reads. A detached load whose job read the cutoff
     /// before it passed is not undone by a cut wait: the job runs
     /// [`attach_load`] to its end, with what that settles in the store (the
-    /// drafts it keeps, the files it sets aside), and the session it built
-    /// is dropped, never put in the registry. Whether the path's recovery is
+    /// drafts it keeps, the files it sets aside), and the session it built is
+    /// dropped, never put in the registry. Whether the path's recovery is
     /// marked is read from memory ([`recovery::marked`]), with nothing to
-    /// wait for. A route passes neither, and waits as long as each of those
-    /// takes.
+    /// wait for. Every other caller passes neither, and waits as long as each
+    /// of those takes.
     pub(crate) async fn http_writer(
         &self,
         workspace: &Arc<Workspace>,
@@ -13582,12 +13585,18 @@ impl DocRegistry {
         }
     }
 
-    /// The admission of a hosted call's whole-text write to `path`, once its
-    /// session is pinned ([`Self::http_writer`]): `Op::Write` with the path's
-    /// history pin, tried until `cutoff`, and let go as [`Busy`] where it is
-    /// of another `generation` than the call's ([`in_generation`]). The
-    /// write's look, merge, step and forced flush run under shares of this
-    /// one lease ([`PathHold::lease`]), and nothing is admitted again.
+    /// The admission of a whole-text write to `path`: `Op::Write` with the
+    /// path's history pin, tried until `cutoff`, and let go as [`Busy`] where
+    /// it is of another `generation` than its caller's ([`in_generation`]).
+    /// A hosted call takes it once its session is pinned
+    /// ([`Self::http_writer`]), and its write's look, merge, step and forced
+    /// flush run under shares of this one lease ([`PathHold::lease`]). A
+    /// move's link rewrite takes it for one note, by the move's cutoff and in
+    /// its generation, and the note's visit keeps it, in its task or in its
+    /// job on the blocking pool, through the lookup of the note's session
+    /// ([`Self::held_writer`]) and its write on the disk or through that
+    /// session, so no other admission of the note's key comes between its
+    /// look at the note and its write. Nothing is admitted again under it.
     pub(crate) async fn admit_write(
         &self,
         path: &str,
