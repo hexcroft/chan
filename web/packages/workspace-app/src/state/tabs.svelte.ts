@@ -9766,9 +9766,9 @@ function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
   else if (unflushed?.lifetime === t.tabLifetimeId && unflushed.line !== null && t.saveError === unflushed.line) t.saveError = null;
 }
 
-/// A live flush or clean fresh-snapshot reconciliation confirms the uncertain push and saved buffer.
+/// A live flush or clean fresh-snapshot reconciliation confirms the uncertain push and saved buffer of the tab of `t`'s life (`layoutTabOfLife`). A session of a closed life confirms nothing of a tab reopened under its id: that tab's own write is confirmed by its own session or its own save.
 export function clearUnresolvedLiveSave(t: FileTab): void {
-  const live = liveFileTabById(t.id) ?? t;
+  const live = layoutTabOfLife(t);
   live.unresolvedLivePush = false;
   endUnsavedMark(live, "written");
 }

@@ -2633,7 +2633,9 @@ export class SceneSession {
     this.tab.savedMtimeNs = null;
     this.tab.savedMtime = null;
     this.tab.authorityVersion = null;
-    markTabFileMissing(this.tabId);
+    // The word is of this session's life. A tab reopened under its id while
+    // this session lingers is another life, which hears of its file itself.
+    if (this.liveTab !== null) markTabFileMissing(this.tabId);
   }
 
   /// The board as a word that its file went names it: this session, with the
@@ -3196,8 +3198,10 @@ export class SceneSession {
             this.stopRetrying();
             this.degrade();
           }
-          // An attach refused for good can be one that found no file.
-          if (f.reason === "attach-failed") checkFileAfterRefusedAttach(this.tabId, this.path, this.holder());
+          // An attach refused for good can be one that found no file. Only
+          // the tab of this session's life is checked: a tab reopened under
+          // its id is another life, which asks about its file itself.
+          if (f.reason === "attach-failed" && this.liveTab !== null) checkFileAfterRefusedAttach(this.tabId, this.path, this.holder());
         }
         // The server closes the socket after an error frame; transient
         // reasons recover through the reconnect + snapshot path.
@@ -3559,10 +3563,13 @@ export class SceneSession {
     // a save naming the flush's time, and the save is asked instead. A board
     // that follows a move keeps no socket: the follow's socket is a lookup or
     // a probe, which the record dials again itself, and one socket carries
-    // the board's id at a time.
+    // the board's id at a time. A session of a closed life keeps none: a tab
+    // reopened under its id, which lets it go as it leaves for Source, is
+    // another life, and the push says nothing of that tab's save, close or
+    // base.
     const flushOfOwnPush = this.serverDirty && this.boardAdopted && !this.handedUnwritten;
     const awaitAnswer = untilAnswered && this.record.follow === null && (this.pushInFlight || flushOfOwnPush) &&
-      this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+      this.liveTab !== null && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
     this.settleMarkAtEnd();
     this.closedByUs = true;
     this.disposeWake?.();
