@@ -312,7 +312,7 @@ describe("a board's claims when a chosen Reload installs inside its session's re
       .toEqual({ strokePushes: 1, handed: [], pending: [] });
   });
 
-  test("red picked, Source with text typed, its Cmd+S refused as the conflict and Reload's read held; the tab closed and reopened under its id, its board taking the grid while down and its canvas let go with the linger; the held read then answers inside it: back on the canvas past the linger the reopened tab offers the grid alone, with no red (control)", async () => {
+  test("red picked, Source with text typed, its Cmd+S refused as the conflict and Reload's read held; the tab closed and reopened under its id, its board taking the grid while down and its canvas let go with the linger; the held read then answers inside it: the closed tab's Reload installs nothing, and the reopened tab's lingering session keeps its grid, which back on the canvas past the linger is offered alone, with no red (control)", async () => {
     filesRoute(conflict(false));
     const reads = fileReads({ holdsFirst: true });
     const tab = installBoard();
