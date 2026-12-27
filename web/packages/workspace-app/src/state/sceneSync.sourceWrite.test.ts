@@ -190,14 +190,18 @@ async function cmdS(tab: FileTab): Promise<void> {
   await saving;
 }
 
-/// The board back on its canvas from Source, a session taken and a board bound to it, and that session's first snapshot echoed with the authority's appState `held`, holding changes it has not written where `dirty`: the board, and the socket.
-function backOnCanvas(tab: FileTab, held: WireAppState, dirty = false): { canvas: FakeCanvas; sock: FakeSceneSocket } {
+/// The board back on its canvas from Source, a session taken and a board bound to it, its socket dialed and not yet open: the board, and the socket.
+function boardBack(tab: FileTab): { canvas: FakeCanvas; sock: FakeSceneSocket } {
   readTab(tab.id)!.mode = "canvas";
   sceneBoardBack(readTab(tab.id)!);
   const session = acquireSceneSession(readTab(tab.id)!);
   expect(session, "fixture: the board takes a session").not.toBeNull();
-  const canvas = bindFakeCanvas(session!);
-  const sock = lastSceneSocket();
+  return { canvas: bindFakeCanvas(session!), sock: lastSceneSocket() };
+}
+
+/// The board back on its canvas from Source (`boardBack`), and that session's first snapshot echoed with the authority's appState `held`, holding changes it has not written where `dirty`: the board, and the socket.
+function backOnCanvas(tab: FileTab, held: WireAppState, dirty = false): { canvas: FakeCanvas; sock: FakeSceneSocket } {
+  const { canvas, sock } = boardBack(tab);
   sock.open();
   sock.hello();
   sock.frame(echoedSnapshot(sock, [], { appState: held, dirty }));
@@ -507,6 +511,36 @@ describe("a board's background pick acked after the board left for Source", () =
     ackedAndFlushed(sock);
     await vi.advanceTimersByTimeAsync(300);
     const { sock: back } = backOnCanvas(tab, GREEN);
+
+    expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...GREEN, ...BLUE }], redPushes: 1 });
+  });
+
+  /// The new session's socket opened and greeted, and its first snapshot echoed with the authority's appState `held`.
+  function snapshotOn(sock: FakeSceneSocket, held: WireAppState): void {
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: held }));
+  }
+
+  test("a pick whose push is out as the board leaves for Source, the board back on its canvas before that push's ack and flush come on the socket kept for Source, then the new session's first snapshot names a peer's newer background: the board is handed the peer's and the pick is not pushed again", async () => {
+    const tab = installBoard();
+    const sock = pickedWhileOut(tab, RED);
+    toSource(tab);
+    const { canvas, sock: back } = boardBack(tab);
+    ackedAndFlushed(sock);
+    snapshotOn(back, GREEN);
+
+    expect({ pushed: pushedOn(back), ...endOf(canvas) }).toEqual({ pushed: [], redPushes: 1, handed: GREEN });
+  });
+
+  test("a pick whose push is out as the board leaves for Source, the board back on its canvas and the same key picked again there before that push's ack and flush come on the socket kept for Source: the new session's first snapshot has it offer the later pick over the peer's newer background (control)", async () => {
+    const tab = installBoard();
+    const sock = pickedWhileOut(tab, RED);
+    toSource(tab);
+    const { canvas, sock: back } = boardBack(tab);
+    pick(canvas, BLUE);
+    ackedAndFlushed(sock);
+    snapshotOn(back, GREEN);
 
     expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...GREEN, ...BLUE }], redPushes: 1 });
   });

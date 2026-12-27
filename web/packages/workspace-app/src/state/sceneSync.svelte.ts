@@ -627,25 +627,34 @@ function retireClaims(record: BoardRecord, bound: number): void {
   record.unboundClaims = left.unbound;
 }
 
-/// A push of this window's, kept on its socket for its answer past the release
-/// of the session that sent it, was acked (`awaitAnswerAfterRelease`): each
-/// appState key it carried is the authority's, as at a live ack. The record
-/// holds the claim the release left, and retires each such key still at the
-/// revision it had as the push went out (`revs`), with its revision. A key
-/// picked again since has a later revision and stays, and so does every key
-/// the push did not carry. A session the life took since holds its claims
-/// itself, and its first snapshot judges the push.
-function retireAckedAppState(record: BoardRecord, revs: ReadonlyMap<string, number>): void {
-  const claim = record.appStateClaim;
-  if (claim === null) return;
+/// What is left of `claim`, an appState claim of `record`'s life, once a
+/// push's ack retires each key it carried that is still at the revision it
+/// had as the push went out (`revs`), with its revision. A key picked again
+/// since has a later revision and stays, and so does every key the push did
+/// not carry. A claim left whole is handed back as it was, the same object.
+function appStateLeftPastAck(record: BoardRecord, claim: WireAppState | null, revs: ReadonlyMap<string, number>): WireAppState | null {
+  if (claim === null) return null;
   const acked = Object.keys(claim).filter((key) => {
     const rev = revs.get(key);
     return rev !== undefined && record.claimRevs.appState.get(key) === rev;
   });
-  if (acked.length === 0) return;
+  if (acked.length === 0) return claim;
   dropClaimRevs(record, "appState", acked);
   const left = Object.entries(claim).filter(([key]) => !acked.includes(key));
-  record.appStateClaim = left.length > 0 ? Object.fromEntries(left) : null;
+  return left.length > 0 ? Object.fromEntries(left) : null;
+}
+
+/// A push of this window's, kept on its socket for its answer past the release
+/// of the session that sent it, was acked (`awaitAnswerAfterRelease`): each
+/// appState key it carried is the authority's, as at a live ack. The record
+/// holds the claim the release left, and retires each such key still at its
+/// revision (`appStateLeftPastAck`). Only the record's claim: a session the
+/// life took since holds the claim itself, and the ack retires the same keys
+/// there (`SceneSession.retireAckedClaim`), so a board back on its canvas
+/// before the ack neither lays an acked key over a peer's newer value at its
+/// first snapshot nor pushes it again.
+function retireAckedAppState(record: BoardRecord, revs: ReadonlyMap<string, number>): void {
+  record.appStateClaim = appStateLeftPastAck(record, record.appStateClaim, revs);
 }
 
 /// A board's follow of a move of its file. It starts from the server's word
@@ -1233,7 +1242,8 @@ export class SceneSession {
   /// written or replaced since (`forgetReleasedPush`), and whether a session
   /// took the tab since (`tabTaken`). For a push on the wire, the keys of the
   /// claim it carries with the revision each had as it went out, which its
-  /// ack retires on the record (`retireAckedAppState`). Null otherwise.
+  /// ack retires on the record, or on the session of the life that took the
+  /// claim since (`retireAckedAppState`). Null otherwise.
   private answerWait: {
     timer: ReturnType<typeof setTimeout>;
     version: number | null | undefined;
@@ -1298,7 +1308,11 @@ export class SceneSession {
   /// other key. It rides the next push the session takes and ends at the
   /// push-ok of the push that carried it, unless a key joined it since, or
   /// when the session stops retrying with no follow of its board's on
-  /// (`stopRetrying`). While it stands the tab reads unsaved.
+  /// (`stopRetrying`). A key an earlier session's push carried, not picked
+  /// again since, ends at that push's ack on the socket kept past its
+  /// release (`retireAckedClaim`), and a key a write of the tab's text
+  /// covers ends at the write's answer (`retireCoveredClaims`). While it
+  /// stands the tab reads unsaved.
   /// Each offer makes a new object, so a push tells the claim it carried
   /// from a later one by identity. A session starts with the claim its tab
   /// life's record holds, which an earlier session of the life put there
@@ -2369,6 +2383,16 @@ export class SceneSession {
     const left = claimsLeftPast(this.record, bound, this.appStateClaim, this.unboundClaims);
     this.retireAppStateClaimTo(left.appState);
     this.unboundClaims = left.unbound;
+  }
+
+  /// A push an earlier session of this life kept on its socket past its
+  /// release was acked after this session took the claim the release left
+  /// (`retireAckedAppState`): each key it carried that is still at the
+  /// revision it had as that push went out (`revs`) is the authority's, and
+  /// retires from this session's claim, with its revision. A key picked
+  /// again since stays, to be offered.
+  retireAckedClaim(revs: ReadonlyMap<string, number>): void {
+    this.retireAppStateClaimTo(appStateLeftPastAck(this.record, this.appStateClaim, revs));
   }
 
   /// Make `left`, what a retirement leaves of this window's appState claim,
@@ -3565,7 +3589,8 @@ export class SceneSession {
   ///
   /// The claim went to the record at the release, the keys that push carries
   /// included (`claimRevs`, the revision of each as the push went out): its
-  /// ack retires those still at that revision there.
+  /// ack retires those still at that revision there, or on the session of
+  /// the life that took the claim from the record since.
   private awaitAnswerAfterRelease(claimRevs: ReadonlyMap<string, number> | null): void {
     const tab = this.tab;
     const acked = !this.pushInFlight;
@@ -3618,6 +3643,8 @@ export class SceneSession {
         wait.answered = true;
         // The authority holds the appState the push sent, as at a live ack.
         if (wait.claimRevs !== null) retireAckedAppState(this.record, wait.claimRevs);
+        const taker = registry.get(this.tabId);
+        if (wait.claimRevs !== null && taker?.isOfRecord(this.record) === true) taker.retireAckedClaim(wait.claimRevs);
         if (f.changed === true && !wait.forgotten && this.speaksForTab()) this.ownPushUnflushed = true;
         const tab = liveFileTabById(this.tabId);
         if (tab !== null && !wait.heardOther && this.speaksForTab() && tab.authorityVersion === wait.version) {
