@@ -3980,12 +3980,14 @@ pub(super) mod delete_gap_hold {
     }
 }
 
-/// Holds a move's link rewrite at a note, on the route's task once its look
-/// at the move's cutoff let the note on and before the note's admission
-/// ([`rewrite_note`]), so a test can act while the rewrite waits there
-/// between two notes: the rewrite holds no thread and nothing of the gate
-/// meanwhile. It says it is there and waits for its release, and an end the
-/// test dropped lets it go.
+/// Holds a move's link rewrite at a note, inside the note's visit, the task
+/// of its own the visit runs in, once the pass's look at the move's cutoff
+/// let the note on and before the note's admission ([`rewrite_note`]), so a
+/// test can act while the rewrite waits there between two notes: the
+/// rewrite holds no thread and nothing of the gate meanwhile. A visit held
+/// there past the cutoff is unanswered, which ends the pass, and goes on
+/// waiting by itself. It says it is there and waits for its release, and an
+/// end the test dropped lets it go.
 #[cfg(test)]
 pub(super) mod move_rewrite_hold {
     use std::collections::HashMap;
@@ -17715,7 +17717,7 @@ fn withdraw_unmoved_notes(
 
 /// What a move's link rewrite did ([`rewrite_moved_links`]): the notes it
 /// rewrote, and those it could not rewrite or left unvisited, each in the
-/// order of its targets.
+/// order it visits its notes.
 #[derive(Default)]
 struct MovedLinks {
     rewritten: Vec<String>,
@@ -17724,38 +17726,50 @@ struct MovedLinks {
 
 /// Rewrite the links that the renames `rewrite` recorded leave naming old
 /// paths, once the move has let its admission go, by `cutoff`, the move's
-/// ([`MOVE_CUTOFF`]). The notes are `rewrite`'s targets, planned before the
-/// renames and projected through those recorded ([`MoveRewrite`]), sorted by
-/// path and each once; every target, its pin with it, is let go before the
-/// first visit, and each visit judges its note afresh. Each note is visited
-/// once, in that order and one at a time, under an admission of its own key
-/// that ends by the cutoff ([`rewrite_note`]), and never again, with nothing
-/// of the gate held between two notes. A note rewritten is in `rewritten`; a
-/// note not admitted (by its deadline, or at once past the cutoff or in a
-/// closed gate), missing, changed by another writer, whose rewrite failed,
-/// or after whose failure the new text may have landed, is in `conflicts`;
-/// a note left as it is, not indexed or not UTF-8 is in neither.
+/// ([`MOVE_CUTOFF`]), each note admitted in `generation`, the one the move
+/// was admitted in. The notes are `rewrite`'s targets, planned before the
+/// renames and projected through those recorded ([`MoveRewrite`]), each path
+/// once: first those planning took as live, then the others, each group
+/// sorted by path. Every target, its pin with it, is let go before the first
+/// visit, and each visit judges its note afresh. Each note is visited once,
+/// in that order and one at a time, and never again: its visit
+/// ([`rewrite_note`]), from before its admission to the end of its job, is
+/// one task of its own that owns what it takes, run as an operation of its
+/// own ([`crate::path_gate::top_level`]), whose leases a test build counts
+/// apart from every other visit's. This waits for each visit no longer than
+/// the cutoff and holds nothing of the gate itself, between two notes or
+/// while it waits. A note rewritten is in `rewritten`; a note not admitted
+/// (by its deadline, at once past the cutoff or in a closed gate, or in
+/// another generation), missing, changed by another writer, whose rewrite
+/// failed, or after whose failure the new text may have landed, is in
+/// `conflicts`; a note left as it is, not indexed or not UTF-8 is in
+/// neither.
 ///
 /// Three things end the pass early, each leaving the note at hand and every
 /// note after it in `conflicts`, none of those after it admitted: a close of
 /// the editors found at a note, which is admitted and neither noted nor
 /// read; the cutoff passed at the look taken before each note, the note at
-/// hand not admitted either; and a note's job not answered by the cutoff,
-/// which is left to its own end under the note's lease, so that note may
-/// hold the new text a moment after the answer. The answer is what it did,
-/// or the failed task where a note's job did not return while it was waited
-/// for, which ends the pass.
+/// hand not admitted either; and a note's visit not answered by the cutoff,
+/// which is left to its own end in its task, under the note's lease once
+/// admitted, so that note may hold the new text a moment after the answer.
+/// The answer is what it did, or the failed task where a note's visit or its
+/// job did not return while it was waited for, which ends the pass.
 async fn rewrite_moved_links(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     rewrite: MoveRewrite,
+    generation: u64,
     cutoff: tokio::time::Instant,
 ) -> Result<MovedLinks, Response> {
     use chan_workspace::RewriteStep;
     let MoveRewrite { plan, targets } = rewrite;
-    // Each target goes as its path is taken, so no pin is held from here.
-    let paths: Vec<String> = targets
+    // The live notes first, then the others, each group in the targets'
+    // order. Each target goes as its path is taken, so no pin is held from
+    // here.
+    let (live, cold): (Vec<_>, Vec<_>) = targets.into_iter().partition(|target| target.is_live());
+    let paths: Vec<String> = live
         .into_iter()
+        .chain(cold)
         .map(|target| target.path().to_owned())
         .collect();
     let rewrite = Arc::new(plan);
@@ -17767,9 +17781,26 @@ async fn rewrite_moved_links(
             links.conflicts.extend(paths);
             break;
         }
-        let visited = rewrite_note(state, workspace, &rewrite, &path, cutoff)
-            .await
-            .map_err(IntoResponse::into_response)?;
+        let visit = tokio::spawn(crate::path_gate::top_level(rewrite_note(
+            Arc::clone(state),
+            Arc::clone(workspace),
+            Arc::clone(&rewrite),
+            path.clone(),
+            generation,
+            cutoff,
+        )));
+        // A visit not answered by the cutoff goes on in its own task.
+        let visited = match tokio::time::timeout_at(cutoff, visit).await {
+            Ok(Ok(visited)) => visited.map_err(IntoResponse::into_response)?,
+            Ok(Err(error)) => {
+                return Err(crate::routes::BlockingTaskFailed {
+                    label: "rewrite a move's links",
+                    error,
+                }
+                .into_response())
+            }
+            Err(_) => NoteRewrite::Unanswered,
+        };
         match visited {
             NoteRewrite::Visited(RewriteStep::Rewritten(_)) => links.rewritten.push(path),
             NoteRewrite::Visited(RewriteStep::Missing | RewriteStep::Changed) => {
@@ -17783,7 +17814,7 @@ async fn rewrite_moved_links(
                 RewriteStep::Unchanged | RewriteStep::NotIndexable | RewriteStep::NotUtf8,
             ) => {}
             NoteRewrite::Busy => links.conflicts.push(path),
-            // A close of the editors, or a job not answered by the cutoff,
+            // A close of the editors, or a visit not answered by the cutoff,
             // ends the pass: this note and every note after it are left
             // unvisited.
             NoteRewrite::Frozen | NoteRewrite::Unanswered => {
@@ -17798,36 +17829,48 @@ async fn rewrite_moved_links(
 
 /// What [`rewrite_note`] did with one note of a move's link rewrite.
 enum NoteRewrite {
-    /// The note was not admitted: its key was not had by its deadline, the
-    /// earlier of one admission wait and the move's cutoff (another
-    /// operation held it, or a fence covered it), or the cutoff had passed
-    /// or the gate was closed (a reset or an import under way), which
-    /// answers at once with no wait. Nothing was looked at.
+    /// The note was not admitted: its key and its history pin were not had
+    /// by its deadline, the earlier of one admission wait and the move's
+    /// cutoff (another operation held the key, a fence covered it, or a
+    /// prefix claim over the path refused the pin, which the gate asks again
+    /// until then); the cutoff had passed or the gate was closed (a reset or
+    /// an import under way), which answers at once with no wait; or it was
+    /// admitted in another generation than the move's, after a reset or an
+    /// import, and let go. Nothing was looked at.
     Busy,
     /// A close of the editors was under way at the look in the note's job:
     /// nothing was noted or read.
     Frozen,
-    /// The note's job had not answered by the move's cutoff. It goes on
-    /// under the note's lease to its own end, rewrites the note or not,
-    /// withdraws its reservation by its own rule and lets the lease go.
+    /// The note's visit, the task it runs in from before its admission to
+    /// the end of its job, had not answered by the move's cutoff. It goes on
+    /// to its own end: an admission still waiting is busy by its deadline,
+    /// and a job admitted goes on under the note's lease, rewrites the note
+    /// or not, withdraws its reservation by its own rule and lets the lease
+    /// and the pin go.
     Unanswered,
     /// The note was visited under its key.
     Visited(chan_workspace::RewriteStep),
 }
 
-/// The link rewrite of one note, `path`, by a move's recorded renames
-/// (`rewrite`), in this order: the test seam `move_rewrite_hold`, with nothing
-/// held; one admission of the note's exact key alone
-/// ([`crate::path_gate::Op::Write`], no folder's key, no claim), which ends by
-/// `cutoff`, the move's ([`MOVE_CUTOFF`]), a note not admitted by its
-/// deadline, or at once and with no wait where the cutoff has passed or in a
-/// gate a reset or an import has closed, being [`NoteRewrite::Busy`] and
-/// never asked again; then one job of the blocking pool, which owns that
-/// lease and lets it go as it ends, so a write, a flush, an attach or a
-/// watcher's reconcile of the note waits from the job's look at the editors'
-/// freeze to the end of its write. The job is waited for no longer than the
-/// cutoff: one still running then is [`NoteRewrite::Unanswered`] and goes on
-/// by itself. In the job a close of the editors under way is
+/// The visit of one note, `path`, of a move's link rewrite by its recorded
+/// renames (`rewrite`): one task of its own, which owns every argument and
+/// all it takes ([`rewrite_moved_links`]), in this order. The test seam
+/// `move_rewrite_hold`, with nothing held. One admission of the note's exact
+/// key alone with the path's history pin
+/// ([`DocRegistry::admit_write`](crate::doc_sessions::DocRegistry::admit_write):
+/// [`crate::path_gate::Op::Write`], no folder's key, no claim), made in
+/// `generation`, the move's, whose deadline is the earlier of one admission
+/// wait and `cutoff`, the move's ([`MOVE_CUTOFF`]), and whose pin a prefix
+/// claim over the path refuses until then. A note not admitted by its
+/// deadline, at once and with no wait where the cutoff has passed or in a
+/// gate a reset or an import has closed, or admitted in another generation,
+/// after a reset or an import, and let go, is [`NoteRewrite::Busy`] and
+/// never asked again. Then one job of the blocking pool, which owns that
+/// admission and lets the key and the pin go as it ends, so a write, a
+/// flush, an attach or a watcher's reconcile of the note waits from the
+/// job's look at the editors' freeze to the end of its write. The task waits
+/// for the job to its end, and the pass waits for the task no longer than
+/// the cutoff. In the job a close of the editors under way is
 /// [`NoteRewrite::Frozen`], nothing noted or read; otherwise the note is
 /// reserved for the watcher with no window before its write
 /// ([`crate::self_writes::SelfWrites::reserve`]), rewritten
@@ -17836,81 +17879,68 @@ enum NoteRewrite {
 /// `Unconfirmed`). A note with a live session is written on the disk as any
 /// other: the session takes the new text in by its own reconcile once the
 /// watcher reports the file, which waits for the key. A job that panics lets
-/// its lease go in its unwind, and a reservation it took stands.
+/// the admission go in its unwind, and a reservation it took stands.
 async fn rewrite_note(
-    state: &Arc<AppState>,
-    workspace: &Arc<chan_workspace::Workspace>,
-    rewrite: &Arc<chan_workspace::RewritePlan>,
-    path: &str,
+    state: Arc<AppState>,
+    workspace: Arc<chan_workspace::Workspace>,
+    rewrite: Arc<chan_workspace::RewritePlan>,
+    path: String,
+    generation: u64,
     cutoff: tokio::time::Instant,
 ) -> Result<NoteRewrite, crate::routes::BlockingTaskFailed> {
     use chan_workspace::RewriteStep;
     #[cfg(test)]
-    move_rewrite_hold::run(workspace.root(), path).await;
-    let Ok(lease) = state
-        .gate
-        .admit(
-            crate::path_gate::Op::Write,
-            vec![path.to_owned()],
-            Some(cutoff),
-        )
+    move_rewrite_hold::run(workspace.root(), &path).await;
+    let Ok(hold) = state
+        .doc_sessions
+        .admit_write(&path, Some(cutoff), Some(generation))
         .await
     else {
         return Ok(NoteRewrite::Busy);
     };
-    let visit = run_blocking("rewrite a move's links", {
-        let (state, workspace, rewrite) = (
-            Arc::clone(state),
-            Arc::clone(workspace),
-            Arc::clone(rewrite),
-        );
-        let path = path.to_owned();
-        move || {
-            // The note stays held from the look at the freeze to the end of
-            // its write, and goes as the job ends.
-            let _lease = lease;
-            #[cfg(test)]
-            move_rewrite_step::run(workspace.root(), &path);
-            if editors_closing(&state) {
-                return NoteRewrite::Frozen;
-            }
-            // Reserved before the write, so the watcher's report of it finds
-            // the note.
-            let note = state.self_writes.reserve(&path);
-            let step = if !chan_workspace::fs_ops::is_indexable_text(&path) {
-                RewriteStep::NotIndexable
-            } else {
-                use chan_workspace::ChanError as C;
-                // The note is judged at its name just before its rewrite. No
-                // regular file there (no entry, a folder on the way gone, a
-                // folder, a symlink or a special file at the name) is
-                // missing; a symlink or a special file at the root names the
-                // root and is the root's failure, as every other refusal of
-                // the judgment is a failure.
-                match workspace.judge_file(&path) {
-                    Ok(judgment) => workspace.rewrite_candidate(&rewrite, &path, judgment),
-                    Err(C::NotFound(_)) => RewriteStep::Missing,
-                    Err(C::Io(message)) if message == format!("not a file: {path}") => {
-                        RewriteStep::Missing
-                    }
-                    Err(C::SpecialFile { path: special, .. }) if special != workspace.root() => {
-                        RewriteStep::Missing
-                    }
-                    Err(error) => RewriteStep::Failed(error),
-                }
-            };
-            if !matches!(
-                step,
-                RewriteStep::Rewritten(_) | RewriteStep::Unconfirmed(_)
-            ) {
-                state.self_writes.cancel(note);
-            }
-            NoteRewrite::Visited(step)
+    run_blocking("rewrite a move's links", move || {
+        // The note stays held, its history pinned, from the look at the
+        // freeze to the end of its write, and both go as the job ends.
+        let _hold = hold;
+        #[cfg(test)]
+        move_rewrite_step::run(workspace.root(), &path);
+        if editors_closing(&state) {
+            return NoteRewrite::Frozen;
         }
-    });
-    tokio::time::timeout_at(cutoff, visit)
-        .await
-        .unwrap_or(Ok(NoteRewrite::Unanswered))
+        // Reserved before the write, so the watcher's report of it finds
+        // the note.
+        let note = state.self_writes.reserve(&path);
+        let step = if !chan_workspace::fs_ops::is_indexable_text(&path) {
+            RewriteStep::NotIndexable
+        } else {
+            use chan_workspace::ChanError as C;
+            // The note is judged at its name just before its rewrite. No
+            // regular file there (no entry, a folder on the way gone, a
+            // folder, a symlink or a special file at the name) is
+            // missing; a symlink or a special file at the root names the
+            // root and is the root's failure, as every other refusal of
+            // the judgment is a failure.
+            match workspace.judge_file(&path) {
+                Ok(judgment) => workspace.rewrite_candidate(&rewrite, &path, judgment),
+                Err(C::NotFound(_)) => RewriteStep::Missing,
+                Err(C::Io(message)) if message == format!("not a file: {path}") => {
+                    RewriteStep::Missing
+                }
+                Err(C::SpecialFile { path: special, .. }) if special != workspace.root() => {
+                    RewriteStep::Missing
+                }
+                Err(error) => RewriteStep::Failed(error),
+            }
+        };
+        if !matches!(
+            step,
+            RewriteStep::Rewritten(_) | RewriteStep::Unconfirmed(_)
+        ) {
+            state.self_writes.cancel(note);
+        }
+        NoteRewrite::Visited(step)
+    })
+    .await
 }
 
 /// The end of a move once its rename job has answered (`renamed`), the same
@@ -17935,14 +17965,16 @@ async fn rewrite_note(
 /// `cutoff`, the move's ([`MOVE_CUTOFF`]). Then, where the job recorded
 /// renames, their links are rewritten with nothing of the move held, the
 /// notes those that were planned before the renames and projected through
-/// those recorded ([`MoveRewrite`]), each note under an admission of its own
-/// key, by the cutoff, whatever the settle answered and whatever was refused
-/// after them ([`rewrite_moved_links`]). The answer is, in this order of
+/// those recorded ([`MoveRewrite`]), each note visited in a task of its own
+/// under an admission of its own key with its history pin, in the generation
+/// the move's lease was admitted in, read just before that lease goes, by
+/// the cutoff, whatever the settle answered and whatever was refused after
+/// them ([`rewrite_moved_links`]). The answer is, in this order of
 /// precedence: the settle's error; the first refused rename's answer
 /// ([`MoveRenames::refusal`]), with no partial array, the items before it
-/// moved, settled, recorded and rewritten; the failed task of a note's job
-/// of the rewrite. Otherwise it is the plans, the renames and the rewrite's
-/// lists, for the route to answer from.
+/// moved, settled, recorded and rewritten; the failed task of a note's visit
+/// or of its job of the rewrite. Otherwise it is the plans, the renames and
+/// the rewrite's lists, for the route to answer from.
 async fn finish_move(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -18023,13 +18055,17 @@ async fn finish_move(
             );
         }
     }
+    // The rewrite's notes are admitted in the generation the move was.
+    let generation = lease.generation();
     // The sessions are settled and their histories retired: the claim goes
     // last, so no moment holds neither the lease nor the fences.
     drop(provisional);
     drop(lease);
     drop(fenced);
     let links = match renames.rewrite.take() {
-        Some(rewrite) => Some(rewrite_moved_links(state, workspace, rewrite, cutoff).await),
+        Some(rewrite) => {
+            Some(rewrite_moved_links(state, workspace, rewrite, generation, cutoff).await)
+        }
         None => None,
     };
     if let Err(error) = settled {
@@ -18291,7 +18327,7 @@ pub(crate) struct TransferResponse {
     pub(crate) moved: Vec<TransferItem>,
     /// Sources skipped because the destination is their current parent (a no-op move). An error fails the batch with no partial response: a move's items renamed before one refused at its rename stay applied, a move one of whose items its seal could not plan renamed nothing, and a copy's earlier items stay published only where its publication failed, a copy refused before it publishes having published nothing.
     pub(crate) skipped: Vec<String>,
-    /// Link-rewrite conflicts accumulated across all moved entries, in the order listed: a note another writer changed, one gone, one not admitted by its deadline or refused at once in a gate a reset or an import has closed, one whose rewrite failed or may have landed unconfirmed, one a close of the editors or the move's cutoff left unvisited, and one whose job had not answered by the cutoff, which may hold the new text a moment after the answer.
+    /// Link-rewrite conflicts of the move's one link rewrite over all its moved entries, in the order it visits its notes: first those a live session held when the move planned, then the others, each group sorted by path, the notes a stop of the pass left unvisited following in that order. A conflict is a note another writer changed, one gone, one not admitted by its deadline, refused at once in a gate a reset or an import has closed or admitted in another generation than the move's, one whose rewrite failed or may have landed unconfirmed, one a close of the editors or the move's cutoff left unvisited, and one whose visit had not answered by the cutoff, which may hold the new text a moment after the answer.
     pub(crate) conflicts: Vec<String>,
 }
 
@@ -51641,6 +51677,140 @@ mod text_safety_tests {
              wait) at the move's planning held before its gap, (the status, the answer) of the \
              move of n.md to m.md in the gap, the same three at its replan, (the status, the \
              answer) of the move of t.md, m.md, what the gate holds)"
+        );
+    }
+
+    /// A move's link rewrite holds nothing between two notes, so an unrelated
+    /// move goes on meanwhile. The move of t.md into the folder shelf, which
+    /// n1.md and n2.md link to, is held at its rewrite of shelf/t.md, its last
+    /// note, once n1.md and n2.md are visited: there the move of u.md to v.md
+    /// answers 200 with nothing rewritten and no conflict, in less than one
+    /// admission wait of the real clock. Let go, the first move answers 200
+    /// with n1.md and n2.md rewritten, and nothing is held.
+    #[tokio::test]
+    async fn an_unrelated_rename_completes_between_candidates() {
+        let (_cfg, _root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        for note in ["n1.md", "n2.md"] {
+            workspace.write_text(note, "see [t](t.md)\n").unwrap();
+            workspace.index_file(note).unwrap();
+        }
+        workspace.write_text("u.md", "u\n").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (at_moved, release) = super::move_rewrite_hold::hold(workspace.root(), "shelf/t.md");
+        let moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"t.md","to":"shelf/t.md"}"#,
+                )
+                .await
+            }
+        });
+        at_rewrite_of("shelf/t.md", at_moved).await;
+        let start = std::time::Instant::now();
+        let unrelated = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"u.md","to":"v.md"}"#,
+        )
+        .await;
+        let within_a_wait = start.elapsed() < crate::path_gate::ADMISSION_WAIT;
+        assert!(release.send(()).is_ok(), "the rewrite waits at shelf/t.md");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+            .await
+            .expect("the move is answered once its rewrite lets go")
+            .unwrap();
+        assert_eq!(
+            (unrelated, within_a_wait, answer, held_by_gate(&state)),
+            (
+                (
+                    StatusCode::OK,
+                    json!({
+                        "renamed": [["u.md", "v.md"]],
+                        "rewritten": [],
+                        "conflicts": [],
+                    }),
+                ),
+                true,
+                (
+                    StatusCode::OK,
+                    json!({
+                        "renamed": [["t.md", "shelf/t.md"]],
+                        "rewritten": ["n1.md", "n2.md"],
+                        "conflicts": [],
+                    }),
+                ),
+                (0, true, true),
+            ),
+            "((the status, the answer) of the move of u.md with the first move's rewrite at \
+             shelf/t.md, that answer within one admission wait, (the status, the answer) of the \
+             first move, what the gate holds)"
+        );
+    }
+
+    /// A move whose request is dropped still renames and rewrites. With
+    /// n.md linking to t.md, the move of t.md into the folder shelf is
+    /// dropped at its gap, before its rename, and in a fresh workspace at its
+    /// rewrite of n.md, after it, and each time its hold is then let go. In
+    /// both, within ten seconds of the real clock each, shelf/t.md comes to
+    /// hold t.md's text with nothing at t.md, n.md comes to name shelf/t.md,
+    /// and the gate comes to hold nothing.
+    #[tokio::test]
+    async fn a_dropped_move_still_renames_and_rewrites() {
+        let mut readings = Vec::new();
+        for dropped_at in ["gap", "rewrite"] {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("t.md", "t\n").unwrap();
+            workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
+            workspace.index_file("n.md").unwrap();
+            workspace.create_dir("shelf").unwrap();
+            let (at, release) = match dropped_at {
+                "gap" => super::move_gap_hold::hold(workspace.root(), "t.md"),
+                _ => super::move_rewrite_hold::hold(workspace.root(), "n.md"),
+            };
+            let mut moving = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move {
+                    http(
+                        &state,
+                        "POST",
+                        "/api/move",
+                        r#"{"from":"t.md","to":"shelf/t.md"}"#,
+                    )
+                    .await
+                }
+            });
+            match dropped_at {
+                "gap" => at_move_seam("gap", "t.md", at, &mut moving).await,
+                _ => at_rewrite_of("n.md", at).await,
+            }
+            moving.abort();
+            let _ = moving.await;
+            // A hold that went with the request has no end left to take this.
+            let _ = release.send(());
+            let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+            let renamed = within_ten_seconds(|| {
+                read("shelf/t.md").as_deref() == Some("t\n") && read("t.md").is_none()
+            })
+            .await;
+            let rewritten =
+                within_ten_seconds(|| read("n.md").as_deref() == Some("see [t](shelf/t.md)\n"))
+                    .await;
+            let let_go = within_ten_seconds(|| held_by_gate(&state) == (0, true, true)).await;
+            readings.push((dropped_at, renamed, rewritten, let_go));
+        }
+        assert_eq!(
+            readings,
+            [("gap", true, true, true), ("rewrite", true, true, true)],
+            "[(where the request was dropped, shelf/t.md holds t.md's text and t.md is gone, \
+             n.md names shelf/t.md, the gate holds nothing), each within ten seconds]"
         );
     }
 
