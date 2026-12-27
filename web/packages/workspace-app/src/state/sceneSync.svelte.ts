@@ -1110,10 +1110,20 @@ export class SceneSession {
   /// The record of the tab life this session was made for.
   private readonly record: BoardRecord;
   /// The tab handed to the constructor. Read only through `tab`, which
-  /// prefers the layout's current object; this is the fallback for the
-  /// window between the tab leaving the layout and this session being
-  /// released.
+  /// prefers the layout's current object of this session's life; this is
+  /// the fallback for the window between the tab leaving the layout and
+  /// this session being released, a tab reopened under its id meanwhile
+  /// included.
   private readonly boundTab: FileTab;
+
+  /// The tab of this session's life as the layout holds it, null once that
+  /// life closed. A tab reopened under its id while this session lingers
+  /// is another life: nothing this session holds or leaves at its end (its
+  /// stop, a push left in doubt or not yet written, its marks) is of that
+  /// tab, so none of it is written there by the tab's id.
+  private get liveTab(): FileTab | null {
+    return tabOfRecord(this.record);
+  }
 
   /// The tab this session mirrors status onto and reads the scene from.
   /// A move replaces the tab object in the layout, so a session that
@@ -1121,7 +1131,7 @@ export class SceneSession {
   /// renders or saves from, and the frozen mirror would tell the classic
   /// save path to stand down for a session that has stopped owning saves.
   private get tab(): FileTab {
-    return liveFileTabById(this.tabId) ?? this.boundTab;
+    return this.liveTab ?? this.boundTab;
   }
 
   private status: DocSyncStatus = $state("connecting");
@@ -3605,7 +3615,7 @@ export class SceneSession {
   /// mark: the authority writes it. A rename leaves it at a path the tab is
   /// no longer on, which the end marks for itself (`settleMarkAtEnd`).
   private handOnOwnPush(): void {
-    if (this.ownPushUnflushed && !this.leavingPath && liveFileTabById(this.tabId) !== null) {
+    if (this.ownPushUnflushed && !this.leavingPath && this.liveTab !== null) {
       unflushedAfterRelease.add(this.tabId);
     }
   }
@@ -4319,7 +4329,14 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
     sourceTextUnwritten.delete(tab.id);
   }
   const existing = registry.get(tab.id);
-  if (existing?.path === tab.path) {
+  // Only a session of this tab's life is taken back. One of an earlier life
+  // under the same id, left to its linger by a close and reopened inside
+  // it, holds that closed life's record, its stop and its id included.
+  // Where this life takes a session, that one is let go at once below,
+  // writing nothing into this life's tab (`SceneSession.liveTab`), and this
+  // life dials a session of its own.
+  const lifeRecord = boardRecords.get(tab.tabLifetimeId);
+  if (existing?.path === tab.path && lifeRecord !== undefined && existing.isOfRecord(lifeRecord)) {
     existing.retain();
     return existing;
   }
