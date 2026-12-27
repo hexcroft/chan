@@ -17369,15 +17369,15 @@ async fn roll_back_move(
 /// `stale`, its last planning, read it: a planning that met a publication
 /// reserved as it ran, or a reservation, a record or a rebuild's clear made
 /// since, may visit notes the log no longer leads to and miss notes it now
-/// leads to. The caller has let its exclusive lease go. In this order: one
-/// shared re-entry of the move's sealed keys as the fences' owner for `op`
+/// leads to. The caller has let its exclusive lease go. In this order:
+/// `stale` let go, its pins with it; one shared re-entry of the move's
+/// sealed keys as the fences' owner for `op`
 /// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)), one admission
 /// whose deadline is the earlier of one admission wait and `cutoff`, the
 /// move's ([`MOVE_CUTOFF`]), so once that has passed it answers busy before
-/// it tries; `stale` let go, its pins with it, before anything is planned;
-/// then one job of the blocking pool, which holds a share of the re-entered
-/// lease until it ends and is handed the move's plans, taken out of
-/// `turned` and given back with its answer, plans the link rewrite over
+/// it tries; then one job of the blocking pool, which holds a share of the
+/// re-entered lease until it ends and is handed the move's plans, taken out
+/// of `turned` and given back with its answer, plans the link rewrite over
 /// those plans as the seal plans it
 /// ([`chan_workspace::Workspace::preview_rewrite`]): a note the registry
 /// holds a live session at is live
@@ -17404,10 +17404,11 @@ async fn replan_links(
     op: crate::path_gate::Op,
     cutoff: tokio::time::Instant,
 ) -> Result<chan_workspace::RewritePreview, Response> {
-    let reentered = turned.fenced.reenter(op, Some(cutoff)).await;
-    // The earlier planning's pins go before anything is planned again.
+    // The earlier planning's pins go first: the move plans again and needs
+    // none of them, and the re-entry may wait up to one admission, through
+    // which they would keep their descriptors open.
     drop(stale);
-    let Ok(lease) = reentered else {
+    let Ok(lease) = turned.fenced.reenter(op, Some(cutoff)).await else {
         return Err(crate::error::path_busy_response());
     };
     let plans = std::mem::take(&mut turned.plans);
