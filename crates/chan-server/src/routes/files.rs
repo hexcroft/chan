@@ -17983,14 +17983,15 @@ struct MovedLinks {
 /// even where a live document is at its path, since nothing planning holds
 /// proves that document's file, and so is a live one with no object captured,
 /// which planning never leaves. The live notes come first, the live
-/// targets, the notes planning met live and the live documents together,
-/// sorted by path, then the others in the targets' order, which is by
-/// path. A live target holds no pin and is let go as its object is taken;
-/// any other keeps its pin until its visit has compared it. Each note is
-/// visited once, in that order and one at a time, and never again: its
-/// visit ([`rewrite_note`]), from before its admission to the end of its
-/// write, is one task of its own that owns its target and what it takes,
-/// run as an operation of its own
+/// targets, the notes planning met live, the pinned targets a live document
+/// is at in the registry's read as the pass begins, each still visited by
+/// its pin, and the live documents together, sorted by path, then the
+/// others, sorted by path. A live target holds no pin and is let go as its
+/// object is taken; any other keeps its pin until its visit has compared it.
+/// Each note is visited once, in that order and one at a time, and never
+/// again: its visit ([`rewrite_note`]), from before its admission to the end
+/// of its write, is one task of its own that owns its target and what it
+/// takes, run as an operation of its own
 /// ([`crate::path_gate::top_level`]), whose leases a test build counts apart
 /// from every other visit's, and costs one admission of the note's key and
 /// one lookup of the session at it, and a pinned note a stored history holds
@@ -18040,6 +18041,13 @@ async fn rewrite_moved_links(
     // The live documents the registry holds as the pass begins, read once
     // for the whole pass and let go before its first visit.
     let attached = state.doc_sessions.live_sessions();
+    // The indexable text paths that read holds a live document at, paths
+    // alone, so nothing here keeps a session alive past the read.
+    let held: std::collections::HashSet<String> = attached
+        .iter()
+        .filter(|session| chan_workspace::fs_ops::is_indexable_text(&session.path))
+        .map(|session| session.path.clone())
+        .collect();
     // Each note by its path, with what its visit compares, or none where
     // nothing is there to compare with. Each target keeps its pin until its
     // visit has compared it, and one left unvisited lets it go as its path
@@ -18054,7 +18062,16 @@ async fn rewrite_moved_links(
             let captured = planned_live.get(target.planned_at()).cloned();
             live.push((path, captured.map(Expected::Live)));
         } else if target.pin_node().is_some() {
-            cold.push((path, Some(Expected::Pinned(target))));
+            // The live notes come first, and a pinned note a live document
+            // is at as the pass begins is one; its visit still judges the
+            // note's name against its pin before it writes the note, through
+            // the live session it finds there where there is one.
+            let pinned = Some(Expected::Pinned(target));
+            if held.contains(&path) {
+                live.push((path, pinned));
+            } else {
+                cold.push((path, pinned));
+            }
         } else {
             // Planning holds nothing to compare this note with, whatever
             // session the registry holds at it now.
@@ -18086,9 +18103,12 @@ async fn rewrite_moved_links(
             live.push((session.path.clone(), Some(met)));
         }
     }
-    // The live notes first, sorted by path, then the others in the targets'
-    // order.
+    // The live notes first, then the others, each group sorted by path. The
+    // others are sorted here too: the order the pass visits its notes in is
+    // its own rule and does not rest on the sort of the targets' projection
+    // in the workspace crate.
     live.sort_by(|(a, _), (b, _)| a.cmp(b));
+    cold.sort_by(|(a, _), (b, _)| a.cmp(b));
     let rewrite = Arc::new(plan);
     let mut links = MovedLinks::default();
     let mut notes = live.into_iter().chain(cold);
@@ -55270,6 +55290,62 @@ mod text_safety_tests {
              d.md, d.md, e.md) with d.md's load parked; (c.md's step reached, (the status, the \
              answer) of the move while it waits, c.md's new link written once it is let go) \
              with c.md's job held in its step)"
+        );
+    }
+
+    /// A pinned note a live session holds as the link rewrite begins is
+    /// visited among the live notes, before every note no live session holds,
+    /// and written through that session once its pin is compared. A fresh
+    /// app: `t.md`, the folder `u`, and `a.md` and `n.md`, each linking to
+    /// `t.md`, indexed, with no page, so planning pins both; `n.md` sorts
+    /// after `a.md`, so only a live note coming first visits it before
+    /// `a.md`. `t.md` moves to `u/t.md`, held at its gap, after planning,
+    /// where a page attaches to `n.md`. The move answers 200 with `n.md`
+    /// rewritten, then `a.md`, and nothing in `conflicts`; the page hears one
+    /// `$links` update; `n.md`'s session text and file hold the new link, and
+    /// so does `a.md`. Every wait is bounded and read as one of the readings,
+    /// all asserted at the end.
+    #[tokio::test]
+    async fn a_pinned_note_a_page_attached_to_after_planning_is_visited_among_the_live_notes() {
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        workspace.write_text("a.md", "[t](t.md)\n").unwrap();
+        workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
+        for note in ["a.md", "n.md"] {
+            workspace.index_file(note).unwrap();
+        }
+        workspace.create_dir("u").unwrap();
+        let (mut at, release) = super::move_gap_hold::hold(workspace.root(), "t.md");
+        let moving = move_t(&state);
+        let held = held_before_moved(&mut at, &moving).await;
+        let page = if held {
+            Some(attach_page(&state, "n.md", "w-page").await)
+        } else {
+            None
+        };
+        let _ = release.send(());
+        let moved = move_answer(moving).await;
+        let (heard, session) = match page {
+            Some((page, mut frames, _)) => (
+                update_clients(&mut frames),
+                Some(page.session().http_read_view().content),
+            ),
+            None => (Vec::new(), None),
+        };
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        assert_eq!(
+            (held, moved, heard, session, read("n.md"), read("a.md")),
+            (
+                true,
+                moved_t(&["n.md", "a.md"], &[]),
+                vec!["$links".to_owned()],
+                Some("see [t](u/t.md)\n".to_owned()),
+                Some("see [t](u/t.md)\n".to_owned()),
+                Some("[t](u/t.md)\n".to_owned()),
+            ),
+            "(the move held at its gap, (the status, the answer) of the move, the updates n.md's \
+             page heard by author, n.md's session text, n.md, a.md)"
         );
     }
 
