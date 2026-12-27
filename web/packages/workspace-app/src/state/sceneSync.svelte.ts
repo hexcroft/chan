@@ -651,10 +651,20 @@ function appStateLeftPastAck(record: BoardRecord, claim: WireAppState | null, re
 /// revision (`appStateLeftPastAck`). Only the record's claim: a session the
 /// life took since holds the claim itself, and the ack retires the same keys
 /// there (`SceneSession.retireAckedClaim`), so a board back on its canvas
-/// before the ack neither lays an acked key over a peer's newer value at its
-/// first snapshot nor pushes it again.
+/// whose first snapshot comes after the ack neither lays an acked key over a
+/// peer's newer value at that snapshot nor pushes it again. One whose first
+/// snapshot came before the ack has laid the key and offered it already,
+/// and the ack only ends its claim.
 function retireAckedAppState(record: BoardRecord, revs: ReadonlyMap<string, number>): void {
   record.appStateClaim = appStateLeftPastAck(record, record.appStateClaim, revs);
+}
+
+/// `claim` without each key of `ended`: the same object where it holds none
+/// of them, and null where no key is left.
+function appStateWithout(claim: WireAppState | null, ended: readonly string[]): WireAppState | null {
+  if (claim === null || !ended.some((key) => key in claim)) return claim;
+  const left = Object.entries(claim).filter(([key]) => !ended.includes(key));
+  return left.length > 0 ? Object.fromEntries(left) : null;
 }
 
 /// A board's follow of a move of its file. It starts from the server's word
@@ -1033,8 +1043,9 @@ type QueuedPush = {
   /// is dropped while the push waits unless a conflict resolution takes
   /// the disk or Restore replaces a board that adopted no live scene, which
   /// end the claim and empty the push's appState (`endAppStateClaim`), or a
-  /// write of the tab's text covers them while the push carries the
-  /// session's claim (`retireAppStateClaimTo`).
+  /// write of the tab's text covers them, or the ack of a push an earlier
+  /// session of the life kept on its socket past its release confirms them
+  /// (`retireAppStateClaimTo`).
   claim: WireAppState | null;
   /// The revision each key of `claim` had as the push went on the wire
   /// (`sendPush`): the change of the key its ack confirms. A key picked again
@@ -1242,8 +1253,8 @@ export class SceneSession {
   /// written or replaced since (`forgetReleasedPush`), and whether a session
   /// took the tab since (`tabTaken`). For a push on the wire, the keys of the
   /// claim it carries with the revision each had as it went out, which its
-  /// ack retires on the record, or on the session of the life that took the
-  /// claim since (`retireAckedAppState`). Null otherwise.
+  /// ack retires on the record (`retireAckedAppState`), and on the session of
+  /// the life that took the claim since (`retireAckedClaim`). Null otherwise.
   private answerWait: {
     timer: ReturnType<typeof setTimeout>;
     version: number | null | undefined;
@@ -2400,13 +2411,25 @@ export class SceneSession {
   /// replaces carries `left` from here: the ack of the one on the wire ends
   /// the claim by identity, as it would have ended the claim it carried,
   /// and the queued one's drain lays only `left` over the authority's
-  /// appState, so no key the retirement ended goes out again in it.
+  /// appState, so no key the retirement ended goes out again in it. A push
+  /// that carries an older claim, one a pick replaced while the session took
+  /// no push (a degraded one, or one whose resolution's request is out),
+  /// loses the keys the retirement ended too and keeps the rest as it
+  /// carried them, so neither its drain nor an offer that joins it later
+  /// brings an ended key back. A queued push left with no key of this
+  /// window's sends no appState, as at `endAppStateClaim`: the authority's
+  /// own sent back would put it over a peer's change still on its way.
   private retireAppStateClaimTo(left: WireAppState | null): void {
     const was = this.appStateClaim;
     if (left === was) return;
     this.appStateClaim = left;
+    const queuedClaim = this.queued?.claim ?? null;
     if (this.unacked !== null && this.unacked.claim === was) this.unacked.claim = left;
     if (this.queued !== null && this.queued.claim === was) this.queued.claim = left;
+    const ended = Object.keys(was ?? {}).filter((key) => left === null || !(key in left));
+    if (this.unacked !== null && this.unacked.claim !== left) this.unacked.claim = appStateWithout(this.unacked.claim, ended);
+    if (this.queued !== null && this.queued.claim !== left) this.queued.claim = appStateWithout(this.queued.claim, ended);
+    if (this.queued !== null && queuedClaim !== null && this.queued.claim === null) this.queued.appState = null;
   }
 
   /// Whether the session sends no push for now and its board keeps what it

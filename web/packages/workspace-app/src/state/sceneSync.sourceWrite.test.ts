@@ -429,7 +429,7 @@ describe("a degraded board's claims once a write of its text is answered while i
       .toEqual({ claimed: false, handed: { ...BLUE, gridModeEnabled: false } });
   });
 
-  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, its Cmd+S of a text that names blue sent and taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, then the stroke's push acked: the push that waited goes out with the authority's blue and nothing of red", async () => {
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, its Cmd+S of a text that names blue sent and taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, then the stroke's push acked: the push that waited, left with nothing of this window's, sends nothing, and no push carries red", async () => {
     const route = filesRoute(UNFLUSHED, true);
     const tab = installBoard();
     const { session, canvas, sock } = liveBoard(tab);
@@ -450,7 +450,32 @@ describe("a degraded board's claims once a write of its text is answered while i
     sock.frame({ type: "push-ok", changed: true, version: 4 });
 
     expect({ pushed: pushedOn(sock), redPushes: redPushes(), claimed: session.closeReading().appStateClaim })
-      .toEqual({ pushed: [undefined, BLUE], redPushes: 0, claimed: false });
+      .toEqual({ pushed: [undefined], redPushes: 0, claimed: false });
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded and the grid picked on it, then its Cmd+S of a text that names blue sent and taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, then the stroke's push acked: the push that waited, left with nothing of this window's, sends nothing, and no push carries red", async () => {
+    const route = filesRoute(UNFLUSHED, true);
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    pick(canvas, RED);
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+      .toEqual({ pushed: [undefined], queued: true });
+    session.degrade();
+    pick(canvas, GRID);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    sock.frame({ type: "update", version: 3, elements: [], appState: BLUE });
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    sock.frame({ type: "push-ok", changed: true, version: 4 });
+
+    expect({ pushed: pushedOn(sock), redPushes: redPushes(), claimed: session.closeReading().appStateClaim })
+      .toEqual({ pushed: [undefined], redPushes: 0, claimed: false });
   });
 });
 
