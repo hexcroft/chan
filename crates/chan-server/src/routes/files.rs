@@ -3994,11 +3994,13 @@ pub(super) mod move_rewrite_hold {
     }
 }
 
-/// Runs a test's step inside a job of a move's link rewrite
-/// ([`rewrite_moved_links`]), on the blocking pool: in the listing's job
-/// before it lists, keyed by the empty path, and in a note's job before its
-/// look at the editors' freeze, keyed by the note, while the job holds that
-/// note's lease. A step that waits for its test keeps its job running.
+/// Runs a test's step inside a job of a move, on the blocking pool: in its
+/// seal's job once its plans are made and before it plans its link rewrite
+/// ([`seal_move`]), keyed by the empty path, while the job holds its share
+/// of the move's lease; and in a note's job of its link rewrite
+/// ([`rewrite_note`]) before its look at the editors' freeze, keyed by the
+/// note, while the job holds that note's lease. A step that waits for its
+/// test keeps its job running.
 #[cfg(test)]
 pub(super) mod move_rewrite_step {
     use std::collections::HashMap;
@@ -4010,9 +4012,9 @@ pub(super) mod move_rewrite_step {
 
     static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
 
-    /// Run `step` in the next link rewrite under `root`, a transfer's
-    /// included: in its listing's job where `rel` is empty, and otherwise in
-    /// the job of the note `rel`.
+    /// Run `step` in the next move under `root`, a transfer's included: in
+    /// its seal's job where `rel` is empty, and otherwise in the job of the
+    /// note `rel` of its link rewrite.
     pub(crate) fn set(root: &Path, rel: &str, step: Step) {
         STEPS
             .lock()
@@ -4405,13 +4407,17 @@ const DELETE_SETTLE_SLICE: std::time::Duration = std::time::Duration::from_milli
 /// cutoff, the instant its route reads as it begins plus this, handed down
 /// to each step that waits for it. Every admission the move makes ends by
 /// it: the first one and the one after a changed plan, the one deadline of
-/// its flags, each try of its exclusive re-entry and each note of its link
-/// rewrite, an admission whose deadline is not in the future answering busy
-/// before any try; a rollback keeps one admission wait of its own past it,
-/// to take its folders back ([`roll_back_move`]). The seal's job looks at it
-/// as it starts and with each entry of a folder source's walk
-/// ([`seal_move`]), and the link rewrite waits for its listing and for each
-/// note's job no longer than it, and visits no note once it has passed
+/// its flags, each try of its exclusive re-entry, the shared re-entry of
+/// each replan of its link rewrite ([`replan_links`]) and each note of its
+/// link rewrite, an admission whose deadline is not in the future answering
+/// busy before any try; a rollback keeps one admission wait of its own past
+/// it, to take its folders back ([`roll_back_move`]). The seal's job looks
+/// at it as it starts and with each entry of a folder source's walk, and
+/// the planning of the link rewrite, in the seal's job and in each replan,
+/// asks it before each of its graph batches and each look at a note, the
+/// cutoff passed at any of those refusing the move with nothing renamed
+/// ([`seal_move`]). The link rewrite waits for each note's job no longer
+/// than it, and visits no note once it has passed
 /// ([`rewrite_moved_links`]). It does not cap the looks at the folders and
 /// the preflight, the session writes and the sweep, which have deadlines of
 /// their own, the seal's mkdirs, the rename job and the wait for it, the
@@ -16813,10 +16819,11 @@ fn verify_turned(
 /// plan's rename, in request order, up to and including the first one
 /// refused, the plans after it not attempted; and, where any rename answered
 /// true, the link rewrite of exactly those renames, recorded once in the
-/// order renamed.
+/// order renamed: its plan and the notes it visits, planned before the
+/// renames and projected through those recorded ([`MoveRewrite`]).
 struct MoveRenames {
     answers: Vec<chan_workspace::Result<bool>>,
-    rewrite: Option<chan_workspace::RewritePlan>,
+    rewrite: Option<MoveRewrite>,
 }
 
 impl MoveRenames {
@@ -16856,25 +16863,47 @@ impl MoveRenames {
     }
 }
 
+/// The link rewrite of a move's recorded renames ([`rename_plans`]): `plan`,
+/// the rewrite plan the record answered, and `targets`, the notes to visit,
+/// planned before the renames and projected through exactly those recorded
+/// ([`chan_workspace::RewritePreview::project`]), sorted by path, one per
+/// path, each with the identity its planning took.
+struct MoveRewrite {
+    plan: chan_workspace::RewritePlan,
+    targets: Vec<chan_workspace::RewriteTarget>,
+}
+
 /// A move's rename job, on the blocking pool, which owns the move's
-/// exclusive lease, its plans, a handle of its workspace and `renamed`, and
-/// nothing else of the move. In this order: each plan's rename in request
-/// order ([`chan_workspace::Workspace::rename_planned`]), each answer kept,
-/// ending at the first one refused, a test build running the step a test set
-/// for a source once its rename answered true or false
-/// (`move_renamed_step`); then the lease turned shared
+/// exclusive lease, its plans, `reservation`, the publication of its record
+/// that its comparison reserved, `preview`, its link rewrite as planned
+/// before the renames, a handle of its workspace and `renamed`, and nothing
+/// else of the move. In this order: each plan's rename in request order
+/// ([`chan_workspace::Workspace::rename_planned`]), each answer kept, ending
+/// at the first one refused, a test build running the step a test set for a
+/// source once its rename answered true or false (`move_renamed_step`); then
+/// the lease turned shared
 /// ([`ExclusiveLease::downgrade`](crate::path_gate::ExclusiveLease::downgrade)),
 /// always, whatever the renames answered; then, under the shared lease,
 /// each plan whose rename answered true told to `renamed` in the order
 /// renamed, and those renames, and only those, recorded once in that order
 /// ([`chan_workspace::Workspace::record_renames`]), whose answer is their
-/// link rewrite. It answers the shared lease, the plans and what the renames
-/// did. It walks no tree, reads no note, looks at no freeze and takes no
-/// folder back.
+/// link rewrite's plan; then the reservation dropped, once the record has
+/// returned, or with no record where no rename answered true, so the rename
+/// log's revision stays odd from the comparison to the record: no other
+/// planning stands and no rebuild clears the log between them
+/// ([`chan_workspace::RenameReservation`]); then, where renames were
+/// recorded, the preview projected through exactly those
+/// ([`chan_workspace::RewritePreview::project`]), which reads no file, into
+/// the notes the rewrite visits, and otherwise the preview let go with its
+/// pins. It answers the shared lease, the plans and what the renames did. It
+/// walks no tree, reads no note, looks at no freeze and takes no folder
+/// back.
 fn rename_plans(
     workspace: &chan_workspace::Workspace,
     exclusive: crate::path_gate::ExclusiveLease,
     plans: Vec<chan_workspace::RenamePlan>,
+    reservation: chan_workspace::RenameReservation,
+    preview: chan_workspace::RewritePreview,
     mut renamed: impl FnMut(&chan_workspace::RenamePlan),
 ) -> (
     crate::path_gate::Lease,
@@ -16905,7 +16934,20 @@ fn rename_plans(
     for plan in &recorded {
         renamed(plan);
     }
-    let rewrite = (!recorded.is_empty()).then(|| workspace.record_renames(&recorded));
+    let plan = (!recorded.is_empty()).then(|| workspace.record_renames(&recorded));
+    // The publication reserved at the comparison ends once the record has
+    // returned, or here with no record where nothing was renamed.
+    drop(reservation);
+    let rewrite = match plan {
+        Some(plan) => Some(MoveRewrite {
+            plan,
+            targets: preview.project(&recorded),
+        }),
+        None => {
+            drop(preview);
+            None
+        }
+    };
     (lease, plans, MoveRenames { answers, rewrite })
 }
 
@@ -16926,31 +16968,51 @@ struct MoveRenamed {
 /// A sealed move from its turn to its rename job's answer, the same on both
 /// routes, `op` the route's operation and `label` its rename job's, in this
 /// order; `cutoff`, the move's ([`MOVE_CUTOFF`]), is handed on to its
-/// exclusive re-entry and its rollback, and caps nothing here itself. The
-/// turn ([`MoveHold::turn`]): from here to the renames the move holds its
-/// claim's fences and its tokens alone. A test build's gap seam, once per
-/// item (`move_gap_hold`). The exclusive re-entry ([`reenter_for_renames`]),
-/// whose last busy answer, its cutoff passed among the causes, is rolled
-/// back ([`roll_back_move`]) and answered 503 `path_busy`. The verification
+/// exclusive re-entry, its replan and its rollback, and caps nothing here
+/// itself. The turn ([`MoveHold::turn`]): from here to the renames the move
+/// holds its claim's fences, its tokens and `preview`, its link rewrite as
+/// its seal planned it ([`seal_move`]), alone. A test build's gap seam, once
+/// per item (`move_gap_hold`). Then, in a loop: the exclusive re-entry
+/// ([`reenter_for_renames`]), whose last busy answer, its cutoff passed
+/// among the causes, lets the preview go, is rolled back
+/// ([`roll_back_move`]) and is answered 503 `path_busy`; the verification
 /// ([`verify_turned`]), on this task with no await since the re-entry, whose
-/// refusal lets the exclusive lease go at once, is rolled back and is the
-/// answer. Both ends of every item noted for `window` ([`note_move_ends`]),
-/// under the exclusive lease, each next to its rename. A test build's
-/// exclusive seam, once per item (`move_exclusive_hold`), the one await made
-/// under that lease. Then the rename job ([`rename_plans`]), handed the
-/// lease through a holder ([`DropOnPool`](super::DropOnPool)), `renamed`
-/// told of each plan it renamed. A job the pool never ran gives the lease
-/// back, which is let go here at once, never by its holder's own drop; every
-/// note is withdrawn, the move rolled back, and the answer is the failed
-/// task. A job that panicked took the lease with its unwind: every note is
-/// withdrawn, the turned move dropped (every flag and mark taken back, the
-/// folders left where they are, the fences lowered last), and the answer is
-/// the failed task.
+/// refusal lets the exclusive lease and the preview go at once, is rolled
+/// back and is the answer; and the comparison, on this task with no await
+/// since the verification
+/// ([`RewritePreview::stands`](chan_workspace::RewritePreview::stands)),
+/// which, where nothing changed the rename log since the preview read it,
+/// reserves the publication of the move's record and ends the loop with the
+/// exclusive lease and that reservation. Where the log moved (a
+/// reservation, a record or a rebuild's clear since the planning, or a
+/// publication reserved as it ran), the exclusive lease goes, nothing
+/// renamed and nothing noted, the link rewrite is planned again over the
+/// same plans under a shared re-entry ([`replan_links`]), and the loop goes
+/// back to the exclusive re-entry with that planning. No replan renews the
+/// cutoff, so once it has passed the next re-entry answers busy before it
+/// tries and the loop ends. A replan that fails holds nothing of the gate
+/// by its answer: the move is rolled back here, and the answer is the
+/// replan's, 503 `path_busy` for a busy re-entry or a planning that failed
+/// and the failed task for a job that did not return. Both ends of every
+/// item noted for `window` ([`note_move_ends`]), under the exclusive lease,
+/// each next to its rename. A test build's exclusive seam, once per item
+/// (`move_exclusive_hold`), the one await made under that lease. Then the
+/// rename job ([`rename_plans`]), handed the lease through a holder
+/// ([`DropOnPool`](super::DropOnPool)), the reservation and the preview,
+/// `renamed` told of each plan it renamed. A job the pool never ran gives
+/// the lease back, which is let go here at once, never by its holder's own
+/// drop, and the reservation and the preview go with the job; every note is
+/// withdrawn, the move rolled back, and the answer is the failed task. A job
+/// that panicked took the lease, the reservation and the preview with its
+/// unwind: every note is withdrawn, the turned move dropped (every flag and
+/// mark taken back, the folders left where they are, the fences lowered
+/// last), and the answer is the failed task.
 #[allow(clippy::too_many_arguments)]
 async fn rename_sealed_move(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     hold: MoveHold,
+    mut preview: chan_workspace::RewritePreview,
     items: &[TransferItem],
     window: Option<&str>,
     op: crate::path_gate::Op,
@@ -16963,18 +17025,35 @@ async fn rename_sealed_move(
     for item in items {
         move_gap_hold::run(workspace.root(), &item.from).await;
     }
-    let exclusive = match reenter_for_renames(&turned.fenced, op, Some(cutoff)).await {
-        Ok(exclusive) => exclusive,
-        Err(crate::path_gate::Busy) => {
+    let (exclusive, reservation) = loop {
+        let exclusive = match reenter_for_renames(&turned.fenced, op, Some(cutoff)).await {
+            Ok(exclusive) => exclusive,
+            Err(crate::path_gate::Busy) => {
+                drop(preview);
+                roll_back_move(workspace, turned, op, cutoff).await;
+                return Err(crate::error::path_busy_response());
+            }
+        };
+        if let Err(refusal) = verify_turned(state, &turned, &exclusive) {
+            drop(exclusive);
+            drop(preview);
             roll_back_move(workspace, turned, op, cutoff).await;
-            return Err(crate::error::path_busy_response());
+            return Err(*refusal);
         }
-    };
-    if let Err(refusal) = verify_turned(state, &turned, &exclusive) {
+        if let Some(reservation) = preview.stands() {
+            break (exclusive, reservation);
+        }
+        // The rename log moved since the planning read it: the link rewrite
+        // is planned again outside the exclusive lease.
         drop(exclusive);
-        roll_back_move(workspace, turned, op, cutoff).await;
-        return Err(*refusal);
-    }
+        preview = match replan_links(state, workspace, &mut turned, preview, op, cutoff).await {
+            Ok(replanned) => replanned,
+            Err(answer) => {
+                roll_back_move(workspace, turned, op, cutoff).await;
+                return Err(answer);
+            }
+        };
+    };
     let notes = note_move_ends(&state.self_writes, items, window);
     #[cfg(test)]
     for item in items {
@@ -16983,7 +17062,7 @@ async fn rename_sealed_move(
     let plans = std::mem::take(&mut turned.plans);
     let renaming = super::DropOnPool::new(exclusive).into_pool_job(label, {
         let workspace = Arc::clone(workspace);
-        move |exclusive| rename_plans(&workspace, exclusive, plans, renamed)
+        move |exclusive| rename_plans(&workspace, exclusive, plans, reservation, preview, renamed)
     });
     match renaming.await {
         Ok((lease, plans, renames)) => Ok(MoveRenamed {
@@ -17013,11 +17092,13 @@ async fn rename_sealed_move(
 }
 
 /// The way back of a turned move that renamed nothing: its last exclusive
-/// admission busy, its verification refused, or a rename job the pool never
-/// ran. Each token is settled as not moved, the documents' then the
-/// drawings'. Where the move made folders, and only there, the fenced value
-/// re-enters shared for `op`, up to [`DISK_WRITE_ADMISSIONS`] admissions,
-/// each a fresh one ending by the later of `cutoff`, the move's
+/// admission busy, its verification refused, a replan of its link rewrite
+/// whose shared re-entry was busy, whose planning failed or whose job did
+/// not return ([`replan_links`], rolled back by [`rename_sealed_move`]), or
+/// a rename job the pool never ran. Each token is settled as not moved, the
+/// documents' then the drawings'. Where the move made folders, and only there,
+/// the fenced value re-enters shared for `op`, up to [`DISK_WRITE_ADMISSIONS`]
+/// admissions, each a fresh one ending by the later of `cutoff`, the move's
 /// ([`MOVE_CUTOFF`]), and one admission wait from the rollback's start, so a
 /// move its cutoff refused still has one try to take them back and one with
 /// time left keeps up to three; and one job of the blocking pool, handed
@@ -17088,6 +17169,78 @@ async fn roll_back_move(
     }
     drop(provisional);
     drop(fenced);
+}
+
+/// Plan a turned move's link rewrite again, for its comparison before its
+/// renames ([`rename_sealed_move`]), once the rename log has moved since
+/// `stale`, its last planning, read it: a planning that met a publication
+/// reserved as it ran, or a reservation, a record or a rebuild's clear made
+/// since, may visit notes the log no longer leads to and miss notes it now
+/// leads to. The caller has let its exclusive lease go. In this order: one
+/// shared re-entry of the move's sealed keys as the fences' owner for `op`
+/// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)), one admission
+/// whose deadline is the earlier of one admission wait and `cutoff`, the
+/// move's ([`MOVE_CUTOFF`]), so once that has passed it answers busy before
+/// it tries; `stale` let go, its pins with it, before anything is planned;
+/// then one job of the blocking pool, which holds a share of the re-entered
+/// lease until it ends and is handed the move's plans, taken out of
+/// `turned` and given back with its answer, plans the link rewrite over
+/// those plans as the seal plans it
+/// ([`chan_workspace::Workspace::preview_rewrite`]): a note the registry
+/// holds a live session at is live
+/// ([`DocRegistry::get`](crate::doc_sessions::DocRegistry::get)), and its
+/// cancel is whether the cutoff has passed; then the re-entered lease goes.
+/// The answer is the new planning, and at its end the move holds nothing
+/// of the gate but its fences. It does not renew the cutoff.
+///
+/// A busy re-entry and a planning that failed, the cutoff's cancel among
+/// the causes and any other error logged at warn, answer 503 `path_busy`;
+/// a job that did not return answers its failed task, the plans gone with
+/// it. Every `Err` comes with the re-entered lease and the job's share let
+/// go, holding nothing of the gate, and leaves the rollback to the caller
+/// ([`roll_back_move`]), which consumes `turned` and re-enters the same
+/// sealed keys, which a lease still held here would hold back.
+async fn replan_links(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    turned: &mut TurnedMove,
+    stale: chan_workspace::RewritePreview,
+    op: crate::path_gate::Op,
+    cutoff: tokio::time::Instant,
+) -> Result<chan_workspace::RewritePreview, Response> {
+    let reentered = turned.fenced.reenter(op, Some(cutoff)).await;
+    // The earlier planning's pins go before anything is planned again.
+    drop(stale);
+    let Ok(lease) = reentered else {
+        return Err(crate::error::path_busy_response());
+    };
+    let plans = std::mem::take(&mut turned.plans);
+    let replanned = run_blocking("replan a move's links", {
+        let (workspace, sessions) = (Arc::clone(workspace), Arc::clone(&state.doc_sessions));
+        // The job holds a share of the lease, so the sealed keys stay held
+        // until its planning ends.
+        let cover = lease.share();
+        move || {
+            let _cover = cover;
+            let live = |path: &str| sessions.get(path).is_some();
+            let passed = || tokio::time::Instant::now() >= cutoff;
+            let planned = workspace.preview_rewrite(&plans, &live, &passed);
+            (plans, planned)
+        }
+    })
+    .await;
+    drop(lease);
+    let (plans, planned) = replanned.map_err(IntoResponse::into_response)?;
+    turned.plans = plans;
+    planned.map_err(|error| {
+        if !matches!(error, chan_workspace::ChanError::Cancelled) {
+            tracing::warn!(
+                %error,
+                "a move's link rewrite could not be planned again: nothing was moved"
+            );
+        }
+        crate::error::path_busy_response()
+    })
 }
 
 /// Write every live document and drawing session at a source path, or
@@ -17277,20 +17430,31 @@ async fn write_sessions_a_move_takes(
 /// ends and runs where no folder is missing too, first looks at `cutoff`,
 /// the move's ([`MOVE_CUTOFF`]), on its own thread, then makes `missing`,
 /// the folders the move's destination lacks, shallowest first, each by one
-/// exclusive mkdir ([`make_folders`]), and then plans the rename of each of
+/// exclusive mkdir ([`make_folders`]), then plans the rename of each of
 /// `items`, in request order, requiring the destination class `class`
 /// ([`chan_workspace::Workspace::plan_rename`]): what the rename checks, the
 /// source and the folder the destination is named in by their identities,
 /// and the walk of a folder source, which asks with each entry it walks
-/// whether the cutoff has passed. The token of each folder a mkdir made and
-/// every plan go into `hold`, for the move's renames and the take-back of
-/// its folders where it renames nothing. A folder already there is
-/// another program's: it confers nothing, and the move goes on into it.
+/// whether the cutoff has passed. Once every item is planned, a test build
+/// runs the step a test set for the empty path (`move_rewrite_step`), and
+/// the job plans the move's link rewrite over those plans, recorded nowhere
+/// ([`chan_workspace::Workspace::preview_rewrite`]): it reads the rename log
+/// with its revision, then the graph's link edges into the old paths in one
+/// snapshot, takes as live each note the registry holds a live session at,
+/// asked as it classifies the note
+/// ([`DocRegistry::get`](crate::doc_sessions::DocRegistry::get)), and takes
+/// the identity of every other note, asking whether the cutoff has passed
+/// before each graph batch and each look. The token of each folder a mkdir
+/// made and every plan go into `hold`, for the move's renames and the
+/// take-back of its folders where it renames nothing, and the answer is the
+/// planned link rewrite, for the move's comparison before its renames
+/// ([`rename_sealed_move`]). A folder already there is another program's:
+/// it confers nothing, and the move goes on into it.
 ///
 /// The job ends the move with nothing renamed at the first of these, takes
 /// back the folders it made ([`take_back_folders`]) and answers: the cutoff
-/// passed at its first look or in a walk
-/// ([`chan_workspace::ChanError::Cancelled`]), 503 `path_busy` with
+/// passed at its first look, in a walk or in the planning of the link
+/// rewrite ([`chan_workspace::ChanError::Cancelled`]), 503 `path_busy` with
 /// `Retry-After: 1`; a plan of a folder above deletes that have not finished
 /// ([`chan_workspace::RenamePlan::unsettled`]), refused before any later item
 /// is planned ([`unfinished_delete_refusal`]), since a rename of that folder
@@ -17299,7 +17463,11 @@ async fn write_sessions_a_move_takes(
 /// its folder ([`chan_workspace::RenamePlan::unread`]), refused the same way
 /// ([`unread_entries_refusal`]), since a rename of that folder would carry
 /// what its plan, its record and its link rewrite do not know; a mkdir or a
-/// plan that fails, that failure as it is ([`err_from`]).
+/// plan that fails, that failure as it is ([`err_from`]); and, every item
+/// planned, a planning of the link rewrite that failed otherwise (a graph
+/// that could not be opened or read, a reader checkout that timed out), 503
+/// `path_busy` with `Retry-After: 1`, logged at warn, since a move whose
+/// link rewrite was not planned in full is not made.
 /// A job the pool does not run, or that panics, is answered as a failed
 /// task. Each way the caller drops the hold with that answer, every flag and
 /// mark with it. Before the job is spawned, `missing` is registered as
@@ -17314,16 +17482,17 @@ async fn seal_move(
     class: RenameDestination,
     missing: Vec<String>,
     cutoff: tokio::time::Instant,
-) -> Result<(), Response> {
+) -> Result<chan_workspace::RewritePreview, Response> {
     let pairs: Vec<(String, String)> = items
         .iter()
         .map(|item| (item.from.clone(), item.to.clone()))
         .collect();
     hold.provisional = Some(state.provisional_folders.hold(&missing));
     let sealed = run_blocking("seal a move", {
-        let workspace = Arc::clone(workspace);
+        let (workspace, sessions) = (Arc::clone(workspace), Arc::clone(&state.doc_sessions));
         // The job holds a share of the lease, so the folders it makes, and
-        // takes back where it stops, stay held until it ends.
+        // takes back where it stops, stay held until it ends, and so does
+        // every key its planning of the link rewrite reads under.
         let cover = hold.paths.lease.share();
         move || {
             let _cover = cover;
@@ -17356,15 +17525,28 @@ async fn seal_move(
                 take_back_folders(&workspace, &made, "move");
                 return Err(stop);
             }
-            Ok((made, plans))
+            // A test's step for the empty path runs here, inside the job.
+            #[cfg(test)]
+            move_rewrite_step::run(workspace.root(), "");
+            let live = |path: &str| sessions.get(path).is_some();
+            match workspace.preview_rewrite(&plans, &live, &passed) {
+                Ok(preview) => Ok((made, plans, preview)),
+                Err(error) => {
+                    take_back_folders(&workspace, &made, "move");
+                    Err(match error {
+                        chan_workspace::ChanError::Cancelled => SealStop::Failed(error),
+                        error => SealStop::Unplanned(error),
+                    })
+                }
+            }
         }
     })
     .await;
     match sealed {
-        Ok(Ok((made, plans))) => {
+        Ok(Ok((made, plans, preview))) => {
             hold.folders = made;
             hold.plans = plans;
-            Ok(())
+            Ok(preview)
         }
         Ok(Err(SealStop::Failed(chan_workspace::ChanError::Cancelled))) => {
             Err(crate::error::path_busy_response())
@@ -17374,21 +17556,32 @@ async fn seal_move(
             Err(unfinished_delete_refusal("moved", &from, &sources))
         }
         Ok(Err(SealStop::Unread { from, unread })) => Err(unread_entries_refusal(&from, unread)),
+        Ok(Err(SealStop::Unplanned(error))) => {
+            tracing::warn!(
+                %error,
+                "a move's link rewrite could not be planned: nothing was moved"
+            );
+            Err(crate::error::path_busy_response())
+        }
         Err(failed) => Err(failed.into_response()),
     }
 }
 
-/// Why a move's seal job ([`seal_move`]) stopped before it planned every
-/// item, the folders it made taken back.
+/// Why a move's seal job ([`seal_move`]) ended the move with nothing
+/// renamed, the folders it made taken back.
 enum SealStop {
     /// A mkdir or a plan failed, or the move's cutoff had passed
-    /// ([`chan_workspace::ChanError::Cancelled`]).
+    /// ([`chan_workspace::ChanError::Cancelled`]) at the job's first look, in
+    /// a walk or in the planning of the link rewrite.
     Failed(chan_workspace::ChanError),
     /// Deletes under the folder `from` had not finished: `sources`, theirs.
     Unsettled { from: String, sources: Vec<String> },
     /// The walk of the folder `from` could not read `unread` entries under
     /// it.
     Unread { from: String, unread: usize },
+    /// Every item was planned, and the planning of the link rewrite over
+    /// those plans failed with this error, the cutoff's cancel aside.
+    Unplanned(chan_workspace::ChanError),
 }
 
 /// The refusal, 409 with the code `delete_unfinished`, `sources` in `paths`
@@ -17474,7 +17667,7 @@ fn withdraw_unmoved_notes(
 
 /// What a move's link rewrite did ([`rewrite_moved_links`]): the notes it
 /// rewrote, and those it could not rewrite or left unvisited, each in the
-/// order listed.
+/// order of its targets.
 #[derive(Default)]
 struct MovedLinks {
     rewritten: Vec<String>,
@@ -17483,60 +17676,42 @@ struct MovedLinks {
 
 /// Rewrite the links that the renames `rewrite` recorded leave naming old
 /// paths, once the move has let its admission go, by `cutoff`, the move's
-/// ([`MOVE_CUTOFF`]). One job of the blocking pool, which holds nothing of
-/// the gate and touches no file, lists the notes
-/// ([`chan_workspace::Workspace::rewrite_candidates`], given no live path,
-/// its cancel whether the cutoff has passed), and this waits for it no
-/// longer than the cutoff. Then each listed note is visited once, in the
-/// order listed and one at a time, under an admission of its own key that
-/// ends by the cutoff ([`rewrite_note`]), and never again, with nothing of
-/// the gate held between two notes. A note rewritten is in `rewritten`; a
+/// ([`MOVE_CUTOFF`]). The notes are `rewrite`'s targets, planned before the
+/// renames and projected through those recorded ([`MoveRewrite`]), sorted by
+/// path and each once; every target, its pin with it, is let go before the
+/// first visit, and each visit judges its note afresh. Each note is visited
+/// once, in that order and one at a time, under an admission of its own key
+/// that ends by the cutoff ([`rewrite_note`]), and never again, with nothing
+/// of the gate held between two notes. A note rewritten is in `rewritten`; a
 /// note not admitted (by its deadline, or at once past the cutoff or in a
 /// closed gate), missing, changed by another writer, whose rewrite failed,
 /// or after whose failure the new text may have landed, is in `conflicts`;
 /// a note left as it is, not indexed or not UTF-8 is in neither.
 ///
 /// Three things end the pass early, each leaving the note at hand and every
-/// note listed after it in `conflicts`, none of those after it admitted: a
-/// close of the editors found at a note, which is admitted and neither noted
-/// nor read; the cutoff passed at the look taken before each note, the note
-/// at hand not admitted either; and a note's job not answered by the cutoff,
+/// note after it in `conflicts`, none of those after it admitted: a close of
+/// the editors found at a note, which is admitted and neither noted nor
+/// read; the cutoff passed at the look taken before each note, the note at
+/// hand not admitted either; and a note's job not answered by the cutoff,
 /// which is left to its own end under the note's lease, so that note may
-/// hold the new text a moment after the answer. A candidate list the graph
-/// left incomplete is visited as it is. One the listing could not make, the
-/// cutoff's cancel among the causes, and one not answered by the cutoff
-/// rewrite nothing and list nothing, each logged at warn, the unanswered one
-/// by a line of its own, its job left to end by itself. The answer is what
-/// it did, or the failed task where a job, the listing's or a note's, did
-/// not return while it was waited for, which ends the pass.
+/// hold the new text a moment after the answer. The answer is what it did,
+/// or the failed task where a note's job did not return while it was waited
+/// for, which ends the pass.
 async fn rewrite_moved_links(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
-    rewrite: chan_workspace::RewritePlan,
+    rewrite: MoveRewrite,
     cutoff: tokio::time::Instant,
 ) -> Result<MovedLinks, Response> {
     use chan_workspace::RewriteStep;
-    let rewrite = Arc::new(rewrite);
-    let listing = run_blocking("rewrite a move's links", {
-        let (workspace, rewrite) = (Arc::clone(workspace), Arc::clone(&rewrite));
-        move || {
-            #[cfg(test)]
-            move_rewrite_step::run(workspace.root(), "");
-            workspace.rewrite_candidates(&rewrite, &[], &|| tokio::time::Instant::now() >= cutoff)
-        }
-    });
+    let MoveRewrite { plan, targets } = rewrite;
+    // Each target goes as its path is taken, so no pin is held from here.
+    let paths: Vec<String> = targets
+        .into_iter()
+        .map(|target| target.path().to_owned())
+        .collect();
+    let rewrite = Arc::new(plan);
     let mut links = MovedLinks::default();
-    let Ok(listed) = tokio::time::timeout_at(cutoff, listing).await else {
-        tracing::warn!("a move's link rewrite did not list its notes by its cutoff");
-        return Ok(links);
-    };
-    let paths = match listed.map_err(IntoResponse::into_response)? {
-        Ok(candidates) => candidates.paths,
-        Err(error) => {
-            tracing::warn!(%error, "a move's link rewrite could not list its notes");
-            return Ok(links);
-        }
-    };
     let mut paths = paths.into_iter();
     while let Some(path) = paths.next() {
         if tokio::time::Instant::now() >= cutoff {
@@ -17710,15 +17885,16 @@ async fn rewrite_note(
 /// fenced value last, whose claim lowers the fences; a task that unwinds or
 /// is dropped before then lowers the fences last too. None of this reads
 /// `cutoff`, the move's ([`MOVE_CUTOFF`]). Then, where the job recorded
-/// renames, their links are rewritten with nothing of the move held, each
-/// note under an admission of its own key, by the cutoff, whatever the
-/// settle answered and whatever was refused after them
-/// ([`rewrite_moved_links`]). The answer is, in this order of precedence:
-/// the settle's error; the first refused rename's answer
+/// renames, their links are rewritten with nothing of the move held, the
+/// notes those that were planned before the renames and projected through
+/// those recorded ([`MoveRewrite`]), each note under an admission of its own
+/// key, by the cutoff, whatever the settle answered and whatever was refused
+/// after them ([`rewrite_moved_links`]). The answer is, in this order of
+/// precedence: the settle's error; the first refused rename's answer
 /// ([`MoveRenames::refusal`]), with no partial array, the items before it
-/// moved, settled, recorded and rewritten; the failed task of a job of the
-/// rewrite. Otherwise it is the plans, the renames and the rewrite's lists,
-/// for the route to answer from.
+/// moved, settled, recorded and rewritten; the failed task of a note's job
+/// of the rewrite. Otherwise it is the plans, the renames and the rewrite's
+/// lists, for the route to answer from.
 async fn finish_move(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -17917,12 +18093,13 @@ pub async fn api_move(
     if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
         return workspace_post_tag_refusal();
     }
-    // The seal, the renames, and the link rewrite's listing and each of its
-    // notes run as jobs of the blocking pool: the seal walks a folder source
-    // and the rewrite reads and writes each note it visits synchronously,
-    // which on a big folder's move can take a few hundred ms, and keeping
-    // them off the runtime's workers keeps them from blocking other requests
-    // meanwhile.
+    // The seal, which also plans the link rewrite, a replan of the link
+    // rewrite, the renames and each note's visit run as jobs of the blocking
+    // pool: the seal walks a folder source and reads the graph, a replan
+    // reads it again, and the rewrite reads and writes each note it visits
+    // synchronously, which on a big folder's move can take a few hundred ms,
+    // and keeping them off the runtime's workers keeps them from blocking
+    // other requests meanwhile.
     let workspace = match state.try_workspace() {
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
@@ -17981,7 +18158,7 @@ pub async fn api_move(
             Ok(hold) => hold,
             Err(refusal) => return refusal,
         };
-        if let Err(refusal) = seal_move(
+        let preview = match seal_move(
             &state,
             &mut hold,
             &workspace,
@@ -17992,12 +18169,14 @@ pub async fn api_move(
         )
         .await
         {
-            return refusal;
-        }
+            Ok(preview) => preview,
+            Err(refusal) => return refusal,
+        };
         let renamed = match rename_sealed_move(
             &state,
             &workspace,
             hold,
+            preview,
             &items,
             window.window(),
             crate::path_gate::Op::Move,
@@ -18178,7 +18357,7 @@ pub async fn api_fs_transfer(
                     Ok(hold) => hold,
                     Err(refusal) => return refusal,
                 };
-                if let Err(refusal) = seal_move(
+                let preview = match seal_move(
                     &state,
                     &mut hold,
                     &workspace,
@@ -18189,13 +18368,15 @@ pub async fn api_fs_transfer(
                 )
                 .await
                 {
-                    return refusal;
-                }
+                    Ok(preview) => preview,
+                    Err(refusal) => return refusal,
+                };
                 let noted_for = source_w.clone();
                 let renamed = match rename_sealed_move(
                     &state,
                     &workspace,
                     hold,
+                    preview,
                     &plan.items,
                     source_w.as_deref(),
                     crate::path_gate::Op::Transfer,
@@ -50474,16 +50655,22 @@ mod text_safety_tests {
         );
     }
 
-    /// A move whose link rewrite's listing is at or past the cutoff rewrites
-    /// nothing and lists nothing: with the cutoff passed while the move waits
-    /// at its settle seam, so its listing is asked once the cutoff has
-    /// passed, and with the listing's job held inside it until the cutoff has
-    /// passed, the move answers 200 with its rename and both lists empty, and
-    /// the note that links to the moved file keeps its old link.
+    /// A move whose cutoff passes while it plans its link rewrite renames
+    /// nothing, and one whose cutoff passes once its renames are recorded
+    /// visits no note. With the cutoff passed while the move waits at its
+    /// settle seam, the move answers 200 with its rename, nothing rewritten,
+    /// and the notes planned for its rewrite, the note that links to the
+    /// moved file and the moved file at its new path, in `conflicts`; the
+    /// note keeps its old link. With the cutoff passed while the move's seal
+    /// job is held at its step, once its plans are made and before it plans
+    /// its link rewrite, the planning is cancelled: the move answers 503
+    /// `path_busy` with `Retry-After: 1`, the file is at its name and nothing
+    /// at its destination, the note is unchanged, no rename is recorded, and
+    /// nothing is held.
     #[tokio::test(start_paused = true)]
     async fn a_moves_listing_at_its_cutoff_rewrites_nothing_and_lists_nothing() {
-        let mut answers = Vec::new();
-        let mut expected = Vec::new();
+        use super::doc_divert_tests::{answered, path_busy};
+        let mut readings = Vec::new();
         for arm in ["passed at the settle", "unanswered"] {
             let (_cfg, root, state) = noting_app();
             let workspace = state.try_workspace().unwrap();
@@ -50491,10 +50678,21 @@ mod text_safety_tests {
             workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
             workspace.index_file("index.md").unwrap();
             workspace.create_dir("shelf").unwrap();
-            let (go, wait) = std::sync::mpsc::channel::<()>();
-            let (entered, at_listing) = tokio::sync::oneshot::channel();
-            let (at_settle, settle) = super::move_settle_hold::hold(workspace.root(), "a.md");
-            if arm == "unanswered" {
+            let request = || {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    answered(
+                        &state,
+                        "POST",
+                        "/api/move",
+                        r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                    )
+                    .await
+                })
+            };
+            let moving = if arm == "unanswered" {
+                let (go, wait) = std::sync::mpsc::channel::<()>();
+                let (entered, at_planning) = tokio::sync::oneshot::channel();
                 super::move_rewrite_step::set(
                     workspace.root(),
                     "",
@@ -50503,55 +50701,192 @@ mod text_safety_tests {
                         let _ = wait.recv();
                     }),
                 );
-            }
-            let mut moving = tokio::spawn({
-                let state = Arc::clone(&state);
-                async move {
-                    http(
-                        &state,
-                        "POST",
-                        "/api/move",
-                        r#"{"from":"a.md","to":"shelf/a.md"}"#,
-                    )
-                    .await
-                }
-            });
-            at_move_seam("settle", "a.md", at_settle, &mut moving).await;
-            if arm == "unanswered" {
-                assert!(settle.send(()).is_ok(), "the move waits at its settle");
-                at_move_seam("listing", "a.md", at_listing, &mut moving).await;
+                let mut moving = request();
+                at_move_seam("planning", "a.md", at_planning, &mut moving).await;
                 tokio::time::advance(super::MOVE_CUTOFF).await;
+                drop(go);
+                moving
             } else {
+                let (at_settle, settle) = super::move_settle_hold::hold(workspace.root(), "a.md");
+                let mut moving = request();
+                at_move_seam("settle", "a.md", at_settle, &mut moving).await;
                 tokio::time::advance(super::MOVE_CUTOFF).await;
                 assert!(settle.send(()).is_ok(), "the move waits at its settle");
-            }
-            let answered_first = within_ten_seconds(|| moving.is_finished()).await;
-            drop(go);
-            let answer = moving.await.unwrap();
-            answers.push((
+                moving
+            };
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+                .await
+                .expect("the move is answered")
+                .unwrap();
+            let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+            readings.push((
                 arm,
-                answered_first,
                 answer,
-                std::fs::read_to_string(root.path().join("index.md")).ok(),
-            ));
-            expected.push((
-                arm,
-                true,
-                (
-                    StatusCode::OK,
-                    json!({
-                        "renamed": [["a.md", "shelf/a.md"]],
-                        "rewritten": [],
-                        "conflicts": [],
-                    }),
-                ),
-                Some("see [a](a.md)\n".to_owned()),
+                read("a.md"),
+                read("shelf/a.md"),
+                read("index.md"),
+                recorded_renames(&workspace),
+                held_by_gate(&state),
             ));
         }
         assert_eq!(
-            answers, expected,
-            "(arm, the move answered with its listing's job still held, (the status, the \
-             answer), index.md)"
+            readings,
+            vec![
+                (
+                    "passed at the settle",
+                    (
+                        StatusCode::OK,
+                        None,
+                        json!({
+                            "renamed": [["a.md", "shelf/a.md"]],
+                            "rewritten": [],
+                            "conflicts": ["index.md", "shelf/a.md"],
+                        }),
+                    ),
+                    None,
+                    Some("a\n".to_owned()),
+                    Some("see [a](a.md)\n".to_owned()),
+                    renames(&[("a.md", "shelf/a.md")]),
+                    (0, true, true),
+                ),
+                (
+                    "unanswered",
+                    path_busy(),
+                    Some("a\n".to_owned()),
+                    None,
+                    Some("see [a](a.md)\n".to_owned()),
+                    None,
+                    (0, true, true),
+                ),
+            ],
+            "(arm, (the status, the Retry-After header, the answer), a.md, shelf/a.md, \
+             index.md, the rename log, what the gate holds)"
+        );
+    }
+
+    /// A move whose link rewrite cannot be planned is refused before any
+    /// rename. With every graph batch of the planning failing, the move of
+    /// t.md, which n.md links to, into the folder u it lacks answers 503
+    /// `path_busy` with `Retry-After: 1`: t.md is at its name, the folder
+    /// its seal made is taken back, n.md is unchanged, no rename is recorded
+    /// and nothing is held. With the fault lifted, the same move answers 200
+    /// with n.md rewritten.
+    #[tokio::test]
+    async fn an_incomplete_plan_refuses_the_move_before_any_rename() {
+        use super::doc_divert_tests::{answered, path_busy};
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
+        workspace.index_file("n.md").unwrap();
+        let move_t = r#"{"from":"t.md","to":"u/t.md"}"#;
+        let fault = chan_workspace::workspace::rewrite_preview_hooks::fail_graph(&workspace);
+        let refused = answered(&state, "POST", "/api/move", move_t).await;
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        let after_refusal = (
+            refused,
+            read("t.md"),
+            root.path().join("u").exists(),
+            read("n.md"),
+            recorded_renames(&workspace),
+            held_by_gate(&state),
+        );
+        drop(fault);
+        let moved = http(&state, "POST", "/api/move", move_t).await;
+        assert_eq!(
+            (after_refusal, moved),
+            (
+                (
+                    path_busy(),
+                    Some("t\n".to_owned()),
+                    false,
+                    Some("see [t](t.md)\n".to_owned()),
+                    None,
+                    (0, true, true),
+                ),
+                (
+                    StatusCode::OK,
+                    json!({
+                        "renamed": [["t.md", "u/t.md"]],
+                        "rewritten": ["n.md"],
+                        "conflicts": [],
+                    }),
+                ),
+            ),
+            "((the refused move's status, Retry-After header and answer, t.md, u made, n.md, \
+             the rename log, what the gate holds), (the status, the answer) of the move once \
+             the fault is lifted)"
+        );
+    }
+
+    /// A move whose rename log another move changes in its gap plans its
+    /// link rewrite again before its renames. Held at its gap, the move of
+    /// t.md, which n.md links to, into the folder u lets another move go to
+    /// its end. Where that move renames n.md to m.md, the first move, let
+    /// go, answers 200 with m.md rewritten to name u/t.md, and nothing is at
+    /// n.md. Where it renames z.md, which links to nothing and which nothing
+    /// links to, to z2.md, the first move answers 200 with n.md rewritten,
+    /// and z2.md is as it was and in neither list.
+    #[tokio::test]
+    async fn a_gap_rename_of_a_candidate_replans_the_move() {
+        let mut readings = Vec::new();
+        for (arm, from, to) in [
+            ("a candidate renamed", "n.md", "m.md"),
+            ("an unrelated file renamed", "z.md", "z2.md"),
+        ] {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("t.md", "t\n").unwrap();
+            workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
+            workspace.write_text("z.md", "z\n").unwrap();
+            workspace.index_file("n.md").unwrap();
+            let (moving, release) = held_move(&state, "t.md", "u/t.md").await;
+            let in_gap = http(
+                &state,
+                "POST",
+                "/api/move",
+                &json!({ "from": from, "to": to }).to_string(),
+            )
+            .await;
+            let first = release_move(moving, release).await;
+            let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+            readings.push((
+                arm,
+                in_gap,
+                first,
+                read("n.md"),
+                read("m.md"),
+                read("z2.md"),
+            ));
+        }
+        let moved = |from: &str, to: &str, rewritten: &[&str]| {
+            (
+                StatusCode::OK,
+                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+            )
+        };
+        assert_eq!(
+            readings,
+            vec![
+                (
+                    "a candidate renamed",
+                    moved("n.md", "m.md", &[]),
+                    moved("t.md", "u/t.md", &["m.md"]),
+                    None,
+                    Some("see [t](u/t.md)\n".to_owned()),
+                    None,
+                ),
+                (
+                    "an unrelated file renamed",
+                    moved("z.md", "z2.md", &[]),
+                    moved("t.md", "u/t.md", &["n.md"]),
+                    Some("see [t](u/t.md)\n".to_owned()),
+                    None,
+                    Some("z\n".to_owned()),
+                ),
+            ],
+            "(arm, (the status, the answer) of the move in the gap, of the held move once let \
+             go, n.md, m.md, z2.md)"
         );
     }
 
