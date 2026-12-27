@@ -943,3 +943,46 @@ describe("a board whose record found its file gone, back with its file when a se
       .toEqual({ writes: [{ path: A, text: DRAWN, token: SCENE_MTIME }], line: null, pushInDoubt: false });
   });
 });
+
+describe("a board's record that hears a move on its way on its lookup", () => {
+  test("a move on its way heard while the record's echoed first snapshot with no file time waits: the record dials the old path again with the same id and resume=1, the board is not stopped, and once that dial's snapshot proves the file there the text typed in Source is written once there", async () => {
+    const write = spyWrites();
+    spyReads([]);
+    const tab = installBoard();
+    const { client, lookup } = lookingUpFromSource(tab);
+    lookup.frame(echoedSnapshot(lookup, [sceneElement("there")], { mtime_ns: null }));
+    lookup.frame(moved(A, B, client, intent(1), false));
+    const dials = sceneSockets.length;
+    for (let waited = 0; sceneSockets.length === dials && waited < 30_000; waited += 50) vi.advanceTimersByTime(50);
+    const redials = sceneSockets.slice(dials).map(dialOf);
+    const atRedial = { closed: lookup.closedByClient, sent: lookup.sent.length, unsaved: readTab(tab.id)?.unresolvedLiveSave === true };
+    const redial = sceneSockets.length > dials ? lastSceneSocket() : null;
+    if (redial !== null) {
+      redial.open();
+      redial.hello();
+      redial.frame(echoedSnapshot(redial, [sceneElement("there")]));
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ redials, atRedial, path: readTab(tab.id)?.path, writes: writesOf(write).map((w) => ({ path: w.path, text: w.text })) }).toEqual({
+      redials: [followDial(A, client)],
+      atRedial: { closed: true, sent: 0, unsaved: false },
+      path: A,
+      writes: [{ path: A, text: TYPED }],
+    });
+  });
+
+  test("a move on its way heard on the record's lookup after the hello and before any snapshot stops the board (control)", async () => {
+    const write = spyWrites();
+    spyReads([]);
+    const tab = installBoard();
+    const { client, lookup } = lookingUpFromSource(tab);
+    lookup.frame(moved(A, B, client, intent(1), false));
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+    await autosave(tab);
+
+    expect({ dialed: sceneSockets.length - dials, closed: lookup.closedByClient, unsaved: readTab(tab.id)?.unresolvedLiveSave === true, line: lineShows(tab), writes: write.mock.calls.length })
+      .toEqual({ dialed: 0, closed: true, unsaved: true, line: true, writes: 0 });
+  });
+});

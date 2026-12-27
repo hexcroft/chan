@@ -698,9 +698,9 @@ const BOARD_FOLLOW_MAX_HOPS = 8;
 
 /// One socket of a board, as its answers are read: the path it dialed, the
 /// client id it opted in with, whether the frame read is its first answer
-/// after the hello, and whether it counts as answered: on a session's
-/// socket, its first snapshot echoed the board's id, taken or held for the
-/// no-file rule's wait.
+/// after the hello, and whether it counts as answered: its first snapshot
+/// echoed the board's id, taken on a session's socket, or held for the
+/// no-file rule's wait on a session's socket or the record's.
 type BoardAttempt = {
   readonly path: string;
   readonly client: string | null;
@@ -3972,9 +3972,12 @@ class RecordFollow {
   }
 
   /// The current socket as its answers are read. Its first snapshot ends the
-  /// follow, so none was ever taken.
+  /// follow, so none was ever taken, but one held for the no-file rule's wait
+  /// (`onSnapshot`) passed its echo on this socket, so the socket counts as
+  /// answered: a move on its way heard during that wait has the record dial
+  /// the phase again, the held snapshot let go with the socket.
   private attempt(): BoardAttempt {
-    return { path: this.dialedPath, client: this.record.client, firstAnswer: this.answers === 1, answered: false };
+    return { path: this.dialedPath, client: this.record.client, firstAnswer: this.answers === 1, answered: this.noFileSnapshot !== null };
   }
 
   private onFrame(f: ServerFrame): void {

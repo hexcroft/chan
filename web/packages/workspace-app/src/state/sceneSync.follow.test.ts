@@ -668,6 +668,21 @@ describe("a board that hears a move on its way before its first snapshot is take
       .toEqual({ dials: [followDial(A, client)], handed: 0, sent: [], tokens: before, unsaved: false, line: false });
   });
 
+  test("a move on its way heard while the lookup's echoed first snapshot with no file time waits, the board's follow of a move already running: the board looks the old path up again with the same id and resume=1, is not stopped, and neither takes nor sends anything of the held snapshot", () => {
+    const tab = installBoard();
+    const { canvas, client, lookup } = lookingUp(tab);
+    const tokens = () => ({ version: readTab(tab.id)?.authorityVersion ?? null, mtimeNs: readTab(tab.id)?.savedMtimeNs ?? null });
+    const before = tokens();
+    const handed = canvas.snapshots.length;
+    lookup.frame(echoedSnapshot(lookup, [sceneElement("held")], { mtime_ns: null }));
+    lookup.frame(moved(A, B, client, intent(1), false));
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(SCENE_FLUSH_TIMEOUT_MS + 1);
+
+    expect({ dials: sceneSockets.slice(dials).map(dialOf), handed: canvas.snapshots.length - handed, sent: lookup.sent, tokens: tokens(), ...saveLine(tab) })
+      .toEqual({ dials: [followDial(A, client)], handed: 0, sent: [], tokens: before, unsaved: false, line: false });
+  });
+
   test("a move on its way heard after the hello and before any snapshot stops the board (control)", () => {
     const tab = installBoard();
     const { sock, client } = greetedBoard(tab);
