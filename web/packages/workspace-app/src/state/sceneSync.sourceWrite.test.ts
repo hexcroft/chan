@@ -397,6 +397,57 @@ describe("a degraded board's claims once a write of its text is answered while i
 
     expect({ pushed: pushedOn(next), redPushes: redPushes() }).toEqual({ pushed: [offered], redPushes: 0 });
   });
+
+  test("red picked on a degraded board whose socket stays open, its Cmd+S sent and held, then the grid picked; the socket lost and the next one's snapshot in before the answer, so the session offers both picks in one push; then the write lands and that push is acked: the session holds no claim, and a peer's later change of the grid reaches the board (regression control)", async () => {
+    const route = filesRoute(WRITTEN, true);
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    session.degrade();
+    pick(canvas, RED);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    pick(canvas, GRID);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE }));
+    expect(pushedOn(next), "fixture: the next socket's snapshot has the session offer both picks").toEqual([{ ...WHITE, ...RED, ...GRID }]);
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    next.frame({ type: "push-ok", changed: true, version: 2 });
+    next.frame({ type: "update", version: 3, elements: [], appState: { ...BLUE, gridModeEnabled: false } });
+
+    expect({ claimed: session.closeReading().appStateClaim, handed: canvas.updates.at(-1)?.appState })
+      .toEqual({ claimed: false, handed: { ...BLUE, gridModeEnabled: false } });
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, its Cmd+S of a text that names blue sent and taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, then the stroke's push acked: the push that waited goes out with the authority's blue and nothing of red", async () => {
+    const route = filesRoute(UNFLUSHED, true);
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    pick(canvas, RED);
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+      .toEqual({ pushed: [undefined], queued: true });
+    session.degrade();
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    sock.frame({ type: "update", version: 3, elements: [], appState: BLUE });
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    sock.frame({ type: "push-ok", changed: true, version: 4 });
+
+    expect({ pushed: pushedOn(sock), redPushes: redPushes(), claimed: session.closeReading().appStateClaim })
+      .toEqual({ pushed: [undefined, BLUE], redPushes: 0, claimed: false });
+  });
 });
 
 describe("a board's background pick acked after the board left for Source", () => {

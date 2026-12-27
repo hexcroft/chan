@@ -1022,8 +1022,10 @@ type QueuedPush = {
   /// For a queued one they are what the drain lays over the authority's
   /// appState: every offer that joined the queue added its keys, and none
   /// is dropped while the push waits unless a conflict resolution takes
-  /// the disk or Restore replaces a board that adopted no live scene.
-  /// Both end the claim and empty the push's appState (`endAppStateClaim`).
+  /// the disk or Restore replaces a board that adopted no live scene, which
+  /// end the claim and empty the push's appState (`endAppStateClaim`), or a
+  /// write of the tab's text covers them while the push carries the
+  /// session's claim (`retireAppStateClaimTo`).
   claim: WireAppState | null;
   /// The revision each key of `claim` had as the push went on the wire
   /// (`sendPush`): the change of the key its ack confirms. A key picked again
@@ -2365,8 +2367,22 @@ export class SceneSession {
   /// has none of them laid over it or offered. A claim changed since stays.
   retireCoveredClaims(bound: number): void {
     const left = claimsLeftPast(this.record, bound, this.appStateClaim, this.unboundClaims);
-    this.appStateClaim = left.appState;
+    this.retireAppStateClaimTo(left.appState);
     this.unboundClaims = left.unbound;
+  }
+
+  /// Make `left`, what a retirement leaves of this window's appState claim,
+  /// the claim. A push on the wire or queued that carried the claim it
+  /// replaces carries `left` from here: the ack of the one on the wire ends
+  /// the claim by identity, as it would have ended the claim it carried,
+  /// and the queued one's drain lays only `left` over the authority's
+  /// appState, so no key the retirement ended goes out again in it.
+  private retireAppStateClaimTo(left: WireAppState | null): void {
+    const was = this.appStateClaim;
+    if (left === was) return;
+    this.appStateClaim = left;
+    if (this.unacked !== null && this.unacked.claim === was) this.unacked.claim = left;
+    if (this.queued !== null && this.queued.claim === was) this.queued.claim = left;
   }
 
   /// Whether the session sends no push for now and its board keeps what it
