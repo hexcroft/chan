@@ -115,6 +115,7 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	drafts::tests::a_merge_that_succeeds_leaves_no_stage_beside_its_target_and_retires_the_draft \
 	drafts::tests::a_merge_refused_midway_leaves_no_stage_beside_its_target_and_keeps_the_draft \
 	drafts::tests::a_new_directory_promotion_that_fails_at_its_publication_leaves_no_stage_and_keeps_the_draft \
+	workspace::recovered_original_tests::a_staged_original_publishes_whole_at_a_free_name_by_the_native_rename \
 	mini_workspace::tests::move_plain_refuses_a_file_created_inside_the_race_window \
 	mini_workspace::tests::move_plain_refuses_an_empty_directory_created_inside_the_race_window \
 	mini_workspace::tests::copy_plain_refuses_a_file_created_inside_the_race_window \

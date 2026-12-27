@@ -5031,6 +5031,75 @@ impl Workspace {
         Ok(kept)
     }
 
+    /// Stage the file `side`'s look opened as a recovered original that
+    /// `note` describes, for a caller about to drop that side for another
+    /// text, refusing more than `cap` bytes (the caller's transfer ceiling,
+    /// [`Self::transfer_max_bytes`]). `side` is [`Self::classify_side`]'s
+    /// answer for a regular file, within the look's bound or past it;
+    /// anything else is the error, naming why.
+    ///
+    /// The side is streamed from its first byte through the look's own
+    /// handle, never through its name, into a private stage beside the
+    /// drafts, which gets the draft's lifetime marker, `original.bin` with
+    /// the side's bytes and `draft.md` naming the note and their length and
+    /// SHA-256; each file is synced, read back and closed, and the stage is
+    /// sealed. No lock of the draft store is held meanwhile, so a keep
+    /// ([`Self::keep_recovered_draft`]) never waits behind a stream.
+    ///
+    /// A side past `cap` by the look's stat, or that grows while it is
+    /// streamed, is [`ChanError::WriteTooLarge`]. One whose handle no longer
+    /// has the look's identity (node, length, modification and change time),
+    /// or, read whole by the look, whose bytes are not the look's, changed
+    /// while it was copied: [`ChanError::WriteConflict`]. Either way nothing
+    /// is staged and the side is not written. Dropping the answer without
+    /// publishing it ([`Self::publish_recovered_original`]) removes the
+    /// stage.
+    pub fn stage_recovered_original(
+        &self,
+        side: &DiskSide,
+        note: &str,
+        cap: u64,
+    ) -> Result<crate::StagedOriginal> {
+        self.ensure_root_available()?;
+        self.draft_store()?.stage_original(side, note, cap)
+    }
+
+    /// Publish `stage` as the draft `name`, for a caller about to drop the
+    /// side it holds, and say whether this call proved it durable, as
+    /// [`Self::keep_recovered_draft`] proves a text. The draft store's locks
+    /// are held for the remembered reuse, the publication, its syncs and its
+    /// last look alone.
+    ///
+    /// A name this workspace object published through this method for an
+    /// equal original (the same note, length and SHA-256), whose draft still
+    /// holds the very directory and files its stage made, unwritten, makes
+    /// no second draft: it is synced and proven again under its remembered
+    /// ID, and `stage` is removed. Otherwise the stage's directory is
+    /// published whole by the filesystem's no-replace rename or not at all.
+    /// A name taken by anything else, a changed draft of this method's
+    /// included, is `PathAlreadyExists` with `stage` kept whole, so the
+    /// caller can publish it under the next name. A filesystem without that
+    /// rename is [`ChanError::NoReplaceUnsupported`], with nothing made at
+    /// the name and `stage` removed.
+    ///
+    /// [`RecoveredDraft::Proven`](crate::RecoveredDraft::Proven) and
+    /// [`RecoveredDraft::Unproven`](crate::RecoveredDraft::Unproven) mean
+    /// what they mean for a kept text: a sync that failed or a name that
+    /// changed after the publication is `Unproven`, never a collision.
+    pub fn publish_recovered_original(
+        &self,
+        stage: &mut crate::StagedOriginal,
+        name: &str,
+    ) -> Result<crate::RecoveredDraft> {
+        self.ensure_root_available()?;
+        let kept = self.draft_store()?.publish_original(stage, name)?;
+        // An unproven draft may no longer be what has the name.
+        if let crate::RecoveredDraft::Proven { id } = &kept {
+            self.draft_operations.observe_id(name, id);
+        }
+        Ok(kept)
+    }
+
     /// Create an empty draft directory with its lifetime marker in the
     /// sidecar, leaving the user root alone. Until a primary file exists in
     /// it the draft lists as broken, so production creates a draft through
@@ -23203,5 +23272,490 @@ mod classify_side_tests {
                 ..Counts::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod recovered_original_tests {
+    use super::reported_create_tests::{entries, workspace};
+    use super::*;
+    use crate::recovered_original_hooks::{self, Step};
+    use crate::{RecoveredDraft, StagedOriginal};
+    use sha2::{Digest, Sha256};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const NOTE: &str = "Kept from `notes/a.md` when its conflict was resolved.";
+
+    fn sha256(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
+    }
+
+    fn hex(hash: [u8; 32]) -> String {
+        use std::fmt::Write as _;
+        hash.iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
+
+    /// The length and SHA-256 of the file at `path`, read in chunks.
+    fn digest_of_file(path: &Path) -> (u64, [u8; 32]) {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).unwrap();
+        let mut digest = Sha256::new();
+        let mut chunk = vec![0u8; BINARY_STREAM_CHUNK_SIZE];
+        let mut len = 0u64;
+        loop {
+            let got = file.read(&mut chunk).unwrap();
+            if got == 0 {
+                break;
+            }
+            digest.update(&chunk[..got]);
+            len += got as u64;
+        }
+        (len, digest.finalize().into())
+    }
+
+    /// Write `prefix` at `path` and extend the file to `len` bytes without
+    /// writing the rest, so a file past the look's bound costs no disk.
+    fn write_sparse(path: &Path, prefix: &[u8], len: u64) {
+        std::fs::write(path, prefix).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    }
+
+    /// Write `bytes` over the start of the file at `path`, in place, its
+    /// length kept, once a write is stamped later than the file's times.
+    fn write_in_place(path: &Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        wait_until_writes_are_stamped_after(path);
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    /// The entries of the workspace's drafts staging directory, none where
+    /// it was never made.
+    fn staging_entries(workspace: &Workspace) -> Vec<String> {
+        let staging = workspace
+            .drafts_dir()
+            .parent()
+            .unwrap()
+            .join("drafts-staging");
+        if staging.exists() {
+            entries(&staging)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The side at `rel` staged with `note` under the transfer ceiling.
+    fn stage(workspace: &Workspace, rel: &str, note: &str) -> StagedOriginal {
+        let side = workspace.classify_side(rel);
+        workspace
+            .stage_recovered_original(&side, note, workspace.transfer_max_bytes())
+            .unwrap_or_else(|error| panic!("staging {rel} was refused: {error}"))
+    }
+
+    /// A stage streams the file its side's look opened, through that look's
+    /// handle, never the name: once the side's folder is renamed away,
+    /// which leaves the side's file and its times as they were, and a folder
+    /// holding another file is renamed onto the side's path, the stage has
+    /// the length and SHA-256 of the side's file, for a side past the look's
+    /// bound and for one within it.
+    #[test]
+    fn a_stage_streams_the_file_its_look_opened_whatever_holds_the_name_now() {
+        let (_cfg, root, workspace) = workspace();
+        for (folder, past) in [("past", true), ("within", false)] {
+            let dir = root.path().join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("side.md");
+            if past {
+                write_sparse(&file, b"the original\n", RECOVERY_RECORD_LIMIT + (1 << 20));
+            } else {
+                std::fs::write(&file, "the original\n").unwrap();
+            }
+            let rel = format!("{folder}/side.md");
+            let side = workspace.classify_side(&rel);
+            assert!(
+                matches!(
+                    (&side, past),
+                    (DiskSide::Past(_), true) | (DiskSide::Within(_), false)
+                ),
+                "{folder}: {side:?}"
+            );
+            let moved = root.path().join(format!("{folder}.moved"));
+            std::fs::rename(&dir, &moved).unwrap();
+            let other = root.path().join(format!("{folder}.other"));
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("side.md"), "another file\n").unwrap();
+            std::fs::rename(&other, &dir).unwrap();
+
+            let staged =
+                workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
+
+            let staged = match staged {
+                Ok(staged) => staged,
+                Err(error) => panic!("{folder}: the stage was refused: {error}"),
+            };
+            assert_eq!(
+                (staged.size(), staged.sha256()),
+                digest_of_file(&moved.join("side.md")),
+                "{folder}: the stage holds the file the look opened"
+            );
+            assert_ne!(staged.sha256(), sha256(b"another file\n"), "{folder}");
+        }
+    }
+
+    /// A side written in place while it is streamed, its length kept and
+    /// the write landing in bytes already streamed, so the stream's bytes
+    /// are still the look's, is refused as changed while it was copied, and
+    /// its stage is removed.
+    #[test]
+    fn a_side_written_in_place_while_it_is_streamed_is_refused_and_its_stage_removed() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        let len = 3 * BINARY_STREAM_CHUNK_SIZE;
+        std::fs::write(&file, vec![b'a'; len]).unwrap();
+        let side = workspace.classify_side("a.md");
+        assert!(matches!(side, DiskSide::Within(_)), "{side:?}");
+        let written = file.clone();
+        let _hold = recovered_original_hooks::at(&workspace, "a.md", Step::Streamed, move || {
+            write_in_place(&written, b"b");
+        });
+
+        let refused =
+            workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
+
+        assert!(
+            matches!(refused, Err(ChanError::WriteConflict { .. })),
+            "a side written while it was copied: {refused:?}"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+        let now = std::fs::read(&file).unwrap();
+        assert_eq!((now.len(), now[0]), (len, b'b'));
+    }
+
+    /// A side past the caller's cap, and one that grows while it is
+    /// streamed, are too large: nothing is staged, and the side keeps its
+    /// length.
+    #[test]
+    fn a_side_past_the_cap_or_grown_while_it_is_streamed_is_too_large_with_nothing_truncated() {
+        let (_cfg, root, workspace) = workspace();
+        let big = root.path().join("big.md");
+        std::fs::write(&big, "0123456789").unwrap();
+        let side = workspace.classify_side("big.md");
+
+        let refused = workspace.stage_recovered_original(&side, NOTE, 4);
+
+        assert!(
+            matches!(
+                refused,
+                Err(ChanError::WriteTooLarge {
+                    size: 10,
+                    limit: 4,
+                    ..
+                })
+            ),
+            "a side past the cap: {refused:?}"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 10);
+
+        let grown = root.path().join("grown.md");
+        std::fs::write(&grown, "abc\n").unwrap();
+        let side = workspace.classify_side("grown.md");
+        let appended = grown.clone();
+        let _hold =
+            recovered_original_hooks::at(&workspace, "grown.md", Step::Streamed, move || {
+                use std::io::Write as _;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&appended)
+                    .unwrap();
+                file.write_all(b"more\n").unwrap();
+            });
+
+        let refused =
+            workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
+
+        assert!(
+            matches!(
+                refused,
+                Err(ChanError::WriteTooLarge {
+                    size: 9,
+                    limit: 4,
+                    ..
+                })
+            ),
+            "a side grown while it was streamed: {refused:?}"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+        assert_eq!(std::fs::read(&grown).unwrap(), b"abc\nmore\n");
+    }
+
+    /// A stage holds no lock of the draft store: with a stream held after
+    /// its first chunk, a text keep on another thread completes.
+    #[test]
+    fn a_text_keep_completes_while_an_originals_stream_is_held() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let _hold = recovered_original_hooks::at(&workspace, "a.md", Step::Streamed, move || {
+            let _ = reached_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let staging = {
+            let workspace = workspace.clone();
+            std::thread::spawn(move || {
+                let side = workspace.classify_side("a.md");
+                workspace
+                    .stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes())
+                    .map(|staged| staged.id().to_string())
+            })
+        };
+        reached_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the stream reached its hold");
+        let (kept_tx, kept_rx) = mpsc::channel();
+        let keeping = {
+            let workspace = workspace.clone();
+            std::thread::spawn(move || {
+                let _ =
+                    kept_tx.send(workspace.keep_recovered_draft("text", "draft.md", "# kept\n"));
+            })
+        };
+
+        let kept = kept_rx.recv_timeout(Duration::from_secs(10));
+        let _ = release_tx.send(());
+
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(_) => panic!("the text keep waited behind the held stream"),
+        };
+        assert!(
+            matches!(kept, Ok(RecoveredDraft::Proven { .. })),
+            "{kept:?}"
+        );
+        keeping.join().unwrap();
+        let staged = staging.join().unwrap();
+        assert!(staged.is_ok(), "{staged:?}");
+    }
+
+    /// A staged original publishes whole at a free name by the native
+    /// rename: the draft holds the marker with the stage's ID,
+    /// `original.bin` byte for byte as the side, and `draft.md` naming it,
+    /// the note, its size and its SHA-256; the answer is proven, and no
+    /// stage is left.
+    #[test]
+    fn a_staged_original_publishes_whole_at_a_free_name_by_the_native_rename() {
+        let (_cfg, root, workspace) = workspace();
+        let bytes = b"\xff\xfenot text\r\n\x00the original\n";
+        std::fs::write(root.path().join("blob.bin"), bytes).unwrap();
+        let side = workspace.classify_side("blob.bin");
+        let staged =
+            workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
+        let mut staged = match staged {
+            Ok(staged) => staged,
+            Err(error) => panic!("the stage was refused: {error}"),
+        };
+        let id = staged.id().to_string();
+
+        let kept = workspace.publish_recovered_original(&mut staged, "blob-original");
+
+        assert!(
+            matches!(&kept, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "{kept:?}"
+        );
+        let draft = workspace.drafts_dir().join("blob-original");
+        assert_eq!(
+            entries(&draft),
+            [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(draft.join(drafts::WORKSPACE_ID_FILE)).unwrap(),
+            format!("{id}\n")
+        );
+        assert_eq!(std::fs::read(draft.join("original.bin")).unwrap(), bytes);
+        let note = std::fs::read_to_string(draft.join("draft.md")).unwrap();
+        for named in [
+            "`original.bin`".to_string(),
+            NOTE.to_string(),
+            format!("{} bytes", bytes.len()),
+            hex(sha256(bytes)),
+        ] {
+            assert!(note.contains(&named), "draft.md names {named}: {note}");
+        }
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// Where the native rename is not there, a publication is unsupported:
+    /// nothing is made at the name and the stage is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_publication_without_the_native_rename_is_unsupported_and_removes_its_stage() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        let mut staged = stage(&workspace, "a.md", NOTE);
+        let _off = recovered_original_hooks::force_no_native(&workspace);
+
+        let refused = workspace.publish_recovered_original(&mut staged, "original");
+
+        assert!(
+            matches!(refused, Err(ChanError::NoReplaceUnsupported { .. })),
+            "{refused:?}"
+        );
+        let name = workspace.drafts_dir().join("original");
+        assert_eq!(
+            std::fs::symlink_metadata(&name)
+                .map_err(|error| error.kind())
+                .err(),
+            Some(std::io::ErrorKind::NotFound),
+            "nothing is made at the name"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A name another draft holds refuses the publication as taken, that
+    /// draft left as it is, and keeps the stage, which then publishes at
+    /// another name.
+    #[test]
+    fn a_name_taken_by_another_draft_refuses_the_publication_and_keeps_the_stage() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        workspace
+            .create_draft("taken", "draft.md", "someone else's\n")
+            .unwrap();
+        let mut staged = stage(&workspace, "a.md", NOTE);
+        let id = staged.id().to_string();
+
+        let taken = workspace.publish_recovered_original(&mut staged, "taken");
+
+        assert!(
+            matches!(&taken, Err(ChanError::PathAlreadyExists(name)) if name == "taken"),
+            "{taken:?}"
+        );
+        let other = workspace.drafts_dir().join("taken");
+        assert_eq!(entries(&other), [drafts::WORKSPACE_ID_FILE, "draft.md"]);
+        assert_eq!(
+            std::fs::read_to_string(other.join("draft.md")).unwrap(),
+            "someone else's\n"
+        );
+        assert_eq!(staging_entries(&workspace).len(), 1, "the stage is kept");
+
+        let kept = workspace.publish_recovered_original(&mut staged, "second");
+
+        assert!(
+            matches!(&kept, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "{kept:?}"
+        );
+        assert_eq!(
+            std::fs::read(workspace.drafts_dir().join("second").join("original.bin")).unwrap(),
+            b"the original\n"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A stage of an equal side with the same note publishes at the name
+    /// this workspace object remembers as the remembered draft, with no
+    /// second copy and its own stage removed; a stage with another note, or
+    /// of another side, finds the name taken, and the remembered draft is
+    /// still reused after.
+    #[test]
+    fn an_equal_original_with_the_same_note_reuses_its_remembered_draft_and_any_other_collides() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        std::fs::write(root.path().join("b.md"), "the original\n").unwrap();
+        std::fs::write(root.path().join("c.md"), "another side\n").unwrap();
+        let mut first = stage(&workspace, "a.md", NOTE);
+        let id = first.id().to_string();
+        let kept = workspace.publish_recovered_original(&mut first, "original");
+        assert!(
+            matches!(&kept, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "{kept:?}"
+        );
+        let draft = workspace.drafts_dir().join("original");
+        let published = std::fs::metadata(draft.join("original.bin")).unwrap();
+
+        let mut equal = stage(&workspace, "b.md", NOTE);
+        let reused = workspace.publish_recovered_original(&mut equal, "original");
+
+        assert!(
+            matches!(&reused, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "an equal original reuses the remembered draft: {reused:?}"
+        );
+        assert_eq!(entries(workspace.drafts_dir()), ["original"]);
+        let now = std::fs::metadata(draft.join("original.bin")).unwrap();
+        assert_eq!(
+            (now.len(), now.modified().unwrap()),
+            (published.len(), published.modified().unwrap())
+        );
+        assert_eq!(
+            staging_entries(&workspace),
+            Vec::<String>::new(),
+            "its stage is removed"
+        );
+
+        for (rel, note) in [("a.md", "Another note."), ("c.md", NOTE)] {
+            let mut other = stage(&workspace, rel, note);
+            let taken = workspace.publish_recovered_original(&mut other, "original");
+            assert!(
+                matches!(&taken, Err(ChanError::PathAlreadyExists(name)) if name == "original"),
+                "{rel} with {note:?}: {taken:?}"
+            );
+            assert_eq!(
+                staging_entries(&workspace).len(),
+                1,
+                "{rel}: the stage is kept"
+            );
+        }
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+
+        let mut again = stage(&workspace, "b.md", NOTE);
+        let reused = workspace.publish_recovered_original(&mut again, "original");
+        assert!(
+            matches!(&reused, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "{reused:?}"
+        );
+    }
+
+    /// Each file of a published original's draft written in place since
+    /// the publication, its length kept, makes the name taken for a stage
+    /// of an equal side with the same note: the marker, `draft.md` and
+    /// `original.bin`.
+    #[test]
+    fn an_original_draft_written_in_place_since_its_publication_collides_with_an_equal_original() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        for (arm, leaf) in [
+            ("marker", drafts::WORKSPACE_ID_FILE),
+            ("note", "draft.md"),
+            ("original", "original.bin"),
+        ] {
+            let name = format!("changed-{arm}");
+            let mut first = stage(&workspace, "a.md", NOTE);
+            let kept = workspace.publish_recovered_original(&mut first, &name);
+            assert!(
+                matches!(kept, Ok(RecoveredDraft::Proven { .. })),
+                "{leaf}: {kept:?}"
+            );
+            let file = workspace.drafts_dir().join(&name).join(leaf);
+            write_in_place(&file, b"~");
+
+            let mut equal = stage(&workspace, "a.md", NOTE);
+            let taken = workspace.publish_recovered_original(&mut equal, &name);
+
+            assert!(
+                matches!(&taken, Err(ChanError::PathAlreadyExists(taken)) if *taken == name),
+                "{leaf} written in place: {taken:?}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap()[0], b'~', "{leaf}");
+        }
     }
 }

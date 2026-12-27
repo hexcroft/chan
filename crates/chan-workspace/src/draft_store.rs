@@ -122,6 +122,20 @@ const TRASH_LABEL: &str = "Drafts";
 /// one.
 const KEPT_NAME_PICKS: usize = 3;
 
+/// The file of a recovered original's draft that holds the original's bytes.
+const ORIGINAL_LEAF: &str = "original.bin";
+
+/// The file of a recovered original's draft that says what it holds: the
+/// draft's primary file.
+const ORIGINAL_NOTE_LEAF: &str = "draft.md";
+
+/// What a recovered original's stage is named by in `drafts-staging/`,
+/// ahead of its stamp.
+const ORIGINAL_STAGE_NAME: &str = "recovered-original";
+
+/// The kind a recovered original too large to keep is refused as.
+const ORIGINAL_KIND: &str = "recovered original";
+
 static NEXT_DRAFT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What [`DraftStore::retire_promoted`] did with a promoted draft.
@@ -160,13 +174,217 @@ pub struct DraftStore {
     /// Names being created, which [`Self::next_untitled_name`] skips so two
     /// creators in this process never build the same name at once.
     reserved: Mutex<HashSet<String>>,
-    /// Each draft [`Self::keep_recovered`] published, by name, with its
-    /// lifetime ID, for the life of this store object: the only drafts it
-    /// ever takes as holding a recovered text. Held for the whole of a keep,
-    /// so two keeps take turns. Boxed so that a store stays small beside the
-    /// error string a workspace keeps in its place when the store cannot
-    /// open.
-    kept: Box<Mutex<HashMap<String, String>>>,
+    /// Each draft [`Self::keep_recovered`] or [`Self::publish_original`]
+    /// published, by name, with its lifetime ID and what it was published to
+    /// hold, for the life of this store object: the only drafts it ever
+    /// takes as holding a recovered text or original. Held for the whole of
+    /// a keep, so two keeps take turns, and for a publication of an original
+    /// but not its stage, so a keep never waits behind a stream. Boxed so
+    /// that a store stays small beside the error string a workspace keeps in
+    /// its place when the store cannot open.
+    kept: Box<Mutex<HashMap<String, Kept>>>,
+}
+
+/// A draft this store object published to keep a recovered payload, as it
+/// remembers it under the draft's name.
+struct Kept {
+    /// The draft's lifetime ID.
+    id: String,
+    /// What the draft was published to hold.
+    payload: KeptPayload,
+}
+
+/// What a remembered draft was published to hold.
+enum KeptPayload {
+    /// A text, which a later keep compares with the draft's primary.
+    Text,
+    /// A recovered original, and the directory and files its stage made,
+    /// each of which the draft must still hold, unwritten.
+    Original {
+        original: OriginalPayload,
+        made: Box<StagedFiles>,
+    },
+}
+
+/// What a recovered original's draft holds, as a later publication compares
+/// it: the note its `draft.md` carries, and the length and SHA-256 of the
+/// bytes of its `original.bin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OriginalPayload {
+    note: String,
+    len: u64,
+    sha256: [u8; 32],
+}
+
+impl OriginalPayload {
+    /// The text of the draft's `draft.md`, from the payload alone, so equal
+    /// payloads give equal text: the note, and the name, length and SHA-256
+    /// of `original.bin`.
+    fn note_text(&self) -> String {
+        use std::fmt::Write as _;
+        let hex = self
+            .sha256
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
+        format!(
+            "# Recovered original\n\n{}\n\n- File: `{ORIGINAL_LEAF}`\n- Size: {} bytes\n- SHA-256: `{hex}`\n",
+            self.note, self.len
+        )
+    }
+}
+
+/// The directory and files a recovered original's stage made, each as a
+/// look read it once the stage's handles were closed: a publication moves
+/// the directory and leaves every mark of each file as it was.
+#[derive(Clone, Copy, Debug)]
+struct StagedFiles {
+    dir: NodeId,
+    marker: FileId,
+    note: FileId,
+    original: FileId,
+}
+
+/// A recovered original staged in its store's `drafts-staging/` by
+/// [`crate::Workspace::stage_recovered_original`]: a private directory
+/// holding the draft's lifetime marker, `original.bin` with the side's bytes
+/// and `draft.md` naming them, each synced, read back and closed, the
+/// directory synced and sealed. Published by
+/// [`crate::Workspace::publish_recovered_original`]; dropping a stage that
+/// was not published removes its directory, so a caller on an async runtime
+/// drops it where it may block.
+#[derive(Debug)]
+pub struct StagedOriginal {
+    /// The stage's directory, until a publication moves it or removes it.
+    dir: StageDir,
+    /// The staging directory of the store that made the stage.
+    staging_dir: PathBuf,
+    /// The lifetime ID the stage's marker carries.
+    id: String,
+    original: OriginalPayload,
+    made: StagedFiles,
+    /// What the seal read of the stage once it was complete.
+    sealed: crate::no_replace::Manifest,
+}
+
+impl StagedOriginal {
+    /// The lifetime ID the stage's marker carries, the draft's once it is
+    /// published under it.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The number of bytes the stream took from the side, which
+    /// `original.bin` holds.
+    pub fn size(&self) -> u64 {
+        self.original.len
+    }
+
+    /// The SHA-256 of the bytes `original.bin` holds.
+    pub fn sha256(&self) -> [u8; 32] {
+        self.original.sha256
+    }
+}
+
+/// The directory of a stage this store made, removed when dropped unless a
+/// publication took it away.
+#[derive(Debug)]
+struct StageDir(Option<PathBuf>);
+
+impl StageDir {
+    /// The directory's name in the staging directory, while it is there.
+    fn leaf(&self) -> Option<&OsStr> {
+        self.0.as_deref().and_then(Path::file_name)
+    }
+
+    /// Remove the directory, if it is still this stage's.
+    fn remove(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Forget the directory, which a publication moved away.
+    fn moved(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// What a publication of an original does with its stage once the store's
+/// locks are let go.
+enum StageFate {
+    /// The publication moved it into `Drafts/`.
+    Moved,
+    /// It is kept for the caller to publish under another name.
+    Kept,
+    /// It is removed.
+    Removed,
+}
+
+/// The file a side's look opened, as a stage streams it.
+struct Source<'a> {
+    rel: &'a str,
+    file: &'a cap_std::fs::File,
+    /// The identity read from the handle when the look opened it.
+    id: FileId,
+    /// The length and SHA-256 of the bytes the look read, for a side read
+    /// whole.
+    read: Option<(u64, [u8; 32])>,
+}
+
+impl<'a> Source<'a> {
+    /// The file `side`'s look opened, for a regular file within or past the
+    /// look's bound; anything else is the error, naming why.
+    fn of(side: &'a crate::DiskSide) -> Result<Self> {
+        use crate::DiskSide;
+        let not_kept = |why: String| {
+            Err(ChanError::Io(format!(
+                "no recovered original to keep: {why}"
+            )))
+        };
+        match side {
+            DiskSide::Within(read) => Ok(Self {
+                rel: read.rel(),
+                file: read.file(),
+                id: read.id(),
+                read: side.raw(),
+            }),
+            DiskSide::Past(past) => Ok(Self {
+                rel: past.rel(),
+                file: past.file(),
+                id: past.id(),
+                read: None,
+            }),
+            DiskSide::Absent(error) => not_kept(format!("nothing has the name ({error})")),
+            DiskSide::NoLook(error) => not_kept(format!("no look was had ({error})")),
+            DiskSide::Refused { error, .. } => {
+                not_kept(format!("the look refused the entry ({error})"))
+            }
+            DiskSide::Inaccessible { error, .. } => {
+                not_kept(format!("the look could not read the file ({error})"))
+            }
+        }
+    }
+
+    /// Whether the handle's identity, read from it now, is still the one
+    /// the look read: the same node, length, modification time and change
+    /// time, both change times readable.
+    fn unchanged(&self) -> Result<bool> {
+        let looked = |error: std::io::Error| {
+            ChanError::io_with_context(error, format!("look at {} through its handle", self.rel))
+        };
+        let meta = self.file.metadata().map_err(looked)?;
+        let now = file_identity::file_of_open(self.file, &meta).map_err(looked)?;
+        Ok(now.is_some_and(|now| self.id.same_file_unchanged(&now)))
+    }
 }
 
 /// A name held for one create, from its check to its publish or failure.
@@ -197,22 +415,26 @@ struct Published {
 }
 
 /// What [`crate::Workspace::keep_recovered_draft`] answers once the draft it
-/// keeps holds the text: a draft this workspace object published through
-/// that method, in this call or an earlier one.
+/// keeps holds the text, and
+/// [`crate::Workspace::publish_recovered_original`] once the draft holds the
+/// original: a draft this workspace object published through the method
+/// answering, in this call or an earlier one.
 #[derive(Debug)]
 pub enum RecoveredDraft {
     /// Every sync of this call returned success, and a look at each name
     /// after the last of them found the draft's directory, its lifetime
-    /// marker and its primary file to be the very ones synced, each file
-    /// unwritten since it was read holding its bytes: the text is durable in
-    /// the draft.
+    /// marker and its other files (a text's primary file; an original's
+    /// `draft.md` and `original.bin`) to be the very ones synced, each file
+    /// unwritten since it was read holding its bytes, or for an original
+    /// since its stage wrote it: the text or the original is durable in the
+    /// draft.
     Proven {
         /// The draft's lifetime ID.
         id: String,
     },
-    /// The text is not known to be durable in the draft: a sync of this call
-    /// failed, or a name of the draft changed during the call, so what was
-    /// synced may not be what the name holds.
+    /// The payload is not known to be durable in the draft: a sync of this
+    /// call failed, or a name of the draft changed during the call, so what
+    /// was synced may not be what the name holds.
     Unproven {
         /// The draft's lifetime ID.
         id: String,
@@ -237,21 +459,23 @@ impl RecoveredDraft {
     }
 }
 
-/// What a name [`DraftStore::keep_recovered`] remembers holds now.
+/// What a name this store remembers holds now ([`DraftStore::hold`],
+/// [`DraftStore::hold_original`]).
 enum Remembered {
-    /// The draft the keep published, holding its text when it was read, with
-    /// what proving it answered ([`DraftStore::hold`]).
+    /// The draft published, holding what it was published to hold when it
+    /// was read, with what proving it answered.
     Holds(Result<()>),
     /// Nothing has the name.
     Gone,
-    /// Something else has it: another draft, the kept one holding other
-    /// text, or an entry that cannot be read.
+    /// Something else has it: another draft, the published one holding
+    /// other text or written since, or an entry that cannot be read.
     Changed,
 }
 
 /// A file of a kept draft, holding the bytes the keep expects: the handle
 /// they were read through, and what a look at the file's name saw before it
-/// was opened.
+/// was opened, or for a recovered original's file, what a look saw once its
+/// stage wrote it.
 struct Held {
     file: std::fs::File,
     seen: FileId,
@@ -470,10 +694,11 @@ impl DraftStore {
     /// - A remembered name whose draft is gone is forgotten and created anew.
     ///   One whose draft carries another ID, holds other text or cannot be
     ///   read is forgotten and is `PathAlreadyExists`.
-    /// - Any other name is created as `create_draft` creates it, except that
-    ///   once its publication returned success the draft is read back by its
-    ///   names, synced and proven as a remembered one is, and it is
-    ///   remembered.
+    /// - Any other name, a name remembered for a recovered original
+    ///   ([`publish_original`](Self::publish_original)) among them, is
+    ///   created as `create_draft` creates it, except that once its
+    ///   publication returned success the draft is read back by its names,
+    ///   synced and proven as a remembered one is, and it is remembered.
     ///
     /// The answer is [`RecoveredDraft::Proven`] only where every sync
     /// returned success and a look at each name after the last sync found
@@ -504,7 +729,14 @@ impl DraftStore {
             return Err(ChanError::ProtectedPath(primary_leaf.to_string()));
         }
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(id) = kept.get(name).cloned() {
+        let remembered = match kept.get(name) {
+            Some(Kept {
+                id,
+                payload: KeptPayload::Text,
+            }) => Some(id.clone()),
+            _ => None,
+        };
+        if let Some(id) = remembered {
             match self.remembered(name, primary_leaf, &id, content)? {
                 Remembered::Holds(synced) => return Ok(RecoveredDraft::after(id, synced)),
                 Remembered::Gone => {
@@ -533,7 +765,13 @@ impl DraftStore {
         let id = published
             .id
             .expect("a workspace draft store writes a lifetime marker");
-        kept.insert(name.to_string(), id.clone());
+        kept.insert(
+            name.to_string(),
+            Kept {
+                id: id.clone(),
+                payload: KeptPayload::Text,
+            },
+        );
         Ok(RecoveredDraft::after(id, published.synced))
     }
 
@@ -574,16 +812,11 @@ impl DraftStore {
         id: &str,
         content: &str,
     ) -> Remembered {
-        let named = |parent: &cap_std::fs::Dir, leaf: &str| match named_dir(parent, leaf) {
-            Ok(Some(named)) => Ok(named),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Remembered::Gone),
-            Ok(None) | Err(_) => Err(Remembered::Changed),
-        };
-        let (drafts_node, drafts) = match named(root, DRAFTS_DIR_NAME) {
+        let (drafts_node, drafts) = match remembered_dir(root, DRAFTS_DIR_NAME) {
             Ok(named) => named,
             Err(found) => return found,
         };
-        let (draft_node, draft) = match named(&drafts, name) {
+        let (draft_node, draft) = match remembered_dir(&drafts, name) {
             Ok(named) => named,
             Err(found) => return found,
         };
@@ -613,12 +846,406 @@ impl DraftStore {
                     name,
                     (drafts_node, draft_node),
                     &draft,
-                    [
+                    &[
                         (drafts::WORKSPACE_ID_FILE, &marker),
                         (primary_leaf, &primary),
                     ],
                 )
             });
+        Remembered::Holds(proven)
+    }
+
+    /// Stage the file `side`'s look opened as a recovered original
+    /// ([`StagedOriginal`]) that `note` describes, refusing more than `cap`
+    /// bytes. No lock of this store is taken at any point, so no keep and no
+    /// publication waits behind the stream.
+    ///
+    /// The side is a regular file within or past the look's bound; anything
+    /// else is the error, naming why. A side past `cap` by the look's stat is
+    /// `WriteTooLarge` with nothing staged. Otherwise a private directory is
+    /// made in `drafts-staging/` and gets, in this order, the lifetime marker
+    /// with an ID minted here, `original.bin` and `draft.md`.
+    /// `original.bin` is streamed from the side's first byte through the
+    /// look's own handle, by reads that name their offset, so the name is
+    /// never opened again and whatever holds it now is never read; the
+    /// stream reads at most one byte past the look's length, and past
+    /// `cap`. Its length and SHA-256 are the draft's. `draft.md` names
+    /// `original.bin`, the note, that length and that SHA-256, and nothing
+    /// else, so equal sides with equal notes give equal text. Each file is
+    /// synced and read back through the handle that wrote it, then closed,
+    /// which a Windows move of the directory needs; then the directory is
+    /// synced and sealed.
+    ///
+    /// A side that grew while it was streamed is `WriteTooLarge`, its limit
+    /// the look's length. A side whose handle's identity, read before the
+    /// stream and after it, is not the look's in node, length, modification
+    /// and change time, whose stream gave other than the look's length, or,
+    /// read whole by the look, other than the look's bytes, changed while it
+    /// was copied: `WriteConflict`. Either way the stage is removed and the
+    /// side is not written. A write in place that keeps the length and lands
+    /// within one tick of the file system's clock moves neither time and is
+    /// not seen.
+    pub(crate) fn stage_original(
+        &self,
+        side: &crate::DiskSide,
+        note: &str,
+        cap: u64,
+    ) -> Result<StagedOriginal> {
+        if self.mode != StoreMode::Workspace {
+            return Err(ChanError::Io(
+                "standalone drafts have no workspace lifetime ID".into(),
+            ));
+        }
+        let source = Source::of(side)?;
+        let size = source.id.len();
+        if size > cap {
+            return Err(ChanError::WriteTooLarge {
+                kind: ORIGINAL_KIND,
+                size,
+                limit: cap,
+            });
+        }
+        let stage_error =
+            |error| ChanError::io_with_context(error, "failed to stage a recovered original");
+        let path =
+            drafts::staging_entry(&self.staging_dir, ORIGINAL_STAGE_NAME).map_err(stage_error)?;
+        std::fs::create_dir(&path).map_err(stage_error)?;
+        let dir = StageDir(Some(path.clone()));
+        let id = mint_draft_id();
+        write_staged(
+            &path,
+            drafts::WORKSPACE_ID_FILE,
+            format!("{id}\n").as_bytes(),
+        )?;
+        let mut file = create_staged(&path, ORIGINAL_LEAF)?;
+        let (len, sha256) = self.stream_original(&source, &mut file, cap)?;
+        settle_staged(file, &path.join(ORIGINAL_LEAF), len, sha256)?;
+        let original = OriginalPayload {
+            note: note.to_string(),
+            len,
+            sha256,
+        };
+        write_staged(&path, ORIGINAL_NOTE_LEAF, original.note_text().as_bytes())?;
+        let (made, sealed) = seal_original(&self.staging_dir, &path)?;
+        Ok(StagedOriginal {
+            dir,
+            staging_dir: self.staging_dir.clone(),
+            id,
+            original,
+            made,
+            sealed,
+        })
+    }
+
+    /// Stream the file `source` names into `to` from its first byte, through
+    /// its own handle by reads that name their offset, at most one byte past
+    /// the look's length and past `cap`, and answer the length and SHA-256
+    /// streamed; the refusals are [`stage_original`](Self::stage_original)'s.
+    fn stream_original(
+        &self,
+        source: &Source<'_>,
+        to: &mut std::fs::File,
+        cap: u64,
+    ) -> Result<(u64, [u8; 32])> {
+        use std::io::Write as _;
+        let copying = |error: std::io::Error| {
+            ChanError::io_with_context(
+                error,
+                format!("failed to copy {} into its stage", source.rel),
+            )
+        };
+        if !source.unchanged()? {
+            return Err(changed_while_copied());
+        }
+        let looked = source.id.len();
+        let bound = looked.min(cap);
+        let limit = bound.saturating_add(1);
+        let mut chunk = vec![0u8; crate::workspace::BINARY_STREAM_CHUNK_SIZE];
+        let mut digest = Sha256::new();
+        let mut read = 0u64;
+        while read < limit {
+            let want =
+                usize::try_from(limit - read).map_or(chunk.len(), |room| room.min(chunk.len()));
+            let got = match fs_ops::read_at(source.file, &mut chunk[..want], read) {
+                Ok(0) => break,
+                Ok(got) => got,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(copying(error)),
+            };
+            to.write_all(&chunk[..got]).map_err(copying)?;
+            digest.update(&chunk[..got]);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if read == 0 {
+                recovered_original_hooks::run(
+                    &self.drafts_dir,
+                    source.rel,
+                    recovered_original_hooks::Step::Streamed,
+                );
+            }
+            read += got as u64;
+        }
+        if read > bound {
+            let size = source
+                .file
+                .metadata()
+                .map_or(read, |meta| meta.len().max(read));
+            return Err(ChanError::WriteTooLarge {
+                kind: ORIGINAL_KIND,
+                size,
+                limit: bound,
+            });
+        }
+        let sha256: [u8; 32] = digest.finalize().into();
+        if read != looked
+            || !source.unchanged()?
+            || source.read.is_some_and(|look| look != (read, sha256))
+        {
+            return Err(changed_while_copied());
+        }
+        Ok((read, sha256))
+    }
+
+    /// Publish `stage` as the draft `name` and say whether this call proved
+    /// it durable, as [`keep_recovered`](Self::keep_recovered) proves a text.
+    ///
+    /// The stage, read again outside this store's locks, must be what its
+    /// seal read; a stage published or removed, made by another store, or
+    /// changed since is the error. Then this store's remembered drafts and
+    /// its serial are held, for the reuse below, the publication, the syncs
+    /// and the last look alone.
+    ///
+    /// - A name remembered for an original with the same note, length and
+    ///   SHA-256 makes no second draft: where its directory and each of its
+    ///   files are the very ones its stage made, unwritten since, it is
+    ///   synced and proven again, its remembered ID is the answer and
+    ///   `stage` is removed. A remembered draft that is gone is forgotten and
+    ///   the publication goes ahead; one that changed is forgotten and is
+    ///   `PathAlreadyExists`, `stage` kept.
+    /// - Otherwise the stage is published whole by the native no-replace
+    ///   rename of its directory, or nothing: a name taken by anything,
+    ///   another draft, a remembered one holding another payload or one
+    ///   that holds this very payload included, is `PathAlreadyExists` with
+    ///   `stage` kept whole, so the caller can try the next name. Where the
+    ///   filesystem has no native rename the answer is
+    ///   `NoReplaceUnsupported`, nothing is made at the name and `stage` is
+    ///   removed. Once published, the draft is proven as a reused one is,
+    ///   and remembered.
+    ///
+    /// [`RecoveredDraft::Proven`] and [`RecoveredDraft::Unproven`] mean what
+    /// they mean for a text: a sync that failed, or a name that changed after
+    /// the publication, is `Unproven`, never a collision.
+    pub(crate) fn publish_original(
+        &self,
+        stage: &mut StagedOriginal,
+        name: &str,
+    ) -> Result<RecoveredDraft> {
+        if self.mode != StoreMode::Workspace {
+            return Err(ChanError::Io(
+                "standalone drafts have no workspace lifetime ID".into(),
+            ));
+        }
+        drafts::validate_name(name)?;
+        let Some(leaf) = stage.dir.leaf().map(OsStr::to_os_string) else {
+            return Err(ChanError::Io(
+                "this recovered original's stage was published or removed".into(),
+            ));
+        };
+        if stage.staging_dir != self.staging_dir {
+            return Err(ChanError::Io(
+                "this recovered original was staged by another draft store".into(),
+            ));
+        }
+        let root = self.open_root()?;
+        let staging = root.open_dir(STAGING_DIR_NAME).map_err(|error| {
+            ChanError::io_with_context(error, "failed to open the drafts staging directory")
+        })?;
+        let fresh = match crate::no_replace::seal(&staging, &leaf) {
+            Ok(crate::no_replace::Seal::Dir(fresh)) if fresh == stage.sealed => fresh,
+            Ok(_) => {
+                stage.dir.remove();
+                return Err(ChanError::Io(
+                    "a recovered original's stage changed after it was sealed".into(),
+                ));
+            }
+            Err(error) => {
+                stage.dir.remove();
+                return Err(ChanError::io_with_context(
+                    error,
+                    "failed to read a recovered original's stage",
+                ));
+            }
+        };
+        let (answer, fate) = self.place_original(&root, &staging, &leaf, fresh, stage, name);
+        match fate {
+            StageFate::Moved => stage.dir.moved(),
+            StageFate::Kept => {}
+            StageFate::Removed => stage.dir.remove(),
+        }
+        answer
+    }
+
+    /// The part of [`publish_original`](Self::publish_original) under this
+    /// store's remembered drafts and serial: the reuse, the publication with
+    /// `fresh`, what the stage read again outside them gave its seal, and the
+    /// proof, with what is to become of the stage once the locks are let go.
+    fn place_original(
+        &self,
+        root: &cap_std::fs::Dir,
+        staging: &cap_std::fs::Dir,
+        leaf: &OsStr,
+        fresh: crate::no_replace::Manifest,
+        stage: &StagedOriginal,
+        name: &str,
+    ) -> (Result<RecoveredDraft>, StageFate) {
+        use crate::no_replace::{Seal, SealedPublication};
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = self.serial();
+        let remembered = match kept.get(name) {
+            Some(Kept {
+                id,
+                payload: KeptPayload::Original { original, made },
+            }) if *original == stage.original => Some((id.clone(), **made)),
+            _ => None,
+        };
+        if let Some((id, made)) = remembered {
+            match self.hold_original(root, name, &made) {
+                Remembered::Holds(synced) => {
+                    return (Ok(RecoveredDraft::after(id, synced)), StageFate::Removed)
+                }
+                Remembered::Gone => {
+                    kept.remove(name);
+                }
+                Remembered::Changed => {
+                    kept.remove(name);
+                    let taken = ChanError::PathAlreadyExists(name.to_string());
+                    return (Err(taken), StageFate::Kept);
+                }
+            }
+        }
+        if let Err(error) = std::fs::create_dir_all(&self.drafts_dir) {
+            let error = ChanError::io_with_context(
+                error,
+                format!(
+                    "failed to create drafts directory {}",
+                    self.drafts_dir.display()
+                ),
+            );
+            return (Err(error), StageFate::Kept);
+        }
+        let to = Path::new(DRAFTS_DIR_NAME).join(name);
+        #[cfg(all(unix, any(test, feature = "test-hooks")))]
+        let _no_native = recovered_original_hooks::no_native(&self.drafts_dir)
+            .then(crate::no_replace::native_off::scope);
+        let placed = crate::no_replace::publish_sealed(
+            staging,
+            Path::new(leaf),
+            Seal::Dir(fresh),
+            root,
+            &to,
+            true,
+        );
+        match placed {
+            Ok(SealedPublication::Placed(_)) => {}
+            Ok(SealedPublication::NoNativeArm(_)) => {
+                let path = self.drafts_dir.join(name);
+                return (
+                    Err(ChanError::NoReplaceUnsupported { path }),
+                    StageFate::Removed,
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let taken = ChanError::PathAlreadyExists(name.to_string());
+                return (Err(taken), StageFate::Kept);
+            }
+            Err(error) => {
+                let error =
+                    ChanError::io_with_context(error, format!("failed to publish draft `{name}`"));
+                return (Err(error), StageFate::Removed);
+            }
+        }
+        let synced = match self.hold_original(root, name, &stage.made) {
+            Remembered::Holds(proven) => proven,
+            Remembered::Gone | Remembered::Changed => Err(changed_while_kept(
+                name,
+                "its name no longer holds the draft published",
+            )),
+        };
+        kept.insert(
+            name.to_string(),
+            Kept {
+                id: stage.id.clone(),
+                payload: KeptPayload::Original {
+                    original: stage.original.clone(),
+                    made: Box::new(stage.made),
+                },
+            },
+        );
+        (
+            Ok(RecoveredDraft::after(stage.id.clone(), synced)),
+            StageFate::Moved,
+        )
+    }
+
+    /// What the draft `name` under the store root `root` holds, for a
+    /// recovered original whose stage made `made`: `Gone` as
+    /// [`hold`](Self::hold) answers it; `Changed` where `Drafts` or the
+    /// draft's name holds anything but a directory, where the draft's
+    /// directory is not the one staged, where its marker, `draft.md` or
+    /// `original.bin`, each opened once by its name without following a link,
+    /// is not the file staged, or where a look at each name
+    /// ([`still_named`]) does not find those directories and files, each
+    /// file unwritten since it was staged.
+    ///
+    /// Otherwise `Holds`, with what proving the draft answered:
+    /// `original.bin`, `draft.md` and the marker are synced through those
+    /// handles, then the publication's directories
+    /// ([`sync_published`](Self::sync_published)), and then each name is
+    /// looked at again and must still hold them, each file unwritten. The
+    /// first failure, or the first name that changed, is the error.
+    fn hold_original(&self, root: &cap_std::fs::Dir, name: &str, made: &StagedFiles) -> Remembered {
+        let (drafts_node, drafts) = match remembered_dir(root, DRAFTS_DIR_NAME) {
+            Ok(named) => named,
+            Err(found) => return found,
+        };
+        let (draft_node, draft) = match remembered_dir(&drafts, name) {
+            Ok(named) => named,
+            Err(found) => return found,
+        };
+        if draft_node != made.dir {
+            return Remembered::Changed;
+        }
+        let (Some(marker), Some(note), Some(original)) = (
+            file_staged(&draft, drafts::WORKSPACE_ID_FILE, made.marker),
+            file_staged(&draft, ORIGINAL_NOTE_LEAF, made.note),
+            file_staged(&draft, ORIGINAL_LEAF, made.original),
+        ) else {
+            return Remembered::Changed;
+        };
+        let files = [
+            (drafts::WORKSPACE_ID_FILE, &marker),
+            (ORIGINAL_NOTE_LEAF, &note),
+            (ORIGINAL_LEAF, &original),
+        ];
+        let dirs = (drafts_node, draft_node);
+        if still_named(root, name, dirs, &draft, &files).is_err() {
+            return Remembered::Changed;
+        }
+        let dir = self.drafts_dir.join(name);
+        let proven = sync_file_handle(&original.file)
+            .and_then(|()| {
+                self.sync_at(Durable::Primary, &dir.join(ORIGINAL_NOTE_LEAF), || {
+                    sync_file_handle(&note.file)
+                })
+            })
+            .and_then(|()| {
+                self.sync_at(
+                    Durable::Marker,
+                    &dir.join(drafts::WORKSPACE_ID_FILE),
+                    || sync_file_handle(&marker.file),
+                )
+            })
+            .and_then(|()| self.sync_published(root, &draft, name))
+            .and_then(|()| still_named(root, name, dirs, &draft, &files));
         Remembered::Holds(proven)
     }
 
@@ -1241,11 +1868,13 @@ fn named_dir(
     Ok(file_identity::open_dir_at(parent, leaf, node)?.map(|dir| (node, dir)))
 }
 
-/// Whether the names of a kept draft still hold what its keep synced, each
+/// Whether the names of a kept draft still hold what its keep holds, each
 /// looked at again without following a link: `Drafts` under the store root
 /// `root` the directory `dirs.0`, the draft's name `name` in it the
 /// directory `dirs.1`, of which `draft` is a handle, and each of `files` in
-/// it the file the keep read, unwritten since: the same file, length,
+/// it, every file the draft holds (the marker and the primary of a text,
+/// the marker, `draft.md` and `original.bin` of a recovered original), the
+/// file the keep holds, unwritten since it was seen: the same file, length,
 /// modification and change time. A name that holds anything else is the
 /// error.
 fn still_named(
@@ -1253,7 +1882,7 @@ fn still_named(
     name: &str,
     dirs: (NodeId, NodeId),
     draft: &cap_std::fs::Dir,
-    files: [(&str, &Held); 2],
+    files: &[(&str, &Held)],
 ) -> Result<()> {
     let looked = |error: std::io::Error| {
         ChanError::io_with_context(error, format!("look at draft `{name}` after its sync"))
@@ -1283,7 +1912,7 @@ fn still_named(
         }
         Err(error) => return Err(looked(error)),
     }
-    for (leaf, held) in files {
+    for &(leaf, held) in files {
         let unchanged = match file_identity::file_at(draft, OsStr::new(leaf)) {
             Ok(now) => now == Some(held.seen),
             Err(error) if not_found(&error) => false,
@@ -1297,6 +1926,154 @@ fn still_named(
         }
     }
     Ok(())
+}
+
+/// The directory `leaf` of `parent` for a remembered draft, as
+/// [`named_dir`] finds it: `Gone` where nothing has the name, `Changed`
+/// where anything else does or it cannot be read.
+fn remembered_dir(
+    parent: &cap_std::fs::Dir,
+    leaf: &str,
+) -> std::result::Result<(NodeId, cap_std::fs::Dir), Remembered> {
+    match named_dir(parent, leaf) {
+        Ok(Some(named)) => Ok(named),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Remembered::Gone),
+        Ok(None) | Err(_) => Err(Remembered::Changed),
+    }
+}
+
+/// The regular file `leaf` of `dir`, opened once by that name without
+/// following a link, when it is the file `staged` identifies, held with
+/// `staged` as what was seen of it: whether the name still holds it
+/// unwritten is [`still_named`]'s to tell. `None` otherwise.
+fn file_staged(dir: &cap_std::fs::Dir, leaf: &str, staged: FileId) -> Option<Held> {
+    let file = cap_std::fs::File::from_std(open_regular(dir, leaf).ok()??);
+    if file_identity::node_of(&file).ok()? != staged.node() {
+        return None;
+    }
+    Some(Held {
+        file: file.into_std(),
+        seen: staged,
+    })
+}
+
+/// Create `leaf` in the stage directory `stage` for reading and writing,
+/// refusing a name that is there.
+fn create_staged(stage: &Path, leaf: &str) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(stage.join(leaf))
+        .map_err(|error| {
+            ChanError::io_with_context(
+                error,
+                format!("failed to create `{leaf}` in a recovered original's stage"),
+            )
+        })
+}
+
+/// Create `leaf` in the stage directory `stage` holding `bytes`, synced,
+/// read back and closed ([`settle_staged`]).
+fn write_staged(stage: &Path, leaf: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let mut file = create_staged(stage, leaf)?;
+    file.write_all(bytes).map_err(|error| {
+        ChanError::io_with_context(
+            error,
+            format!("failed to write `{leaf}` in a recovered original's stage"),
+        )
+    })?;
+    settle_staged(
+        file,
+        &stage.join(leaf),
+        bytes.len() as u64,
+        Sha256::digest(bytes).into(),
+    )
+}
+
+/// Sync `file`, just written at `path`, through its handle, then read it
+/// back from its first byte through the same handle, by reads that name
+/// their offset, at most one byte past `len`: it must hold `len` bytes whose
+/// SHA-256 is `sha256`. The handle is closed on return.
+fn settle_staged(file: std::fs::File, path: &Path, len: u64, sha256: [u8; 32]) -> Result<()> {
+    let failed = |error: std::io::Error| {
+        ChanError::io_with_context(error, format!("failed to settle {}", path.display()))
+    };
+    file.sync_all().map_err(failed)?;
+    let file = cap_std::fs::File::from_std(file);
+    let limit = len.saturating_add(1);
+    let size = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut chunk = vec![0u8; size.min(crate::workspace::BINARY_STREAM_CHUNK_SIZE)];
+    let mut digest = Sha256::new();
+    let mut read = 0u64;
+    while read < limit {
+        let want = usize::try_from(limit - read).map_or(chunk.len(), |room| room.min(chunk.len()));
+        match fs_ops::read_at(&file, &mut chunk[..want], read) {
+            Ok(0) => break,
+            Ok(got) => {
+                digest.update(&chunk[..got]);
+                read += got as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(failed(error)),
+        }
+    }
+    if read != len || <[u8; 32]>::from(digest.finalize()) != sha256 {
+        return Err(ChanError::Io(format!(
+            "{} does not read back as it was written",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Look at the complete stage directory `stage` in `staging_dir` and at each
+/// of its files, once every handle that wrote them is closed, then sync the
+/// directory and seal it.
+fn seal_original(
+    staging_dir: &Path,
+    stage: &Path,
+) -> Result<(StagedFiles, crate::no_replace::Manifest)> {
+    let sealing = |error: std::io::Error| {
+        ChanError::io_with_context(error, "failed to seal a recovered original's stage")
+    };
+    let unlike = |what: &str| ChanError::Io(format!("a recovered original's stage {what}"));
+    let leaf = stage.file_name().ok_or(ChanError::PathEmpty)?;
+    let staging = cap_std::fs::Dir::open_ambient_dir(staging_dir, cap_std::ambient_authority())
+        .map_err(sealing)?;
+    let made = {
+        let dir = file_identity::dir_at(&staging, leaf)
+            .map_err(sealing)?
+            .ok_or_else(|| unlike("is not a directory"))?;
+        let staged = file_identity::open_dir_at(&staging, leaf, dir)
+            .map_err(sealing)?
+            .ok_or_else(|| unlike("is not the directory made"))?;
+        let file = |name: &str| {
+            file_identity::file_at(&staged, OsStr::new(name))
+                .map_err(sealing)?
+                .ok_or_else(|| unlike(&format!("holds no regular file `{name}`")))
+        };
+        StagedFiles {
+            dir,
+            marker: file(drafts::WORKSPACE_ID_FILE)?,
+            note: file(ORIGINAL_NOTE_LEAF)?,
+            original: file(ORIGINAL_LEAF)?,
+        }
+    };
+    fs_ops::sync_dir(stage)?;
+    match crate::no_replace::seal(&staging, leaf).map_err(sealing)? {
+        crate::no_replace::Seal::Dir(manifest) => Ok((made, manifest)),
+        crate::no_replace::Seal::File(_) => Err(unlike("is not a directory")),
+    }
+}
+
+/// The answer for a side that changed while a stage copied it: the file the
+/// look opened was written or resized, or does not hold the look's bytes.
+fn changed_while_copied() -> ChanError {
+    ChanError::WriteConflict {
+        current_mtime_ns: None,
+    }
 }
 
 /// The answer for a kept draft whose names no longer hold what its keep
@@ -1353,6 +2130,115 @@ fn sync_file_handle(file: &std::fs::File) -> Result<()> {
 #[cfg(not(unix))]
 fn sync_file_handle(_file: &std::fs::File) -> Result<()> {
     Ok(())
+}
+
+/// Test seam for a recovered original
+/// ([`crate::Workspace::stage_recovered_original`],
+/// [`crate::Workspace::publish_recovered_original`]): a hook at a named step
+/// of a stage, keyed by the workspace's drafts directory and the side's
+/// path, which runs once, on the thread of the call that reaches the step,
+/// and may block until the test releases it; and a switch that takes the
+/// native rename away from one workspace's publications. Compiled for this
+/// crate's tests and for downstream test builds that enable `test-hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod recovered_original_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use crate::Workspace;
+
+    /// Where in a stage a hook runs.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum Step {
+        /// In [`Workspace::stage_recovered_original`], with the side's first
+        /// chunk read through the look's handle and written into the stage,
+        /// before the next read.
+        Streamed,
+    }
+
+    type Key = (PathBuf, String, Step);
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no stage ran it.
+    pub struct HookGuard(Key);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once when a stage of the side at `rel` in `workspace`
+    /// reaches `step`.
+    pub fn at(
+        workspace: &Workspace,
+        rel: &str,
+        step: Step,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> HookGuard {
+        let key = (workspace.drafts_dir().to_path_buf(), rel.to_string(), step);
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        HookGuard(key)
+    }
+
+    pub(crate) fn run(drafts: &Path, rel: &str, step: Step) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(drafts.to_path_buf(), rel.to_string(), step));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(unix)]
+    static NO_NATIVE: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        LazyLock::new(Default::default);
+
+    /// Ends [`force_no_native`] when dropped.
+    #[cfg(unix)]
+    pub struct Guard(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NO_NATIVE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Make every publication of a recovered original in `workspace` find
+    /// the native rename unavailable, as on a filesystem without it, until
+    /// the guard drops, on the thread of each publication. Unix only, the
+    /// one family with another arm for a publication to refuse.
+    #[cfg(unix)]
+    pub fn force_no_native(workspace: &Workspace) -> Guard {
+        let drafts = workspace.drafts_dir().to_path_buf();
+        NO_NATIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(drafts.clone());
+        Guard(drafts)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn no_native(drafts: &Path) -> bool {
+        NO_NATIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(drafts)
+    }
 }
 
 #[cfg(test)]

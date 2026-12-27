@@ -83,7 +83,10 @@ pub use contacts::{
 };
 pub use dashboard::{DashboardConfig, ScreensaverTheme};
 pub use draft_files::{DraftFiles, DraftLifecycle, DraftPin};
-pub use draft_store::{DraftStore, RecoveredDraft};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use draft_store::recovered_original_hooks;
+pub use draft_store::{DraftStore, RecoveredDraft, StagedOriginal};
 pub use drafts::{DraftInspection, DraftPromoteMode, DraftPromoteReport, DraftRef};
 pub use error::{ChanError, Result};
 pub use file_identity::{FileJudgment, FileNode, WrittenFile};

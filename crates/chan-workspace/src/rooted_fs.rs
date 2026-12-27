@@ -6099,6 +6099,22 @@ impl ReadSide {
             &self.looked.rel,
         )
     }
+
+    /// The path the look was asked for.
+    pub(crate) fn rel(&self) -> &str {
+        &self.looked.rel
+    }
+
+    /// The handle the look read the file through: the file the look saw
+    /// whatever holds its name now, its cursor wherever the read left it.
+    pub(crate) fn file(&self) -> &cap_std::fs::File {
+        &self.looked.file
+    }
+
+    /// The identity read from the handle when the look opened it.
+    pub(crate) fn id(&self) -> crate::file_identity::FileId {
+        self.id
+    }
 }
 
 /// A side past the look's bound ([`DiskSide::Past`]): a regular file
@@ -6139,6 +6155,11 @@ impl PastSide {
     /// [`ReadSide::still_named`] answers it.
     pub fn still_named(&self) -> Result<bool> {
         still_named_at(&self.folder, &self.leaf, self.id(), &self.rel)
+    }
+
+    /// The path the look was asked for.
+    pub(crate) fn rel(&self) -> &str {
+        &self.rel
     }
 
     /// The handle the look opened, standing at the file's start: the file
