@@ -124,8 +124,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chan_workspace::sidecar_store::{AppendHandle, Outcome};
 use chan_workspace::{
-    semantic_write_budget, ChanError, FileStat, JudgedLook, Look, Published, WatchEvent, WatchKind,
-    Workspace, WorkspacePath, WriteFailure, TEXT_WRITE_LIMIT,
+    semantic_write_budget, ChanError, DiskSide, FileStat, JudgedLook, Look, Published, WatchEvent,
+    WatchKind, Workspace, WorkspacePath, WriteFailure, TEXT_WRITE_LIMIT,
 };
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -9524,12 +9524,22 @@ impl DocSession {
             return (Resolution::Failed, io);
         };
         let (disk_text, disk_stat, looked) = match read {
-            DiskRead::Text { text, stat, looked } => (text, stat, looked),
+            DiskRead::Text { text, stat, looked } => (text, stat, Some(looked)),
             DiskRead::Absent => {
                 let gone = self
                     .reload_gone(workspace, editors, chosen, superseding.as_ref())
                     .await;
                 return (gone, io);
+            }
+            // No session holds a text past the look's bound, so the reload
+            // takes none, and reads none of it, as it takes no text it does
+            // not admit.
+            DiskRead::Past { .. } => {
+                tracing::warn!(
+                    path = %self.path,
+                    "a reload's file is past the look's bound; the reload is refused"
+                );
+                return (Resolution::Failed, io);
             }
             DiskRead::NoLook | DiskRead::Failed(_) => return (Resolution::Failed, io),
         };
@@ -10542,8 +10552,9 @@ struct OverwriteLook {
     over: Over,
     /// The length and SHA-256 of the bytes of a regular file the look read
     /// whole, text or not, which a judged look of the same file is held
-    /// against ([`DocSession::judged_side`]); none where the look read no
-    /// regular file.
+    /// against ([`DocSession::judged_side`]); none where it read no regular
+    /// file, for a file past the look's bound, never read, and for bytes a
+    /// look refuses ([`look_gives`]).
     raw: Option<(u64, [u8; 32])>,
 }
 
@@ -10552,8 +10563,9 @@ struct OverwriteLook {
 struct OverwriteSide {
     /// The file's text as the look read it, which the write expects at the
     /// name beside the conflict's time; none for a gone side, which the
-    /// write creates, and for a side neither the look nor the plain text
-    /// read could read as text, which it compares by its time alone.
+    /// write creates, and for a side the look did not read as text (bytes
+    /// that are no text, a file it was refused, a file past its bound), which
+    /// it compares by its time alone.
     expected_disk: Option<String>,
     /// What the overwrite's intent is captured over.
     over: Over,
@@ -10562,77 +10574,69 @@ struct OverwriteSide {
     judged: Option<JudgedSide>,
 }
 
-/// Look at `path`'s file in `ws` for a conflict's overwrite, reading what a
-/// reconcile reads ([`read_disk`]), arm for arm and in its order, through one
-/// look ([`Workspace::look`]): absent only where its open or its stat by name
-/// answers not found, a file that is not a regular one refused before any
-/// open, and a regular file read whole between two stats that agree. Bytes
-/// that are UTF-8 are the side by their text and time, the intent captured
-/// over them as their length and SHA-256; absence is the gone side, the intent
-/// captured over it; None where it had no look. Bytes that are not UTF-8, and
-/// a file the look cannot read (past its bound, among others), go to the plain
-/// text read: where it reads the file, the side is its text at its time, which
-/// the write compares, the intent captured over nothing, since no later look
-/// can read those bytes to class them; where it fails, the side is the one a
-/// reconcile names by the marker of the file's stat and that failure
-/// ([`unreadable_disk_hash`]), the intent captured over nothing, and None
-/// where that stat fails. Blocking.
+/// Look at `path`'s file in `ws` for a conflict's overwrite, naming what a
+/// reconcile names ([`read_disk`]), arm for arm, through one look at it as a
+/// side ([`Workspace::classify_side`]): absent only where its open or its
+/// look by name answers not found, an entry that is not a regular file
+/// refused before any open, a regular file within the look's bound read
+/// whole between two stats that agree in its identity, and one past the
+/// bound opened and never read. Bytes that are a text are the side by their
+/// text and time, the intent captured over them as their length and SHA-256;
+/// absence is the gone side, the intent captured over it; None where it had
+/// no look. Any other side is the one a reconcile names by the marker of the
+/// look's stat and of the words that name it ([`DiskSide::words`],
+/// [`unreadable_disk_hash`]), the intent captured over nothing, since no
+/// later look can class those bytes, and None where the look had no stat. So
+/// a file past the bound is named by its marker over the look's stat and
+/// none of its bytes is read. Blocking.
 fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
-    let mut raw = None;
-    match ws.look(path) {
-        Look::Present(looked) => {
-            raw = Some((looked.bytes().len() as u64, looked.sha256()));
-            if let Ok(text) = String::from_utf8(looked.bytes().to_vec()) {
-                return Some(OverwriteLook {
+    // A side that is not a text, by the marker of `stat` and `words`, with
+    // the raw bytes of a file the look read whole where a look gives them.
+    let unread = |stat: &FileStat, words: &dyn std::fmt::Display, raw| {
+        Some(OverwriteLook {
+            found: DiskFound {
+                mtime_ns: stat.mtime_ns,
+                hash: unreadable_disk_hash(stat, words),
+                text: None,
+            },
+            over: Over::Nothing,
+            raw,
+        })
+    };
+    let side = ws.classify_side(path);
+    match &side {
+        DiskSide::Absent(_) => Some(OverwriteLook {
+            found: DiskFound {
+                mtime_ns: None,
+                hash: content_hash(REMOVED_DISK_MARKER),
+                text: None,
+            },
+            over: Over::Absent,
+            raw: None,
+        }),
+        DiskSide::NoLook(_) => None,
+        DiskSide::Within(read) => {
+            let looked = read.looked();
+            let raw = side.raw().filter(|_| look_gives(read));
+            match within_text(read) {
+                Ok(text) => Some(OverwriteLook {
                     found: DiskFound {
                         mtime_ns: looked.stat().mtime_ns,
-                        hash: document_disk_hash(&text),
-                        text: Some(text),
+                        hash: document_disk_hash(text),
+                        text: Some(text.to_owned()),
                     },
                     over: Over::Kept {
                         len: looked.bytes().len() as u64,
                         sha256: looked.sha256(),
                     },
                     raw,
-                });
+                }),
+                Err(words) => unread(looked.stat(), &words, raw),
             }
         }
-        Look::Absent(_) => {
-            return Some(OverwriteLook {
-                found: DiskFound {
-                    mtime_ns: None,
-                    hash: content_hash(REMOVED_DISK_MARKER),
-                    text: None,
-                },
-                over: Over::Absent,
-                raw,
-            });
-        }
-        Look::NoLook(_) => return None,
-        Look::CannotBeRead { .. } => {}
-    }
-    match read_past_the_look(ws, path) {
-        Ok((text, stat)) => Some(OverwriteLook {
-            found: DiskFound {
-                mtime_ns: stat.mtime_ns,
-                hash: document_disk_hash(&text),
-                text: Some(text),
-            },
-            over: Over::Nothing,
-            raw,
-        }),
-        Err(error) => {
-            let stat = ws.stat(path).ok()?;
-            Some(OverwriteLook {
-                found: DiskFound {
-                    mtime_ns: stat.mtime_ns,
-                    hash: unreadable_disk_hash(&stat, &error),
-                    text: None,
-                },
-                over: Over::Nothing,
-                raw,
-            })
-        }
+        DiskSide::Refused { error, stat } => unread(stat.as_ref()?, error, None),
+        DiskSide::Inaccessible { error, stat } => unread(stat, error, None),
+        DiskSide::Past(past) => unread(past.stat(), &past_words(&side), None),
     }
 }
 
@@ -11397,7 +11401,9 @@ struct Seed {
 /// holds text for one: an attach's seeding read. A file present but not
 /// readable as text refuses the attach. Blocking.
 fn seed_read(ws: &Workspace, path: &str) -> Result<Seed, ChanError> {
-    match look_until_stable(ws, path) {
+    match look_until_stable(ws, path, Workspace::look, |look| {
+        matches!(look, Look::NoLook(_))
+    }) {
         Look::Present(file) => {
             use chan_workspace::fs_ops::{is_editable_text, looks_like_text, TEXT_SNIFF_BYTES};
             let bytes = file.bytes();
@@ -11449,70 +11455,78 @@ const LOOKS_AT_A_FILE: usize = 3;
 const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(50);
 
 /// Look at `path`'s file, classified as `classified`, for its pair to settle
-/// against. A regular file is looked at ([`Workspace::look`]: one open, a
-/// stat, the read, and a second stat of that handle that must agree) until
-/// one look is not `NoLook`, at most [`LOOKS_AT_A_FILE`] times with
-/// [`LOOK_AGAIN_AFTER`] between them, and what that one look found is all
-/// the pair settles on:
+/// against. A regular file is looked at as a side
+/// ([`Workspace::classify_side`]: one open, a stat, the read of a file
+/// within the look's bound, and a second stat of that handle that must agree
+/// in its identity) until one look is not `NoLook`, at most
+/// [`LOOKS_AT_A_FILE`] times with [`LOOK_AGAIN_AFTER`] between them, and
+/// what that one look found is all the pair settles on:
 ///
-/// - `Present`, its bytes UTF-8: [`PairFile::Read`], those bytes as text,
+/// - `Within`, its bytes a text: [`PairFile::Read`], those bytes as text,
 ///   and the look, whose stat the session's write budget is taken from.
-/// - `Present` with bytes that are not UTF-8, and `CannotBeRead`:
-///   [`PairFile::Unreadable`], hashed from the look's stat (the
-///   classification's where the look had none) and its failure. Bytes that
-///   are not UTF-8 fail as a text read of the file fails them, so the hash
-///   is the one the reconcile makes of that file. A file the look cannot
-///   read that the plain text read can ([`read_past_the_look`], a file past
-///   the look's bound) is hashed from that text at that read's time, as the
-///   reconcile and an overwrite's look name it.
+/// - Any other side (bytes that are not a text, a file refused or one it
+///   could not read, a file past the look's bound): [`PairFile::Unreadable`],
+///   hashed from the look's stat (the classification's where the look had
+///   none) and the words that name the side ([`DiskSide::words`]), as the
+///   reconcile and an overwrite's look name it. Bytes that are not UTF-8
+///   fail as a text read of the file fails them, and a file past the bound
+///   is named by the words `larger than the look's bound`, none of it read.
 /// - `NoLook` (the file changed between the look's stats, or its mount does
 ///   not answer) at every look: the last look's error, and nothing settles.
 /// - `Absent` (the file went since its path was classified): an error at
 ///   once, not looked at again, and nothing settles.
 ///
-/// A directory at the path is given to a text read
-/// ([`Workspace::read_text_with_stat`]), as the reconcile gives it, and is
-/// [`PairFile::Unreadable`], hashed from the classification's stat and that
-/// read's refusal; where the read succeeds instead, a file having taken the
-/// directory's place since the classification, what it read is dropped and
-/// the error is that the path changed. A special file is its marker, with no
-/// read, and a gone file is [`PairFile::Gone`]. Blocking.
+/// A directory at the path reads nothing, since no byte decides what it is
+/// now: the path is classified again by its metadata alone
+/// ([`DiskSide::reclassify`]), opening nothing. A regular file there,
+/// whatever its name, size or bytes, took the directory's place since the
+/// classification, and the error is that the path changed; anything else is
+/// [`PairFile::Unreadable`], hashed from the classification's stat and the
+/// refusal a text read gives the path, which it reaches reading no byte. A
+/// special file is its marker, with no read, and a gone file is
+/// [`PairFile::Gone`]. Blocking.
 fn look_beside_record(
     ws: &Workspace,
     path: &str,
     classified: &WorkspacePath,
 ) -> Result<PairFile, ChanError> {
-    let unreadable = |stat: &FileStat, error: &ChanError| {
+    let unreadable = |stat: &FileStat, error: &dyn std::fmt::Display| {
         PairFile::Unreadable(unreadable_disk_hash(stat, error), stat.mtime_ns)
     };
     match classified {
         WorkspacePath::Missing => Ok(PairFile::Gone),
-        WorkspacePath::Regular(classified_stat) => match look_until_stable(ws, path) {
-            Look::Present(file) => {
-                let mut text = String::new();
-                match std::io::Read::read_to_string(&mut file.bytes(), &mut text) {
-                    Ok(_) => Ok(PairFile::Read(text, Box::new(file))),
-                    Err(error) => Ok(unreadable(file.stat(), &ChanError::from(error))),
+        WorkspacePath::Regular(classified_stat) => {
+            let side = look_until_stable(ws, path, Workspace::classify_side, |side| {
+                matches!(side, DiskSide::NoLook(_))
+            });
+            match side {
+                DiskSide::NoLook(error) => Err(error),
+                DiskSide::Absent(error) => Err(ChanError::Io(format!(
+                    "{path} went while it was looked at ({error}); look again once it is quiet"
+                ))),
+                DiskSide::Within(read) => match within_text(&read) {
+                    Ok(text) => Ok(PairFile::Read(text.to_owned(), read.into_looked())),
+                    Err(words) => Ok(unreadable(read.looked().stat(), &words)),
+                },
+                DiskSide::Refused { error, stat } => {
+                    Ok(unreadable(stat.as_ref().unwrap_or(classified_stat), &error))
+                }
+                DiskSide::Inaccessible { error, stat } => Ok(unreadable(&stat, &error)),
+                ref side @ DiskSide::Past(ref past) => {
+                    Ok(unreadable(past.stat(), &past_words(side)))
                 }
             }
-            Look::CannotBeRead { error, stat } => match read_past_the_look(ws, path) {
-                Ok((text, read)) => Ok(PairFile::Unreadable(
-                    document_disk_hash(&text),
-                    read.mtime_ns,
-                )),
-                Err(_) => Ok(unreadable(stat.as_ref().unwrap_or(classified_stat), &error)),
-            },
-            Look::NoLook(error) => Err(error),
-            Look::Absent(error) => Err(ChanError::Io(format!(
-                "{path} went while it was looked at ({error}); look again once it is quiet"
-            ))),
-        },
-        WorkspacePath::Directory(stat) => match ws.read_text_with_stat(path) {
-            Err(error) => Ok(unreadable(stat, &error)),
-            Ok(_) => Err(ChanError::Io(format!(
-                "{path} became a file while it was looked at; look again once it is quiet"
-            ))),
-        },
+        }
+        WorkspacePath::Directory(stat) => {
+            #[cfg(test)]
+            classed_hooks::run(&ws.root().join(path));
+            match DiskSide::reclassify(ws, path) {
+                chan_workspace::Reclassified::Refused(error) => Ok(unreadable(stat, &error)),
+                chan_workspace::Reclassified::File => Err(ChanError::Io(format!(
+                    "{path} became a file while it was looked at; look again once it is quiet"
+                ))),
+            }
+        }
         WorkspacePath::Special(kind) => {
             let marker = format!("{UNREADABLE_DISK_MARKER}:special:{kind:?}");
             Ok(PairFile::Unreadable(content_hash(&marker), None))
@@ -11521,8 +11535,9 @@ fn look_beside_record(
 }
 
 /// One test action after a load classifies the file or a reconcile stats
-/// it and before the first look, or before a protected conflict's overwrite
-/// judges its file. Each guard owns one workspace path.
+/// it and before the first look (for a load that classified a directory,
+/// before it classifies the path again), or before a protected conflict's
+/// overwrite judges its file. Each guard owns one workspace path.
 #[cfg(test)]
 mod classed_hooks {
     use std::collections::HashMap;
@@ -11564,21 +11579,28 @@ mod classed_hooks {
     }
 }
 
-/// Look at `path`'s file until a look is not `NoLook`, at most
-/// [`LOOKS_AT_A_FILE`] times with [`LOOK_AGAIN_AFTER`] between them, and
-/// answer that look, or the last. Blocking.
-fn look_until_stable(ws: &Workspace, path: &str) -> Look {
+/// Look at `path`'s file through `look` until one is had (`no_look` tells a
+/// look that had none), at most [`LOOKS_AT_A_FILE`] times with
+/// [`LOOK_AGAIN_AFTER`] between them, and answer that look, or the last: a
+/// side's look ([`Workspace::classify_side`]) for a pair's load, a plain
+/// look ([`Workspace::look`]) for an attach's seeding read. Blocking.
+fn look_until_stable<L>(
+    ws: &Workspace,
+    path: &str,
+    look: fn(&Workspace, &str) -> L,
+    no_look: fn(&L) -> bool,
+) -> L {
     #[cfg(test)]
     classed_hooks::run(&ws.root().join(path));
-    let mut look = ws.look(path);
+    let mut found = look(ws, path);
     for _ in 1..LOOKS_AT_A_FILE {
-        if !matches!(look, Look::NoLook(_)) {
+        if !no_look(&found) {
             break;
         }
         std::thread::sleep(LOOK_AGAIN_AFTER);
-        look = ws.look(path);
+        found = look(ws, path);
     }
-    look
+    found
 }
 
 /// Tells a test of each merge with an outside edit a load made for a path,
@@ -15534,7 +15556,8 @@ pub(crate) async fn flush_written_under(
             }
             Some((content_hash(&folded), stat.mtime_ns))
         }
-        Some(DiskRead::Absent | DiskRead::NoLook | DiskRead::Failed(_)) | None => None,
+        Some(DiskRead::Absent | DiskRead::NoLook | DiskRead::Failed(_) | DiskRead::Past { .. })
+        | None => None,
     };
     {
         let mut st = session.lock_state();
@@ -16612,54 +16635,54 @@ enum GuardedLook {
     Target(Box<chan_workspace::LookedFile>),
     /// Anything else, by what a conflict over it holds as its disk side and
     /// that side's time: other bytes, those the publication was to replace
-    /// included, nothing at the name, or a file that cannot be read.
+    /// included, nothing at the name, a file that cannot be read, or one
+    /// past the look's bound, which is never the target, since no session
+    /// holds a text past it.
     Side { hash: u64, mtime_ns: Option<i64> },
 }
 
-/// Look once at `path`'s file in `ws` for the guarded `intent`
-/// ([`Workspace::look`]). The look alone says whether the file is the
-/// intent's target. Any other file is named as a reconcile names it
-/// ([`read_under_intent`]): a text by its hash with its line ends folded, a
-/// gone file by the removal's marker, and a file the look could not give as
-/// text by the plain read of it ([`read_past_the_look`]). Blocking.
+/// Look once at `path`'s file in `ws` for the guarded `intent`, as a side
+/// ([`Workspace::classify_side`]). That one look alone says whether the file
+/// is the intent's target: bytes within the look's bound that a look gives
+/// ([`look_gives`]), of the intent's length and SHA-256. Any other file is
+/// named as a reconcile names it ([`read_under_intent`]): a text by its hash
+/// with its line ends folded, a gone file by the removal's marker, and any
+/// other side by the marker of the look's stat and of the words that name it
+/// ([`DiskSide::words`]), or of those words alone where the look had no
+/// stat. So a file past the bound is a definite other side, named by its
+/// marker, and none of its bytes is read. Blocking.
 fn guarded_look(ws: &Workspace, path: &str, intent: &journal::Intent) -> GuardedLook {
-    let stat = match ws.look(path) {
-        Look::NoLook(_) => return GuardedLook::NoLook,
-        Look::Absent(_) => {
-            return GuardedLook::Side {
-                hash: content_hash(REMOVED_DISK_MARKER),
-                mtime_ns: None,
-            };
-        }
-        Look::Present(looked) if names_bytes(intent, &looked) => {
-            return GuardedLook::Target(Box::new(looked));
-        }
-        Look::Present(looked) => match std::str::from_utf8(looked.bytes()) {
-            Ok(text) => {
-                return GuardedLook::Side {
-                    hash: document_disk_hash(text),
-                    mtime_ns: looked.stat().mtime_ns,
-                };
-            }
-            Err(_) => Some(looked.stat().clone()),
+    // A side that is not a text, by the marker of `stat` and `words`, or of
+    // the words alone where the look had no stat.
+    let unread = |stat: Option<&FileStat>, words: &dyn std::fmt::Display| match stat {
+        Some(stat) => GuardedLook::Side {
+            hash: unreadable_disk_hash(stat, words),
+            mtime_ns: stat.mtime_ns,
         },
-        Look::CannotBeRead { stat, .. } => stat,
+        None => GuardedLook::Side {
+            hash: unreadable_hash_without_stat(words),
+            mtime_ns: None,
+        },
     };
-    match read_past_the_look(ws, path) {
-        Ok((text, read)) => GuardedLook::Side {
-            hash: document_disk_hash(&text),
-            mtime_ns: read.mtime_ns,
+    match ws.classify_side(path) {
+        DiskSide::NoLook(_) => GuardedLook::NoLook,
+        DiskSide::Absent(_) => GuardedLook::Side {
+            hash: content_hash(REMOVED_DISK_MARKER),
+            mtime_ns: None,
         },
-        Err(error) => match stat {
-            Some(stat) => GuardedLook::Side {
-                hash: unreadable_disk_hash(&stat, &error),
-                mtime_ns: stat.mtime_ns,
+        DiskSide::Within(read) if look_gives(&read) && names_bytes(intent, read.looked()) => {
+            GuardedLook::Target(read.into_looked())
+        }
+        DiskSide::Within(read) => match within_text(&read) {
+            Ok(text) => GuardedLook::Side {
+                hash: document_disk_hash(text),
+                mtime_ns: read.looked().stat().mtime_ns,
             },
-            None => GuardedLook::Side {
-                hash: unreadable_hash_without_stat(&error),
-                mtime_ns: None,
-            },
+            Err(words) => unread(Some(read.looked().stat()), &words),
         },
+        DiskSide::Refused { error, stat } => unread(stat.as_ref(), &error),
+        DiskSide::Inaccessible { error, stat } => unread(Some(&stat), &error),
+        ref side @ DiskSide::Past(ref past) => unread(Some(past.stat()), &past_words(side)),
     }
 }
 
@@ -16926,20 +16949,25 @@ pub(crate) async fn file_is_back(workspace: &Arc<Workspace>, path: &str) -> bool
 enum DiskRead {
     /// The file's text and the stat of the handle it was read through, with
     /// the look that read it, kept for the sync that a change leaving the
-    /// session clean over the file rests on ([`sync_read`]); none where the
-    /// look could not read it as text and a plain read could, which leaves
-    /// nothing to sync.
+    /// session clean over the file rests on ([`sync_read`]).
     Text {
         text: String,
         stat: FileStat,
-        looked: Option<Box<chan_workspace::LookedFile>>,
+        looked: Box<chan_workspace::LookedFile>,
     },
     /// The name was absent with the root available.
     Absent,
-    /// The file changed during the read or the root or mount did not answer.
+    /// The file changed during the look or the root or mount did not answer.
     NoLook,
-    /// The plain read's error identifies the unreadable side of a conflict.
-    Failed(ChanError),
+    /// A file within the look's bound whose bytes are not a text, or an
+    /// entry refused or a file not read: the words that name the unreadable
+    /// side of a conflict ([`DiskSide::words`]), those a text read of it
+    /// fails with.
+    Failed(String),
+    /// A regular file past the look's bound, opened and none of it read:
+    /// the stat of the handle that opened it and the words that name it in
+    /// its marker ([`past_words`]).
+    Past { stat: FileStat, words: String },
 }
 
 /// A read of a session's file, as a fold ([`DocSession::merge_disk`]) and a
@@ -16959,44 +16987,75 @@ struct FileRead {
     looked: Option<Box<chan_workspace::LookedFile>>,
 }
 
-/// What a file a look could not give as text is, to every reader of a
-/// session's file (a reconcile and a reload, an overwrite's look, a load): the
-/// plain text read of it, through a handle of its own. Where it reads the
-/// file, its text is the file's side at that read's time, named by the hash
-/// of that text: a file past the look's bound, a text no record holds and no
-/// session takes in. Where it fails, its failure names the file's marker.
-/// Blocking.
-fn read_past_the_look(ws: &Workspace, path: &str) -> Result<(String, FileStat), ChanError> {
-    ws.read_text_with_stat(path)
+/// What `read`, a side within the look's bound read whole, is to a reader:
+/// its text, where a text read takes its bytes as one, else the words that
+/// read fails them with ([`chan_workspace::ReadSide::words`]). Bytes with no
+/// such words are UTF-8, so the last arm only spells a failure no side of
+/// this kind gives.
+fn within_text(read: &chan_workspace::ReadSide) -> Result<&str, String> {
+    match read.words() {
+        Some(words) => Err(words.to_string()),
+        None => std::str::from_utf8(read.looked().bytes()).map_err(|error| error.to_string()),
+    }
 }
 
-/// Read `path` in `ws` through a look ([`Workspace::look`]), whose handle
-/// is kept for a sync. Where the look reads bytes that are not UTF-8, or
-/// cannot read the file, a plain read gives the failure, whose words name
-/// the file's side in a conflict, or the text of a file past the look's
-/// bound. Blocking.
+/// Whether a look ([`Workspace::look`]) gives the bytes of `read`, a side
+/// within the look's bound read whole, text or not: all but those at a name
+/// typed as nothing whose first bytes do not sniff as text, which a look
+/// refuses.
+fn look_gives(read: &chan_workspace::ReadSide) -> bool {
+    !matches!(read.words(), Some(ChanError::NotEditableText(_)))
+}
+
+/// The words a side past the look's bound, `side`, is named by in the marker
+/// a conflict holds of it ([`unreadable_disk_hash`]): `larger than the look's
+/// bound`, since none of its bytes is read and no read's failure names it.
+/// Only [`DiskSide::words`] gives them, and it gives them for every such side;
+/// one it gave none for would be named by no words.
+fn past_words(side: &DiskSide) -> String {
+    side.words()
+        .map(|words| words.to_string())
+        .unwrap_or_default()
+}
+
+/// Read `path` in `ws` through one look at it as a side
+/// ([`Workspace::classify_side`]): a text within the look's bound with the
+/// look that read it, whose handle is kept for a sync; any other side within
+/// the bound, and an entry refused or a file not read, by the words that
+/// name it, those a text read of it fails with, which name the file's side in
+/// a conflict; and a file past the bound, opened and never read, by its stat
+/// and the words its marker names it by. Blocking.
 fn read_disk(ws: &Workspace, path: &str) -> DiskRead {
-    if let Some(read) = disk_read_of(ws.look(path)) {
-        return read;
-    }
-    match read_past_the_look(ws, path) {
-        Ok((text, stat)) => DiskRead::Text {
-            text,
-            stat,
-            looked: None,
+    match ws.classify_side(path) {
+        DiskSide::Absent(_) => DiskRead::Absent,
+        DiskSide::NoLook(_) => DiskRead::NoLook,
+        DiskSide::Within(read) => match within_text(&read) {
+            Ok(text) => DiskRead::Text {
+                text: text.to_owned(),
+                stat: read.looked().stat().clone(),
+                looked: read.into_looked(),
+            },
+            Err(words) => DiskRead::Failed(words),
         },
-        Err(error) => DiskRead::Failed(error),
+        DiskSide::Refused { error, .. } | DiskSide::Inaccessible { error, .. } => {
+            DiskRead::Failed(error.to_string())
+        }
+        ref side @ DiskSide::Past(ref past) => DiskRead::Past {
+            stat: past.stat().clone(),
+            words: past_words(side),
+        },
     }
 }
 
-/// Convert a look without reopening the file. Only a fresh read may
-/// fall back to the plain text reader where this returns `None`.
+/// Convert a look without reopening the file: its text, absence and no look
+/// as they are; none for a look that did not read the file as text, which a
+/// caller takes as no look, since only a fresh look names such a file.
 fn disk_read_of(look: Look) -> Option<DiskRead> {
     match look {
         Look::Present(looked) => Some(DiskRead::Text {
             text: String::from_utf8(looked.bytes().to_vec()).ok()?,
             stat: looked.stat().clone(),
-            looked: Some(Box::new(looked)),
+            looked: Box::new(looked),
         }),
         Look::Absent(_) => Some(DiskRead::Absent),
         Look::NoLook(_) => Some(DiskRead::NoLook),
@@ -17269,55 +17328,62 @@ async fn reconcile_session_locked(
     let read_path = session.path.clone();
     #[cfg(test)]
     classed_hooks::run(&ws.root().join(&read_path));
-    let (disk_text, disk_stat, looked) =
-        match tokio::task::spawn_blocking(move || read_disk(&ws, &read_path)).await {
-            Ok(DiskRead::Text { text, stat, looked }) => (text, stat, looked),
-            // The stat found a file. Let the next pass start any absence wait.
-            Ok(DiskRead::Absent | DiskRead::NoLook) => return io,
-            Ok(DiskRead::Failed(e)) => {
-                let hash = unreadable_disk_hash(&stat, &e);
-                let state = {
-                    let st = session.lock_state();
-                    (
-                        matches!(st.session_state, SessionState::Conflicted(_)),
-                        matches!(st.session_state, SessionState::Removed),
-                    )
+    let read = match tokio::task::spawn_blocking(move || read_disk(&ws, &read_path)).await {
+        Ok(DiskRead::Text { text, stat, looked }) => Ok((text, stat, Some(looked))),
+        // The stat found a file. Let the next pass start any absence wait.
+        Ok(DiskRead::Absent | DiskRead::NoLook) => return io,
+        // A file it cannot read as text is named by the marker of the stat
+        // that found it, and one past the look's bound by that of the stat
+        // of the handle that opened it, none of it read.
+        Ok(DiskRead::Failed(words)) => Err((stat, words)),
+        Ok(DiskRead::Past { stat, words }) => Err((stat, words)),
+        Err(_) => return io,
+    };
+    let (disk_text, disk_stat, looked) = match read {
+        Ok(read) => read,
+        Err((stat, e)) => {
+            let hash = unreadable_disk_hash(&stat, &e);
+            let state = {
+                let st = session.lock_state();
+                (
+                    matches!(st.session_state, SessionState::Conflicted(_)),
+                    matches!(st.session_state, SessionState::Removed),
+                )
+            };
+            if state.0 {
+                // A file it cannot read as text is a disk side too, or
+                // no resolution could ever be asked of it. Its marker
+                // names its size, time and failure, so it is taken in
+                // as any change is, once it holds steady.
+                let read = FileRead {
+                    text: None,
+                    stat: stat.clone(),
+                    hash,
+                    looked: None,
                 };
-                if state.0 {
-                    // A file it cannot read as text is a disk side too, or
-                    // no resolution could ever be asked of it. Its marker
-                    // names its size, time and failure, so it is taken in
-                    // as any change is, once it holds steady.
-                    let read = FileRead {
-                        text: None,
-                        stat: stat.clone(),
-                        hash,
-                        looked: None,
-                    };
-                    reconcile_conflicted(session, workspace, read, None).await;
-                    return io;
-                }
-                if state.1 {
-                    // The session let its text go with its file. A file
-                    // back at the path that it cannot read is not that
-                    // text's, and a conflict over it would bring the text
-                    // back: it stays removed and holds no record, and a
-                    // read goes to the disk, which reports the file as any
-                    // file it cannot read.
-                    return io;
-                }
-                tracing::warn!(
-                    error = %e,
-                    path = %session.path,
-                    "doc session reconcile read failed; entering conflict"
-                );
-                session
-                    .enter_conflict(workspace, hash, stat.mtime_ns, may_enter_conflict, None)
-                    .await;
+                reconcile_conflicted(session, workspace, read, None).await;
                 return io;
             }
-            Err(_) => return io,
-        };
+            if state.1 {
+                // The session let its text go with its file. A file
+                // back at the path that it cannot read is not that
+                // text's, and a conflict over it would bring the text
+                // back: it stays removed and holds no record, and a
+                // read goes to the disk, which reports the file as any
+                // file it cannot read.
+                return io;
+            }
+            tracing::warn!(
+                error = %e,
+                path = %session.path,
+                "doc session reconcile read failed; entering conflict"
+            );
+            session
+                .enter_conflict(workspace, hash, stat.mtime_ns, may_enter_conflict, None)
+                .await;
+            return io;
+        }
+    };
     let disk_verbatim = !disk_text.contains('\r');
     let disk_text = normalize_lf(disk_text);
     let hash = content_hash(&disk_text);
@@ -17539,15 +17605,16 @@ enum IntentRead {
     /// Of class other: nothing has the name.
     Absent,
     /// Of class other: a file's text, with the stat it was read under and the
-    /// look that read it; none where only a plain read could.
+    /// look that read it; none where the look gave no text and the side's
+    /// look after it read one, which leaves nothing to sync.
     Text {
         text: String,
         stat: FileStat,
         looked: Option<Box<chan_workspace::LookedFile>>,
     },
     /// Of class other: a file that cannot be read as text, by what a conflict
-    /// holds of it as its disk side, and the stat the look had, whose time is
-    /// none where it had none.
+    /// holds of it as its disk side, the stat the look had, whose time is
+    /// none where it had none, and the words that name it.
     Unreadable {
         hash: u64,
         stat: FileStat,
@@ -17558,9 +17625,14 @@ enum IntentRead {
 /// Read `path` in `ws` for a reconcile under `standing`, a maybe-published
 /// intent: through `look` where the flusher's pass had one, else a look of
 /// its own, classed against the intent ([`class_of`]) before anything else.
-/// A read of class other is the look's text where it read UTF-8; otherwise a
-/// plain read names the failure, as a conflict's marker of the file names
-/// it, or reads a text past the look's bound. Blocking.
+/// A read of class other is the look's text where it read UTF-8; otherwise
+/// one look at the file as a side ([`Workspace::classify_side`]) names it:
+/// by its text where that look reads one, else by the marker a conflict
+/// holds of it, over the first look's stat and the words that name the side
+/// ([`DiskSide::words`]), as a reconcile names it; a name that look finds
+/// absent by those of its not-found error. A file past the look's bound is
+/// read by neither look: it is that marker over the first look's stat and the
+/// words `larger than the look's bound`. Blocking.
 fn read_under_intent(
     ws: &Workspace,
     path: &str,
@@ -17602,31 +17674,40 @@ fn read_under_intent(
         },
         Look::CannotBeRead { stat, .. } => stat,
     };
-    match read_past_the_look(ws, path) {
-        Ok((text, stat)) => IntentRead::Text {
-            text,
+    // A file it cannot read as text, by the marker of the first look's stat
+    // and `words`, or of the words alone where that look had no stat.
+    let unread = move |words: &dyn std::fmt::Display| {
+        let (hash, stat) = match stat {
+            Some(stat) => (unreadable_disk_hash(&stat, words), stat),
+            None => (
+                unreadable_hash_without_stat(words),
+                FileStat {
+                    size: 0,
+                    mtime: None,
+                    mtime_ns: None,
+                    is_dir: false,
+                },
+            ),
+        };
+        IntentRead::Unreadable {
+            hash,
             stat,
-            looked: None,
-        },
-        Err(error) => {
-            let (hash, stat) = match stat {
-                Some(stat) => (unreadable_disk_hash(&stat, &error), stat),
-                None => (
-                    unreadable_hash_without_stat(&error),
-                    FileStat {
-                        size: 0,
-                        mtime: None,
-                        mtime_ns: None,
-                        is_dir: false,
-                    },
-                ),
-            };
-            IntentRead::Unreadable {
-                hash,
-                stat,
-                error: error.to_string(),
-            }
+            error: words.to_string(),
         }
+    };
+    match ws.classify_side(path) {
+        DiskSide::NoLook(_) => IntentRead::NoLook,
+        DiskSide::Absent(error) => unread(&error),
+        DiskSide::Within(read) => match within_text(&read) {
+            Ok(text) => IntentRead::Text {
+                text: text.to_owned(),
+                stat: read.looked().stat().clone(),
+                looked: None,
+            },
+            Err(words) => unread(&words),
+        },
+        DiskSide::Refused { error, .. } | DiskSide::Inaccessible { error, .. } => unread(&error),
+        ref side @ DiskSide::Past(_) => unread(&past_words(side)),
     }
 }
 
@@ -24781,7 +24862,11 @@ mod tests {
     /// size was compared, the baseline kept as its prefix, refused with at
     /// most three bytes read, which only the read's bound gives, since its
     /// size passed. Each refusal leaves the file as the other program left
-    /// it.
+    /// it. The reconcile that follows the refusal names a file past the
+    /// look's bound by its marker, reading none of it, so the session, which
+    /// is not conflicted, enters the conflict at once and the frame says so;
+    /// `"b\n"` is an outside text it holds until the text has held, and the
+    /// frame names no error.
     #[tokio::test]
     async fn a_forced_flushs_baseline_comparison_is_bounded() {
         use std::io::{Read as _, Write as _};
@@ -24899,7 +24984,12 @@ mod tests {
                 change,
                 json!("flush"),
                 json!(true),
-                Value::Null,
+                match change {
+                    Change::ReplacedBySameSize => Value::Null,
+                    Change::ReplacedByLarge | Change::GrownAfterTheSizeCheck => {
+                        json!(CONFLICT_FLUSH_ERROR)
+                    }
+                },
                 change == Change::GrownAfterTheSizeCheck,
                 match change {
                     Change::ReplacedByLarge => (LARGE, token, vec![0; 4]),
@@ -29142,6 +29232,96 @@ mod tests {
             );
             assert_eq!(pair_at(&fx, "a.md"), pair, "the pair stays");
             assert!(registry.get("a.md").is_none(), "nothing is built");
+        }
+
+        /// A load whose classification found a directory at the path reads
+        /// nothing of what has the path when it looks: a regular file that
+        /// took the directory's place since, whether before the load looks or
+        /// at the hook the load runs first, is the error that the path became
+        /// a file, whatever its name, size or bytes (51 MiB at a name typed as
+        /// text, 8 KiB that are no text at a name typed as nothing), with no
+        /// sniff, no whole read, no side opened and no byte read.
+        #[test]
+        fn a_loads_directory_arm_reads_nothing() {
+            use chan_workspace::read_counts::{side_bytes, side_opens, sniff_reads, whole_reads};
+            // The sniffs of `at`, its whole reads, the sides opened at it and
+            // the bytes of it a side's look read.
+            let counts = |at: &std::path::Path| {
+                (
+                    sniff_reads(at),
+                    whole_reads(at),
+                    side_opens(at),
+                    side_bytes(at),
+                )
+            };
+            let fx = fixture(&[]);
+            let mut seen = Vec::new();
+            let mut expected = Vec::new();
+            for leaf in ["large.md", "app.service"] {
+                for hooked in [false, true] {
+                    let path = format!("{}-{leaf}", if hooked { "hooked" } else { "before" });
+                    let at = fx.workspace.root().join(&path);
+                    std::fs::create_dir(&at).unwrap();
+                    let classified =
+                        recovery::classify_recorded_file(&fx.workspace, &path).unwrap();
+                    assert!(
+                        matches!(classified, WorkspacePath::Directory(_)),
+                        "fixture: {path} is a directory at its classification"
+                    );
+                    let incoming = fx.workspace.root().join(format!("incoming-{path}"));
+                    let file = std::fs::File::create(&incoming).unwrap();
+                    if leaf == "large.md" {
+                        file.set_len(51 * 1024 * 1024).unwrap();
+                    } else {
+                        let bytes: Vec<u8> = (0..8192u32).map(|n| n as u8).collect();
+                        std::io::Write::write_all(&mut &file, &bytes).unwrap();
+                    }
+                    drop(file);
+                    let put = {
+                        let at = at.clone();
+                        move || {
+                            std::fs::remove_dir(&at).unwrap();
+                            std::fs::rename(&incoming, &at).unwrap();
+                        }
+                    };
+                    let _hook = if hooked {
+                        Some(classed_hooks::set(&at, put))
+                    } else {
+                        put();
+                        None
+                    };
+                    let before = counts(&at);
+                    let answer = look_beside_record(&fx.workspace, &path, &classified)
+                        .err()
+                        .map(|error| error.to_string());
+                    let after = counts(&at);
+                    seen.push((
+                        path.clone(),
+                        answer,
+                        (
+                            after.0 - before.0,
+                            after.1 - before.1,
+                            after.2 - before.2,
+                            after.3 - before.3,
+                        ),
+                    ));
+                    expected.push((
+                        path.clone(),
+                        Some(
+                            ChanError::Io(format!(
+                                "{path} became a file while it was looked at; look again once \
+                                 it is quiet"
+                            ))
+                            .to_string(),
+                        ),
+                        (0, 0, 0, 0),
+                    ));
+                }
+            }
+            assert_eq!(
+                seen, expected,
+                "(the path, the load's error, (sniffs, whole reads, sides opened, bytes read))"
+            );
         }
 
         /// The id of the journal the records of these tests name.
@@ -42646,7 +42826,10 @@ mod tests {
         /// it. It is captured over the baseline, so a publication made again
         /// by time and bytes would write over a file that still holds the
         /// baseline. Answers the intent.
-        async fn with_a_pending_guard(session: &Arc<DocSession>, fx: &Fixture) -> journal::Intent {
+        pub(super) async fn with_a_pending_guard(
+            session: &Arc<DocSession>,
+            fx: &Fixture,
+        ) -> journal::Intent {
             let (intent, text, baseline) = {
                 let st = session.lock_state();
                 (
@@ -46867,6 +47050,7 @@ mod tests {
             bounded, intent_in_store, journal_kinds, note, reached, store_name, At, WriterSeam,
         };
         use super::intent_settle::AfterRename;
+        use super::judged_guard::with_a_pending_guard;
         use super::pair_load::{fail_stage, StageHold};
         use super::*;
         use chan_workspace::sidecar_store::stages::Stage;
@@ -47332,6 +47516,45 @@ mod tests {
                 .collect();
             texts.sort();
             texts
+        }
+
+        /// The words a side past the look's bound is named by in its marker:
+        /// none of its bytes is read, so no read's failure names it.
+        const PAST_THE_BOUND: &str = "larger than the look's bound";
+
+        /// The length of a large side, 51 MiB: past the look's bound.
+        const LARGE: u64 = 51 * 1024 * 1024;
+
+        /// The marker of a file past the look's bound whose stat is `stat`,
+        /// as the text a forced conflict takes in: the conflict holds its
+        /// hash, the one [`unreadable_disk_hash`] makes of that stat and
+        /// [`PAST_THE_BOUND`].
+        fn past_the_bound_marker(stat: &FileStat) -> String {
+            format!(
+                "{UNREADABLE_DISK_MARKER}:{}:{:?}:{PAST_THE_BOUND}",
+                stat.size, stat.mtime_ns
+            )
+        }
+
+        /// Rewrite `name`'s file in `fx` as another program would, as
+        /// [`LARGE`] bytes: a text of `x` ending in a line end where `text`
+        /// holds, else bytes that are not UTF-8. Its time is moved forward.
+        /// Answers its stat.
+        fn rewrite_large(fx: &Fixture, name: &str, text: bool) -> FileStat {
+            let at = fx.root.path().join(name);
+            if text {
+                let mut theirs = "x".repeat(LARGE as usize - 1);
+                theirs.push('\n');
+                std::fs::write(&at, theirs).unwrap();
+            } else {
+                let mut file = std::fs::File::create(&at).unwrap();
+                std::io::Write::write_all(&mut file, &[0xff]).unwrap();
+                file.set_len(LARGE).unwrap();
+            }
+            fx.advance_mtime(name);
+            let stat = fx.workspace.stat(name).unwrap();
+            assert_eq!(stat.size, LARGE, "fixture: {name} is past the look's bound");
+            stat
         }
 
         /// The page and the session of `name` in `fx`, whose file held
@@ -48124,10 +48347,11 @@ mod tests {
             );
         }
 
-        /// A disk side of valid text past the bound of a look is a side as a
-        /// reconcile reads it, by the plain read: an overwrite that names the
-        /// side its page was shown writes the session's text over it, its
-        /// intent captured over nothing a later look could class.
+        /// A disk side of valid text past the bound of a look is the side a
+        /// reconcile names, by the marker of its stat, none of it read: an
+        /// overwrite that names the side its page was shown writes the
+        /// session's text over it, its intent captured over nothing a later
+        /// look could class.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_over_a_side_past_the_looks_bound_writes_its_text() {
             let name = "past-the-looks-bound.md";
@@ -48150,7 +48374,7 @@ mod tests {
                 bound as u64 + 1,
                 "fixture: one byte past the bound"
             );
-            session.test_force_conflict(theirs, &stat);
+            session.test_force_conflict(past_the_bound_marker(&stat), &stat);
             let chosen = shown(&session);
             let seam = WriterSeam::new(&fx, name, At::Publish, true);
             let overwrite = choosing(&session, &fx, chosen);
@@ -49244,10 +49468,10 @@ mod tests {
 
         /// A copy whose pair holds the page's text, its file then rewritten by
         /// another program as valid text one byte past the bound of a look:
-        /// the load enters the conflict over that file named by its text's
-        /// hash, as a reconcile and an overwrite's look name it, so an
-        /// overwrite that names the side its page was shown writes the
-        /// session's text over it.
+        /// the load enters the conflict over that file named by the marker of
+        /// its stat, none of it read, as a reconcile and an overwrite's look
+        /// name it, so an overwrite that names the side its page was shown
+        /// writes the session's text over it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_load_names_a_side_past_the_looks_bound_as_a_reconcile_does() {
             let name = "loaded-past-the-bound.md";
@@ -49266,6 +49490,7 @@ mod tests {
             let mut theirs = "x".repeat(bound);
             theirs.push('\n');
             std::fs::write(copy.root.path().join(name), &theirs).unwrap();
+            let stat = copy.workspace.stat(name).unwrap();
             let (loaded, _loaded_frames) = attach(&copy, name, "w2", None).await;
             let session = Arc::clone(loaded.session());
             let held = conflict_hash(&session);
@@ -49274,14 +49499,224 @@ mod tests {
             let file = std::fs::read(copy.root.path().join(name)).unwrap();
             assert_eq!(
                 (
-                    held == Some(content_hash(&theirs)),
+                    held == Some(unreadable_disk_hash(&stat, &PAST_THE_BOUND)),
                     answer,
                     file == MINE.as_bytes()
                 ),
                 (true, Resolution::Resolved, true),
-                "(the load's conflict names the file by its text's hash, the overwrite's \
-                 answer, the file holds the page's text)"
+                "(the load's conflict names the file by the marker of its stat, the \
+                 overwrite's answer, the file holds the page's text)"
             );
+        }
+
+        /// A conflict over a side one byte past the look's bound that names it
+        /// by its text's hash, as the previous release recorded it, holds
+        /// another side than the one the overwrite's look names by the marker
+        /// of its stat: an overwrite that names it is refused as stale, which
+        /// the route answers 409 `stale_resolution`, with nothing written or
+        /// drafted and the conflict kept.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_side_past_the_bound_chosen_by_its_former_text_hash_is_refused() {
+            let name = "chosen-by-its-former-hash.md";
+            let fx = Arc::new(fixture(&[(name, BASE)]));
+            let (handle, _frames) = attach(&fx, name, "w1", None).await;
+            let session = Arc::clone(handle.session());
+            assert_eq!(
+                push(&handle, &fx, 0, json!([5, [0, " local"], 6])).await,
+                "acknowledged",
+                "fixture: mine"
+            );
+            let bound = chan_workspace::workspace::RECOVERY_RECORD_LIMIT as usize;
+            let mut theirs = "x".repeat(bound);
+            theirs.push('\n');
+            let at = fx.root.path().join(name);
+            std::fs::write(&at, &theirs).unwrap();
+            fx.advance_mtime(name);
+            let stat = fx.workspace.stat(name).unwrap();
+            assert_eq!(
+                stat.size,
+                bound as u64 + 1,
+                "fixture: one byte past the bound"
+            );
+            session.test_force_conflict(theirs.clone(), &stat);
+            let held = (conflict_hash(&session), conflict_time(&session));
+            assert_eq!(
+                held,
+                (Some(content_hash(&theirs)), Some(stat.mtime_ns)),
+                "fixture: the conflict names the side by its text's hash"
+            );
+            let drafts = draft_texts(&fx);
+            let chosen = shown(&session);
+            let answer = bounded(choosing(&session, &fx, chosen)).await.unwrap();
+            let file = std::fs::read(&at).unwrap();
+            let text = session.lock_state().text.clone();
+            assert_eq!(
+                (
+                    answer,
+                    file == theirs.as_bytes(),
+                    fx.workspace.stat(name).unwrap().mtime_ns == stat.mtime_ns,
+                    draft_texts(&fx) == drafts,
+                    state_word(&session),
+                    (conflict_hash(&session), conflict_time(&session)) == held,
+                    text,
+                ),
+                (
+                    Resolution::Stale,
+                    true,
+                    true,
+                    true,
+                    "conflicted",
+                    true,
+                    MINE.to_string()
+                ),
+                "(the answer, the file byte for byte, its time, the drafts, the session, the \
+                 side its conflict holds, its text)"
+            );
+        }
+
+        /// No reader of a session's file reads a side past the look's bound:
+        /// a 51 MiB file of text that a reconcile takes in is the conflict's
+        /// side by the marker of its stat and the words a side past the bound
+        /// is named by; a reload over it is refused unread, the session
+        /// unchanged; the overwrite's look finds that side, so the overwrite
+        /// writes the session's text over it; and the settlement of a guarded
+        /// intent, the flusher's pass's, enters its protected conflict over
+        /// such a file by that marker. A 51 MiB file that is not UTF-8 is the
+        /// same marker over its own stat. None of them reads the file whole
+        /// or reads a byte of it through a side's look.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn large_sides_are_read_only_by_the_fenced_stream() {
+            use chan_workspace::read_counts::{side_bytes, whole_reads};
+            // The whole reads of `at`, and the bytes of it a side's look read.
+            let reads = |at: &std::path::Path| (whole_reads(at), side_bytes(at));
+            // What `session` holds: its text, its version, its lifecycle and
+            // the side its conflict holds with that side's time.
+            let holds = |session: &DocSession| {
+                let (text, version) = {
+                    let st = session.lock_state();
+                    (st.text.clone(), st.image.version)
+                };
+                (
+                    text,
+                    version,
+                    state_word(session),
+                    conflict_hash(session),
+                    conflict_time(session),
+                )
+            };
+
+            {
+                let name = "large-text.md";
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (handle, _frames) = attach(&fx, name, "w1", None).await;
+                let session = Arc::clone(handle.session());
+                assert_eq!(
+                    push(&handle, &fx, 0, json!([5, [0, " local"], 6])).await,
+                    "acknowledged",
+                    "fixture: mine"
+                );
+                let at = fx.workspace.root().join(name);
+                let stat = rewrite_large(&fx, name, true);
+                let before = reads(&at);
+                reconcile_session(&session, &fx.workspace).await;
+                assert_eq!(
+                    (conflict_hash(&session), conflict_time(&session), reads(&at)),
+                    (
+                        Some(unreadable_disk_hash(&stat, &PAST_THE_BOUND)),
+                        Some(stat.mtime_ns),
+                        before
+                    ),
+                    "the reconcile: (the side its conflict holds, its time, (whole reads, \
+                     bytes a side's look read))"
+                );
+                let held = holds(&session);
+                let chosen = shown(&session);
+                let reloaded = bounded(session.reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    fx.registry.freezes(),
+                    &chosen,
+                ))
+                .await;
+                assert_eq!(
+                    (reloaded, holds(&session), reads(&at)),
+                    (Resolution::Failed, held, before),
+                    "the reload: (its answer, the session, (whole reads, bytes a side's look \
+                     read))"
+                );
+                let chosen = shown(&session);
+                let answer = bounded(choosing(&session, &fx, chosen)).await.unwrap();
+                assert_eq!(
+                    (
+                        answer,
+                        std::fs::read(&at).unwrap() == MINE.as_bytes(),
+                        reads(&at)
+                    ),
+                    (Resolution::Resolved, true, before),
+                    "the overwrite: (its answer, the file holds the page's text, (whole reads, \
+                     bytes a side's look read))"
+                );
+            }
+
+            {
+                let name = "large-guarded.md";
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (handle, _frames) = attach(&fx, name, "w1", None).await;
+                let session = Arc::clone(handle.session());
+                assert_eq!(
+                    push(&handle, &fx, 0, json!([5, [0, " local"], 6])).await,
+                    "acknowledged",
+                    "fixture: mine"
+                );
+                with_a_pending_guard(&session, &fx).await;
+                let at = fx.workspace.root().join(name);
+                let stat = rewrite_large(&fx, name, true);
+                let before = reads(&at);
+                passed(&fx).await;
+                let protected = session.lock_state().protected();
+                assert_eq!(
+                    (
+                        conflict_hash(&session),
+                        conflict_time(&session),
+                        protected,
+                        reads(&at)
+                    ),
+                    (
+                        Some(unreadable_disk_hash(&stat, &PAST_THE_BOUND)),
+                        Some(stat.mtime_ns),
+                        true,
+                        before
+                    ),
+                    "the settlement: (the side its protected conflict holds, its time, \
+                     protected, (whole reads, bytes a side's look read))"
+                );
+            }
+
+            {
+                let name = "large-bytes.md";
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (handle, _frames) = attach(&fx, name, "w1", None).await;
+                let session = Arc::clone(handle.session());
+                assert_eq!(
+                    push(&handle, &fx, 0, json!([5, [0, " local"], 6])).await,
+                    "acknowledged",
+                    "fixture: mine"
+                );
+                let at = fx.workspace.root().join(name);
+                let stat = rewrite_large(&fx, name, false);
+                let before = reads(&at);
+                reconcile_session(&session, &fx.workspace).await;
+                assert_eq!(
+                    (conflict_hash(&session), conflict_time(&session), reads(&at)),
+                    (
+                        Some(unreadable_disk_hash(&stat, &PAST_THE_BOUND)),
+                        Some(stat.mtime_ns),
+                        before
+                    ),
+                    "bytes that are not UTF-8: (the side its conflict holds, its time, (whole \
+                     reads, bytes a side's look read))"
+                );
+            }
         }
 
         /// An overwrite answered `Unknown`, its request answered `Failed`,
