@@ -50874,9 +50874,17 @@ mod text_safety_tests {
     /// go, answers 200 with m.md rewritten to name u/t.md, and nothing is at
     /// n.md. Where it renames z.md, which links to nothing and which nothing
     /// links to, to z2.md, the first move answers 200 with n.md rewritten,
-    /// and z2.md is as it was and in neither list.
+    /// and z2.md is as it was and in neither list. Where a full rebuild is
+    /// held once its graph, which holds n.md's link, is installed, while
+    /// the first move plans and is held at its gap and the move of n.md to
+    /// m.md goes to its end, the rebuild, let go, keeps the rename log: held
+    /// after its clear, it leaves the log's file mapping n.md to m.md. The
+    /// first move, let go, answers 200 with m.md rewritten, nothing is at
+    /// n.md, and the rebuild, let go, ends with the file mapping n.md to
+    /// m.md and t.md to u/t.md.
     #[tokio::test]
     async fn a_gap_rename_of_a_candidate_replans_the_move() {
+        use chan_workspace::workspace::rebuild_hooks::{self, Step};
         let mut readings = Vec::new();
         for (arm, from, to) in [
             ("a candidate renamed", "n.md", "m.md"),
@@ -50935,6 +50943,98 @@ mod text_safety_tests {
             ],
             "(arm, (the status, the answer) of the move in the gap, of the held move once let \
              go, n.md, m.md, z2.md)"
+        );
+
+        let ten = std::time::Duration::from_secs(10);
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
+        workspace.index_file("n.md").unwrap();
+        // The test's rebuild is the only one: a workspace opened over an
+        // empty folder has nothing to recover, this app's indexer starts
+        // with no initial build, and no watcher feeds it. Each step reads
+        // the thread it runs on, so a step another rebuild took would show.
+        let (graph_go, graph_wait) = std::sync::mpsc::channel::<()>();
+        let (graph_entered, at_graph) = tokio::sync::oneshot::channel();
+        let graph_hook = rebuild_hooks::at(&workspace, Step::AfterGraph, move || {
+            let _ = graph_entered.send(std::thread::current().id());
+            let _ = graph_wait.recv();
+        });
+        let rebuild = tokio::task::spawn_blocking({
+            let workspace = Arc::clone(&workspace);
+            move || {
+                let rebuilt = workspace
+                    .reindex(None)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+                (std::thread::current().id(), rebuilt)
+            }
+        });
+        let graph_thread = tokio::time::timeout(ten, at_graph)
+            .await
+            .expect("the rebuild reaches its step after its graph")
+            .expect("the rebuild runs its step after its graph");
+        let (moving, release) = held_move(&state, "t.md", "u/t.md").await;
+        let in_gap = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"n.md","to":"m.md"}"#,
+        )
+        .await;
+        let (clear_go, clear_wait) = std::sync::mpsc::channel::<()>();
+        let (clear_entered, at_clear) = tokio::sync::oneshot::channel();
+        let after_clear = Arc::new(std::sync::Mutex::new(None));
+        let clear_hook = rebuild_hooks::at(&workspace, Step::AfterClear, {
+            let workspace = Arc::clone(&workspace);
+            let after_clear = Arc::clone(&after_clear);
+            move || {
+                *after_clear.lock().unwrap() = Some(recorded_renames(&workspace));
+                let _ = clear_entered.send(std::thread::current().id());
+                let _ = clear_wait.recv();
+            }
+        });
+        drop(graph_go);
+        let clear_thread = tokio::time::timeout(ten, at_clear)
+            .await
+            .expect("the rebuild reaches its step after its clear")
+            .expect("the rebuild runs its step after its clear");
+        let first = release_move(moving, release).await;
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        let (n, m) = (read("n.md"), read("m.md"));
+        drop(clear_go);
+        let (rebuild_thread, rebuilt) = tokio::time::timeout(ten, rebuild)
+            .await
+            .expect("the rebuild ends once its steps let go")
+            .unwrap();
+        drop((graph_hook, clear_hook));
+        let at_clear = after_clear.lock().unwrap().take();
+        assert_eq!(
+            (
+                graph_thread == rebuild_thread && clear_thread == rebuild_thread,
+                in_gap,
+                at_clear,
+                first,
+                n,
+                m,
+                rebuilt,
+                recorded_renames(&workspace),
+            ),
+            (
+                true,
+                moved("n.md", "m.md", &[]),
+                Some(renames(&[("n.md", "m.md")])),
+                moved("t.md", "u/t.md", &["m.md"]),
+                None,
+                Some("see [t](u/t.md)\n".to_owned()),
+                Ok(()),
+                renames(&[("n.md", "m.md"), ("t.md", "u/t.md")]),
+            ),
+            "(both of the rebuild's steps ran on the test's rebuild's thread, (the status, the \
+             answer) of the move in the gap, the rename log's file at the rebuild's step after \
+             its clear, (the status, the answer) of the held move once let go, n.md, m.md, what \
+             the rebuild answered, the rename log's file once it ended)"
         );
     }
 
@@ -51179,6 +51279,368 @@ mod text_safety_tests {
              link to t.md once the indexer was let go, its node kind at y.md then, the sources \
              of the links into t.md the planning's own read found after that, (the status, the \
              answer) of the move of t.md, y.md, what the gate holds)"
+        );
+    }
+
+    /// `noting_app` whose index channel holds 32 events, read by an indexer
+    /// of its own, spawned as `workspace_app_state` spawns one: a test that
+    /// sends several events before the indexer's listener has taken the
+    /// first sends them here, since the channel of one that `noting_app`
+    /// has (`AppState::index_events_tx`) keeps only the last, and the
+    /// listener, reading a lag, asks for a full rebuild in place of the
+    /// events it lost.
+    fn noting_app_with_wide_index_channel() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>)
+    {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        let mut state = crate::state::test_support::base_app_state(lib, root.path().to_path_buf());
+        state.index_events_tx = tokio::sync::broadcast::channel(32).0;
+        state.self_writes = Arc::new(crate::self_writes::SelfWrites::with_window(
+            std::time::Duration::from_secs(600),
+        ));
+        let indexer = Arc::new(crate::indexer::Indexer::spawn(
+            Arc::clone(&workspace),
+            state.index_events_tx.subscribe(),
+            false,
+            chan_workspace::SearchAggression::Conservative,
+            Arc::new(chan_workspace::NoProgress),
+            state.events_tx.clone(),
+        ));
+        *state.workspace_cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
+            workspace,
+            watch_handle: None,
+            indexer,
+        });
+        (cfg, root, Arc::new(state))
+    }
+
+    /// A move's link rewrite reaches a note an earlier move renamed, through
+    /// the rename log, whatever the graph holds at its names. The earlier
+    /// move renames b.md, which links to t.md, to y.md, and the indexer is
+    /// held once it has forgotten b.md and before it indexes y.md: with the
+    /// graph holding a node at neither name, and again with a new b.md,
+    /// which links to nothing, indexed at the old name, the move of t.md,
+    /// which links to nothing, into the folder u answers 200 with y.md alone
+    /// rewritten to name u/t.md. In a third run b.md, which links to t.md,
+    /// and y.md, which links to nothing, are indexed; another program
+    /// removes y.md, and the indexer, told of that removal before b.md is
+    /// moved to y.md and of the move after it, so that the last change of
+    /// y.md is no removal, is held once it has forgotten b.md: the graph
+    /// holds a file at y.md, with no link from it, and no link into t.md,
+    /// and the move of t.md still answers 200 with y.md rewritten. Each run
+    /// ends with nothing held once the indexer is let go.
+    #[tokio::test]
+    async fn links_plan_reaches_a_renamed_backlink_the_graph_has_not_reindexed() {
+        use chan_workspace::NodeKind;
+        let read = |root: &tempfile::TempDir, path: &str| {
+            std::fs::read_to_string(root.path().join(path)).ok()
+        };
+        let mut unindexed = Vec::new();
+        for (arm, reused) in [
+            ("a node at neither name", false),
+            ("a new b.md indexed", true),
+        ] {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("t.md", "t\n").unwrap();
+            workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
+            workspace.index_file("t.md").unwrap();
+            workspace.index_file("b.md").unwrap();
+            let earlier = http(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"b.md","to":"y.md"}"#,
+            )
+            .await;
+            let (forgot, indexer) =
+                indexer_held_after_forget(&state, &workspace, "b.md", "y.md").await;
+            if reused {
+                workspace.write_text("b.md", "b\n").unwrap();
+                workspace.index_file("b.md").unwrap();
+            }
+            let kinds = {
+                let graph = workspace.graph().unwrap();
+                (
+                    graph.node_kind("b.md").unwrap(),
+                    graph.node_kind("y.md").unwrap(),
+                )
+            };
+            let answer = http(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"t.md","to":"u/t.md"}"#,
+            )
+            .await;
+            let _ = indexer.send(());
+            unindexed.push((
+                arm,
+                earlier,
+                forgot,
+                kinds,
+                answer,
+                read(&root, "y.md"),
+                read(&root, "b.md"),
+                held_by_gate(&state),
+            ));
+        }
+
+        let (_cfg, root, state) = noting_app_with_wide_index_channel();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
+        workspace.write_text("y.md", "y\n").unwrap();
+        for path in ["t.md", "b.md", "y.md"] {
+            workspace.index_file(path).unwrap();
+        }
+        let (arrived, mut at_hold) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        crate::indexer::test_hooks::on_after_apply(&workspace.root().join("b.md"), (arrived, held));
+        let event =
+            |kind: WatchKind, path: &str| WatchEvent::file(kind, path, workspace.generation());
+        std::fs::remove_file(root.path().join("y.md")).unwrap();
+        let _ = state
+            .index_events_tx
+            .send(event(WatchKind::Removed, "y.md"));
+        let earlier = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"b.md","to":"y.md"}"#,
+        )
+        .await;
+        let _ = state
+            .index_events_tx
+            .send(event(WatchKind::Removed, "b.md"));
+        let _ = state
+            .index_events_tx
+            .send(event(WatchKind::Created, "y.md"));
+        let forgot = within_ten_seconds(|| at_hold.try_recv().is_ok()).await;
+        let row = {
+            let graph = workspace.graph().unwrap();
+            let ends = |edges: Vec<chan_workspace::Edge>| {
+                edges
+                    .into_iter()
+                    .map(|edge| (edge.src, edge.dst))
+                    .collect::<Vec<_>>()
+            };
+            (
+                graph.node_kind("y.md").unwrap(),
+                ends(graph.edges_from(&["y.md".to_owned()], &[]).unwrap()),
+                ends(graph.edges_to(&["t.md".to_owned()], &[]).unwrap()),
+            )
+        };
+        let answer = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"t.md","to":"u/t.md"}"#,
+        )
+        .await;
+        let _ = release.send(());
+        let replaced = (
+            earlier,
+            forgot,
+            row,
+            answer,
+            read(&root, "y.md"),
+            held_by_gate(&state),
+        );
+
+        let moved = |from: &str, to: &str, rewritten: &[&str]| {
+            (
+                StatusCode::OK,
+                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+            )
+        };
+        let y = Some("see [t](u/t.md)\n".to_owned());
+        assert_eq!(
+            (unindexed, replaced),
+            (
+                vec![
+                    (
+                        "a node at neither name",
+                        moved("b.md", "y.md", &[]),
+                        true,
+                        (None, None),
+                        moved("t.md", "u/t.md", &["y.md"]),
+                        y.clone(),
+                        None,
+                        (0, true, true),
+                    ),
+                    (
+                        "a new b.md indexed",
+                        moved("b.md", "y.md", &[]),
+                        true,
+                        (Some(NodeKind::File), None),
+                        moved("t.md", "u/t.md", &["y.md"]),
+                        y.clone(),
+                        Some("b\n".to_owned()),
+                        (0, true, true),
+                    ),
+                ],
+                (
+                    moved("b.md", "y.md", &[]),
+                    true,
+                    (Some(NodeKind::File), Vec::new(), Vec::new()),
+                    moved("t.md", "u/t.md", &["y.md"]),
+                    y,
+                    (0, true, true),
+                ),
+            ),
+            "((arm, (the status, the answer) of the earlier move, the indexer held after its \
+             forget of b.md, the graph's node kinds at b.md and y.md then, (the status, the \
+             answer) of the move of t.md, y.md, b.md, what the gate holds once the indexer was \
+             let go) of the first two runs, ((the status, the answer) of the move of b.md to \
+             y.md, the indexer held after its forget of b.md, (the graph's node kind at y.md, the \
+             links from y.md, the links into t.md) then, (the status, the answer) of the move of \
+             t.md, y.md, what the gate holds once the indexer was let go) of the third)"
+        );
+    }
+
+    /// Hold the next planning of `workspace` that reads the graph once its
+    /// graph batches are read
+    /// (`chan_workspace::workspace::rewrite_preview_hooks::after_batches`):
+    /// the hook's guard, the end that says the planning is there, and the
+    /// end whose send or drop lets it go.
+    fn planning_held(
+        workspace: &chan_workspace::Workspace,
+    ) -> (
+        chan_workspace::workspace::rewrite_preview_hooks::HookGuard,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (entered, at) = tokio::sync::oneshot::channel();
+        let hook =
+            chan_workspace::workspace::rewrite_preview_hooks::after_batches(workspace, move |_| {
+                let _ = entered.send(());
+                let _ = wait.recv();
+            });
+        (hook, at, go)
+    }
+
+    /// What a move's planning, held at its graph step, leaves to others:
+    /// whether the gate's tree is free, the status of a read of other.md,
+    /// and whether that read answered within one admission wait
+    /// (`crate::path_gate::ADMISSION_WAIT`).
+    async fn tree_free_and_other_read(state: &Arc<AppState>) -> (bool, StatusCode, bool) {
+        let free = state.gate.test_tree_free();
+        let start = std::time::Instant::now();
+        let (status, _) = http(state, "GET", "/api/fs/other.md", "").await;
+        (
+            free,
+            status,
+            start.elapsed() < crate::path_gate::ADMISSION_WAIT,
+        )
+    }
+
+    /// A move plans its link rewrite, and plans it again, under a share of
+    /// its lease. The move of t.md, which n.md links to, into the folder u
+    /// is held in its planning once its graph batches are read, before its
+    /// gap: the tree is not free, and a read of other.md answers 200 within
+    /// one admission wait. Let go, it is held at its gap, where the move of
+    /// n.md to m.md answers 200; let go again, it plans again and is held
+    /// there the same way, with the same readings. Let go, it answers 200
+    /// with m.md rewritten, and nothing is held.
+    #[tokio::test]
+    async fn links_plan_and_replan_hold_a_shared_lease() {
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
+        workspace.write_text("other.md", "o\n").unwrap();
+        workspace.index_file("n.md").unwrap();
+        let (mut at_gap, gap_release) = super::move_gap_hold::hold(workspace.root(), "t.md");
+        let (planning_hook, at_planning, planning_go) = planning_held(&workspace);
+        let mut moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"t.md","to":"u/t.md"}"#,
+                )
+                .await
+            }
+        });
+        // The planning comes before the gap. A move at its gap before it
+        // planned did not plan under its seal, and reads nothing here.
+        let planned_first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                reached = at_planning => {
+                    reached.expect("the move of t.md dropped its planning hook");
+                    true
+                }
+                _ = &mut at_gap => false,
+                answered = &mut moving => panic!(
+                    "the move of t.md was answered before its planning: {answered:?}"
+                ),
+            }
+        })
+        .await
+        .expect("the move of t.md reached neither its planning nor its gap");
+        let first = if planned_first {
+            Some(tree_free_and_other_read(&state).await)
+        } else {
+            None
+        };
+        drop(planning_go);
+        drop(planning_hook);
+        if planned_first {
+            at_move_seam("gap", "t.md", at_gap, &mut moving).await;
+        }
+        let in_gap = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"n.md","to":"m.md"}"#,
+        )
+        .await;
+        let (replan_hook, at_replan, replan_go) = planning_held(&workspace);
+        assert!(gap_release.send(()).is_ok(), "the move's gap never let go");
+        at_move_seam("replan", "t.md", at_replan, &mut moving).await;
+        let second = tree_free_and_other_read(&state).await;
+        drop(replan_go);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+            .await
+            .expect("the move is answered once its replan lets go")
+            .unwrap();
+        drop(replan_hook);
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        let moved = |from: &str, to: &str, rewritten: &[&str]| {
+            (
+                StatusCode::OK,
+                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+            )
+        };
+        let shared = (false, StatusCode::OK, true);
+        assert_eq!(
+            (
+                first,
+                in_gap,
+                second,
+                answer,
+                read("m.md"),
+                held_by_gate(&state),
+            ),
+            (
+                Some(shared),
+                moved("n.md", "m.md", &[]),
+                shared,
+                moved("t.md", "u/t.md", &["m.md"]),
+                Some("see [t](u/t.md)\n".to_owned()),
+                (0, true, true),
+            ),
+            "((the tree free, the status of a read of other.md, that read within one admission \
+             wait) at the move's planning held before its gap, (the status, the answer) of the \
+             move of n.md to m.md in the gap, the same three at its replan, (the status, the \
+             answer) of the move of t.md, m.md, what the gate holds)"
         );
     }
 
