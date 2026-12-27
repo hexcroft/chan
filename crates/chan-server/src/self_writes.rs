@@ -114,6 +114,11 @@ pub(crate) enum AuthorClaims {
         mtime_ns: Option<i64>,
         create_only: bool,
     },
+    /// A move's link rewrite through a live note's session: the id of the
+    /// session object the rewrite read the note's text from (`epoch`) and
+    /// the version of the head it read there (`version`), which the rewrite
+    /// was computed from.
+    Links { epoch: String, version: u64 },
 }
 
 impl WritePreconditions {

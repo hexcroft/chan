@@ -3143,6 +3143,10 @@ pub(crate) const HTTP_CLIENT: &str = "$http";
 /// The author of the update a hosted MCP write through its session makes.
 pub(crate) const MCP_CLIENT: &str = "$mcp";
 
+/// The author of the update a move's link rewrite makes through a live
+/// note's session.
+pub(crate) const LINKS_CLIENT: &str = "$links";
+
 /// The file a replacing upload judged, as one look through its judgment
 /// finds it now, by its time, size and raw SHA-256; none where the folder
 /// the body was staged in is no longer the one the path names
@@ -7324,10 +7328,13 @@ impl DocSession {
     /// A write's claims ([`WritePreconditions::claims`]) are judged right
     /// after a file the route found at the path and the session never met,
     /// and before anything compares the write's text with the session's: a
-    /// write that creates only is refused as a file at the path, and claims
-    /// that do not hold ([`Self::claims_hold`]) as stale. Claims that hold
-    /// stand for the position the write names, in place of the stored
-    /// history's rule ([`Self::check_history`]) and the matrix.
+    /// hosted write that creates only is refused as a file at the path, and
+    /// claims that do not hold ([`Self::claims_hold`]) as stale, a link
+    /// rewrite's claim of the head it read ([`AuthorClaims::Links`]) among
+    /// them, so a head a push moved is stale even where it holds the
+    /// rewrite's very text. Claims that hold stand for the position the
+    /// write names, in place of the stored history's rule
+    /// ([`Self::check_history`]) and the matrix.
     fn http_replace_refusal(
         &self,
         st: &DocState,
@@ -7357,8 +7364,13 @@ impl DocSession {
             }
         }
         if let Some(claims) = &preconditions.claims {
-            let AuthorClaims::Hosted { create_only, .. } = claims;
-            if *create_only {
+            if matches!(
+                claims,
+                AuthorClaims::Hosted {
+                    create_only: true,
+                    ..
+                }
+            ) {
                 return Ok(Some(HttpReplaceOutcome::FileAtPath {
                     current_version: st.image.version,
                     disk_mtime_ns: st.flushed_mtime_ns,
@@ -7445,8 +7457,19 @@ impl DocSession {
     /// checkpoint's size and SHA-256 at that time: never by the checkpoint
     /// alone, whose time a flush takes from a stat by name, which can be
     /// another program's file. Each claim made must hold.
+    ///
+    /// A link rewrite's claim ([`AuthorClaims::Links`]) holds only where
+    /// this session's object is the one it names and its head is still the
+    /// version the rewrite read, and nothing else is compared: the rewrite
+    /// read its text from that object at that version, so neither the path
+    /// nor the checkpoint can say more of what it replaces.
     fn claims_hold(&self, st: &DocState, claims: &AuthorClaims, file: Option<&Checkpoint>) -> bool {
-        let AuthorClaims::Hosted { base, mtime_ns, .. } = claims;
+        let (base, mtime_ns) = match claims {
+            AuthorClaims::Hosted { base, mtime_ns, .. } => (base, mtime_ns),
+            AuthorClaims::Links { epoch, version } => {
+                return *epoch == st.image.id && *version == st.image.version;
+            }
+        };
         if let Some(base) = base {
             let names_the_head = base.path == self.path
                 && base.epoch == st.image.id
