@@ -29,6 +29,7 @@ import {
   resetSceneSyncForTests,
   sceneBoardBack,
   sceneBoardLeft,
+  sceneSessionFor,
   type WireAppState,
 } from "./sceneSync.svelte";
 import {
@@ -249,6 +250,91 @@ describe("a board's claims under a tab closed and reopened while a Reload of its
     reads.release();
     await reloading;
     await vi.advanceTimersByTimeAsync(0);
+    const { sock } = backOnCanvas(reopened, WHITE);
+
+    expect({ offered: sock.frames("push").map((f) => f.appState), pushed: pushedAppStates() })
+      .toEqual({ offered: [{ ...WHITE, ...GRID }], pushed: [{ ...WHITE, ...GRID }] });
+  });
+});
+
+describe("a board's claims when a chosen Reload installs inside its session's release linger", () => {
+  /// Reload from disk of the tab, its question answered yes, which no session holds the path to resolve: the load reads the file and installs it while the session let go with the linger is still registered. What was asked and resolved, and whether that session still lingered at the install.
+  async function reloadInsideLinger(tab: FileTab, resolve: { mock: { calls: unknown[] } }) {
+    const lingering = sceneSessionFor(tab.id);
+    expect(lingering, "fixture: a session lingers").toBeDefined();
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = confirmState.open;
+    resolveConfirm(true);
+    await reloading;
+    expect({ asked, resolved: resolve.mock.calls.length, lingered: sceneSessionFor(tab.id) === lingering, content: readTab(tab.id)?.content },
+      "fixture: asked, the resolve route answers no session, and the file installs while the session lingers")
+      .toEqual({ asked: true, resolved: 1, lingered: true, content: ON_DISK });
+  }
+
+  /// The pushes sent on any socket that carry the person's stroke.
+  const strokePushes = () => sceneSockets.flatMap((s) => s.frames("push"))
+    .filter((f) => (f.elements as { id: string }[]).some((el) => el.id === "stroke")).length;
+
+  test("red picked while the board's socket is down, its canvas let go with the linger, then Reload from disk inside the linger: back on the canvas past the linger, no push at all, and the board is handed the file's blue", async () => {
+    const reads = fileReads();
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, "no session holds the path"));
+    const tab = installBoard();
+    pick(boardDown(tab), RED);
+    releaseSceneSession(tab.id);
+    await reloadInsideLinger(tab, resolve);
+    await vi.advanceTimersByTimeAsync(300);
+    const { canvas } = backOnCanvas(tab, BLUE);
+
+    expect({ reads: reads.paths, ...endOf(tab, canvas) }).toEqual({ reads: [A], content: ON_DISK, pushed: [], handed: BLUE });
+  });
+
+  test("a stroke's push on the wire with no answer, the canvas unbound and let go with the linger, then Reload from disk inside the linger: back on the canvas past the linger, the stroke is neither handed to the board nor pushed again", async () => {
+    fileReads();
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, "no session holds the path"));
+    const tab = installBoard();
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    expect({ inFlight: session.closeReading().pushInFlight, strokePushes: strokePushes() }, "fixture: the stroke's push is on the wire").toEqual({ inFlight: true, strokePushes: 1 });
+    session.unbindCanvas(canvas);
+    releaseSceneSession(tab.id);
+    await reloadInsideLinger(tab, resolve);
+    await vi.advanceTimersByTimeAsync(300);
+    const { canvas: back } = backOnCanvas(tab, BLUE);
+
+    expect({ strokePushes: strokePushes(), handed: back.snapshots.flatMap((s) => s.elements.map((el) => el.id)), pending: back.pending.map((el) => el.id) })
+      .toEqual({ strokePushes: 1, handed: [], pending: [] });
+  });
+
+  test("red picked, Source with text typed, its Cmd+S refused as the conflict and Reload's read held; the tab closed and reopened under its id, its board taking the grid while down and its canvas let go with the linger; the held read then answers inside it: back on the canvas past the linger the reopened tab offers the grid alone, with no red (control)", async () => {
+    filesRoute(conflict(false));
+    const reads = fileReads({ holdsFirst: true });
+    const tab = installBoard();
+    const life = tab.tabLifetimeId;
+    redThenSource(tab);
+    await cmdS(tab);
+    const reloading = reloadConflictedTab();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads.paths, "fixture: the Reload's read is out").toEqual([A]);
+    await closeTab(PANE, tab.id, { force: true });
+    expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    expect({ newLife: reopened.tabLifetimeId !== life, loading: reopened.loading }, "fixture: the reopened tab is another life, done loading").toEqual({ newLife: true, loading: false });
+    pick(boardDown(reopened), GRID);
+    releaseSceneSession(reopened.id);
+    const lingering = sceneSessionFor(reopened.id);
+    reads.release();
+    await reloading;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lingering !== undefined && sceneSessionFor(reopened.id) === lingering, "fixture: the reopened tab's session lingers as the read answers").toBe(true);
+    await vi.advanceTimersByTimeAsync(300);
     const { sock } = backOnCanvas(reopened, WHITE);
 
     expect({ offered: sock.frames("push").map((f) => f.appState), pushed: pushedAppStates() })

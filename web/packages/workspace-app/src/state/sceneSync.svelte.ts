@@ -4433,10 +4433,16 @@ registerLiveSessionKind({
     return dialed || followIsCurrent(record);
   },
   // The file's text the person chose replaced the buffer the claims of that
-  // very life were picked on, so none of them is offered again. A newer life
-  // under the same tab id keeps its own.
+  // very life were picked on, so none of them is offered again. A session of
+  // that life still registered for the tab, as inside its release's linger,
+  // holds claims of its own and may have a push on the wire made over that
+  // buffer: it gives them up as at a Reload that takes the disk's scene
+  // through it (`tookDisk`), so its end hands the record none of them. A
+  // newer life under the same tab id keeps its own, and so does its session.
   bufferReplaced(tabId: string, lifetime: string) {
     const record = boardRecords.get(lifetime);
+    const session = registry.get(tabId);
+    if (record !== undefined && session?.isOfRecord(record) === true) session.tookDisk();
     if (record !== undefined && record.tabId === tabId) retireClaims(record, Infinity);
   },
   diskConflictAt(tabId: string) {
