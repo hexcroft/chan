@@ -3832,10 +3832,17 @@ function classicSaveFailure(error: unknown): string {
   return `${CLASSIC_SAVE_FAILURE_PREFIX}${(error as Error).message})`;
 }
 
-/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it.
+/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it. The line is the unflushed write's own only where `error` is that write's failure (`unflushedWriteLines`); any other failure said here takes the line from it, in the same words or not.
 function sayClassicSaveFailure(live: FileTab, error: unknown): void {
-  if (!pumpedLoad(live)) live.saveError = classicSaveFailure(error);
+  if (pumpedLoad(live)) return;
+  live.saveError = classicSaveFailure(error);
+  const unflushed = unflushedWriteLines.get(live.id);
+  if (unflushed !== undefined && unflushed.error === error && unflushed.lifetime === live.tabLifetimeId) unflushed.line = live.saveError;
+  else unflushedWriteLines.delete(live.id);
 }
+
+/// The classic write of each tab's text that a live session took and could not write to the file, naming the version it holds the text at (the accepted `write_unflushed` refusal), by tab id: the life it was of, its failure, and the save line that failure put on the tab (`sayClassicSaveFailure`), null until said. The session holds the sent text, so the flush that ends the tab's unsaved mark writes it, and that line goes with the mark (`endUnsavedMark`). A failure said since, of another write and in the same words or not, holds the line in its stead, and a line anything else wrote since is not that write's: either stays.
+const unflushedWriteLines = new Map<string, { lifetime: string; error: unknown; line: string | null }>();
 
 /// What the save line says of a close's save attempt that met the write
 /// conflict, which opens no dialog. It reads as a failed save, so the next
@@ -9687,10 +9694,14 @@ export type UnsavedMarkEnd = "written" | "chosen" | "classic-save";
 /// write the live session confirmed ends what the save line said of the
 /// channel, and on a document tab a failure of an earlier classic save too:
 /// the text that save did not write is written now. A line about a state
-/// that still holds stays, and a drawing keeps its line as it is. A chosen
-/// text or an accepted save leaves nothing to say.
+/// that still holds stays, and a drawing keeps its line as it is, but for
+/// the failure of a write its session took unflushed, still on the line as
+/// that write's own (`unflushedWriteLines`): the flush wrote that text. A
+/// chosen text or an accepted save leaves nothing to say.
 function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
   t.unresolvedLiveSave = false;
+  const unflushed = unflushedWriteLines.get(t.id);
+  unflushedWriteLines.delete(t.id);
   if (cause !== "written") {
     t.saveError = null;
     return;
@@ -9698,6 +9709,7 @@ function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
   if (t.saveError === UNRESOLVED_LIVE_PUSH_REASON || t.saveError === DOC_SAVE_SENTENCES.diskConflict ||
       t.saveError?.startsWith("Save unconfirmed:") ||
       (!isExcalidraw(t.path) && t.saveError?.startsWith(CLASSIC_SAVE_FAILURE_PREFIX))) t.saveError = null;
+  else if (unflushed?.lifetime === t.tabLifetimeId && unflushed.line !== null && t.saveError === unflushed.line) t.saveError = null;
 }
 
 /// A live flush or clean fresh-snapshot reconciliation confirms the uncertain push and saved buffer.
@@ -10568,6 +10580,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       // conflict on its save line, and the close's question names it.
       if (byOp !== undefined) {
         asked.saveError = WRITE_CONFLICT_ON_CLOSE;
+        unflushedWriteLines.delete(asked.id);
         return null;
       }
       showConflict({
@@ -10613,6 +10626,9 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
         // so once the save ends nothing holds a session back: what the write
         // covers is taken in this turn, before the throw ends the save.
         sourceWriteTaken(fenced, current, sentOver, "unflushed");
+        // The failure the caller says of this write is this write's line,
+        // which the flush that ends the mark takes off (`endUnsavedMark`).
+        unflushedWriteLines.set(current.id, { lifetime: current.tabLifetimeId, error: e, line: null });
       }
     }
     // The draft is gone: the tab holds the only copy of what was typed, and

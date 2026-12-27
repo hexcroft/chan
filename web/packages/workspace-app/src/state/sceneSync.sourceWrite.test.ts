@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload.
+// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload. The clean flush that ends the tab's unsaved mark after a write a session took and could not write ends that write's failure on the save line too, while a later write's failure, in the same words, stays.
 //
 // Each write goes through the real files client, which hands it to fetch only while the save still admits it, and fetch is answered by hand. Run as a peer window, on fake time.
 
@@ -478,5 +478,66 @@ describe("a board's pushes and claims around a Reload", () => {
 
     expect({ inDoubt, resolved: resolve.mock.calls.map((c) => c[1]), judged, flushed })
       .toEqual({ inDoubt: true, resolved: ["reload"], judged: { unflushed: true, unsaved: true }, flushed: { unflushed: false, unsaved: false } });
+  });
+});
+
+/// Whether the save line of `tab`, as the layout holds it, says a classic save failed.
+const saysSaveFailed = (tab: FileTab) => readTab(tab.id)?.saveError?.startsWith("the save request failed (") === true;
+
+/// Whether `tab`, as the layout holds it, is marked unsaved.
+const markedUnsaved = (tab: FileTab) => readTab(tab.id)?.unresolvedLiveSave === true;
+
+/// A flush that says the session's scene is written.
+const CLEAN_FLUSH = { type: "flush", dirty: false, mtime_ns: "4000000000" };
+
+describe("a drawing's save line once the text a session took and could not write is flushed", () => {
+  test("red picked on the board's lookup after a move on its way, blue typed in Source and its Cmd+S held, then the record's lookup and probe prove the move and the text written there is taken by a session that cannot write the file, naming the version it holds: back on the canvas, the new session's clean flush ends the tab's unsaved mark and the save line no longer says the save failed", async () => {
+    const route = filesRoute(UNFLUSHED);
+    const tab = installBoard();
+    const { client, lookup } = await redOnLookupThenSource(tab);
+    proveOnRecord(lookup, client, "done");
+    await vi.advanceTimersByTimeAsync(1_000);
+    const { sock } = backOnCanvas(tab, BLUE, true);
+    expect({ writes: route.puts.length, failed: saysSaveFailed(tab), unsaved: markedUnsaved(tab) }, "fixture: the write failed and the tab is unsaved")
+      .toEqual({ writes: 1, failed: true, unsaved: true });
+    sock.frame(CLEAN_FLUSH);
+
+    expect({ unsaved: markedUnsaved(tab), failed: saysSaveFailed(tab) }).toEqual({ unsaved: false, failed: false });
+  });
+
+  test("red picked while the board's socket is down, Source at once with blue typed and its Cmd+S taken by a session that cannot write the file, naming the version it holds, back on the canvas 100 ms after the switch: the new session's clean flush ends the tab's unsaved mark and the save line no longer says the save failed", async () => {
+    const route = filesRoute(UNFLUSHED);
+    const tab = installBoard();
+    redWhileDownThenSource(tab);
+    await cmdS(tab);
+    await vi.advanceTimersByTimeAsync(100);
+    const { sock } = backOnCanvas(tab, BLUE, true);
+    expect({ writes: route.puts.length, failed: saysSaveFailed(tab), unsaved: markedUnsaved(tab) }, "fixture: the write failed and the tab is unsaved")
+      .toEqual({ writes: 1, failed: true, unsaved: true });
+    sock.frame(CLEAN_FLUSH);
+
+    expect({ unsaved: markedUnsaved(tab), failed: saysSaveFailed(tab) }).toEqual({ unsaved: false, failed: false });
+  });
+
+  test("a live board left for Source at once with blue typed and its Cmd+S taken by a session that cannot write the file, naming the version it holds, then green typed and its Cmd+S answered with a 503 naming no version, and the Source text put back to the saved text, back on the canvas 100 ms after the switch: the new session's clean flush ends the tab's unsaved mark, and the second save's failure stays on the save line (control)", async () => {
+    const first = filesRoute(UNFLUSHED);
+    const tab = installBoard();
+    liveBoard(tab);
+    toSource(tab);
+    typeBlue(tab);
+    await cmdS(tab);
+    const firstLine = readTab(tab.id)?.saveError;
+    const second = filesRoute(UNFLUSHED_NO_VERSION);
+    expect(setTabContentByPerson(readTab(tab.id)!, drawing(GREEN))).toBe("applied");
+    await cmdS(tab);
+    const secondLine = readTab(tab.id)?.saveError;
+    expect({ writes: [first.puts.length, second.puts.length], failed: saysSaveFailed(tab), sameWords: secondLine === firstLine, saved: readTab(tab.id)?.saved }, "fixture: both writes went out, the second failed in the first's words, and the first's text is the saved text")
+      .toEqual({ writes: [1, 1], failed: true, sameWords: true, saved: BLUE_TEXT });
+    expect(setTabContentByPerson(readTab(tab.id)!, readTab(tab.id)!.saved)).toBe("applied");
+    await vi.advanceTimersByTimeAsync(100);
+    const { sock } = backOnCanvas(tab, BLUE, true);
+    sock.frame(CLEAN_FLUSH);
+
+    expect({ unsaved: markedUnsaved(tab), line: readTab(tab.id)?.saveError }).toEqual({ unsaved: false, line: secondLine });
   });
 });
