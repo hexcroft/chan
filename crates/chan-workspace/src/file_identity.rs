@@ -880,7 +880,7 @@ impl FileId {
 }
 
 /// The identity a look read, as the file-number reuse seam answers it in a
-/// test build ([`reuse_hooks`]), and the identity itself in any other.
+/// test build (`reuse_hooks`), and the identity itself in any other.
 #[cfg(any(unix, windows))]
 fn seen(id: FileId) -> FileId {
     #[cfg(any(test, feature = "test-hooks"))]
