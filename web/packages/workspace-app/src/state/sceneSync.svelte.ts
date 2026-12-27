@@ -70,6 +70,7 @@ import {
   type PushSettlement,
   type ResolutionTook,
   type ResolvedText,
+  type SourceWriteOutcome,
   noteLocalEdit,
 } from "./tabs.svelte";
 
@@ -450,21 +451,25 @@ function resolutionOutAt(path: string, out: boolean): void {
 }
 
 /// What a drawing keeps across the sessions of one life of its tab (the
-/// tab's `tabLifetimeId`): the appState keys this window picked that no
-/// authority has confirmed and no live session holds (`appStateClaim`). A
-/// key has no version, so nothing but this claim can offer it again. A
-/// session takes the claim when it is made for the life and puts back what
-/// it still holds when it is torn down (`destroy`), so the claim passes to
-/// the life's next session however long the tab goes without one: a rename
-/// releases the session of the old path at once and the host acquires one
-/// for the new path, a switch to Source releases the board until the person
-/// comes back, and a remount lingers. The record is the one place a released
-/// session's claim goes. Elements and files handed back with no board bound
-/// are not kept here: the tab's buffer holds them as the board mirrored
-/// them, and text typed in Source may have changed them since. A life of the
-/// tab's own never takes another life's record, whatever tab id it carries:
-/// a reopen takes the closed tab's id back as a new life. The record goes
-/// when its life ends, at the tab's close or when a new life takes its id
+/// tab's `tabLifetimeId`): the claims of this window's that no authority has
+/// confirmed and no live session holds, the appState keys it picked
+/// (`appStateClaim`) and the elements and files handed back with no board
+/// bound to offer them (`unboundClaims`). A key has no version, so nothing
+/// but this claim can offer it again. A session takes the claims when it is
+/// made for the life and puts back what it still holds when it is torn down
+/// (`destroy`), so they pass to the life's next session however long the tab
+/// goes without one: a rename releases the session of the old path at once
+/// and the host acquires one for the new path, a switch to Source releases
+/// the board until the person comes back, and a remount lingers. The record
+/// is the one place a released session's claims go, so a claim it retires
+/// has no other copy to come back from. Each claim keeps the revision of its
+/// last change (`claimRevs`), counted by `claimRev` whether or not a session
+/// holds it, which is how a write of the tab's text from Source tells the
+/// claims it covers from those changed after it went out
+/// (`sourceWriteSent`, `retireClaims`). A life of the tab's own never takes
+/// another life's record, whatever tab id it carries: a reopen takes the
+/// closed tab's id back as a new life. The record goes when its life ends,
+/// at the tab's close or when a new life takes its id
 /// (`dropEndedBoardRecords`).
 ///
 /// The record also holds what every dial of the life opts in with
@@ -478,6 +483,15 @@ type BoardRecord = {
   readonly tabId: string;
   readonly lifetime: string;
   appStateClaim: WireAppState | null;
+  unboundClaims: QueuedPush | null;
+  /// Counts every change of the life's claims, an appState key, an element
+  /// or a file joining them or changing in them, with a session or none
+  /// (`stampClaims`).
+  claimRev: number;
+  /// The revision of each claim's last change: by appState key, element id
+  /// and file id, for the claims of the life a session or the record holds.
+  /// A claim that ends has its entry go with it.
+  readonly claimRevs: ClaimRevisions;
   /// The client id the life's board dials with; null before its first dial.
   client: string | null;
   /// A socket's first snapshot echoed `client`, or a move frame named it:
@@ -517,6 +531,67 @@ type BoardAbsence = {
   readonly renames: number;
   pushLifted: boolean;
 };
+
+/// The revision of each claim's last change, by kind of claim and its key:
+/// an appState key, an element id, a file id (`BoardRecord.claimRevs`).
+type ClaimRevisions = {
+  readonly appState: Map<string, number>;
+  readonly elements: Map<string, number>;
+  readonly files: Map<string, number>;
+};
+
+/// What a write of a board tab's text from Source is fenced with as it goes
+/// out (`sourceWriteSent`): the life it was sent for and the life's claim
+/// revision then, the bound on the claims its landing covers.
+type SourceWriteFence = { readonly lifetime: string; readonly rev: number };
+
+/// The claims `ids`, of kind `kind`, of `record`'s life joined the life's
+/// claims or changed in them now: one change of the life's claims, which
+/// each of them takes as its revision.
+function stampClaims(record: BoardRecord, kind: keyof ClaimRevisions, ids: Iterable<string>): void {
+  let rev: number | null = null;
+  for (const id of ids) {
+    rev ??= ++record.claimRev;
+    record.claimRevs[kind].set(id, rev);
+  }
+}
+
+/// The claims `ids`, of kind `kind`, of `record`'s life ended: their
+/// revisions go with them.
+function dropClaimRevs(record: BoardRecord, kind: keyof ClaimRevisions, ids: Iterable<string>): void {
+  for (const id of ids) record.claimRevs[kind].delete(id);
+}
+
+/// Retire each claim `record` holds whose last change has a revision at or
+/// below `bound`: an appState key, an element or a file the record keeps
+/// while no session of the life is live. The text written or taken over them
+/// represents or supersedes each one, so no session the life takes later
+/// offers it, while a claim changed since, of the same key or another, stays
+/// with its own revision. Only the record's claims: a live session's are its
+/// board's. A claim no revision is known for is covered only by an unbounded
+/// retirement.
+function retireClaims(record: BoardRecord, bound: number): void {
+  const covered = (kind: keyof ClaimRevisions, id: string) => (record.claimRevs[kind].get(id) ?? Infinity) <= bound;
+  const claim = record.appStateClaim;
+  if (claim !== null) {
+    const retired = Object.keys(claim).filter((key) => covered("appState", key));
+    dropClaimRevs(record, "appState", retired);
+    const left = Object.entries(claim).filter(([key]) => !retired.includes(key));
+    record.appStateClaim = left.length > 0 ? Object.fromEntries(left) : null;
+  }
+  const unbound = record.unboundClaims;
+  if (unbound !== null) {
+    const retiredElements = [...unbound.elements.keys()].filter((id) => covered("elements", id));
+    const retiredFiles = Object.keys(unbound.files ?? {}).filter((id) => covered("files", id));
+    dropClaimRevs(record, "elements", retiredElements);
+    dropClaimRevs(record, "files", retiredFiles);
+    const elements = [...unbound.elements].filter(([id]) => !retiredElements.includes(id));
+    const files = Object.entries(unbound.files ?? {}).filter(([id]) => !retiredFiles.includes(id));
+    record.unboundClaims = elements.length === 0 && files.length === 0
+      ? null
+      : { elements: new Map(elements), appState: null, claim: null, files: files.length > 0 ? Object.fromEntries(files) : null };
+  }
+}
 
 /// A board's follow of a move of its file. It starts from the server's word
 /// that the file moved: a `moved` still on its way on a socket the board took
@@ -642,7 +717,11 @@ const boardRecords = new Map<string, BoardRecord>();
 function boardRecordOf(tab: FileTab): BoardRecord {
   let record = boardRecords.get(tab.tabLifetimeId);
   if (record === undefined) {
-    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, client: null, admitted: false, legacy: false, stopped: false, follow: null, own: null, absent: null };
+    record = {
+      tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, unboundClaims: null, claimRev: 0,
+      claimRevs: { appState: new Map(), elements: new Map(), files: new Map() },
+      client: null, admitted: false, legacy: false, stopped: false, follow: null, own: null, absent: null,
+    };
     boardRecords.set(tab.tabLifetimeId, record);
   }
   return record;
@@ -1132,7 +1211,9 @@ export class SceneSession {
   /// again (`ownMoveEnded`).
   private removedHeld = false;
   /// Elements and files released without a canvas survive until a new
-  /// canvas can replay and offer them after the next socket's snapshot.
+  /// canvas can replay and offer them after the next socket's snapshot. A
+  /// session starts with those its tab life's record holds, which an earlier
+  /// session of the life put there when it was torn down.
   private unboundClaims: QueuedPush | null = $state.raw(null);
   /// The appState keys this window changed that no authority has confirmed,
   /// each with the value picked, and null with none. A canvas offers
@@ -1178,6 +1259,8 @@ export class SceneSession {
     this.record = boardRecordOf(tab);
     this.appStateClaim = this.record.appStateClaim;
     this.record.appStateClaim = null;
+    this.unboundClaims = this.record.unboundClaims;
+    this.record.unboundClaims = null;
     // A follow of a tab that has left its address since, by a rename the
     // page followed, is of another file than this session's.
     const follow = this.record.follow;
@@ -1266,7 +1349,7 @@ export class SceneSession {
   /// the tab's mode, and the authority then holds the key.
   tabTurnedReadOnly(): void {
     if (this.appStateClaim === null || !this.isReadOnlyAttach()) return;
-    this.appStateClaim = null;
+    this.narrowAppStateClaim(null);
     if (this.canvasAdopted) this.binding?.applyUpdate({ elements: [], appState: this.sceneAppState() });
   }
 
@@ -1276,7 +1359,7 @@ export class SceneSession {
   /// claim ends and a push still queued sends no appState. A push on the
   /// wire is the authority's to answer.
   endAppStateClaim(): void {
-    this.appStateClaim = null;
+    this.narrowAppStateClaim(null);
     if (this.queued !== null) {
       this.queued.appState = null;
       this.queued.claim = null;
@@ -1601,6 +1684,8 @@ export class SceneSession {
     this.noteOffer(elements, appState, files);
     if (appState !== undefined && this.keepsAppStateClaim()) {
       this.appStateClaim = { ...this.appStateClaim, ...appState };
+      // Each key offered changed now, whatever reaches the record later.
+      stampClaims(this.record, "appState", Object.keys(appState));
     }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.haveSnapshot) {
       return false;
@@ -1644,9 +1729,13 @@ export class SceneSession {
         // An offer that joins a queued push adds to the keys that push
         // carries and drops none: a key the session's claim lost meanwhile
         // (its tab turned read only and back) is still on the board and
-        // still this push's to send. The two are one object again, so the
-        // push's ack ends the claim.
-        if (q.claim !== null) this.appStateClaim = { ...q.claim, ...this.appStateClaim };
+        // still this push's to send, and joins the claim again now. The two
+        // are one object again, so the push's ack ends the claim.
+        if (q.claim !== null) {
+          const rejoined = Object.keys(q.claim).filter((key) => this.appStateClaim === null || !(key in this.appStateClaim));
+          this.appStateClaim = { ...q.claim, ...this.appStateClaim };
+          stampClaims(this.record, "appState", rejoined);
+        }
         q.claim = this.appStateClaim;
       }
       if (files !== undefined) q.files = { ...(q.files ?? {}), ...files };
@@ -1823,7 +1912,7 @@ export class SceneSession {
     // A tab that reads its file again puts the file in the place of the
     // buffer a claim was picked on, so the claim ends with that buffer: the
     // session its host acquires again inside the linger replays none of it.
-    if (this.tab.loading) this.appStateClaim = null;
+    if (this.tab.loading) this.narrowAppStateClaim(null);
     if (opts?.immediate) {
       this.destroy(opts.untilAnswered === true);
       return;
@@ -1868,11 +1957,17 @@ export class SceneSession {
       this.binding.forgetBroadcast(elements, files);
     } else {
       const claims = this.unboundClaims ?? claimedPush([], undefined, undefined);
+      const ids: string[] = [];
       for (const el of elements) {
-        if (typeof el.id === "string") claims.elements.set(el.id, el);
+        if (typeof el.id !== "string") continue;
+        claims.elements.set(el.id, el);
+        ids.push(el.id);
       }
       if (files !== undefined) claims.files = { ...(claims.files ?? {}), ...files };
       this.unboundClaims = claims;
+      // They join the claims the life holds with no board to offer them.
+      stampClaims(this.record, "elements", ids);
+      stampClaims(this.record, "files", Object.keys(files ?? {}));
     }
   }
 
@@ -1918,14 +2013,34 @@ export class SceneSession {
       Object.keys(pendingFiles).length > 0 ? pendingFiles : undefined,
     );
     if (pendingElements.length === 0 && Object.keys(pendingFiles).length === 0) {
-      this.unboundClaims = null;
+      this.dropUnboundClaims();
       this.pushOutcomeUnresolved = false;
       this.tab.unresolvedLivePush = false;
     }
   }
 
   private finishDeferredReplay(): void {
-    if (this.unboundClaims !== null && this.pushInFlight) this.unboundClaims = null;
+    if (this.unboundClaims !== null && this.pushInFlight) this.dropUnboundClaims();
+  }
+
+  /// The elements and files handed back with no board bound stop being
+  /// claims: a board took them, or the person gave them up. Their revisions
+  /// on the record go with them.
+  private dropUnboundClaims(): void {
+    const claims = this.unboundClaims;
+    if (claims === null) return;
+    this.unboundClaims = null;
+    dropClaimRevs(this.record, "elements", claims.elements.keys());
+    dropClaimRevs(this.record, "files", Object.keys(claims.files ?? {}));
+  }
+
+  /// Make `next` this window's appState claim where it holds fewer keys or
+  /// none: each key it leaves out ends, and its revision on the record with
+  /// it.
+  private narrowAppStateClaim(next: WireAppState | null): void {
+    const was = this.appStateClaim;
+    this.appStateClaim = next;
+    if (was !== null) dropClaimRevs(this.record, "appState", Object.keys(was).filter((key) => next === null || !(key in next)));
   }
 
   /// This window's appState claim when no push on the wire or queued carries
@@ -1981,7 +2096,7 @@ export class SceneSession {
   private stopRetrying(refused = false): void {
     this.settleMarkAtEnd();
     this.retryStopped = true;
-    this.appStateClaim = null;
+    this.narrowAppStateClaim(null);
     followOnRecord(this.record, refused);
   }
 
@@ -2231,6 +2346,13 @@ export class SceneSession {
     if (this.queued !== null) {
       this.queued = null;
       if (!this.pushInFlight) this.clearPushInFlight("settled");
+    }
+    // Elements and files handed back with no board are of that scene too,
+    // the pushes they came from among what the person gave up. A load or a
+    // release that follows would otherwise hand them to the record.
+    if (this.unboundClaims !== null) {
+      this.dropUnboundClaims();
+      if (!this.pushInFlight && this.queued === null) this.clearPushInFlight("settled");
     }
     if (keepsScene && this.binding !== null && this.haveSnapshot) {
       this.binding.replaceScene([...this.shadowElements.values()], this.sceneAppState(), this.shadowFiles);
@@ -2551,7 +2673,7 @@ export class SceneSession {
     const claim = this.appStateClaim;
     if (claim === null) return;
     const left = Object.entries(claim).filter(([key, value]) => JSON.stringify(held[key]) !== JSON.stringify(value));
-    if (left.length < Object.keys(claim).length) this.appStateClaim = left.length > 0 ? Object.fromEntries(left) : null;
+    if (left.length < Object.keys(claim).length) this.narrowAppStateClaim(left.length > 0 ? Object.fromEntries(left) : null);
   }
 
   // ---- socket lifecycle ------------------------------------------------
@@ -2747,7 +2869,7 @@ export class SceneSession {
         // joined since is another and stands.
         if (this.unacked?.appState != null) this.shadowAppState = this.unacked.appState;
         if (this.unacked?.claim != null && this.unacked.claim === this.appStateClaim) {
-          this.appStateClaim = null;
+          this.narrowAppStateClaim(null);
         }
         this.unacked = null;
         this.pumpQueue();
@@ -3204,9 +3326,11 @@ export class SceneSession {
       w.resolve(false);
     }
     this.releaseUnaccepted();
-    // What this session still claims passes to the next session of the tab
-    // life through its record, and only there.
+    // What this session still claims, appState keys and elements and files
+    // no board took, passes to the next session of the tab life through its
+    // record, and only there.
     this.record.appStateClaim = this.appStateClaim;
+    this.record.unboundClaims = this.unboundClaims;
     if (awaitAnswer) {
       this.awaitAnswerAfterRelease();
     } else {
@@ -3981,8 +4105,36 @@ registerLiveSessionKind({
     forgetReleasedPush(tabId);
     endAbsentHold(tabId);
   },
+  // With no session the record holds the life's claims, and the person gave
+  // up the scene they were picked on.
   tookDisk(tabId: string) {
-    registry.get(tabId)?.tookDisk();
+    const session = registry.get(tabId);
+    if (session !== undefined) {
+      session.tookDisk();
+      return;
+    }
+    const tab = liveFileTabById(tabId);
+    const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
+    if (record !== undefined) retireClaims(record, Infinity);
+  },
+  // Every write of a board tab's text from Source is fenced with its life's
+  // claim revision as it goes out, a life with no record excepted: nothing
+  // of it is claimed. A record is never made here.
+  sourceWriteSent(tabId: string, lifetime: string): SourceWriteFence | null {
+    const record = boardRecords.get(lifetime);
+    return record === undefined || record.tabId !== tabId ? null : { lifetime, rev: record.claimRev };
+  },
+  // The write landed, or a session took it and could not write the file
+  // (`_outcome`), for the tab, the life, the load, the address and the
+  // renames it was sent over: the text the authority holds now represents or
+  // supersedes every claim at or below the revision captured at the send,
+  // which the record retires before a session of the life is taken again.
+  // The record's revision now is never asked: a claim changed since keeps a
+  // revision of its own past the bound, and every other claim retires.
+  sourceWriteTaken(token: unknown, _outcome: SourceWriteOutcome) {
+    const { lifetime, rev } = token as SourceWriteFence;
+    const record = boardRecords.get(lifetime);
+    if (record !== undefined) retireClaims(record, rev);
   },
   // The record answers with no session too: a board that left for Source,
   // or whose canvas remounts, keeps its life's hold. Each write it holds is

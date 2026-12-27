@@ -1,0 +1,363 @@
+// @vitest-environment jsdom
+//
+// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move.
+//
+// Each write goes through the real files client, which hands it to fetch only while the save still admits it, and fetch is answered by hand. Run as a peer window, on fake time.
+
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { api } from "../api/client";
+import { setFetchImpl } from "../api/transport";
+import type { FileResponse } from "../api/types";
+import {
+  bindFakeCanvas,
+  boardTab,
+  echoedSnapshot,
+  FakeSceneSocket,
+  installSceneSockets,
+  lastSceneSocket,
+  removeSceneSockets,
+  sceneSockets,
+  type FakeCanvas,
+} from "../__tests__/sceneSockets";
+import { readTab, resetLayout } from "../__tests__/tabs";
+import {
+  acquireSceneSession,
+  releaseSceneSession,
+  resetSceneSyncForTests,
+  sceneBoardBack,
+  sceneBoardLeft,
+  type SceneSession,
+  type WireAppState,
+} from "./sceneSync.svelte";
+import { conflictDialog, reloadConflictedTab, saveTabByPerson, setTabContentByPerson, type FileTab } from "./tabs.svelte";
+
+const PANE = "pane-source-write";
+const A = "boards/a.excalidraw";
+const B = "moved/a.excalidraw";
+
+const WHITE = { viewBackgroundColor: "#ffffff" };
+const RED = { viewBackgroundColor: "#ff0000" };
+const GREEN = { viewBackgroundColor: "#00ff00" };
+const BLUE = { viewBackgroundColor: "#0000ff" };
+const GRID = { gridModeEnabled: true };
+
+/// A drawing's text whose appState is `appState`.
+const drawing = (appState: WireAppState) => JSON.stringify({ type: "excalidraw", version: 2, source: "test", elements: [], appState, files: {} });
+
+/// The text typed in Source: the background named blue.
+const BLUE_TEXT = drawing(BLUE);
+
+/// The disk's text a Reload takes: the background named white.
+const DISK_TEXT = drawing(WHITE);
+
+/// How the files route answers a write: its status and body.
+type WriteAnswer = { status: number; body: unknown };
+
+/// The write landed.
+const WRITTEN: WriteAnswer = { status: 200, body: { mtime: 2, mtime_ns: "2000000000" } };
+
+/// A live session took the write and could not write the file, naming the version it holds the text at.
+const UNFLUSHED: WriteAnswer = { status: 503, body: { error: "the file could not be written", code: "write_unflushed", authority_version: 7 } };
+
+/// The same refusal naming no version.
+const UNFLUSHED_NO_VERSION: WriteAnswer = { status: 503, body: { error: "the file could not be written", code: "write_unflushed" } };
+
+/// The write conflict, over the disk's side where `disk`.
+const conflict = (disk: boolean): WriteAnswer => ({
+  status: 409,
+  body: { error: "write conflict", code: "write_conflict", current_mtime: 3, current_mtime_ns: "3000000000", current_authority_version: 3, disk_conflicted: disk },
+});
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  localStorage.setItem("chan.scenesync", "1");
+  installSceneSockets();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(api, "read").mockImplementation(async (path: string) => ({ path, content: DISK_TEXT, mtime: 1, mtime_ns: "1000000000" }) as FileResponse);
+});
+
+afterEach(() => {
+  resetSceneSyncForTests();
+  removeSceneSockets();
+  setFetchImpl(null);
+  resetLayout([]);
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  localStorage.clear();
+});
+
+/// The files route as fetch reaches it: each write handed to fetch, its path and text, answered with `answer`, or held until `release` where `held`. Any other request is answered empty.
+function filesRoute(answer: WriteAnswer, held = false): { puts: { path: string; text: string }[]; release(): void } {
+  const puts: { path: string; text: string }[] = [];
+  const waiting: (() => void)[] = [];
+  setFetchImpl(async (input, init) => {
+    if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+    const url = new URL(input, "http://page.test");
+    puts.push({ path: decodeURIComponent(url.pathname.slice(url.pathname.indexOf("/api/fs/") + "/api/fs/".length)), text: String(init.body) });
+    if (held) await new Promise<void>((resolve) => waiting.push(resolve));
+    return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } });
+  });
+  return { puts, release: () => { for (const go of waiting.splice(0)) go(); } };
+}
+
+/// A board tab at A in the layout, as the layout holds it.
+function installBoard(): FileTab {
+  const made = boardTab({ path: A });
+  resetLayout([made], { id: PANE });
+  return readTab(made.id)!;
+}
+
+/// What a dial asked for: the path and the opt-in.
+const dialOf = (sock: FakeSceneSocket) => ({
+  path: sock.query().get("path"),
+  move: sock.query().get("move"),
+  client: sock.query().get("client"),
+  resume: sock.query().get("resume"),
+});
+
+/// A follow's dial at `path`: the board's id with resume=1.
+const followDial = (path: string, client: string | null) => ({ path, move: "1", client, resume: "1" });
+
+/// A move's intent id, 32 lowercase hex.
+const intent = (n: number) => n.toString(16).padStart(32, "0");
+
+/// A scene `moved` as a server that takes a board's opt-in sends it.
+const moved = (from: string, to: string, client: string | null, id: string, done: boolean) => ({ type: "moved", from, to, client, intent_id: id, done });
+
+/// Move time on until a socket is dialed after the ones there are now, and hand it back.
+function nextDial(): FakeSceneSocket {
+  const dials = sceneSockets.length;
+  for (let waited = 0; sceneSockets.length === dials && waited < 30_000; waited += 50) vi.advanceTimersByTime(50);
+  expect(sceneSockets.length).toBe(dials + 1);
+  return lastSceneSocket();
+}
+
+/// The socket's dial, checked as a follow's at `path` before it is driven, opened and greeted.
+function greetedFollowDial(sock: FakeSceneSocket, path: string, client: string | null): FakeSceneSocket {
+  expect(dialOf(sock)).toEqual(followDial(path, client));
+  sock.open();
+  sock.hello();
+  return sock;
+}
+
+/// A board at A taken live, its first snapshot echoed with the authority's appState white.
+function liveBoard(tab: FileTab): { session: SceneSession; canvas: FakeCanvas; sock: FakeSceneSocket; client: string | null } {
+  const session = acquireSceneSession(tab)!;
+  const canvas = bindFakeCanvas(session);
+  const sock = lastSceneSocket();
+  sock.open();
+  sock.hello();
+  sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+  return { session, canvas, sock, client: dialOf(sock).client };
+}
+
+/// The person picks `appState` on the board.
+function pick(canvas: FakeCanvas, appState: WireAppState): void {
+  canvas.pendingAppState = appState;
+  canvas.flushPendingLocal();
+}
+
+/// The board leaves for Source as its host lets it go: at once, its socket kept only for a push's answer.
+function toSource(tab: FileTab): void {
+  sceneBoardLeft(readTab(tab.id)!);
+  readTab(tab.id)!.mode = "source";
+  releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+}
+
+/// The person types in Source a text whose background is blue.
+function typeBlue(tab: FileTab): void {
+  expect(setTabContentByPerson(readTab(tab.id)!, BLUE_TEXT)).toBe("applied");
+}
+
+/// A Cmd+S of the tab as the layout holds it, its answer let in.
+async function cmdS(tab: FileTab): Promise<void> {
+  const saving = saveTabByPerson(readTab(tab.id)!);
+  await vi.advanceTimersByTimeAsync(0);
+  await saving;
+}
+
+/// The board back on its canvas from Source, a session taken and a board bound to it, and that session's first snapshot echoed with the authority's appState `held`, holding changes it has not written where `dirty`: the board, and the socket.
+function backOnCanvas(tab: FileTab, held: WireAppState, dirty = false): { canvas: FakeCanvas; sock: FakeSceneSocket } {
+  readTab(tab.id)!.mode = "canvas";
+  sceneBoardBack(readTab(tab.id)!);
+  const session = acquireSceneSession(readTab(tab.id)!);
+  expect(session, "fixture: the board takes a session").not.toBeNull();
+  const canvas = bindFakeCanvas(session!);
+  const sock = lastSceneSocket();
+  sock.open();
+  sock.hello();
+  sock.frame(echoedSnapshot(sock, [], { appState: held, dirty }));
+  return { canvas, sock };
+}
+
+/// The pushes sent on any socket that carry the red background.
+const redPushes = () => sceneSockets.flatMap((s) => s.frames("push"))
+  .filter((f) => (f.appState as WireAppState | undefined)?.viewBackgroundColor === RED.viewBackgroundColor).length;
+
+/// What the board shows of the background once it is back: the pushes that carried red and the appState it was last handed.
+const endOf = (canvas: FakeCanvas) => ({ redPushes: redPushes(), handed: canvas.snapshots.at(-1)?.appState });
+
+/// The appState of each push sent on `sock`.
+const pushedOn = (sock: FakeSceneSocket) => sock.frames("push").map((f) => f.appState);
+
+/// A board picks red while its socket is down and leaves for Source at once, where blue is typed.
+function redWhileDownThenSource(tab: FileTab): void {
+  const { canvas, sock } = liveBoard(tab);
+  sock.closeFromServer(1006);
+  pick(canvas, RED);
+  toSource(tab);
+  typeBlue(tab);
+}
+
+/// After a move on its way, red picked on the board's lookup before its echo, then Source with blue typed and a Cmd+S that the follow holds: whether the save line said why, and the record's lookup, checked and greeted, with the board's id.
+async function redOnLookupThenSource(tab: FileTab): Promise<{ client: string | null; lookup: FakeSceneSocket; held: boolean }> {
+  const { canvas, sock, client } = liveBoard(tab);
+  sock.frame(moved(A, B, client, intent(1), false));
+  const sessionLookup = greetedFollowDial(nextDial(), A, client);
+  pick(canvas, RED);
+  expect(sessionLookup.frames("push"), "fixture: no push leaves the lookup before its echo").toEqual([]);
+  toSource(tab);
+  typeBlue(tab);
+  await cmdS(tab);
+  const held = readTab(tab.id)?.saveError != null;
+  return { client, lookup: greetedFollowDial(nextDial(), A, client), held };
+}
+
+/// The record's lookup proves the move (`done`: the lookup answered at Done, then the destination's echoed snapshot) or the abort (an echoed snapshot at the old path with its file time).
+function proveOnRecord(lookup: FakeSceneSocket, client: string | null, proof: "done" | "abort"): void {
+  if (proof === "abort") {
+    lookup.frame(echoedSnapshot(lookup, [], { appState: WHITE }));
+    return;
+  }
+  lookup.frame(moved(A, B, client, intent(1), true));
+  const probe = greetedFollowDial(nextDial(), B, client);
+  probe.frame(echoedSnapshot(probe, [], { appState: WHITE }));
+}
+
+describe("a board's claims once its record proves where its file is and the text typed in Source is written there", () => {
+  test.each([
+    ["the record's lookup and probe prove the move", "done", B],
+    ["the record's lookup is answered at the old path with its file time, the move aborted", "abort", A],
+  ] as const)("red picked on the board's lookup after a move on its way, blue typed in Source and its Cmd+S held, then %s: the text is written there once, and back on the canvas no push carries red and the board is handed blue", async (_case, proof, at) => {
+    const route = filesRoute(WRITTEN);
+    const tab = installBoard();
+    const { client, lookup, held } = await redOnLookupThenSource(tab);
+    const beforeProof = route.puts.length;
+    proveOnRecord(lookup, client, proof);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const { canvas } = backOnCanvas(tab, BLUE);
+
+    expect({ held, beforeProof, puts: route.puts, path: readTab(tab.id)?.path, ...endOf(canvas) })
+      .toEqual({ held: true, beforeProof: 0, puts: [{ path: at, text: BLUE_TEXT }], path: at, redPushes: 0, handed: BLUE });
+  });
+
+  test.each([
+    ["the record's lookup and probe prove the move", "done"],
+    ["the record's lookup is answered at the old path with its file time, the move aborted", "abort"],
+  ] as const)("red picked on the board's lookup after a move on its way, blue typed in Source and its Cmd+S held, then %s and the text written there is taken by a session that cannot write the file: back on the canvas no push carries red and the board is handed blue, the save line keeps the failure, and the tab is unsaved until a clean flush", async (_case, proof) => {
+    const route = filesRoute(UNFLUSHED);
+    const tab = installBoard();
+    const { client, lookup } = await redOnLookupThenSource(tab);
+    proveOnRecord(lookup, client, proof);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const { canvas, sock } = backOnCanvas(tab, BLUE, true);
+    const failedLine = readTab(tab.id)?.saveError ?? "";
+    const unsaved = readTab(tab.id)?.unresolvedLiveSave === true;
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "4000000000" });
+
+    expect({ writes: route.puts.length, ...endOf(canvas), failure: failedLine.startsWith("the save request failed ("), unsaved, unsavedAfterFlush: readTab(tab.id)?.unresolvedLiveSave === true })
+      .toEqual({ writes: 1, redPushes: 0, handed: BLUE, failure: true, unsaved: true, unsavedAfterFlush: false });
+  });
+});
+
+describe("a board's claims once a Cmd+S in Source lands, with no move", () => {
+  test.each([
+    ["written", WRITTEN],
+    ["taken by a session that cannot write the file, naming the version it holds", UNFLUSHED],
+  ] as const)("red picked while the board's socket is down, Source at once with blue typed and its Cmd+S %s, back on the canvas 100 ms after the switch: no push carries red, and the board is handed blue", async (_case, answer) => {
+    const route = filesRoute(answer);
+    const tab = installBoard();
+    redWhileDownThenSource(tab);
+    await cmdS(tab);
+    await vi.advanceTimersByTimeAsync(100);
+    const { canvas } = backOnCanvas(tab, BLUE);
+
+    expect({ puts: route.puts, ...endOf(canvas) }).toEqual({ puts: [{ path: A, text: BLUE_TEXT }], redPushes: 0, handed: BLUE });
+  });
+
+  test.each([
+    ["written, back on the canvas 300 ms after the switch", WRITTEN, 0, 300],
+    ["taken by a session that cannot write the file, naming the version it holds, back on the canvas 300 ms after the switch", UNFLUSHED, 0, 300],
+    ["made 300 ms after the switch and written", WRITTEN, 300, 0],
+  ] as const)("red picked while the board's socket is down, Source with blue typed and its Cmd+S %s: no push carries red, and the board is handed blue (control)", async (_case, answer, before, after) => {
+    const route = filesRoute(answer);
+    const tab = installBoard();
+    redWhileDownThenSource(tab);
+    await vi.advanceTimersByTimeAsync(before);
+    await cmdS(tab);
+    await vi.advanceTimersByTimeAsync(after);
+    const { canvas } = backOnCanvas(tab, BLUE);
+
+    expect({ puts: route.puts, ...endOf(canvas) }).toEqual({ puts: [{ path: A, text: BLUE_TEXT }], redPushes: 0, handed: BLUE });
+  });
+});
+
+describe("a board's claims changed after a write of its text went out", () => {
+  test.each([
+    ["green, the same key", GREEN, { ...BLUE, ...GREEN }],
+    ["the grid, another key", GRID, { ...BLUE, ...GRID }],
+  ] as const)("red picked on a degraded board whose text names blue, its Cmd+S sent and held, then %s picked and the board left for Source; the write lands, and back on the canvas 300 ms after the switch the board offers that pick over blue in one push and nothing of red", async (_case, later, offered) => {
+    const route = filesRoute(WRITTEN, true);
+    const tab = installBoard();
+    const { session, canvas } = liveBoard(tab);
+    session.degrade();
+    pick(canvas, RED);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    pick(canvas, later);
+    toSource(tab);
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    await vi.advanceTimersByTimeAsync(300);
+    const { sock } = backOnCanvas(tab, BLUE);
+
+    expect({ pushed: pushedOn(sock), redPushes: redPushes() }).toEqual({ pushed: [offered], redPushes: 0 });
+  });
+});
+
+describe("a board's claims when a write of its text from Source lands nowhere", () => {
+  test.each([
+    ["refused as the conflict, its question left unanswered", conflict(false)],
+    ["answered with a 503 naming no version", UNFLUSHED_NO_VERSION],
+  ] as const)("red picked while the board's socket is down, Source at once with blue typed and its Cmd+S %s, the Source text put back to the saved text, back on the canvas 100 ms after the switch: the next session offers red (control)", async (_case, answer) => {
+    const route = filesRoute(answer);
+    const tab = installBoard();
+    redWhileDownThenSource(tab);
+    await cmdS(tab);
+    expect(route.puts.length, "fixture: the write went out").toBe(1);
+    expect(setTabContentByPerson(readTab(tab.id)!, readTab(tab.id)!.saved)).toBe("applied");
+    await vi.advanceTimersByTimeAsync(100);
+    const { sock } = backOnCanvas(tab, WHITE);
+
+    expect(pushedOn(sock)).toEqual([{ ...WHITE, ...RED }]);
+  });
+
+  test("red picked while the board's socket is down, Source at once with blue typed and its Cmd+S refused as the conflict over the disk's side, then a Reload that takes the disk's scene with no session, back on the canvas 100 ms after the switch: no push carries red, and the board is handed the disk's background", async () => {
+    filesRoute(conflict(true));
+    const resolve = vi.spyOn(api, "resolveSessionConflict")
+      .mockResolvedValue({ path: A, content: DISK_TEXT, mtime: 4, mtime_ns: "4000000000", authority_version: 4 } as FileResponse);
+    const tab = installBoard();
+    redWhileDownThenSource(tab);
+    await cmdS(tab);
+    expect(conflictDialog.open && conflictDialog.diskConflicted, "fixture: the question is over the disk's side").toBe(true);
+    await reloadConflictedTab();
+    await vi.advanceTimersByTimeAsync(100);
+    const { canvas } = backOnCanvas(tab, WHITE);
+
+    expect({ resolved: resolve.mock.calls.map((c) => c[1]), content: readTab(tab.id)?.content, ...endOf(canvas) })
+      .toEqual({ resolved: ["reload"], content: DISK_TEXT, redPushes: 0, handed: WHITE });
+  });
+});

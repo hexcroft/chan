@@ -9770,7 +9770,7 @@ export type LiveSessionKind = {
   /// either kind, what a released session of the tab kept for a push of its
   /// own that the server had not written ends: the file holds the tab's text.
   fallbackSaved: (tabId: string) => void;
-  /// `tabId` took the disk's content through a conflict's resolution, which runs no load: its buffer is the answer's, and the user discarded with it whatever of this window's the session still held for the buffer that went. A pump attaches again for the server's text. A drawing's session ends its appState claim and drops the push it had queued. A load tells a session the same by releasing it while the tab loads.
+  /// `tabId` took the disk's content through a conflict's resolution, which runs no load: its buffer is the answer's, and the user discarded with it whatever of this window's the session still held for the buffer that went. A pump attaches again for the server's text. A drawing's session ends its appState claim and drops the push it had queued and the elements and files it holds for no board; with no session, the record of the tab's life retires the claims it holds. A load tells a session the same by releasing it while the tab loads.
   tookDisk: (tabId: string) => void;
   /// A Reload `tabId` asked for was answered with a version older than a
   /// later writer's change its session heard, and the person made no edit
@@ -9808,7 +9808,23 @@ export type LiveSessionKind = {
   /// write says why on the tab's save line. A life the kind keeps nothing for
   /// answers false.
   holdsClassicWrite?: (tabId: string, lifetime: string, saveHere: boolean) => boolean;
+  /// A classic write of tab `tabId`'s text, of life `lifetime`, goes out now,
+  /// once per request sent. The kind answers a token of its own, opaque here,
+  /// that the write's answer hands back to it alone (`sourceWriteTaken`), or
+  /// null for a life it keeps nothing for. A drawing's fences the write with
+  /// the claim revision of the life's board.
+  sourceWriteSent?: (tabId: string, lifetime: string) => unknown;
+  /// The write `token` fenced reached the tab of its life at the address,
+  /// renames and load it was sent over: it landed (`written`), or a live
+  /// session took it and could not write the file, naming the version it
+  /// holds the text at (`unflushed`). Any other answer, and one the tab no
+  /// longer stands for, calls nothing. A drawing's record retires the claims
+  /// the sent text covers.
+  sourceWriteTaken?: (token: unknown, outcome: SourceWriteOutcome) => void;
 };
+
+/// How a fenced classic write was taken (`LiveSessionKind.sourceWriteTaken`).
+export type SourceWriteOutcome = "written" | "unflushed";
 
 const docSaveDelegates: DocSaveDelegate[] = [];
 const docReleaseHooks: ((tabId: string, immediate: boolean, leavingPath?: boolean) => void)[] = [];
@@ -9825,6 +9841,27 @@ const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = []
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const bufferEndedHooks: ((tabId: string) => void)[] = [];
 const classicWriteHolds: ((tabId: string, lifetime: string, saveHere: boolean) => boolean)[] = [];
+/// Each kind's fence of a classic write, its two members kept as one pair, so a token goes back to the kind that made it.
+const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; taken: (token: unknown, outcome: SourceWriteOutcome) => void }[] = [];
+
+/// The tokens the kinds fence a classic write with, each beside its kind's fence.
+type SourceWriteTokens = { taken: (token: unknown, outcome: SourceWriteOutcome) => void; token: unknown }[];
+
+/// Fence a classic write of `t`'s text as its request goes out (`LiveSessionKind.sourceWriteSent`).
+function fenceSourceWrite(t: FileTab): SourceWriteTokens {
+  const tokens: SourceWriteTokens = [];
+  for (const fence of sourceWriteFences) {
+    const token = fence.sent(t.id, t.tabLifetimeId);
+    if (token !== null) tokens.push({ taken: fence.taken, token });
+  }
+  return tokens;
+}
+
+/// The answer `outcome` of a classic write fenced with `tokens` reached `now`, the tab of the write's life at the address and renames it went to (`tabOfWrite`) holding what it was sent over: each kind is told where the tab still holds the load the write was built over, which `holdsWhatWasSentOver` passes for a later load that left the same tokens.
+function sourceWriteTaken(tokens: SourceWriteTokens, now: FileTab, sent: SentOver, outcome: SourceWriteOutcome): void {
+  if (tabLoadVersions.get(now.id) !== sent.loads) return;
+  for (const { taken, token } of tokens) taken(token, outcome);
+}
 
 /// The lives whose person's Save here is writing their tab, each with the number of such Saves: from the Save's own write until its save ends, a pass it joined or queued included (`saveMissingTabHere`).
 const savesHere = new Map<string, number>();
@@ -9860,6 +9897,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   docResolutionHooks.push(kind.tookResolution);
   if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
   if (kind.holdsClassicWrite) classicWriteHolds.push(kind.holdsClassicWrite);
+  if (kind.sourceWriteSent && kind.sourceWriteTaken) sourceWriteFences.push({ sent: kind.sourceWriteSent, taken: kind.sourceWriteTaken });
 }
 
 /// Receives a file's modified time (a nanosecond token) and, when known, its
@@ -10323,6 +10361,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   let sent = false;
   // Why the request was last refused as it was about to go out, set by `admitted` below.
   let refusal = null as ClassicWriteRefusal;
+  // The kinds' fences of the request last sent, set by `admitted` below.
+  let fenced: SourceWriteTokens = [];
   const writeAnswered = (): void => {
     if (!out) return;
     out = false;
@@ -10349,6 +10389,9 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       if (refusal !== null) return false;
       sent = true;
       classicRequestsSent.add(live.tabLifetimeId);
+      // Fenced in the turn that sends it, once per request: a draft's retry
+      // is fenced again, and its answer is the retry's.
+      fenced = fenceSourceWrite(live);
       return true;
     };
     const r = await decidingStale(path, () => admittedWrite(admitted, () =>
@@ -10451,6 +10494,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       r.mtime_ns,
       r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
     );
+    // In this turn, before the save's end lets a live session be taken for the tab again.
+    sourceWriteTaken(fenced, done, sentOver, "written");
     for (const hook of docFallbackSavedHooks) hook(done.id);
     return null;
   } catch (e) {
@@ -10548,6 +10593,10 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
         // the tab's own write. The tab names that text by its version and
         // object from here, which stands in for the token it lacks.
         current.createOnly = false;
+        // The session holds the sent text, which is the tab's saved text now,
+        // so once the save ends nothing holds a session back: what the write
+        // covers is taken in this turn, before the throw ends the save.
+        sourceWriteTaken(fenced, current, sentOver, "unflushed");
       }
     }
     // The draft is gone: the tab holds the only copy of what was typed, and
