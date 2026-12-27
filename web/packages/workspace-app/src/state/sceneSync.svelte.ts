@@ -2040,6 +2040,16 @@ export class SceneSession {
     if (this.releaseTimer !== null) this.destroy();
   }
 
+  /// The person chose the file's text over a stop of this session's life,
+  /// its canvas still bound (`bufferEnded`). The stop closed the socket a
+  /// push of this session's was left in doubt on, so no answer can come, and
+  /// the text chosen decides it: the file holds the push, or the person gave
+  /// it up. Its outcome is known from here, and neither a close nor this
+  /// session's release holds the tab's save for it.
+  settleStoppedPush(): void {
+    this.clearPushInFlight("settled");
+  }
+
   // ---- outbound plumbing ---------------------------------------------------
 
   private isReadOnlyAttach(): boolean {
@@ -4516,10 +4526,14 @@ registerLiveSessionKind({
     // So does the hold that end puts on the tab's save for a push it left in
     // doubt, which the install lifted before this hook ran: the stop closed
     // the push's socket, so no answer can come, and the text the person
-    // chose holds nothing of the push.
+    // chose holds nothing of the push. A session still on its canvas is not
+    // ended here: it settles the push itself, or its release later, at a
+    // switch to Source or a close, would hold the save for it again.
     if (record?.stopped === true) {
       const session = registry.get(tabId);
       if (session?.isOfRecord(record) === true) session.endLinger();
+      const bound = registry.get(tabId);
+      if (bound?.isOfRecord(record) === true) bound.settleStoppedPush();
       const tab = liveFileTabById(tabId);
       if (tab !== null) liftReleaseHold(tab);
     }

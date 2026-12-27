@@ -508,6 +508,30 @@ describe("a board stopped for its life when a chosen Reload installs inside its 
       .toEqual({ atOnce: reloaded, pastLinger: reloaded, writes: [{ path: A, text: TYPED, token }], line: null });
   });
 
+  test.each([
+    ["read by a load", "load", "3000000000"],
+    ["resolved through the resolve route with the disk's text", "resolve", "4000000000"],
+  ] as const)("a board stopped as unable to verify the board with a stroke's push in doubt, still on its canvas, then Reload from disk %s: at once and in Source the tab shows the disk's text and file time, no save line, no unsaved mark and nothing a close protects, and a Cmd+S in Source of text typed there writes it once over that time", async (_case, route, token) => {
+    routeFor(route);
+    const writes = writesThrough();
+    const tab = installBoard();
+    stoppedBoard(tab, route === "resolve", "in doubt");
+    await reloadFromDisk(tab);
+    const atOnce = shown(tab);
+    toSource(tab);
+    const inSource = shown(tab);
+    expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+    await cmdS(tab);
+
+    const reloaded = { content: ON_DISK, token, line: null, unsaved: false, risks: [] };
+    expect({ atOnce, inSource, writes, saved: shown(tab) }).toEqual({
+      atOnce: reloaded,
+      inSource: reloaded,
+      writes: [{ path: A, text: TYPED, token }],
+      saved: { content: TYPED, token: "5000000000", line: null, unsaved: false, risks: [] },
+    });
+  });
+
   test("a board stopped as unable to verify the board with a stroke's push in doubt, still on its canvas and no Reload taken: a Cmd+S there and one in Source of text typed there write nothing, and the tab keeps its text and file time, its stop line, its unsaved mark and the push in doubt a close protects (control)", async () => {
     const reads = fileReads();
     const writes = writesThrough();
