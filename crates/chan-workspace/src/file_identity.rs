@@ -295,6 +295,17 @@ pub struct FileJudgment {
 }
 
 impl FileJudgment {
+    /// The judgment of the file `handle` holds, `id` being the identity a
+    /// look read from that handle, of which `handle` may be a clone. No name
+    /// is opened, so it judges the file that look saw whatever holds its
+    /// name now, as [`reopen`] keeps the handle it read through.
+    pub(crate) fn of_handle(handle: std::fs::File, id: FileId) -> Self {
+        Self {
+            id,
+            _handle: handle,
+        }
+    }
+
     /// The file's length when it was judged.
     pub fn size(&self) -> u64 {
         self.id.len

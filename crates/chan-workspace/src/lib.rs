@@ -131,12 +131,18 @@ pub use rooted_fs::loaded_text_sha256;
 pub use rooted_fs::look_hooks;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
+pub use rooted_fs::read_counts;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub use rooted_fs::staged_copy_hooks;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use rooted_fs::written_look_hooks;
 pub use rooted_fs::StagedWrite;
-pub use rooted_fs::{ColdTextRead, JudgedLook, LargeTextReader, Look, LookedFile};
+pub use rooted_fs::{
+    ColdTextRead, DiskSide, JudgedLook, LargeTextReader, Look, LookedFile, PastSide, ReadSide,
+    Reclassified,
+};
 pub use rooted_fs::{CopyFolder, CopySource, StagedCopy};
 pub use rooted_fs::{
     FolderKept, FolderRemoval, MadeFolder, MissingFolders, OpenStage, OwnedFolder,

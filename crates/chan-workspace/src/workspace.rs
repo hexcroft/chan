@@ -27,9 +27,9 @@ use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
-    canonical_posix, describe_cap_file_kind, CopyFolder, CopySource, FolderRemoval, JudgedLook,
-    Look, MadeFolder, MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack, RenameLook,
-    RootedFs, StagedCopy, StagedWrite,
+    canonical_posix, describe_cap_file_kind, CopyFolder, CopySource, DiskSide, FolderRemoval,
+    JudgedLook, Look, MadeFolder, MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack,
+    Reclassified, RenameLook, RootedFs, StagedCopy, StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -4025,6 +4025,40 @@ impl Workspace {
     /// cannot be read.
     pub fn look(&self, rel: &str) -> Look {
         self.fs.look(rel)
+    }
+
+    /// Look at the file `rel` names as one side of a choice, for a caller
+    /// that names the file by its bytes or, where they are not text, by its
+    /// stat and the words the editable-text read
+    /// ([`read_text_with_stat`](Self::read_text_with_stat)) fails it with,
+    /// and that may later judge or stream the very file it looked at. It
+    /// never follows a final symlink, never blocks on a FIFO and checks the
+    /// root first, as [`look`](Self::look) does, and answers one of six
+    /// things ([`DiskSide`]):
+    ///
+    /// - `Absent` and `NoLook`, as `look` answers them.
+    /// - `Refused`: refused before any byte was read; an entry that is not
+    ///   a regular file is told from its metadata with nothing opened.
+    /// - `Inaccessible`: a regular file whose open or read failed.
+    /// - `Within`: a regular file within [`RECOVERY_RECORD_LIMIT`], read
+    ///   whole through one handle between two stats of it that agree in its
+    ///   identity (node, length, modification and change time), so no
+    ///   answer holds bytes of two files; the handle, its folder's and the
+    ///   identity are kept.
+    /// - `Past`: a regular file past that bound, opened and not read at
+    ///   all, the handle and its identity kept for the one stream that
+    ///   reads it later.
+    ///
+    /// A side that is not text carries the words the editable-text read
+    /// gives the same entry ([`DiskSide::words`]), whether a file at a name
+    /// typed as nothing is text decided from its first bytes as read, with
+    /// no second open, so a name built from them is the one that read's
+    /// failure built; a side past the bound has the fixed words
+    /// `larger than the look's bound`. As for `look`, a write in place that
+    /// keeps the length and lands within one tick of the file system's
+    /// clock moves neither time and is not seen.
+    pub fn classify_side(&self, rel: &str) -> DiskSide {
+        self.fs.classify_side(rel)
     }
 
     /// Atomically write UTF-8 text. Editable-text gate applies.
@@ -8249,6 +8283,26 @@ impl Workspace {
         let report = self.report_state()?;
         let _serial = self.write_serial.lock().unwrap();
         report.replace_policy(self.root(), self.scope_policy(), None)
+    }
+}
+
+impl DiskSide {
+    /// Classify the path `rel` in `workspace` again by its metadata alone,
+    /// for a reader whose classification found a directory there: nothing
+    /// is opened and no byte is read, whatever has the path now. A regular
+    /// file, a Windows reparse point excepted, is [`Reclassified::File`],
+    /// whatever its name, size or bytes. Anything else is refused with the
+    /// error the editable-text read
+    /// ([`Workspace::read_text_with_stat`]) gives it, which that read
+    /// reaches without reading a byte: `NotEditableText` at a name the
+    /// extension classifier does not type as text, a directory included;
+    /// otherwise a Windows reparse point first, as `SpecialFile` of kind
+    /// `reparse point`, then `SpecialFile` of the kind its metadata names
+    /// (`directory` for a directory) with the validated relative path,
+    /// native separators. A look at the name that fails is refused with its
+    /// error the same way. So the words of a refusal are that read's.
+    pub fn reclassify(workspace: &Workspace, rel: &str) -> Reclassified {
+        workspace.fs.reclassify_side(rel)
     }
 }
 
@@ -22182,7 +22236,7 @@ mod look_tests {
     }
 
     #[cfg(unix)]
-    fn mkfifo(path: &Path) -> std::io::Result<()> {
+    pub(super) fn mkfifo(path: &Path) -> std::io::Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
         let path =
             std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
@@ -22716,6 +22770,438 @@ mod look_tests {
         assert!(
             matches!(&synced, Err(error) if error.to_string().contains("injected sync failure above")),
             "{synced:?}"
+        );
+    }
+}
+
+/// A side's look ([`Workspace::classify_side`]) and its reclassification by
+/// metadata ([`DiskSide::reclassify`]), held against the editable-text read
+/// with its stat ([`Workspace::read_text_with_stat`]), whose failure's words
+/// name a side that is not text, and against the read counts
+/// ([`crate::read_counts`]), which show what each call opened and read.
+#[cfg(test)]
+mod classify_side_tests {
+    use super::reported_create_tests::workspace;
+    use super::*;
+    use crate::rooted_fs::{PastSide, ReadSide};
+    use crate::{look_hooks, read_counts};
+
+    /// What one call added to the read counts of a file.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Counts {
+        opens: u64,
+        bytes: u64,
+        whole: u64,
+        sniffs: u64,
+    }
+
+    impl Counts {
+        fn of(path: &Path) -> Self {
+            Self {
+                opens: read_counts::side_opens(path),
+                bytes: read_counts::side_bytes(path),
+                whole: read_counts::whole_reads(path),
+                sniffs: read_counts::sniff_reads(path),
+            }
+        }
+    }
+
+    /// `call`'s answer, and what it added to the read counts of `rel`'s
+    /// file.
+    fn counted<T>(workspace: &Workspace, rel: &str, call: impl FnOnce() -> T) -> (T, Counts) {
+        let path = workspace.root().join(rel);
+        let before = Counts::of(&path);
+        let answer = call();
+        let after = Counts::of(&path);
+        let counts = Counts {
+            opens: after.opens - before.opens,
+            bytes: after.bytes - before.bytes,
+            whole: after.whole - before.whole,
+            sniffs: after.sniffs - before.sniffs,
+        };
+        (answer, counts)
+    }
+
+    /// The words the editable-text read with its stat fails `rel` with.
+    fn text_read_words(workspace: &Workspace, rel: &str) -> String {
+        match workspace.read_text_with_stat(rel) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("the text read of {rel} succeeded"),
+        }
+    }
+
+    fn words(side: &DiskSide) -> Option<String> {
+        side.words().map(ToString::to_string)
+    }
+
+    fn within(side: DiskSide) -> ReadSide {
+        match side {
+            DiskSide::Within(read) => read,
+            other => panic!("not within the bound: {other:?}"),
+        }
+    }
+
+    fn past(side: DiskSide) -> PastSide {
+        match side {
+            DiskSide::Past(past) => past,
+            other => panic!("not past the bound: {other:?}"),
+        }
+    }
+
+    fn refused(answer: Reclassified) -> ChanError {
+        match answer {
+            Reclassified::Refused(error) => error,
+            Reclassified::File => panic!("a regular file where none is"),
+        }
+    }
+
+    /// Write `prefix` at `path` and extend the file to `len` bytes without
+    /// writing the rest, so a file past the look's bound costs no disk.
+    fn write_sparse(path: &Path, prefix: &[u8], len: u64) {
+        std::fs::write(path, prefix).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    }
+
+    /// A regular file within the look's bound is read whole through one
+    /// open: its raw bytes, their length and SHA-256 and its stat, with no
+    /// words for a UTF-8 text.
+    #[test]
+    fn a_side_within_the_bound_is_read_whole_through_one_open() {
+        use sha2::{Digest, Sha256};
+        let (_cfg, root, workspace) = workspace();
+        let text = "hello\r\nworld\n";
+        std::fs::write(root.path().join("a.md"), text).unwrap();
+
+        let (side, counts) = counted(&workspace, "a.md", || workspace.classify_side("a.md"));
+
+        let len = text.len() as u64;
+        assert_eq!(
+            counts,
+            Counts {
+                opens: 1,
+                bytes: len,
+                ..Counts::default()
+            },
+            "{side:?}"
+        );
+        let sha256: [u8; 32] = Sha256::digest(text).into();
+        assert_eq!(side.raw(), Some((len, sha256)), "{side:?}");
+        assert_eq!(side.stat(), Some(&workspace.stat("a.md").unwrap()));
+        assert_eq!(words(&side), None);
+        assert_eq!(within(side).looked().bytes(), text.as_bytes());
+    }
+
+    /// A side that is not UTF-8 text is named by the words the editable-text
+    /// read with its stat fails it with, taken from the bytes its one open
+    /// read: bytes that are not UTF-8 at a name typed as text, binary first
+    /// bytes at a name typed as nothing (`NotEditableText`), and at such a
+    /// name a text by its first `TEXT_SNIFF_BYTES` whose last byte is not
+    /// UTF-8.
+    #[test]
+    fn a_side_that_is_not_text_is_named_by_the_text_reads_words() {
+        let (_cfg, root, workspace) = workspace();
+        let mut sniffed_as_text = vec![b'a'; fs_ops::TEXT_SNIFF_BYTES];
+        sniffed_as_text.push(0xff);
+        let cases: [(&str, Vec<u8>); 3] = [
+            ("raw.md", vec![0xff, 0xfe, b'a']),
+            ("blob.weird", vec![b'o', b'k', 0, 0xff]),
+            ("app.service", sniffed_as_text),
+        ];
+        for (rel, bytes) in cases {
+            std::fs::write(root.path().join(rel), &bytes).unwrap();
+
+            let (side, counts) = counted(&workspace, rel, || workspace.classify_side(rel));
+
+            assert_eq!(
+                counts,
+                Counts {
+                    opens: 1,
+                    bytes: bytes.len() as u64,
+                    ..Counts::default()
+                },
+                "{rel}: {side:?}"
+            );
+            assert_eq!(
+                words(&side),
+                Some(text_read_words(&workspace, rel)),
+                "{rel}: {side:?}"
+            );
+            assert!(matches!(side, DiskSide::Within(_)), "{rel}: {side:?}");
+        }
+        let side = workspace.classify_side("blob.weird");
+        assert!(
+            matches!(within(side).words(), Some(ChanError::NotEditableText(rel)) if rel == "blob.weird")
+        );
+    }
+
+    /// A regular file one byte past the look's bound is opened and not read:
+    /// no byte is counted, it is named by its stat and the fixed words, and
+    /// the answer keeps its handle, which reads the file's first bytes, and
+    /// its identity. The name holds that identity until a rewrite in place
+    /// of the same length moves the file's change time, its modification
+    /// time put back; looked at again, it holds until the file is renamed
+    /// away and another is put at the name.
+    #[test]
+    fn a_side_past_the_bound_is_opened_and_kept_unread() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("big.md");
+        let len = RECOVERY_RECORD_LIMIT + 1;
+        write_sparse(&file, b"hello", len);
+
+        let (side, counts) = counted(&workspace, "big.md", || workspace.classify_side("big.md"));
+
+        assert_eq!(
+            counts,
+            Counts {
+                opens: 1,
+                ..Counts::default()
+            },
+            "{side:?}"
+        );
+        assert_eq!(
+            words(&side).as_deref(),
+            Some("larger than the look's bound")
+        );
+        assert_eq!(side.raw(), None);
+        assert_eq!(side.stat().map(|stat| stat.size), Some(len));
+        let kept = past(side);
+        let mut first = [0u8; 5];
+        let got = fs_ops::read_at(kept.file(), &mut first, 0).unwrap();
+        assert_eq!(&first[..got], b"hello");
+        assert!(kept.still_named().unwrap());
+
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        wait_until_writes_are_stamped_after(&file);
+        {
+            use std::io::Write as _;
+            let mut rewrite = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            rewrite.write_all(b"HELLO").unwrap();
+            rewrite.set_modified(modified).unwrap();
+        }
+        let rewritten = std::fs::metadata(&file).unwrap();
+        assert_eq!(
+            (rewritten.len(), rewritten.modified().unwrap()),
+            (len, modified)
+        );
+        assert!(
+            !kept.still_named().unwrap(),
+            "a rewrite in place moved the change time"
+        );
+
+        let again = past(workspace.classify_side("big.md"));
+        assert!(again.still_named().unwrap());
+        std::fs::rename(&file, root.path().join("moved.md")).unwrap();
+        write_sparse(&file, b"hello", len);
+        assert!(!again.still_named().unwrap(), "another file has the name");
+    }
+
+    /// A side's judgment is the file its look opened, taken from that
+    /// handle, never from an open of the name after the look: a file renamed
+    /// onto the name after the look is not the judged file, and the file
+    /// left alone is.
+    #[test]
+    fn a_sides_judgment_is_the_file_its_look_opened() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "one").unwrap();
+        std::fs::write(root.path().join("b.md"), "two").unwrap();
+        std::fs::write(root.path().join("kept.md"), "kept").unwrap();
+        let renamed_over = within(workspace.classify_side("a.md"));
+        let left_alone = within(workspace.classify_side("kept.md"));
+        std::fs::rename(root.path().join("b.md"), root.path().join("a.md")).unwrap();
+
+        let judged = renamed_over.judgment().unwrap();
+        assert_eq!(
+            workspace.judged_look("a.md", &judged).unwrap(),
+            JudgedLook::Moved
+        );
+        let judged = left_alone.judgment().unwrap();
+        let live = workspace.judged_look("kept.md", &judged).unwrap();
+        assert!(matches!(live, JudgedLook::Live { .. }), "{live:?}");
+    }
+
+    /// What is not a regular file is refused from its metadata, nothing
+    /// opened, with the words the editable-text read with its stat refuses
+    /// it with: a directory at a name typed as text and at one typed as
+    /// nothing, and on Unix a symlink and a FIFO at each kind of name.
+    #[test]
+    fn a_side_that_is_no_regular_file_is_refused_unopened_with_the_text_reads_words() {
+        let (_cfg, root, workspace) = workspace();
+        let refused_unopened = |rel: &str| {
+            let (side, counts) = counted(&workspace, rel, || workspace.classify_side(rel));
+
+            assert_eq!(counts, Counts::default(), "{rel}: {side:?}");
+            assert!(
+                matches!(side, DiskSide::Refused { stat: Some(_), .. }),
+                "{rel}: {side:?}"
+            );
+            assert_eq!(
+                words(&side),
+                Some(text_read_words(&workspace, rel)),
+                "{rel}"
+            );
+        };
+        std::fs::create_dir(root.path().join("dir.md")).unwrap();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        for rel in ["dir.md", "notes"] {
+            refused_unopened(rel);
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(root.path().join("target.md"), "x").unwrap();
+            std::os::unix::fs::symlink("target.md", root.path().join("link.md")).unwrap();
+            super::look_tests::mkfifo(&root.path().join("fifo.md")).unwrap();
+            super::look_tests::mkfifo(&root.path().join("pipe")).unwrap();
+            for rel in ["link.md", "fifo.md", "pipe"] {
+                refused_unopened(rel);
+            }
+        }
+    }
+
+    /// A regular file whose open is refused for its permissions is
+    /// inaccessible, with its stat and the words the editable-text read with
+    /// its stat fails it with: the open's failure at a name typed as text,
+    /// and `NotEditableText` at one typed as nothing, whose sniff cannot
+    /// open it either.
+    #[cfg(unix)]
+    #[test]
+    fn a_side_whose_open_is_refused_is_inaccessible_with_the_text_reads_words() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_cfg, root, workspace) = workspace();
+        let rels = ["locked.md", "locked.service"];
+        for rel in rels {
+            let file = root.path().join(rel);
+            std::fs::write(&file, "x").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if std::fs::File::open(root.path().join("locked.md")).is_ok() {
+            eprintln!("SKIPPED: this process opens a 0o000 file");
+            return;
+        }
+        for rel in rels {
+            let side = workspace.classify_side(rel);
+
+            assert!(
+                matches!(side, DiskSide::Inaccessible { .. }),
+                "{rel}: {side:?}"
+            );
+            assert_eq!(
+                words(&side),
+                Some(text_read_words(&workspace, rel)),
+                "{rel}"
+            );
+        }
+    }
+
+    /// A write to the file between the side's two looks at its identity,
+    /// after every byte was read, is no look, as it is for the look
+    /// ([`Workspace::look`]): no answer holds bytes of two files. The write
+    /// waits for the file system's clock to pass the file's times, so it
+    /// moves them however coarse that clock.
+    #[test]
+    fn a_side_written_between_its_stats_is_no_look() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "before").unwrap();
+        let wrote = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_second_stat(&workspace.root().join("a.md"), {
+            let wrote = Arc::clone(&wrote);
+            move || {
+                use std::io::Write as _;
+                wait_until_writes_are_stamped_after(&file);
+                let mut same_length = std::fs::OpenOptions::new().write(true).open(&file)?;
+                same_length.write_all(b"BEFORE")?;
+                wrote.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let side = workspace.classify_side("a.md");
+
+        assert!(wrote.load(Ordering::SeqCst), "the write did not run");
+        assert!(matches!(side, DiskSide::NoLook(_)), "{side:?}");
+    }
+
+    /// A reclassification by metadata opens and reads nothing. A regular
+    /// file put at the path is a regular file whatever its name, size or
+    /// bytes: 8 KiB of binary bytes at a name typed as nothing, and a sparse
+    /// 51 MiB file. A directory is refused with the words the editable-text
+    /// read with its stat refuses it with: `SpecialFile` of kind
+    /// `directory` at a name typed as text, `NotEditableText` at one typed
+    /// as nothing.
+    #[test]
+    fn a_reclassification_by_metadata_opens_and_reads_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("app.service"), vec![0u8; 8 * 1024]).unwrap();
+        write_sparse(&root.path().join("big.md"), b"hello", 51 * 1024 * 1024);
+        for rel in ["app.service", "big.md"] {
+            let (answer, counts) =
+                counted(&workspace, rel, || DiskSide::reclassify(&workspace, rel));
+
+            assert_eq!(counts, Counts::default(), "{rel}: {answer:?}");
+            assert!(matches!(answer, Reclassified::File), "{rel}: {answer:?}");
+        }
+
+        std::fs::create_dir(root.path().join("dir.md")).unwrap();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        for rel in ["dir.md", "notes"] {
+            let (answer, counts) =
+                counted(&workspace, rel, || DiskSide::reclassify(&workspace, rel));
+
+            assert_eq!(counts, Counts::default(), "{rel}: {answer:?}");
+            let error = refused(answer);
+            assert_eq!(error.to_string(), text_read_words(&workspace, rel), "{rel}");
+            match rel {
+                "dir.md" => assert!(
+                    matches!(
+                        &error,
+                        ChanError::SpecialFile { kind, path }
+                            if kind == "directory" && path == Path::new("dir.md")
+                    ),
+                    "{error:?}"
+                ),
+                _ => assert!(
+                    matches!(&error, ChanError::NotEditableText(rel) if rel == "notes"),
+                    "{error:?}"
+                ),
+            }
+        }
+    }
+
+    /// The read counts count what reads a file: the editable-text read with
+    /// its stat over a text at a name typed as text counts one whole read
+    /// and no sniff, and the text sniff over a file at a name typed as
+    /// nothing counts one sniff.
+    #[test]
+    fn the_read_counts_count_a_whole_read_and_a_sniff() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "text").unwrap();
+        std::fs::write(root.path().join("app.service"), "[Unit]\n").unwrap();
+
+        let (read, counts) = counted(&workspace, "a.md", || workspace.read_text_with_stat("a.md"));
+        assert_eq!(read.unwrap().0, "text");
+        assert_eq!(
+            counts,
+            Counts {
+                whole: 1,
+                ..Counts::default()
+            }
+        );
+
+        let (sniffed, counts) = counted(&workspace, "app.service", || {
+            workspace.sniff_is_text("app.service")
+        });
+        assert!(sniffed);
+        assert_eq!(
+            counts,
+            Counts {
+                sniffs: 1,
+                ..Counts::default()
+            }
         );
     }
 }

@@ -1752,6 +1752,8 @@ impl RootedFs {
         let Ok(f) = dir.open(&rel_path) else {
             return false;
         };
+        #[cfg(any(test, feature = "test-hooks"))]
+        read_counts::add(&self.root_path.join(rel), read_counts::Count::SniffRead, 1);
         let mut buf = Vec::with_capacity(fs_ops::TEXT_SNIFF_BYTES);
         if f.take(fs_ops::TEXT_SNIFF_BYTES as u64)
             .read_to_end(&mut buf)
@@ -1797,6 +1799,8 @@ impl RootedFs {
         ensure_regular_file_in(&dir, &rel_path)?;
         let mut f = dir.open(&rel_path).map_err(ChanError::from)?;
         let meta = f.metadata()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        read_counts::add(&self.root_path.join(rel), read_counts::Count::WholeRead, 1);
         let mut content = String::new();
         f.read_to_string(&mut content)?;
         let stat = FileStat {
@@ -2314,6 +2318,201 @@ impl RootedFs {
         match self.ensure_root_available() {
             Ok(()) => Look::Absent(error),
             Err(lost) => root_unanswered(lost),
+        }
+    }
+
+    /// Look at the file `rel` names as one side of a choice ([`DiskSide`]),
+    /// through one handle, as [`look`](Self::look) looks: the root checked
+    /// first, the name classified by a look in its opened folder that
+    /// follows no link, and a regular file opened without following a link
+    /// and without blocking. An entry that is not a regular file is refused
+    /// from that metadata, nothing opened. The handle's identity (node,
+    /// length, modification and change time) is read before the first byte
+    /// and again after the last; within the look's bound the file is read
+    /// whole through the handle, and past it nothing is read and the handle
+    /// is kept. Every refusal carries the error the editable-text read with
+    /// its stat ([`read_text_with_stat`](Self::read_text_with_stat)) gives
+    /// the same entry, and whether a file at a name typed as nothing is
+    /// text is decided from its first bytes as read, with no second open.
+    pub(crate) fn classify_side(&self, rel: &str) -> DiskSide {
+        use std::io::Read;
+
+        if let Err(error) = self.ensure_root_available() {
+            return side_root_unanswered(error);
+        }
+        let (dir, rel_path) = match self.resolve_io(rel) {
+            Ok(resolved) => resolved,
+            Err(error) => return refused_side(rel, error, None),
+        };
+        let Some(leaf) = rel_path.file_name() else {
+            return refused_side(rel, ChanError::PathEmpty, None);
+        };
+        let folder = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => dir.open_dir(parent),
+            None => dir.try_clone(),
+        };
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.side_absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) => return refused_side(rel, map_cap_err(error, &rel_path), None),
+        };
+        #[cfg(unix)]
+        let way = way_to(&dir, &rel_path, &folder);
+        let named = match folder.symlink_metadata(leaf) {
+            Ok(named) => named,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.side_absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) if is_transport_error(&error) => {
+                return DiskSide::NoLook(map_cap_err(error, &rel_path));
+            }
+            Err(error) => return refused_side(rel, map_cap_err(error, &rel_path), None),
+        };
+        if let Err(error) = regular_file(&named, &rel_path) {
+            return refused_side(rel, error, Some(file_stat_from_cap(&named)));
+        }
+        let mut file = match open_to_look(&folder, leaf) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.side_absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) => {
+                return DiskSide::Inaccessible {
+                    error: refused_as_text(rel, ChanError::from(error)),
+                    stat: file_stat_from_cap(&named),
+                }
+            }
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        read_counts::add(&self.root_path.join(rel), read_counts::Count::SideOpen, 1);
+        let first = match self.look_stat(&file, rel, LookStat::First) {
+            Ok(first) => first,
+            Err(error) => return side_stat_failed(error, &rel_path, file_stat_from_cap(&named)),
+        };
+        // Taken before the first byte is read, as the look takes it.
+        let changed = match self.look_change_time(&file, &first, rel, LookStat::First) {
+            Ok(changed) => changed,
+            Err(error) => return side_stat_failed(error, &rel_path, file_stat_from_cap(&first)),
+        };
+        let stat = file_stat_from_cap(&first);
+        if let Err(error) = regular_file(&first, &rel_path) {
+            return refused_side(rel, error, Some(stat));
+        }
+        let id = match crate::file_identity::file_of_open(&file, &first) {
+            Ok(Some(id)) => id,
+            // The handle's file information no longer agrees with its stat.
+            Ok(None) => return changed_while_looked_at(rel),
+            Err(error) => return side_stat_failed(error, &rel_path, stat),
+        };
+        let bound = crate::workspace::RECOVERY_RECORD_LIMIT;
+        if stat.size > bound {
+            return DiskSide::Past(PastSide {
+                rel: rel.to_string(),
+                stat,
+                id,
+                file,
+                folder,
+                leaf: leaf.to_os_string(),
+            });
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(stat.size).unwrap_or(0));
+        let read = file.by_ref().take(bound + 1).read_to_end(&mut bytes);
+        #[cfg(any(test, feature = "test-hooks"))]
+        read_counts::add(
+            &self.root_path.join(rel),
+            read_counts::Count::SideBytes,
+            bytes.len() as u64,
+        );
+        if let Err(error) = read {
+            return DiskSide::Inaccessible {
+                error: refused_as_text(rel, ChanError::from(error)),
+                stat,
+            };
+        }
+        let second = match self.look_stat(&file, rel, LookStat::Second) {
+            Ok(second) => second,
+            Err(error) => return side_stat_failed(error, &rel_path, stat),
+        };
+        let changed_since = match self.look_change_time(&file, &second, rel, LookStat::Second) {
+            Ok(now) => now != changed,
+            Err(error) => return side_stat_failed(error, &rel_path, stat),
+        };
+        let after = match crate::file_identity::file_of_open(&file, &second) {
+            Ok(after) => after,
+            Err(error) => return side_stat_failed(error, &rel_path, stat),
+        };
+        if changed_since || after != Some(id) {
+            return changed_while_looked_at(rel);
+        }
+        if bytes.len() as u64 != stat.size {
+            return DiskSide::Inaccessible {
+                error: ChanError::Io(format!(
+                    "{rel} gave {} bytes where its stat announced {}",
+                    bytes.len(),
+                    stat.size
+                )),
+                stat,
+            };
+        }
+        let words = text_read_words(rel, &bytes);
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&bytes).into()
+        };
+        DiskSide::Within(ReadSide {
+            looked: Box::new(LookedFile {
+                rel: rel.to_string(),
+                bytes,
+                sha256,
+                stat,
+                file,
+                folder,
+                leaf: leaf.to_os_string(),
+                #[cfg(unix)]
+                id,
+                #[cfg(unix)]
+                root: dir,
+                #[cfg(unix)]
+                root_path: self.root_path.clone(),
+                #[cfg(unix)]
+                way,
+                top: self.climb_top(),
+            }),
+            id,
+            words,
+        })
+    }
+
+    /// A side's answer for a name found absent: absent while the root still
+    /// answers, and the root's own answer otherwise.
+    fn side_absent(&self, error: ChanError) -> DiskSide {
+        match self.ensure_root_available() {
+            Ok(()) => DiskSide::Absent(error),
+            Err(lost) => side_root_unanswered(lost),
+        }
+    }
+
+    /// Classify the path `rel` again by its metadata alone
+    /// ([`DiskSide::reclassify`]): one look at the name through the
+    /// sandbox, as [`classify_workspace_path`](Self::classify_workspace_path)
+    /// looks, that follows no link and keeps the raw metadata, Windows
+    /// reparse attributes included. Nothing is opened and nothing is read.
+    pub(crate) fn reclassify_side(&self, rel: &str) -> Reclassified {
+        let rel_path = match self.rel(rel) {
+            Ok(rel_path) => rel_path,
+            Err(error) => return Reclassified::Refused(refused_as_text(rel, error)),
+        };
+        let named = match self.dir().symlink_metadata(&rel_path) {
+            Ok(named) => named,
+            Err(error) => {
+                return Reclassified::Refused(refused_as_text(rel, map_cap_err(error, &rel_path)))
+            }
+        };
+        match regular_file(&named, &rel_path) {
+            Ok(()) => Reclassified::File,
+            Err(error) => Reclassified::Refused(refused_as_text(rel, error)),
         }
     }
 
@@ -5705,6 +5904,250 @@ pub enum Look {
     Present(LookedFile),
 }
 
+/// The words a side past the look's bound is named by
+/// ([`DiskSide::words`]): none of its bytes is read, so no read's failure
+/// names it.
+const PAST_THE_BOUND: &str = "larger than the look's bound";
+
+/// What one look at a file found, for a caller that names the file by its
+/// bytes or, where they are not text, by its stat and the words the
+/// editable-text read with its stat
+/// ([`crate::Workspace::read_text_with_stat`]) fails it with
+/// ([`crate::Workspace::classify_side`]).
+#[derive(Debug)]
+pub enum DiskSide {
+    /// Nothing has the name, the root still answering: its open, or its
+    /// look by name, answered not-found, with that error.
+    Absent(ChanError),
+    /// No look was had: the file's identity changed between the look's two
+    /// stats, or a stat failed because the mount or the root does not
+    /// answer. The caller changes nothing and looks again later.
+    NoLook(ChanError),
+    /// Refused before any byte was read: a path that does not validate, a
+    /// folder on the way that cannot be opened, a look by name that fails,
+    /// or an entry that is not a regular file (a directory, a symlink, a
+    /// FIFO, a socket, a device, a Windows reparse point), told from its
+    /// metadata with nothing opened. `error` is the one the editable-text
+    /// read gives the same entry; a root that is gone or replaced is
+    /// refused with the root's own error. `stat` is the look's, if it had
+    /// one.
+    Refused {
+        error: ChanError,
+        stat: Option<FileStat>,
+    },
+    /// A regular file whose open or read failed (its permissions refuse it,
+    /// among others), with the error the editable-text read gives the same
+    /// failure; or whose stat failed, or whose read gave other than its stat
+    /// announced, with the look's own error. `stat` is the look's.
+    Inaccessible { error: ChanError, stat: FileStat },
+    /// A regular file within the look's bound, read whole.
+    Within(ReadSide),
+    /// A regular file past the look's bound, opened and not read.
+    Past(PastSide),
+}
+
+impl DiskSide {
+    /// The stat the look had: its handle's for a regular file, the name's
+    /// for an entry refused from its metadata, none where it had neither.
+    pub fn stat(&self) -> Option<&FileStat> {
+        match self {
+            Self::Absent(_) | Self::NoLook(_) => None,
+            Self::Refused { stat, .. } => stat.as_ref(),
+            Self::Inaccessible { stat, .. } => Some(stat),
+            Self::Within(read) => Some(read.looked.stat()),
+            Self::Past(past) => Some(&past.stat),
+        }
+    }
+
+    /// The length and SHA-256 of the raw bytes, for a side read whole.
+    pub fn raw(&self) -> Option<(u64, [u8; 32])> {
+        match self {
+            Self::Within(read) => Some((read.looked.bytes.len() as u64, read.looked.sha256)),
+            _ => None,
+        }
+    }
+
+    /// The words the side is named by where it is not text: the error of a
+    /// refused or an inaccessible side, those of a side within the bound
+    /// whose bytes are not text ([`ReadSide::words`]), and for a side past
+    /// the bound the fixed words `larger than the look's bound`. None for
+    /// an absent side, no look, and a text.
+    pub fn words(&self) -> Option<&dyn std::fmt::Display> {
+        match self {
+            Self::Absent(_) | Self::NoLook(_) => None,
+            Self::Refused { error, .. } | Self::Inaccessible { error, .. } => Some(error),
+            Self::Within(read) => read
+                .words
+                .as_ref()
+                .map(|error| error as &dyn std::fmt::Display),
+            Self::Past(_) => Some(&PAST_THE_BOUND),
+        }
+    }
+}
+
+/// A side within the look's bound ([`DiskSide::Within`]): the regular file
+/// read whole through one handle between two stats of it that agree in its
+/// identity (node, length, modification and change time), that handle,
+/// the folder's and the identity kept.
+pub struct ReadSide {
+    looked: Box<LookedFile>,
+    id: crate::file_identity::FileId,
+    words: Option<ChanError>,
+}
+
+impl std::fmt::Debug for ReadSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadSide")
+            .field("looked", &self.looked)
+            .field("words", &self.words)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadSide {
+    /// The look: the raw bytes, their SHA-256 and the stat.
+    pub fn looked(&self) -> &LookedFile {
+        &self.looked
+    }
+
+    /// The look, with its handles, for a caller that keeps it.
+    pub fn into_looked(self) -> Box<LookedFile> {
+        self.looked
+    }
+
+    /// The error the editable-text read with its stat fails these bytes
+    /// with, none for a text: at a name the extension classifier types as
+    /// nothing, `NotEditableText` where the first
+    /// [`fs_ops::TEXT_SNIFF_BYTES`] do not sniff as text, as its gate's
+    /// sniff reads them; otherwise the failure a text read meets in bytes
+    /// that are not UTF-8.
+    pub fn words(&self) -> Option<&ChanError> {
+        self.words.as_ref()
+    }
+
+    /// Prove that what was read is on stable storage under its path
+    /// ([`LookedFile::sync_as_read`]).
+    pub fn sync_as_read(&self) -> Result<()> {
+        self.looked.sync_as_read()
+    }
+
+    /// A judgment of the file the look read ([`FileJudgment`]), holding a
+    /// clone of the look's own handle and the identity the look read, so
+    /// it judges the file the look saw whatever holds the name now, never
+    /// one an open of the name meets later.
+    pub fn judgment(&self) -> Result<FileJudgment> {
+        judgment_of(&self.looked.file, self.id, &self.looked.rel)
+    }
+
+    /// Whether the name, in the folder the look opened, still holds the
+    /// file read, unwritten: one look at the name that reads no byte, whose
+    /// identity must be the look's in node, length, modification time and
+    /// change time. Nothing or anything else at the name is false; a look
+    /// that fails otherwise is the error.
+    pub fn still_named(&self) -> Result<bool> {
+        still_named_at(
+            &self.looked.folder,
+            &self.looked.leaf,
+            self.id,
+            &self.looked.rel,
+        )
+    }
+}
+
+/// A side past the look's bound ([`DiskSide::Past`]): a regular file
+/// opened and stated with none of its bytes read, kept open with its folder
+/// and the identity its handle's stat gave, for the one stream that reads
+/// it later.
+pub struct PastSide {
+    rel: String,
+    stat: FileStat,
+    id: crate::file_identity::FileId,
+    file: cap_std::fs::File,
+    folder: cap_std::fs::Dir,
+    leaf: std::ffi::OsString,
+}
+
+impl std::fmt::Debug for PastSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PastSide")
+            .field("rel", &self.rel)
+            .field("stat", &self.stat)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PastSide {
+    /// The stat of the handle, the one the look took.
+    pub fn stat(&self) -> &FileStat {
+        &self.stat
+    }
+
+    /// A judgment of the file the look opened, as
+    /// [`ReadSide::judgment`] takes one.
+    pub fn judgment(&self) -> Result<FileJudgment> {
+        judgment_of(self.file(), self.id(), &self.rel)
+    }
+
+    /// Whether the name still holds the file opened, unwritten, as
+    /// [`ReadSide::still_named`] answers it.
+    pub fn still_named(&self) -> Result<bool> {
+        still_named_at(&self.folder, &self.leaf, self.id(), &self.rel)
+    }
+
+    /// The handle the look opened, standing at the file's start: the file
+    /// the look saw whatever holds its name now, read by no one yet.
+    pub(crate) fn file(&self) -> &cap_std::fs::File {
+        &self.file
+    }
+
+    /// The identity read from the handle when the look opened it.
+    pub(crate) fn id(&self) -> crate::file_identity::FileId {
+        self.id
+    }
+}
+
+/// A judgment of the file `file` holds, `id` being the identity a look at
+/// `rel` read from that handle: a clone of the handle is kept and no name
+/// is opened.
+fn judgment_of(
+    file: &cap_std::fs::File,
+    id: crate::file_identity::FileId,
+    rel: &str,
+) -> Result<FileJudgment> {
+    let held = file.try_clone().map_err(|error| {
+        ChanError::io_with_context(error, format!("keep the handle that looked at {rel}"))
+    })?;
+    Ok(FileJudgment::of_handle(held.into_std(), id))
+}
+
+/// Whether `leaf` in `folder` holds the file `id` names, unwritten, by one
+/// look at the name that reads no byte ([`crate::file_identity::file_at`]):
+/// all four of node, length, modification time and change time must be
+/// `id`'s. Nothing or anything else at the name is false.
+fn still_named_at(
+    folder: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+    id: crate::file_identity::FileId,
+    rel: &str,
+) -> Result<bool> {
+    match crate::file_identity::file_at(folder, leaf) {
+        Ok(now) => Ok(now == Some(id)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ChanError::io_with_context(error, format!("look at {rel}"))),
+    }
+}
+
+/// What a path holds by its metadata alone ([`DiskSide::reclassify`]).
+#[derive(Debug)]
+pub enum Reclassified {
+    /// A regular file, whatever its name, size or bytes.
+    File,
+    /// Anything else, or a look at the name that failed: the error the
+    /// editable-text read with its stat gives the path, which it reaches
+    /// without reading a byte.
+    Refused(ChanError),
+}
+
 /// What a look at a judged file found
 /// ([`crate::Workspace::judged_look`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6008,6 +6451,79 @@ fn root_unanswered(error: ChanError) -> Look {
         ChanError::RootUnavailable { .. } => Look::NoLook(error),
         error => Look::CannotBeRead { error, stat: None },
     }
+}
+
+/// A side's answer for a root that did not answer its check, as a look's
+/// ([`root_unanswered`]): no look where the mount is unreachable, refused
+/// with the root's error where the root is gone or replaced.
+fn side_root_unanswered(error: ChanError) -> DiskSide {
+    match error {
+        ChanError::RootUnavailable { .. } => DiskSide::NoLook(error),
+        error => DiskSide::Refused { error, stat: None },
+    }
+}
+
+/// A side's answer for a stat of its handle, or its identity, that failed
+/// with `error`: no look where the mount does not answer
+/// ([`is_transport_error`]), inaccessible otherwise.
+fn side_stat_failed(error: std::io::Error, rel_path: &std::path::Path, stat: FileStat) -> DiskSide {
+    if is_transport_error(&error) {
+        return DiskSide::NoLook(map_cap_err(error, rel_path));
+    }
+    DiskSide::Inaccessible {
+        error: map_cap_err(error, rel_path),
+        stat,
+    }
+}
+
+/// A side's answer for a file whose identity moved while it was looked at:
+/// no look, so no answer holds bytes of two files.
+fn changed_while_looked_at(rel: &str) -> DiskSide {
+    DiskSide::NoLook(ChanError::Io(format!(
+        "{rel} changed while it was looked at; look again once it is quiet"
+    )))
+}
+
+/// A side refused before any byte of it was read, with the error the
+/// editable-text read gives it ([`refused_as_text`]).
+fn refused_side(rel: &str, error: ChanError, stat: Option<FileStat>) -> DiskSide {
+    DiskSide::Refused {
+        error: refused_as_text(rel, error),
+        stat,
+    }
+}
+
+/// The error the editable-text read with its stat
+/// ([`RootedFs::read_text_with_stat`]) gives `rel` where, past its gate, it
+/// fails with `error` before reading a byte: a name the extension
+/// classifier types as text passes the gate and meets `error`; any other
+/// fails the gate first, as `NotEditableText`, since its sniff
+/// ([`RootedFs::sniff_is_text`]) reads nothing of that entry either.
+fn refused_as_text(rel: &str, error: ChanError) -> ChanError {
+    if fs_ops::is_editable_text(rel) {
+        error
+    } else {
+        ChanError::NotEditableText(rel.to_string())
+    }
+}
+
+/// The error the editable-text read with its stat gives a file it reads
+/// whole as `bytes`, none where it reads them as text: at a name the
+/// extension classifier types as nothing, `NotEditableText` where the first
+/// [`fs_ops::TEXT_SNIFF_BYTES`] do not sniff as text, as its gate's sniff
+/// reads them; then the failure its text read meets in bytes that are not
+/// UTF-8, taken from the same read over the bytes in memory.
+fn text_read_words(rel: &str, bytes: &[u8]) -> Option<ChanError> {
+    let sniffed = &bytes[..bytes.len().min(fs_ops::TEXT_SNIFF_BYTES)];
+    if !fs_ops::is_editable_text(rel) && !fs_ops::looks_like_text(sniffed) {
+        return Some(ChanError::NotEditableText(rel.to_string()));
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return None;
+    }
+    std::io::Read::read_to_string(&mut &bytes[..], &mut String::new())
+        .err()
+        .map(ChanError::from)
 }
 
 /// A look's answer for a stat that failed with `error`: no look where the
@@ -6716,6 +7232,82 @@ pub mod look_hooks {
             Some(hook) => hook(),
             None => Ok(()),
         }
+    }
+}
+
+/// A test's counts of what reads a file: the whole reads of the
+/// editable-text read with its stat
+/// ([`crate::Workspace::read_text_with_stat`]), the reads of the text
+/// sniff ([`crate::Workspace::sniff_is_text`]), and the opens of a side's
+/// look ([`crate::Workspace::classify_side`]) and the bytes it read. A test
+/// reads a count before and after the one call it proves and compares the
+/// two.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`; other builds count nothing. A count is keyed by the
+/// file's path under the root the read goes through
+/// ([`crate::Workspace::root`]) and only grows.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod read_counts {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    /// What a count counts.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum Count {
+        /// A whole read by the editable-text read with its stat, counted
+        /// once its handle is open and before its first byte.
+        WholeRead,
+        /// A read of the text sniff, counted once its handle is open and
+        /// before its first byte.
+        SniffRead,
+        /// An open of the file by a side's look.
+        SideOpen,
+        /// The bytes a side's look read.
+        SideBytes,
+    }
+
+    static COUNTS: LazyLock<Mutex<HashMap<(PathBuf, Count), u64>>> =
+        LazyLock::new(Default::default);
+
+    /// Add `by` to the count of `count` for `path`.
+    pub(crate) fn add(path: &Path, count: Count, by: u64) {
+        let mut counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = counts.entry((path.to_path_buf(), count)).or_default();
+        *at = at.saturating_add(by);
+    }
+
+    fn get(path: &Path, count: Count) -> u64 {
+        COUNTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(path.to_path_buf(), count))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// How many whole reads of `path` the editable-text read with its stat
+    /// began.
+    pub fn whole_reads(path: &Path) -> u64 {
+        get(path, Count::WholeRead)
+    }
+
+    /// How many reads of `path` the text sniff began.
+    pub fn sniff_reads(path: &Path) -> u64 {
+        get(path, Count::SniffRead)
+    }
+
+    /// How many times a side's look opened `path`. A side's reclassification
+    /// ([`crate::DiskSide::reclassify`]) opens nothing.
+    pub fn side_opens(path: &Path) -> u64 {
+        get(path, Count::SideOpen)
+    }
+
+    /// How many bytes of `path` a side's look read.
+    pub fn side_bytes(path: &Path) -> u64 {
+        get(path, Count::SideBytes)
     }
 }
 
