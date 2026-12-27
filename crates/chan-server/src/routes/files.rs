@@ -52106,6 +52106,424 @@ mod text_safety_tests {
         );
     }
 
+    /// A note a move renames keeps the identity planning took of it across
+    /// its rename, so another file at its name is never written. Each arm
+    /// runs in a fresh workspace holding x.md and the folder e, on the
+    /// platform's own path and, on Unix, again with the Windows folder path
+    /// selected: the path on which planning records a note that a folder
+    /// item of the move holds, in place of pinning it, and reopens it as its
+    /// pin after the record.
+    ///
+    /// The move of the folder d to e/d, d/a.md linking to x.md, held under
+    /// its exclusive lease, holds one live identity pin, none on the Windows
+    /// folder path; let go, it answers 200 with e/d/a.md rewritten. The same
+    /// move, once its renames are done and before its record, finds at
+    /// e/d/a.md: a file of the same bytes renamed over it, its modification
+    /// time put back, with a simulated reuse answering the moved note's
+    /// change time, which a look reads with the moved note's length,
+    /// modification time and change time on the Windows folder path and
+    /// with another node on both paths; a note of the same bytes made there
+    /// once the clock has passed the moved note's times and the moved note
+    /// is unlinked, its modification time put back, with the reuse answering
+    /// the moved note's node, which a look reads with the moved note's node,
+    /// length and modification time on the Windows folder path and with
+    /// another change time on both paths; and such a note of other bytes of
+    /// the same length, among them a link the move would rewrite, with the
+    /// reuse answering the moved note's node and change time, which a look
+    /// reads with all four fields of the moved note's identity on the
+    /// Windows folder path. Each answers 200 with nothing rewritten and
+    /// e/d/a.md in `conflicts`, holding what was made there. The transfer of
+    /// t.md and d into e, d/a.md indexed and also linking to t.md, with
+    /// another writer's e/d/a.md made at its gap so the rename of d is
+    /// refused, and that last collision made at d/a.md once t.md is renamed,
+    /// answers the refusal with e/t.md moved, and d/a.md and the other
+    /// writer's e/d/a.md keep their bytes: d/a.md is judged only at its old
+    /// name. The move of t.md, linking to x.md, into the folder u, held
+    /// under its exclusive lease, holds one live pin on both paths; let go,
+    /// it answers 200 with u/t.md rewritten. Every arm ends with nothing
+    /// held by the gate and its simulated reuse disarmed.
+    #[tokio::test]
+    async fn a_moved_source_keeps_its_identity_across_its_rename() {
+        use chan_workspace::workspace::rewrite_pin_hooks::{
+            self as pins, IdentityLook, Reuse, ReuseGuard, SelectorGuard,
+        };
+        use chan_workspace::Workspace;
+        use std::path::{Path, PathBuf};
+
+        const NOTE: &str = "[x](../x.md)\n";
+        // NOTE's length, with a link the move of d/a.md rewrites.
+        const OTHER: &str = "[y](../x.md)\n";
+        const BOTH: &str = "[x](../x.md)\n[t](../t.md)\n";
+        // BOTH's length, with a link the move of t.md rewrites.
+        const BOTH_OTHER: &str = "[y](../x.md)\n[t](../t.md)\n";
+        // Which of a look's node, length, modification time and change time
+        // an arm reads: all four on the Windows folder path, and on the other
+        // the node or the change time alone.
+        const ALL: [bool; 4] = [true; 4];
+        const NODE: [bool; 4] = [true, false, false, false];
+        const CHANGED: [bool; 4] = [false, false, false, true];
+
+        // The moved note's identity, the identity of the file a step put at
+        // its name, the identity a look read there once the reuse was armed,
+        // and the armed reuse.
+        type Taken = (IdentityLook, IdentityLook, IdentityLook, ReuseGuard);
+        type Slot = Arc<std::sync::Mutex<Option<Taken>>>;
+        // Which fields a step's last look shared with the moved note, each
+        // where the arm reads it, and whether a look at the name read the
+        // file there once the reuse was disarmed; None where no step ran.
+        type Seen = Option<([Option<bool>; 4], bool)>;
+        type Answer = (StatusCode, Value);
+        type Held = (usize, bool, bool);
+        type App = (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            Arc<AppState>,
+            Arc<Workspace>,
+            Option<SelectorGuard>,
+        );
+        // (the live pins at the hold, the answer, the moved note, the gate)
+        type Pinned = (Option<usize>, Answer, Option<String>, Held);
+        // (the step's look, the answer, e/d/a.md, the gate)
+        type Replaced = (Seen, Answer, Option<String>, Held);
+        // (the step's look, the answer, [e/t.md, d/a.md, e/d/a.md], the gate)
+        type Refused = (Seen, Answer, [Option<String>; 3], Held);
+        type Run = (Pinned, Replaced, Replaced, Replaced, Refused, Pinned);
+
+        // How a step replaces the note at its name: a file of these bytes
+        // made beside it and renamed over it, or, once the clock has passed
+        // the note's times and the note is unlinked, a note of these bytes
+        // made at its name.
+        enum Replace {
+            RenamedOver(&'static str),
+            Remade(&'static str),
+        }
+
+        // A fresh `noting_app` holding x.md, the folder e and each of
+        // `notes`, with the Windows folder path selected for its workspace
+        // where `select`, while the selection lives.
+        fn app(select: bool, notes: &[(&str, &str)]) -> App {
+            let (cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("x.md", "x\n").unwrap();
+            workspace.create_dir("e").unwrap();
+            for (path, text) in notes {
+                workspace.write_text(path, text).unwrap();
+            }
+            let selected = select.then(|| pins::windows_folder_path(&workspace));
+            (cfg, root, state, workspace, selected)
+        }
+
+        fn text_at(root: &Path, rel: &str) -> Option<String> {
+            std::fs::read_to_string(root.join(rel)).ok()
+        }
+
+        // Put `modified` back as the modification time of the file at `path`.
+        fn put_back(path: &Path, modified: std::time::SystemTime) {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(modified))
+                .unwrap();
+        }
+
+        // Which of the node, the length, the modification time and the
+        // change time `look` shares with `with`.
+        fn shared(look: &IdentityLook, with: &IdentityLook) -> [bool; 4] {
+            [
+                look.same_node(with),
+                look.size() == with.size(),
+                look.modified() == with.modified(),
+                look.changed() == with.changed(),
+            ]
+        }
+
+        // `fields`, each where `read` reads it.
+        fn masked(fields: [bool; 4], read: [bool; 4]) -> [Option<bool>; 4] {
+            std::array::from_fn(|at| read[at].then_some(fields[at]))
+        }
+
+        // A step at the note `rel` of `workspace`, under `root`, that takes
+        // the note's identity, replaces it as `replace` says with its
+        // modification time put back, takes the replacement's identity, arms
+        // `how` for it and takes a look at the name, leaving all that in
+        // `slot`.
+        fn replace_step(
+            workspace: Arc<Workspace>,
+            root: PathBuf,
+            rel: &'static str,
+            replace: Replace,
+            how: Reuse,
+            slot: Slot,
+        ) -> Box<dyn FnOnce() + Send> {
+            Box::new(move || {
+                let look = || pins::identity(&workspace, rel).unwrap();
+                let at = root.join(rel);
+                let moved = look();
+                let modified = std::fs::metadata(&at)
+                    .and_then(|meta| meta.modified())
+                    .unwrap();
+                match replace {
+                    Replace::RenamedOver(bytes) => {
+                        let staged = root.join("a.other");
+                        std::fs::write(&staged, bytes).unwrap();
+                        put_back(&staged, modified);
+                        std::fs::rename(&staged, &at).unwrap();
+                    }
+                    Replace::Remade(bytes) => {
+                        pins::wait_until_writes_are_stamped_after(&at);
+                        std::fs::remove_file(&at).unwrap();
+                        std::fs::write(&at, bytes).unwrap();
+                        put_back(&at, modified);
+                    }
+                }
+                let other = look();
+                let reuse = pins::reuse(&moved, &other, how);
+                let seen = look();
+                *slot.lock().unwrap() = Some((moved, other, seen, reuse));
+            })
+        }
+
+        // What the step left in `slot` once its move answered, read as
+        // `read` says, its reuse disarmed, and whether a look at `rel` then
+        // reads all four fields of the replacement's own identity.
+        fn step_readings(workspace: &Workspace, rel: &str, slot: &Slot, read: [bool; 4]) -> Seen {
+            let (moved, other, seen, reuse) = slot.lock().unwrap().take()?;
+            drop(reuse);
+            let disarmed =
+                pins::identity(workspace, rel).is_ok_and(|now| shared(&now, &other) == ALL);
+            Some((masked(shared(&seen, &moved), read), disarmed))
+        }
+
+        // The move `request` of `from` in a fresh app holding `notes`, held
+        // under its exclusive lease while the test counts the live identity
+        // pins of its workspace: (that count, the answer, `note`, the gate).
+        async fn pins_at_exclusive(
+            select: bool,
+            notes: &[(&str, &str)],
+            from: &str,
+            request: &str,
+            note: &str,
+        ) -> Pinned {
+            let (_cfg, root, state, workspace, _selected) = app(select, notes);
+            let live = std::cell::Cell::new(None);
+            let answer = answered_at_seams(
+                workspace.root(),
+                http(&state, "POST", "/api/move", request),
+                Vec::new(),
+                vec![seam_step(from, || {
+                    live.set(Some(pins::live_pins(&workspace)))
+                })],
+                Vec::new(),
+            )
+            .await;
+            (
+                live.get(),
+                answer,
+                text_at(root.path(), note),
+                held_by_gate(&state),
+            )
+        }
+
+        // The move of d to e/d in a fresh app holding d/a.md, e/d/a.md
+        // replaced as `replace` says at its step once d is renamed, the reuse
+        // armed as `how` says: (the step's look, read as `read` says, the
+        // answer, e/d/a.md, the gate).
+        async fn replaced(select: bool, replace: Replace, how: Reuse, read: [bool; 4]) -> Replaced {
+            let (_cfg, root, state, workspace, _selected) = app(select, &[("d/a.md", NOTE)]);
+            let slot = Slot::default();
+            super::move_downgraded_step::set(
+                workspace.root(),
+                "d",
+                replace_step(
+                    Arc::clone(&workspace),
+                    root.path().to_path_buf(),
+                    "e/d/a.md",
+                    replace,
+                    how,
+                    Arc::clone(&slot),
+                ),
+            );
+            let answer = http(&state, "POST", "/api/move", r#"{"from":"d","to":"e/d"}"#).await;
+            (
+                step_readings(&workspace, "e/d/a.md", &slot, read),
+                answer,
+                text_at(root.path(), "e/d/a.md"),
+                held_by_gate(&state),
+            )
+        }
+
+        // The transfer of t.md and d into e in a fresh app holding t.md and
+        // d/a.md, d/a.md indexed as a backlink of t.md, another writer's
+        // e/d/a.md made at the gap of t.md, and d/a.md remade with other
+        // bytes at the step of t.md, the reuse answering the moved note's
+        // node and change time: (the step's look, read as `read` says, the
+        // answer, [e/t.md, d/a.md, e/d/a.md], the gate).
+        async fn refused_transfer(select: bool, read: [bool; 4]) -> Refused {
+            let (_cfg, root, state, workspace, _selected) =
+                app(select, &[("t.md", "t\n"), ("d/a.md", BOTH)]);
+            workspace.index_file("d/a.md").unwrap();
+            let slot = Slot::default();
+            super::move_downgraded_step::set(
+                workspace.root(),
+                "t.md",
+                replace_step(
+                    Arc::clone(&workspace),
+                    root.path().to_path_buf(),
+                    "d/a.md",
+                    Replace::Remade(BOTH_OTHER),
+                    Reuse {
+                        node: true,
+                        changed: true,
+                    },
+                    Arc::clone(&slot),
+                ),
+            );
+            let at = root.path().to_path_buf();
+            let answer = answered_with_steps(
+                workspace.root(),
+                http(
+                    &state,
+                    "POST",
+                    "/api/fs/transfer",
+                    r#"{"op":"move","sources":["t.md","d"],"dest_dir":"e"}"#,
+                ),
+                vec![seam_step("t.md", move || {
+                    std::fs::create_dir_all(at.join("e/d")).unwrap();
+                    std::fs::write(at.join("e/d/a.md"), NOTE).unwrap();
+                })],
+                Vec::new(),
+            )
+            .await;
+            (
+                step_readings(&workspace, "d/a.md", &slot, read),
+                answer,
+                ["e/t.md", "d/a.md", "e/d/a.md"].map(|rel| text_at(root.path(), rel)),
+                held_by_gate(&state),
+            )
+        }
+
+        // Every arm, with the Windows folder path selected where `select`.
+        async fn run(select: bool) -> Run {
+            let folder_path = cfg!(windows) || select;
+            let read = |elsewhere: [bool; 4]| if folder_path { ALL } else { elsewhere };
+            let reuse = |node, changed| Reuse { node, changed };
+            (
+                pins_at_exclusive(
+                    select,
+                    &[("d/a.md", NOTE)],
+                    "d",
+                    r#"{"from":"d","to":"e/d"}"#,
+                    "e/d/a.md",
+                )
+                .await,
+                replaced(
+                    select,
+                    Replace::RenamedOver(NOTE),
+                    reuse(false, true),
+                    read(NODE),
+                )
+                .await,
+                replaced(
+                    select,
+                    Replace::Remade(NOTE),
+                    reuse(true, false),
+                    read(CHANGED),
+                )
+                .await,
+                replaced(
+                    select,
+                    Replace::Remade(OTHER),
+                    reuse(true, true),
+                    read(CHANGED),
+                )
+                .await,
+                refused_transfer(select, read(CHANGED)).await,
+                pins_at_exclusive(
+                    select,
+                    &[("t.md", "[x](x.md)\n")],
+                    "t.md",
+                    r#"{"from":"t.md","to":"u/t.md"}"#,
+                    "u/t.md",
+                )
+                .await,
+            )
+        }
+
+        // What every arm reads on the Windows folder path, or on the other.
+        fn expected(folder_path: bool) -> Run {
+            let read = |elsewhere: [bool; 4]| if folder_path { ALL } else { elsewhere };
+            let seen = |fields, elsewhere| Some((masked(fields, read(elsewhere)), true));
+            let moved = |renamed: [&str; 2], rewritten: &[&str], conflicts: &[&str]| {
+                (
+                    StatusCode::OK,
+                    json!({ "renamed": [renamed], "rewritten": rewritten, "conflicts": conflicts }),
+                )
+            };
+            let folder = ["d/a.md", "e/d/a.md"];
+            let kept = |look: Seen, text: &str| {
+                (
+                    look,
+                    moved(folder, &[], &["e/d/a.md"]),
+                    Some(text.to_owned()),
+                    (0, true, true),
+                )
+            };
+            (
+                (
+                    Some(if folder_path { 0 } else { 1 }),
+                    moved(folder, &["e/d/a.md"], &[]),
+                    Some("[x](../../x.md)\n".to_owned()),
+                    (0, true, true),
+                ),
+                kept(seen([false, true, true, true], NODE), NOTE),
+                kept(seen([true, true, true, false], CHANGED), NOTE),
+                kept(seen([true, true, true, folder_path], CHANGED), OTHER),
+                (
+                    seen([true, true, true, folder_path], CHANGED),
+                    (
+                        StatusCode::CONFLICT,
+                        json!({ "error": "path already exists: e/d" }),
+                    ),
+                    [Some("t\n"), Some(BOTH_OTHER), Some(NOTE)].map(|text| text.map(str::to_owned)),
+                    (0, true, true),
+                ),
+                (
+                    Some(1),
+                    moved(["t.md", "u/t.md"], &["u/t.md"], &[]),
+                    Some("[x](../x.md)\n".to_owned()),
+                    (0, true, true),
+                ),
+            )
+        }
+
+        let own = run(false).await;
+        // On Unix, the Windows folder path through its selector.
+        let selected = if cfg!(unix) {
+            Some(run(true).await)
+        } else {
+            None
+        };
+        let arms =
+            "((the live pins at the exclusive hold, (the status, the answer), e/d/a.md, the gate) \
+             of the folder move; for e/d/a.md renamed over, remade with the same bytes and remade \
+             with other bytes: ((the step's look sharing (the node, the length, the modification \
+             time, the change time) with the moved note, each where read; a look reading the file \
+             there once the reuse was disarmed), (the status, the answer), e/d/a.md, the gate); \
+             (the step's look, (the status, the answer), [e/t.md, d/a.md, e/d/a.md], the gate) of \
+             the refused transfer; (the live pins at the exclusive hold, (the status, the answer), \
+             u/t.md, the gate) of the file move)";
+        assert_eq!(
+            own,
+            expected(cfg!(windows)),
+            "on the platform's own path: {arms}"
+        );
+        assert_eq!(
+            selected,
+            cfg!(unix).then(|| expected(true)),
+            "on the Windows folder path through its selector: {arms}"
+        );
+    }
+
     /// A note that another move renames before the rewrite reaches it is a
     /// conflict, and the other move's rewrite takes it. With the first move's
     /// rewrite held at that note, nothing is held, and the move of the note
