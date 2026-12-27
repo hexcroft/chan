@@ -4165,7 +4165,8 @@ class RecordFollow {
 
   /// A first snapshot on the record's socket. One that echoes the board's id
   /// and names the path dialed is the server's word for the board, and the
-  /// life counts as admitted. One that echoes nothing and names the path
+  /// life counts as admitted from that snapshot on, one held for the no-file
+  /// rule's wait included. One that echoes nothing and names the path
   /// dialed is an older server's, which binds no id: a life no server
   /// admitted, whose board holds no work, runs as a legacy board from here
   /// on, as at a session's first snapshot (`takesBoardEcho`), and admits
@@ -4181,6 +4182,11 @@ class RecordFollow {
       stopRecord(record);
       return;
     }
+    // The echo is the server's binding of the id, as a session's first
+    // snapshot's is (`takesBoardEcho`), whether the scene holds a file or
+    // not: a session the life takes during the no-file wait resumes the id,
+    // and only the proof of the file and the path it publishes wait.
+    if (f.client === record.client && f.path === this.dialedPath) record.admitted = true;
     if (holdsNoFile(f) && this.noFileSnapshot !== f) {
       this.endNoFileWait();
       this.noFileSnapshot = f;
@@ -4199,9 +4205,6 @@ class RecordFollow {
       this.settle(judgeBoardAnswer(record.follow, this.attempt(), f)?.kind === "commit");
       return;
     }
-    // The echo is the server's binding of the id, as a session's first
-    // snapshot's is (`takesBoardEcho`).
-    record.admitted = true;
     const verdict = judgeBoardAnswer(record.follow, this.attempt(), f);
     this.settle(verdict?.kind === "commit");
   }

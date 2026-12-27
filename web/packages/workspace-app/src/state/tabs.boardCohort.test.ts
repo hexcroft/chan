@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A drawing's board that a move this page asks for captures as its request goes out acts on the move's answer through that capture alone: the session that held the board, or none, and the board's client id. A board that opts in to move frames takes the legacy rekey, keeping its id, from an item that moved with no intent recorded, and the session its host takes at the destination resumes that id there; any other word that the item may have moved (a durable intent, an older server's answer with no items, an answer the page cannot stand on, no answer at all) has the board look its file up at the path it is at, with its id and resume=1, on its session or, with none, on its tab life's own socket, and never retargets it. A board stopped for its life while the move is out takes nothing from the answer. A board opened, reopened or reloaded after the send, and one at the destination, are untouched, and a legacy board takes today's rekey with no opt-in. A board in Source whose move gets no answer finds its file gone through its record's own lookup, keeping the typed text and writing nothing.
+// A drawing's board that a move this page asks for captures as its request goes out acts on the move's answer through that capture alone: the session that held the board, or none, and the board's client id. A board that opts in to move frames takes the legacy rekey, keeping its id, from an item that moved with no intent recorded, and the session its host takes at the destination resumes that id there; any other word that the item may have moved (a durable intent, an older server's answer with no items, an answer the page cannot stand on, no answer at all) has the board look its file up at the path it is at, with its id and resume=1, on its session or, with none, on its tab life's own socket, and never retargets it. A board stopped for its life while the move is out takes nothing from the answer. A board opened, reopened or reloaded after the send, and one at the destination, are untouched, and a legacy board takes today's rekey with no opt-in. A board in Source whose move gets no answer finds its file gone through its record's own lookup, keeping the typed text and writing nothing. A record's lookup whose first snapshot echoes the board's id admits the life at once, a scene that holds no file included, so a session taken while that scene waits on the no-file rule resumes the id.
 //
 // Through the real tab, store and scene modules, the move's request answered by hand, the scene sockets fakes, on fake time.
 
@@ -1279,6 +1279,33 @@ describe("an opted-in board whose move is answered before its first snapshot", (
       unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
       line: readTab(tab.id)?.saveError != null,
     }).toEqual({ handed: false, unsaved: true, line: true });
+  });
+
+  test.each([
+    ["in Source, its move answered by a server that names no items and its record's lookup echoed at the old path with no file time: back on its canvas its session dials the old path with the same id and resume=1, and a first snapshot that echoes nothing stops the board with nothing of it handed", "held"],
+    ["in Source, its move answered by a server that names no items, its record's lookup echoed at the old path with no file time and a move on its way heard on that lookup: back on its canvas its session dials the old path with the same id and resume=1, and a first snapshot that echoes nothing stops the board with nothing of it handed", "hint"],
+    ["in Source, its move answered by a server that names no items and its record's lookup echoed at the old path with a file time: back on its canvas its session dials the old path with the same id and resume=1, and a first snapshot that echoes nothing stops the board with nothing of it handed (control)", "token"],
+    ["in Source, its move answered with a durable item and its record's lookup echoed at the old path with no file time: back on its canvas its session dials the old path with the same id and resume=1, and a first snapshot that echoes nothing stops the board with nothing of it handed (control)", "durable"],
+  ] as const)("%s", async (_case, how) => {
+    const tab = installBoard();
+    const { client } = greetedBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer(how === "durable" ? "durable" : "older");
+    const lookup = recordLookup(client);
+    lookup.frame(echoedSnapshot(lookup, [], how === "token" ? {} : { mtime_ns: null }));
+    if (how === "hint") lookup.frame({ type: "moved", client, from: A, to: B, intent_id: intent(5), done: false });
+    const { canvas, sock } = backOnCanvas(tab);
+    sock.open();
+    sock.hello();
+    sock.frame(sceneSnapshot([sceneElement("other")], { path: A }));
+
+    expect({
+      dial: dialOf(sock),
+      handed: canvas.snapshots.some((s) => s.elements.some((el) => el.id === "other")),
+      unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
+      line: readTab(tab.id)?.saveError != null,
+    }).toEqual({ dial: followDial(A, client), handed: false, unsaved: true, line: true });
   });
 
   /// A board taken live whose first socket is open with no frame yet: the id it dialed with and the canvas bound.
