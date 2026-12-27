@@ -1878,6 +1878,14 @@ function tabForReopen(src: Tab): Tab {
     // something else recreated. A reopened tab whose load had not finished
     // loads again, and that load sets the marker from what it finds.
     tab.openedEmpty = undefined;
+    // The stop's line says to reopen the tab to edit it live again, and the
+    // reopened tab is a new life no stop holds, so the line goes. A push the
+    // closed life left in doubt is still in doubt, and the line says so, as
+    // `withholdUnresolvedLiveSave` writes it on a tab no stop holds. Any
+    // other line states what still holds of the file or the text, and stays.
+    if (tab.saveError === BOARD_STOPPED_REASON) {
+      tab.saveError = tab.unresolvedLivePush === true ? UNRESOLVED_LIVE_PUSH_REASON : null;
+    }
     // `loading` stays as the close found it. A finished load's buffer is
     // replayed as it is; a load that never finished left only the bytes that
     // had arrived, which are not the file, so `reopenClosedTab` loads the
@@ -9671,6 +9679,12 @@ export type DocSaveDelegate = (
 export type PushSettlement = "settled" | "unresolved";
 
 export const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been confirmed";
+
+/// The save line of a board stopped for its tab's life (`boardStopStands`).
+/// It names a reopen as the way back to editing live, and a reopened tab is
+/// a new life no stop holds, so the reopen takes it off (`tabForReopen`).
+export const BOARD_STOPPED_REASON =
+  "the server could not confirm this drawing's live session, so its edits stay in this tab; close and reopen it to edit it live again";
 
 /// Preserve a save refusal on the tab object the layout holds now. A move
 /// can replace it while the flush and settle bounds are running. With no

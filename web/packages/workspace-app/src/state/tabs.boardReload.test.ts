@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file.
+// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again.
 //
 // Each write goes through the real files client, with fetch answered by hand. Run as a peer window, on fake time.
 
@@ -47,6 +47,7 @@ import {
   saveTabByPerson,
   scheduleAutosave,
   setTabContentByPerson,
+  UNRESOLVED_LIVE_PUSH_REASON,
   type FileTab,
 } from "./tabs.svelte";
 
@@ -707,5 +708,135 @@ describe("a board's check of its file after a refused attach, once Reload from d
     const { answered } = await checkAcrossReload(where, { reloads: false });
 
     expect(answered).toEqual({ missing: true, token: SCENE_MTIME, unchecked: false, line: null });
+  });
+});
+
+describe("a board stopped for its tab's life, closed and reopened", () => {
+  /// Move time on until a socket is dialed after the ones there are now, and hand it back.
+  function nextDial(): FakeSceneSocket {
+    const dials = sceneSockets.length;
+    for (let waited = 0; sceneSockets.length === dials && waited < 30_000; waited += 50) vi.advanceTimersByTime(50);
+    expect(sceneSockets.length).toBe(dials + 1);
+    return lastSceneSocket();
+  }
+
+  /// A board taken live, its first snapshot echoed (holding a disk conflict where `conflicted`), a stroke's push on the wire with no answer where `inDoubt`, its socket lost and the next one refused as unable to verify the board: the stopped session, its board, and the stop's save line.
+  function stoppedBoard(tab: FileTab, how: { conflicted?: boolean; inDoubt?: boolean } = {}): { session: SceneSession; canvas: FakeCanvas; stopLine: string | null } {
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted: how.conflicted === true }));
+    if (how.inDoubt === true) {
+      canvas.pending = [sceneElement("stroke")];
+      canvas.flushPendingLocal();
+      expect(session.closeReading().pushInFlight, "fixture: the stroke's push is on the wire").toBe(true);
+    }
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
+    const stopLine = readTab(tab.id)?.saveError ?? null;
+    expect({ line: stopLine !== null, unsaved: readTab(tab.id)?.unresolvedLiveSave }, "fixture: the board stopped").toEqual({ line: true, unsaved: true });
+    return { session, canvas, stopLine };
+  }
+
+  /// Reload from disk of the tab, its question answered yes.
+  async function reloadFromDisk(tab: FileTab): Promise<void> {
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirmState.open, "fixture: Reload from disk asks first").toBe(true);
+    resolveConfirm(true);
+    await reloading;
+  }
+
+  /// The tab closed and reopened under its id: the reopened tab as the layout holds it.
+  async function closeAndReopen(tab: FileTab): Promise<FileTab> {
+    const life = tab.tabLifetimeId;
+    await closeTab(PANE, tab.id, { force: true });
+    expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    expect({ newLife: reopened.tabLifetimeId !== life, loading: reopened.loading }, "fixture: the reopened tab is another life, done loading").toEqual({ newLife: true, loading: false });
+    return reopened;
+  }
+
+  /// The tab's save line, and whether it reads unsaved.
+  const lineOf = (tab: FileTab) => ({ line: readTab(tab.id)?.saveError ?? null, unsaved: readTab(tab.id)?.unresolvedLiveSave === true });
+
+  /// The reopened board on its canvas, a session taken and a board bound to it, its first snapshot echoed; then a stroke drawn, its push acked as changing the scene and flushed clean: what the tab shows once the session attaches, while the stroke's push is out, and once it is flushed.
+  function liveAgain(tab: FileTab) {
+    const session = acquireSceneSession(readTab(tab.id)!);
+    expect(session, "fixture: the reopened board takes a session").not.toBeNull();
+    const canvas = bindFakeCanvas(session!);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+    const attached = lineOf(tab);
+    canvas.pending = [sceneElement("after", 2)];
+    canvas.flushPendingLocal();
+    expect(sock.frames("push").length, "fixture: the stroke's push is out").toBe(1);
+    const strokeOut = lineOf(tab);
+    sock.frame({ type: "push-ok", changed: true, version: 1 });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "5000000000" });
+    return { attached, strokeOut, flushed: lineOf(tab) };
+  }
+
+  /// No save line, the tab read saved.
+  const clean = { line: null, unsaved: false };
+
+  test.each([
+    ["on its canvas", false],
+    ["with its canvas let go at once", true],
+  ] as const)("a board stopped as unable to verify the board, closed %s and reopened: the reopened tab shows no save line though it still reads unsaved, and it shows none once its new session attaches, while a stroke's push is out, or once that stroke is flushed", async (_case, letGo) => {
+    const tab = installBoard();
+    const { session, canvas } = stoppedBoard(tab);
+    if (letGo) {
+      session.unbindCanvas(canvas);
+      releaseSceneSession(tab.id, { immediate: true });
+    }
+    const reopened = await closeAndReopen(tab);
+    const atReopen = lineOf(reopened);
+
+    expect({ atReopen, ...liveAgain(reopened) }).toEqual({ atReopen: { line: null, unsaved: true }, attached: clean, strokeOut: clean, flushed: clean });
+  });
+
+  test("a board stopped as unable to verify the board with a stroke's push in doubt, closed on its canvas and reopened: the reopened tab's save line says the push is unconfirmed, and it shows none once its new session attaches, while a stroke's push is out, or once that stroke is flushed (regression control)", async () => {
+    const tab = installBoard();
+    stoppedBoard(tab, { inDoubt: true });
+    const reopened = await closeAndReopen(tab);
+    const atReopen = lineOf(reopened);
+
+    expect({ atReopen, ...liveAgain(reopened) }).toEqual({ atReopen: { line: UNRESOLVED_LIVE_PUSH_REASON, unsaved: true }, attached: clean, strokeOut: clean, flushed: clean });
+  });
+
+  test("a conflicted board stopped as unable to verify the board, then Reload from disk whose resolve answer meets no file, closed and reopened: the reopened tab is still missing its file and keeps the line the Reload left (control)", async () => {
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ path: A, content: ON_DISK, mtime: null, mtime_ns: null, authority_version: 4, writable: true, removed: true } as unknown as FileResponse);
+    const tab = installBoard();
+    const { stopLine } = stoppedBoard(tab, { conflicted: true });
+    await reloadFromDisk(tab);
+    const left = lineOf(tab).line;
+    expect({ missing: readTab(tab.id)?.fileMissing != null, other: left !== null && left !== stopLine }, "fixture: the Reload met no file, and its line replaced the stop's").toEqual({ missing: true, other: true });
+    const reopened = await closeAndReopen(tab);
+
+    expect({ missing: reopened.fileMissing != null, ...lineOf(reopened) }).toEqual({ missing: true, line: left, unsaved: true });
+  });
+
+  test("a board stopped as unable to verify the board, closed and reopened, whose new session's first dial is refused the same way: the reopened tab shows the stop's line and reads unsaved (control)", async () => {
+    const tab = installBoard();
+    const { stopLine } = stoppedBoard(tab);
+    const reopened = await closeAndReopen(tab);
+    const session = acquireSceneSession(reopened);
+    expect(session, "fixture: the reopened board takes a session").not.toBeNull();
+    bindFakeCanvas(session!);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
+
+    expect(lineOf(reopened)).toEqual({ line: stopLine, unsaved: true });
   });
 });
