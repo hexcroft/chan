@@ -643,3 +643,37 @@ describe("a board's picked key while its follow passes to the record", () => {
     expect({ handedOver, recordStopped, again: again?.closeReading().appStateClaim }).toEqual({ handedOver: true, recordStopped: true, again: true });
   });
 });
+
+describe("a board that hears a move on its way before its first snapshot is taken", () => {
+  /// A board at A taken live whose first socket is open and greeted, with no snapshot yet: its canvas, that socket and the id it dialed with.
+  function greetedBoard(tab: FileTab): { canvas: FakeCanvas; sock: FakeSceneSocket; client: string | null } {
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    return { canvas, sock, client: dialOf(sock).client };
+  }
+
+  test("a move on its way heard while an echoed first snapshot with no file time waits for the removal: the board looks the old path up with the same id and resume=1, is not stopped, and neither takes nor sends anything of the held snapshot", () => {
+    const tab = installBoard();
+    const { canvas, sock, client } = greetedBoard(tab);
+    const tokens = () => ({ version: readTab(tab.id)?.authorityVersion ?? null, mtimeNs: readTab(tab.id)?.savedMtimeNs ?? null });
+    const before = tokens();
+    sock.frame(echoedSnapshot(sock, [sceneElement("held")], { mtime_ns: null }));
+    sock.frame(moved(A, B, client, intent(1), false));
+    vi.advanceTimersByTime(SCENE_FLUSH_TIMEOUT_MS + 1);
+
+    expect({ dials: sceneSockets.slice(1).map(dialOf), handed: canvas.snapshots.length, sent: sock.sent, tokens: tokens(), ...saveLine(tab) })
+      .toEqual({ dials: [followDial(A, client)], handed: 0, sent: [], tokens: before, unsaved: false, line: false });
+  });
+
+  test("a move on its way heard after the hello and before any snapshot stops the board (control)", () => {
+    const tab = installBoard();
+    const { sock, client } = greetedBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+
+    expect({ dialed: sceneSockets.length - 1, path: readTab(tab.id)?.path, ...saveLine(tab) }).toEqual({ dialed: 0, path: A, unsaved: true, line: true });
+  });
+});

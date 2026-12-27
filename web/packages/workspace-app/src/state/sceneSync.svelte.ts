@@ -679,7 +679,9 @@ const BOARD_FOLLOW_MAX_HOPS = 8;
 
 /// One socket of a board, as its answers are read: the path it dialed, the
 /// client id it opted in with, whether the frame read is its first answer
-/// after the hello, and whether its first snapshot was taken.
+/// after the hello, and whether it counts as answered: on a session's
+/// socket, its first snapshot echoed the board's id, taken or held for the
+/// no-file rule's wait.
 type BoardAttempt = {
   readonly path: string;
   readonly client: string | null;
@@ -739,9 +741,9 @@ function judgeBoardAnswer(follow: BoardFollow | null, attempt: BoardAttempt, f: 
 
 /// A `moved` is word of a move only with every field well formed, the board's
 /// own id and the path its socket dialed as `from`. Answered at Done it is
-/// only ever a dial's first answer; on its way, only on a socket whose first
-/// snapshot the board took, and never moves a probe back to the old path. Any
-/// other is no word the board can stand on.
+/// only ever a dial's first answer; on its way, only on a socket its attempt
+/// counts as answered (`BoardAttempt`), and never moves a probe back to the
+/// old path. Any other is no word the board can stand on.
 function judgeBoardMoved(follow: BoardFollow | null, attempt: BoardAttempt, f: Extract<ServerFrame, { type: "moved" }>): BoardFollowVerdict {
   if (f.client !== attempt.client || f.from !== attempt.path || !isIntentId(f.intent_id) || !isCanonicalPath(f.to) ||
       f.to === f.from || typeof f.done !== "boolean") {
@@ -2706,9 +2708,13 @@ export class SceneSession {
 
   // ---- a board's follow of a move ----------------------------------------
 
-  /// The current socket as its answers are read (`judgeBoardAnswer`).
+  /// The current socket as its answers are read (`judgeBoardAnswer`). A
+  /// first snapshot held for the no-file rule's wait (`onSnapshot`) passed
+  /// its echo on this socket, so the socket counts as answered: a move on
+  /// its way heard during that wait is followed, the held snapshot let go
+  /// with the socket.
   private attempt(): BoardAttempt {
-    return { path: this.dialedPath, client: this.record.client, firstAnswer: this.answersOnSocket === 1, answered: this.haveSnapshot };
+    return { path: this.dialedPath, client: this.record.client, firstAnswer: this.answersOnSocket === 1, answered: this.haveSnapshot || this.noFileSnapshot !== null };
   }
 
   /// A `moved` on the current socket. A board that opted in to nothing never
