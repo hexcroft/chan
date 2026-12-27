@@ -361,8 +361,8 @@ describe("a board stopped for its life when a chosen Reload installs inside its 
     return lastSceneSocket();
   }
 
-  /// What the board's lost socket leaves of a stroke: none drawn, or its push on the wire with no answer.
-  type Stroke = "none" | "in doubt";
+  /// What the board's lost socket leaves of a stroke: none drawn, its push on the wire with no answer, or its push acked as changing the scene and not yet written.
+  type Stroke = "none" | "in doubt" | "acked unwritten";
 
   /// A board taken live, its first snapshot echoed (holding a disk conflict where `conflicted`), a stroke drawn where `stroke` says, its socket lost and the next one refused as unable to verify the board: the stopped session, its board and its id.
   function stoppedBoard(tab: FileTab, conflicted: boolean, stroke: Stroke = "none"): { session: SceneSession; canvas: FakeCanvas; client: string | null } {
@@ -376,6 +376,10 @@ describe("a board stopped for its life when a chosen Reload installs inside its 
       canvas.pending = [sceneElement("stroke")];
       canvas.flushPendingLocal();
       expect(session.closeReading().pushInFlight, "fixture: the stroke's push is on the wire").toBe(true);
+    }
+    if (stroke === "acked unwritten") {
+      sock.frame({ type: "push-ok", changed: true, version: 2 });
+      expect(session.closeReading().ownPushUnflushed, "fixture: the stroke's push is acked and not yet written").toBe(true);
     }
     sock.closeFromServer(1006);
     const next = nextDial();
@@ -519,6 +523,20 @@ describe("a board stopped for its life when a chosen Reload installs inside its 
       writes: [],
       reads: [],
     });
+  });
+
+  test("a board stopped as unable to verify the board with a stroke's push acked as changing the scene and not yet written, its canvas let go with the linger, then Reload from disk read by a load inside it: at once and past the linger the tab shows the disk's text and file time, no save line, no unsaved mark and nothing a close protects (control)", async () => {
+    const reads = routeFor("load");
+    const tab = installBoard();
+    const { session, canvas } = stoppedBoard(tab, false, "acked unwritten");
+    session.unbindCanvas(canvas);
+    releaseSceneSession(tab.id);
+    await reloadFromDisk(tab);
+    const atOnce = shown(tab);
+    await vi.advanceTimersByTimeAsync(300);
+
+    const reloaded = { content: ON_DISK, token: "3000000000", line: null, unsaved: false, risks: [] };
+    expect({ atOnce, pastLinger: shown(tab), reads: reads.paths }).toEqual({ atOnce: reloaded, pastLinger: reloaded, reads: [A] });
   });
 });
 
