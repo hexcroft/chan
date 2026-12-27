@@ -342,6 +342,68 @@ describe("a board's claims changed after a write of its text went out", () => {
   });
 });
 
+describe("a board's background pick acked after the board left for Source", () => {
+  /// A live board whose person picks `first`, which goes out in a push the buffer mirrors, then `then` while that push is out where it names one: the board's socket.
+  function pickedWhileOut(tab: FileTab, first: WireAppState, then?: WireAppState): FakeSceneSocket {
+    const { canvas, sock } = liveBoard(tab);
+    pick(canvas, first);
+    expect(sock.frames("push").map((f) => f.appState), "fixture: the pick goes out").toEqual([{ ...WHITE, ...first }]);
+    if (then !== undefined) pick(canvas, then);
+    readTab(tab.id)!.content = drawing({ ...WHITE, ...first, ...then });
+    return sock;
+  }
+
+  /// The push's ack, then the flush that writes it, on `sock`.
+  function ackedAndFlushed(sock: FakeSceneSocket): void {
+    sock.frame({ type: "push-ok", changed: true, version: 2 });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "4000000000" });
+  }
+
+  test("a pick acked and flushed on the socket kept for Source, back on the canvas past 300 ms over a peer's newer background, is not pushed again and the board is handed the peer's", async () => {
+    const tab = installBoard();
+    const sock = pickedWhileOut(tab, RED);
+    toSource(tab);
+    ackedAndFlushed(sock);
+    await vi.advanceTimersByTimeAsync(300);
+    const { canvas } = backOnCanvas(tab, GREEN);
+
+    expect(endOf(canvas)).toEqual({ redPushes: 1, handed: GREEN });
+  });
+
+  test("a pick acked and flushed before the board left for Source, back on the canvas past 300 ms over a peer's newer background, is not pushed again and the board is handed the peer's (control)", async () => {
+    const tab = installBoard();
+    const sock = pickedWhileOut(tab, RED);
+    ackedAndFlushed(sock);
+    toSource(tab);
+    await vi.advanceTimersByTimeAsync(300);
+    const { canvas } = backOnCanvas(tab, GREEN);
+
+    expect(endOf(canvas)).toEqual({ redPushes: 1, handed: GREEN });
+  });
+
+  test("a second key picked while the push was out stays claimed after the ack on the socket kept for Source, and back on the canvas past 300 ms it is offered over the peer's background without the acked pick", async () => {
+    const tab = installBoard();
+    const sock = pickedWhileOut(tab, RED, GRID);
+    toSource(tab);
+    ackedAndFlushed(sock);
+    await vi.advanceTimersByTimeAsync(300);
+    const { sock: back } = backOnCanvas(tab, GREEN);
+
+    expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...GREEN, ...GRID }], redPushes: 1 });
+  });
+
+  test("the same key picked again while the push was out stays claimed after the ack on the socket kept for Source, and back on the canvas past 300 ms it is offered once over the peer's background (control)", async () => {
+    const tab = installBoard();
+    const sock = pickedWhileOut(tab, RED, BLUE);
+    toSource(tab);
+    ackedAndFlushed(sock);
+    await vi.advanceTimersByTimeAsync(300);
+    const { sock: back } = backOnCanvas(tab, GREEN);
+
+    expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...GREEN, ...BLUE }], redPushes: 1 });
+  });
+});
+
 describe("a board's claims when a write of its text from Source lands nowhere", () => {
   test.each([
     ["refused as the conflict, its question left unanswered", conflict(false)],

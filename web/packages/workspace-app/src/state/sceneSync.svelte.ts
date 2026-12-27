@@ -605,6 +605,27 @@ function retireClaims(record: BoardRecord, bound: number): void {
   }
 }
 
+/// A push of this window's, kept on its socket for its answer past the release
+/// of the session that sent it, was acked (`awaitAnswerAfterRelease`): each
+/// appState key it carried is the authority's, as at a live ack. The record
+/// holds the claim the release left, and retires each such key still at the
+/// revision it had as the push went out (`revs`), with its revision. A key
+/// picked again since has a later revision and stays, and so does every key
+/// the push did not carry. A session the life took since holds its claims
+/// itself, and its first snapshot judges the push.
+function retireAckedAppState(record: BoardRecord, revs: ReadonlyMap<string, number>): void {
+  const claim = record.appStateClaim;
+  if (claim === null) return;
+  const acked = Object.keys(claim).filter((key) => {
+    const rev = revs.get(key);
+    return rev !== undefined && record.claimRevs.appState.get(key) === rev;
+  });
+  if (acked.length === 0) return;
+  dropClaimRevs(record, "appState", acked);
+  const left = Object.entries(claim).filter(([key]) => !acked.includes(key));
+  record.appStateClaim = left.length > 0 ? Object.fromEntries(left) : null;
+}
+
 /// A board's follow of a move of its file. It starts from the server's word
 /// that the file moved: a `moved` still on its way on a socket the board took
 /// (the old path is looked up), or one answered at Done as a dial's first
@@ -980,6 +1001,11 @@ type QueuedPush = {
   /// the disk or Restore replaces a board that adopted no live scene.
   /// Both end the claim and empty the push's appState (`endAppStateClaim`).
   claim: WireAppState | null;
+  /// The revision each key of `claim` had as the push went on the wire
+  /// (`sendPush`): the change of the key its ack confirms. A key picked again
+  /// since has a later one, and so has one picked again before the push went
+  /// out, which is not here.
+  claimRevs?: ReadonlyMap<string, number>;
   files: WireFiles | null;
   /// For a push queued behind the one on the wire, what the session's shadow
   /// held before the push folded its parts in: each element's copy, undefined
@@ -1179,7 +1205,9 @@ export class SceneSession {
   /// board before the release and not yet written, or a frame that came
   /// meanwhile. Also whether the tab's text the push was made over was
   /// written or replaced since (`forgetReleasedPush`), and whether a session
-  /// took the tab since (`tabTaken`). Null otherwise.
+  /// took the tab since (`tabTaken`). For a push on the wire, the keys of the
+  /// claim it carries with the revision each had as it went out, which its
+  /// ack retires on the record (`retireAckedAppState`). Null otherwise.
   private answerWait: {
     timer: ReturnType<typeof setTimeout>;
     version: number | null | undefined;
@@ -1189,6 +1217,7 @@ export class SceneSession {
     heardOther: boolean;
     forgotten: boolean;
     superseded: boolean;
+    claimRevs: ReadonlyMap<string, number> | null;
   } | null = null;
   /// The save error this session wrote: for a flush the server could not
   /// make, or for a save it refused for want of a board. A flush that lands
@@ -2242,6 +2271,15 @@ export class SceneSession {
     this.pushInFlight = true;
     this.pushOutcomeUnresolved = true;
     this.unacked = q;
+    // A key whose value in the claim is not the one the push carries was
+    // picked again after it joined a push still queued, and its revision is
+    // that later pick's.
+    const carried = new Map<string, number>();
+    for (const [key, value] of Object.entries(q.claim ?? {})) {
+      const rev = this.record.claimRevs.appState.get(key);
+      if (rev !== undefined && this.appStateClaim?.[key] === value) carried.set(key, rev);
+    }
+    q.claimRevs = carried;
     q.wire = this.send({
       type: "push",
       elements,
@@ -3391,6 +3429,7 @@ export class SceneSession {
       clearTimeout(w.timer);
       w.resolve(false);
     }
+    const wireClaimRevs = this.unacked?.claimRevs ?? null;
     this.releaseUnaccepted();
     // What this session still claims, appState keys and elements and files
     // no board took, passes to the next session of the tab life through its
@@ -3398,7 +3437,7 @@ export class SceneSession {
     this.record.appStateClaim = this.appStateClaim;
     this.record.unboundClaims = this.unboundClaims;
     if (awaitAnswer) {
-      this.awaitAnswerAfterRelease();
+      this.awaitAnswerAfterRelease(wireClaimRevs);
     } else {
       this.clearPushInFlight("unresolved");
       this.closeSocket();
@@ -3457,7 +3496,11 @@ export class SceneSession {
   /// file time under the same guards. With no flush within the bound the save
   /// goes naming the time the tab had, which the server meets as the write
   /// conflict, and the person is asked.
-  private awaitAnswerAfterRelease(): void {
+  ///
+  /// The claim went to the record at the release, the keys that push carries
+  /// included (`claimRevs`, the revision of each as the push went out): its
+  /// ack retires those still at that revision there.
+  private awaitAnswerAfterRelease(claimRevs: ReadonlyMap<string, number> | null): void {
     const tab = this.tab;
     const acked = !this.pushInFlight;
     this.pushInFlight = false;
@@ -3479,6 +3522,7 @@ export class SceneSession {
       heardOther: this.handedUnwritten,
       forgotten: false,
       superseded: false,
+      claimRevs: acked ? null : claimRevs,
     };
   }
 
@@ -3506,6 +3550,8 @@ export class SceneSession {
       case "push-ok": {
         if (wait.answered) return;
         wait.answered = true;
+        // The authority holds the appState the push sent, as at a live ack.
+        if (wait.claimRevs !== null) retireAckedAppState(this.record, wait.claimRevs);
         if (f.changed === true && !wait.forgotten && this.speaksForTab()) this.ownPushUnflushed = true;
         const tab = liveFileTabById(this.tabId);
         if (tab !== null && !wait.heardOther && this.speaksForTab() && tab.authorityVersion === wait.version) {
