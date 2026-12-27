@@ -54755,6 +54755,319 @@ mod text_safety_tests {
         );
     }
 
+    /// A transfer's moves rewrite their links as a move's do, and its answer
+    /// keeps its shape. Each run is a fresh app holding `t.md`, `n.md`
+    /// linking to it with no session, indexed, and the folder `d`, and
+    /// transfers `t.md` and `n.md` into `d`. In the first, `l.md` links to
+    /// `t.md` too, indexed, with two pages, a named one on the wire stream
+    /// and an unnamed one, each with an edit pushed on the link's line and
+    /// not written to the file, and a third page attached and left before
+    /// those edits; at the move's gap of `t.md` another writer puts at
+    /// `d/n.md` a note whose link a rewrite there would change, so the rename
+    /// of `n.md` is refused. The answer is that refusal, with no partial
+    /// array; `t.md` is at `d/t.md`; `n.md`, still at its name and compared
+    /// there by the identity planning took, holds the new link, and the other
+    /// writer's `d/n.md` is byte-unchanged; each page of `l.md` hears one
+    /// `$links` update, unnumbered, then the forced flush, and `l.md` holds
+    /// the rewritten head; the page that left, resuming at its version,
+    /// hears that update among its catch-up `updates`, no snapshot; each
+    /// page's edit on that line it never pushed is `push-stale` at the old
+    /// head and lands once mapped through the frames the page heard since;
+    /// no page hears a conflict held or a snapshot; and the gate comes to
+    /// hold nothing. In the second, with no other writer, the transfer is
+    /// cut three seconds of the real clock after its request and its rewrite
+    /// held at `d/n.md`, the first note it visits, until it has answered:
+    /// the answer is 200 with both moved and both moved notes in
+    /// `conflicts`; let go, the gate comes to hold nothing. Every reading is
+    /// collected and asserted at the end; the unpushed edits are sent only
+    /// where the `$links` frame came.
+    #[tokio::test]
+    async fn transfer_moves_rewrite_links_and_keep_their_shape() {
+        const NOTE: &str = "see [t](t.md)\n";
+        // A link to `t.md` from `d`, which a rewrite of `d/n.md` would change.
+        const OTHER: &str = "see [t](../t.md)\n";
+        // `l.md`'s head once both pages pushed, once the rewrite wrote it,
+        // and once both pages' mapped edits landed over the rewrite.
+        const PUSHED: &str = "see [t](t.md)nu\n";
+        const AUTHOR: &str = "see [t](d/t.md)nu\n";
+        const BOTH_EDITS: &str = "UNsee [t](d/t.md)nu\n";
+        const TRANSFER: &str = r#"{"op":"move","sources":["t.md","n.md"],"dest_dir":"d"}"#;
+
+        /// A fresh app holding `t.md`, `n.md` linking to it, indexed, and
+        /// the folder `d`.
+        fn transferring() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
+            let (cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("t.md", "t\n").unwrap();
+            workspace.write_text("n.md", NOTE).unwrap();
+            workspace.index_file("n.md").unwrap();
+            workspace.create_dir("d").unwrap();
+            (cfg, root, state)
+        }
+
+        /// Start the transfer of `t.md` and `n.md` into `d` in a task of its
+        /// own.
+        fn transfer(state: &Arc<AppState>) -> MovingT {
+            let state = Arc::clone(state);
+            tokio::spawn(async move { http(&state, "POST", "/api/fs/transfer", TRANSFER).await })
+        }
+
+        // The rename of `n.md` refused.
+        let (left_at, refused) = {
+            let (_cfg, root, state) = transferring();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("l.md", NOTE).unwrap();
+            workspace.index_file("l.md").unwrap();
+            let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+            let mut named = EditingPage::attach(&state, "l.md", Some("named")).await;
+            let mut unnamed = EditingPage::attach(&state, "l.md", None).await;
+            let session = Arc::clone(named.handle.session());
+            let epoch = session.epoch();
+            let mut heard = Vec::new();
+
+            // A page that leaves at the head; then both pages push an edit
+            // to the end of the link's line, unwritten.
+            let left_at = session.http_read_view().authority_version;
+            drop(EditingPage::attach(&state, "l.md", None).await);
+            let len = NOTE.len() as u64;
+            let named_pushed = named.push(&workspace, left_at, len - 1, len, "n").await;
+            named.landed();
+            heard.extend(unnamed.frames());
+            let unnamed_pushed = unnamed
+                .push(&workspace, left_at + 1, len, len + 1, "u")
+                .await;
+            heard.extend(named.frames());
+            heard.extend(unnamed.frames());
+            let head = session.http_read_view();
+            let old_head = head.authority_version;
+            let before = (
+                named_pushed,
+                unnamed_pushed,
+                head.content,
+                old_head,
+                read("l.md"),
+            );
+            // Each page's edit on the link's line, never pushed.
+            let (named_at, unnamed_at) = (4, 5);
+
+            // Another writer takes `d/n.md` at the move's gap of `t.md`.
+            let (mut at, release) = super::move_gap_hold::hold(workspace.root(), "t.md");
+            let moving = transfer(&state);
+            let at_gap = held_before_moved(&mut at, &moving).await;
+            if at_gap {
+                std::fs::write(root.path().join("d/n.md"), OTHER).unwrap();
+            }
+            let _ = release.send(());
+            let moved = move_answer(moving).await;
+            let named_heard = named.frames();
+            let unnamed_heard = unnamed.frames();
+            let written = read("l.md");
+            let files = ["t.md", "d/t.md", "n.md", "d/n.md"].map(read);
+            let resumed = resumed_frames(&state, "l.md", left_at, &epoch).await;
+            heard.extend(named_heard.iter().cloned());
+            heard.extend(unnamed_heard.iter().cloned());
+            heard.extend(resumed.iter().cloned());
+
+            // The edits the pages never pushed, sent at the old head, then
+            // mapped through what each page heard since and sent again.
+            let author_len = AUTHOR.len() as u64;
+            let pending = match first_updates(&named_heard).and_then(changes_of) {
+                None => None,
+                Some(by_author) => {
+                    let pushed_len = PUSHED.len() as u64;
+                    let at_old_head = (
+                        unnamed
+                            .push(&workspace, old_head, unnamed_at, pushed_len, "U")
+                            .await,
+                        named
+                            .push(&workspace, old_head, named_at, pushed_len, "N")
+                            .await,
+                    );
+                    let named_stale = named.frames();
+                    let unnamed_stale = unnamed.frames();
+                    let named_to = mapped(named_at, &by_author);
+                    let named_answer = named
+                        .push(&workspace, old_head + 1, named_to, author_len, "N")
+                        .await;
+                    named.landed();
+                    let named_landed = named.frames();
+                    let unnamed_heard_named = unnamed.frames();
+                    let unnamed_to = first_updates(&unnamed_heard_named)
+                        .and_then(changes_of)
+                        .map(|by_named| mapped(mapped(unnamed_at, &by_author), &by_named));
+                    let unnamed_answer = match unnamed_to {
+                        Some(to) => Some(
+                            unnamed
+                                .push(&workspace, old_head + 2, to, author_len + 1, "U")
+                                .await,
+                        ),
+                        None => None,
+                    };
+                    let unnamed_landed = unnamed.frames();
+                    let head = session.http_read_view().content;
+                    let flushed = flush_session(&session, &workspace, &state.self_writes).await;
+                    let record = resumed_frames(&state, "l.md", old_head, &epoch).await;
+                    for frames in [
+                        &named_stale,
+                        &unnamed_stale,
+                        &named_landed,
+                        &unnamed_heard_named,
+                        &unnamed_landed,
+                        &record,
+                    ] {
+                        heard.extend(frames.iter().cloned());
+                    }
+                    Some((
+                        at_old_head,
+                        (kinds(&named_stale), kinds(&unnamed_stale)),
+                        (named_to, unnamed_to),
+                        (named_answer, kinds(&named_landed)),
+                        (
+                            unnamed_answer,
+                            kinds(&unnamed_heard_named),
+                            kinds(&unnamed_landed),
+                        ),
+                        head,
+                        flushed,
+                        read("l.md"),
+                        kinds(&catch_up(&record)),
+                    ))
+                }
+            };
+            heard.extend(named.frames());
+            heard.extend(unnamed.frames());
+            let settled = within_ten_seconds(|| held_by_gate(&state) == (0, true, true)).await;
+            (
+                left_at,
+                (
+                    before,
+                    at_gap,
+                    moved,
+                    files,
+                    (kinds(&named_heard), kinds(&unnamed_heard)),
+                    written,
+                    kinds(&catch_up(&resumed)),
+                    pending,
+                    conflicts_and_snapshots(&heard),
+                    settled,
+                ),
+            )
+        };
+
+        // The transfer's own cutoff passed while its rewrite is held at the
+        // first note it visits.
+        let cut = {
+            let (_cfg, _root, state) = transferring();
+            let workspace = state.try_workspace().unwrap();
+            super::move_cutoff_length::set(workspace.root(), std::time::Duration::from_secs(3));
+            let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "d/n.md");
+            let moving = transfer(&state);
+            let held = held_before_moved(&mut at, &moving).await;
+            let moved = move_answer(moving).await;
+            let _ = release.send(());
+            let settled = within_ten_seconds(|| held_by_gate(&state) == (0, true, true)).await;
+            (held, moved, settled)
+        };
+
+        let old_head = left_at + 2;
+        let links_once = vec![
+            frame_kind("updates", old_head, &[("$links", false)]),
+            flush_kind(),
+        ];
+        assert_eq!(
+            (refused, cut),
+            (
+                (
+                    (
+                        Ok(()),
+                        Ok(()),
+                        PUSHED.to_owned(),
+                        old_head,
+                        Some(NOTE.to_owned()),
+                    ),
+                    true,
+                    Some((
+                        StatusCode::CONFLICT,
+                        json!({ "error": "path already exists: d/n.md" }),
+                    )),
+                    [
+                        None,
+                        Some("t\n".to_owned()),
+                        Some("see [t](d/t.md)\n".to_owned()),
+                        Some(OTHER.to_owned()),
+                    ],
+                    (links_once.clone(), links_once),
+                    Some(AUTHOR.to_owned()),
+                    vec![frame_kind(
+                        "updates",
+                        left_at,
+                        &[("named", true), ("unnamed", false), ("$links", false)],
+                    )],
+                    Some((
+                        (Ok(()), Ok(())),
+                        (
+                            vec![frame_kind("push-stale", old_head + 1, &[])],
+                            vec![frame_kind("push-stale", old_head + 1, &[])],
+                        ),
+                        (0, Some(0)),
+                        (
+                            Ok(()),
+                            vec![
+                                frame_kind("updates", old_head + 1, &[("named", true)]),
+                                frame_kind("push-ok", old_head + 2, &[]),
+                            ],
+                        ),
+                        (
+                            Some(Ok(())),
+                            vec![frame_kind("updates", old_head + 1, &[("named", true)])],
+                            vec![
+                                frame_kind("updates", old_head + 2, &[("unnamed", false)]),
+                                frame_kind("push-ok", old_head + 3, &[]),
+                            ],
+                        ),
+                        BOTH_EDITS.to_owned(),
+                        true,
+                        Some(BOTH_EDITS.to_owned()),
+                        vec![frame_kind(
+                            "updates",
+                            old_head,
+                            &[("$links", false), ("named", true), ("unnamed", false)],
+                        )],
+                    )),
+                    0,
+                    true,
+                ),
+                (
+                    true,
+                    Some((
+                        StatusCode::OK,
+                        json!({
+                            "moved": [
+                                { "from": "t.md", "to": "d/t.md" },
+                                { "from": "n.md", "to": "d/n.md" },
+                            ],
+                            "skipped": [],
+                            "conflicts": ["d/n.md", "d/t.md"],
+                        }),
+                    )),
+                    true,
+                ),
+            ),
+            "(((each page's push, l.md's head, its version, l.md) before the transfer, the \
+             transfer held at its gap of t.md, (the status, the answer) of the transfer, [t.md, \
+             d/t.md, n.md, d/n.md] once answered, (the frames each page heard), l.md once \
+             answered, the catch-up of the page that left resuming at its version, the pages' \
+             unpushed edits where the `$links` frame came: ((each page's push at the old head), \
+             (the frames each heard), (the offsets each mapped its edit to), (the named page's \
+             mapped push, its frames), (the unnamed page's mapped push, the frames it heard of \
+             the named one's, its frames), the head, the next flush wrote, l.md, the catch-up of \
+             a resume at the old head), the conflicts held and snapshots any page heard, the \
+             gate holding nothing) with n.md's rename refused; (the rewrite held at d/n.md, \
+             (the status, the answer) of the transfer, the gate holding nothing once let go) \
+             with the transfer cut while its rewrite is held)"
+        );
+    }
+
     /// A note that another move renames before the rewrite reaches it is a
     /// conflict, and the other move's rewrite takes it. With the first move's
     /// rewrite held at that note, nothing is held, and the move of the note
