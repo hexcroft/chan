@@ -179,9 +179,10 @@ pub struct DraftStore {
     /// hold, for the life of this store object: the only drafts it ever
     /// takes as holding a recovered text or original. Held for the whole of
     /// a keep, so two keeps take turns, and for a publication of an original
-    /// but not its stage, so a keep never waits behind a stream. Boxed so
-    /// that a store stays small beside the error string a workspace keeps in
-    /// its place when the store cannot open.
+    /// but not its stage, and a reproof ([`Self::reprove`]) but not its read
+    /// of an original, so a keep never waits behind a stream. Boxed so that
+    /// a store stays small beside the error string a workspace keeps in its
+    /// place when the store cannot open.
     kept: Box<Mutex<HashMap<String, Kept>>>,
 }
 
@@ -415,10 +416,11 @@ struct Published {
 }
 
 /// What [`crate::Workspace::keep_recovered_draft`] answers once the draft it
-/// keeps holds the text, and
+/// keeps holds the text,
 /// [`crate::Workspace::publish_recovered_original`] once the draft holds the
-/// original: a draft this workspace object published through the method
-/// answering, in this call or an earlier one.
+/// original, and [`crate::Workspace::reprove_recovered_draft`] for either
+/// proved again: a draft this workspace object published through the first
+/// two, in this call or an earlier one.
 #[derive(Debug)]
 pub enum RecoveredDraft {
     /// Every sync of this call returned success, and a look at each name
@@ -457,6 +459,32 @@ impl RecoveredDraft {
             Self::Proven { id } | Self::Unproven { id, .. } => id,
         }
     }
+}
+
+/// What a recovered draft was kept or published to hold, as its caller
+/// passes it back to [`crate::Workspace::reprove_recovered_draft`]: what
+/// [`crate::Workspace::keep_recovered_draft`] was given for a text, or for an
+/// original the note its stage was given
+/// ([`crate::Workspace::stage_recovered_original`]) and the stage's
+/// [`StagedOriginal::size`] and [`StagedOriginal::sha256`].
+#[derive(Clone, Copy, Debug)]
+pub enum RecoveredPayload<'a> {
+    /// A kept text.
+    Text {
+        /// The name of the draft's primary file.
+        primary_leaf: &'a str,
+        /// The text its primary file holds.
+        content: &'a str,
+    },
+    /// A published original.
+    Original {
+        /// The note the draft's `draft.md` carries.
+        note: &'a str,
+        /// The number of bytes the draft's `original.bin` holds.
+        size: u64,
+        /// The SHA-256 of those bytes.
+        sha256: [u8; 32],
+    },
 }
 
 /// What a name this store remembers holds now ([`DraftStore::hold`],
@@ -1247,6 +1275,206 @@ impl DraftStore {
             .and_then(|()| self.sync_published(root, &draft, name))
             .and_then(|()| still_named(root, name, dirs, &draft, &files));
         Remembered::Holds(proven)
+    }
+
+    /// Prove again, verify-only, that the draft `name` holds `payload` under
+    /// the lifetime ID `id`, as this store object kept it
+    /// ([`keep_recovered`](Self::keep_recovered)) or published it
+    /// ([`publish_original`](Self::publish_original)), and say whether this
+    /// call proved it durable. Nothing is created, written, renamed or
+    /// removed, at the name or any other, and the remembered drafts are left
+    /// as they are: nothing is forgotten and nothing is added.
+    ///
+    /// A standalone store, an invalid name and, for a text, an invalid or
+    /// protected primary name are the errors `keep_recovered` answers for
+    /// them. Every other refusal is [`RecoveredDraft::Unproven`] with `id`,
+    /// its error naming why: a name gone or changed, another ID or payload, a
+    /// draft this store object did not publish, or a sync that failed.
+    ///
+    /// - For an original, its `original.bin` is read first, with no lock of
+    ///   this store held ([`rehash`](Self::rehash)), so no keep and no
+    ///   publication waits behind the read. Then, under the remembered drafts
+    ///   and the serial, the name must be remembered under `id` for an
+    ///   original with the same note, length and SHA-256, the file read must
+    ///   be the one its stage made, unchanged (node, length, modification and
+    ///   change time), and the draft must hold what
+    ///   [`hold_original`](Self::hold_original) proves.
+    /// - For a text, under the remembered drafts, the name must be remembered
+    ///   under `id` for a text, and the draft must hold what a keep proves of
+    ///   a remembered name ([`remembered`](Self::remembered), which takes the
+    ///   serial itself).
+    pub(crate) fn reprove(
+        &self,
+        name: &str,
+        id: &str,
+        payload: RecoveredPayload<'_>,
+    ) -> Result<RecoveredDraft> {
+        if self.mode != StoreMode::Workspace {
+            return Err(ChanError::Io(
+                "standalone drafts have no workspace lifetime ID".into(),
+            ));
+        }
+        drafts::validate_name(name)?;
+        let proven = match payload {
+            RecoveredPayload::Text {
+                primary_leaf,
+                content,
+            } => {
+                drafts::validate_name(primary_leaf)?;
+                if primary_leaf.eq_ignore_ascii_case(drafts::WORKSPACE_ID_FILE) {
+                    return Err(ChanError::ProtectedPath(primary_leaf.to_string()));
+                }
+                self.reprove_text(name, primary_leaf, id, content)
+            }
+            RecoveredPayload::Original { note, size, sha256 } => {
+                let original = OriginalPayload {
+                    note: note.to_string(),
+                    len: size,
+                    sha256,
+                };
+                self.reprove_original(name, id, &original)
+            }
+        };
+        Ok(RecoveredDraft::after(id.to_string(), proven))
+    }
+
+    /// The text arm of [`reprove`](Self::reprove): `Ok` where the draft is
+    /// proven, otherwise the error naming why not.
+    fn reprove_text(&self, name: &str, primary_leaf: &str, id: &str, content: &str) -> Result<()> {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(
+            kept.get(name),
+            Some(Kept {
+                id: kept_id,
+                payload: KeptPayload::Text,
+            }) if kept_id == id
+        ) {
+            return Err(not_remembered(name, "a text"));
+        }
+        match self.remembered(name, primary_leaf, id, content)? {
+            Remembered::Holds(proven) => proven,
+            Remembered::Gone => Err(changed_while_kept(name, "nothing has its name")),
+            Remembered::Changed => Err(changed_while_kept(
+                name,
+                "its name no longer holds the draft kept",
+            )),
+        }
+    }
+
+    /// The original arm of [`reprove`](Self::reprove), `original` being the
+    /// payload asked for: `Ok` where the draft is proven, otherwise the
+    /// error naming why not.
+    fn reprove_original(&self, name: &str, id: &str, original: &OriginalPayload) -> Result<()> {
+        let root = self.open_root()?;
+        // The handle stays open through the comparison below, so the
+        // identity read from it is of the file read, whatever has its name.
+        let (_read, rehashed) = self.rehash(&root, name, original)?;
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = self.serial();
+        let made = match kept.get(name) {
+            Some(Kept {
+                id: kept_id,
+                payload:
+                    KeptPayload::Original {
+                        original: kept_original,
+                        made,
+                    },
+            }) if kept_id == id && kept_original == original => made,
+            _ => return Err(not_remembered(name, "this original")),
+        };
+        if !made.original.same_file_unchanged(&rehashed) {
+            return Err(changed_while_kept(
+                name,
+                "the `original.bin` read is not the file its stage made, unchanged",
+            ));
+        }
+        match self.hold_original(&root, name, made) {
+            Remembered::Holds(proven) => proven,
+            Remembered::Gone => Err(changed_while_kept(name, "nothing has its name")),
+            Remembered::Changed => Err(changed_while_kept(
+                name,
+                "its name no longer holds the draft published",
+            )),
+        }
+    }
+
+    /// Read the `original.bin` of the draft `name` under the store root
+    /// `root` whole, for [`reprove`](Self::reprove), with no lock of this
+    /// store held: `Drafts` and the draft's directory are each looked at by
+    /// their name without following a link and opened as what that look saw,
+    /// and the file is opened once in it without following a link and read
+    /// through that handle from its first byte, by reads that name their
+    /// offset, at most one byte past `original`'s length. It must hold
+    /// exactly that many bytes, whose SHA-256 is `original`'s. The answer is
+    /// the handle and the identity read from it once its bytes were read;
+    /// anything else is the error, naming why.
+    fn rehash(
+        &self,
+        root: &cap_std::fs::Dir,
+        name: &str,
+        original: &OriginalPayload,
+    ) -> Result<(cap_std::fs::File, FileId)> {
+        let absent = |found: Remembered| {
+            let why = if matches!(found, Remembered::Gone) {
+                "nothing has its name"
+            } else {
+                "its name holds no directory that can be read"
+            };
+            changed_while_kept(name, why)
+        };
+        let (_, drafts) = remembered_dir(root, DRAFTS_DIR_NAME).map_err(absent)?;
+        let (_, draft) = remembered_dir(&drafts, name).map_err(absent)?;
+        let reading = |error: std::io::Error| {
+            ChanError::io_with_context(error, format!("read `{ORIGINAL_LEAF}` of draft `{name}`"))
+        };
+        let not_regular = || changed_while_kept(name, "its `original.bin` is not a regular file");
+        let file = match open_regular(&draft, ORIGINAL_LEAF) {
+            Ok(Some(file)) => cap_std::fs::File::from_std(file),
+            Ok(None) => return Err(not_regular()),
+            Err(error) => return Err(reading(error)),
+        };
+        let limit = original.len.saturating_add(1);
+        let size = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut chunk = vec![0u8; size.min(crate::workspace::BINARY_STREAM_CHUNK_SIZE)];
+        let mut digest = Sha256::new();
+        let mut read = 0u64;
+        while read < limit {
+            let want =
+                usize::try_from(limit - read).map_or(chunk.len(), |room| room.min(chunk.len()));
+            let got = match fs_ops::read_at(&file, &mut chunk[..want], read) {
+                Ok(0) => break,
+                Ok(got) => got,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(reading(error)),
+            };
+            digest.update(&chunk[..got]);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if read == 0 {
+                recovered_original_hooks::run(
+                    &self.drafts_dir,
+                    name,
+                    recovered_original_hooks::Step::Rehashed,
+                );
+            }
+            read += got as u64;
+        }
+        if read != original.len {
+            return Err(changed_while_kept(
+                name,
+                &format!("its `original.bin` does not hold {} bytes", original.len),
+            ));
+        }
+        if <[u8; 32]>::from(digest.finalize()) != original.sha256 {
+            return Err(changed_while_kept(
+                name,
+                "its `original.bin` does not hold the bytes published",
+            ));
+        }
+        let meta = file.metadata().map_err(reading)?;
+        let Some(id) = file_identity::file_of_open(&file, &meta).map_err(reading)? else {
+            return Err(not_regular());
+        };
+        Ok((file, id))
     }
 
     /// Hold `name` for one create.
@@ -2082,6 +2310,14 @@ fn changed_while_kept(name: &str, what: &str) -> ChanError {
     ChanError::Io(format!("draft `{name}` changed while it was kept: {what}"))
 }
 
+/// The answer for a reproof of the draft `name` that this store object does
+/// not remember publishing under the lifetime ID asked for, to hold `what`.
+fn not_remembered(name: &str, what: &str) -> ChanError {
+    ChanError::Io(format!(
+        "draft `{name}` is not one this store published under that lifetime ID to hold {what}"
+    ))
+}
+
 /// The retirement of the promoted draft `name` that changed after its
 /// promotion read it and is kept as the draft `kept`.
 fn kept_changed(name: &str, kept: String) -> Retirement {
@@ -2134,12 +2370,14 @@ fn sync_file_handle(_file: &std::fs::File) -> Result<()> {
 
 /// Test seam for a recovered original
 /// ([`crate::Workspace::stage_recovered_original`],
-/// [`crate::Workspace::publish_recovered_original`]): a hook at a named step
-/// of a stage, keyed by the workspace's drafts directory and the side's
-/// path, which runs once, on the thread of the call that reaches the step,
-/// and may block until the test releases it; and a switch that takes the
-/// native rename away from one workspace's publications. Compiled for this
-/// crate's tests and for downstream test builds that enable `test-hooks`.
+/// [`crate::Workspace::publish_recovered_original`],
+/// [`crate::Workspace::reprove_recovered_draft`]): a hook at a named step of
+/// a stage or a reproof, keyed by the workspace's drafts directory and the
+/// path the step names ([`Step`]), which runs once, on the thread of the
+/// call that reaches the step, and may block until the test releases it;
+/// and a switch that takes the native rename away from one workspace's
+/// publications. Compiled for this crate's tests and for downstream test
+/// builds that enable `test-hooks`.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod recovered_original_hooks {
@@ -2149,20 +2387,25 @@ pub mod recovered_original_hooks {
 
     use crate::Workspace;
 
-    /// Where in a stage a hook runs.
+    /// Where in a stage or a reproof a hook runs, and what path keys it.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum Step {
         /// In [`Workspace::stage_recovered_original`], with the side's first
         /// chunk read through the look's handle and written into the stage,
-        /// before the next read.
+        /// before the next read. Keyed by the side's path.
         Streamed,
+        /// In [`Workspace::reprove_recovered_draft`], with the first chunk
+        /// of the draft's `original.bin` read through the reproof's handle
+        /// and no lock of the draft store held, before the next read. Keyed
+        /// by the draft's name.
+        Rehashed,
     }
 
     type Key = (PathBuf, String, Step);
     type Hook = Box<dyn FnOnce() + Send>;
     static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
 
-    /// Removes its hook if no stage ran it.
+    /// Removes its hook if no call ran it.
     pub struct HookGuard(Key);
 
     impl Drop for HookGuard {
@@ -2174,8 +2417,9 @@ pub mod recovered_original_hooks {
         }
     }
 
-    /// Run `hook` once when a stage of the side at `rel` in `workspace`
-    /// reaches `step`.
+    /// Run `hook` once when a call in `workspace` reaches `step` for `rel`:
+    /// the side's path for [`Step::Streamed`], the draft's name for
+    /// [`Step::Rehashed`].
     pub fn at(
         workspace: &Workspace,
         rel: &str,

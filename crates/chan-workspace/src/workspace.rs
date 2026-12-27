@@ -5100,6 +5100,48 @@ impl Workspace {
         Ok(kept)
     }
 
+    /// Prove again, verify-only, that the draft `name` holds `payload` under
+    /// the lifetime ID `id`, as this workspace object kept it
+    /// ([`Self::keep_recovered_draft`], `payload` the primary's name and the
+    /// text) or published it ([`Self::publish_recovered_original`], `payload`
+    /// the note and the stage's size and SHA-256), for a caller about to act
+    /// on that draft holding the payload durably. Nothing is created,
+    /// written, renamed or removed, at the name or any other, and nothing
+    /// this object remembers of its drafts is forgotten or added.
+    ///
+    /// An original's `original.bin` is read whole first, through one handle
+    /// opened without following a link, with no lock of the draft store
+    /// held, so a keep or a publication never waits behind the read; it must
+    /// hold the payload's size in bytes, with its SHA-256. Then, under the
+    /// store's locks, the name must be remembered under `id` for the same
+    /// kind and payload. For an original, the file read must be the one its
+    /// stage made, unchanged, and the draft must still hold the very
+    /// directory and files its stage made, each unwritten, which are synced
+    /// and looked at again as a publication's reuse proves them; for a text,
+    /// the marker must carry `id` and the primary hold exactly the text,
+    /// synced and looked at again as a keep proves them.
+    ///
+    /// [`RecoveredDraft::Proven`](crate::RecoveredDraft::Proven) is all of
+    /// that with every sync of this call returned success.
+    /// [`RecoveredDraft::Unproven`](crate::RecoveredDraft::Unproven), with
+    /// `id` as given, is every refusal: a name gone or changed, another ID or
+    /// payload, a draft this object did not publish, or a sync that failed,
+    /// never `PathAlreadyExists`. An invalid name, and an unavailable root or
+    /// draft store, are the errors [`Self::keep_recovered_draft`] answers.
+    pub fn reprove_recovered_draft(
+        &self,
+        name: &str,
+        id: &str,
+        payload: crate::RecoveredPayload<'_>,
+    ) -> Result<crate::RecoveredDraft> {
+        self.ensure_root_available()?;
+        let proven = self.draft_store()?.reprove(name, id, payload)?;
+        if let crate::RecoveredDraft::Proven { id } = &proven {
+            self.draft_operations.observe_id(name, id);
+        }
+        Ok(proven)
+    }
+
     /// Create an empty draft directory with its lifetime marker in the
     /// sidecar, leaving the user root alone. Until a primary file exists in
     /// it the draft lists as broken, so production creates a draft through
@@ -23332,7 +23374,7 @@ mod recovered_original_tests {
 
     /// Write `bytes` over the start of the file at `path`, in place, its
     /// length kept, once a write is stamped later than the file's times.
-    fn write_in_place(path: &Path, bytes: &[u8]) {
+    pub(super) fn write_in_place(path: &Path, bytes: &[u8]) {
         use std::io::Write as _;
         wait_until_writes_are_stamped_after(path);
         let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
@@ -23341,7 +23383,7 @@ mod recovered_original_tests {
 
     /// The entries of the workspace's drafts staging directory, none where
     /// it was never made.
-    fn staging_entries(workspace: &Workspace) -> Vec<String> {
+    pub(super) fn staging_entries(workspace: &Workspace) -> Vec<String> {
         let staging = workspace
             .drafts_dir()
             .parent()
@@ -23756,6 +23798,565 @@ mod recovered_original_tests {
                 "{leaf} written in place: {taken:?}"
             );
             assert_eq!(std::fs::read(&file).unwrap()[0], b'~', "{leaf}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod recovered_draft_reproof_tests {
+    use super::recovered_original_tests::{staging_entries, write_in_place};
+    use super::reported_create_tests::{entries, workspace};
+    use super::*;
+    use crate::file_identity::{self, FileId, NodeId};
+    use crate::recovered_original_hooks::{self, Step};
+    use crate::{RecoveredDraft, RecoveredPayload};
+    use sha2::{Digest, Sha256};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const NOTE: &str = "Kept from `notes/a.md` when its conflict was resolved.";
+
+    /// The text the kept drafts of these tests hold.
+    const TEXT: &str = "# the only copy\n";
+
+    /// The bytes the originals of these tests hold.
+    const ORIGINAL: &[u8] = b"\xff\xfenot text\r\n\x00the original\n";
+
+    /// A lifetime ID no draft of these tests has.
+    const OTHER_ID: &str = "v1:0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn text(content: &str) -> RecoveredPayload<'_> {
+        RecoveredPayload::Text {
+            primary_leaf: "draft.md",
+            content,
+        }
+    }
+
+    /// The lifetime ID of the draft `name`, kept holding [`TEXT`].
+    fn keep(workspace: &Workspace, name: &str) -> String {
+        match workspace.keep_recovered_draft(name, "draft.md", TEXT) {
+            Ok(RecoveredDraft::Proven { id }) => id,
+            other => panic!("keeping {name}: {other:?}"),
+        }
+    }
+
+    /// The lifetime ID and the payload of the draft `name`, published from a
+    /// stage of the file `a.md` of the workspace root `root`, written with
+    /// [`ORIGINAL`] first.
+    fn publish(
+        workspace: &Workspace,
+        root: &Path,
+        name: &str,
+    ) -> (String, RecoveredPayload<'static>) {
+        std::fs::write(root.join("a.md"), ORIGINAL).unwrap();
+        let side = workspace.classify_side("a.md");
+        let mut staged = workspace
+            .stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes())
+            .unwrap_or_else(|error| panic!("staging {name} was refused: {error}"));
+        let payload = RecoveredPayload::Original {
+            note: NOTE,
+            size: staged.size(),
+            sha256: staged.sha256(),
+        };
+        match workspace.publish_recovered_original(&mut staged, name) {
+            Ok(RecoveredDraft::Proven { id }) => (id, payload),
+            other => panic!("publishing {name}: {other:?}"),
+        }
+    }
+
+    /// What a look at the draft `name` finds now: its directory, and each of
+    /// its files `leaves`.
+    fn marks(workspace: &Workspace, name: &str, leaves: &[&str]) -> (NodeId, Vec<FileId>) {
+        let drafts = cap_std::fs::Dir::open_ambient_dir(
+            workspace.drafts_dir(),
+            cap_std::ambient_authority(),
+        )
+        .unwrap();
+        let dir = file_identity::dir_at(&drafts, OsStr::new(name))
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} is a directory"));
+        let draft = drafts.open_dir(name).unwrap();
+        let files = leaves
+            .iter()
+            .map(|leaf| {
+                file_identity::file_at(&draft, OsStr::new(leaf))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{leaf} of {name} is a regular file"))
+            })
+            .collect();
+        (dir, files)
+    }
+
+    /// The store root the drafts directory is in.
+    fn store_root(workspace: &Workspace) -> PathBuf {
+        workspace.drafts_dir().parent().unwrap().to_path_buf()
+    }
+
+    #[track_caller]
+    fn assert_proven(answer: &Result<RecoveredDraft>, id: &str, case: &str) {
+        assert!(
+            matches!(answer, Ok(RecoveredDraft::Proven { id: proven }) if proven == id),
+            "{case}: {answer:?}"
+        );
+    }
+
+    #[track_caller]
+    fn assert_unproven(answer: &Result<RecoveredDraft>, id: &str, case: &str) {
+        assert!(
+            matches!(answer, Ok(RecoveredDraft::Unproven { id: unproven, .. }) if unproven == id),
+            "{case}: {answer:?}"
+        );
+    }
+
+    /// A kept text reproves as proven under its ID, and the reproof copies
+    /// and writes nothing: the drafts directory and the draft list the same
+    /// entries, nothing is staged, and the draft's directory, marker and
+    /// primary are the very ones they were, each unwritten.
+    #[test]
+    fn a_kept_text_reproves_proven_with_nothing_copied_or_written() {
+        let (_cfg, _root, workspace) = workspace();
+        let id = keep(&workspace, "kept");
+        let leaves = [drafts::WORKSPACE_ID_FILE, "draft.md"];
+        let draft = workspace.drafts_dir().join("kept");
+        let listed = (entries(workspace.drafts_dir()), entries(&draft));
+        let before = marks(&workspace, "kept", &leaves);
+
+        let reproved = workspace.reprove_recovered_draft("kept", &id, text(TEXT));
+
+        assert_proven(&reproved, &id, "a kept text");
+        assert_eq!((entries(workspace.drafts_dir()), entries(&draft)), listed);
+        assert_eq!(marks(&workspace, "kept", &leaves), before);
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A published original reproves as proven under its ID, and the
+    /// reproof copies and writes nothing: the same listings, nothing staged,
+    /// and the draft's directory, marker, `draft.md` and `original.bin` the
+    /// very ones they were, each unwritten.
+    #[test]
+    fn a_published_original_reproves_proven_with_nothing_copied_or_written() {
+        let (_cfg, root, workspace) = workspace();
+        let (id, payload) = publish(&workspace, root.path(), "original");
+        let leaves = [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"];
+        let draft = workspace.drafts_dir().join("original");
+        let listed = (entries(workspace.drafts_dir()), entries(&draft));
+        let before = marks(&workspace, "original", &leaves);
+
+        let reproved = workspace.reprove_recovered_draft("original", &id, payload);
+
+        assert_proven(&reproved, &id, "a published original");
+        assert_eq!((entries(workspace.drafts_dir()), entries(&draft)), listed);
+        assert_eq!(marks(&workspace, "original", &leaves), before);
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A draft whose directory was renamed out of the drafts directory is
+    /// unproven, a text and an original alike, and nothing is made at its
+    /// name or at any other; the store still remembers it, so once it is
+    /// back it reproves as proven.
+    #[test]
+    fn a_draft_renamed_out_of_the_drafts_directory_is_unproven_and_nothing_is_made() {
+        let (_cfg, root, workspace) = workspace();
+        let text_id = keep(&workspace, "kept");
+        let (original_id, original) = publish(&workspace, root.path(), "original");
+        for (name, id, payload) in [
+            ("kept", text_id.as_str(), text(TEXT)),
+            ("original", original_id.as_str(), original),
+        ] {
+            let aside = store_root(&workspace).join(format!("{name}.aside"));
+            std::fs::rename(workspace.drafts_dir().join(name), &aside).unwrap();
+            let listed = entries(workspace.drafts_dir());
+
+            let reproved = workspace.reprove_recovered_draft(name, id, payload);
+
+            assert_eq!(
+                entries(workspace.drafts_dir()),
+                listed,
+                "{name}: nothing is made at the name or any other"
+            );
+            assert_unproven(&reproved, id, &format!("{name} gone"));
+            std::fs::rename(&aside, workspace.drafts_dir().join(name)).unwrap();
+            let back = workspace.reprove_recovered_draft(name, id, payload);
+            assert_proven(&back, id, &format!("{name} renamed back"));
+        }
+    }
+
+    /// A draft with a file written since it was kept or published is
+    /// unproven, and the drafts directory lists the same entries: a text's
+    /// primary, a text's marker given another ID, and an original's
+    /// `original.bin` with other bytes of the same length, its `draft.md`
+    /// and its marker given another ID. So is an `original.bin` written in
+    /// place with its marks as they were, which a look cannot tell from no
+    /// write (a write within a tick of the file system's clock, here its
+    /// modification time set back and its change time answered as it was
+    /// by the file-number seam): only its bytes tell.
+    #[test]
+    fn a_draft_written_since_it_was_kept_or_published_is_unproven() {
+        let (_cfg, root, workspace) = workspace();
+        let other_marker = format!("{OTHER_ID}\n");
+        for (name, original, leaf, bytes) in [
+            ("text-primary", false, "draft.md", "~"),
+            (
+                "text-marker",
+                false,
+                drafts::WORKSPACE_ID_FILE,
+                other_marker.as_str(),
+            ),
+            ("original-bytes", true, "original.bin", "~"),
+            ("original-note", true, "draft.md", "~"),
+            (
+                "original-marker",
+                true,
+                drafts::WORKSPACE_ID_FILE,
+                other_marker.as_str(),
+            ),
+        ] {
+            let (id, payload) = if original {
+                publish(&workspace, root.path(), name)
+            } else {
+                (keep(&workspace, name), text(TEXT))
+            };
+            write_in_place(
+                &workspace.drafts_dir().join(name).join(leaf),
+                bytes.as_bytes(),
+            );
+            let listed = entries(workspace.drafts_dir());
+
+            let reproved = workspace.reprove_recovered_draft(name, &id, payload);
+
+            assert_unproven(&reproved, &id, &format!("{leaf} of {name} written"));
+            assert_eq!(entries(workspace.drafts_dir()), listed, "{name}");
+        }
+
+        let name = "original-marks-kept";
+        let (id, payload) = publish(&workspace, root.path(), name);
+        let file = workspace.drafts_dir().join(name).join("original.bin");
+        let before = marks(&workspace, name, &["original.bin"]).1[0];
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        write_in_place(&file, b"~");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let written = marks(&workspace, name, &["original.bin"]).1[0];
+        let _reuse = file_identity::reuse_hooks::arm(before, written, false, true);
+        assert_eq!(
+            marks(&workspace, name, &["original.bin"]).1[0],
+            before,
+            "a look finds the marks of original.bin as they were"
+        );
+        let listed = entries(workspace.drafts_dir());
+
+        let reproved = workspace.reprove_recovered_draft(name, &id, payload);
+
+        assert_unproven(&reproved, &id, "original.bin written with its marks kept");
+        assert_eq!(entries(workspace.drafts_dir()), listed, "{name}");
+    }
+
+    /// The right name with another ID or payload is unproven: a text under
+    /// another ID or with another text, an original under another ID or
+    /// with another note, digest or size, an original's payload at a text's
+    /// name and a text's at an original's. Nothing is made, and the store
+    /// still remembers both drafts.
+    #[test]
+    fn another_id_or_payload_at_a_kept_name_is_unproven() {
+        let (_cfg, root, workspace) = workspace();
+        let text_id = keep(&workspace, "kept");
+        let (original_id, original) = publish(&workspace, root.path(), "original");
+        let RecoveredPayload::Original { size, sha256, .. } = original else {
+            panic!("an original's payload: {original:?}");
+        };
+        let other_digest = RecoveredPayload::Original {
+            note: NOTE,
+            size,
+            sha256: Sha256::digest(b"other bytes").into(),
+        };
+        let other_note = RecoveredPayload::Original {
+            note: "Another note.",
+            size,
+            sha256,
+        };
+        let other_size = RecoveredPayload::Original {
+            note: NOTE,
+            size: size + 1,
+            sha256,
+        };
+        let listed = entries(workspace.drafts_dir());
+        for (name, id, payload, case) in [
+            ("kept", OTHER_ID, text(TEXT), "a text under another ID"),
+            (
+                "kept",
+                text_id.as_str(),
+                text("# another text\n"),
+                "another text",
+            ),
+            (
+                "kept",
+                text_id.as_str(),
+                original,
+                "an original at a text's name",
+            ),
+            (
+                "original",
+                OTHER_ID,
+                original,
+                "an original under another ID",
+            ),
+            ("original", original_id.as_str(), other_note, "another note"),
+            (
+                "original",
+                original_id.as_str(),
+                other_digest,
+                "another digest",
+            ),
+            ("original", original_id.as_str(), other_size, "another size"),
+            (
+                "original",
+                original_id.as_str(),
+                text(TEXT),
+                "a text at an original's name",
+            ),
+        ] {
+            let reproved = workspace.reprove_recovered_draft(name, id, payload);
+
+            assert_unproven(&reproved, id, case);
+            assert_eq!(entries(workspace.drafts_dir()), listed, "{case}");
+        }
+        for (name, id, payload) in [
+            ("kept", text_id.as_str(), text(TEXT)),
+            ("original", original_id.as_str(), original),
+        ] {
+            let reproved = workspace.reprove_recovered_draft(name, id, payload);
+            assert_proven(&reproved, id, &format!("{name} still remembered"));
+        }
+    }
+
+    /// A draft this workspace object did not publish is unproven, also with
+    /// the right marker and files, and is not remembered after: one
+    /// `create_draft` made holding the text, a text made by hand, an
+    /// original an earlier workspace object on the same root published, and
+    /// a copy of it made by hand. Nothing is made.
+    #[test]
+    fn a_draft_this_workspace_object_did_not_publish_is_unproven() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let earlier = library.open_workspace(root.path()).unwrap();
+        let (earlier_id, original) = publish(&earlier, root.path(), "earlier");
+        drop(earlier);
+        let workspace = library.open_workspace(root.path()).unwrap();
+        let created = workspace.create_draft("created", "draft.md", TEXT).unwrap();
+        let hand_id = format!("v1:{}", "1".repeat(64));
+        let by_hand = workspace.drafts_dir().join("by-hand");
+        std::fs::create_dir(&by_hand).unwrap();
+        std::fs::write(
+            by_hand.join(drafts::WORKSPACE_ID_FILE),
+            format!("{hand_id}\n"),
+        )
+        .unwrap();
+        std::fs::write(by_hand.join("draft.md"), TEXT).unwrap();
+        let copied = workspace.drafts_dir().join("copied");
+        std::fs::create_dir(&copied).unwrap();
+        for leaf in [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"] {
+            std::fs::copy(
+                workspace.drafts_dir().join("earlier").join(leaf),
+                copied.join(leaf),
+            )
+            .unwrap();
+        }
+        let listed = entries(workspace.drafts_dir());
+        for (name, id, payload, case) in [
+            (
+                "created",
+                created.as_str(),
+                text(TEXT),
+                "a draft create_draft made",
+            ),
+            (
+                "by-hand",
+                hand_id.as_str(),
+                text(TEXT),
+                "a text made by hand",
+            ),
+            (
+                "earlier",
+                earlier_id.as_str(),
+                original,
+                "an original an earlier workspace object published",
+            ),
+            (
+                "copied",
+                earlier_id.as_str(),
+                original,
+                "an original copied by hand",
+            ),
+        ] {
+            for attempt in ["first", "second"] {
+                let reproved = workspace.reprove_recovered_draft(name, id, payload);
+
+                assert_unproven(&reproved, id, &format!("{case}, {attempt} reproof"));
+                assert_eq!(entries(workspace.drafts_dir()), listed, "{case}");
+            }
+        }
+    }
+
+    /// A reproof reads an original with no lock of the draft store held:
+    /// with its read held after the first chunk, a text keep on another
+    /// thread completes, and the reproof then proves the draft.
+    #[test]
+    fn a_text_keep_completes_while_a_reproofs_read_of_the_original_is_held() {
+        let (_cfg, root, workspace) = workspace();
+        let (id, payload) = publish(&workspace, root.path(), "original");
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let _hold =
+            recovered_original_hooks::at(&workspace, "original", Step::Rehashed, move || {
+                let _ = reached_tx.send(());
+                let _ = release_rx.recv();
+            });
+        let reproving = {
+            let workspace = workspace.clone();
+            let id = id.clone();
+            std::thread::spawn(move || workspace.reprove_recovered_draft("original", &id, payload))
+        };
+        reached_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the reproof's read reached its hold");
+        let (kept_tx, kept_rx) = mpsc::channel();
+        let keeping = {
+            let workspace = workspace.clone();
+            std::thread::spawn(move || {
+                let _ = kept_tx.send(workspace.keep_recovered_draft("text", "draft.md", TEXT));
+            })
+        };
+
+        let kept = kept_rx.recv_timeout(Duration::from_secs(10));
+        let _ = release_tx.send(());
+
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(_) => panic!("the text keep waited behind the reproof's held read"),
+        };
+        assert!(
+            matches!(kept, Ok(RecoveredDraft::Proven { .. })),
+            "{kept:?}"
+        );
+        keeping.join().unwrap();
+        let reproved = reproving.join().unwrap();
+        assert_proven(&reproved, &id, "the reproof once its read is released");
+    }
+
+    /// A reproof whose read of `original.bin` was of another file than the
+    /// one its name holds under the store's locks is unproven: a file with
+    /// the same bytes renamed over `original.bin` while it is read, and a
+    /// copy of the draft in a directory put at its name, read in place of
+    /// the draft's own, which is put back at the name while it is read, its
+    /// directory and files the very ones they were, unwritten.
+    #[test]
+    fn a_reproof_that_read_another_file_than_the_name_holds_is_unproven() {
+        let (_cfg, root, workspace) = workspace();
+        let (id, payload) = publish(&workspace, root.path(), "replaced");
+        let target = workspace.drafts_dir().join("replaced").join("original.bin");
+        let replacement = store_root(&workspace).join("replacement.bin");
+        let replaced = target.clone();
+        let _hold =
+            recovered_original_hooks::at(&workspace, "replaced", Step::Rehashed, move || {
+                std::fs::write(&replacement, ORIGINAL).unwrap();
+                std::fs::rename(&replacement, &replaced).unwrap();
+            });
+        let listed = entries(workspace.drafts_dir());
+
+        let reproved = workspace.reprove_recovered_draft("replaced", &id, payload);
+
+        assert_unproven(&reproved, &id, "original.bin replaced while it was read");
+        assert_eq!(entries(workspace.drafts_dir()), listed);
+        assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
+
+        let (id, payload) = publish(&workspace, root.path(), "swapped");
+        let leaves = [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"];
+        let before = marks(&workspace, "swapped", &leaves);
+        let draft = workspace.drafts_dir().join("swapped");
+        let aside = store_root(&workspace).join("swapped.aside");
+        std::fs::rename(&draft, &aside).unwrap();
+        std::fs::create_dir(&draft).unwrap();
+        for leaf in leaves {
+            std::fs::copy(aside.join(leaf), draft.join(leaf)).unwrap();
+        }
+        let copy = store_root(&workspace).join("swapped.copy");
+        let (at, own) = (draft.clone(), aside.clone());
+        let _hold =
+            recovered_original_hooks::at(&workspace, "swapped", Step::Rehashed, move || {
+                std::fs::rename(&at, &copy).unwrap();
+                std::fs::rename(&own, &at).unwrap();
+            });
+
+        let reproved = workspace.reprove_recovered_draft("swapped", &id, payload);
+
+        assert_eq!(
+            marks(&workspace, "swapped", &leaves),
+            before,
+            "the name holds the draft's own directory and files again, unwritten"
+        );
+        assert_unproven(
+            &reproved,
+            &id,
+            "the read was of a copy in another directory",
+        );
+    }
+
+    /// An invalid name, an invalid or protected primary name, and a
+    /// standalone store are the errors a keep answers for them.
+    #[test]
+    fn a_reproof_answers_a_keeps_errors_for_an_invalid_name_and_a_standalone_store() {
+        let (_cfg, _root, workspace) = workspace();
+        let original = RecoveredPayload::Original {
+            note: NOTE,
+            size: 1,
+            sha256: [0; 32],
+        };
+        let mut cases = Vec::new();
+        for name in ["", "a/b", ".."] {
+            for payload in [text(TEXT), original] {
+                cases.push((name, payload, "draft.md"));
+            }
+        }
+        for leaf in ["", "a/b", drafts::WORKSPACE_ID_FILE] {
+            let payload = RecoveredPayload::Text {
+                primary_leaf: leaf,
+                content: TEXT,
+            };
+            cases.push(("draft", payload, leaf));
+        }
+        for (name, payload, leaf) in cases {
+            let reproved = workspace.reprove_recovered_draft(name, OTHER_ID, payload);
+            let kept = workspace.keep_recovered_draft(name, leaf, TEXT);
+
+            assert!(reproved.is_err(), "{name:?} {payload:?}: {reproved:?}");
+            assert_eq!(
+                format!("{:?}", reproved.err()),
+                format!("{:?}", kept.err()),
+                "{name:?} {payload:?}"
+            );
+        }
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+
+        let state = tempfile::TempDir::new().unwrap();
+        let store = crate::DraftStore::open(state.path()).unwrap();
+        for payload in [text(TEXT), original] {
+            let reproved = store.reprove("draft", OTHER_ID, payload);
+            let kept = store.keep_recovered("draft", "draft.md", TEXT);
+
+            assert!(reproved.is_err(), "standalone {payload:?}: {reproved:?}");
+            assert_eq!(
+                format!("{:?}", reproved.err()),
+                format!("{:?}", kept.err()),
+                "standalone {payload:?}"
+            );
         }
     }
 }
