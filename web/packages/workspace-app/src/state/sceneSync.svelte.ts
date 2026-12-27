@@ -340,6 +340,10 @@ const BOARD_STOP_REASONS = new Set(["move-unverified", "client-id-in-use"]);
 const BOARD_STOPPED_REASON =
   "the server could not confirm this drawing's live session, so its edits stay in this tab; close and reopen it to edit it live again";
 
+/// The save line of a write a board's follow of a move holds
+/// (`boardRefusesClassicWrite`), until the follow proves where the file is.
+const BOARD_FOLLOW_REASON = "this drawing's file is moving, so its edits stay in this tab until the server says where it is";
+
 /// Error reasons with which the server refuses a push whole and applies
 /// none of it: a move holds the session it wrote for its rename (`moving`),
 /// the server holds its editors for a storage reset (`resetting`), the
@@ -460,7 +464,9 @@ function resolutionOutAt(path: string, out: boolean): void {
 /// (`boardDial`): the board's client id, whether a server ever echoed it,
 /// whether the life runs as a legacy board, and the terminal stop. And the
 /// board's follow of a move of its file, which a session of the life that
-/// takes the board after a switch to Source or a remount goes on with.
+/// takes the board after a switch to Source or a remount goes on with, and
+/// which the record carries on itself on a socket of its own while no
+/// session of the life is live (`RecordFollow`).
 type BoardRecord = {
   readonly tabId: string;
   readonly lifetime: string;
@@ -479,6 +485,9 @@ type BoardRecord = {
   stopped: boolean;
   /// The move of the board's file the life follows, null with none.
   follow: BoardFollow | null;
+  /// The record's own socket that carries the follow on while no session of
+  /// the life is live (`followOnRecord`), null with none.
+  own: RecordFollow | null;
 };
 
 /// A board's follow of a move of its file. It starts from the server's word
@@ -581,6 +590,20 @@ function judgeBoardMoved(follow: BoardFollow | null, attempt: BoardAttempt, f: E
   return attempt.answered && follow?.phase !== "probe" ? { kind: "redial", hint: true } : FOLLOW_STOP;
 }
 
+/// Take a move answered at Done on `follow`, `record`'s: its destination is
+/// probed next, and the server, which resolved the move by the board's id,
+/// bound that id. False, with nothing taken, for a move the follow already
+/// took or one past the limit, either of which stops the board.
+function hopBoardFollow(record: BoardRecord, follow: BoardFollow, hop: { readonly to: string; readonly intent: string }): boolean {
+  if (follow.hops.includes(hop.intent) || follow.hops.length >= BOARD_FOLLOW_MAX_HOPS) return false;
+  follow.hops.push(hop.intent);
+  follow.phase = "probe";
+  follow.target = hop.to;
+  follow.evidence = "done";
+  record.admitted = true;
+  return true;
+}
+
 /// Board records by tab life.
 const boardRecords = new Map<string, BoardRecord>();
 
@@ -588,28 +611,65 @@ const boardRecords = new Map<string, BoardRecord>();
 function boardRecordOf(tab: FileTab): BoardRecord {
   let record = boardRecords.get(tab.tabLifetimeId);
   if (record === undefined) {
-    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, client: null, admitted: false, legacy: false, stopped: false, follow: null };
+    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, client: null, admitted: false, legacy: false, stopped: false, follow: null, own: null };
     boardRecords.set(tab.tabLifetimeId, record);
   }
   return record;
 }
 
-/// Whether `record`'s life holds every classic write of its tab's text: its
-/// board follows a move of its file, which may have left the path the tab is
-/// at, or the server could not bind the board (`stopOnRecord`), whose edits
-/// stay in the tab until the person reopens or reloads it. A session's
-/// degrade, a socket's silence and a save's wait all leave this standing, so
-/// no path to the classic write is open meanwhile. A record holding claims
-/// alone holds nothing.
-function boardHoldsClassicWrite(record: BoardRecord): boolean {
-  return record.follow !== null || record.stopped;
+/// The tab of `record`'s life as the layout holds it, null once that life
+/// closed, also where a tab reopened under its id since.
+function tabOfRecord(record: BoardRecord): FileTab | null {
+  const tab = liveFileTabById(record.tabId);
+  return tab !== null && tab.tabLifetimeId === record.lifetime ? tab : null;
 }
 
-/// Drop the records of tab `tabId` from every life but `kept`: the tab
-/// closed (`kept` undefined), or a new life took its id.
+/// Whether `record`'s follow is of the file its tab is at: the tab of the
+/// life is open where the follow started, with no rename followed since. A
+/// tab a rename of the page's took elsewhere has left the follow behind.
+function followIsCurrent(record: BoardRecord): boolean {
+  const follow = record.follow;
+  const tab = tabOfRecord(record);
+  return follow !== null && tab !== null && tab.path === follow.from && renamesFollowed(tab.id) === follow.renames;
+}
+
+/// Why `record`'s life holds every classic write of its tab's text, as its
+/// save line says it, or null where it holds none: its board follows a move
+/// of the file the tab is at, which may have left that path, or the server
+/// could not bind the board (`stopOnRecord`), whose edits stay in the tab
+/// until the person reopens or reloads it. A session's degrade, a socket's
+/// silence and a save's wait all leave this standing, so no path to the
+/// classic write is open meanwhile. A record holding claims alone holds
+/// nothing.
+function boardHoldReason(record: BoardRecord): string | null {
+  if (record.stopped) return BOARD_STOPPED_REASON;
+  return followIsCurrent(record) ? BOARD_FOLLOW_REASON : null;
+}
+
+/// Whether `record`'s life holds a classic write of its tab's text asked for
+/// now (`boardHoldReason`), saying why on the tab's save line where it does,
+/// so a Cmd+S or an autosave it holds is never refused unsaid.
+function boardRefusesClassicWrite(record: BoardRecord): boolean {
+  const reason = boardHoldReason(record);
+  if (reason === null) return false;
+  const tab = tabOfRecord(record);
+  if (tab !== null) tab.saveError = reason;
+  return true;
+}
+
+/// Take the follow's line off `tab`'s save line: the follow it named ended.
+function endFollowLine(tab: FileTab): void {
+  if (tab.saveError === BOARD_FOLLOW_REASON) tab.saveError = null;
+}
+
+/// Drop the records of tab `tabId` from every life but `kept`, with any
+/// socket of their own: the tab closed (`kept` undefined), or a new life
+/// took its id.
 function dropEndedBoardRecords(tabId: string, kept: string | undefined): void {
   for (const [lifetime, record] of boardRecords) {
-    if (record.tabId === tabId && lifetime !== kept) boardRecords.delete(lifetime);
+    if (record.tabId !== tabId || lifetime === kept) continue;
+    record.own?.close();
+    boardRecords.delete(lifetime);
   }
 }
 
@@ -1816,11 +1876,14 @@ export class SceneSession {
 
   /// A session that stops retrying has no authority left to confirm a claim.
   /// The stop is an end of the session, and its first end settles the tab's
-  /// unsaved mark.
+  /// unsaved mark. A follow of its board's goes on, on the record's own
+  /// socket: the session dials no more, and the follow alone proves where
+  /// the file is that the tab's held text is written to.
   private stopRetrying(): void {
     this.settleMarkAtEnd();
     this.retryStopped = true;
     this.appStateClaim = null;
+    followOnRecord(this.record);
   }
 
   /// The unsaved mark where this session ends: a stop for good or a release.
@@ -1953,10 +2016,18 @@ export class SceneSession {
     this.checkFlushWaiters();
   }
 
-  /// Whether the life this session is of holds every classic write of its
-  /// tab (`boardHoldsClassicWrite`).
-  holdsClassicWrite(): boolean {
-    return boardHoldsClassicWrite(this.record);
+  /// Whether the life this session is of holds a classic write of its tab
+  /// asked for now, saying why on the save line (`boardRefusesClassicWrite`).
+  refusesClassicWrite(): boolean {
+    return boardRefusesClassicWrite(this.record);
+  }
+
+  /// Whether this session carries `record`'s follow: it is of that record's
+  /// life and still dials. One released, or one that stopped retrying (the
+  /// server closed it, or refused it for good), carries none, and the record
+  /// carries the follow on itself (`followOnRecord`).
+  carriesFollowOf(record: BoardRecord): boolean {
+    return this.record === record && !this.closedByUs && !this.retryStopped;
   }
 
   /// Whether the session sends no push for now and its board keeps what it
@@ -2293,17 +2364,10 @@ export class SceneSession {
     const record = this.record;
     switch (verdict.kind) {
       case "hop": {
-        const follow = record.follow ?? this.startFollow("none");
-        if (follow.hops.includes(verdict.intent) || follow.hops.length >= BOARD_FOLLOW_MAX_HOPS) {
+        if (!hopBoardFollow(record, record.follow ?? this.startFollow("none"), verdict)) {
           this.stopOnRecord();
           return;
         }
-        follow.hops.push(verdict.intent);
-        follow.phase = "probe";
-        follow.target = verdict.to;
-        follow.evidence = "done";
-        // The server resolved the move by the board's id: it bound that id.
-        record.admitted = true;
         this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
         this.endAttempt();
         return;
@@ -2356,6 +2420,7 @@ export class SceneSession {
       return false;
     }
     this.record.follow = null;
+    endFollowLine(this.tab);
     if (verdict?.kind !== "commit") return true;
     if (renamesFollowed(this.tabId) !== follow.renames ||
         !followTabToPath(this.tabId, this.record.lifetime, this.path, follow.target)) {
@@ -2528,6 +2593,7 @@ export class SceneSession {
       const verdict = judgeBoardAnswer(this.record.follow, this.attempt(), f);
       if (verdict?.kind === "absent") {
         this.record.follow = null;
+        endFollowLine(this.tab);
       } else if (verdict !== null) {
         this.takeFollowVerdict(verdict);
         return;
@@ -2989,9 +3055,12 @@ export class SceneSession {
     // where what the flush writes is in the buffer: the board adopted this
     // session's scene and made each change the authority has not written
     // (`handedUnwritten`). A buffer that lacks one would be written over it by
-    // a save naming the flush's time, and the save is asked instead.
+    // a save naming the flush's time, and the save is asked instead. A board
+    // that follows a move keeps no socket: the follow's socket is a lookup or
+    // a probe, which the record dials again itself, and one socket carries
+    // the board's id at a time.
     const flushOfOwnPush = this.serverDirty && this.boardAdopted && !this.handedUnwritten;
-    const awaitAnswer = untilAnswered && (this.pushInFlight || flushOfOwnPush) &&
+    const awaitAnswer = untilAnswered && this.record.follow === null && (this.pushInFlight || flushOfOwnPush) &&
       this.ws !== null && this.ws.readyState === WebSocket.OPEN;
     this.settleMarkAtEnd();
     this.closedByUs = true;
@@ -3027,6 +3096,9 @@ export class SceneSession {
     registryRevision = ++registryMoves;
     setTabDocState(this.tab, null);
     this.checkSettleWaiters();
+    // The board left for Source, or its canvas went for longer than the
+    // linger, in the middle of a follow: the record finishes it.
+    followOnRecord(this.record);
   }
 
   /// A push of this window's that changed the scene and that the authority
@@ -3161,6 +3233,21 @@ export class SceneSession {
       case "closed":
         this.endAnswerWait();
         return;
+      case "moved": {
+        // Word of a move of the file this socket dialed, read as any socket of
+        // the board's reads it. The wait ends with the socket, and the life's
+        // record follows the move on a socket of its own, so the text typed in
+        // Source goes to no path the file may have left.
+        if (this.optIn === null) return;
+        const verdict = judgeBoardAnswer(this.record.follow, this.attempt(), f)!;
+        let stops = verdict.kind === "stop";
+        if (verdict.kind === "redial" && this.record.follow === null) this.startFollow("provisional");
+        if (verdict.kind === "hop") stops = !hopBoardFollow(this.record, this.record.follow ?? this.startFollow("none"), verdict);
+        this.endAnswerWait();
+        if (stops) stopRecord(this.record);
+        else followOnRecord(this.record);
+        return;
+      }
       default:
         return;
     }
@@ -3221,6 +3308,257 @@ export class SceneSession {
   }
 }
 
+// ---- a board's follow on its record ----------------------------------------
+
+/// Carry `record`'s follow on the record's own socket where no session of
+/// the life carries it (`carriesFollowOf`): none is live, as after a switch
+/// to Source, a remount past the linger, or a session that stopped retrying,
+/// and the tab of the life is still open. Nothing where there is no follow,
+/// the board stopped, or the record's socket already carries it.
+function followOnRecord(record: BoardRecord): void {
+  if (record.follow === null || record.stopped || record.own !== null || record.client === null) return;
+  if (tabOfRecord(record) === null || registry.get(record.tabId)?.carriesFollowOf(record) === true) return;
+  record.own = new RecordFollow(record);
+}
+
+/// The stop of a board with no live session to take it (`stopOnRecord`): the
+/// record keeps it for the life, the follow ends, the record's socket closes,
+/// and the tab reads unsaved with the stopped line, its text there to
+/// download.
+function stopRecord(record: BoardRecord): void {
+  record.stopped = true;
+  record.follow = null;
+  record.own?.close();
+  const tab = tabOfRecord(record);
+  if (tab !== null) withholdLiveSave(tab, BOARD_STOPPED_REASON);
+}
+
+/// `record`'s follow ended on the record's socket, at the address a snapshot
+/// proved, or left behind by a rename the page followed: the hold it kept is
+/// gone with its line, and text the tab holds unsaved is written where the
+/// tab now is, by the write that waited (`writeSourceText`), which keeps its
+/// version and conflict checks. A session that owns the tab's saves writes
+/// it its own way.
+function followEnded(record: BoardRecord): void {
+  const tab = tabOfRecord(record);
+  if (tab === null) return;
+  endFollowLine(tab);
+  if (tab.content !== tab.saved && registry.get(tab.id)?.ownsSaves() !== true) writeSourceText(tab.id);
+}
+
+/// A board's follow carried on by its tab life's record while no session of
+/// the life is live. It dials the follow's phase on one socket of its own,
+/// with the board's id and `resume=1`, and sends nothing at all on it: no
+/// push, no cursor, no answer to a replace's challenge. It reads that socket
+/// by the board's rules (`judgeBoardAnswer`, and the echo of the id and the
+/// dialed path a first snapshot must carry), so the follow finishes with no
+/// writer: a snapshot at the path the tab is at ends it there, and one at a
+/// destination moves the tab there in one turn (`followTabToPath`), nothing
+/// applied either way (`settle`). A dial that brings no frame in time, a busy
+/// path, the server's close and its `closed` dial the phase again in backoff,
+/// never a read of the file. A session the life takes meanwhile takes the
+/// follow over, and this socket and its timers go first
+/// (`acquireSceneSession`), so one socket carries the id at a time.
+class RecordFollow {
+  private ws: WebSocket | null = null;
+  /// The path the current socket dialed: the follow's phase target then.
+  private dialedPath = "";
+  private sawFrame = false;
+  /// The frames past the hello the current socket has brought.
+  private answers = 0;
+  private backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /// Holds the first-frame timer, then the post-hello snapshot timer.
+  private attachTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(private readonly record: BoardRecord) {
+    // The first dial waits a backoff step, as a session's redial after its
+    // socket closed does.
+    this.redial();
+  }
+
+  /// Let the socket and every timer go: a session takes the follow, the
+  /// follow ended, or the life did.
+  close(): void {
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.clearAttachTimer();
+    this.closeSocket();
+    if (this.record.own === this) this.record.own = null;
+  }
+
+  /// End the current socket's attempt and dial the follow's phase in backoff.
+  private redial(): void {
+    this.closeSocket();
+    this.clearAttachTimer();
+    const delay = this.backoffMs;
+    this.backoffMs = Math.min(this.backoffMs * 2, WS_RECONNECT_BACKOFF_MAX_MS);
+    this.reconnectTimer = setTimeout(() => this.dial(), delay);
+  }
+
+  private dial(): void {
+    this.reconnectTimer = null;
+    const record = this.record;
+    if (!followIsCurrent(record)) {
+      this.leave();
+      return;
+    }
+    if (clientDetached()) return;
+    this.sawFrame = false;
+    this.answers = 0;
+    const path = record.follow!.target;
+    let ws: WebSocket;
+    try {
+      ws = createSocket(sceneWsUrl(path, { client: record.client!, resume: true }));
+    } catch {
+      this.redial();
+      return;
+    }
+    this.ws = ws;
+    this.dialedPath = path;
+    this.attachTimer = setTimeout(() => this.redial(), SCENE_ATTACH_TIMEOUT_MS);
+    ws.onmessage = (m) => this.onMessage(ws, m);
+    ws.onclose = () => {
+      if (ws === this.ws) this.redial();
+    };
+    ws.onerror = () => {
+      // onclose follows; nothing to do here.
+    };
+  }
+
+  private onMessage(ws: WebSocket, m: MessageEvent): void {
+    if (ws !== this.ws) return;
+    let f: ServerFrame;
+    try {
+      f = JSON.parse(m.data as string) as ServerFrame;
+    } catch {
+      return;
+    }
+    this.clearAttachTimer();
+    if (!this.sawFrame) {
+      this.sawFrame = true;
+      this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+      // A slow attach is no failed dial: the snapshot has the session's bound
+      // after the hello.
+      if (f.type === "hello") this.attachTimer = setTimeout(() => this.redial(), SCENE_SNAPSHOT_TIMEOUT_MS);
+    }
+    if (f.type === "hello") return;
+    this.answers += 1;
+    this.onFrame(f);
+  }
+
+  /// The current socket as its answers are read. Its first snapshot ends the
+  /// follow, so none was ever taken.
+  private attempt(): BoardAttempt {
+    return { path: this.dialedPath, client: this.record.client, firstAnswer: this.answers === 1, answered: false };
+  }
+
+  private onFrame(f: ServerFrame): void {
+    const record = this.record;
+    if (!followIsCurrent(record)) {
+      this.leave();
+      return;
+    }
+    if (f.type === "snapshot") {
+      this.onSnapshot(f);
+      return;
+    }
+    if (f.type === "closed") {
+      this.redial();
+      return;
+    }
+    // A refusal of the id stops the board, and so does a scene too large to
+    // attach, which no dial of the record's ever reads.
+    if (f.type === "error" && f.reason !== undefined &&
+        (BOARD_STOP_REASONS.has(f.reason) || (f.reason !== "attach-failed" && PERMANENT_ERROR_REASONS.has(f.reason)))) {
+      stopRecord(record);
+      return;
+    }
+    const verdict = judgeBoardAnswer(record.follow, this.attempt(), f);
+    if (verdict !== null) this.take(verdict);
+  }
+
+  private take(verdict: BoardFollowVerdict): void {
+    const record = this.record;
+    switch (verdict.kind) {
+      case "hop":
+        if (!hopBoardFollow(record, record.follow!, verdict)) {
+          stopRecord(record);
+          return;
+        }
+        this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
+        this.redial();
+        return;
+      case "stop":
+        stopRecord(record);
+        return;
+      case "redial":
+      case "absent":
+        this.redial();
+        return;
+      case "abort":
+      case "commit":
+        return;
+    }
+  }
+
+  /// A first snapshot on the record's socket. Only one that echoes the
+  /// board's id and names the path dialed is the server's word for the board;
+  /// the life was admitted, so any other stops it. One at the path the tab is
+  /// at proves the file there, and one at a destination proves the move.
+  private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>): void {
+    const record = this.record;
+    if (f.client !== record.client || f.path !== this.dialedPath) {
+      stopRecord(record);
+      return;
+    }
+    const verdict = judgeBoardAnswer(record.follow, this.attempt(), f);
+    this.settle(verdict?.kind === "commit");
+  }
+
+  /// End the follow at the address the snapshot proved, applying nothing of
+  /// it: a move publishes the tab's path, rename count, caret and missing
+  /// mark in one turn, as a session's rekey does, and the session the life
+  /// takes later dials the proved address with the record's id, `resume=1`
+  /// and its claims.
+  private settle(moved: boolean): void {
+    const record = this.record;
+    const follow = record.follow!;
+    this.close();
+    record.follow = null;
+    if (moved) followTabToPath(record.tabId, record.lifetime, follow.from, follow.target);
+    followEnded(record);
+  }
+
+  /// The tab left the follow behind, by a rename the page followed or its
+  /// close: the follow ends with nothing published.
+  private leave(): void {
+    this.close();
+    this.record.follow = null;
+    followEnded(this.record);
+  }
+
+  private clearAttachTimer(): void {
+    if (this.attachTimer !== null) clearTimeout(this.attachTimer);
+    this.attachTimer = null;
+  }
+
+  private closeSocket(): void {
+    const w = this.ws;
+    this.ws = null;
+    if (!w) return;
+    w.onopen = null;
+    w.onclose = null;
+    w.onerror = null;
+    w.onmessage = null;
+    try {
+      w.close();
+    } catch {
+      // Already closed; that is what we wanted.
+    }
+  }
+}
+
 // ---- registry --------------------------------------------------------------
 
 /// Acquire (or re-acquire within the release linger) the scene session
@@ -3252,6 +3590,9 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
   }
   releasedAwaitingAnswer.get(tab.id)?.tabTaken();
   dropEndedBoardRecords(tab.id, tab.tabLifetimeId);
+  // The session takes the follow the record carries on: the record's socket
+  // and its timers go first, so one socket carries the board's id at a time.
+  boardRecords.get(tab.tabLifetimeId)?.own?.close();
   const session = new SceneSession(tab);
   registry.set(tab.id, session);
   registryRevision = ++registryMoves;
@@ -3294,6 +3635,7 @@ export function resetSceneSyncForTests(): void {
   registry.clear();
   registryRevision = ++registryMoves;
   resolutionsOut.clear();
+  for (const record of boardRecords.values()) record.own?.close();
   boardRecords.clear();
   for (const session of [...releasedAwaitingAnswer.values()]) session.endAnswerWait(true);
   releasedAwaitingAnswer.clear();
@@ -3314,8 +3656,10 @@ registerLiveSessionKind({
     const session = registry.get(t.id);
     if (!session) return "classic";
     // A board that follows a move, or that stopped for its tab's life, has
-    // no classic write either, whatever state its session is in.
-    if (session.holdsClassicWrite()) return "refused";
+    // no classic write either, whatever state its session is in, and its
+    // save line says why at once: a flush of a follow's session proves
+    // nothing of the file the tab is at.
+    if (session.refusesClassicWrite()) return "refused";
     // A session that has stopped owning saves leaves the buffer a bound
     // canvas mirrored to the classic write, and still holds one no canvas
     // wrote.
@@ -3377,10 +3721,11 @@ registerLiveSessionKind({
     registry.get(tabId)?.tookDisk();
   },
   // The record answers with no session too: a board that left for Source,
-  // or whose canvas remounts, keeps its life's hold.
+  // or whose canvas remounts, keeps its life's hold. Each write it holds is
+  // asked here, so the tab's save line says why (`boardRefusesClassicWrite`).
   holdsClassicWrite(tabId: string, lifetime: string) {
     const record = boardRecords.get(lifetime);
-    return record !== undefined && record.tabId === tabId && boardHoldsClassicWrite(record);
+    return record !== undefined && record.tabId === tabId && boardRefusesClassicWrite(record);
   },
   // A load keeps the tab's life and its record; a close ends both. A load
   // installs the file's text the person chose, which, beside a reopen, is
