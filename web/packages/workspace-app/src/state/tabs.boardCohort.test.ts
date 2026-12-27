@@ -1021,6 +1021,50 @@ describe("a board whose session's lookup of a move on its way is refused while t
 
     expect(during).toEqual({ reads: [A], missing: true, content: text });
   });
+
+  test("a key picked during the session's lookup, which is refused while the move is out, the move answered with a durable item: the move's end asks again by one lookup with the board's id, whose answer at Done and the destination's snapshot move the tab there, and the session its host takes there pushes the key over the peer's appState", async () => {
+    const picked = { viewBackgroundColor: "#111111" };
+    const theirs = { viewBackgroundColor: "#eeeeee", gridModeEnabled: true };
+    const tab = installBoard();
+    const { session, canvas, sock, client } = liveBoard(tab);
+    sock.frame({ type: "moved", from: A, to: B, client, intent_id: intent(1), done: false });
+    const lookup = nextDial();
+    expect(dialOf(lookup), "fixture: the session looks the old path up").toEqual(followDial(A, client));
+    lookup.open();
+    lookup.hello();
+    canvas.pendingAppState = picked;
+    canvas.flushPendingLocal();
+    expect(session.closeReading().appStateClaim, "fixture: the key is claimed").toBe(true);
+    const move = await sendMove();
+    refuse(lookup);
+    await settle();
+    const dials = sceneSockets.length;
+    await move.answer("durable");
+    const again = lastSceneSocket();
+    expect({ dialed: sceneSockets.length - dials, dial: dialOf(again), reads }, "fixture: the move's end asks again by one lookup and reads nothing")
+      .toEqual({ dialed: 1, dial: followDial(A, client), reads: [] });
+    again.open();
+    again.hello();
+    again.frame({ type: "moved", from: A, to: B, client, intent_id: intent(1), done: true });
+    const probe = nextDial();
+    expect(dialOf(probe), "fixture: the record probes the destination").toEqual(followDial(B, client));
+    probe.open();
+    probe.hello();
+    probe.frame(echoedSnapshot(probe, [sceneElement("there")]));
+    await settle();
+    expect(placeOf(tab), "fixture: the record's probe moves the tab").toEqual({ path: B, renames: 1 });
+    const taken = hostAcquires(tab);
+    expect(taken, "fixture: the host takes a session at the destination").not.toBeNull();
+    const board = bindFakeCanvas(taken!);
+    const atB = lastSceneSocket();
+    expect(dialOf(atB), "fixture: the session dials the destination with the board's id").toEqual(followDial(B, client));
+    atB.open();
+    atB.hello();
+    atB.frame(echoedSnapshot(atB, [sceneElement("there")], { appState: theirs }));
+
+    expect({ pushed: atB.frames("push").map((f) => f.appState), handed: board.snapshots.at(-1)?.appState })
+      .toEqual({ pushed: [{ ...theirs, ...picked }], handed: { ...theirs, ...picked } });
+  });
 });
 
 describe("a board in Source whose record still follows a move from a path its tab has left", () => {

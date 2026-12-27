@@ -15,6 +15,7 @@ import {
   installSceneSockets,
   lastSceneSocket,
   removeSceneSockets,
+  SCENE_BUFFER,
   sceneElement,
   sceneSnapshot,
   sceneSockets,
@@ -553,5 +554,92 @@ describe("a board that follows a move or stopped, without its session", () => {
 
     expect({ writes: write.mock.calls.length, dialed: sceneSockets.length - dials, content: readTab(tab.id)?.content, ...saveLine(tab) })
       .toEqual({ writes: 0, dialed: 0, content: EDITED, unsaved: true, line: true });
+  });
+});
+
+describe("a board's picked key while its follow passes to the record", () => {
+  /// The authority's appState as a peer left it.
+  const THEIRS = { viewBackgroundColor: "#eeeeee", gridModeEnabled: true };
+
+  /// The person picks the key on the board during the lookup: no push can leave with it before the echo, so it is this window's claim.
+  function pickDuringLookup(session: SceneSession, canvas: FakeCanvas): void {
+    canvas.pendingAppState = MINE;
+    canvas.flushPendingLocal();
+    expect(session.closeReading().appStateClaim, "fixture: the key is claimed").toBe(true);
+  }
+
+  /// The lookup's socket answers with an error for good and is closed.
+  function refusedForGood(sock: FakeSceneSocket, reason: string): void {
+    sock.frame({ type: "error", reason, message: reason });
+    sock.closeFromServer(1008);
+  }
+
+  /// The host takes a session for the tab where it is now, with a board bound, and that session's socket, checked as a follow's dial at `path`, is greeted and answered by a snapshot echoed with the peer's appState: what went out on it and what the board was handed.
+  function takenAt(tab: FileTab, path: string, client: string | null) {
+    const session = acquireSceneSession(readTab(tab.id)!);
+    expect(session, "fixture: the board takes a session").not.toBeNull();
+    const canvas = bindFakeCanvas(session!);
+    const sock = greetedFollowDial(lastSceneSocket(), path, client);
+    sock.frame(echoedSnapshot(sock, [sceneElement("there")], { appState: THEIRS }));
+    return { pushed: sock.frames("push").map((f) => f.appState), handed: canvas.snapshots.at(-1)?.appState };
+  }
+
+  test("a key picked during the lookup stays claimed when the lookup is refused and the read of the old path says nothing", async () => {
+    const tab = installBoard();
+    const { session, canvas, lookup } = lookingUp(tab);
+    const read = vi.spyOn(api, "read").mockRejectedValue(new Error("network"));
+    pickDuringLookup(session, canvas);
+    refusedForGood(lookup, "attach-failed");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ read: read.mock.calls.map((c) => c[0]), claim: session.closeReading().appStateClaim }).toEqual({ read: [A], claim: true });
+  });
+
+  test("a key picked during the lookup stays claimed when the lookup's socket is lost instead (control)", async () => {
+    const tab = installBoard();
+    const { session, canvas, lookup, client } = lookingUp(tab);
+    pickDuringLookup(session, canvas);
+    lookup.closeFromServer(1006);
+    await vi.advanceTimersByTimeAsync(0);
+    const next = nextDial();
+
+    expect({ next: dialOf(next), claim: session.closeReading().appStateClaim }).toEqual({ next: followDial(A, client), claim: true });
+  });
+
+  test("a key picked during the lookup, refused with the old path there, then the record proves the move: the session taken at the destination pushes the key over the peer's appState", async () => {
+    const tab = installBoard();
+    const { session, canvas, lookup, client } = lookingUp(tab);
+    const read = vi.spyOn(api, "read").mockResolvedValue({ path: A, content: SCENE_BUFFER, mtime: 1, mtime_ns: "1000000000" } as Awaited<ReturnType<typeof api.read>>);
+    pickDuringLookup(session, canvas);
+    refusedForGood(lookup, "attach-failed");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read.mock.calls.map((c) => c[0]), "fixture: the record reads the old path").toEqual([A]);
+    const recordLookup = greetedFollowDial(nextDial(), A, client);
+    recordLookup.frame(moved(A, B, client, intent(1), true));
+    const probe = greetedFollowDial(nextDial(), B, client);
+    probe.frame(echoedSnapshot(probe, [sceneElement("there")]));
+    expect(readTab(tab.id)?.path, "fixture: the record's probe moves the tab").toBe(B);
+
+    expect(takenAt(tab, B, client)).toEqual({ pushed: [{ ...THEIRS, ...MINE }], handed: { ...THEIRS, ...MINE } });
+  });
+
+  test("a key picked during the lookup stays claimed when the lookup refuses the board for good as too large, through the record's own lookup refusing it the same way, and the session the board takes again holds it", async () => {
+    const tab = installBoard();
+    const { session, canvas, lookup, client } = lookingUp(tab);
+    pickDuringLookup(session, canvas);
+    refusedForGood(lookup, "doc-too-large");
+    const handedOver = session.closeReading().appStateClaim;
+    const recordLookup = greetedFollowDial(nextDial(), A, client);
+    refusedForGood(recordLookup, "doc-too-large");
+    const recordStopped = session.closeReading().appStateClaim;
+    sceneBoardLeft(readTab(tab.id)!);
+    readTab(tab.id)!.mode = "source";
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    readTab(tab.id)!.mode = "canvas";
+    sceneBoardBack(readTab(tab.id)!);
+    const again = acquireSceneSession(readTab(tab.id)!);
+    expect(again !== null && again !== session, "fixture: the board takes another session").toBe(true);
+
+    expect({ handedOver, recordStopped, again: again?.closeReading().appStateClaim }).toEqual({ handedOver: true, recordStopped: true, again: true });
   });
 });

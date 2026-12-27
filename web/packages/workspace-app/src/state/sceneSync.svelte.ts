@@ -1242,7 +1242,8 @@ export class SceneSession {
   /// over a peer's change of it made meanwhile, and a peer's value for every
   /// other key. It rides the next push the session takes and ends at the
   /// push-ok of the push that carried it, unless a key joined it since, or
-  /// when the session stops retrying. While it stands the tab reads unsaved.
+  /// when the session stops retrying with no follow of its board's on
+  /// (`stopRetrying`). While it stands the tab reads unsaved.
   /// Each offer makes a new object, so a push tells the claim it carried
   /// from a later one by identity. A session starts with the claim its tab
   /// life's record holds, which an earlier session of the life put there
@@ -2114,17 +2115,20 @@ export class SceneSession {
     return !this.retryStopped && !this.isReadOnlyAttach();
   }
 
-  /// A session that stops retrying has no authority left to confirm a claim.
-  /// The stop is an end of the session, and its first end settles the tab's
-  /// unsaved mark. A follow of its board's goes on, on the record's own
-  /// socket: the session dials no more, and the follow alone proves where
-  /// the file is that the tab's held text is written to. `refused` says the
+  /// A session that stops retrying has no authority left to confirm a claim,
+  /// and its claim ends. The stop is an end of the session, and its first end
+  /// settles the tab's unsaved mark. A follow of its board's goes on, on the
+  /// record's own socket: the session dials no more, and the follow alone
+  /// proves where the file is that the tab's held text is written to. The
+  /// claim then stays, as every claim of the board's does while it follows:
+  /// it passes to the record at the session's end, and the session the life
+  /// takes at the address the follow proves offers it. `refused` says the
   /// stop is the follow's phase refusing the attach, which the record reads
   /// first (`followOnRecord`).
   private stopRetrying(refused = false): void {
     this.settleMarkAtEnd();
     this.retryStopped = true;
-    this.narrowAppStateClaim(null);
+    if (this.record.follow === null) this.narrowAppStateClaim(null);
     followOnRecord(this.record, refused);
   }
 
