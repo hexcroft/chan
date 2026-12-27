@@ -2665,7 +2665,7 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
     binding.pending = pending;
     session.bindCanvas(binding);
     sock.open();
-    sock.frame(scene(["e1"], 1, { conflicted: true }));
+    sock.frame({ ...scene(["e1"], 1, { conflicted: true }), path: tab.path });
     return { tab, session, sock, binding };
   }
 

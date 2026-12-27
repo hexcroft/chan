@@ -101,9 +101,10 @@ const PLAIN_HELLO = { type: "hello" };
 
 const SCENE_BUFFER = JSON.stringify({ type: "excalidraw", version: 2, source: "test", elements: [], appState: {}, files: {} });
 
-function sceneSnap(version: number, elements: WireElement[] = []) {
+function sceneSnap(sock: FakeSocket, version: number, elements: WireElement[] = []) {
   return {
     type: "snapshot",
+    path: new URL(sock.url).searchParams.get("path"),
     version,
     elements,
     appState: {},
@@ -163,7 +164,7 @@ function openScene(path: string) {
   const s0 = sockets.at(-1)!;
   s0.open();
   s0.frame(PLAIN_HELLO);
-  s0.frame(sceneSnap(1));
+  s0.frame(sceneSnap(s0, 1));
   return { tab, session, s0, pending, binding };
 }
 
@@ -213,7 +214,7 @@ describe("what puts a drawing at risk", () => {
     const s1 = sockets.at(-1)!;
     s1.open();
     s1.frame(PLAIN_HELLO);
-    s1.frame(sceneSnap(1));
+    s1.frame(sceneSnap(s1, 1));
     expect(reading(tab)).toEqual({ atRisk: true, reasons: ["unsaved-mark", "unresolved-push", "scene-unbound-claims"], needsCopy: true });
   });
 

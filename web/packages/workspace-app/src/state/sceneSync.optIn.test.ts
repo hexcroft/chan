@@ -179,6 +179,18 @@ describe("a board's first snapshot on a socket that opted in", () => {
     expect(read).toEqual({ handed: 0, sent: [], dials: 1, tokens: read.before, before: read.before, reaches: false, unsaved: true, line: true });
   });
 
+  test("one that echoes nothing and names another path, at a work-free first open, stops the board: nothing of it is taken or sent, nothing is dialed again, and the tab reads unsaved with its line", () => {
+    const [tab] = installBoards("boards/b.excalidraw");
+    const { session, canvas, sock } = greeted(tab!);
+    const before = { version: tab!.authorityVersion ?? null, mtimeNs: tab!.savedMtimeNs ?? null };
+    sock.frame(sceneSnapshot([sceneElement("theirs")], { path: "boards/other.excalidraw" }));
+    vi.advanceTimersByTime(60_000);
+
+    expect({ handed: canvas.snapshots.length, sent: sock.sent, dials: sceneSockets.length, tokens: { version: tab!.authorityVersion ?? null, mtimeNs: tab!.savedMtimeNs ?? null },
+      reaches: session.reachesAuthority(), ...saveLine(tab!) })
+      .toEqual({ handed: 0, sent: [], dials: 1, tokens: before, reaches: false, unsaved: true, line: true });
+  });
+
   test("one that echoes nothing, on a socket of a life a server already admitted, stops the board the same way", () => {
     const [tab] = installBoards("boards/b.excalidraw");
     const { session, canvas, sock } = admitted(tab!);

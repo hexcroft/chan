@@ -2719,17 +2719,18 @@ export class SceneSession {
   /// The first snapshot on a socket that opted in. A server that takes the
   /// opt-in echoes the client id the socket dialed and names the path it
   /// dialed, and only then is the snapshot taken: the life counts as
-  /// admitted. One that echoes nothing is an older server's, which the board
-  /// runs under only at a work-free open of a life no server admitted: the
-  /// life runs as a legacy board from here on. Any other snapshot stops the
-  /// board (`stopOnRecord`). Answers whether the snapshot may be taken.
+  /// admitted. One that echoes nothing and names the path dialed is an older
+  /// server's, which the board runs under only at a work-free open of a life
+  /// no server admitted: the life runs as a legacy board from here on. Any
+  /// other snapshot stops the board (`stopOnRecord`). Answers whether the
+  /// snapshot may be taken.
   private takesBoardEcho(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
     const optIn = this.optIn!;
     if (f.client === optIn.client && f.path === optIn.path) {
       this.record.admitted = true;
       return true;
     }
-    if (f.client === undefined && !this.record.admitted && !this.holdsWork()) {
+    if (f.client === undefined && f.path === optIn.path && !this.record.admitted && !this.holdsWork()) {
       this.record.legacy = true;
       this.optIn = null;
       return true;
