@@ -499,8 +499,10 @@ type BoardRecord = {
   readonly claimRevs: ClaimRevisions;
   /// The client id the life's board dials with; null before its first dial.
   client: string | null;
-  /// A socket's first snapshot echoed `client`, or a move frame named it:
-  /// the server bound it, so every later dial resumes it.
+  /// A socket's first snapshot echoed `client`, a move frame named it, or a
+  /// move's answer had the board look its file up by it or took its tab to
+  /// the destination keeping it: the server bound it, or may hold it bound,
+  /// so every later dial resumes it.
   admitted: boolean;
   /// The life's board opted in at a work-free open the server never
   /// admitted, and its first snapshot echoed nothing: an older server's.
@@ -2616,8 +2618,10 @@ export class SceneSession {
   /// board holds no work and no server has echoed its id, at the life's
   /// first dial and at one after a dial whose answer was lost, where the
   /// server may hold the earlier id bound to a socket that is gone. From the
-  /// first echo, or once the board holds work, every dial of the life, of
-  /// every session the life takes, carries that id with `resume=1`.
+  /// first echo, once a move's answer has the board look its file up by its
+  /// id or rekeys its tab keeping it (`moveHinted`, `boardRekeyed`), or once
+  /// the board holds work, every dial of the life, of every session the life
+  /// takes, carries that id with `resume=1`.
   private boardDial(): BoardOptIn | undefined {
     const record = this.record;
     if (record.legacy) return undefined;
@@ -4020,6 +4024,9 @@ class RecordFollow {
       return;
     }
     this.endNoFileWait();
+    // The echo is the server's binding of the id, as a session's first
+    // snapshot's is (`takesBoardEcho`).
+    record.admitted = true;
     const verdict = judgeBoardAnswer(record.follow, this.attempt(), f);
     this.settle(verdict?.kind === "commit");
   }
@@ -4393,17 +4400,21 @@ registerLiveSessionKind({
   // file at another address: it ends as the record ends such a follow, and
   // the lookup starts afresh at the tab's path, so a hint never stands on a
   // follow that will end with nothing asked. A stopped life, a legacy one or
-  // another id starts nothing. True where the lookup runs.
+  // another id starts nothing. True where the lookup runs. The lookup asks
+  // the server for the board by the id the move captured, which the server
+  // may hold bound to a dial whose first snapshot the board never read, so
+  // every dial of the life resumes that id from here (`boardDial`).
   moveHinted(tabId: string, handle: BoardMoveHandle, evidence: MoveEvidence) {
     const tab = liveFileTabById(tabId);
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
     if (tab === null || record === undefined || record.stopped || record.legacy || record.client === null || record.client !== handle.client) return false;
     const session = registry.get(tabId);
-    if (session !== undefined && session === handle.session && session.carriesFollowOf(record)) {
+    if (session !== undefined && session !== handle.session) return false;
+    record.admitted = true;
+    if (session !== undefined && session.carriesFollowOf(record)) {
       session.followOwnMove(evidence);
       return true;
     }
-    if (session !== undefined && session !== handle.session) return false;
     if (record.follow !== null && !followIsCurrent(record)) record.own?.leave();
     if (record.follow !== null && followIsCurrent(record)) {
       if (evidence === "provisional" && record.follow.evidence === "none") record.follow.evidence = evidence;
@@ -4413,6 +4424,15 @@ registerLiveSessionKind({
     releasedAwaitingAnswer.get(tabId)?.endAnswerWait();
     followOnRecord(record);
     return true;
+  },
+  // A move's answer took the tab of a board it captured as `handle` to the
+  // destination by the legacy rekey, which keeps the board's id: the session
+  // the host takes there resumes that id, which the server may hold bound
+  // to a dial whose first snapshot the board never read (`boardDial`).
+  boardRekeyed(tabId: string, handle: BoardMoveHandle) {
+    const tab = liveFileTabById(tabId);
+    const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
+    if (record !== undefined && !record.stopped && !record.legacy && record.client !== null && record.client === handle.client) record.admitted = true;
   },
   // A move's entry that captured a board as `handle` was released with the
   // tab where it was: a word that the file went, held for that move by the

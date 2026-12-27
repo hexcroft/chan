@@ -447,13 +447,13 @@ describe("a board in Source whose move gets no answer", () => {
 /// Whether the tab of `id`, as the layout holds it, is missing its file.
 const missing = (id: string) => readTab(id)?.fileMissing != null;
 
-/// The board back on its canvas from Source, its host taking a session for it, with a canvas bound: the session and its socket, not yet opened.
-function backOnCanvas(tab: FileTab): { session: SceneSession; sock: FakeSceneSocket } {
+/// The board back on its canvas from Source, its host taking a session for it, with a canvas bound: the session, the canvas and the session's socket, not yet opened.
+function backOnCanvas(tab: FileTab): { session: SceneSession; canvas: FakeCanvas; sock: FakeSceneSocket } {
   readTab(tab.id)!.mode = "canvas";
   sceneBoardBack(readTab(tab.id)!);
   const session = acquireSceneSession(readTab(tab.id)!)!;
-  bindFakeCanvas(session);
-  return { session, sock: lastSceneSocket() };
+  const canvas = bindFakeCanvas(session);
+  return { session, canvas, sock: lastSceneSocket() };
 }
 
 /// The tab closed and a board opened again under its id, a new life of the tab.
@@ -1123,5 +1123,74 @@ describe("a board in Source whose record still follows a move from a path its ta
       reads: [],
       missing: false,
     });
+  });
+});
+
+describe("an opted-in board whose move is answered before its first snapshot", () => {
+  /// A board taken live whose first socket is open and greeted, with no snapshot yet: the id it dialed with and that socket.
+  function greetedBoard(tab: FileTab): { client: string | null; sock: FakeSceneSocket } {
+    const session = acquireSceneSession(readTab(tab.id)!)!;
+    bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    return { client: dialOf(sock).client, sock };
+  }
+
+  /// The record's lookup of the old path, dialed after the move's end, checked as a follow's with the board's id and greeted.
+  function recordLookup(client: string | null): FakeSceneSocket {
+    const lookup = nextDial();
+    expect(dialOf(lookup), "fixture: the record looks the old path up with the board's id").toEqual(followDial(A, client));
+    lookup.open();
+    lookup.hello();
+    return lookup;
+  }
+
+  test.each([
+    ["its move answered with a durable item after its hello: its session looks the old path up with the same id and resume=1", "after-hello"],
+    ["in Source, its move answered with a durable item and its record's lookup echoed at the old path: back on its canvas, its session dials the old path with the same id and resume=1", "record-abort"],
+    ["in Source, its move answered with a durable item and its record's lookup greeted: back on its canvas, its session takes the lookup over at the old path with the same id and resume=1", "takeover"],
+    ["its move answered with an item that moved with no intent recorded after its hello: the session its host takes at the destination dials it with the same id and resume=1", "no-intent"],
+    ["its move answered with a durable item after its first snapshot echoed its id: its session looks the old path up with the same id and resume=1 (control)", "echoed"],
+  ] as const)("%s", async (_case, how) => {
+    const tab = installBoard();
+    const { client, sock } = greetedBoard(tab);
+    if (how === "echoed") sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
+    if (how === "record-abort" || how === "takeover") toSource(tab);
+    const move = await sendMove();
+    await move.answer(how === "no-intent" ? "null" : "durable");
+    let dial: FakeSceneSocket;
+    if (how === "no-intent") {
+      hostAcquires(tab);
+      dial = lastSceneSocket();
+    } else if (how === "record-abort" || how === "takeover") {
+      const lookup = recordLookup(client);
+      if (how === "record-abort") lookup.frame(echoedSnapshot(lookup, [sceneElement("there")]));
+      dial = backOnCanvas(tab).sock;
+    } else {
+      dial = nextDial();
+    }
+
+    expect(dialOf(dial)).toEqual(followDial(how === "no-intent" ? B : A, client));
+  });
+
+  test("in Source, its move answered with a durable item and its record's lookup echoed at the old path: back on its canvas, a first snapshot that echoes nothing stops the board, and nothing of it is handed to the board", async () => {
+    const tab = installBoard();
+    const { client } = greetedBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("durable");
+    const lookup = recordLookup(client);
+    lookup.frame(echoedSnapshot(lookup, [sceneElement("there")]));
+    const { canvas, sock } = backOnCanvas(tab);
+    sock.open();
+    sock.hello();
+    sock.frame(sceneSnapshot([sceneElement("other")], { path: A }));
+
+    expect({
+      handed: canvas.snapshots.some((s) => s.elements.some((el) => el.id === "other")),
+      unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
+      line: readTab(tab.id)?.saveError != null,
+    }).toEqual({ handed: false, unsaved: true, line: true });
   });
 });

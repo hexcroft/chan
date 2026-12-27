@@ -9848,6 +9848,8 @@ export type LiveSessionKind = {
   boardStopped?: (tabId: string, lifetime: string) => boolean;
   /// The answer of a move this page asked for that captured tab `tabId`'s opted-in board as `handle` may have moved its file, with `evidence` the answer's word of it: the board looks its file up at the path it is at, with its id, on the session `handle` names or, with none, on its life's own socket. The kind answers true where the board's lookup runs from here, begun now or already under way, which then says whether the file is still there.
   moveHinted?: (tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => boolean;
+  /// The answer of a move this page asked for takes tab `tabId`, whose opted-in board it captured as `handle`, to the destination by the legacy rekey, which keeps the board's id: every later dial of the board's life resumes that id.
+  boardRekeyed?: (tabId: string, handle: BoardMoveHandle) => void;
   /// The entry of a move this page asked for that captured tab `tabId`'s board as `handle` is released with the tab where it was (`releaseEntries`): a word that the board's file went, held for that move by the session `handle` names or by the board's record (`heldByOwnMoveWith`), is asked again. The kind answers true where the board itself goes on asking about its file: its lookup still runs, or the session dialed again.
   entryReleased?: (tabId: string, handle: BoardMoveHandle) => boolean;
 };
@@ -9882,6 +9884,7 @@ const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; t
 const moveHandleQueries: ((tabId: string) => BoardMoveHandle | null)[] = [];
 const boardStopQueries: ((tabId: string, lifetime: string) => boolean)[] = [];
 const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => boolean)[] = [];
+const boardRekeyHooks: ((tabId: string, handle: BoardMoveHandle) => void)[] = [];
 const entryReleasedHooks: ((tabId: string, handle: BoardMoveHandle) => boolean)[] = [];
 
 /// What holds tab `tabId`'s board now (`LiveSessionKind.moveHandle`), null for a tab no kind keeps a board for.
@@ -9961,6 +9964,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.moveHandle) moveHandleQueries.push(kind.moveHandle);
   if (kind.boardStopped) boardStopQueries.push(kind.boardStopped);
   if (kind.moveHinted) moveHintHooks.push(kind.moveHinted);
+  if (kind.boardRekeyed) boardRekeyHooks.push(kind.boardRekeyed);
   if (kind.entryReleased) entryReleasedHooks.push(kind.entryReleased);
 }
 
@@ -13904,10 +13908,11 @@ export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvide
   }
 }
 
-/// The answer of `move` says `evidence` of the source `from` of the opted-in board `e` captured. An item that moved with no intent recorded takes the legacy rekey, which keeps the board's id: the session the board takes at the new path resumes it there. Any other word that the item may have moved, a durable intent, an older server's 200 or an answer the page cannot stand on, has the board look its file up at the path it is at, with its id, provisionally for a durable item (`LiveSessionKind.moveHinted`), and its entry is held for its release. Nothing moved leaves the board where it is.
+/// The answer of `move` says `evidence` of the source `from` of the opted-in board `e` captured. An item that moved with no intent recorded takes the legacy rekey, which keeps the board's id: the session the board takes at the new path resumes it there (`LiveSessionKind.boardRekeyed`). Any other word that the item may have moved, a durable intent, an older server's 200 or an answer the page cannot stand on, has the board look its file up at the path it is at, with its id, provisionally for a durable item (`LiveSessionKind.moveHinted`), and its entry is held for its release. Nothing moved leaves the board where it is.
 function answerBoardEntry(move: OwnMove, e: OwnMoveEntry, from: string, evidence: SourceEvidence): void {
   switch (evidence.kind) {
     case "legacy":
+      for (const rekeyed of boardRekeyHooks) rekeyed(e.tabId, e.board!);
       mapEntry(move, e, mappedPath(e.path, from, evidence.to));
       return;
     case "durable":
