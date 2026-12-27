@@ -9933,6 +9933,8 @@ function liveSessionHoldsClassicWrite(t: FileTab): boolean {
 /// (`LiveSessionKind.bufferEnded`).
 function noteBufferEnded(tabId: string): void {
   for (const hook of bufferEndedHooks) hook(tabId);
+  // A board's refused attach was of the buffer that ended: its check keeps no holder past it.
+  boardFileChecks.delete(tabId);
 }
 
 /// Tell the live-session kinds that a load's install replaced the buffer of `t`'s life (`LiveSessionKind.bufferReplaced`).
@@ -13688,6 +13690,8 @@ function fileCheckAnswered(tabId: string): void {
   fileChecksUnanswered.delete(tabId);
   fileCheckGenerations.delete(tabId);
   watcherFileChecks.delete(tabId);
+  // The holder a board's refused attach named is kept only while its check stands.
+  boardFileChecks.delete(tabId);
 }
 
 /// The generation of each tab's latest check at the files route (`FileCheck`), by tab id: set as such a check begins (`beginFileCheck`), as a move's end or a refused attach asks (`checkFileIsThere`) or the watcher says the file was removed (`scheduleMissingFileCheck`), and gone once any check of the tab is answered (`fileCheckAnswered`), the watcher's word that the file is back included. A check whose generation is no longer here was answered or taken over by a later one: what it hears touches nothing of the tab's, not the record of checks unanswered, not the wait before asking again, not the missing mark, and its word's wait before it reads ends with it.
@@ -14197,8 +14201,16 @@ export function checkFileAfterRefusedAttach(tabId: string, path: string, holder?
   if (generation !== undefined && generation !== before) boardFileChecks.set(tabId, { generation, holder });
 }
 
-/// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation and the holder the refusal named. Only the tab's check of that generation is a board's.
+/// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation and the holder the refusal named. Only the tab's check of that generation is a board's. The entry goes as any check of the tab ends (`fileCheckAnswered`), as a later one begins (`nextFileCheckGeneration`) and as the tab's buffer ends (`noteBufferEnded`), so no holder is kept past the check that named it.
 const boardFileChecks = new Map<string, { generation: number; holder: BoardHolder | undefined }>();
+
+/// Whether `check`, begun by a board's refused attach that named a holder (`boardFileChecks`), no longer speaks for the board: another live session holds it now, as after a switch to Source and back on the same life, and that session answers for its file itself, a refusal of its own beginning a check of its own. A board left with no session holding it, as one released to Source, still has its check's word.
+function boardCheckSuperseded(check: FileCheck): boolean {
+  const board = boardFileChecks.get(check.tabId);
+  if (board === undefined || board.generation !== check.generation || board.holder === undefined) return false;
+  const session = boardHandleOf(check.tabId)?.session ?? null;
+  return session !== null && session !== board.holder.session;
+}
 
 /// Whether a read `check` sent that found no file says the tab's file is gone. A board's refused attach's check (`boardFileChecks`) leaves its 404 to the tab's entry in a move this page asked for only while that entry still holds the board as the refusal's holder did (`heldByOwnMoveWith`), whose release asks again, and otherwise says the file is gone, a move out or not. Any other check is judged by its path (`noFileReadSaysGone`).
 function fileReadSaysGone(check: FileCheck): boolean {
@@ -14258,6 +14270,8 @@ function nextFileCheckGeneration(tabId: string): number {
   fileCheckGenerations.set(tabId, fileChecksBegun);
   // A watcher's word still waiting to read was the check this one takes over.
   endRemovalWait(tabId);
+  // So was a board's refused attach's check, whose holder goes with it.
+  boardFileChecks.delete(tabId);
   return fileChecksBegun;
 }
 
@@ -14294,6 +14308,11 @@ function askFileRoute(check: FileCheck): void {
     fileCheckAnswered(check.tabId);
     return;
   }
+  // A board's refused attach whose board another live session holds now asks nothing more: that session answers for the file.
+  if (boardCheckSuperseded(check)) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
   // A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not: a word that the file is gone stops the tab reading as loading and ends no read. A tab shown loading waits as well, controller or not: a load is under way for it or about to be, and the check reads once the tab is past loading.
   if (t.loading || tabLoadControllers.has(t.id)) {
     askFileCheckAgain(check.tabId, () => askFileRoute(check));
@@ -14312,6 +14331,11 @@ function askFileRoute(check: FileCheck): void {
 function answerFileCheck(check: FileCheck, loads: number | undefined, read: "there" | "gone" | "unsaid"): void {
   // A check answered or taken over since owns nothing of the tab's: what its read heard may be older than what ended it.
   if (!ownsFileCheck(check)) return;
+  // A board's refused attach whose board another live session holds now has no word left, whatever its read heard: that session answers for the file.
+  if (boardCheckSuperseded(check)) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
   // A file that is there ends the check, and so does a tab that no longer stands as asked: the answer is of what the tab held before.
   if (read === "there" || askedTab(check) === null) {
     fileCheckAnswered(check.tabId);
@@ -14322,8 +14346,10 @@ function answerFileCheck(check: FileCheck, loads: number | undefined, read: "the
     askFileCheckAgain(check.tabId, () => askFileRoute(check));
     return;
   }
+  // Judged before the check ends, which lets go of the holder a board's refused attach named.
+  const gone = fileReadSaysGone(check);
   fileCheckAnswered(check.tabId);
-  if (!fileReadSaysGone(check)) return;
+  if (!gone) return;
   const found = findFileTabById(check.tabId);
   if (found && !found.tab.fileMissing) markTabFileMissing(check.tabId);
 }

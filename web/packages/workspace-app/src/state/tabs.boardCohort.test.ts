@@ -600,6 +600,64 @@ describe("a board's refused attach checked under a tab id another life took", ()
   });
 });
 
+describe("a board's refused attach checked across a switch to Source and back on the same life", () => {
+  /// The board left for Source and back on its canvas, where the new session's first snapshot echoes its id.
+  function backAndAdmitted(tab: FileTab): void {
+    toSource(tab);
+    const { sock } = backOnCanvas(tab);
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
+    expect(readTab(tab.id)?.doc?.state, "fixture: the new session holds the board").toBe("attached");
+  }
+
+  test.each([
+    ["answers 404: the tab is not missing its file, and nothing more is read", "gone"],
+    ["fails with no 404: nothing is asked again, and the tab is not missing its file", "failed"],
+  ] as const)("its read of the old path still out as the board takes a new session: the old read then %s", async (_case, how) => {
+    const parked = parkReads();
+    const tab = installBoard();
+    refusedAttach(tab);
+    await settle();
+    expect(parked.map((r) => r.path), "fixture: the refusal's read is out").toEqual([A]);
+    backAndAdmitted(tab);
+    parked[0]!.answer(how);
+    await settle();
+    vi.advanceTimersByTime(FIRST_RETRY_MS * 4);
+    await settle();
+
+    expect({ reads: parked.length, missing: missing(tab.id) }).toEqual({ reads: 1, missing: false });
+  });
+
+  test("its read failing with no 404 before the board leaves for Source, its wait to ask again armed: back on its canvas with a new session, past that wait nothing is read and the tab is not missing its file", async () => {
+    const parked = parkReads();
+    const tab = installBoard();
+    refusedAttach(tab);
+    await settle();
+    parked[0]!.answer("failed");
+    await settle();
+    backAndAdmitted(tab);
+    vi.advanceTimersByTime(FIRST_RETRY_MS * 4);
+    await settle();
+
+    expect({ reads: parked.length, missing: missing(tab.id) }).toEqual({ reads: 1, missing: false });
+  });
+
+  test("its read of the old path still out as the board leaves for Source with no session taking it: the read's 404 marks the tab missing its file with its text kept (control)", async () => {
+    const parked = parkReads();
+    const tab = installBoard();
+    refusedAttach(tab);
+    await settle();
+    const text = readTab(tab.id)?.content;
+    toSource(tab);
+    expect(sceneSessionFor(tab.id), "fixture: no session holds the board").toBeUndefined();
+    parked[0]!.answer("gone");
+    await settle();
+
+    expect({ reads: parked.length, missing: missing(tab.id), content: readTab(tab.id)?.content }).toEqual({ reads: 1, missing: true, content: text });
+  });
+});
+
 describe("a board in Source whose record follows a move while this page's move is out", () => {
   test.each([
     ["a word that its file went", "removed"],
