@@ -3832,9 +3832,9 @@ function classicSaveFailure(error: unknown): string {
   return `${CLASSIC_SAVE_FAILURE_PREFIX}${(error as Error).message})`;
 }
 
-/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it. The line is the unflushed write's own only where `error` is that write's failure (`unflushedWriteLines`); any other failure said here takes the line from it, in the same words or not.
+/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it. Nor on a board stopped for its life (`boardStopStands`), which holds every write asked once it stopped, so the failure is of a write admitted before the stop, whose line it keeps. The line is the unflushed write's own only where `error` is that write's failure (`unflushedWriteLines`); any other failure said here takes the line from it, in the same words or not.
 function sayClassicSaveFailure(live: FileTab, error: unknown): void {
-  if (pumpedLoad(live)) return;
+  if (pumpedLoad(live) || boardStopStands(live)) return;
   live.saveError = classicSaveFailure(error);
   const unflushed = unflushedWriteLines.get(live.id);
   if (unflushed !== undefined && unflushed.error === error && unflushed.lifetime === live.tabLifetimeId) unflushed.line = live.saveError;
@@ -4304,6 +4304,8 @@ async function loadTabContent(
     if (!t) return "ended";
     // A tab that followed a rename while the load read, back to this path included, is at the file that rename moved here, which the read is not of. Nothing after this line waits before the install, so nothing is installed, told to `verify` or said.
     if (renamesFollowed(t.id) !== renames) return "ended";
+    // A watcher's reload of a board stopped for its life installs nothing, which would end the stop with the buffer: the stop keeps the board's claims, its line and the tab's unsaved mark until the person's own Reload, and the check ends.
+    if (check !== null && boardStopStands(t)) return "ended";
     // The watcher's check this load answers was answered or taken over while it read: what ended it may be newer than the read, so nothing is installed, flagged or said, and a tab with no buffer shows what it showed before.
     if (check !== null && !ownsFileCheck(check)) {
       showAsBefore(t);
@@ -10550,7 +10552,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     done.error = null;
     done.refusedUnwritten = false;
     done.unresolvedLivePush = false;
-    endUnsavedMark(done, "classic-save");
+    // A board stopped for its life since the write was admitted keeps the stop's line and the tab's unsaved mark: the stop is newer than the write's admission, and only the person's Reload or a reopen ends it.
+    if (!boardStopStands(done)) endUnsavedMark(done, "classic-save");
     done.fileMissing = null;
     // The saved text is the file's again, whichever write this is.
     overwritePending.delete(done.tabLifetimeId);
@@ -13954,15 +13957,20 @@ function mapEntry(move: OwnMove, e: OwnMoveEntry, to: string): void {
   rearmWritesHeldByOwnMove();
 }
 
+/// Whether the board of `t`'s life stopped for that life (`LiveSessionKind.boardStopped`): the server could not bind its id, or nothing proved where its file went. The stop keeps the board's claims, the tab's unsaved mark and the stop's line until the person's own Reload, which installs the file's text they chose, or a reopen; no automatic answer ends it.
+function boardStopStands(t: FileTab): boolean {
+  return boardStopQueries.some((stopped) => stopped(t.id, t.tabLifetimeId));
+}
+
 /// The pump of `t`, the tab `e` captured, hears the answer's word of its move and looks the document up at the path it dialed: a follow speaks for the tab from here, so a load the move cut short is its to take up, never a read at either path. The tab stays at its path and its entry is released at the move's end, when a pump that does not follow (one with no epoch to look up, which a word of nothing leaves as it was) is checked as any other.
 function hintEntry(e: OwnMoveEntry, t: FileTab, evidence: "provisional" | "none"): void {
   takeCut(e);
   pumpFor(t.id)?.moveHint(evidence);
 }
 
-/// Whether the pump of `t`'s life stopped because a move could not be verified, or its board stopped for the life (`LiveSessionKind.boardStopped`): nothing proved where its document went, the text is only the tab's, and no later word, an answer of the page's own move included, takes the tab anywhere.
+/// Whether the pump of `t`'s life stopped because a move could not be verified, or its board stopped for the life (`boardStopStands`): nothing proved where its document went, the text is only the tab's, and no later word, an answer of the page's own move included, takes the tab anywhere.
 function stoppedUnverified(t: FileTab): boolean {
-  if (boardStopQueries.some((stopped) => stopped(t.id, t.tabLifetimeId))) return true;
+  if (boardStopStands(t)) return true;
   const reading = untrack(() => replicaReadingOf(t));
   return reading?.stop === "moved" && reading.unverified === true;
 }

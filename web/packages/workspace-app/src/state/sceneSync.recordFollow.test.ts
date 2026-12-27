@@ -906,6 +906,57 @@ describe("a board's record that waits on its socket or on its read", () => {
   });
 });
 
+describe("a board stopped while a watcher's reload of its file reads", () => {
+  /// A live board, background red picked on it where `picked`, left for Source after a move on its way; the watcher says its file was removed and its reload of the clean tab reads, held; then the record's lookup is refused as unable to verify the board: the stop's save line, the tab's file time then, and the reload's answer with the file's text and the time 3000000000.
+  async function stoppedWhileReloading(tab: FileTab, picked: boolean): Promise<{ line: string | null | undefined; token: string | null | undefined; answer(): void }> {
+    const { canvas, sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    if (picked) {
+      canvas.pendingAppState = { viewBackgroundColor: "#ff0000" };
+      canvas.flushPendingLocal();
+    }
+    toSource(tab);
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    let answer: (() => void) | null = null;
+    vi.spyOn(api, "readStream").mockImplementation(() => new Promise((resolve) => {
+      answer = () => resolve({ path: A, content: SCENE_BUFFER, mtime: 3, mtime_ns: "3000000000", writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    }));
+    scheduleMissingFileCheck(tab.id, A);
+    for (let waited = 0; answer === null && waited < 10_000; waited += 50) await vi.advanceTimersByTimeAsync(50);
+    expect(answer, "fixture: the watcher's reload reads").not.toBeNull();
+    lookup.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
+    const line = readTab(tab.id)?.saveError;
+    expect({ line: line != null, unsaved: readTab(tab.id)?.unresolvedLiveSave }, "fixture: the board stopped").toEqual({ line: true, unsaved: true });
+    return { line, token: readTab(tab.id)?.savedMtimeNs, answer: () => answer!() };
+  }
+
+  test("a clean board: the reload's answer installs nothing, the tab keeps its file time, the stop's line and its unsaved mark, and back on the canvas nothing is dialed", async () => {
+    const tab = installBoard();
+    const { line, token, answer } = await stoppedWhileReloading(tab, false);
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    const dials = sceneSockets.length;
+    backOnCanvas(tab);
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+
+    expect({ token: readTab(tab.id)?.savedMtimeNs, line: readTab(tab.id)?.saveError, unsaved: readTab(tab.id)?.unresolvedLiveSave, dialed: sceneSockets.length - dials })
+      .toEqual({ token, line, unsaved: true, dialed: 0 });
+  });
+
+  test("a board with a background picked: the reload's answer installs nothing, and the session the board takes back on the canvas still claims the pick and dials nothing", async () => {
+    const tab = installBoard();
+    const { line, answer } = await stoppedWhileReloading(tab, true);
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    const dials = sceneSockets.length;
+    const session = backOnCanvas(tab);
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+
+    expect({ claim: session?.closeReading().appStateClaim, line: readTab(tab.id)?.saveError, unsaved: readTab(tab.id)?.unresolvedLiveSave, dialed: sceneSockets.length - dials })
+      .toEqual({ claim: true, line, unsaved: true, dialed: 0 });
+  });
+});
+
 describe("a live board's session that hands its follow to the record", () => {
   test.each([
     ["a refused attach, whose read of the old path finds the file", { type: "error", reason: "attach-failed", message: "attach-failed" }],

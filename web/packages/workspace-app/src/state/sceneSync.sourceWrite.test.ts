@@ -479,6 +479,58 @@ describe("a degraded board's claims once a write of its text is answered while i
   });
 });
 
+describe("a degraded board's admitted classic write answered after the board stopped", () => {
+  /// A failure of the files route that says nothing of the file.
+  const FAILED: WriteAnswer = { status: 500, body: { error: "disk on fire" } };
+
+  /// Red picked on a degraded board whose text names blue, its Cmd+S sent and held as `answer` will answer it; its socket lost, and the next one refused as `reason` before the answer: the Cmd+S, the stop's save line and the held write.
+  async function stoppedWhileWriting(tab: FileTab, answer: WriteAnswer, reason: string) {
+    const route = filesRoute(answer, true);
+    const { session, canvas, sock } = liveBoard(tab);
+    session.degrade();
+    pick(canvas, RED);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame({ type: "error", reason, message: reason });
+    const line = readTab(tab.id)?.saveError;
+    expect({ line: line != null, unsaved: markedUnsaved(tab) }, "fixture: the board stopped").toEqual({ line: true, unsaved: true });
+    return { saving, line, route };
+  }
+
+  test.each([
+    ["unable to verify the board", "move-unverified"],
+    ["its id in use", "client-id-in-use"],
+  ] as const)("the next socket refused as %s, then the write lands: the tab takes the written text and file time, and keeps the stop's line and its unsaved mark", async (_case, reason) => {
+    const tab = installBoard();
+    const { saving, line, route } = await stoppedWhileWriting(tab, WRITTEN, reason);
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+
+    expect({ saved: readTab(tab.id)?.saved, token: readTab(tab.id)?.savedMtimeNs, line: readTab(tab.id)?.saveError, unsaved: markedUnsaved(tab) })
+      .toEqual({ saved: BLUE_TEXT, token: "2000000000", line, unsaved: true });
+  });
+
+  test.each([
+    ["unable to verify the board", "move-unverified"],
+    ["its id in use", "client-id-in-use"],
+  ] as const)("the next socket refused as %s, then the write fails: the save line keeps the stop's line, and the tab still reads unsaved", async (_case, reason) => {
+    const tab = installBoard();
+    const { saving, line, route } = await stoppedWhileWriting(tab, FAILED, reason);
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+
+    expect({ line: readTab(tab.id)?.saveError, unsaved: markedUnsaved(tab) }).toEqual({ line, unsaved: true });
+  });
+});
+
 describe("a board's background pick acked after the board left for Source", () => {
   /// A live board whose person picks `first`, which goes out in a push the buffer mirrors, then `then` while that push is out where it names one: the board's socket.
   function pickedWhileOut(tab: FileTab, first: WireAppState, then?: WireAppState): FakeSceneSocket {
