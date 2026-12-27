@@ -9942,6 +9942,8 @@ function noteBufferEnded(tabId: string): void {
   for (const hook of bufferEndedHooks) hook(tabId);
   // A board's refused attach was of the buffer that ended: its check keeps no holder past it.
   boardFileChecks.delete(tabId);
+  // The write a session took unflushed was of that buffer too, and its line goes with it.
+  unflushedWriteLines.delete(tabId);
 }
 
 /// Tell the live-session kinds that a load's install replaced the buffer of `t`'s life (`LiveSessionKind.bufferReplaced`).

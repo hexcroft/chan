@@ -900,4 +900,27 @@ describe("a drawing's save line once the text a session took and could not write
 
     expect({ unsaved: markedUnsaved(tab), line: readTab(tab.id)?.saveError }).toEqual({ unsaved: false, line: secondLine });
   });
+
+  test("a live board left for Source at once with blue typed and its Cmd+S taken by a session that cannot write the file, naming the version it holds, back on the canvas 100 ms after the switch, then a move on its way and a Cmd+S the follow holds: the clean flush on the follow's lookup ends the tab's unsaved mark, and the save line keeps the follow's line (control)", async () => {
+    const route = filesRoute(UNFLUSHED);
+    const tab = installBoard();
+    liveBoard(tab);
+    toSource(tab);
+    typeBlue(tab);
+    await cmdS(tab);
+    const failedLine = readTab(tab.id)?.saveError;
+    const failed = saysSaveFailed(tab);
+    await vi.advanceTimersByTimeAsync(100);
+    const { sock } = backOnCanvas(tab, BLUE, true);
+    const client = dialOf(sock).client;
+    sock.frame(moved(A, B, client, intent(1), false));
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    await cmdS(tab);
+    const holdLine = readTab(tab.id)?.saveError;
+    expect({ writes: route.puts.length, failed, clean: readTab(tab.id)?.content === readTab(tab.id)?.saved, held: holdLine != null && holdLine !== failedLine, unsaved: markedUnsaved(tab) }, "fixture: the first write failed, the text is clean, the follow held the second Cmd+S with a line of its own, and the tab is unsaved")
+      .toEqual({ writes: 1, failed: true, clean: true, held: true, unsaved: true });
+    lookup.frame(CLEAN_FLUSH);
+
+    expect({ unsaved: markedUnsaved(tab), line: readTab(tab.id)?.saveError }).toEqual({ unsaved: false, line: holdLine });
+  });
 });

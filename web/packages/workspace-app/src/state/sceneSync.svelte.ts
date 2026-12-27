@@ -1362,9 +1362,13 @@ export class SceneSession {
     this.unboundClaims = this.record.unboundClaims;
     this.record.unboundClaims = null;
     // A follow of a tab that has left its address since, by a rename the
-    // page followed, is of another file than this session's.
+    // page followed, is of another file than this session's, and the save
+    // line no longer says the file is moving.
     const follow = this.record.follow;
-    if (follow !== null && (follow.from !== this.path || follow.renames !== renamesFollowed(this.tabId))) this.record.follow = null;
+    if (follow !== null && (follow.from !== this.path || follow.renames !== renamesFollowed(this.tabId))) {
+      this.record.follow = null;
+      endFollowLine(this.tab);
+    }
     this.mirror();
     this.disposeWake = installResumeWakeListeners(() => this.expediteReconnectAfterWake());
     this.disposeTransportReplaced = onMobileTransportReplaced(() =>

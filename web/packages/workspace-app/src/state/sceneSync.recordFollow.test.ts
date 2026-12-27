@@ -378,6 +378,21 @@ describe("a board's save while it follows a move", () => {
     expect({ atOnce, after: lineShows(tab), writes: write.mock.calls.length }).toEqual({ atOnce: true, after: true, writes: 0 });
   });
 
+  test("a live board whose save line says its file is moving, then a rename the page follows and the host's acquire at the new path: the save line no longer says the file is moving", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    greetedFollowDial(nextDial(), A, client);
+    drawn(tab, canvas);
+    await cmdS(tab);
+    expect({ line: lineShows(tab), writes: write.mock.calls.length }, "fixture: the follow held the Cmd+S and its line says why").toEqual({ line: true, writes: 0 });
+    rekeyTabsForRename(A, C);
+    const session = acquireSceneSession(readTab(tab.id)!);
+
+    expect({ taken: session !== null, dialed: dialOf(lastSceneSocket()).path, line: readTab(tab.id)?.saveError }).toEqual({ taken: true, dialed: C, line: null });
+  });
+
   test("a move heard on the socket a release kept for its push's answer: the record follows it, and the text typed in Source is written once, at the destination its lookup and probe prove", async () => {
     const write = spyWrites();
     const tab = installBoard();
