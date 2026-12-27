@@ -13259,6 +13259,20 @@ impl DocRegistry {
             .cloned()
     }
 
+    /// Every live session the registry holds, each by its path
+    /// ([`DocSession::path`]): those neither closed nor removed, so a session
+    /// a move removed at its source's old path, which stays registered while
+    /// a page is attached, is none of them, nor one a close has taken. The
+    /// sessions are taken under the map lock, as [`Self::sessions_snapshot`]
+    /// takes them, and filtered once it is let go, so no session's state lock
+    /// is taken under the map lock. A move's link rewrite reads it once the
+    /// move has let go, for the notes its plan did not reach.
+    pub(crate) fn live_sessions(&self) -> Vec<Arc<DocSession>> {
+        let mut sessions = self.sessions_snapshot();
+        sessions.retain(|session| !session.closed.load(Ordering::Relaxed) && !session.is_removed());
+        sessions
+    }
+
     /// The lease serializes a cold read with insertion and publication. A
     /// prefix claim refuses the pin, and the gate tries again outside it,
     /// until `cutoff` where the caller owes its answer by one. A hosted call
