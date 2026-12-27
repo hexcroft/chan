@@ -24,6 +24,7 @@ import {
   type FakeSceneSocket,
 } from "../__tests__/sceneSockets";
 import { readTab, resetLayout } from "../__tests__/tabs";
+import { riskReasons } from "./closeState.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import {
   acquireSceneSession,
@@ -360,14 +361,22 @@ describe("a board stopped for its life when a chosen Reload installs inside its 
     return lastSceneSocket();
   }
 
-  /// A board taken live, its first snapshot echoed (holding a disk conflict where `conflicted`), its socket lost and the next one refused as unable to verify the board: the stopped session, its board and its id.
-  function stoppedBoard(tab: FileTab, conflicted: boolean): { session: SceneSession; canvas: FakeCanvas; client: string | null } {
+  /// What the board's lost socket leaves of a stroke: none drawn, or its push on the wire with no answer.
+  type Stroke = "none" | "in doubt";
+
+  /// A board taken live, its first snapshot echoed (holding a disk conflict where `conflicted`), a stroke drawn where `stroke` says, its socket lost and the next one refused as unable to verify the board: the stopped session, its board and its id.
+  function stoppedBoard(tab: FileTab, conflicted: boolean, stroke: Stroke = "none"): { session: SceneSession; canvas: FakeCanvas; client: string | null } {
     const session = acquireSceneSession(tab)!;
     const canvas = bindFakeCanvas(session);
     const sock = lastSceneSocket();
     sock.open();
     sock.hello();
     sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted }));
+    if (stroke !== "none") {
+      canvas.pending = [sceneElement("stroke")];
+      canvas.flushPendingLocal();
+      expect(session.closeReading().pushInFlight, "fixture: the stroke's push is on the wire").toBe(true);
+    }
     sock.closeFromServer(1006);
     const next = nextDial();
     next.open();
@@ -445,6 +454,71 @@ describe("a board stopped for its life when a chosen Reload installs inside its 
 
     expect({ kept: sceneSessionFor(tab.id) === session, dials: sceneSockets.length - dials, content: readTab(tab.id)?.content, reads: files.paths })
       .toEqual({ kept: true, dials: 0, content: ON_DISK, reads });
+  });
+
+  /// Every write of the tab's text handed to fetch, answered as written: its path, its text and the file time it names.
+  function writesThrough(): { path: string; text: unknown; token: string | null }[] {
+    const writes: { path: string; text: unknown; token: string | null }[] = [];
+    setFetchImpl(async (input, init) => {
+      if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+      const url = new URL(input, "http://page.test");
+      const path = decodeURIComponent(url.pathname.slice(url.pathname.indexOf("/api/fs/") + "/api/fs/".length));
+      writes.push({ path, text: init.body, token: url.searchParams.get("expected_mtime_ns") });
+      return new Response(JSON.stringify({ mtime: 5, mtime_ns: "5000000000" }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    return writes;
+  }
+
+  /// What the tab shows: its text, its file time, its save line, whether it reads unsaved, and what a close would protect it for.
+  const shown = (tab: FileTab) => {
+    const now = readTab(tab.id)!;
+    return { content: now.content, token: now.savedMtimeNs ?? null, line: now.saveError ?? null, unsaved: now.unresolvedLiveSave === true, risks: [...riskReasons(now)] };
+  };
+
+  /// Text typed in Source, its Cmd+S let in.
+  async function typeAndSaveInSource(tab: FileTab): Promise<void> {
+    toSource(tab);
+    expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+    await cmdS(tab);
+  }
+
+  test.each([
+    ["read by a load", "load", "3000000000"],
+    ["resolved through the resolve route with the disk's text", "resolve", "4000000000"],
+  ] as const)("a board stopped as unable to verify the board with a stroke's push in doubt, its canvas let go with the linger, then Reload from disk %s inside it: at once and past the linger the tab shows the disk's text and file time, no save line, no unsaved mark and nothing a close protects, and a Cmd+S in Source of text typed there writes it once over that time", async (_case, route, token) => {
+    routeFor(route);
+    const writes = writesThrough();
+    const tab = installBoard();
+    const { session, canvas } = stoppedBoard(tab, route === "resolve", "in doubt");
+    session.unbindCanvas(canvas);
+    releaseSceneSession(tab.id);
+    await reloadFromDisk(tab);
+    const atOnce = shown(tab);
+    await vi.advanceTimersByTimeAsync(300);
+    const pastLinger = shown(tab);
+    await typeAndSaveInSource(tab);
+
+    const reloaded = { content: ON_DISK, token, line: null, unsaved: false, risks: [] };
+    expect({ atOnce, pastLinger, writes, line: readTab(tab.id)?.saveError ?? null })
+      .toEqual({ atOnce: reloaded, pastLinger: reloaded, writes: [{ path: A, text: TYPED, token }], line: null });
+  });
+
+  test("a board stopped as unable to verify the board with a stroke's push in doubt, still on its canvas and no Reload taken: a Cmd+S there and one in Source of text typed there write nothing, and the tab keeps its text and file time, its stop line, its unsaved mark and the push in doubt a close protects (control)", async () => {
+    const reads = fileReads();
+    const writes = writesThrough();
+    const tab = installBoard();
+    stoppedBoard(tab, false, "in doubt");
+    const stopLine = readTab(tab.id)?.saveError ?? null;
+    await cmdS(tab);
+    const onCanvas = shown(tab);
+    await typeAndSaveInSource(tab);
+
+    expect({ onCanvas, inSource: shown(tab), writes, reads: reads.paths }).toEqual({
+      onCanvas: { content: SCENE_BUFFER, token: SCENE_MTIME, line: stopLine, unsaved: true, risks: ["unsaved-mark", "unresolved-push"] },
+      inSource: { content: TYPED, token: SCENE_MTIME, line: stopLine, unsaved: true, risks: ["unsaved-text", "unsaved-mark", "save", "unresolved-push"] },
+      writes: [],
+      reads: [],
+    });
   });
 });
 

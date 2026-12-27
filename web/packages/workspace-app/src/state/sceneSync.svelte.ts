@@ -4516,9 +4516,15 @@ registerLiveSessionKind({
     // A session of the stopped life let go with the linger ends first, so a
     // remount at once takes a fresh session, as one past the linger does,
     // and what its end hands on of a push of its own goes with the buffer.
+    // So does the hold that end puts on the tab's save for a push it left in
+    // doubt, which the install lifted before this hook ran: the stop closed
+    // the push's socket, so no answer can come, and the text the person
+    // chose holds nothing of the push.
     if (record?.stopped === true) {
       const session = registry.get(tabId);
       if (session?.isOfRecord(record) === true) session.endLinger();
+      const tab = liveFileTabById(tabId);
+      if (tab !== null) liftReleaseHold(tab);
     }
     forgetReleasedPush(tabId);
     endAbsentHold(tabId);
