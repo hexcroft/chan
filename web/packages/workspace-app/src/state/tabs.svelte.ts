@@ -9631,9 +9631,12 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
 /// A pump answers "saved", "unproved" or "held" for the tab it holds, and "classic" for any other; it never hands a save to the PUT path. A drawing's session answers "degraded" and "unresolved" for a save its flush could not complete.
 ///
 /// `beforeSave` is the caller's step for the turn a pump takes the Save: a pump's delegate runs it just before it hands the Save to its pump, so an edit it makes goes out in that Save's own exchange and not by a push ahead of it. Every other delegate ignores it.
+///
+/// `saveHere` says the save is the person's Save here of the tab (`savesHere`), which a hold on the tab's automatic writes may let through (`LiveSessionKind.holdsClassicWrite`).
 export type DocSaveDelegate = (
   t: FileTab,
   beforeSave?: () => void,
+  saveHere?: boolean,
 ) => Promise<"saved" | "unproved" | "degraded" | "classic" | "unresolved" | "refused" | "held">;
 
 export type PushSettlement = "settled" | "unresolved";
@@ -9794,8 +9797,10 @@ export type LiveSessionKind = {
   /// the board for the life: a write of the tab's text would go to a path the
   /// file may have left. Where the board's follow found the file gone from
   /// the tab's path, it answers true for every write but the person's Save
-  /// here, which writes the file again. A kind that holds a write says why on
-  /// the tab's save line. A life the kind keeps nothing for answers false.
+  /// here, which writes the file again, while the tab stays missing it there
+  /// by the mark that finding made (`missingMarkOf`). A kind that holds a
+  /// write says why on the tab's save line. A life the kind keeps nothing for
+  /// answers false.
   holdsClassicWrite?: (tabId: string, lifetime: string, saveHere: boolean) => boolean;
 };
 
@@ -10161,9 +10166,10 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   if (t.doc !== undefined || docSavePausedQueries.some((q) => q(t.id))) {
     // Until the session answers, the save is the session's.
     savesWithSession.add(t.tabLifetimeId);
+    const saveHere = savesHere.has(t.tabLifetimeId);
     try {
       for (const delegate of docSaveDelegates) {
-        const r = await delegate(t);
+        const r = await delegate(t, undefined, saveHere);
         if (r === "classic") continue;
         // The delegate can wait for seconds. Its answer is the tab's only
         // while the life it was asked for is open: a tab closed meanwhile, or
@@ -10786,6 +10792,11 @@ function missingFragment(content: string): string | null {
 
 /// How often each file tab was told its file is gone (`markFileMissing`), by tab id. A tab told so again, over the state it had or after its file came back, holds another missing state than the one something asked over before (`saveHereAsked`).
 const missingMarks = new Map<string, number>();
+
+/// How often tab `tabId` was told its file is gone (`missingMarks`). A mark that clears leaves the count as it was and a later one moves it, so a reader that kept the count its own mark left tells that mark from any other.
+export function missingMarkOf(tabId: string): number {
+  return missingMarks.get(tabId) ?? 0;
+}
 
 function markFileMissing(t: FileTab): void {
   t.error = null;

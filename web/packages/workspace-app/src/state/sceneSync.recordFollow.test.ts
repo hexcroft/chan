@@ -2,7 +2,9 @@
 //
 // A board that follows a move of its file and has no live session (it left for Source, or its session stopped retrying) finishes the follow on its tab life's record: one socket of the record's own, dialed with the board's id and resume=1 at the follow's phase, that sends nothing at all and reads the server's answers by the board's rules. A snapshot that proves the file at the destination moves the tab there in one turn, one that proves it at the old path ends the follow there, and either way the text the tab holds unsaved is then written once, at that address, with the file time the tab held. Until then every classic write of the tab is held, and its save line says why. A session the life takes meanwhile takes the follow over, and the record's socket closes first.
 //
-// A first snapshot on the record's socket that holds no file proves nothing until the no-file bound has passed with no `removed`. At the old path, a `removed` within that bound, or a refused attach whose read of the old path answers 404, leaves the tab missing its file with its text kept and every automatic write held until the person's Save here; at the destination the same answers stop the board with the tab where it was, the refusal's read being of the destination and void once the record's attempt has passed. Run as a peer window, on fake time.
+// A first snapshot on the record's socket that holds no file proves nothing until the no-file bound has passed with no `removed`. At the old path, a `removed` within that bound, or a refused attach whose read of the old path answers 404, leaves the tab missing its file with its text kept and every automatic write held until the person's Save here; at the destination the same answers stop the board with the tab where it was, the refusal's read being of the destination and void once the record's attempt has passed.
+//
+// That hold lasts only while the tab is missing its file by the mark the record made, at the path it made it: once the tab has its file there again with no write or load (the person's Save here finding a file and asking, a check reading the file, a load keeping the tab's text over a file back there) or has followed a rename, writes go out as for any tab, and a later mark brings no hold back. The person's Save here under the hold is let through by a session still registered for the tab, and by a push of the board's left in doubt, which holds every other write again once the hold has ended. Run as a peer window, on fake time.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
@@ -13,6 +15,7 @@ import {
   bindFakeCanvas,
   boardTab,
   echoedSnapshot,
+  SCENE_BUFFER,
   FakeSceneSocket,
   installSceneSockets,
   lastSceneSocket,
@@ -28,17 +31,25 @@ import {
   resetSceneSyncForTests,
   sceneBoardBack,
   sceneBoardLeft,
+  sceneSessionFor,
   SCENE_FALLBACK_SETTLE_MS,
   SCENE_FLUSH_TIMEOUT_MS,
   type SceneSession,
 } from "./sceneSync.svelte";
 import {
+  conflictDialog,
+  forgetFileChecksForTests,
+  isDocSavePaused,
+  overwriteConflictedTab,
   rekeyTabsForRename,
+  reloadTabFromDisk,
   renamesFollowed,
   saveMissingTabHere,
   saveTab,
   scheduleAutosave,
+  scheduleMissingFileCheck,
   setTabContentByPerson,
+  UNRESOLVED_LIVE_PUSH_REASON,
   type FileTab,
 } from "./tabs.svelte";
 
@@ -571,5 +582,176 @@ describe("a board whose record's probe finds no file at the destination", () => 
 
     expect({ open: open.map(dialOf), takenIsOpen: open[0] === taken, missing: readTab(tab.id)?.fileMissing != null, line: lineShows(tab), path: readTab(tab.id)?.path })
       .toEqual({ open: [followDial(B, client)], takenIsOpen: true, missing: false, line: false, path: A });
+  });
+});
+
+/// The save line of a write the record's absent file holds, as the person reads it.
+const ABSENT_LINE = "this drawing's file is gone; Save here writes it again";
+
+/// Whether the tab's save line says the absent file holds its writes.
+const absentLineShows = (tab: FileTab) => readTab(tab.id)?.saveError === ABSENT_LINE;
+
+/// Each write made: the path it went to, the text it carried and whether it creates only.
+const createsOf = (write: ReturnType<typeof spyWrites>) => write.mock.calls.map((c) => ({ path: c[0], text: c[1], createOnly: c[c.length - 1] }));
+
+/// A watcher's word about the tab's file at A, its check read once its wait has passed.
+async function checkFile(tab: FileTab): Promise<void> {
+  scheduleMissingFileCheck(tab.id, A);
+  await vi.advanceTimersByTimeAsync(1_000);
+}
+
+/// Text typed in Source after a move on its way, the record's lookup refused the attach and its read of A answered 404: the tab is missing its file, and an autosave of it is held. `gone` holds A until a step takes it out.
+async function absentFromSource(tab: FileTab, gone: string[]): Promise<void> {
+  const { lookup } = lookingUpFromSource(tab);
+  await oldPathGone(lookup, "refused");
+  await autosave(tab);
+  expect({ missing: readTab(tab.id)?.fileMissing != null, line: absentLineShows(tab), gone: gone.includes(A) }, "fixture: the tab is missing its file and its autosave is held").toEqual({ missing: true, line: true, gone: true });
+}
+
+describe("a board whose record found its file gone, once the tab has its file there again or has left the path", () => {
+  afterEach(() => forgetFileChecksForTests());
+
+  test.each([
+    ["the person's Save here finds a file there and asks, and the person chooses Overwrite", "overwrite", A],
+    ["a check of the file reads it there, then a Cmd+S", "check", A],
+    ["a load keeps the tab's text over a file back there with other text, then a Cmd+S", "kept", A],
+    ["a rename the page follows, then a Cmd+S", "rename", C],
+  ] as const)("%s: the write goes out once with the typed text, and the save line no longer says the file is gone", async (_case, how, at) => {
+    const write = spyWrites();
+    const gone = [A];
+    spyReads(gone);
+    const tab = installBoard();
+    await absentFromSource(tab, gone);
+    const held = write.mock.calls.length;
+    if (how === "overwrite") {
+      gone.length = 0;
+      await saveMissingTabHere(tab.id);
+      await vi.advanceTimersByTimeAsync(0);
+      expect({ asked: conflictDialog.open && conflictDialog.tabId === tab.id, writes: write.mock.calls.length }, "fixture: the Save here asks about the file it found").toEqual({ asked: true, writes: 0 });
+      await overwriteConflictedTab();
+      await vi.advanceTimersByTimeAsync(0);
+    } else {
+      if (how === "check") {
+        gone.length = 0;
+        await checkFile(tab);
+      } else if (how === "kept") {
+        vi.spyOn(api, "readStream").mockResolvedValue({ path: A, content: SCENE_BUFFER, mtime: 2, mtime_ns: "2000000000", writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+        await reloadTabFromDisk(tab.id);
+      } else {
+        rekeyTabsForRename(A, C);
+      }
+      await cmdS(tab);
+    }
+
+    expect({ held, writes: writesOf(write).map((w) => ({ path: w.path, text: w.text })), absentLine: absentLineShows(tab) })
+      .toEqual({ held: 0, writes: [{ path: at, text: TYPED }], absentLine: false });
+  });
+
+  test("with the tab still missing its file: an autosave and a Cmd+S write nothing and say the file is gone, and the person's Save here writes the typed text once at the old path, creating the file (control)", async () => {
+    const write = spyWrites();
+    const gone = [A];
+    spyReads(gone);
+    const tab = installBoard();
+    await absentFromSource(tab, gone);
+    await cmdS(tab);
+    const held = { writes: write.mock.calls.length, line: absentLineShows(tab) };
+    await saveMissingTabHere(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ held, writes: createsOf(write), missing: readTab(tab.id)?.fileMissing != null })
+      .toEqual({ held: { writes: 0, line: true }, writes: [{ path: A, text: TYPED, createOnly: true }], missing: false });
+  });
+
+  test("a check reads the file there, and a later check finds it gone again: the tab is missing its file as any tab is, and neither an autosave nor a Cmd+S then says the drawing's file is gone", async () => {
+    const write = spyWrites();
+    const gone = [A];
+    spyReads(gone);
+    const tab = installBoard();
+    const { sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    toSource(tab);
+    // Typed with no autosave armed, so no write is asked before the check.
+    expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    await oldPathGone(lookup, "refused");
+    const absent = { missing: readTab(tab.id)?.fileMissing != null, writes: write.mock.calls.length };
+    gone.length = 0;
+    await checkFile(tab);
+    const back = { missing: readTab(tab.id)?.fileMissing != null, writes: write.mock.calls.length };
+    gone.push(A);
+    await checkFile(tab);
+    const lines = [absentLineShows(tab)];
+    const missing = readTab(tab.id)?.fileMissing != null;
+    await autosave(tab);
+    lines.push(absentLineShows(tab));
+    const autosaved = writesOf(write).map((w) => ({ path: w.path, text: w.text }));
+    await cmdS(tab);
+    lines.push(absentLineShows(tab));
+
+    expect({ absent, back, missing, lines, autosaved, writes: writesOf(write).map((w) => w.path) })
+      .toEqual({ absent: { missing: true, writes: 0 }, back: { missing: false, writes: 0 }, missing: true, lines: [false, false, false], autosaved: [{ path: A, text: TYPED }], writes: [A, A] });
+  });
+});
+
+describe("the person's Save here of a board whose record found its file gone", () => {
+  test("its session, stopped when its lookup was refused, is still registered inside its release's linger: the Save here writes the drawn text once at the old path, creating the file", async () => {
+    const write = spyWrites();
+    spyReads([A]);
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    drawn(tab, canvas);
+    await oldPathGone(lookup, "refused");
+    // The host lets the session go as the tab turns missing, after its linger.
+    releaseSceneSession(tab.id);
+    expect({ missing: readTab(tab.id)?.fileMissing != null, registered: sceneSessionFor(tab.id) !== undefined }, "fixture: the tab is missing its file and its session is still registered").toEqual({ missing: true, registered: true });
+    await saveMissingTabHere(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ writes: createsOf(write), missing: readTab(tab.id)?.fileMissing != null }).toEqual({ writes: [{ path: A, text: DRAWN, createOnly: true }], missing: false });
+  });
+
+  /// A board at A with a push of its stroke on the wire when a move on its way is heard, which leaves that push in doubt; then the switch to Source, the typing there, and the record's lookup refused with a 404 read of A.
+  async function absentWithPushInDoubt(tab: FileTab): Promise<void> {
+    const { canvas, sock, client } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke", 2)];
+    canvas.flushPendingLocal();
+    expect(sock.frames("push").length, "fixture: a push of the board's is on the wire").toBe(1);
+    sock.frame(moved(A, B, client, intent(1), false));
+    expect(readTab(tab.id)?.unresolvedLivePush, "fixture: the push is in doubt").toBe(true);
+    toSource(tab);
+    typeInSource(tab);
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    await oldPathGone(lookup, "refused");
+    expect(readTab(tab.id)?.fileMissing != null, "fixture: the tab is missing its file").toBe(true);
+  }
+
+  test("a push of the board's left in doubt by a move on its way: the Save here writes the typed text once at the old path, creating the file, and the tab's saves are not paused", async () => {
+    const write = spyWrites();
+    spyReads([A]);
+    const tab = installBoard();
+    await absentWithPushInDoubt(tab);
+    await saveMissingTabHere(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ writes: createsOf(write), paused: isDocSavePaused(readTab(tab.id)!), missing: readTab(tab.id)?.fileMissing != null })
+      .toEqual({ writes: [{ path: A, text: TYPED, createOnly: true }], paused: false, missing: false });
+  });
+
+  test("a push of the board's left in doubt, a Save here whose create fails, then a rename the page follows: the Cmd+S at the new path writes nothing, and the save line says the push is unconfirmed", async () => {
+    const write = spyWrites();
+    write.mockRejectedValueOnce(new ApiError(403, "forbidden"));
+    spyReads([A]);
+    const tab = installBoard();
+    await absentWithPushInDoubt(tab);
+    await saveMissingTabHere(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const tried = createsOf(write);
+    rekeyTabsForRename(A, C);
+    await cmdS(tab);
+
+    expect({ tried, writes: write.mock.calls.length, line: readTab(tab.id)?.saveError, paused: isDocSavePaused(readTab(tab.id)!) })
+      .toEqual({ tried: [{ path: A, text: TYPED, createOnly: true }], writes: 1, line: UNRESOLVED_LIVE_PUSH_REASON, paused: true });
   });
 });
