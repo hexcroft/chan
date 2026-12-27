@@ -51446,8 +51446,11 @@ mod text_safety_tests {
         let held_meanwhile = state.gate.test_users("index.md");
         let _ = go.send(());
         let answer = moving.await.unwrap();
-        until("the note's job lets its key go", || {
-            state.gate.test_keys_in_use() == 0
+        // The job lets its lease go on its thread of the blocking pool, the
+        // key first and then the tree, so a look between the two finds the
+        // key gone and the tree still held: both are waited for.
+        until("the note's job lets its key and the tree go", || {
+            state.gate.test_keys_in_use() == 0 && state.gate.test_tree_free()
         })
         .await;
         let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
