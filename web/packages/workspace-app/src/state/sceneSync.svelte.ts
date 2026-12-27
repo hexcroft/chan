@@ -464,9 +464,9 @@ type BoardRecord = {
   /// A socket's first snapshot echoed `client`: the server bound it, so
   /// every later dial resumes it.
   admitted: boolean;
-  /// The life's board opted in at an open no server had admitted, and its
-  /// first snapshot echoed nothing: an older server's. Every later dial of
-  /// the life opts in to nothing.
+  /// The life's board opted in at a work-free open the server never
+  /// admitted, and its first snapshot echoed nothing: an older server's.
+  /// Every later dial of the life opts in to nothing.
   legacy: boolean;
   /// The server could not bind the board's id (`stopOnRecord`): no session
   /// of the life dials again.
@@ -2080,16 +2080,16 @@ export class SceneSession {
   /// opt-in echoes the client id the socket dialed and names the path it
   /// dialed, and only then is the snapshot taken: the life counts as
   /// admitted. One that echoes nothing is an older server's, which the board
-  /// runs under only at an open of a life no server admitted: the life runs
-  /// as a legacy board from here on. Any other snapshot stops the board
-  /// (`stopOnRecord`). Answers whether the snapshot may be taken.
+  /// runs under only at a work-free open of a life no server admitted: the
+  /// life runs as a legacy board from here on. Any other snapshot stops the
+  /// board (`stopOnRecord`). Answers whether the snapshot may be taken.
   private takesBoardEcho(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
     const optIn = this.optIn!;
     if (f.client === optIn.client && f.path === optIn.path) {
       this.record.admitted = true;
       return true;
     }
-    if (f.client === undefined && !this.record.admitted) {
+    if (f.client === undefined && !this.record.admitted && !this.holdsWork()) {
       this.record.legacy = true;
       this.optIn = null;
       return true;
@@ -2100,7 +2100,8 @@ export class SceneSession {
 
   /// The server could not bind the board's client id to the scene it
   /// dialed: a first snapshot that echoes another id, echoes none on a life
-  /// a server admitted, or names another path, or a refusal of the id
+  /// a server admitted or on a board that holds work, or names another
+  /// path, or a refusal of the id
   /// (`BOARD_STOP_REASONS`). The board stops for its tab's life, a session
   /// the life takes later included, until the person reopens the tab, whose
   /// new life dials with an id of its own, or a load installs the file's

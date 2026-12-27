@@ -121,6 +121,13 @@ function emitReplaced(generation = nextGeneration++): number {
   return generation;
 }
 
+/// What a server that takes a board's opt-in names on the first snapshot of
+/// `sock`: the path it dialed and the client id it dialed with.
+function dialedEcho(sock: FakeSocket): { path: string | null; client: string | undefined } {
+  const query = new URL(sock.url).searchParams;
+  return { path: query.get("path"), client: query.get("client") ?? undefined };
+}
+
 function sceneSnap(version: number, elements: WireElement[] = [], appState: WireAppState = {}, dirty = false) {
   return {
     type: "snapshot",
@@ -507,7 +514,7 @@ describe("what a close reads of a drawing session", () => {
     const s0 = sockets.at(-1)!;
     s0.open();
     s0.frame({ type: "hello" });
-    s0.frame(sceneSnap(1));
+    s0.frame({ ...sceneSnap(1), ...dialedEcho(s0) });
     expect(session.closeReading().unresolved).toBe(false);
     releaseSceneSession(made.id);
   });
@@ -544,7 +551,7 @@ describe("what a close reads of a drawing session", () => {
     let outcome: string | null = null;
     void session.whenSettled(Date.now() + 2_000).then((o) => { outcome = o; });
 
-    s0.frame(sceneSnap(1));
+    s0.frame({ ...sceneSnap(1), ...dialedEcho(s0) });
     await Promise.resolve();
     expect(s0.frames("push")).toHaveLength(1);
     expect(outcome).toBeNull();
@@ -625,7 +632,7 @@ describe("what a close reads of a drawing session", () => {
     const s0 = sockets.at(-1)!;
     s0.open();
     s0.frame({ type: "hello" });
-    s0.frame(sceneSnap(1));
+    s0.frame({ ...sceneSnap(1), ...dialedEcho(s0) });
     // The buffer is not the saved text yet: the snapshot leaves the mark.
     expect(readTab(made.id)!.unresolvedLiveSave).toBe(true);
     let outcome: string | null = null;

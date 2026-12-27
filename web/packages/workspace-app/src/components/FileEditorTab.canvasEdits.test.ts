@@ -3274,7 +3274,10 @@ describe("a live drawing", () => {
       board.pickBackground(PICKED);
       await vi.advanceTimersByTimeAsync(wait);
       const picked = { background: board.appState.viewBackgroundColor, pushes: socket.pushes() };
-      socket.frame(snapshotOf(tab, { elements: [ON_DISK], appState: PEERS_APP_STATE }));
+      // A server that takes the board's opt-in echoes the client id the socket
+      // dialed and names the path it dialed on the socket's first snapshot.
+      const dialed = new URL(socket.url).searchParams;
+      socket.frame({ ...snapshotOf(tab, { elements: [ON_DISK], appState: PEERS_APP_STATE }), path: dialed.get("path"), client: dialed.get("client") });
       await vi.advanceTimersByTimeAsync(400);
       const waiting = { pushes: socket.pushes(), buffer: buffered(tab), dirty: isDirty(tab) };
       const shown = board.appState;
@@ -4041,8 +4044,11 @@ describe("a live drawing", () => {
       await vi.advanceTimersByTimeAsync(400);
       const restored = { board: shownIds(board), background: board.appState.viewBackgroundColor };
 
+      // A server that takes the board's opt-in echoes the client id the socket
+      // dialed and names the path it dialed on the socket's first snapshot.
+      const dialed = new URL(socket.url).searchParams;
       socket.frame({
-        type: "snapshot", path: tab.path, version: 1, elements: [ON_DISK],
+        type: "snapshot", path: dialed.get("path"), client: dialed.get("client"), version: 1, elements: [ON_DISK],
         appState: { viewBackgroundColor: "#abcdef" }, files: {},
         dirty: false, mtime_ns: "1000000000", cursors: [],
       });
@@ -4089,8 +4095,11 @@ describe("a live drawing", () => {
       await vi.advanceTimersByTimeAsync(400);
       const restored = { board: shownIds(board), background: board.appState.viewBackgroundColor };
 
+      // A server that takes the board's opt-in echoes the client id the socket
+      // dialed and names the path it dialed on the socket's first snapshot.
+      const dialed = new URL(socket.url).searchParams;
       socket.frame({
-        type: "snapshot", path: tab.path, version: 1, elements: [ON_DISK],
+        type: "snapshot", path: dialed.get("path"), client: dialed.get("client"), version: 1, elements: [ON_DISK],
         appState: { viewBackgroundColor: "#abcdef" }, files: {},
         dirty: false, mtime_ns: "1000000000", cursors: [],
       });

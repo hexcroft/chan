@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's opt-in to move frames: every dial of a tab's life asks for them with the life's client id, resuming it once a server echoed it or the board holds work; the first snapshot on each such socket must echo that id and name the dialed path before the board takes it or sends anything; an older server's snapshot, which echoes nothing, makes a fresh life a legacy board for good; and a server that cannot bind the id stops the board for its life, its claim kept, until the person reopens or reloads the tab. On fake time.
+// A board's opt-in to move frames: every dial of a tab's life asks for them with the life's client id, resuming it once a server echoed it or the board holds work; the first snapshot on each such socket must echo that id and name the dialed path before the board takes it or sends anything; an older server's snapshot, which echoes nothing, makes a fresh life that holds no work a legacy board for good, and stops one that holds work; and a server that cannot bind the id stops the board for its life, its claim kept, until the person reopens or reloads the tab. On fake time.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, sessionWindowId } from "../api/client";
@@ -194,6 +194,29 @@ describe("a board's first snapshot on a socket that opted in", () => {
     expect({ handed: canvas.snapshots.length, sent: back.sent, dials: sceneSockets.length, tokens: { version: tab!.authorityVersion ?? null, mtimeNs: tab!.savedMtimeNs ?? null },
       reaches: session.reachesAuthority(), ...saveLine(tab!) })
       .toEqual({ handed: 1, sent: [], dials: 2, tokens: before, reaches: false, unsaved: true, line: true });
+  });
+
+  /// A drawing's text that is not the saved text: one stroke the file does not hold.
+  const EDITED = JSON.stringify({ type: "excalidraw", version: 2, source: "test", elements: [sceneElement("edited", 2)], appState: {}, files: {} });
+
+  test.each([
+    ["an appState key picked", SCENE_BUFFER, true, true],
+    ["text that differs from its saved text", EDITED, false, false],
+  ] as const)("one that echoes nothing, at a first open of a board that holds work (%s), stops the board: nothing of it is taken or sent, nothing is dialed again, the work is kept, and the tab reads unsaved with its line", (_work, content, pick, claim) => {
+    const made = boardTab({ path: "boards/b.excalidraw", content });
+    resetLayout([made], { id: PANE });
+    const tab = readTab(made.id)!;
+    const { session, canvas, sock } = greeted(tab);
+    if (pick) {
+      canvas.pendingAppState = MINE;
+      canvas.flushPendingLocal();
+    }
+    sock.frame(sceneSnapshot([sceneElement("theirs")], { version: 7, mtime_ns: "7000000000" }));
+    vi.advanceTimersByTime(60_000);
+
+    expect({ handed: canvas.snapshots.length, sent: sock.sent, dials: sceneSockets.length, reaches: session.reachesAuthority(),
+      kept: { claim: session.closeReading().appStateClaim, content: readTab(tab.id)?.content }, ...saveLine(tab) })
+      .toEqual({ handed: 0, sent: [], dials: 1, reaches: false, kept: { claim, content }, unsaved: true, line: true });
   });
 
   test("a first open that echoes nothing runs as a legacy board, and every later dial of its life opts in to nothing, a claim held or not", () => {
