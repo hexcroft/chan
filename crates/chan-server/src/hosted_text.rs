@@ -394,12 +394,15 @@ impl Call {
     /// The write through `session`, the live drawing at the path, as one
     /// issue of the call's ([`SceneSession::apply_hosted`]). A drawing holds
     /// no lineage, so a base the write names is stale, with none to name,
-    /// before anything is issued ([`stale_without_lineage`]). Otherwise the
-    /// path is admitted for the write by the call's deadline in its
-    /// generation, and under that one admission the session takes the body on
-    /// the blocking pool ([`DrawingJob::run`]) and its forced flush writes
-    /// the file ([`flush_scene_session_under`]), so no other write through
-    /// the gate comes between the look at the file, the take and the flush.
+    /// before anything is issued ([`stale_without_lineage`]), and so is a
+    /// claim of a document session's head ([`AuthorClaims::Links`]), which a
+    /// move's link rewrite makes and no hosted call does: it is refused
+    /// before the admission, nothing taken. Otherwise the path is admitted
+    /// for the write by the call's deadline in its generation, and under that
+    /// one admission the session takes the body on the blocking pool
+    /// ([`DrawingJob::run`]) and its forced flush writes the file
+    /// ([`flush_scene_session_under`]), so no other write through the gate
+    /// comes between the look at the file, the take and the flush.
     /// The wait for the job before its issue point (its turn on the pool,
     /// its parse of the body and its look at the file) ends by the call's
     /// deadline too: past it the call takes the write's issue from the job
@@ -444,6 +447,9 @@ impl Call {
                 create_only,
                 ..
             }) => (*mtime_ns, *create_only),
+            Some(AuthorClaims::Links { .. }) => {
+                return Err(HostedTextError::Stale { current_base: None });
+            }
             None => (None, false),
         };
         let lease = self
@@ -4151,6 +4157,50 @@ mod tests {
              frames), (a cold file given a base: the answer, the file, its time as it was), \
              (the cold file given its time alone: the answer, the file), (a missing path \
              another writer's file reaches before the commit: the answer, the file)"
+        );
+    }
+
+    /// A claim of a document session's head, which a move's link rewrite
+    /// makes and no hosted call does, names a lineage a drawing cannot hold:
+    /// given to a live drawing's write, run as a hosted call runs, it is
+    /// stale with no base to name, refused before anything is admitted or
+    /// taken: the scene, its version and the file as they were, the canvas
+    /// hearing nothing, and nothing held of the drawing's key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_rewrite_claim_on_a_drawing_is_refused_before_anything_is_taken() {
+        let fx = fixture();
+        fx.put("g.excalidraw", &drawing(&["x"]));
+        let (scene, mut frames) = canvas(&fx, "g.excalidraw").await;
+        let session = Arc::clone(scene.session());
+        let before = scene_kept(&fx, &session, "g.excalidraw");
+        let claims = crate::self_writes::AuthorClaims::Links {
+            epoch: "0123456789abcdef0123456789abcdef".into(),
+            version: before.0,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let body = drawing(&["x", "y"]);
+        let written: Result<Option<HostedWritten>, HostedTextError> =
+            crate::path_gate::top_level(async {
+                let call = fx
+                    .adapter
+                    .call("g.excalidraw", crate::path_gate::Op::Write)
+                    .await?;
+                call.drawing_write(&fx.workspace, &session, &body, Some(&claims), &cancel)
+                    .await
+            })
+            .await;
+        let stale: Result<Option<HostedWritten>, HostedTextError> =
+            Err(HostedTextError::Stale { current_base: None });
+        assert_eq!(
+            (
+                format!("{written:?}"),
+                scene_kept(&fx, &session, "g.excalidraw") == before,
+                heard(&mut frames),
+                fx.state.gate.test_users("g.excalidraw"),
+            ),
+            (format!("{stale:?}"), true, vec![], 0),
+            "(the answer, the scene, its version and the file as they were, the canvas's \
+             frames, the holders and waiters of the drawing's key)"
         );
     }
 

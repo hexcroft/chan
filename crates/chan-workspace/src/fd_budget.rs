@@ -81,6 +81,10 @@ const WORKSPACE_PERMIT_RECHECK: Duration = Duration::from_millis(100);
 /// [`reindex_reserve_for`] scales it down on a table too small to spare it.
 const REINDEX_RESERVE: u64 = 64;
 
+/// The most identity pins one planning of a move's link rewrite holds
+/// ([`rewrite_pin_allowance`]), however many descriptors are free.
+const REWRITE_PIN_CEILING: u64 = 256;
+
 /// Spacing between back-off probes while a reindex waits for headroom.
 /// Short enough that the rebuild resumes promptly once interactive work
 /// releases descriptors, long enough that the probe loop is not a busy
@@ -123,6 +127,17 @@ pub(crate) fn graph_reader_pool_size(default: u32) -> u32 {
         Some(snap) => graph_reader_pool_size_for(default, snap),
         None => default.max(1),
     }
+}
+
+/// How many identity pins one planning of a move's link rewrite may hold,
+/// from one snapshot of the descriptor table taken now
+/// ([`rewrite_pin_allowance_for`]). Each pin is an open handle of a note
+/// the move will visit, and those handles share the table with sessions,
+/// the index and terminals, so the allowance leaves them the reserve a
+/// reindex leaves; a note the allowance leaves without a pin is refused,
+/// never written.
+pub(crate) fn rewrite_pin_allowance() -> usize {
+    rewrite_pin_allowance_for(snapshot())
 }
 
 pub(crate) fn cap_index_read_workers(requested: usize) -> usize {
@@ -309,6 +324,25 @@ fn graph_reader_pool_size_for(default: u32, snap: FdSnapshot) -> u32 {
     } else {
         default
     }
+}
+
+/// The pure form of [`rewrite_pin_allowance`] over `snapshot`: the lesser
+/// of [`REWRITE_PIN_CEILING`] and the descriptors free beyond the
+/// [`REINDEX_RESERVE`] a reindex keeps for interactive work, both
+/// subtractions saturating, so a table with no more than that reserve free
+/// (or more open than its limit) gives no pin and never a wrapped count.
+/// With no snapshot, on a platform that reports none, it is the ceiling.
+/// The reserve is the flat one, not its scaled form
+/// ([`reindex_reserve_for`]): pins share the table with sessions, the index
+/// and terminals, and a move can go without them, its unpinned notes
+/// refused rather than written.
+fn rewrite_pin_allowance_for(snapshot: Option<FdSnapshot>) -> usize {
+    let allowance = match snapshot {
+        Some(snap) => REWRITE_PIN_CEILING.min(snap.remaining().saturating_sub(REINDEX_RESERVE)),
+        None => REWRITE_PIN_CEILING,
+    };
+    // At most the ceiling, which every `usize` holds.
+    usize::try_from(allowance).unwrap_or(0)
 }
 
 fn cap_index_read_workers_for(requested: usize, snap: FdSnapshot) -> usize {
@@ -687,6 +721,20 @@ mod tests {
             limit: 1024,
         };
         assert_eq!(graph_reader_pool_size_for(4, snap), 4);
+    }
+
+    #[test]
+    fn rewrite_pin_allowance_saturates() {
+        let snap = |open, limit| Some(FdSnapshot { open, limit });
+        assert_eq!(rewrite_pin_allowance_for(None), 256, "no snapshot");
+        assert_eq!(rewrite_pin_allowance_for(snap(24, 1024)), 256, "1000 free");
+        assert_eq!(rewrite_pin_allowance_for(snap(156, 256)), 36, "100 free");
+        assert_eq!(rewrite_pin_allowance_for(snap(216, 256)), 0, "40 free");
+        assert_eq!(
+            rewrite_pin_allowance_for(snap(300, 256)),
+            0,
+            "open above limit"
+        );
     }
 
     #[test]

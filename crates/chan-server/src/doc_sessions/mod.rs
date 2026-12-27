@@ -381,7 +381,8 @@ pub(crate) fn seed_cold_checkpoint(
 }
 
 /// An admission of a path with its history pin, kept by the work it admits:
-/// a cold read's, a disk-path publication's, or a hosted write's.
+/// a cold read's, a disk-path publication's, a hosted write's, or a move's
+/// link rewrite's visit of one note.
 pub(crate) struct PathHold {
     _pin: lineage::index::Pin,
     lease: Lease,
@@ -395,10 +396,11 @@ impl PathHold {
     }
 }
 
-/// `lease`, where `generation`, a hosted call's, names the one it was
-/// admitted in, else let go as busy ([`Lease::in_generation`]); any lease
-/// where no generation is named. The one generation check of every hosted
-/// admission.
+/// `lease`, where `generation`, a hosted call's or a move's link rewrite's,
+/// names the one it was admitted in, else let go as busy
+/// ([`Lease::in_generation`]); any lease where no generation is named. The
+/// one generation check of every hosted admission and of every admission of
+/// a move's link rewrite.
 pub(crate) fn in_generation(lease: Lease, generation: Option<u64>) -> Result<Lease, Busy> {
     match generation {
         Some(generation) => lease.in_generation(generation),
@@ -3142,6 +3144,10 @@ pub(crate) const HTTP_CLIENT: &str = "$http";
 
 /// The author of the update a hosted MCP write through its session makes.
 pub(crate) const MCP_CLIENT: &str = "$mcp";
+
+/// The author of the update a move's link rewrite makes through a live
+/// note's session.
+pub(crate) const LINKS_CLIENT: &str = "$links";
 
 /// The file a replacing upload judged, as one look through its judgment
 /// finds it now, by its time, size and raw SHA-256; none where the folder
@@ -7324,10 +7330,13 @@ impl DocSession {
     /// A write's claims ([`WritePreconditions::claims`]) are judged right
     /// after a file the route found at the path and the session never met,
     /// and before anything compares the write's text with the session's: a
-    /// write that creates only is refused as a file at the path, and claims
-    /// that do not hold ([`Self::claims_hold`]) as stale. Claims that hold
-    /// stand for the position the write names, in place of the stored
-    /// history's rule ([`Self::check_history`]) and the matrix.
+    /// hosted write that creates only is refused as a file at the path, and
+    /// claims that do not hold ([`Self::claims_hold`]) as stale, a link
+    /// rewrite's claim of the head it read ([`AuthorClaims::Links`]) among
+    /// them, so a head a push moved is stale even where it holds the
+    /// rewrite's very text. Claims that hold stand for the position the
+    /// write names, in place of the stored history's rule
+    /// ([`Self::check_history`]) and the matrix.
     fn http_replace_refusal(
         &self,
         st: &DocState,
@@ -7357,8 +7366,13 @@ impl DocSession {
             }
         }
         if let Some(claims) = &preconditions.claims {
-            let AuthorClaims::Hosted { create_only, .. } = claims;
-            if *create_only {
+            if matches!(
+                claims,
+                AuthorClaims::Hosted {
+                    create_only: true,
+                    ..
+                }
+            ) {
                 return Ok(Some(HttpReplaceOutcome::FileAtPath {
                     current_version: st.image.version,
                     disk_mtime_ns: st.flushed_mtime_ns,
@@ -7445,8 +7459,19 @@ impl DocSession {
     /// checkpoint's size and SHA-256 at that time: never by the checkpoint
     /// alone, whose time a flush takes from a stat by name, which can be
     /// another program's file. Each claim made must hold.
+    ///
+    /// A link rewrite's claim ([`AuthorClaims::Links`]) holds only where
+    /// this session's object is the one it names and its head is still the
+    /// version the rewrite read, and nothing else is compared: the rewrite
+    /// read its text from that object at that version, so neither the path
+    /// nor the checkpoint can say more of what it replaces.
     fn claims_hold(&self, st: &DocState, claims: &AuthorClaims, file: Option<&Checkpoint>) -> bool {
-        let AuthorClaims::Hosted { base, mtime_ns, .. } = claims;
+        let (base, mtime_ns) = match claims {
+            AuthorClaims::Hosted { base, mtime_ns, .. } => (base, mtime_ns),
+            AuthorClaims::Links { epoch, version } => {
+                return *epoch == st.image.id && *version == st.image.version;
+            }
+        };
         if let Some(base) = base {
             let names_the_head = base.path == self.path
                 && base.epoch == st.image.id
@@ -13236,6 +13261,20 @@ impl DocRegistry {
             .cloned()
     }
 
+    /// Every live session the registry holds, each by its path
+    /// ([`DocSession::path`]): those neither closed nor removed, so a session
+    /// a move removed at its source's old path, which stays registered while
+    /// a page is attached, is none of them, nor one a close has taken. The
+    /// sessions are taken under the map lock, as [`Self::sessions_snapshot`]
+    /// takes them, and filtered once it is let go, so no session's state lock
+    /// is taken under the map lock. A move's link rewrite reads it once the
+    /// move has let go, for the notes its plan did not reach.
+    pub(crate) fn live_sessions(&self) -> Vec<Arc<DocSession>> {
+        let mut sessions = self.sessions_snapshot();
+        sessions.retain(|session| !session.closed.load(Ordering::Relaxed) && !session.is_removed());
+        sessions
+    }
+
     /// The lease serializes a cold read with insertion and publication. A
     /// prefix claim refuses the pin, and the gate tries again outside it,
     /// until `cutoff` where the caller owes its answer by one. A hosted call
@@ -13273,6 +13312,14 @@ impl DocRegistry {
     #[cfg(test)]
     pub(crate) fn has_read_pin(&self, path: &str) -> bool {
         self.histories.pinned(path)
+    }
+
+    /// How many history pins `path` holds: a live session's own and each
+    /// admission's that took one, which [`Self::has_read_pin`] cannot tell
+    /// apart.
+    #[cfg(test)]
+    pub(crate) fn read_pin_count(&self, path: &str) -> usize {
+        self.histories.pin_count(path)
     }
 
     /// Mark `path`'s history retiring, as a retirement whose pair is
@@ -13475,22 +13522,23 @@ impl DocRegistry {
     /// final admission checks the sidecars under the path guard regardless.
     ///
     /// A hosted call passes its issue deadline as `cutoff` and the
-    /// `generation` it took its workspace in: the wait for the history
-    /// index's inventory, each admission and each look at the path's history
-    /// end by the cutoff, each admission is let go where it is of another
-    /// generation ([`in_generation`]), and a detached load reads the cutoff
-    /// before it loads anything ([`Self::load_guarded`]), each answering
-    /// [`AttachError::Busy`]. A cut wait for the inventory or for a look at
-    /// the path's history leaves nothing done: the inventory goes on in its
-    /// own task for the next caller ([`Self::ensure_inventory`]), and a
-    /// look's job only reads. A detached load whose job read the cutoff
+    /// `generation` it took its workspace in, and a move's link rewrite its
+    /// cutoff and the generation the move was admitted in: the wait for the
+    /// history index's inventory, each admission and each look at the path's
+    /// history end by the cutoff, each admission is let go where it is of
+    /// another generation ([`in_generation`]), and a detached load reads the
+    /// cutoff before it loads anything ([`Self::load_guarded`]), each
+    /// answering [`AttachError::Busy`]. A cut wait for the inventory or for a
+    /// look at the path's history leaves nothing done: the inventory goes on
+    /// in its own task for the next caller ([`Self::ensure_inventory`]), and
+    /// a look's job only reads. A detached load whose job read the cutoff
     /// before it passed is not undone by a cut wait: the job runs
     /// [`attach_load`] to its end, with what that settles in the store (the
-    /// drafts it keeps, the files it sets aside), and the session it built
-    /// is dropped, never put in the registry. Whether the path's recovery is
+    /// drafts it keeps, the files it sets aside), and the session it built is
+    /// dropped, never put in the registry. Whether the path's recovery is
     /// marked is read from memory ([`recovery::marked`]), with nothing to
-    /// wait for. A route passes neither, and waits as long as each of those
-    /// takes.
+    /// wait for. Every other caller passes neither, and waits as long as each
+    /// of those takes.
     pub(crate) async fn http_writer(
         &self,
         workspace: &Arc<Workspace>,
@@ -13537,12 +13585,18 @@ impl DocRegistry {
         }
     }
 
-    /// The admission of a hosted call's whole-text write to `path`, once its
-    /// session is pinned ([`Self::http_writer`]): `Op::Write` with the path's
-    /// history pin, tried until `cutoff`, and let go as [`Busy`] where it is
-    /// of another `generation` than the call's ([`in_generation`]). The
-    /// write's look, merge, step and forced flush run under shares of this
-    /// one lease ([`PathHold::lease`]), and nothing is admitted again.
+    /// The admission of a whole-text write to `path`: `Op::Write` with the
+    /// path's history pin, tried until `cutoff`, and let go as [`Busy`] where
+    /// it is of another `generation` than its caller's ([`in_generation`]).
+    /// A hosted call takes it once its session is pinned
+    /// ([`Self::http_writer`]), and its write's look, merge, step and forced
+    /// flush run under shares of this one lease ([`PathHold::lease`]). A
+    /// move's link rewrite takes it for one note, by the move's cutoff and in
+    /// its generation, and the note's visit keeps it, in its task or in its
+    /// job on the blocking pool, through the lookup of the note's session
+    /// ([`Self::held_writer`]) and its write on the disk or through that
+    /// session, so no other admission of the note's key comes between its
+    /// look at the note and its write. Nothing is admitted again under it.
     pub(crate) async fn admit_write(
         &self,
         path: &str,

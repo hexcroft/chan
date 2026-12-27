@@ -86,14 +86,14 @@ pub use draft_files::{DraftFiles, DraftLifecycle, DraftPin};
 pub use draft_store::{DraftStore, RecoveredDraft};
 pub use drafts::{DraftInspection, DraftPromoteMode, DraftPromoteReport, DraftRef};
 pub use error::{ChanError, Result};
-pub use file_identity::{FileJudgment, WrittenFile};
+pub use file_identity::{FileJudgment, FileNode, WrittenFile};
 pub use fs_ops::{
     classify, classify_path, FileClass, IndexScopeDecision, IndexScopeExclusion, IndexScopePolicy,
     PathClass, PathKind, PathPermission, WalkFilter,
 };
 pub use graph::{
-    ContactNode, Edge, EdgeKind, GraphView, HeadingRow, LinkTarget, LinkTargetKind, Mention,
-    NodeKind, Tag,
+    ContactNode, Edge, EdgeKind, GraphSnapshot, GraphView, HeadingRow, LinkTarget, LinkTargetKind,
+    Mention, NodeKind, Tag,
 };
 pub use graph_normalize::{
     normalize_graph_edges, resolve_link_target, GraphNormalization, LinkSpellings,
@@ -160,10 +160,10 @@ pub use workspace::{
     Published, PublishedPromotion, RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass,
     RecoveryStatus, RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued, RemovalMode,
     RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, RenameOutcome, RenamePlan,
-    ResolvedLink, RewriteCandidates, RewritePlan, RewriteStep, SearchOpts, SettledPromotion,
-    StagedPromotion, StagedRemoval, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration,
-    WorkspacePath, WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE,
-    TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
+    RenameReservation, ResolvedLink, RewriteCandidates, RewritePlan, RewritePreview, RewriteStep,
+    RewriteTarget, SearchOpts, SettledPromotion, StagedPromotion, StagedRemoval, TextReadEvent,
+    TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath, WorkspaceReadiness, WritableFile,
+    WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,
