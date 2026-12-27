@@ -14052,8 +14052,8 @@ function askFileRoute(check: FileCheck): void {
     fileCheckAnswered(check.tabId);
     return;
   }
-  // A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not: a word that the file is gone stops the tab reading as loading and ends no read. A tab shown loading with no load reading has nothing to wait for, and its check reads.
-  if (tabLoadControllers.has(t.id)) {
+  // A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not: a word that the file is gone stops the tab reading as loading and ends no read. A tab shown loading waits as well, controller or not: a load is under way for it or about to be, and the check reads once the tab is past loading.
+  if (t.loading || tabLoadControllers.has(t.id)) {
     askFileCheckAgain(check.tabId, () => askFileRoute(check));
     return;
   }
@@ -14243,8 +14243,8 @@ async function resolveMissingFileCheck(check: FileCheck): Promise<void> {
 /// The wait of the watcher's check `check` to reload the tab again ran out (`resolveMissingFileCheck`), its last reload having said nothing of the file: it failed, or a load begun since superseded it before it heard. A load still reading the tab reads the file itself, so the check waits it out: one that installs ends the check (`askedTab`), and one that fails leaves the reload to the check. A tab told since the check began that its file is gone (`missingMarks`), by a load that found none or a save that met the file gone, has its answer, and the check ends. Otherwise the word is heard again (`askMissingFileCheckAgain`).
 function reloadCheckAgain(check: FileCheck): void {
   const t = ownsFileCheck(check) ? askedTab(check) : null;
-  // A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not, and a tab shown loading with no load reading has nothing to wait for.
-  if (t !== null && tabLoadControllers.has(t.id)) {
+  // A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not. A tab shown loading waits as well, controller or not: a load is under way for it or about to be, and the check goes on once the tab is past loading.
+  if (t !== null && (t.loading || tabLoadControllers.has(t.id))) {
     askFileCheckAgain(check.tabId, () => reloadCheckAgain(check));
     return;
   }
