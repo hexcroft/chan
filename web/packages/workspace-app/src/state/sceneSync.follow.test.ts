@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 //
-// A board that hears its file moved follows the move on its own session: a move still on its way has the board look up the old path with its id and resume=1, a move answered at Done as a dial's first answer has it probe the destination with the same query, and nothing goes out on any of those sockets before a snapshot echoes the id. A snapshot at the old path says the file is there; one at the destination moves the session and its tab there in one turn, keeping the session object and every claim, and offers only what the authority lacks. Any word that proves neither stops the board. A legacy board never follows. Run as a peer window, on fake time.
+// A board that hears its file moved follows the move on its own session: a move still on its way has the board look up the old path with its id and resume=1, a move answered at Done as a dial's first answer has it probe the destination with the same query, and nothing goes out on any of those sockets before a snapshot echoes the id. A snapshot at the old path says the file is there; one at the destination moves the session and its tab there in one turn, keeping the session object and every claim, and offers only what the authority lacks. Any word that proves neither stops the board. A legacy board never follows. While the board follows, and once it stopped, no classic write of its tab's text goes out, with its session or with none (in Source, across a remount). Run as a peer window, on fake time.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { flushSync, untrack } from "svelte";
 // @ts-expect-error Svelte publishes no type for the effect its rune transform compiles to.
 import { effect_root, user_effect } from "svelte/internal/client";
+import { api } from "../api/client";
 import { WS_RECONNECT_BACKOFF_MAX_MS } from "../api/transport";
 import {
   bindFakeCanvas,
@@ -26,11 +27,16 @@ import {
   isSceneSyncEligible,
   releaseSceneSession,
   resetSceneSyncForTests,
+  sceneBoardBack,
+  sceneBoardLeft,
   sceneSessionFor,
+  SCENE_FALLBACK_SETTLE_MS,
+  SCENE_FLUSH_TIMEOUT_MS,
+  SCENE_SNAPSHOT_TIMEOUT_MS,
   type SceneSession,
   type WireElement,
 } from "./sceneSync.svelte";
-import { renamesFollowed, type FileTab } from "./tabs.svelte";
+import { renamesFollowed, saveTab, scheduleAutosave, type FileTab } from "./tabs.svelte";
 
 const PANE = "pane-board-follow";
 const A = "boards/a.excalidraw";
@@ -313,5 +319,239 @@ describe("a legacy board", () => {
 
     expect({ afterFrame, next: dialOf(next), path: readTab(tab.id)?.path })
       .toEqual({ afterFrame: { closed: false, pushes: [["stroke"]], dials: 1 }, next: { path: A, move: null, client: null, resume: null }, path: A });
+  });
+});
+
+/// The tab's text with a stroke of the person's that the board mirrored into it and has not offered.
+const EDITED = JSON.stringify({ type: "excalidraw", version: 2, source: "test", elements: [sceneElement("stroke", 2)], appState: {}, files: {} });
+
+/// Every classic write of the tab's text, answered as written.
+const spyWrites = () => vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+
+/// The board holds a stroke it has not offered, which its tab's text carries: the tab reads unsaved, and nothing of it is on the wire.
+function drawn(tab: FileTab, canvas: FakeCanvas): void {
+  canvas.pending = [sceneElement("stroke", 2)];
+  readTab(tab.id)!.content = EDITED;
+}
+
+/// A Cmd+S of the tab as the layout holds it, waited on past a save's flush and its settle wait.
+async function cmdS(tab: FileTab): Promise<void> {
+  const saving = saveTab(readTab(tab.id)!);
+  await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + SCENE_FALLBACK_SETTLE_MS + 1);
+  await saving;
+}
+
+/// An autosave of the tab come due.
+async function autosave(tab: FileTab): Promise<void> {
+  scheduleAutosave(PANE, tab.id);
+  await vi.advanceTimersByTimeAsync(1_000);
+}
+
+/// The dials made since `from`, each as its query reads.
+const dialsSince = (from: number) => sceneSockets.slice(from).map(dialOf);
+
+describe("a board's classic writes while it follows a move or stopped", () => {
+  test("a lookup that says hello and no snapshot within the snapshot bound leaves the board's Cmd+S with no write", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { canvas, client } = lookingUp(tab);
+    drawn(tab, canvas);
+    await vi.advanceTimersByTimeAsync(SCENE_SNAPSHOT_TIMEOUT_MS + 1);
+    const state = readTab(tab.id)?.doc?.state;
+    await cmdS(tab);
+
+    expect({ state, dials: dialsSince(1), writes: write.mock.calls.length }).toEqual({ state: "degraded", dials: [followDial(A, client)], writes: 0 });
+  });
+
+  test("a follow whose lookups fail past the reconnect grace, with the next lookup open and greeted when Cmd+S asks, writes nothing", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    for (let failed = 0; failed < 2; failed++) {
+      const lookup = nextDial();
+      expect(dialOf(lookup)).toEqual(followDial(A, client));
+      lookup.closeFromServer(1006);
+    }
+    greetedFollowDial(nextDial(), A, client);
+    drawn(tab, canvas);
+    const state = readTab(tab.id)?.doc?.state;
+    await cmdS(tab);
+
+    expect({ state, dials: dialsSince(1), writes: write.mock.calls.length })
+      .toEqual({ state: "degraded", dials: [followDial(A, client), followDial(A, client), followDial(A, client)], writes: 0 });
+  });
+
+  test.each([
+    ["follows a move", "follow"],
+    ["was refused as unverified", "move-unverified"],
+    ["was refused its id as in use", "client-id-in-use"],
+  ] as const)("a board that %s writes nothing for a Cmd+S or an autosave past a save's flush and settle waits", async (_case, held) => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    if (held === "follow") {
+      sock.frame(moved(A, B, client, intent(1), false));
+      greetedFollowDial(nextDial(), A, client);
+    } else {
+      sock.frame({ type: "error", reason: held, message: held });
+      sock.closeFromServer(1008);
+    }
+    drawn(tab, canvas);
+    await cmdS(tab);
+    await autosave(tab);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + SCENE_FALLBACK_SETTLE_MS + 1);
+
+    expect({ dials: dialsSince(1).every((d) => d.client === client && d.resume === "1" && d.move === "1"), lookups: dialsSince(1).length > 0,
+      writes: write.mock.calls.length })
+      .toEqual({ dials: true, lookups: held === "follow", writes: 0 });
+  });
+
+  test("a save in its settle wait, its flush timed out, writes nothing when its push's ack and a move on its way land in one turn", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke", 2)];
+    canvas.flushPendingLocal();
+    readTab(tab.id)!.content = EDITED;
+    const saving = saveTab(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 1);
+    const waiting = { pushes: sock.frames("push").length, writes: write.mock.calls.length };
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    sock.frame(moved(A, B, client, intent(1), false));
+    await vi.advanceTimersByTimeAsync(SCENE_FALLBACK_SETTLE_MS + 1);
+    await saving;
+
+    expect({ waiting, dials: dialsSince(1).every((d) => d.client === client && d.resume === "1"), writes: write.mock.calls.length })
+      .toEqual({ waiting: { pushes: 1, writes: 0 }, dials: true, writes: 0 });
+  });
+});
+
+describe("a board that follows a move or stopped, without its session", () => {
+  /// The board leaves for Source as its host lets it go: at once, its socket kept only for a push's answer.
+  function toSource(tab: FileTab): void {
+    sceneBoardLeft(readTab(tab.id)!);
+    readTab(tab.id)!.mode = "source";
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+  }
+
+  /// The board's canvas remounts: its host lets the session go with the linger, which runs out.
+  async function remounting(tab: FileTab): Promise<void> {
+    releaseSceneSession(tab.id);
+    await vi.advanceTimersByTimeAsync(300);
+  }
+
+  /// The board is back on its canvas, from Source or a remount, and its host takes a session for it with a board bound.
+  function backOnCanvas(tab: FileTab): { session: SceneSession; canvas: FakeCanvas } {
+    if (readTab(tab.id)!.mode !== "canvas") {
+      readTab(tab.id)!.mode = "canvas";
+      sceneBoardBack(readTab(tab.id)!);
+    }
+    const session = acquireSceneSession(readTab(tab.id)!)!;
+    return { session, canvas: bindFakeCanvas(session) };
+  }
+
+  /// A live board with an appState key picked and a stroke drawn while a move on its way holds it.
+  function hinted(tab: FileTab) {
+    const live = liveBoard(tab);
+    live.sock.frame(moved(A, B, live.client, intent(1), false));
+    live.canvas.pendingAppState = MINE;
+    live.canvas.flushPendingLocal();
+    drawn(tab, live.canvas);
+    return live;
+  }
+
+  /// The pushes on `sock` that carry the picked appState key.
+  const claimPushes = (sock: FakeSceneSocket) => sock.frames("push").filter((p) => (p.appState as Record<string, unknown> | undefined)?.viewBackgroundColor === MINE.viewBackgroundColor).length;
+
+  test("a switch to Source while a move is on its way: no write from Source, and back on the canvas the lookup carries the same id with resume=1 at the old path, a Cmd+S there writes nothing, and once the lookup proves the file there the picked key goes out once", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { client } = hinted(tab);
+    toSource(tab);
+    await cmdS(tab);
+    await autosave(tab);
+    const fromSource = write.mock.calls.length;
+    backOnCanvas(tab);
+    const lookup = lastSceneSocket();
+    expect(dialsSince(1).every((d) => d.path === A && d.move === "1" && d.client === client && d.resume === "1")).toBe(true);
+    lookup.open();
+    lookup.hello();
+    await cmdS(tab);
+    const fromBoard = write.mock.calls.length - fromSource;
+    lookup.frame(echoedSnapshot(lookup, [sceneElement("there")]));
+
+    expect({ fromSource, fromBoard, claim: claimPushes(lookup), path: readTab(tab.id)?.path }).toEqual({ fromSource: 0, fromBoard: 0, claim: 1, path: A });
+  });
+
+  test("a remount while a move is on its way, an autosave coming due after the release's linger ran out: no write, and the remounted board's lookup carries the same id with resume=1, a Cmd+S there writes nothing, and once the lookup proves the file there the picked key goes out once", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { client } = hinted(tab);
+    scheduleAutosave(PANE, tab.id);
+    await remounting(tab);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const inGap = write.mock.calls.length;
+    backOnCanvas(tab);
+    const lookup = lastSceneSocket();
+    expect(dialsSince(1).every((d) => d.path === A && d.move === "1" && d.client === client && d.resume === "1")).toBe(true);
+    lookup.open();
+    lookup.hello();
+    await cmdS(tab);
+    const fromBoard = write.mock.calls.length - inGap;
+    lookup.frame(echoedSnapshot(lookup, [sceneElement("there")]));
+
+    expect({ inGap, fromBoard, claim: claimPushes(lookup), path: readTab(tab.id)?.path }).toEqual({ inGap: 0, fromBoard: 0, claim: 1, path: A });
+  });
+
+  test.each([
+    ["a move on its way", "hint"],
+    ["a refusal as unverified", "stop"],
+  ] as const)("%s landing while a Cmd+S waits on its flush leaves the tab with no write, ever", async (_case, lands) => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    drawn(tab, canvas);
+    const saving = saveTab(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    // The flush offered the stroke, and its ack leaves the file behind the scene: the flush waits on.
+    const offered = sock.frames("push").length;
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    if (lands === "hint") {
+      sock.frame(moved(A, B, client, intent(1), false));
+    } else {
+      sock.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
+      sock.closeFromServer(1008);
+    }
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + SCENE_FALLBACK_SETTLE_MS + 1);
+    await saving;
+    await autosave(tab);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect({ offered, dials: dialsSince(1).every((d) => d.client === client && d.resume === "1"), writes: write.mock.calls.length })
+      .toEqual({ offered: 1, dials: true, writes: 0 });
+  });
+
+  test.each([
+    ["a switch to Source", "source"],
+    ["a remount", "remount"],
+  ] as const)("%s while the board is stopped as unverified: no write, the board taken again dials nothing, and the tab keeps its text, unsaved with its line", async (_case, away) => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { canvas, sock } = liveBoard(tab);
+    drawn(tab, canvas);
+    sock.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
+    sock.closeFromServer(1008);
+    if (away === "source") toSource(tab);
+    else await remounting(tab);
+    await cmdS(tab);
+    await autosave(tab);
+    const dials = sceneSockets.length;
+    backOnCanvas(tab);
+    await vi.advanceTimersByTimeAsync(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+    await cmdS(tab);
+
+    expect({ writes: write.mock.calls.length, dialed: sceneSockets.length - dials, content: readTab(tab.id)?.content, ...saveLine(tab) })
+      .toEqual({ writes: 0, dialed: 0, content: EDITED, unsaved: true, line: true });
   });
 });

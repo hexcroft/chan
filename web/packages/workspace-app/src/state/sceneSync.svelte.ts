@@ -594,6 +594,17 @@ function boardRecordOf(tab: FileTab): BoardRecord {
   return record;
 }
 
+/// Whether `record`'s life holds every classic write of its tab's text: its
+/// board follows a move of its file, which may have left the path the tab is
+/// at, or the server could not bind the board (`stopOnRecord`), whose edits
+/// stay in the tab until the person reopens or reloads it. A session's
+/// degrade, a socket's silence and a save's wait all leave this standing, so
+/// no path to the classic write is open meanwhile. A record holding claims
+/// alone holds nothing.
+function boardHoldsClassicWrite(record: BoardRecord): boolean {
+  return record.follow !== null || record.stopped;
+}
+
 /// Drop the records of tab `tabId` from every life but `kept`: the tab
 /// closed (`kept` undefined), or a new life took its id.
 function dropEndedBoardRecords(tabId: string, kept: string | undefined): void {
@@ -1940,6 +1951,12 @@ export class SceneSession {
     this.finishDeferredReplay();
     this.offerAppStateClaim();
     this.checkFlushWaiters();
+  }
+
+  /// Whether the life this session is of holds every classic write of its
+  /// tab (`boardHoldsClassicWrite`).
+  holdsClassicWrite(): boolean {
+    return boardHoldsClassicWrite(this.record);
   }
 
   /// Whether the session sends no push for now and its board keeps what it
@@ -3296,6 +3313,9 @@ registerLiveSessionKind({
   async save(t: FileTab) {
     const session = registry.get(t.id);
     if (!session) return "classic";
+    // A board that follows a move, or that stopped for its tab's life, has
+    // no classic write either, whatever state its session is in.
+    if (session.holdsClassicWrite()) return "refused";
     // A session that has stopped owning saves leaves the buffer a bound
     // canvas mirrored to the classic write, and still holds one no canvas
     // wrote.
@@ -3355,6 +3375,12 @@ registerLiveSessionKind({
   },
   tookDisk(tabId: string) {
     registry.get(tabId)?.tookDisk();
+  },
+  // The record answers with no session too: a board that left for Source,
+  // or whose canvas remounts, keeps its life's hold.
+  holdsClassicWrite(tabId: string, lifetime: string) {
+    const record = boardRecords.get(lifetime);
+    return record !== undefined && record.tabId === tabId && boardHoldsClassicWrite(record);
   },
   // A load keeps the tab's life and its record; a close ends both. A load
   // installs the file's text the person chose, which, beside a reopen, is

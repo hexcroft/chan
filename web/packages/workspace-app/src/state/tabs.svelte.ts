@@ -9786,6 +9786,13 @@ export type LiveSessionKind = {
   /// that the server had not written protects that buffer, and ends with it
   /// (`localUnflushed`).
   bufferEnded?: (tabId: string) => void;
+  /// Does the kind hold every classic write of tab `tabId`'s life `lifetime`,
+  /// whether or not a session of it lives? A drawing's answers true while its
+  /// board follows a move of its file, whose destination nothing has proved
+  /// yet, and once the server could not bind the board for the life: a write
+  /// of the tab's text would go to a path the file may have left. A life the
+  /// kind keeps nothing for answers false.
+  holdsClassicWrite?: (tabId: string, lifetime: string) => boolean;
 };
 
 const docSaveDelegates: DocSaveDelegate[] = [];
@@ -9802,6 +9809,13 @@ const diskConflictQueries: ((tabId: string) => ConflictDisk | undefined)[] = [];
 const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const bufferEndedHooks: ((tabId: string) => void)[] = [];
+const classicWriteHolds: ((tabId: string, lifetime: string) => boolean)[] = [];
+
+/// Whether a live-session kind holds every classic write of `t`'s life
+/// (`LiveSessionKind.holdsClassicWrite`).
+function liveSessionHoldsClassicWrite(t: FileTab): boolean {
+  return classicWriteHolds.some((holds) => holds(t.id, t.tabLifetimeId));
+}
 
 /// Tell the live-session kinds that `tabId`'s buffer ended
 /// (`LiveSessionKind.bufferEnded`).
@@ -9827,6 +9841,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.readConflictDisk) readConflictDiskHooks.push(kind.readConflictDisk);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
+  if (kind.holdsClassicWrite) classicWriteHolds.push(kind.holdsClassicWrite);
 }
 
 /// Receives a file's modified time (a nanosecond token) and, when known, its
@@ -10186,6 +10201,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   if (closeRefusesWrite(live, byOp)) return "held";
   // A move this page asked for is taking the tab's path away: nothing is hashed, sent or marked, the tab keeps its text unsaved, and its text is written once the move ends or its answer takes the tab (`ownMoveHoldsWrite`).
   if (ownMoveHoldsWrite(live)) return "moving";
+  // A live-session kind holds every classic write of the tab's life, with a session or none: nothing is hashed, sent or marked, and the tab keeps its text unsaved.
+  if (liveSessionHoldsClassicWrite(live)) return "refused";
   // The gate every classic write of a tab's text passes. A drawing's session holds it while a dead-server outage is still being retried: a classic PUT would hit the same unreachable server, and the edits live in the buffer (and editorBuffer) for the reattach diff-push; a reachable degraded drawing may PUT only after its prior push has a known outcome. A push a session that ended left with no answer holds it too.
   //
   // A push in doubt says why on the save line and leaves the tab unsaved. An outage's pause says nothing here.
@@ -10589,12 +10606,13 @@ function classicWriteAdmitted(live: FileTab, path: string, sent: SentOver, byOp?
 /// Why a classic write may not go out now: "moving" where a move this page asked for is taking the tab's path away (`ownMoveHoldsWrite`), "refused" for any other reason, null where it may.
 type ClassicWriteRefusal = "moving" | "refused" | null;
 
-/// Why a classic write of `live`'s text at `path`, built over `sent`, may not go out now, or null where it may: the tab of that life is open at that path with no rename followed since the write was built, back to the same path included, no move this page asked for is taking that path away (`ownMoveHoldsWrite`), no close refuses its request (`closeRefusesSend`), and it still holds the load the write was built over and its base, with no load reading and no pump bound since (`holdsWhatWasSentOver`). A move that ended while the base was hashed has left the tab at another file than the one the write names, even at the same path. Any load installed since ends the write, whatever text and tokens it left: a Reload of a file that had not changed is the person's choice to give up the text the write carries. A read that failed installed nothing, so the write goes on over the buffer it left.
+/// Why a classic write of `live`'s text at `path`, built over `sent`, may not go out now, or null where it may: the tab of that life is open at that path with no rename followed since the write was built, back to the same path included, no move this page asked for is taking that path away (`ownMoveHoldsWrite`), no live-session kind holds the life's classic writes (`liveSessionHoldsClassicWrite`), no close refuses its request (`closeRefusesSend`), and it still holds the load the write was built over and its base, with no load reading and no pump bound since (`holdsWhatWasSentOver`). A move that ended while the base was hashed has left the tab at another file than the one the write names, even at the same path. Any load installed since ends the write, whatever text and tokens it left: a Reload of a file that had not changed is the person's choice to give up the text the write carries. A read that failed installed nothing, so the write goes on over the buffer it left.
 function classicWriteRefusal(live: FileTab, path: string, sent: SentOver, byOp?: string): ClassicWriteRefusal {
   const now = tabOfLife(live);
   if (now === null || now.path !== path) return "refused";
   if (renamesFollowed(now.id) !== sent.renames) return "refused";
   if (ownMoveHoldsWrite(now)) return "moving";
+  if (liveSessionHoldsClassicWrite(now)) return "refused";
   if (closeRefusesSend(now, byOp)) return "refused";
   if (tabInstalledLoads.get(now.id) !== sent.installed) return "refused";
   return holdsWhatWasSentOver(now, sent) ? null : "refused";
