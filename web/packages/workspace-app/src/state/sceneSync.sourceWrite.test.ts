@@ -515,6 +515,23 @@ describe("a board's background pick acked after the board left for Source", () =
     expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...GREEN, ...BLUE }], redPushes: 1 });
   });
 
+  test("red picked with its push on the wire, blue picked to wait behind it, then the session degraded and green picked; red's ack sends the push that waited, with blue, the board leaves for Source, and that push's ack and flush come on the socket kept for Source: back on the canvas past 300 ms green is offered over the authority's white (control)", async () => {
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    pick(canvas, RED);
+    pick(canvas, BLUE);
+    session.degrade();
+    pick(canvas, GREEN);
+    sock.frame({ type: "push-ok", changed: true, version: 2 });
+    expect(pushedOn(sock), "fixture: red's ack sends the push that waited, with blue").toEqual([{ ...WHITE, ...RED }, { ...WHITE, ...BLUE }]);
+    toSource(tab);
+    ackedAndFlushed(sock);
+    await vi.advanceTimersByTimeAsync(300);
+    const { sock: back } = backOnCanvas(tab, WHITE);
+
+    expect(pushedOn(back)).toEqual([{ ...WHITE, ...GREEN }]);
+  });
+
   /// The new session's socket opened and greeted, and its first snapshot echoed with the authority's appState `held`.
   function snapshotOn(sock: FakeSceneSocket, held: WireAppState): void {
     sock.open();
