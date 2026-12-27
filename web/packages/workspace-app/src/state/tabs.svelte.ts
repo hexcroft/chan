@@ -13720,6 +13720,7 @@ function fileCheckAnswered(tabId: string): void {
   watcherFileChecks.delete(tabId);
   // The holder a board's refused attach named is kept only while its check stands.
   boardFileChecks.delete(tabId);
+  boardCheckReplacements.delete(tabId);
 }
 
 /// The generation of each tab's latest check at the files route (`FileCheck`), by tab id: set as such a check begins (`beginFileCheck`), as a move's end or a refused attach asks (`checkFileIsThere`) or the watcher says the file was removed (`scheduleMissingFileCheck`), and gone once any check of the tab is answered (`fileCheckAnswered`), the watcher's word that the file is back included. A check whose generation is no longer here was answered or taken over by a later one: what it hears touches nothing of the tab's, not the record of checks unanswered, not the wait before asking again, not the missing mark, and its word's wait before it reads ends with it.
@@ -13777,6 +13778,7 @@ export function forgetFileChecksForTests(): void {
   removalsHeard.clear();
   pathHeldChecks.clear();
   boardFileChecks.clear();
+  boardCheckReplacements.clear();
   boardTakes.clear();
 }
 
@@ -14227,17 +14229,23 @@ export function isAtOrUnder(path: string, root: string): boolean {
 /// (`ownMoveDefers`). Any other refusal, one that names no holder included,
 /// is checked at once, a move out or not, and its check's answer is judged
 /// by the same holder and by the sessions that took the tab's board since
-/// (`boardFileChecks`).
+/// (`boardFileChecks`), and by any resolution's answer that replaced the
+/// tab's buffer since (`boardCheckReplacements`).
 export function checkFileAfterRefusedAttach(tabId: string, path: string, holder?: BoardHolder): void {
   if (heldByOwnMoveWith(tabId, holder) && ownMoveDefers(tabId, path)) return;
   const before = fileCheckGenerations.get(tabId);
   checkFileIsThere(tabId, path);
   const generation = fileCheckGenerations.get(tabId);
-  if (generation !== undefined && generation !== before) boardFileChecks.set(tabId, { generation, holder, takes: boardTakes.get(tabId) ?? 0 });
+  if (generation === undefined || generation === before) return;
+  boardFileChecks.set(tabId, { generation, holder, takes: boardTakes.get(tabId) ?? 0 });
+  boardCheckReplacements.set(tabId, { generation, replaced: tabBufferReplacements.get(tabId) });
 }
 
 /// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation, the holder the refusal named, and the count of sessions that had taken the tab's board as it began (`boardTakes`). Only the tab's check of that generation is a board's. The entry goes as any check of the tab ends (`fileCheckAnswered`), as a later one begins (`nextFileCheckGeneration`) and as the tab's buffer ends (`noteBufferEnded`), so no holder is kept past the check that named it.
 const boardFileChecks = new Map<string, { generation: number; holder: BoardHolder | undefined; takes: number }>();
+
+/// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation and how many resolution answers had replaced the tab's buffer as it began (`tabBufferReplacements`). The entry goes as the check ends (`fileCheckAnswered`) or a later one begins (`nextFileCheckGeneration`), and not as the tab's buffer ends (`noteBufferEnded`): a resolution's install that ends the buffer is what the entry is kept to tell.
+const boardCheckReplacements = new Map<string, { generation: number; replaced: number | undefined }>();
 
 /// How many live sessions have taken each tab's board, by tab id (`noteBoardTaken`). It only grows while the tab's buffer lasts and goes as that buffer ends (`noteBufferEnded`), with the board checks it is compared against: a session that took the board after a check began is told apart from none, whether or not it still holds the board.
 const boardTakes = new Map<string, number>();
@@ -14252,6 +14260,12 @@ function boardCheckSuperseded(check: FileCheck): boolean {
   const board = boardFileChecks.get(check.tabId);
   if (board === undefined || board.generation !== check.generation || board.holder === undefined) return false;
   return (boardTakes.get(check.tabId) ?? 0) !== board.takes;
+}
+
+/// Whether `check`, begun by a board's refused attach (`boardCheckReplacements`), began before a resolution's answer replaced the tab's buffer, as Reload from disk of a conflicted board does through the resolve route. Such an install runs no load, so the tab still stands as asked (`askedTab`), yet it now holds text the person chose after the check began, which the check was not asked about: nothing the check hears from then on, the answer of a read asked again after the install included, speaks for it.
+function boardCheckResolvedSince(check: FileCheck): boolean {
+  const board = boardCheckReplacements.get(check.tabId);
+  return board !== undefined && board.generation === check.generation && tabBufferReplacements.get(check.tabId) !== board.replaced;
 }
 
 /// Whether a read `check` sent that found no file says the tab's file is gone. A board's refused attach's check (`boardFileChecks`) leaves its 404 to the tab's entry in a move this page asked for only while that entry still holds the board as the refusal's holder did (`heldByOwnMoveWith`), whose release asks again, and otherwise says the file is gone, a move out or not. Any other check is judged by its path (`noFileReadSaysGone`).
@@ -14314,6 +14328,7 @@ function nextFileCheckGeneration(tabId: string): number {
   endRemovalWait(tabId);
   // So was a board's refused attach's check, whose holder goes with it.
   boardFileChecks.delete(tabId);
+  boardCheckReplacements.delete(tabId);
   return fileChecksBegun;
 }
 
@@ -14375,6 +14390,11 @@ function answerFileCheck(check: FileCheck, loads: number | undefined, read: "the
   if (!ownsFileCheck(check)) return;
   // A board's refused attach whose board another session took since has no word left, whatever its read heard: that session answers for the file.
   if (boardCheckSuperseded(check)) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  // Nor has one checked across a resolution's install, whatever its read heard: the tab holds the text the person chose since.
+  if (boardCheckResolvedSince(check)) {
     fileCheckAnswered(check.tabId);
     return;
   }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does.
+// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file.
 //
 // Each write goes through the real files client, with fetch answered by hand. Run as a peer window, on fake time.
 
@@ -17,6 +17,7 @@ import {
   lastSceneSocket,
   removeSceneSockets,
   SCENE_BUFFER,
+  SCENE_MTIME,
   sceneElement,
   sceneSockets,
   type FakeCanvas,
@@ -38,9 +39,12 @@ import {
   closeTab,
   conflictDialog,
   forceReloadFromDisk,
+  forgetFileChecksForTests,
+  holdsUncheckedFileText,
   reloadConflictedTab,
   reopenClosedTab,
   saveTabByPerson,
+  scheduleAutosave,
   setTabContentByPerson,
   type FileTab,
 } from "./tabs.svelte";
@@ -463,5 +467,153 @@ describe("a board's claims when the Reload replaces nothing", () => {
     const { sock } = backOnCanvas(tab, WHITE);
 
     expect(sock.frames("push").map((f) => f.appState)).toEqual([{ ...WHITE, ...RED }]);
+  });
+});
+
+describe("a board's check of its file after a refused attach, once Reload from disk resolves the disk conflict through the resolve route", () => {
+  afterEach(() => forgetFileChecksForTests());
+
+  /// The resolve route's answer to a Reload that takes the disk's scene, naming the file's time.
+  const TOOK_DISK = { path: A, content: drawing(WHITE), mtime: 4, mtime_ns: "4000000000", authority_version: 4, writable: true } as FileResponse;
+
+  /// The first wait before a check whose read said nothing asks again.
+  const FIRST_RETRY_MS = 1_000;
+
+  /// Every read of the whole file parked until answered by hand: 404, or a failure that says nothing.
+  function parkReads(): { path: string; answer(how: "gone" | "failed"): void }[] {
+    const parked: { path: string; answer(how: "gone" | "failed"): void }[] = [];
+    vi.mocked(api.read).mockImplementation((path: string) => new Promise<FileResponse>((_resolve, reject) => {
+      parked.push({ path, answer: (how) => reject(how === "gone" ? new ApiError(404, `not found: ${path}`) : new ApiError(500, "disk on fire")) });
+    }));
+    return parked;
+  }
+
+  /// Move time on until a socket is dialed after the ones there are now, and hand it back.
+  function nextDial(): FakeSceneSocket {
+    const dials = sceneSockets.length;
+    for (let waited = 0; sceneSockets.length === dials && waited < 30_000; waited += 50) vi.advanceTimersByTime(50);
+    expect(sceneSockets.length).toBe(dials + 1);
+    return lastSceneSocket();
+  }
+
+  /// A board taken live whose first snapshot holds a disk conflict, a stroke of its pushed and acked, then its socket lost and the next one's attach refused for good, which begins the check of its file.
+  function conflictedThenRefused(tab: FileTab): void {
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted: true }));
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    sock.frame({ type: "push-ok", changed: false, version: 1 });
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    next.closeFromServer(1008);
+  }
+
+  /// Reload from disk of the tab, its question answered yes.
+  async function reloadFromDisk(tab: FileTab): Promise<void> {
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirmState.open, "fixture: Reload from disk asks first").toBe(true);
+    resolveConfirm(true);
+    await reloading;
+  }
+
+  /// Every write of the tab's text handed to fetch, answered as written: its path, its text and the file time it names.
+  function writesThrough(): { path: string; text: unknown; token: string | null }[] {
+    const writes: { path: string; text: unknown; token: string | null }[] = [];
+    setFetchImpl(async (input, init) => {
+      if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+      const url = new URL(input, "http://page.test");
+      const path = decodeURIComponent(url.pathname.slice(url.pathname.indexOf("/api/fs/") + "/api/fs/".length));
+      writes.push({ path, text: init.body, token: url.searchParams.get("expected_mtime_ns") });
+      return new Response(JSON.stringify({ mtime: 5, mtime_ns: "5000000000" }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    return writes;
+  }
+
+  /// What the tab shows of its file once the check's read has answered: whether it is missing its file, its file time, whether it holds text a check has not answered for, and its save line.
+  const fileOf = (tab: FileTab) => ({
+    missing: readTab(tab.id)?.fileMissing != null,
+    token: readTab(tab.id)?.savedMtimeNs ?? null,
+    unchecked: holdsUncheckedFileText(readTab(tab.id)!),
+    line: readTab(tab.id)?.saveError ?? null,
+  });
+
+  /// How the board stands when the check's read answers: on its canvas, in Source, or in Source and back on its canvas with a new session after the Reload.
+  type Where = "canvas" | "source" | "back";
+
+  /// A conflicted board whose attach is refused, standing `where`, its check's read answered `first` (out until the Reload where null), then Reload from disk resolving through the resolve route (none where `reloads` is false), then the check's latest read answering 404, past any wait to ask again; then text typed in Source and an autosave come due: what the tab shows of its file, the reads of the file, and the writes.
+  async function checkAcrossReload(where: Where, how: { first?: "failed"; reloads?: boolean } = {}) {
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
+    const parked = parkReads();
+    const writes = writesThrough();
+    const tab = installBoard();
+    conflictedThenRefused(tab);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(parked.map((r) => r.path), "fixture: the check's read is out").toEqual([A]);
+    if (how.first !== undefined) {
+      parked[0]!.answer(how.first);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    if (where !== "canvas") toSource(tab);
+    if (how.reloads !== false) {
+      await reloadFromDisk(tab);
+      expect(readTab(tab.id)?.savedMtimeNs, "fixture: the Reload installed the disk's text").toBe("4000000000");
+    }
+    if (where === "back") {
+      readTab(tab.id)!.mode = "canvas";
+      sceneBoardBack(readTab(tab.id)!);
+      expect(acquireSceneSession(readTab(tab.id)!), "fixture: a new session takes the board").not.toBeNull();
+    }
+    if (how.first !== undefined) {
+      await vi.advanceTimersByTimeAsync(FIRST_RETRY_MS);
+      expect(parked.length, "fixture: the check asks again past its wait").toBe(2);
+    }
+    parked.at(-1)!.answer("gone");
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(FIRST_RETRY_MS * 4);
+    const answered = fileOf(tab);
+    if (readTab(tab.id)!.mode !== "source") toSource(tab);
+    expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+    scheduleAutosave(PANE, tab.id);
+    await vi.advanceTimersByTimeAsync(1_000);
+    return { answered, reads: parked.length, writes };
+  }
+
+  /// The tab keeps its file and the Reload's file time, holds no text left unchecked and shows no save line, and an autosave of text typed in Source writes it once over that time.
+  const keptOverReload = (reads: number) => ({
+    answered: { missing: false, token: "4000000000", unchecked: false, line: null },
+    reads,
+    writes: [{ path: A, text: TYPED, token: "4000000000" }],
+  });
+
+  test.each([
+    ["a conflicted board on its canvas, its session degraded, whose attach is refused: its check's read still out as Reload from disk installs the disk's text through the resolve route, then the read answers 404: the tab keeps its file and the Reload's file time, holds no text left unchecked, shows no save line, and an autosave of text typed in Source writes it once over that time", "canvas"],
+    ["a conflicted board left for Source whose attach was refused: its check's read still out as Reload from disk installs the disk's text through the resolve route, then the read answers 404: the tab keeps its file and the Reload's file time, holds no text left unchecked, shows no save line, and an autosave of text typed in Source writes it once over that time", "source"],
+  ] as const)("%s", async (_case, where) => {
+    expect(await checkAcrossReload(where)).toEqual(keptOverReload(1));
+  });
+
+  test("a conflicted board left for Source whose attach was refused: its check's read failing with no 404, its wait to ask again armed as Reload from disk installs the disk's text through the resolve route, then the read asked again past that wait answers 404: the tab keeps its file and the Reload's file time, holds no text left unchecked, shows no save line, and an autosave of text typed in Source writes it once over that time", async () => {
+    expect(await checkAcrossReload("source", { first: "failed" })).toEqual(keptOverReload(2));
+  });
+
+  test("a conflicted board left for Source whose attach was refused: its check's read still out as Reload from disk installs the disk's text through the resolve route and the board comes back on its canvas with a new session, then the read answers 404: the tab keeps its file and the Reload's file time, holds no text left unchecked, shows no save line, and an autosave of text typed in Source writes it once over that time (regression control)", async () => {
+    expect(await checkAcrossReload("back")).toEqual(keptOverReload(1));
+  });
+
+  test.each([
+    ["a conflicted board on its canvas, its session degraded, whose attach is refused, with no Reload: its check's read answers 404, and the tab is missing its file with its file time kept and holds no text left unchecked (control)", "canvas"],
+    ["a conflicted board left for Source whose attach was refused, with no Reload: its check's read answers 404, and the tab is missing its file with its file time kept and holds no text left unchecked (control)", "source"],
+  ] as const)("%s", async (_case, where) => {
+    const { answered } = await checkAcrossReload(where, { reloads: false });
+
+    expect(answered).toEqual({ missing: true, token: SCENE_MTIME, unchecked: false, line: null });
   });
 });
