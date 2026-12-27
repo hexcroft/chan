@@ -9842,7 +9842,16 @@ export type LiveSessionKind = {
   /// answer, and one the tab no longer stands for, calls nothing. A drawing's
   /// record retires the claims the sent text covers.
   sourceWriteTaken?: (token: unknown, outcome: SourceWriteOutcome) => void;
+  /// What holds tab `tabId`'s board now, as a move this page asked for captures it at its send and checks it at each effect (`OwnMoveEntry.board`), or null for a tab whose life the kind keeps nothing for. A drawing's names its registered session or none, its client id, and whether its life opts in to move frames.
+  moveHandle?: (tabId: string) => BoardMoveHandle | null;
+  /// Whether the board of tab `tabId`'s life `lifetime` stopped for that life: nothing proved where its file went, and no later answer of a move moves it (`stoppedUnverified`).
+  boardStopped?: (tabId: string, lifetime: string) => boolean;
+  /// The answer of a move this page asked for that captured tab `tabId`'s opted-in board as `handle` may have moved its file, with `evidence` the answer's word of it: the board looks its file up at the path it is at, with its id, on the session `handle` names or, with none, on its life's own socket.
+  moveHinted?: (tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => void;
 };
+
+/// What holds a drawing tab's board, as a move this page asked for captures it (`LiveSessionKind.moveHandle`): its live session, opaque here, or null with none; the client id the board dials with, null before its first dial; and whether the board's life opts in to move frames (an id minted, and the life no legacy board).
+export type BoardMoveHandle = { readonly session: object | null; readonly client: string | null; readonly opted: boolean };
 
 /// How a fenced classic write was taken (`LiveSessionKind.sourceWriteTaken`).
 export type SourceWriteOutcome = "written" | "unflushed";
@@ -9865,6 +9874,23 @@ const bufferReplacedHooks: ((tabId: string, lifetime: string) => void)[] = [];
 const classicWriteHolds: ((tabId: string, lifetime: string, saveHere: boolean) => boolean)[] = [];
 /// Each kind's fence of a classic write, its two members kept as one pair, so a token goes back to the kind that made it.
 const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; taken: (token: unknown, outcome: SourceWriteOutcome) => void }[] = [];
+const moveHandleQueries: ((tabId: string) => BoardMoveHandle | null)[] = [];
+const boardStopQueries: ((tabId: string, lifetime: string) => boolean)[] = [];
+const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => void)[] = [];
+
+/// What holds tab `tabId`'s board now (`LiveSessionKind.moveHandle`), null for a tab no kind keeps a board for.
+function boardHandleOf(tabId: string): BoardMoveHandle | null {
+  for (const query of moveHandleQueries) {
+    const handle = query(tabId);
+    if (handle !== null) return handle;
+  }
+  return null;
+}
+
+/// Whether two board handles name the same board: the same session object, or none, and the same client id; or no board at all.
+function sameBoard(a: BoardMoveHandle | null, b: BoardMoveHandle | null): boolean {
+  return a === b || (a !== null && b !== null && a.session === b.session && a.client === b.client);
+}
 
 /// The tokens the kinds fence a classic write with, each beside its kind's fence.
 type SourceWriteTokens = { taken: (token: unknown, outcome: SourceWriteOutcome) => void; token: unknown }[];
@@ -9926,6 +9952,9 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.bufferReplaced) bufferReplacedHooks.push(kind.bufferReplaced);
   if (kind.holdsClassicWrite) classicWriteHolds.push(kind.holdsClassicWrite);
   if (kind.sourceWriteSent && kind.sourceWriteTaken) sourceWriteFences.push({ sent: kind.sourceWriteSent, taken: kind.sourceWriteTaken });
+  if (kind.moveHandle) moveHandleQueries.push(kind.moveHandle);
+  if (kind.boardStopped) boardStopQueries.push(kind.boardStopped);
+  if (kind.moveHinted) moveHintHooks.push(kind.moveHinted);
 }
 
 /// Receives a file's modified time (a nanosecond token) and, when known, its
@@ -13796,6 +13825,8 @@ interface OwnMoveEntry {
   /// What held the tab's text: a pumped tab's pump binding and hub, none for a classic tab.
   binding: PumpBinding | null;
   hub: Mirror | undefined;
+  /// What held a drawing's board (`LiveSessionKind.moveHandle`): its session or none, and its client id; null for any other tab.
+  board: BoardMoveHandle | null;
   /// The request has ended without mapping the tab.
   ended: boolean;
   /// The answer leaves the tab's file where the tab is: nothing moved for the tab's source (a no-op, a skip, or a refusal before any rename), or the tab's pump has already followed the move the answer names and stands where that follow proved the document (`ReplicaPump.followed`). Its release asks nothing of the tab's file but what was put off while the move was out.
@@ -13828,7 +13859,7 @@ export function issueOwnMove(sources: readonly string[]): OwnMove {
   return move;
 }
 
-/// The answer of `move` says `evidence` of its source `from`, and each tab the move captured at or under `from` that still stands as captured (`entryTab`) acts on it; no other tab does, one at `from` or at the destination now included. A tab no pump holds takes the mapping of an item that moved, whatever the server recorded of it (`mapEntry`). A pumped tab takes a mapping only where the item moved with no intent recorded (`legacy`), the one case its pump has nothing to follow; otherwise the answer is only a word for its pump to look up at the path it dialed (`moveHint`), provisional for an item with an intent and none where the answer cannot say, since an answer never proves where a document's history went. An item whose intent the pump's follow already took is no word at all: that follow ended where an answer proved the document, back at the tab's path where the tab still stands as captured, and a lookup now would follow the move a second time. A tab left at its path is released at the move's end: one the answer said nothing moved for, or whose pump followed the move already, asks nothing then but what it put off (`releaseEntries`). A pump stopped because a move could not be verified takes nothing from any answer.
+/// The answer of `move` says `evidence` of its source `from`, and each tab the move captured at or under `from` that still stands as captured (`entryTab`) acts on it; no other tab does, one at `from` or at the destination now included. A tab no pump holds takes the mapping of an item that moved, whatever the server recorded of it (`mapEntry`). A pumped tab takes a mapping only where the item moved with no intent recorded (`legacy`), the one case its pump has nothing to follow; otherwise the answer is only a word for its pump to look up at the path it dialed (`moveHint`), provisional for an item with an intent and none where the answer cannot say, since an answer never proves where a document's history went. An item whose intent the pump's follow already took is no word at all: that follow ended where an answer proved the document, back at the tab's path where the tab still stands as captured, and a lookup now would follow the move a second time. A drawing whose board opts in to move frames takes the board's own arm (`answerBoardEntry`). A tab left at its path is released at the move's end: one the answer said nothing moved for, or whose pump followed the move already, asks nothing then but what it put off (`releaseEntries`). A pump stopped because a move could not be verified, or a board stopped for its life, takes nothing from any answer.
 export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvidence): void {
   for (const e of [...move.entries]) {
     if (e.source !== from) continue;
@@ -13836,6 +13867,10 @@ export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvide
     if (t === null || stoppedUnverified(t)) {
       move.entries.delete(e);
       heldEntries.delete(e);
+      continue;
+    }
+    if (e.board?.opted === true) {
+      answerBoardEntry(move, e, from, evidence);
       continue;
     }
     const pumped = pumpedLoad(t);
@@ -13859,6 +13894,32 @@ export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvide
   }
 }
 
+/// The answer of `move` says `evidence` of the source `from` of the opted-in board `e` captured. An item that moved with no intent recorded takes the legacy rekey, which keeps the board's id: the session the board takes at the new path resumes it there. Any other word that the item may have moved, a durable intent, an older server's 200 or an answer the page cannot stand on, has the board look its file up at the path it is at, with its id, provisionally for a durable item (`LiveSessionKind.moveHinted`), and its entry is held for its release. Nothing moved leaves the board where it is.
+function answerBoardEntry(move: OwnMove, e: OwnMoveEntry, from: string, evidence: SourceEvidence): void {
+  switch (evidence.kind) {
+    case "legacy":
+      mapEntry(move, e, mappedPath(e.path, from, evidence.to));
+      return;
+    case "durable":
+      hintBoardEntry(e, "provisional");
+      return;
+    case "older":
+      hintBoardEntry(e, "none");
+      return;
+    case "unknown":
+      hintBoardEntry(e, "none");
+      return;
+    case "unmoved":
+      e.unmoved = true;
+      return;
+  }
+}
+
+/// The board `e` captured looks its file up at the path it is at, with `evidence` the answer's word of the move (`LiveSessionKind.moveHinted`).
+function hintBoardEntry(e: OwnMoveEntry, evidence: "provisional" | "none"): void {
+  for (const hinted of moveHintHooks) hinted(e.tabId, e.board!, evidence);
+}
+
 /// The tab `e` captured moves where the answer of `move` took its item, and a word that its file went, heard from the path it left while the move was out, ends in that turn (`clearMovedTabMissing`).
 function mapEntry(move: OwnMove, e: OwnMoveEntry, to: string): void {
   move.entries.delete(e);
@@ -13875,8 +13936,9 @@ function hintEntry(e: OwnMoveEntry, t: FileTab, evidence: "provisional" | "none"
   pumpFor(t.id)?.moveHint(evidence);
 }
 
-/// Whether the pump of `t`'s life stopped because a move could not be verified: nothing proved where its document went, the text is only the tab's, and no later word, an answer of the page's own move included, takes the tab anywhere.
+/// Whether the pump of `t`'s life stopped because a move could not be verified, or its board stopped for the life (`LiveSessionKind.boardStopped`): nothing proved where its document went, the text is only the tab's, and no later word, an answer of the page's own move included, takes the tab anywhere.
 function stoppedUnverified(t: FileTab): boolean {
+  if (boardStopQueries.some((stopped) => stopped(t.id, t.tabLifetimeId))) return true;
   const reading = untrack(() => replicaReadingOf(t));
   return reading?.stop === "moved" && reading.unverified === true;
 }
@@ -13924,7 +13986,7 @@ function captureEntries(sources: readonly string[]): Set<OwnMoveEntry> {
     entries.add({
       source, tabId: t.id, lifetime: t.tabLifetimeId, path: t.path, renames: renamesFollowed(t.id),
       loads: tabLoadVersions.get(t.id), reading: tabLoadControllers.has(t.id),
-      binding: pumpBindingOf(t), hub: untrack(() => hubFor(t.id)), ended: false, unmoved: false,
+      binding: pumpBindingOf(t), hub: untrack(() => hubFor(t.id)), board: boardHandleOf(t.id), ended: false, unmoved: false,
     });
   }
   return entries;
@@ -13935,17 +13997,23 @@ function mappedPath(path: string, from: string, to: string): string {
   return path === from ? to : `${to}${path.slice(from.length)}`;
 }
 
-/// The tab `e` captured, where it still stands as captured: the tab of that id and life, at the same path with the same renames followed, under the same load, held by the same pump and hub or by none. The load that was reading at the send may have bound a pump and hub since (its binding's version is its counter) or installed classic text: what it left is the tab as captured from then on. Any other change (a load begun since, a replacement under the same id, a rename followed, another pump) leaves null, and the move does nothing for that tab.
+/// The tab `e` captured, where it still stands as captured: the tab of that id and life, at the same path with the same renames followed, under the same load, held by the same pump and hub or by none, and a drawing's board by the same session or none, with the same client id (`sameBoard`). The load that was reading at the send may have bound a pump and hub since (its binding's version is its counter), installed classic text, or led its board to take a session: what it left is the tab as captured from then on, and a board adopts only the first session its install leads to. Any other change (a load begun since, a replacement under the same id, a rename followed, another pump, a board that took a session after the send or left the one it had) leaves null, and the move does nothing for that tab.
 function entryTab(e: OwnMoveEntry): FileTab | null {
   const t = liveFileTabById(e.tabId);
   if (t === null || t.tabLifetimeId !== e.lifetime || t.path !== e.path || renamesFollowed(t.id) !== e.renames ||
     tabLoadVersions.get(t.id) !== e.loads) return null;
   const binding = pumpBindingOf(t);
   const hub = untrack(() => hubFor(t.id));
-  if (binding === e.binding && hub === e.hub) return t;
+  const board = boardHandleOf(t.id);
+  if (binding === e.binding && hub === e.hub && sameBoard(board, e.board)) {
+    e.board = board;
+    return t;
+  }
   if (!e.reading || (binding !== null && binding.version !== e.loads)) return null;
+  if (!sameBoard(board, e.board) && e.board?.session != null) return null;
   e.binding = binding;
   e.hub = hub;
+  e.board = board;
   return t;
 }
 
