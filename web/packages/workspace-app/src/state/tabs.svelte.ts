@@ -9179,6 +9179,13 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
     live.authorityEpoch = response.authority_epoch ?? null;
     live.refusedUnwritten = false;
     live.unresolvedLivePush = false;
+    // A Reload's answer replaces the buffer as a load's install does: the
+    // live kinds end what they held for the buffer that went, a board stopped
+    // for the tab's life included, which edits live again from here.
+    if (took === "disk") {
+      noteBufferEnded(live.id);
+      noteBufferReplaced(live);
+    }
     endUnsavedMark(live, "chosen");
     // An answer that names the file's time gives the tab a token. One that
     // names none (the file went) leaves create only standing.
@@ -9795,7 +9802,7 @@ export type LiveSessionKind = {
   /// either kind, what a released session of the tab kept for a push of its
   /// own that the server had not written ends: the file holds the tab's text.
   fallbackSaved: (tabId: string) => void;
-  /// `tabId` took the disk's content through a conflict's resolution, which runs no load: its buffer is the answer's, and the user discarded with it whatever of this window's the session still held for the buffer that went. A pump attaches again for the server's text. A drawing's session ends its appState claim and drops the push it had queued and the elements and files it holds for no board; with no session, the record of the tab's life retires the claims it holds. A load tells a kind the same at its install (`bufferReplaced`).
+  /// `tabId` took the disk's content through a conflict's resolution, which runs no load: its buffer is the answer's, and the user discarded with it whatever of this window's the session still held for the buffer that went. A pump attaches again for the server's text. A drawing's session ends its appState claim and drops the push it had queued and the elements and files it holds for no board; with no session, the record of the tab's life retires the claims it holds. A load tells a kind the same at its install, and so does this answer as it installs (`bufferReplaced`).
   tookDisk: (tabId: string) => void;
   /// A Reload `tabId` asked for was answered with a version older than a
   /// later writer's change its session heard, and the person made no edit
@@ -9815,17 +9822,18 @@ export type LiveSessionKind = {
   /// scene, and keeps the scene and the conflict with the disk as its frames
   /// said them. An answer of false leaves the classic adoption standing.
   tookResolution: (tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean;
-  /// `tabId`'s buffer ended: a load put the file's text in it, or the tab
-  /// closed. What a released session of the tab kept for a push of its own
-  /// that the server had not written protects that buffer, and ends with it
-  /// (`localUnflushed`).
+  /// `tabId`'s buffer ended: a load or a Reload's answer from the resolve
+  /// route put the file's text in it, or the tab closed. What a released
+  /// session of the tab kept for a push of its own that the server had not
+  /// written protects that buffer, and ends with it (`localUnflushed`).
   bufferEnded?: (tabId: string) => void;
-  /// A load's accepted install put the file's text in tab `tabId`'s buffer,
-  /// of life `lifetime`, in place of the one it held: the person's choice of
-  /// the file's text. Only there: a load that installs nothing, a close and a
-  /// resolution's answer call nothing. A drawing's record of that life, and
-  /// of no other life under the tab's id, retires the claims picked on the
-  /// buffer that went.
+  /// A load's accepted install, or a Reload's answer the resolve route
+  /// installed, put the file's text in tab `tabId`'s buffer, of life
+  /// `lifetime`, in place of the one it held: the person's choice of the
+  /// file's text. Only there: a load that installs nothing, a close, an
+  /// Overwrite's answer and an answer that installs nothing call nothing. A
+  /// drawing's record of that life, and of no other life under the tab's id,
+  /// retires the claims picked on the buffer that went.
   bufferReplaced?: (tabId: string, lifetime: string) => void;
   /// Does the kind hold the classic write of tab `tabId`'s life `lifetime`
   /// asked for now, whether or not a session of it lives? `saveHere` says the
@@ -9951,7 +9959,7 @@ function noteBufferEnded(tabId: string): void {
   unflushedWriteLines.delete(tabId);
 }
 
-/// Tell the live-session kinds that a load's install replaced the buffer of `t`'s life (`LiveSessionKind.bufferReplaced`).
+/// Tell the live-session kinds that a load's install, or a Reload's answer, replaced the buffer of `t`'s life (`LiveSessionKind.bufferReplaced`).
 function noteBufferReplaced(t: FileTab): void {
   for (const hook of bufferReplacedHooks) hook(t.id, t.tabLifetimeId);
 }

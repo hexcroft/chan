@@ -36,11 +36,13 @@ import {
   type WireElement,
 } from "./sceneSync.svelte";
 import {
+  closeTab,
   conflictDialog,
   forceReloadFromDisk,
   isLocalUnflushed,
   reloadConflictedTab,
   reloadTabFromDisk,
+  reopenClosedTab,
   saveTabByPerson,
   setTabContentByPerson,
   type FileTab,
@@ -942,6 +944,80 @@ describe("a board's record whose read of a refused attach is out as Reload from 
 
     expect({ token: readTab(tab.id)?.savedMtimeNs, missing: readTab(tab.id)?.fileMissing != null, line: readTab(tab.id)?.saveError ?? null, unsaved: markedUnsaved(tab) })
       .toEqual({ token: "4000000000", missing: false, line: null, unsaved: false });
+  });
+});
+
+describe("a board stopped for its life when Reload from disk resolves the disk conflict", () => {
+  /// A conflicted board's stroke on the wire, its socket lost and the next one refused as unable to verify the board, then the board left for Source: the board's id and the stop's save line.
+  function stoppedThenSource(tab: FileTab): { client: string | null; line: string | null | undefined } {
+    const { sock } = strokeOnTheWire(tab);
+    const client = dialOf(sock).client;
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
+    const line = readTab(tab.id)?.saveError;
+    expect(line, "fixture: the board stopped with a save line").toBeTruthy();
+    toSource(tab);
+    return { client, line };
+  }
+
+  test("a stroke on the wire of a conflicted board, its socket lost and the next one refused as unable to verify the board, then Source and Reload from disk answered with the disk's text: back on the canvas a fresh session dials with an id of its own, and no stop line shows", async () => {
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
+    const tab = installBoard();
+    const { client } = stoppedThenSource(tab);
+    await reloadFromDisk(tab);
+    const reloaded = { resolved: resolve.mock.calls.map((c) => c[1]), content: readTab(tab.id)?.content, token: readTab(tab.id)?.savedMtimeNs };
+    const dials = sceneSockets.length;
+    const { sock } = boardBack(tab);
+
+    expect({ reloaded, dials: sceneSockets.length - dials, ownId: dialOf(sock).client !== client, line: readTab(tab.id)?.saveError ?? null, unsaved: markedUnsaved(tab) })
+      .toEqual({ reloaded: { resolved: ["reload"], content: DISK_TEXT, token: "4000000000" }, dials: 1, ownId: true, line: null, unsaved: false });
+  });
+
+  test.each([
+    ["the resolve route's answer meets no file", "gone"],
+    ["the resolve request fails", "failed"],
+  ] as const)("a stroke on the wire of a conflicted board, its socket lost and the next one refused as unable to verify the board, then Source and Reload from disk, %s: back on the canvas nothing is dialed and the stop line shows (control)", async (_case, how) => {
+    const resolve = vi.spyOn(api, "resolveSessionConflict");
+    if (how === "gone") resolve.mockResolvedValue({ ...TOOK_DISK, mtime: null, mtime_ns: null, removed: true } as FileResponse);
+    else resolve.mockRejectedValue(new ApiError(500, "the disk could not be read"));
+    const tab = installBoard();
+    const { line } = stoppedThenSource(tab);
+    await reloadFromDisk(tab);
+    const resolved = resolve.mock.calls.map((c) => c[1]);
+    const dials = sceneSockets.length;
+    boardBack(tab);
+
+    expect({ resolved, dials: sceneSockets.length - dials, line: readTab(tab.id)?.saveError, unsaved: markedUnsaved(tab) })
+      .toEqual({ resolved: ["reload"], dials: 0, line, unsaved: true });
+  });
+
+  test("a stroke on the wire of a conflicted board, its socket lost and the next one refused as unable to verify the board, then Source and Reload from disk, the tab closed and opened again under its id while the resolve request is out: the answer installs nothing in the reopened tab, which keeps its own text, file time and save line (control)", async () => {
+    let answer!: (response: FileResponse) => void;
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise<FileResponse>((go) => { answer = go; }));
+    const tab = installBoard();
+    const life = tab.tabLifetimeId;
+    stoppedThenSource(tab);
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolve.mock.calls.map((c) => c[1]), "fixture: the Reload's resolve request is out").toEqual(["reload"]);
+    await closeTab(PANE, tab.id, { force: true });
+    expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    expect({ newLife: reopened.tabLifetimeId !== life, loading: reopened.loading }, "fixture: the reopened tab is another life, done loading")
+      .toEqual({ newLife: true, loading: false });
+    const own = { content: reopened.content, token: reopened.savedMtimeNs, line: reopened.saveError ?? null };
+    answer({ ...TOOK_DISK, content: BLUE_TEXT });
+    await reloading;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ content: readTab(tab.id)?.content, token: readTab(tab.id)?.savedMtimeNs, line: readTab(tab.id)?.saveError ?? null })
+      .toEqual(own);
   });
 });
 
