@@ -1256,12 +1256,15 @@ export class SceneSession {
   /// the answer, or by the session before the release), and whether another
   /// writer's change the buffer may lack is in the scene: one handed to the
   /// board before the release and not yet written, or a frame that came
-  /// meanwhile. Also whether the tab's text the push was made over was
-  /// written or replaced since (`forgetReleasedPush`), and whether a session
-  /// took the tab since (`tabTaken`). For a push on the wire, the keys of the
-  /// claim it carries with the revision each had as it went out, which its
-  /// ack retires on the record (`retireAckedAppState`), and on the session of
-  /// the life that took the claim since (`retireAckedClaim`). Null otherwise.
+  /// meanwhile. Also whether the socket's first snapshot, heard after the
+  /// release, echoed the board's id and the path dialed (`echoed`), which
+  /// answers the socket for a move on its way, with nothing of it taken;
+  /// whether the tab's text the push was made over was written or replaced
+  /// since (`forgetReleasedPush`); and whether a session took the tab since
+  /// (`tabTaken`). For a push on the wire, the keys of the claim it carries
+  /// with the revision each had as it went out, which its ack retires on the
+  /// record (`retireAckedAppState`), and on the session of the life that took
+  /// the claim since (`retireAckedClaim`). Null otherwise.
   private answerWait: {
     timer: ReturnType<typeof setTimeout>;
     version: number | null | undefined;
@@ -1269,6 +1272,7 @@ export class SceneSession {
     answered: boolean;
     stamped: boolean;
     heardOther: boolean;
+    echoed: boolean;
     forgotten: boolean;
     superseded: boolean;
     claimRevs: ReadonlyMap<string, number> | null;
@@ -3672,6 +3676,7 @@ export class SceneSession {
       answered: acked,
       stamped: acked,
       heardOther: this.handedUnwritten,
+      echoed: false,
       forgotten: false,
       superseded: false,
       claimRevs: acked ? null : claimRevs,
@@ -3695,18 +3700,21 @@ export class SceneSession {
     // terminal answers are read here first, as a live session reads them: a
     // refusal of the id, or a first snapshot that does not echo the id and
     // the path dialed, stops the board for the life before the wait ends, and
-    // no write goes to a path nothing bound. A wait that no longer speaks
-    // for its tab reads neither: the session that took the tab reads its own
-    // sockets.
+    // no write goes to a path nothing bound. A first snapshot that echoes
+    // both is the socket's answer, as on a live socket, though nothing of it
+    // is taken: a move on its way heard after it is followed (`echoed`). A
+    // wait that no longer speaks for its tab reads neither: the session that
+    // took the tab reads its own sockets.
     if (this.optIn !== null && this.speaksForTab()) {
       const refused = f.type === "error" && f.reason !== undefined && BOARD_STOP_REASONS.has(f.reason);
-      const unechoed = f.type === "snapshot" && this.snapshotSocket !== this.ws && this.noFileSnapshot === null &&
-        (f.client !== this.optIn.client || f.path !== this.optIn.path);
+      const first = f.type === "snapshot" && this.snapshotSocket !== this.ws && this.noFileSnapshot === null && !wait.echoed;
+      const unechoed = first && (f.client !== this.optIn.client || f.path !== this.optIn.path);
       if (refused || unechoed) {
         this.endAnswerWait();
         stopRecord(this.record);
         return;
       }
+      if (first) wait.echoed = true;
     }
     switch (f.type) {
       case "retry-push": {
@@ -3774,13 +3782,15 @@ export class SceneSession {
         // Source goes to no path the file may have left. A wait that no longer
         // speaks for its tab only ends: a session took the tab since, which
         // reads the move on sockets of its own, and starts no follow or stop
-        // under it.
+        // under it. A first snapshot that echoed the board after the release
+        // answered the socket (`echoed`), as a held one did before it.
         if (this.optIn === null) return;
         if (!this.speaksForTab()) {
           this.endAnswerWait();
           return;
         }
-        const verdict = judgeBoardAnswer(this.record.follow, this.attempt(), f)!;
+        const attempt = this.attempt();
+        const verdict = judgeBoardAnswer(this.record.follow, wait.echoed ? { ...attempt, answered: true } : attempt, f)!;
         let stops = verdict.kind === "stop";
         if (verdict.kind === "redial" && this.record.follow === null) this.startFollow("provisional");
         if (verdict.kind === "hop") stops = !hopBoardFollow(this.record, this.record.follow ?? this.startFollow("none"), verdict);
