@@ -532,6 +532,46 @@ describe("a degraded board's admitted classic write answered after the board sto
   });
 });
 
+describe("the save line of a board stopped for its life while a push of its is in doubt", () => {
+  /// A live board, red picked on it where `picked` and a Save of the tab sent where `saving`, then its socket lost and the next one refused as unable to verify the board: the Save and the stop's save line.
+  async function stoppedAsUnverified(tab: FileTab, picked: boolean, saving: boolean) {
+    const { canvas, sock } = liveBoard(tab);
+    if (picked) pick(canvas, RED);
+    const save = saving ? saveTabByPerson(readTab(tab.id)!) : Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
+    const line = readTab(tab.id)?.saveError;
+    expect(line, "fixture: the board stopped with a save line").toBeTruthy();
+    return { save, line };
+  }
+
+  test.each([
+    ["red's push lost with its socket, the next socket refused as unable to verify the board, then the board leaves for Source", false],
+    ["red's push lost with its socket as a Save of the tab waits on the board, the next socket refused as unable to verify the board", true],
+  ] as const)("%s: the save line keeps the stop's line, and the tab reads unsaved", async (_case, saving) => {
+    const tab = installBoard();
+    const { save, line } = await stoppedAsUnverified(tab, true, saving);
+    if (!saving) toSource(tab);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await save;
+
+    expect({ line: readTab(tab.id)?.saveError, unsaved: markedUnsaved(tab) }).toEqual({ line, unsaved: true });
+  });
+
+  test("nothing pushed, its socket lost and the next one refused as unable to verify the board, then the board leaves for Source: the save line keeps the stop's line, and the tab reads unsaved (control)", async () => {
+    const tab = installBoard();
+    const { line } = await stoppedAsUnverified(tab, false, false);
+    toSource(tab);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect({ line: readTab(tab.id)?.saveError, unsaved: markedUnsaved(tab) }).toEqual({ line, unsaved: true });
+  });
+});
+
 describe("a board's background pick acked after the board left for Source", () => {
   /// A live board whose person picks `first`, which goes out in a push the buffer mirrors, then `then` while that push is out where it names one: the board's socket.
   function pickedWhileOut(tab: FileTab, first: WireAppState, then?: WireAppState): FakeSceneSocket {

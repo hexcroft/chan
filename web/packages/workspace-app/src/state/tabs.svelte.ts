@@ -9668,12 +9668,16 @@ export const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been 
 /// Preserve a save refusal on the tab object the layout holds now. A move
 /// can replace it while the flush and settle bounds are running. With no
 /// session mirrored on the tab, a line its session's end settled about the
-/// push stays: it says more than the bare fallback.
+/// push stays: it says more than the bare fallback. So does the line of a
+/// board stopped for the tab's life (`boardStopStands`): it says why
+/// nothing of the board is written, and holds until the person's Reload or
+/// a reopen, while a push in doubt is only part of what it keeps.
 export function withholdUnresolvedLiveSave(t: FileTab): void {
   const live = liveFileTabById(t.id) ?? t;
   live.unresolvedLivePush = true;
   live.unresolvedLiveSave = true;
-  live.saveError = live.saveError?.startsWith("Save unconfirmed:") ? live.saveError : UNRESOLVED_LIVE_PUSH_REASON;
+  const keeps = live.saveError?.startsWith("Save unconfirmed:") || (live.saveError != null && boardStopStands(live));
+  live.saveError = keeps ? live.saveError : UNRESOLVED_LIVE_PUSH_REASON;
 }
 
 /// Mark a tab whose text the live session cannot say is written (a save it keeps and could not complete, a write error the server reported): the tab reads unsaved and its save line says why, until `endUnsavedMark`. No push is marked unanswered: that mark holds the classic save past the session's end, and a held save alone says nothing of any push.
