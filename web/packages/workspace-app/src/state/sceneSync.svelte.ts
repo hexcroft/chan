@@ -3553,6 +3553,10 @@ export class SceneSession {
     this.record.appStateClaim = this.appStateClaim;
     this.record.unboundClaims = this.unboundClaims;
     if (awaitAnswer) {
+      // The socket stays for the push's answer alone: a first snapshot held
+      // for the no-file rule's wait is never taken by a session let go, and
+      // its bound must not run once the tab has none.
+      this.endNoFileWait();
       this.awaitAnswerAfterRelease(wireClaimRevs);
     } else {
       this.clearPushInFlight("unresolved");

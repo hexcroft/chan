@@ -30,6 +30,7 @@ import {
   sceneBoardBack,
   sceneBoardLeft,
   sceneSessionFor,
+  SCENE_FLUSH_TIMEOUT_MS,
   type SceneSession,
   type WireAppState,
   type WireElement,
@@ -637,6 +638,34 @@ describe("a board's background pick acked after the board left for Source", () =
     snapshotOn(back, GREEN);
 
     expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...GREEN, ...BLUE }], redPushes: 1 });
+  });
+});
+
+describe("a board's first snapshot with no file time held as the board leaves for Source", () => {
+  test.each([
+    ["a stroke's push acked as changing the scene and not yet written, so that the socket stays for the write as the board leaves", "", true],
+    ["nothing of the board's unwritten, so that the socket goes as the board leaves", " (control)", false],
+  ] as const)("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, with %s: past the no-file bound the Source tab keeps its version and file time and reads no session%s", async (_case, _control, unwritten) => {
+    const tab = installBoard();
+    const { canvas, sock } = liveBoard(tab);
+    if (unwritten) {
+      canvas.pending = [sceneElement("stroke")];
+      canvas.flushPendingLocal();
+      sock.frame({ type: "push-ok", changed: true, version: 2 });
+    }
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [sceneElement("held")], { appState: WHITE, mtime_ns: null, version: 9 }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    const shown = (t = readTab(tab.id)) => ({ version: t?.authorityVersion, mtimeNs: t?.savedMtimeNs, mtime: t?.savedMtime, state: t?.doc?.state ?? null });
+    const before = { ...shown(), state: null };
+    toSource(tab);
+    expect(next.closedByClient, "fixture: the socket stays only for an unwritten push").toBe(!unwritten);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS);
+
+    expect(shown()).toEqual(before);
   });
 });
 
