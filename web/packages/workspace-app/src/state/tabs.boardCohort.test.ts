@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A drawing's board that a move this page asks for captures as its request goes out acts on the move's answer through that capture alone: the session that held the board, or none, and the board's client id. A board that opts in to move frames takes the legacy rekey, keeping its id, from an item that moved with no intent recorded, and the session its host takes at the destination resumes that id there; any other word that the item may have moved (a durable intent, an older server's answer with no items, an answer the page cannot stand on, no answer at all) has the board look its file up at the path it is at, with its id and resume=1, on its session or, with none, on its tab life's own socket, and never retargets it. A board stopped for its life while the move is out takes nothing from the answer. A board opened, reopened or reloaded after the send, and one at the destination, are untouched, and a legacy board takes today's rekey with no opt-in. A board in Source whose move gets no answer finds its file gone through its record's own lookup, keeping the typed text and writing nothing. A record's lookup whose first snapshot echoes the board's id admits the life at once, a scene that holds no file included, so a session taken while that scene waits on the no-file rule resumes the id.
+// A drawing's board that a move this page asks for captures as its request goes out acts on the move's answer through that capture alone: the session that held the board, or none, and the board's client id. A board that opts in to move frames takes the legacy rekey, keeping its id, from an item that moved with no intent recorded, and the session its host takes at the destination resumes that id there; any other word that the item may have moved (a durable intent, an older server's answer with no items, an answer the page cannot stand on, no answer at all) has the board look its file up at the path it is at, with its id and resume=1, on its session or, with none, on its tab life's own socket, and never retargets it. A board stopped for its life while the move is out takes nothing from the answer. A board opened, reopened or reloaded after the send, and one at the destination, are untouched, and a legacy board takes today's rekey with no opt-in. A board in Source whose move gets no answer finds its file gone through its record's own lookup, keeping the typed text and writing nothing. A record's lookup whose first snapshot echoes the board's id admits the life at once, a scene that holds no file included, so a session taken while that scene waits on the no-file rule resumes the id. A key a session of the life keeps claimed after it stopped retrying is the life's work, so the record's lookup snapshot that echoes nothing stops the board rather than running it legacy.
 //
 // Through the real tab, store and scene modules, the move's request answered by hand, the scene sockets fakes, on fake time.
 
@@ -1211,14 +1211,14 @@ describe("a board in Source whose record still follows a move from a path its ta
 });
 
 describe("an opted-in board whose move is answered before its first snapshot", () => {
-  /// A board taken live whose first socket is open and greeted, with no snapshot yet: the id it dialed with and that socket.
-  function greetedBoard(tab: FileTab): { client: string | null; sock: FakeSceneSocket } {
+  /// A board taken live whose first socket is open and greeted, with no snapshot yet: the id it dialed with, that socket and the canvas bound.
+  function greetedBoard(tab: FileTab): { client: string | null; sock: FakeSceneSocket; canvas: FakeCanvas } {
     const session = acquireSceneSession(readTab(tab.id)!)!;
-    bindFakeCanvas(session);
+    const canvas = bindFakeCanvas(session);
     const sock = lastSceneSocket();
     sock.open();
     sock.hello();
-    return { client: dialOf(sock).client, sock };
+    return { client: dialOf(sock).client, sock, canvas };
   }
 
   /// The record's lookup of the old path, dialed after the move's end, checked as a follow's with the board's id and greeted.
@@ -1306,6 +1306,32 @@ describe("an opted-in board whose move is answered before its first snapshot", (
       unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
       line: readTab(tab.id)?.saveError != null,
     }).toEqual({ dial: followDial(A, client), handed: false, unsaved: true, line: true });
+  });
+
+  test.each([
+    ["a key picked during its session's lookup after its move was answered by a server that names no items, that lookup refused as too large with the session still registered: its record's lookup snapshot that echoes nothing stops the board, and the tab reads unsaved with a save line", false],
+    ["a key picked during its session's lookup after its move was answered by a server that names no items, that lookup refused as too large and the board then left for Source: its record's lookup snapshot that echoes nothing stops the board, and the tab reads unsaved with a save line (control)", true],
+  ] as const)("%s", async (_case, left) => {
+    const tab = installBoard();
+    const { canvas } = greetedBoard(tab);
+    const move = await sendMove();
+    await move.answer("older");
+    const lookup = nextDial();
+    const { path, move: optedIn, client, resume } = dialOf(lookup);
+    expect({ path, optedIn, resume }, "fixture: the session looks the old path up opting in with an id of its own").toEqual({ path: A, optedIn: "1", resume: null });
+    lookup.open();
+    lookup.hello();
+    canvas.pendingAppState = { viewBackgroundColor: "#ff0000" };
+    canvas.flushPendingLocal();
+    expect(sceneSessionFor(tab.id)?.closeReading().appStateClaim, "fixture: the key is claimed").toBe(true);
+    lookup.frame({ type: "error", reason: "doc-too-large", message: "doc-too-large" });
+    if (left) toSource(tab);
+    const record = recordLookup(client);
+    expect(readTab(tab.id)?.content, "fixture: the tab's text is its saved text").toBe(readTab(tab.id)?.saved);
+    record.frame(sceneSnapshot([], { path: A }));
+    await settle();
+
+    expect({ unsaved: readTab(tab.id)?.unresolvedLiveSave === true, line: readTab(tab.id)?.saveError != null }).toEqual({ unsaved: true, line: true });
   });
 
   /// A board taken live whose first socket is open with no frame yet: the id it dialed with and the canvas bound.

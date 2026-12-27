@@ -2736,8 +2736,9 @@ export class SceneSession {
   /// doubt, or text that differs from the tab's saved text, which is where a
   /// change the board made reaches. The board's own pending term is not
   /// asked: a board seeded from the buffer reads its whole scene as pending
-  /// until a snapshot marks it.
-  private holdsWork(): boolean {
+  /// until a snapshot marks it. The life's record asks it too, of a session
+  /// still registered for the tab (`recordHoldsWork`).
+  holdsWork(): boolean {
     if (!this.nothingClaimed() || this.pushInFlight || this.pushOutcomeUnresolved) return true;
     return this.tab.unresolvedLivePush === true || this.tab.content !== this.tab.saved;
   }
@@ -3884,12 +3885,18 @@ function followOnRecord(record: BoardRecord, refused = false): void {
   record.own = new RecordFollow(record, refused);
 }
 
-/// Whether `record`'s life holds work of this window's with no session to
-/// hold it, as a session's board does (`SceneSession.holdsWork`): a claim
-/// the record keeps (an appState key, or elements and files no board took),
-/// a push in doubt, or text that differs from the tab's saved text.
+/// Whether `record`'s life holds work of this window's while its follow is
+/// on the record's socket, as a session's board does
+/// (`SceneSession.holdsWork`): a claim the record keeps (an appState key, or
+/// elements and files no board took), work a session of the life still
+/// registered for the tab holds, a push in doubt, or text that differs from
+/// the tab's saved text. A session that stopped retrying keeps its claims
+/// until its end hands them to the record, and they are the life's work all
+/// the same.
 function recordHoldsWork(record: BoardRecord): boolean {
   if (record.appStateClaim !== null || record.unboundClaims !== null) return true;
+  const session = registry.get(record.tabId);
+  if (session?.isOfRecord(record) === true && session.holdsWork()) return true;
   const tab = tabOfRecord(record);
   return tab !== null && (tab.unresolvedLivePush === true || tab.content !== tab.saved);
 }
