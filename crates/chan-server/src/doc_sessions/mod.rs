@@ -13267,8 +13267,13 @@ impl DocRegistry {
     /// a page is attached, is none of them, nor one a close has taken. The
     /// sessions are taken under the map lock, as [`Self::sessions_snapshot`]
     /// takes them, and filtered once it is let go, so no session's state lock
-    /// is taken under the map lock. A move's link rewrite reads it once the
-    /// move has let go, for the notes its plan did not reach.
+    /// is taken under the map lock. A move's planning of its link rewrite
+    /// reads it too, in the seal's job and in each replan's, both on the
+    /// blocking pool (`planned_sessions` in the files route): each session
+    /// it lists at an indexable text path is captured, held weak, beside the
+    /// session at each source the move's write marked, and a note one of
+    /// them is at is planned as live. A move's link rewrite reads it once
+    /// the move has let go, for the notes its plan did not reach.
     pub(crate) fn live_sessions(&self) -> Vec<Arc<DocSession>> {
         let mut sessions = self.sessions_snapshot();
         sessions.retain(|session| !session.closed.load(Ordering::Relaxed) && !session.is_removed());
@@ -29056,6 +29061,7 @@ mod tests {
                     path: "a.md".to_string(),
                     draft: "recovered-a.md".to_string(),
                     draft_id: fx.workspace.draft_id("recovered-a.md").unwrap(),
+                    cause: crate::collab_sessions::DraftCause::Recovery,
                 };
                 let conflict = RecoveryNotice::Conflict {
                     path: "a.md".to_string(),
