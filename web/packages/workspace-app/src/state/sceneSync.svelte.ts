@@ -399,29 +399,48 @@ function resolutionOutAt(path: string, out: boolean): void {
   for (const session of [...registry.values()]) if (session.path === path) session.resolutionSettled();
 }
 
-/// The appState claim a session held when it was torn down, kept for the
-/// session its tab acquires next. A rename releases the session of the old
-/// path at once and the tab's host acquires one for the new path in the same
-/// flush, and the pick no authority confirmed follows the tab there, as its
-/// unpushed elements do, which the board keeps and offers to the session it
-/// binds next. An entry lasts as long as a release lingers, so the claim of a
-/// tab that closed goes with it.
-const handedOnClaims = new Map<string, { claim: WireAppState; timer: ReturnType<typeof setTimeout> }>();
+/// What a drawing keeps across the sessions of one life of its tab (the
+/// tab's `tabLifetimeId`): the appState keys this window picked that no
+/// authority has confirmed and no live session holds (`appStateClaim`). A
+/// key has no version, so nothing but this claim can offer it again. A
+/// session takes the claim when it is made for the life and puts back what
+/// it still holds when it is torn down (`destroy`), so the claim passes to
+/// the life's next session however long the tab goes without one: a rename
+/// releases the session of the old path at once and the host acquires one
+/// for the new path, a switch to Source releases the board until the person
+/// comes back, and a remount lingers. The record is the one place a released
+/// session's claim goes. Elements and files handed back with no board bound
+/// are not kept here: the tab's buffer holds them as the board mirrored
+/// them, and text typed in Source may have changed them since. A life of the
+/// tab's own never takes another life's record, whatever tab id it carries:
+/// a reopen takes the closed tab's id back as a new life. The record goes
+/// when its life ends, at the tab's close or when a new life takes its id
+/// (`dropEndedBoardRecords`).
+type BoardRecord = {
+  readonly tabId: string;
+  readonly lifetime: string;
+  appStateClaim: WireAppState | null;
+};
 
-function handOnClaim(tabId: string, claim: WireAppState): void {
-  takeHandedOnClaim(tabId);
-  handedOnClaims.set(tabId, {
-    claim,
-    timer: setTimeout(() => handedOnClaims.delete(tabId), SCENE_RELEASE_LINGER_MS),
-  });
+/// Board records by tab life.
+const boardRecords = new Map<string, BoardRecord>();
+
+/// The record of `tab`'s life, an empty one for a life that has none yet.
+function boardRecordOf(tab: FileTab): BoardRecord {
+  let record = boardRecords.get(tab.tabLifetimeId);
+  if (record === undefined) {
+    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null };
+    boardRecords.set(tab.tabLifetimeId, record);
+  }
+  return record;
 }
 
-function takeHandedOnClaim(tabId: string): WireAppState | null {
-  const handed = handedOnClaims.get(tabId);
-  if (!handed) return null;
-  clearTimeout(handed.timer);
-  handedOnClaims.delete(tabId);
-  return handed.claim;
+/// Drop the records of tab `tabId` from every life but `kept`: the tab
+/// closed (`kept` undefined), or a new life took its id.
+function dropEndedBoardRecords(tabId: string, kept: string | undefined): void {
+  for (const [lifetime, record] of boardRecords) {
+    if (record.tabId === tabId && lifetime !== kept) boardRecords.delete(lifetime);
+  }
 }
 
 /// Sessions released at once with a push of theirs on the wire, or acked and
@@ -591,6 +610,8 @@ function holdsNoFile(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
 export class SceneSession {
   readonly tabId: string;
   readonly path: string;
+  /// The record of the tab life this session was made for.
+  private readonly record: BoardRecord;
   /// The tab handed to the constructor. Read only through `tab`, which
   /// prefers the layout's current object; this is the fallback for the
   /// window between the tab leaving the layout and this session being
@@ -785,8 +806,9 @@ export class SceneSession {
   /// push-ok of the push that carried it, unless a key joined it since, or
   /// when the session stops retrying. While it stands the tab reads unsaved.
   /// Each offer makes a new object, so a push tells the claim it carried
-  /// from a later one by identity. A session starts with the claim its tab's
-  /// last session held when it was torn down, if one was handed on.
+  /// from a later one by identity. A session starts with the claim its tab
+  /// life's record holds, which an earlier session of the life put there
+  /// when it was torn down.
   private appStateClaim: WireAppState | null = $state.raw(null);
 
   private cursors = new Map<number, ScenePeerCursor>();
@@ -812,7 +834,9 @@ export class SceneSession {
     this.tabId = tab.id;
     this.path = tab.path;
     this.boundTab = tab;
-    this.appStateClaim = takeHandedOnClaim(tab.id);
+    this.record = boardRecordOf(tab);
+    this.appStateClaim = this.record.appStateClaim;
+    this.record.appStateClaim = null;
     this.mirror();
     this.disposeWake = installResumeWakeListeners(() => this.expediteReconnectAfterWake());
     this.disposeTransportReplaced = onMobileTransportReplaced(() =>
@@ -2564,7 +2588,9 @@ export class SceneSession {
       w.resolve(false);
     }
     this.releaseUnaccepted();
-    if (this.appStateClaim !== null) handOnClaim(this.tabId, this.appStateClaim);
+    // What this session still claims passes to the next session of the tab
+    // life through its record, and only there.
+    this.record.appStateClaim = this.appStateClaim;
     if (awaitAnswer) {
       this.awaitAnswerAfterRelease();
     } else {
@@ -2803,6 +2829,7 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
     existing.release({ immediate: true });
   }
   releasedAwaitingAnswer.get(tab.id)?.tabTaken();
+  dropEndedBoardRecords(tab.id, tab.tabLifetimeId);
   const session = new SceneSession(tab);
   registry.set(tab.id, session);
   registryRevision = ++registryMoves;
@@ -2845,7 +2872,7 @@ export function resetSceneSyncForTests(): void {
   registry.clear();
   registryRevision = ++registryMoves;
   resolutionsOut.clear();
-  for (const tabId of [...handedOnClaims.keys()]) takeHandedOnClaim(tabId);
+  boardRecords.clear();
   for (const session of [...releasedAwaitingAnswer.values()]) session.endAnswerWait(true);
   releasedAwaitingAnswer.clear();
   unflushedAfterRelease.clear();
@@ -2924,8 +2951,10 @@ registerLiveSessionKind({
   tookDisk(tabId: string) {
     registry.get(tabId)?.tookDisk();
   },
+  // A load keeps the tab's life and its record; a close ends both.
   bufferEnded(tabId: string) {
     forgetReleasedPush(tabId);
+    dropEndedBoardRecords(tabId, liveFileTabById(tabId)?.tabLifetimeId);
   },
   diskConflictAt(tabId: string) {
     return registry.get(tabId)?.diskConflictAt();

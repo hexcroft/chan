@@ -4307,7 +4307,7 @@ describe("a push the authority never accepted", () => {
 
   test.each([
     ["inside the release's linger takes the claim", 0, true],
-    ["past the release's linger takes none", 300, false],
+    ["past the release's linger takes the claim too", 300, true],
   ])("a session its tab acquires %s", (_when, wait, taken) => {
     vi.useFakeTimers();
     const MINE = { viewBackgroundColor: "#111111" };
