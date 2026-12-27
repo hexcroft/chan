@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 //
-// A board that follows a move of its file and has no live session (it left for Source, or its session stopped retrying) finishes the follow on its tab life's record: one socket of the record's own, dialed with the board's id and resume=1 at the follow's phase, that sends nothing at all and reads the server's answers by the board's rules. A snapshot that proves the file at the destination moves the tab there in one turn, one that proves it at the old path ends the follow there, and either way the text the tab holds unsaved is then written once, at that address, with the file time the tab held. Until then every classic write of the tab is held, and its save line says why. A session the life takes meanwhile takes the follow over, and the record's socket closes first. Run as a peer window, on fake time.
+// A board that follows a move of its file and has no live session (it left for Source, or its session stopped retrying) finishes the follow on its tab life's record: one socket of the record's own, dialed with the board's id and resume=1 at the follow's phase, that sends nothing at all and reads the server's answers by the board's rules. A snapshot that proves the file at the destination moves the tab there in one turn, one that proves it at the old path ends the follow there, and either way the text the tab holds unsaved is then written once, at that address, with the file time the tab held. Until then every classic write of the tab is held, and its save line says why. A session the life takes meanwhile takes the follow over, and the record's socket closes first.
+//
+// A first snapshot on the record's socket that holds no file proves nothing until the no-file bound has passed with no `removed`. At the old path, a `removed` within that bound, or a refused attach whose read of the old path answers 404, leaves the tab missing its file with its text kept and every automatic write held until the person's Save here; at the destination the same answers stop the board with the tab where it was, the refusal's read being of the destination and void once the record's attempt has passed. Run as a peer window, on fake time.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
+import { ApiError } from "../api/errors";
+import type { FileResponse } from "../api/types";
 import { setSocketFactory, WS_RECONNECT_BACKOFF_MAX_MS } from "../api/transport";
 import {
   bindFakeCanvas,
@@ -28,7 +32,15 @@ import {
   SCENE_FLUSH_TIMEOUT_MS,
   type SceneSession,
 } from "./sceneSync.svelte";
-import { rekeyTabsForRename, renamesFollowed, saveTab, scheduleAutosave, setTabContentByPerson, type FileTab } from "./tabs.svelte";
+import {
+  rekeyTabsForRename,
+  renamesFollowed,
+  saveMissingTabHere,
+  saveTab,
+  scheduleAutosave,
+  setTabContentByPerson,
+  type FileTab,
+} from "./tabs.svelte";
 
 const PANE = "pane-record-follow";
 const A = "boards/a.excalidraw";
@@ -372,5 +384,192 @@ describe("a board's save while it follows a move", () => {
 
     expect({ kept, beforeProof, writes: writesOf(write).map((w) => ({ path: w.path, text: w.text })), path: readTab(tab.id)?.path })
       .toEqual({ kept: { closed: true }, beforeProof: 0, writes: [{ path: B, text: TYPED }], path: B });
+  });
+});
+
+/// A Cmd+S of the tab as the layout holds it, waited on past a save's flush and its settle wait.
+async function cmdS(tab: FileTab): Promise<void> {
+  const saving = saveTab(readTab(tab.id)!);
+  await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + SCENE_FALLBACK_SETTLE_MS + 1);
+  await saving;
+}
+
+/// The file a read finds, for a path that is there.
+const fileAt = (path: string): FileResponse => ({ path, content: TYPED, mtime: 1, mtime_ns: "1000000000" }) as FileResponse;
+
+/// Every read of a file, answered 404 for each path in `gone` and with the file for any other; the paths read, in order.
+function spyReads(gone: string[]): string[] {
+  const read: string[] = [];
+  vi.spyOn(api, "read").mockImplementation(async (path: string) => {
+    read.push(path);
+    if (gone.includes(path)) throw new ApiError(404, "not found");
+    return fileAt(path);
+  });
+  vi.spyOn(api, "search").mockResolvedValue([]);
+  return read;
+}
+
+/// What the person sees of the board's end: where the tab is, whether it is missing its file, its text, and its save line.
+const endOf = (tab: FileTab) => ({
+  path: readTab(tab.id)?.path,
+  renames: renamesFollowed(tab.id),
+  missing: readTab(tab.id)?.fileMissing != null,
+  content: readTab(tab.id)?.content,
+  unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
+  line: lineShows(tab),
+});
+
+/// Text typed in Source after a move on its way, and the record's lookup of the old path, checked and greeted.
+function lookingUpFromSource(tab: FileTab) {
+  const { sock, client } = liveBoard(tab);
+  sock.frame(moved(A, B, client, intent(1), false));
+  toSource(tab);
+  typeInSource(tab);
+  return { client, lookup: greetedFollowDial(nextDial(), A, client) };
+}
+
+/// The old path's answer that its file is gone: a snapshot that holds no file, then `removed` within the bound; or a refused attach.
+async function oldPathGone(sock: FakeSceneSocket, how: "removed" | "refused"): Promise<void> {
+  if (how === "removed") {
+    sock.frame(echoedSnapshot(sock, [sceneElement("there")], { mtime_ns: null }));
+    vi.advanceTimersByTime(1_000);
+    sock.frame({ type: "removed" });
+  } else {
+    sock.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    sock.closeFromServer(1008);
+  }
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+describe("a board whose record finds its file gone from the old path", () => {
+  test.each([
+    ["a snapshot that holds no file, then removed within the bound", "removed"],
+    ["a refused attach whose read of the old path answers 404", "refused"],
+  ] as const)("the lookup meets %s: the tab is missing its file with the typed text kept, an autosave and a Cmd+S write nothing and say why, and nothing more is dialed", async (_case, how) => {
+    const write = spyWrites();
+    const read = spyReads([A]);
+    const tab = installBoard();
+    const { lookup } = lookingUpFromSource(tab);
+    await oldPathGone(lookup, how);
+    const reads = [...read];
+    await autosave(tab);
+    await cmdS(tab);
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+
+    const { path, renames, missing, content, line } = endOf(tab);
+
+    expect({ path, renames, missing, content, line, reads, writes: write.mock.calls.length, dialed: sceneSockets.length - dials, closed: lookup.closedByClient })
+      .toEqual({ path: A, renames: 0, missing: true, content: TYPED, line: true, reads: how === "refused" ? [A] : [], writes: 0, dialed: 0, closed: true });
+  });
+
+  test("after a refused attach whose read of the old path answers 404, the person's Save here writes the typed text once at the old path, creating the file, while the autosave and the Cmd+S before it wrote nothing", async () => {
+    const write = spyWrites();
+    spyReads([A]);
+    const tab = installBoard();
+    const { lookup } = lookingUpFromSource(tab);
+    await oldPathGone(lookup, "refused");
+    await autosave(tab);
+    await cmdS(tab);
+    const held = write.mock.calls.length;
+    await saveMissingTabHere(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ held, writes: write.mock.calls.map((c) => ({ path: c[0], text: c[1], createOnly: c[c.length - 1] })), missing: readTab(tab.id)?.fileMissing != null })
+      .toEqual({ held: 0, writes: [{ path: A, text: TYPED, createOnly: true }], missing: false });
+  });
+
+  test.each([
+    ["a snapshot echoed at the old path with its file time", "file"],
+    ["a snapshot that holds no file, with no removed within the bound", "tokenless"],
+  ] as const)("text typed in Source after a move on its way, the newest socket answered by %s: the text is written once at the old path, and the tab is never missing its file (control)", async (_case, answer) => {
+    const write = spyWrites();
+    spyReads([]);
+    const tab = installBoard();
+    const session = acquireSceneSession(tab)!;
+    bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
+    sock.frame(moved(A, B, sock.query().get("client"), intent(1), false));
+    toSource(tab);
+    typeInSource(tab);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const newest = lastSceneSocket();
+    newest.open();
+    newest.hello();
+    newest.frame(echoedSnapshot(newest, [sceneElement("there")], answer === "file" ? {} : { mtime_ns: null }));
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 2_000);
+
+    expect({ writes: writesOf(write).map((w) => ({ path: w.path, text: w.text })), missing: readTab(tab.id)?.fileMissing != null, path: readTab(tab.id)?.path })
+      .toEqual({ writes: [{ path: A, text: TYPED }], missing: false, path: A });
+  });
+
+  test("a live board whose lookup is refused the attach: its session stops, the record reads the old path, and on a 404 there the tab is missing its file with the drawn text kept and written by no autosave or Cmd+S", async () => {
+    const write = spyWrites();
+    const read = spyReads([A]);
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    drawn(tab, canvas);
+    await oldPathGone(lookup, "refused");
+    const reads = [...read];
+    await autosave(tab);
+    await cmdS(tab);
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+
+    expect({ reads, missing: readTab(tab.id)?.fileMissing != null, content: readTab(tab.id)?.content, writes: write.mock.calls.length, dialed: sceneSockets.length - dials })
+      .toEqual({ reads: [A], missing: true, content: DRAWN, writes: 0, dialed: 0 });
+  });
+});
+
+describe("a board whose record's probe finds no file at the destination", () => {
+  test.each([
+    ["a snapshot that holds no file, then removed within the bound", "removed"],
+    ["a refused attach whose read of the destination answers 404", "refused"],
+  ] as const)("the probe meets %s: the board stops with the tab at the old path, never missing its file, with no write, and the only path read is the destination", async (_case, how) => {
+    const write = spyWrites();
+    const read = spyReads([B]);
+    const tab = installBoard();
+    const { client, lookup } = lookingUpFromSource(tab);
+    lookup.frame(moved(A, B, client, intent(1), true));
+    const probe = greetedFollowDial(nextDial(), B, client);
+    await oldPathGone(probe, how);
+    await autosave(tab);
+    await cmdS(tab);
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+
+    expect({ ...endOf(tab), reads: read, writes: write.mock.calls.length, dialed: sceneSockets.length - dials })
+      .toEqual({ path: A, renames: 0, missing: false, content: TYPED, unsaved: true, line: true, reads: how === "refused" ? [B] : [], writes: 0, dialed: 0 });
+  });
+
+  test("a refused probe whose read of the destination is still out when the board is back on the canvas: the session takes the follow and probes the destination, and the read's late 404 stops nothing and marks nothing", async () => {
+    let answer: (gone: boolean) => void = () => {};
+    vi.spyOn(api, "read").mockImplementation((path: string) => new Promise<FileResponse>((resolve, reject) => {
+      answer = (gone) => (gone ? reject(new ApiError(404, "not found")) : resolve(fileAt(path)));
+    }));
+    const tab = installBoard();
+    const { sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    toSource(tab);
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    lookup.frame(moved(A, B, client, intent(1), true));
+    const probe = greetedFollowDial(nextDial(), B, client);
+    probe.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    probe.closeFromServer(1008);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.mocked(api.read).mock.calls.map((c) => c[0]), "fixture: the destination's read is out").toEqual([B]);
+    backOnCanvas(tab);
+    const taken = lastSceneSocket();
+    answer(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const open = sceneSockets.filter((s) => s.query().get("client") === client && !s.closedByClient && s.readyState !== 3);
+
+    expect({ open: open.map(dialOf), takenIsOpen: open[0] === taken, missing: readTab(tab.id)?.fileMissing != null, line: lineShows(tab), path: readTab(tab.id)?.path })
+      .toEqual({ open: [followDial(B, client)], takenIsOpen: true, missing: false, line: false, path: A });
   });
 });

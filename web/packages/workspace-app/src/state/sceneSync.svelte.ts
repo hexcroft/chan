@@ -33,7 +33,7 @@ import {
   WS_RECONNECT_BACKOFF_MIN_MS,
   WS_RECONNECT_BACKOFF_MAX_MS,
 } from "../api/transport";
-import { sessionWindowId, type ConflictDisk } from "../api/client";
+import { api, sessionWindowId, type ConflictDisk } from "../api/client";
 import { isDraftPath } from "./workspace.svelte";
 import { newUuid } from "./ids";
 import { isExcalidraw } from "./fileTypes";
@@ -49,6 +49,7 @@ import {
   followTabToPath,
   isAtOrUnder,
   isClassicSaveRunning,
+  isMissingFileError,
   leavesByOwnMove,
   markTabFileMissing,
   allPaneTabs,
@@ -344,6 +345,10 @@ const BOARD_STOPPED_REASON =
 /// (`boardRefusesClassicWrite`), until the follow proves where the file is.
 const BOARD_FOLLOW_REASON = "this drawing's file is moving, so its edits stay in this tab until the server says where it is";
 
+/// The save line of an automatic write a board's absent file holds
+/// (`BoardRecord.absent`), until the person's Save here writes the file again.
+const BOARD_ABSENT_REASON = "this drawing's file is gone; Save here writes it again";
+
 /// Error reasons with which the server refuses a push whole and applies
 /// none of it: a move holds the session it wrote for its rename (`moving`),
 /// the server holds its editors for a storage reset (`resetting`), the
@@ -488,6 +493,12 @@ type BoardRecord = {
   /// The record's own socket that carries the follow on while no session of
   /// the life is live (`followOnRecord`), null with none.
   own: RecordFollow | null;
+  /// The record's follow proved the file gone from the path the tab is at
+  /// (`RecordFollow.absent`): the tab is missing it, and every automatic
+  /// write of the tab's text is held, since it would put the file back where
+  /// it went from, until the person's Save here lands or a load replaces the
+  /// text.
+  absent: boolean;
 };
 
 /// A board's follow of a move of its file. It starts from the server's word
@@ -538,8 +549,11 @@ type BoardAttempt = {
 /// - `abort`: a snapshot at the path the tab is at: the file is there, and the
 ///   follow ends with nothing moved.
 /// - `commit`: a snapshot at a destination: the board and its tab move there.
-/// - `absent`: the old path says its file went, or refuses the attach: the
-///   follow ends, and the board takes the answer as it would with no follow.
+/// - `absent`: the old path says its file went, or refuses the attach. Its
+///   word that the file went ends the follow, and a live board takes it as it
+///   would with no follow; a refusal is read first by the record
+///   (`RecordFollow.checkRefusal`), whose own socket reads both as the file
+///   gone from where the tab is (`RecordFollow.absent`).
 /// - `stop`: nothing proves where the file is (`stopOnRecord`).
 type BoardFollowVerdict =
   | { readonly kind: "hop"; readonly to: string; readonly intent: string }
@@ -611,7 +625,7 @@ const boardRecords = new Map<string, BoardRecord>();
 function boardRecordOf(tab: FileTab): BoardRecord {
   let record = boardRecords.get(tab.tabLifetimeId);
   if (record === undefined) {
-    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, client: null, admitted: false, legacy: false, stopped: false, follow: null, own: null };
+    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, client: null, admitted: false, legacy: false, stopped: false, follow: null, own: null, absent: false };
     boardRecords.set(tab.tabLifetimeId, record);
   }
   return record;
@@ -633,24 +647,26 @@ function followIsCurrent(record: BoardRecord): boolean {
   return follow !== null && tab !== null && tab.path === follow.from && renamesFollowed(tab.id) === follow.renames;
 }
 
-/// Why `record`'s life holds every classic write of its tab's text, as its
-/// save line says it, or null where it holds none: its board follows a move
-/// of the file the tab is at, which may have left that path, or the server
+/// Why `record`'s life holds a classic write of its tab's text, as its save
+/// line says it, or null where it holds none: its board follows a move of
+/// the file the tab is at, which may have left that path, or the server
 /// could not bind the board (`stopOnRecord`), whose edits stay in the tab
-/// until the person reopens or reloads it. A session's degrade, a socket's
-/// silence and a save's wait all leave this standing, so no path to the
-/// classic write is open meanwhile. A record holding claims alone holds
-/// nothing.
-function boardHoldReason(record: BoardRecord): string | null {
+/// until the person reopens or reloads it; and, but for the person's Save
+/// here (`saveHere`), the follow proved the file gone from where the tab is
+/// (`BoardRecord.absent`). A session's degrade, a socket's silence and a
+/// save's wait all leave this standing, so no path to the classic write is
+/// open meanwhile. A record holding claims alone holds nothing.
+function boardHoldReason(record: BoardRecord, saveHere: boolean): string | null {
   if (record.stopped) return BOARD_STOPPED_REASON;
-  return followIsCurrent(record) ? BOARD_FOLLOW_REASON : null;
+  if (followIsCurrent(record)) return BOARD_FOLLOW_REASON;
+  return record.absent && !saveHere ? BOARD_ABSENT_REASON : null;
 }
 
 /// Whether `record`'s life holds a classic write of its tab's text asked for
 /// now (`boardHoldReason`), saying why on the tab's save line where it does,
 /// so a Cmd+S or an autosave it holds is never refused unsaid.
-function boardRefusesClassicWrite(record: BoardRecord): boolean {
-  const reason = boardHoldReason(record);
+function boardRefusesClassicWrite(record: BoardRecord, saveHere = false): boolean {
+  const reason = boardHoldReason(record, saveHere);
   if (reason === null) return false;
   const tab = tabOfRecord(record);
   if (tab !== null) tab.saveError = reason;
@@ -660,6 +676,16 @@ function boardRefusesClassicWrite(record: BoardRecord): boolean {
 /// Take the follow's line off `tab`'s save line: the follow it named ended.
 function endFollowLine(tab: FileTab): void {
   if (tab.saveError === BOARD_FOLLOW_REASON) tab.saveError = null;
+}
+
+/// End the hold an absent file left on tab `tabId`'s life, with its line: the
+/// person's Save here wrote the file again, or a load replaced the text.
+function endAbsentHold(tabId: string): void {
+  const tab = liveFileTabById(tabId);
+  const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
+  if (tab === null || record?.absent !== true) return;
+  record.absent = false;
+  if (tab.saveError === BOARD_ABSENT_REASON) tab.saveError = null;
 }
 
 /// Drop the records of tab `tabId` from every life but `kept`, with any
@@ -1878,12 +1904,14 @@ export class SceneSession {
   /// The stop is an end of the session, and its first end settles the tab's
   /// unsaved mark. A follow of its board's goes on, on the record's own
   /// socket: the session dials no more, and the follow alone proves where
-  /// the file is that the tab's held text is written to.
-  private stopRetrying(): void {
+  /// the file is that the tab's held text is written to. `refused` says the
+  /// stop is the follow's phase refusing the attach, which the record reads
+  /// first (`followOnRecord`).
+  private stopRetrying(refused = false): void {
     this.settleMarkAtEnd();
     this.retryStopped = true;
     this.appStateClaim = null;
-    followOnRecord(this.record);
+    followOnRecord(this.record, refused);
   }
 
   /// The unsaved mark where this session ends: a stop for good or a release.
@@ -2588,9 +2616,18 @@ export class SceneSession {
     // While the board follows a move, an answer that says where its file is
     // not, or that the phase is to be dialed again, is the follow's. The old
     // path's word that its file is gone ends the follow, and is taken below as
-    // any session takes it.
+    // any session takes it. Its refusal of the attach stops the session for
+    // good, as any such refusal does, but the follow goes on: the record reads
+    // the old path itself, holding every classic write until that read says
+    // the file is gone or the record proves where it is.
     if (this.record.follow !== null && f.type !== "snapshot" && f.type !== "moved") {
       const verdict = judgeBoardAnswer(this.record.follow, this.attempt(), f);
+      if (verdict?.kind === "absent" && f.type === "error" && f.reason === "attach-failed") {
+        this.attachRefused = !this.pushInFlight;
+        this.stopRetrying(true);
+        this.degrade();
+        return;
+      }
       if (verdict?.kind === "absent") {
         this.record.follow = null;
         endFollowLine(this.tab);
@@ -3314,11 +3351,13 @@ export class SceneSession {
 /// the life carries it (`carriesFollowOf`): none is live, as after a switch
 /// to Source, a remount past the linger, or a session that stopped retrying,
 /// and the tab of the life is still open. Nothing where there is no follow,
-/// the board stopped, or the record's socket already carries it.
-function followOnRecord(record: BoardRecord): void {
+/// the board stopped, or the record's socket already carries it. `refused`
+/// says the session's socket was just refused the attach at the follow's
+/// phase, which the record checks first (`checkRefusal`).
+function followOnRecord(record: BoardRecord, refused = false): void {
   if (record.follow === null || record.stopped || record.own !== null || record.client === null) return;
   if (tabOfRecord(record) === null || registry.get(record.tabId)?.carriesFollowOf(record) === true) return;
-  record.own = new RecordFollow(record);
+  record.own = new RecordFollow(record, refused);
 }
 
 /// The stop of a board with no live session to take it (`stopOnRecord`): the
@@ -3354,10 +3393,13 @@ function followEnded(record: BoardRecord): void {
 /// dialed path a first snapshot must carry), so the follow finishes with no
 /// writer: a snapshot at the path the tab is at ends it there, and one at a
 /// destination moves the tab there in one turn (`followTabToPath`), nothing
-/// applied either way (`settle`). A dial that brings no frame in time, a busy
+/// applied either way (`settle`). A first snapshot that holds no file proves
+/// nothing until no `removed` followed it within the no-file rule's bound
+/// (`holdsNoFile`), and the file's absence is read as the board reads it
+/// (`absent`, `checkRefusal`). A dial that brings no frame in time, a busy
 /// path, the server's close and its `closed` dial the phase again in backoff,
 /// never a read of the file. A session the life takes meanwhile takes the
-/// follow over, and this socket and its timers go first
+/// follow over, and this socket, its timers and a read it waits on go first
 /// (`acquireSceneSession`), so one socket carries the id at a time.
 class RecordFollow {
   private ws: WebSocket | null = null;
@@ -3370,16 +3412,27 @@ class RecordFollow {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   /// Holds the first-frame timer, then the post-hello snapshot timer.
   private attachTimer: ReturnType<typeof setTimeout> | null = null;
+  /// A first snapshot that holds no file, kept while the record waits for the
+  /// `removed` that follows such a snapshot, and the bound on that wait.
+  private noFileSnapshot: Extract<ServerFrame, { type: "snapshot" }> | null = null;
+  private noFileTimer: ReturnType<typeof setTimeout> | null = null;
+  /// Counts the record's attempts, each dial and each read of a refusal, and
+  /// the close: an answer of an attempt that is no longer the current one is
+  /// of no attempt the record makes.
+  private attempts = 0;
 
-  constructor(private readonly record: BoardRecord) {
-    // The first dial waits a backoff step, as a session's redial after its
-    // socket closed does.
-    this.redial();
+  constructor(private readonly record: BoardRecord, refused: boolean) {
+    // A refusal the session heard is read first. Otherwise the first dial
+    // waits a backoff step, as a session's redial after its socket closed
+    // does.
+    if (refused) this.checkRefusal(record.follow!.target);
+    else this.redial();
   }
 
-  /// Let the socket and every timer go: a session takes the follow, the
-  /// follow ended, or the life did.
+  /// Let the socket, every timer and a read it waits on go: a session takes
+  /// the follow, the follow ended, or the life did.
   close(): void {
+    this.attempts += 1;
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.clearAttachTimer();
@@ -3404,6 +3457,7 @@ class RecordFollow {
       return;
     }
     if (clientDetached()) return;
+    this.attempts += 1;
     this.sawFrame = false;
     this.answers = 0;
     const path = record.follow!.target;
@@ -3474,6 +3528,12 @@ class RecordFollow {
       stopRecord(record);
       return;
     }
+    // A refused attach may be one that found no file, which the record reads
+    // for itself before it takes the refusal as anything.
+    if (f.type === "error" && f.reason === "attach-failed") {
+      this.checkRefusal(this.dialedPath);
+      return;
+    }
     const verdict = judgeBoardAnswer(record.follow, this.attempt(), f);
     if (verdict !== null) this.take(verdict);
   }
@@ -3492,8 +3552,10 @@ class RecordFollow {
       case "stop":
         stopRecord(record);
         return;
-      case "redial":
       case "absent":
+        this.absent();
+        return;
+      case "redial":
         this.redial();
         return;
       case "abort":
@@ -3504,16 +3566,86 @@ class RecordFollow {
 
   /// A first snapshot on the record's socket. Only one that echoes the
   /// board's id and names the path dialed is the server's word for the board;
-  /// the life was admitted, so any other stops it. One at the path the tab is
-  /// at proves the file there, and one at a destination proves the move.
+  /// the life was admitted, so any other stops it. One from an authority that
+  /// holds no file (`holdsNoFile`) is the scene a server keeps once its file
+  /// went, which says `removed` after it, so its echo proves nothing until
+  /// the no-file rule's bound has passed with no `removed`: a file whose time
+  /// no token carries. Then one at the path the tab is at proves the file
+  /// there, and one at a destination proves the move.
   private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>): void {
     const record = this.record;
     if (f.client !== record.client || f.path !== this.dialedPath) {
       stopRecord(record);
       return;
     }
+    if (holdsNoFile(f) && this.noFileSnapshot !== f) {
+      this.endNoFileWait();
+      this.noFileSnapshot = f;
+      const socket = this.ws;
+      this.noFileTimer = setTimeout(() => {
+        this.noFileTimer = null;
+        if (this.ws !== socket || this.noFileSnapshot !== f) return;
+        if (followIsCurrent(record)) this.onSnapshot(f);
+        else this.leave();
+      }, SCENE_FLUSH_TIMEOUT_MS);
+      return;
+    }
+    this.endNoFileWait();
     const verdict = judgeBoardAnswer(record.follow, this.attempt(), f);
     this.settle(verdict?.kind === "commit");
+  }
+
+  /// The follow's phase target `target` refused the attach. The record reads
+  /// the file there itself, as the board's check of a refusal does, bound to
+  /// this attempt, the target, the address the tab is at and its rename
+  /// count: the tab names the old path all along, and only a probe proves
+  /// the destination, so the read is of the target and never of the tab's
+  /// path. Only a current 404 says the file is not there: at the old path the
+  /// file is gone from where the tab is (`absent`); at a destination the
+  /// probe proved nothing there, which stops the board with the tab where it
+  /// is. Any other answer, or one that comes after the attempt, the target,
+  /// the tab's address or its count changed, proves nothing, and the phase is
+  /// dialed again in backoff.
+  private checkRefusal(target: string): void {
+    const record = this.record;
+    const follow = record.follow!;
+    const tab = tabOfRecord(record)!;
+    const address = tab.path;
+    const renames = renamesFollowed(tab.id);
+    this.closeSocket();
+    this.clearAttachTimer();
+    const attempt = ++this.attempts;
+    void api.read(target).then(() => false, (e: unknown) => isMissingFileError(e)).then((gone) => {
+      if (attempt !== this.attempts || record.own !== this) return;
+      const now = tabOfRecord(record);
+      const current = record.follow === follow && follow.target === target && now !== null && now.path === address &&
+        renamesFollowed(now.id) === renames;
+      if (!gone || !current) this.redial();
+      else if (follow.phase === "probe") stopRecord(record);
+      else this.absent();
+    });
+  }
+
+  /// The follow proved the file gone from the path the tab is at: a `removed`
+  /// within the no-file bound, or a refusal whose read found no file there.
+  /// The follow ends and the record's socket closes. The tab is missing its
+  /// file as a session that hears its file went marks it (`fileWent`), its
+  /// tokens of that file dropped, with the board's claims on the record and
+  /// the tab's text kept, and nothing is written for it: every automatic
+  /// write stays held until the person's Save here, which writes the file
+  /// again, lands or a load replaces the text (`BoardRecord.absent`).
+  private absent(): void {
+    const record = this.record;
+    this.close();
+    record.follow = null;
+    record.absent = true;
+    const tab = tabOfRecord(record);
+    if (tab === null) return;
+    endFollowLine(tab);
+    tab.savedMtimeNs = null;
+    tab.savedMtime = null;
+    tab.authorityVersion = null;
+    markTabFileMissing(tab.id);
   }
 
   /// End the follow at the address the snapshot proved, applying nothing of
@@ -3543,7 +3675,14 @@ class RecordFollow {
     this.attachTimer = null;
   }
 
+  private endNoFileWait(): void {
+    if (this.noFileTimer !== null) clearTimeout(this.noFileTimer);
+    this.noFileTimer = null;
+    this.noFileSnapshot = null;
+  }
+
   private closeSocket(): void {
+    this.endNoFileWait();
     const w = this.ws;
     this.ws = null;
     if (!w) return;
@@ -3710,12 +3849,14 @@ registerLiveSessionKind({
     return registry.get(tabId)?.localUnflushed() ?? false;
   },
   // A classic write of the tab's text, or a resolution's answer, which ends
-  // here too, puts the tab's text in the file.
+  // here too, puts the tab's text in the file: a file the board's follow found
+  // gone is there again.
   fallbackSaved(tabId: string) {
     const session = registry.get(tabId);
     session?.filesRouteSaved();
     session?.healAfterFallbackSave();
     forgetReleasedPush(tabId);
+    endAbsentHold(tabId);
   },
   tookDisk(tabId: string) {
     registry.get(tabId)?.tookDisk();
@@ -3723,16 +3864,17 @@ registerLiveSessionKind({
   // The record answers with no session too: a board that left for Source,
   // or whose canvas remounts, keeps its life's hold. Each write it holds is
   // asked here, so the tab's save line says why (`boardRefusesClassicWrite`).
-  holdsClassicWrite(tabId: string, lifetime: string) {
+  holdsClassicWrite(tabId: string, lifetime: string, saveHere: boolean) {
     const record = boardRecords.get(lifetime);
-    return record !== undefined && record.tabId === tabId && boardRefusesClassicWrite(record);
+    return record !== undefined && record.tabId === tabId && boardRefusesClassicWrite(record, saveHere);
   },
   // A load keeps the tab's life and its record; a close ends both. A load
   // installs the file's text the person chose, which, beside a reopen, is
   // how a stopped board edits live again: the life's next dial mints an id
-  // of its own.
+  // of its own. It also ends the hold of a file the follow found gone.
   bufferEnded(tabId: string) {
     forgetReleasedPush(tabId);
+    endAbsentHold(tabId);
     const life = liveFileTabById(tabId)?.tabLifetimeId;
     dropEndedBoardRecords(tabId, life);
     const record = life === undefined ? undefined : boardRecords.get(life);

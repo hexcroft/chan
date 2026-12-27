@@ -9786,13 +9786,17 @@ export type LiveSessionKind = {
   /// that the server had not written protects that buffer, and ends with it
   /// (`localUnflushed`).
   bufferEnded?: (tabId: string) => void;
-  /// Does the kind hold every classic write of tab `tabId`'s life `lifetime`,
-  /// whether or not a session of it lives? A drawing's answers true while its
-  /// board follows a move of its file, whose destination nothing has proved
-  /// yet, and once the server could not bind the board for the life: a write
-  /// of the tab's text would go to a path the file may have left. A life the
-  /// kind keeps nothing for answers false.
-  holdsClassicWrite?: (tabId: string, lifetime: string) => boolean;
+  /// Does the kind hold the classic write of tab `tabId`'s life `lifetime`
+  /// asked for now, whether or not a session of it lives? `saveHere` says the
+  /// write is the person's Save here of the tab (`saveMissingTabHere`). A
+  /// drawing's answers true while its board follows a move of its file, whose
+  /// destination nothing has proved yet, and once the server could not bind
+  /// the board for the life: a write of the tab's text would go to a path the
+  /// file may have left. Where the board's follow found the file gone from
+  /// the tab's path, it answers true for every write but the person's Save
+  /// here, which writes the file again. A kind that holds a write says why on
+  /// the tab's save line. A life the kind keeps nothing for answers false.
+  holdsClassicWrite?: (tabId: string, lifetime: string, saveHere: boolean) => boolean;
 };
 
 const docSaveDelegates: DocSaveDelegate[] = [];
@@ -9809,12 +9813,15 @@ const diskConflictQueries: ((tabId: string) => ConflictDisk | undefined)[] = [];
 const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const bufferEndedHooks: ((tabId: string) => void)[] = [];
-const classicWriteHolds: ((tabId: string, lifetime: string) => boolean)[] = [];
+const classicWriteHolds: ((tabId: string, lifetime: string, saveHere: boolean) => boolean)[] = [];
 
-/// Whether a live-session kind holds every classic write of `t`'s life
-/// (`LiveSessionKind.holdsClassicWrite`).
+/// The lives whose person's Save here is writing their tab, each with the number of such Saves: from the Save's own write until its save ends, a pass it joined or queued included (`saveMissingTabHere`).
+const savesHere = new Map<string, number>();
+
+/// Whether a live-session kind holds the classic write of `t`'s life asked for now (`LiveSessionKind.holdsClassicWrite`), told whether the person's Save here is writing it.
 function liveSessionHoldsClassicWrite(t: FileTab): boolean {
-  return classicWriteHolds.some((holds) => holds(t.id, t.tabLifetimeId));
+  const saveHere = savesHere.has(t.tabLifetimeId);
+  return classicWriteHolds.some((holds) => holds(t.id, t.tabLifetimeId, saveHere));
 }
 
 /// Tell the live-session kinds that `tabId`'s buffer ended
@@ -14432,12 +14439,19 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
     }
     live.createOnly = true;
   }
+  // The save is the person's Save here until it ends, a running save it joins and the pass it queues behind that save included: a live-session kind that holds the tab's automatic writes lets this one through (`savesHere`).
+  const lifetime = live.tabLifetimeId;
+  savesHere.set(lifetime, (savesHere.get(lifetime) ?? 0) + 1);
   try {
     await performSave(live);
   } catch (e) {
     const after = tabOfLife(live) ?? live;
     sayClassicSaveFailure(after, e);
     notify(`Save failed: ${(e as Error).message}`);
+  } finally {
+    const left = (savesHere.get(lifetime) ?? 1) - 1;
+    if (left > 0) savesHere.set(lifetime, left);
+    else savesHere.delete(lifetime);
   }
 }
 
