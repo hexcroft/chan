@@ -340,6 +340,63 @@ describe("a board's claims changed after a write of its text went out", () => {
 
     expect({ pushed: pushedOn(sock), redPushes: redPushes() }).toEqual({ pushed: [offered], redPushes: 0 });
   });
+
+  test.each([
+    ["green, the same key", GREEN, { ...BLUE, ...GREEN }],
+    ["the grid, another key", GRID, { ...BLUE, ...GRID }],
+  ] as const)("red picked on a degraded board whose text names blue, its Cmd+S sent and held, then %s picked and the board left for Source; the write is taken by a session that cannot write the file, naming the version it holds, and back on the canvas 300 ms after the switch the board offers that pick over blue in one push and nothing of red, the save line keeps the failure and the tab reads unsaved (control)", async (_case, later, offered) => {
+    const route = filesRoute(UNFLUSHED, true);
+    const tab = installBoard();
+    const { session, canvas } = liveBoard(tab);
+    session.degrade();
+    pick(canvas, RED);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    pick(canvas, later);
+    toSource(tab);
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    await vi.advanceTimersByTimeAsync(300);
+    const { sock } = backOnCanvas(tab, BLUE, true);
+
+    expect({ pushed: pushedOn(sock), redPushes: redPushes(), failure: saysSaveFailed(tab), unsaved: markedUnsaved(tab) })
+      .toEqual({ pushed: [offered], redPushes: 0, failure: true, unsaved: true });
+  });
+});
+
+describe("a degraded board's claims once a write of its text is answered while its session stays", () => {
+  test.each([
+    ["written, its session dialing again as a save that lands has it", "green, the same key", " (control)", WRITTEN, GREEN, { ...BLUE, ...GREEN }],
+    ["written, its session dialing again as a save that lands has it", "the grid, another key", "", WRITTEN, GRID, { ...BLUE, ...GRID }],
+    ["taken by a session that cannot write the file, naming the version it holds, its socket then lost", "green, the same key", " (control)", UNFLUSHED, GREEN, { ...BLUE, ...GREEN }],
+    ["taken by a session that cannot write the file, naming the version it holds, its socket then lost", "the grid, another key", "", UNFLUSHED, GRID, { ...BLUE, ...GRID }],
+  ] as const)("red picked on a degraded board whose text names blue, its Cmd+S sent and held, then %s; %s picked before the answer: once the session's next snapshot names blue it offers that pick over blue and nothing of red%s", async (_answered, _later, _control, answer, later, offered) => {
+    const route = filesRoute(answer, true);
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    session.degrade();
+    pick(canvas, RED);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    pick(canvas, later);
+    const dials = sceneSockets.length;
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    if (answer === UNFLUSHED) sock.closeFromServer(1006);
+    const next = answer === UNFLUSHED ? nextDial() : lastSceneSocket();
+    expect({ dialed: sceneSockets.length - dials, live: sceneSessionFor(tab.id) === session }, "fixture: the same session dials again").toEqual({ dialed: 1, live: true });
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: BLUE }));
+
+    expect({ pushed: pushedOn(next), redPushes: redPushes() }).toEqual({ pushed: [offered], redPushes: 0 });
+  });
 });
 
 describe("a board's background pick acked after the board left for Source", () => {

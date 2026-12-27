@@ -574,24 +574,28 @@ function dropClaimRevs(record: BoardRecord, kind: keyof ClaimRevisions, ids: Ite
   for (const id of ids) record.claimRevs[kind].delete(id);
 }
 
-/// Retire each claim `record` holds whose last change has a revision at or
-/// below `bound`: an appState key, an element or a file the record keeps
-/// while no session of the life is live. The text written or taken over them
-/// represents or supersedes each one, so no session the life takes later
-/// offers it, while a claim changed since, of the same key or another, stays
-/// with its own revision. Only the record's claims: a live session's are its
-/// board's. A claim no revision is known for is covered only by an unbounded
-/// retirement.
-function retireClaims(record: BoardRecord, bound: number): void {
+/// What is left of the claims of `record`'s life, the appState claim
+/// `appState` and the elements and files `unbound` held for no board, once
+/// each whose last change has a revision at or below `bound` retires, with
+/// its revision. A claim changed since, of the same key or another, stays
+/// with its own revision, and a claim no revision is known for is covered
+/// only by an unbounded retirement. A part left whole is handed back as it
+/// was, the same object.
+function claimsLeftPast(
+  record: BoardRecord,
+  bound: number,
+  appState: WireAppState | null,
+  unbound: QueuedPush | null,
+): { appState: WireAppState | null; unbound: QueuedPush | null } {
   const covered = (kind: keyof ClaimRevisions, id: string) => (record.claimRevs[kind].get(id) ?? Infinity) <= bound;
-  const claim = record.appStateClaim;
-  if (claim !== null) {
-    const retired = Object.keys(claim).filter((key) => covered("appState", key));
+  let appStateLeft: WireAppState | null = null;
+  if (appState !== null) {
+    const retired = Object.keys(appState).filter((key) => covered("appState", key));
     dropClaimRevs(record, "appState", retired);
-    const left = Object.entries(claim).filter(([key]) => !retired.includes(key));
-    record.appStateClaim = left.length > 0 ? Object.fromEntries(left) : null;
+    const left = Object.entries(appState).filter(([key]) => !retired.includes(key));
+    if (left.length > 0) appStateLeft = retired.length === 0 ? appState : Object.fromEntries(left);
   }
-  const unbound = record.unboundClaims;
+  let unboundLeft: QueuedPush | null = null;
   if (unbound !== null) {
     const retiredElements = [...unbound.elements.keys()].filter((id) => covered("elements", id));
     const retiredFiles = Object.keys(unbound.files ?? {}).filter((id) => covered("files", id));
@@ -599,10 +603,26 @@ function retireClaims(record: BoardRecord, bound: number): void {
     dropClaimRevs(record, "files", retiredFiles);
     const elements = [...unbound.elements].filter(([id]) => !retiredElements.includes(id));
     const files = Object.entries(unbound.files ?? {}).filter(([id]) => !retiredFiles.includes(id));
-    record.unboundClaims = elements.length === 0 && files.length === 0
-      ? null
-      : { elements: new Map(elements), appState: null, claim: null, files: files.length > 0 ? Object.fromEntries(files) : null };
+    if (elements.length > 0 || files.length > 0) {
+      unboundLeft = retiredElements.length === 0 && retiredFiles.length === 0
+        ? unbound
+        : { elements: new Map(elements), appState: null, claim: null, files: files.length > 0 ? Object.fromEntries(files) : null };
+    }
   }
+  return { appState: appStateLeft, unbound: unboundLeft };
+}
+
+/// Retire each claim `record` holds whose last change has a revision at or
+/// below `bound`: an appState key, an element or a file the record keeps
+/// while no session of the life is live. The text written or taken over them
+/// represents or supersedes each one, so no session the life takes later
+/// offers it, while a claim changed since, of the same key or another, stays
+/// with its own revision (`claimsLeftPast`). Only the record's claims: a
+/// session's are its own (`SceneSession.retireCoveredClaims`).
+function retireClaims(record: BoardRecord, bound: number): void {
+  const left = claimsLeftPast(record, bound, record.appStateClaim, record.unboundClaims);
+  record.appStateClaim = left.appState;
+  record.unboundClaims = left.unbound;
 }
 
 /// A push of this window's, kept on its socket for its answer past the release
@@ -2326,6 +2346,23 @@ export class SceneSession {
   /// carries the follow on itself (`followOnRecord`).
   carriesFollowOf(record: BoardRecord): boolean {
     return this.record === record && !this.closedByUs && !this.retryStopped;
+  }
+
+  /// Whether this session was made for the tab life `record` is of.
+  isOfRecord(record: BoardRecord): boolean {
+    return this.record === record;
+  }
+
+  /// A write of the tab's text landed, or a session took it and could not
+  /// write the file, while this session stayed registered for the life (a
+  /// degraded one whose classic write it was): the claims it holds that
+  /// changed at or before the write went out (`bound`) retire, as the
+  /// record's do (`retireClaims`), so the snapshot this session takes next
+  /// has none of them laid over it or offered. A claim changed since stays.
+  retireCoveredClaims(bound: number): void {
+    const left = claimsLeftPast(this.record, bound, this.appStateClaim, this.unboundClaims);
+    this.appStateClaim = left.appState;
+    this.unboundClaims = left.unbound;
   }
 
   /// Whether the session sends no push for now and its board keeps what it
@@ -4294,13 +4331,17 @@ registerLiveSessionKind({
   // (`_outcome`), for the tab, the life, the load, the address and the
   // renames it was sent over: the text the authority holds now represents or
   // supersedes every claim at or below the revision captured at the send,
-  // which the record retires before a session of the life is taken again.
-  // The record's revision now is never asked: a claim changed since keeps a
-  // revision of its own past the bound, and every other claim retires.
+  // which the record retires before a session of the life is taken again,
+  // and so does a session of the life still registered for the tab, which
+  // holds claims of its own. The record's revision now is never asked: a
+  // claim changed since keeps a revision of its own past the bound, and
+  // every other claim retires.
   sourceWriteTaken(token: unknown, _outcome: SourceWriteOutcome) {
     const { lifetime, rev } = token as SourceWriteFence;
     const record = boardRecords.get(lifetime);
     if (record !== undefined) retireClaims(record, rev);
+    const session = record === undefined ? undefined : registry.get(record.tabId);
+    if (record !== undefined && session?.isOfRecord(record) === true) session.retireCoveredClaims(rev);
   },
   // The record answers with no session too: a board that left for Source,
   // or whose canvas remounts, keeps its life's hold. Each write it holds is
