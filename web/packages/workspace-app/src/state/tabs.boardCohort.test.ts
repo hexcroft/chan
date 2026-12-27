@@ -1299,6 +1299,45 @@ describe("an opted-in board whose move is answered before its first snapshot", (
     }).toEqual({ path: A, handed: ["other"], state: "attached", unsaved: false, line: false });
   });
 
+  test("in Source before its first snapshot, its move answered by a server that names no items: its record's lookup snapshot that echoes nothing runs the board legacy, not stopped, so a Cmd+S of the text typed in Source writes it once, and back on its canvas the board dials opting in to nothing", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { client } = greetedBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("older");
+    const lookup = recordLookup(client);
+    lookup.frame(sceneSnapshot([sceneElement("there")], { path: A }));
+    await settle();
+    const atLookup = { unsaved: readTab(tab.id)?.unresolvedLiveSave === true, line: readTab(tab.id)?.saveError != null };
+    typeInSource(tab);
+    await cmdS(tab);
+    readTab(tab.id)!.mode = "canvas";
+    sceneBoardBack(readTab(tab.id)!);
+    const dials = sceneSockets.length;
+    hostAcquires(tab);
+
+    expect({ atLookup, writes: write.mock.calls.map((c) => ({ path: c[0], text: c[1] })), dialed: sceneSockets.slice(dials).map(dialOf) })
+      .toEqual({ atLookup: { unsaved: false, line: false }, writes: [{ path: A, text: TYPED }], dialed: [plainDial(A)] });
+  });
+
+  test("in Source before its first snapshot, its move answered with a durable item: its record looks the old path up with the same id and resume=1, and a lookup snapshot that echoes nothing stops the board (control)", async () => {
+    const write = spyWrites();
+    const tab = installBoard();
+    const { client } = greetedBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("durable");
+    const lookup = recordLookup(client);
+    lookup.frame(sceneSnapshot([sceneElement("there")], { path: A }));
+    await settle();
+    typeInSource(tab);
+    await cmdS(tab);
+
+    expect({ lookup: dialOf(lookup), unsaved: readTab(tab.id)?.unresolvedLiveSave === true, line: readTab(tab.id)?.saveError != null, writes: write.mock.calls.length })
+      .toEqual({ lookup: followDial(A, client), unsaved: true, line: true, writes: 0 });
+  });
+
   test("its move answered with a durable item after its socket opened and before its hello: a second drawing opened later takes a live session and dials", async () => {
     const tab = installBoard();
     openedBoard(tab);

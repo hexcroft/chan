@@ -3814,6 +3814,16 @@ function followOnRecord(record: BoardRecord, refused = false): void {
   record.own = new RecordFollow(record, refused);
 }
 
+/// Whether `record`'s life holds work of this window's with no session to
+/// hold it, as a session's board does (`SceneSession.holdsWork`): a claim
+/// the record keeps (an appState key, or elements and files no board took),
+/// a push in doubt, or text that differs from the tab's saved text.
+function recordHoldsWork(record: BoardRecord): boolean {
+  if (record.appStateClaim !== null || record.unboundClaims !== null) return true;
+  const tab = tabOfRecord(record);
+  return tab !== null && (tab.unresolvedLivePush === true || tab.content !== tab.saved);
+}
+
 /// The stop of a board with no live session to take it (`stopOnRecord`): the
 /// record keeps it for the life, the follow ends, the record's socket closes,
 /// and the tab reads unsaved with the stopped line, its text there to
@@ -3844,8 +3854,9 @@ function followEnded(record: BoardRecord): void {
 /// with the board's id and `resume=1`, and sends nothing at all on it: no
 /// push, no cursor, no answer to a replace's challenge. It reads that socket
 /// by the board's rules (`judgeBoardAnswer`, and the echo of the id and the
-/// dialed path a first snapshot must carry), so the follow finishes with no
-/// writer: a snapshot at the path the tab is at ends it there, and one at a
+/// dialed path a first snapshot must carry, but for an older server's at a
+/// work-free life no server admitted, `onSnapshot`), so the follow finishes
+/// with no writer: a snapshot at the path the tab is at ends it there, and one at a
 /// destination moves the tab there in one turn (`followTabToPath`), nothing
 /// applied either way (`settle`). A first snapshot that holds no file proves
 /// nothing until no `removed` followed it within the no-file rule's bound
@@ -4082,17 +4093,21 @@ class RecordFollow {
     this.dial();
   }
 
-  /// A first snapshot on the record's socket. Only one that echoes the
-  /// board's id and names the path dialed is the server's word for the board;
-  /// the life was admitted, so any other stops it. One from an authority that
-  /// holds no file (`holdsNoFile`) is the scene a server keeps once its file
-  /// went, which says `removed` after it, so its echo proves nothing until
-  /// the no-file rule's bound has passed with no `removed`: a file whose time
-  /// no token carries. Then one at the path the tab is at proves the file
-  /// there, and one at a destination proves the move.
+  /// A first snapshot on the record's socket. One that echoes the board's id
+  /// and names the path dialed is the server's word for the board, and the
+  /// life counts as admitted. One that echoes nothing and names the path
+  /// dialed is an older server's, which binds no id: a life no server
+  /// admitted, whose board holds no work, runs as a legacy board from here
+  /// on, as at a session's first snapshot (`takesBoardEcho`), and admits
+  /// nothing (`takesLegacy`). Any other snapshot stops the board. One from an
+  /// authority that holds no file (`holdsNoFile`) is the scene a server
+  /// keeps once its file went, which says `removed` after it, so it proves
+  /// nothing until the no-file rule's bound has passed with no `removed`: a
+  /// file whose time no token carries. Then one at the path the tab is at
+  /// proves the file there, and one at a destination proves the move.
   private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>): void {
     const record = this.record;
-    if (f.client !== record.client || f.path !== this.dialedPath) {
+    if ((f.client !== record.client || f.path !== this.dialedPath) && !this.takesLegacy(f)) {
       stopRecord(record);
       return;
     }
@@ -4109,11 +4124,30 @@ class RecordFollow {
       return;
     }
     this.endNoFileWait();
+    // An older server's snapshot answers the follow and binds no id.
+    if (record.legacy) {
+      this.settle(judgeBoardAnswer(record.follow, this.attempt(), f)?.kind === "commit");
+      return;
+    }
     // The echo is the server's binding of the id, as a session's first
     // snapshot's is (`takesBoardEcho`).
     record.admitted = true;
     const verdict = judgeBoardAnswer(record.follow, this.attempt(), f);
     this.settle(verdict?.kind === "commit");
+  }
+
+  /// Whether `f`, a first snapshot that does not echo the board's id at the
+  /// path dialed, is an older server's the life runs under: it echoes
+  /// nothing and names the path dialed, and the life is already a legacy one
+  /// or is one no server admitted whose board holds no work
+  /// (`recordHoldsWork`), as a move's answer that names no items leaves it
+  /// (`moveHinted`). Such a snapshot makes the life a legacy one.
+  private takesLegacy(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
+    const record = this.record;
+    if (f.client !== undefined || f.path !== this.dialedPath) return false;
+    if (!record.legacy && (record.admitted || recordHoldsWork(record))) return false;
+    record.legacy = true;
+    return true;
   }
 
   /// The follow's phase target `target` refused the attach. The record reads
@@ -4495,7 +4529,9 @@ registerLiveSessionKind({
   // every dial of the life resumes that id from here (`boardDial`), where
   // the answer may come from a server that binds ids (`binds`). A server
   // whose answer names no items binds none: a first snapshot that echoes
-  // nothing still runs a work-free board as a legacy one.
+  // nothing, on a session's socket or on the record's own, still runs a
+  // work-free board as a legacy one (`takesBoardEcho`,
+  // `RecordFollow.takesLegacy`).
   moveHinted(tabId: string, handle: BoardMoveHandle, evidence: MoveEvidence, binds: boolean) {
     const tab = liveFileTabById(tabId);
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
