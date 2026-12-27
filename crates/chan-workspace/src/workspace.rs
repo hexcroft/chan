@@ -620,8 +620,10 @@ const REDIRECT_PAIRS_PER_POLL: usize = 1024;
 /// out and where the look failed. Pins are given in the order of the
 /// candidates' planned paths, a moved file's and a destination's included,
 /// each taking one of the allowance planning read at its start. A moved
-/// file, never live, keeps its pin across its rename, since a rename keeps
-/// a file's node.
+/// file, not live at planning, keeps its pin across its rename, since a
+/// rename keeps a file's node; where the caller's live check took it and
+/// none of its items renamed, [`project`](Self::project) makes it live and
+/// lets its pin go.
 ///
 /// The one exception is the Windows folder path: a file a folder item of
 /// the move holds, on Windows alone, since only there a handle open inside
@@ -667,8 +669,13 @@ struct PlannedCandidate {
     destination: bool,
     /// The planned items, by index, that move it from `now`.
     moved: Vec<usize>,
-    /// The caller's live check took it; a moved file never is.
+    /// The caller's live check took it and no planned item moves it: the
+    /// identity planning takes of it is the session the caller captured.
     live: bool,
+    /// The caller's live check took its path at planning, a moved file's
+    /// included, for [`RewritePreview::project`] to make it live where none
+    /// of its items renamed.
+    had_live: bool,
     /// What planning holds of it to compare at its visit.
     identity: Identity,
 }
@@ -814,10 +821,17 @@ impl RewritePreview {
     /// not; one that is then not a note the graph indexes (`.md`, `.txt`) is
     /// left out. The answer is sorted by path, each path once: where two
     /// candidates come to one path the moved file of an item that renamed is
-    /// kept, else the first by path at planning. Each target takes its
-    /// candidate's identity, its pin included, and a candidate left out lets
-    /// its pin go; a record [`reopen_after_record`](Self::reopen_after_record)
-    /// did not reopen is unpinned. It reads and writes no file.
+    /// kept, else the first by path at planning. A target is live where the
+    /// caller's live check took its candidate at planning and none of the
+    /// candidate's items renamed, a moved file of items that did not rename
+    /// among them: the move removed no session at its path, and its visit
+    /// compares the session the caller captured, so a pin or a record
+    /// planning took of it is let go. A moved file of an item that renamed
+    /// is never live, since the move removed the session at its old path.
+    /// Any other target takes its candidate's identity, its pin included,
+    /// and a candidate left out lets its pin go; a record
+    /// [`reopen_after_record`](Self::reopen_after_record) did not reopen is
+    /// unpinned. It reads and writes no file.
     pub fn project(self, renamed: &[&RenamePlan]) -> Vec<RewriteTarget> {
         let (item_renamed, moves) = renamed_moves(&self.items, renamed);
         let mut targets: Vec<(bool, RewriteTarget)> = Vec::new();
@@ -830,14 +844,21 @@ impl RewritePreview {
             if !fs_ops::is_indexable_text(&path) {
                 continue;
             }
+            // Live where the check took it and none of its items renamed: a
+            // moved file of an item that did not rename kept its session,
+            // which its visit compares.
+            let live = !moved_here && candidate.had_live;
             let identity = match candidate.identity {
+                // A live target holds no pin: a pin or a record planning took
+                // of a moved file is let go with the candidate.
+                _ if live => Identity::Live,
                 Identity::Recorded(_) => Identity::Unpinned,
                 identity => identity,
             };
             let target = RewriteTarget {
                 path,
                 planned_at: candidate.now,
-                live: candidate.live,
+                live,
                 identity,
             };
             targets.push((moved_here, target));
@@ -965,10 +986,12 @@ impl Drop for RenameReservation {
 /// its path held open, whose node [`pin_node`](Self::pin_node) answers), or
 /// neither, which holds nothing to compare with: no regular file at its
 /// path at planning, no pin within the allowance, a look that failed, a
-/// record the reopen refused, or a pin let go. A moved file's pin is the
-/// file planning judged at its old path, which keeps its node across the
-/// rename, or on the Windows folder path the handle
-/// [`RewritePreview::reopen_after_record`] opened. The pin's handle stays
+/// record the reopen refused, or a pin let go. A moved file whose item
+/// renamed is never live, and its pin is the file planning judged at its
+/// old path, which keeps its node across the rename, or on the Windows
+/// folder path the handle [`RewritePreview::reopen_after_record`] opened;
+/// one whose items did not rename is live where the caller's live check
+/// took it, since its session stayed at its path. The pin's handle stays
 /// open until [`let_go_pin`](Self::let_go_pin) or the target's drop.
 #[derive(Debug)]
 pub struct RewriteTarget {
@@ -992,8 +1015,8 @@ impl RewriteTarget {
         &self.planned_at
     }
 
-    /// Whether the caller's live check took it at planning; a file the move
-    /// moves never is.
+    /// Whether the caller's live check took it at planning; a file the
+    /// move's recorded renames moved never is.
     pub fn is_live(&self) -> bool {
         self.live
     }
@@ -5464,9 +5487,12 @@ impl Workspace {
     ///   at planning; one whose path at planning and planned path (its path
     ///   at planning through every plan's pairs) are both not a note the
     ///   graph indexes (`.md`, `.txt`) is left out;
-    /// - a candidate is live where it is no moved file and `live` answers
-    ///   true for its path at planning; a moved file never is, since the move
-    ///   removes the session at its old path;
+    /// - `live` is asked of each candidate's path at planning, a moved file's
+    ///   included, and a candidate is live where it is no moved file and
+    ///   `live` answers true; a moved file is not, since an item that renames
+    ///   removes the session at its old path, and is pinned as below, its
+    ///   answer kept for [`RewritePreview::project`], which makes it live
+    ///   where none of its items renamed;
     /// - once the graph snapshot has ended, so no handle is open inside its
     ///   read transaction, each candidate's identity is taken, in the order
     ///   of the planned paths (ties by path at planning): a live candidate
@@ -5502,8 +5528,8 @@ impl Workspace {
     /// forget of its source leaves a former occupant's row at its
     /// destination, so what the graph holds at a destination or at an old
     /// name of it proves nothing. `live` is the caller's, since this crate
-    /// sees no sessions. A moved file, never live, is pinned while the
-    /// allowance lasts and keeps its pin across its rename, so its visit
+    /// sees no sessions. A moved file, not live at planning, is pinned while
+    /// the allowance lasts and keeps its pin across its rename, so its visit
     /// compares the file planning saw at its old path, whatever another
     /// writer puts at its new one; on the Windows folder path the reopen
     /// after the renames compares it with its record instead. It changes
@@ -5605,7 +5631,13 @@ impl Workspace {
             if !fs_ops::is_indexable_text(&now) && !fs_ops::is_indexable_text(&planned_path) {
                 continue;
             }
-            candidate.live = candidate.moved.is_empty() && live(&now);
+            // A moved file is asked too, its answer kept for the projection:
+            // where none of its items renames, the file and its session stay
+            // at `now`. It is not live here, so it is pinned within the
+            // allowance, since an item that renames removes the session at
+            // its old path.
+            candidate.had_live = live(&now);
+            candidate.live = candidate.moved.is_empty() && candidate.had_live;
             candidate.now = now;
             ordered.push((planned_path, candidate));
         }
@@ -16938,6 +16970,124 @@ mod tests {
                 ("n.md".to_string(), true, None),
                 ("u/t.md".to_string(), false, Some(moved)),
             ]
+        );
+    }
+
+    /// A moved file whose item did not rename is live where `live` took it
+    /// at planning, its pin let go, since the move left its session where
+    /// it was; a moved file whose item renamed never is. Over `t.md` and its
+    /// backlink `n.md`, both planned into `u`, with `live` taking `n.md`
+    /// alone: (a) with only `t.md` renamed, `n.md` is listed live at its old
+    /// path with no pin, and while the targets live only `u/t.md`'s pin
+    /// does; (b) with both renamed, `u/n.md` is not live and keeps its pin;
+    /// (c) as (a) with an allowance of none, `n.md` is still live and
+    /// `u/t.md` unpinned; (d) as (a) with `n.md` holding no link and not
+    /// indexed, `n.md`, neither a backlink nor a destination, is not listed.
+    #[test]
+    fn a_moved_note_whose_item_did_not_rename_is_live_where_planning_took_it() {
+        type Rows = Vec<(String, bool, Option<crate::FileNode>)>;
+
+        /// A fresh workspace holding the folder `u`, `t.md`, and `n.md` of
+        /// the bytes `n`, planted before the index where `indexed` and after
+        /// it otherwise, with `t.md` and `n.md` each planned into `u`.
+        fn planted(n: &[u8], indexed: bool) -> (TempDir, TempDir, Arc<Workspace>, [RenamePlan; 2]) {
+            let (cfg, root, workspace) = fixture();
+            plant(root.path(), &["u"], &[("t.md", b"# T\n")]);
+            if indexed {
+                plant(root.path(), &[], &[("n.md", n)]);
+                workspace.reindex(None).unwrap();
+            } else {
+                workspace.reindex(None).unwrap();
+                plant(root.path(), &[], &[("n.md", n)]);
+            }
+            let plans = [("t.md", "u/t.md"), ("n.md", "u/n.md")].map(|(from, to)| {
+                workspace
+                    .plan_rename(from, to, None, &never_cancelled)
+                    .unwrap()
+            });
+            (cfg, root, workspace, plans)
+        }
+
+        /// `rows` owned, to compare with [`identity_rows`].
+        fn owned(rows: &[(&str, bool, Option<crate::FileNode>)]) -> Rows {
+            rows.iter()
+                .map(|(path, live, node)| (path.to_string(), *live, *node))
+                .collect()
+        }
+
+        let taken = |path: &str| path == "n.md";
+        let node = |workspace: &Workspace, path: &str| workspace.judge_file(path).unwrap().node();
+
+        // (a) Only `t.md` renamed; the pins are counted while the targets
+        // live, then the targets are dropped.
+        let (_cfg, _root, workspace, plans) = planted(b"see [t](t.md)\n", true);
+        let t_a = node(&workspace, "t.md");
+        let preview = workspace
+            .preview_rewrite(&plans, &taken, &never_cancelled)
+            .unwrap();
+        assert!(workspace.rename_planned(&plans[0]).unwrap());
+        drop(workspace.record_renames(&[&plans[0]]));
+        let targets = preview.project(&[&plans[0]]);
+        let refused: (Rows, usize) = (
+            identity_rows(&targets),
+            rewrite_pin_hooks::live_pins(&workspace),
+        );
+        drop(targets);
+
+        // (b) Both renamed.
+        let (_cfg, _root, workspace, plans) = planted(b"see [t](t.md)\n", true);
+        let (t_b, n_b) = (node(&workspace, "t.md"), node(&workspace, "n.md"));
+        let preview = workspace
+            .preview_rewrite(&plans, &taken, &never_cancelled)
+            .unwrap();
+        for plan in &plans {
+            assert!(workspace.rename_planned(plan).unwrap());
+        }
+        drop(workspace.record_renames(&[&plans[0], &plans[1]]));
+        let targets = preview.project(&[&plans[0], &plans[1]]);
+        let renamed: (Rows, usize) = (
+            identity_rows(&targets),
+            rewrite_pin_hooks::live_pins(&workspace),
+        );
+        drop(targets);
+
+        // (c) As (a), with an allowance of none over the preview.
+        let (_cfg, _root, workspace, plans) = planted(b"see [t](t.md)\n", true);
+        let budget = rewrite_pin_hooks::budget(&workspace, 0);
+        let preview = workspace
+            .preview_rewrite(&plans, &taken, &never_cancelled)
+            .unwrap();
+        drop(budget);
+        assert!(workspace.rename_planned(&plans[0]).unwrap());
+        drop(workspace.record_renames(&[&plans[0]]));
+        let unbudgeted: Rows = identity_rows(&preview.project(&[&plans[0]]));
+
+        // (d) As (a), with `n.md` holding no link and not indexed.
+        let (_cfg, _root, workspace, plans) = planted(b"n\n", false);
+        let t_d = node(&workspace, "t.md");
+        let preview = workspace
+            .preview_rewrite(&plans, &taken, &never_cancelled)
+            .unwrap();
+        assert!(workspace.rename_planned(&plans[0]).unwrap());
+        drop(workspace.record_renames(&[&plans[0]]));
+        let unlinked: Rows = identity_rows(&preview.project(&[&plans[0]]));
+
+        assert_eq!(
+            (refused, renamed, unbudgeted, unlinked),
+            (
+                (
+                    owned(&[("n.md", true, None), ("u/t.md", false, Some(t_a))]),
+                    1
+                ),
+                (
+                    owned(&[("u/n.md", false, Some(n_b)), ("u/t.md", false, Some(t_b))]),
+                    2
+                ),
+                owned(&[("n.md", true, None), ("u/t.md", false, None)]),
+                owned(&[("u/t.md", false, Some(t_d))]),
+            ),
+            "(a) only t.md renamed, as (rows, live pins), (b) both renamed, as (rows, live \
+             pins), (c) as (a) with no allowance, (d) as (a) with n.md not a backlink"
         );
     }
 
