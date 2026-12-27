@@ -9944,8 +9944,9 @@ function liveSessionHoldsClassicWrite(t: FileTab): boolean {
 /// (`LiveSessionKind.bufferEnded`).
 function noteBufferEnded(tabId: string): void {
   for (const hook of bufferEndedHooks) hook(tabId);
-  // A board's refused attach was of the buffer that ended: its check keeps no holder past it.
+  // A board's refused attach was of the buffer that ended: its check keeps no holder past it, and the count of the sessions that took the board goes with the checks it is compared against.
   boardFileChecks.delete(tabId);
+  boardTakes.delete(tabId);
   // The write a session took unflushed was of that buffer too, and its line goes with it.
   unflushedWriteLines.delete(tabId);
 }
@@ -13763,6 +13764,7 @@ export function forgetFileChecksForTests(): void {
   removalsHeard.clear();
   pathHeldChecks.clear();
   boardFileChecks.clear();
+  boardTakes.clear();
 }
 
 /// The watcher's word that the file of the tab of `tabId` at `path` was removed, heard afresh. A pump or a live session that holds the tab speaks for its path, and the word passes to it (`wordPassesToLiveWriter`), with the tab's check of that path under way, as a check asked again passes it (`askMissingFileCheckAgain`). A word of a path the tab has left names nothing of the tab's checks, and begins none. Otherwise the word begins the tab's latest check (`beginFileCheck`), of the tab as it stands now, and every step of that check carries it unchanged: the wait before it reads (`armMissingFileCheck`), its read or reload (`resolveMissingFileCheck`), and each wait to ask again (`askMissingFileCheckAgain`). It takes over from a check of the tab that waits to ask again: that wait ends, so a failed read of the new check waits the first wait.
@@ -14211,24 +14213,32 @@ export function isAtOrUnder(path: string, root: string): boolean {
 /// the entry's release asks about a tab it left at the path
 /// (`ownMoveDefers`). Any other refusal, one that names no holder included,
 /// is checked at once, a move out or not, and its check's answer is judged
-/// by the same holder (`boardFileChecks`).
+/// by the same holder and by the sessions that took the tab's board since
+/// (`boardFileChecks`).
 export function checkFileAfterRefusedAttach(tabId: string, path: string, holder?: BoardHolder): void {
   if (heldByOwnMoveWith(tabId, holder) && ownMoveDefers(tabId, path)) return;
   const before = fileCheckGenerations.get(tabId);
   checkFileIsThere(tabId, path);
   const generation = fileCheckGenerations.get(tabId);
-  if (generation !== undefined && generation !== before) boardFileChecks.set(tabId, { generation, holder });
+  if (generation !== undefined && generation !== before) boardFileChecks.set(tabId, { generation, holder, takes: boardTakes.get(tabId) ?? 0 });
 }
 
-/// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation and the holder the refusal named. Only the tab's check of that generation is a board's. The entry goes as any check of the tab ends (`fileCheckAnswered`), as a later one begins (`nextFileCheckGeneration`) and as the tab's buffer ends (`noteBufferEnded`), so no holder is kept past the check that named it.
-const boardFileChecks = new Map<string, { generation: number; holder: BoardHolder | undefined }>();
+/// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation, the holder the refusal named, and the count of sessions that had taken the tab's board as it began (`boardTakes`). Only the tab's check of that generation is a board's. The entry goes as any check of the tab ends (`fileCheckAnswered`), as a later one begins (`nextFileCheckGeneration`) and as the tab's buffer ends (`noteBufferEnded`), so no holder is kept past the check that named it.
+const boardFileChecks = new Map<string, { generation: number; holder: BoardHolder | undefined; takes: number }>();
 
-/// Whether `check`, begun by a board's refused attach that named a holder (`boardFileChecks`), no longer speaks for the board: another live session holds it now, as after a switch to Source and back on the same life, and that session answers for its file itself, a refusal of its own beginning a check of its own. A board left with no session holding it, as one released to Source, still has its check's word.
+/// How many live sessions have taken each tab's board, by tab id (`noteBoardTaken`). It only grows while the tab's buffer lasts and goes as that buffer ends (`noteBufferEnded`), with the board checks it is compared against: a session that took the board after a check began is told apart from none, whether or not it still holds the board.
+const boardTakes = new Map<string, number>();
+
+/// A live session took the board of tab `tabId`: a new session the drawing's kind made and registered for it, not one taken back within its release linger.
+export function noteBoardTaken(tabId: string): void {
+  boardTakes.set(tabId, (boardTakes.get(tabId) ?? 0) + 1);
+}
+
+/// Whether `check`, begun by a board's refused attach that named a holder (`boardFileChecks`), no longer speaks for the board: another session took the board since, as after a switch to Source and back on the same life, and that session answers for its file itself, a refusal of its own beginning a check of its own. That holds once the session left again too, as on a second switch to Source: what it heard of the file is newer than the check. A board no session took since, as one released to Source, still has its check's word.
 function boardCheckSuperseded(check: FileCheck): boolean {
   const board = boardFileChecks.get(check.tabId);
   if (board === undefined || board.generation !== check.generation || board.holder === undefined) return false;
-  const session = boardHandleOf(check.tabId)?.session ?? null;
-  return session !== null && session !== board.holder.session;
+  return (boardTakes.get(check.tabId) ?? 0) !== board.takes;
 }
 
 /// Whether a read `check` sent that found no file says the tab's file is gone. A board's refused attach's check (`boardFileChecks`) leaves its 404 to the tab's entry in a move this page asked for only while that entry still holds the board as the refusal's holder did (`heldByOwnMoveWith`), whose release asks again, and otherwise says the file is gone, a move out or not. Any other check is judged by its path (`noFileReadSaysGone`).
@@ -14327,7 +14337,7 @@ function askFileRoute(check: FileCheck): void {
     fileCheckAnswered(check.tabId);
     return;
   }
-  // A board's refused attach whose board another live session holds now asks nothing more: that session answers for the file.
+  // A board's refused attach whose board another session took since asks nothing more: that session answers for the file.
   if (boardCheckSuperseded(check)) {
     fileCheckAnswered(check.tabId);
     return;
@@ -14350,7 +14360,7 @@ function askFileRoute(check: FileCheck): void {
 function answerFileCheck(check: FileCheck, loads: number | undefined, read: "there" | "gone" | "unsaid"): void {
   // A check answered or taken over since owns nothing of the tab's: what its read heard may be older than what ended it.
   if (!ownsFileCheck(check)) return;
-  // A board's refused attach whose board another live session holds now has no word left, whatever its read heard: that session answers for the file.
+  // A board's refused attach whose board another session took since has no word left, whatever its read heard: that session answers for the file.
   if (boardCheckSuperseded(check)) {
     fileCheckAnswered(check.tabId);
     return;

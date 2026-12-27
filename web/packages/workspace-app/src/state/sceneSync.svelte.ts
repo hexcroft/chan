@@ -55,6 +55,7 @@ import {
   allPaneTabs,
   clearUnresolvedLiveSave,
   layout,
+  noteBoardTaken,
   noteSavedStat,
   registerLiveSessionKind,
   renamesFollowed,
@@ -4323,6 +4324,8 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
   const session = new SceneSession(tab);
   registry.set(tab.id, session);
   registryRevision = ++registryMoves;
+  // A check a refused attach of an earlier session began speaks no more for the board: this session answers for the file.
+  noteBoardTaken(tab.id);
   return session;
 }
 

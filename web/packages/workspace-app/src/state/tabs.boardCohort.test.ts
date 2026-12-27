@@ -656,6 +656,32 @@ describe("a board's refused attach checked across a switch to Source and back on
 
     expect({ reads: parked.length, missing: missing(tab.id), content: readTab(tab.id)?.content }).toEqual({ reads: 1, missing: true, content: text });
   });
+
+  test.each([
+    ["its read of the old path still out as the board takes a new session that leaves for Source again, then the old read answers 404: the tab is not missing its file, holds no text left unchecked, and nothing more is read", "gone"],
+    ["its read of the old path still out as the board takes a new session that leaves for Source again, then the old read fails with no 404: nothing is asked again, and the tab is not missing its file and holds no text left unchecked", "failed"],
+    ["its read failing with no 404, its wait to ask again armed as the board takes a new session that leaves for Source again: past that wait nothing is read, and the tab is not missing its file and holds no text left unchecked", "armed"],
+    ["its read of the old path still out as the board takes a new session that still holds it, then the old read answers 404: the tab is not missing its file, and nothing more is read (control)", "held"],
+    ["its read of the old path still out as the board leaves for Source with no session taking it, then the read answers 404: the tab is missing its file, and nothing more is read (control)", "only"],
+  ] as const)("%s", async (_case, how) => {
+    const parked = parkReads();
+    const tab = installBoard();
+    refusedAttach(tab);
+    await settle();
+    expect(parked.map((r) => r.path), "fixture: the refusal's read is out").toEqual([A]);
+    if (how === "armed") {
+      parked[0]!.answer("failed");
+      await settle();
+    }
+    if (how !== "only") backAndAdmitted(tab);
+    if (how !== "held") toSource(tab);
+    if (how !== "armed") parked[0]!.answer(how === "failed" ? "failed" : "gone");
+    await settle();
+    vi.advanceTimersByTime(FIRST_RETRY_MS * 4);
+    await settle();
+
+    expect({ reads: parked.length, ...checkOf(tab.id) }).toEqual({ reads: 1, missing: how === "only", unchecked: false });
+  });
 });
 
 describe("a board in Source whose record follows a move while this page's move is out", () => {
