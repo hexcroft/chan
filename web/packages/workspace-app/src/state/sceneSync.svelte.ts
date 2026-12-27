@@ -510,6 +510,11 @@ type BoardRecord = {
   /// The record's own socket that carries the follow on while no session of
   /// the life is live (`followOnRecord`), null with none.
   own: RecordFollow | null;
+  /// The first session the life took under a load of its tab: that load's
+  /// counter (`tabLoadOf`) and the session, null before the life took any.
+  /// A session taken later under the same load, as after a switch to Source
+  /// and back, is not the one that load led to (`moveHandle`).
+  loadSession: { readonly loads: number | undefined; readonly session: SceneSession } | null;
   /// The record's follow proved the file gone from the path the tab is at
   /// (`RecordFollow.absent`), null otherwise: the tab is missing it, and
   /// every automatic write of the tab's text is held, since it would put the
@@ -721,7 +726,7 @@ function boardRecordOf(tab: FileTab): BoardRecord {
     record = {
       tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, unboundClaims: null, claimRev: 0,
       claimRevs: { appState: new Map(), elements: new Map(), files: new Map() },
-      client: null, admitted: false, legacy: false, stopped: false, follow: null, own: null, absent: null,
+      client: null, admitted: false, legacy: false, stopped: false, follow: null, own: null, loadSession: null, absent: null,
     };
     boardRecords.set(tab.tabLifetimeId, record);
   }
@@ -1259,6 +1264,8 @@ export class SceneSession {
     this.path = tab.path;
     this.boundTab = tab;
     this.record = boardRecordOf(tab);
+    const loads = tabLoadOf(tab.id);
+    if (this.record.loadSession === null || this.record.loadSession.loads !== loads) this.record.loadSession = { loads, session: this };
     this.appStateClaim = this.record.appStateClaim;
     this.record.appStateClaim = null;
     this.unboundClaims = this.record.unboundClaims;
@@ -2458,13 +2465,15 @@ export class SceneSession {
   /// more, and the tab is then missing its file with its scene; one a failed
   /// rename left as it was answers as before the move, and the board offers
   /// it the strokes it refused. A session that has stopped for good dials
-  /// nothing, and the files route is asked about its tab.
-  ownMoveEnded(): void {
-    if (!this.removedHeld) return;
+  /// nothing, and the files route is asked about its tab. True where the
+  /// session dialed.
+  ownMoveEnded(): boolean {
+    if (!this.removedHeld) return false;
     this.removedHeld = false;
-    if (this.closedByUs || this.retryStopped) return;
+    if (this.closedByUs || this.retryStopped) return false;
     if (this.status === "attached") this.setStatus("reconnecting");
     this.dial();
+    return true;
   }
 
   private send(frame: unknown): string | undefined {
@@ -3849,10 +3858,14 @@ class RecordFollow {
     }
   }
 
-  /// The board as the record holds it: no session, the life's client id
-  /// (`heldByOwnMoveWith`).
+  /// The board as the record holds it: the session still registered for
+  /// the tab, one that stopped retrying and handed the follow here, or none,
+  /// and the life's client id (`heldByOwnMoveWith`). A move's entry that
+  /// captured that session holds what the record hears for it, as it holds
+  /// what the session heard; one that captured another session holds none of
+  /// it.
   private holder(): BoardHolder {
-    return { session: null, client: this.record.client };
+    return { session: registry.get(this.record.tabId) ?? null, client: this.record.client };
   }
 
   /// Whether a word that the file went from the old path is held for a move
@@ -4252,13 +4265,17 @@ registerLiveSessionKind({
     }
   },
   // The board of a tab's life, as a move of the page's captures it: the
-  // session registered for the tab, or none, the record's id, and whether the
-  // life opts in. A tab whose life has no record holds no board.
+  // session registered for the tab, or none, the record's id, whether the
+  // life opts in, and whether the handle is the one the tab's current load
+  // led to (the first session the life took under it, or none before it
+  // took one). A tab whose life has no record holds no board.
   moveHandle(tabId: string): BoardMoveHandle | null {
     const tab = liveFileTabById(tabId);
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
     if (record === undefined) return null;
-    return { session: registry.get(tabId) ?? null, client: record.client, opted: record.client !== null && !record.legacy };
+    const session = registry.get(tabId) ?? null;
+    const first = record.loadSession !== null && record.loadSession.loads === tabLoadOf(tabId) ? record.loadSession.session : null;
+    return { session, client: record.client, opted: record.client !== null && !record.legacy, ofLoad: session === first };
   },
   boardStopped(tabId: string, lifetime: string) {
     const record = boardRecords.get(lifetime);
@@ -4270,38 +4287,41 @@ registerLiveSessionKind({
   // the life's follows, else on the record's own socket, which a release's
   // wait for a push's answer lets go of first, so one socket carries the id.
   // A follow already running keeps its phase, and a stopped life, a legacy
-  // one or another id starts nothing.
+  // one or another id starts nothing. True where the lookup runs.
   moveHinted(tabId: string, handle: BoardMoveHandle, evidence: MoveEvidence) {
     const tab = liveFileTabById(tabId);
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
-    if (tab === null || record === undefined || record.stopped || record.legacy || record.client === null || record.client !== handle.client) return;
+    if (tab === null || record === undefined || record.stopped || record.legacy || record.client === null || record.client !== handle.client) return false;
     const session = registry.get(tabId);
     if (session !== undefined && session === handle.session && session.carriesFollowOf(record)) {
       session.followOwnMove(evidence);
-      return;
+      return true;
     }
-    if (session !== undefined && session !== handle.session) return;
+    if (session !== undefined && session !== handle.session) return false;
     if (record.follow !== null) {
       if (evidence === "provisional" && record.follow.evidence === "none") record.follow.evidence = evidence;
-      return;
+      return true;
     }
     record.follow = { from: tab.path, renames: renamesFollowed(tabId), phase: "old-path", target: tab.path, hops: [], evidence };
     releasedAwaitingAnswer.get(tabId)?.endAnswerWait();
     followOnRecord(record);
+    return true;
   },
   // A move's entry that captured a board as `handle` was released with the
   // tab where it was: a word that the file went, held for that move by the
-  // session the handle names, or by the record where it names none, is asked
-  // again.
+  // session the handle names, or by the record for that session or for none
+  // (a session that stopped retrying hands its follow to the record), is
+  // asked again. True where the board goes on asking about its file: the
+  // session dialed again, or the life's follow still runs.
   entryReleased(tabId: string, handle: BoardMoveHandle) {
-    const session = registry.get(tabId);
-    if (handle.session !== null) {
-      if (session === handle.session) session.ownMoveEnded();
-      return;
-    }
+    const session = registry.get(tabId) ?? null;
+    if (session !== handle.session) return false;
+    const dialed = session?.ownMoveEnded() === true;
     const tab = liveFileTabById(tabId);
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
-    if (record !== undefined && record.client === handle.client) record.own?.askAgain();
+    if (record === undefined || record.client !== handle.client) return dialed;
+    record.own?.askAgain();
+    return dialed || record.follow !== null;
   },
   // The file's text the person chose replaced the buffer the claims of that
   // very life were picked on, so none of them is offered again. A newer life

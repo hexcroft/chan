@@ -9846,16 +9846,16 @@ export type LiveSessionKind = {
   moveHandle?: (tabId: string) => BoardMoveHandle | null;
   /// Whether the board of tab `tabId`'s life `lifetime` stopped for that life: nothing proved where its file went, and no later answer of a move moves it (`stoppedUnverified`).
   boardStopped?: (tabId: string, lifetime: string) => boolean;
-  /// The answer of a move this page asked for that captured tab `tabId`'s opted-in board as `handle` may have moved its file, with `evidence` the answer's word of it: the board looks its file up at the path it is at, with its id, on the session `handle` names or, with none, on its life's own socket.
-  moveHinted?: (tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => void;
-  /// The entry of a move this page asked for that captured tab `tabId`'s board as `handle` is released with the tab where it was (`releaseEntries`): a word that the board's file went, held for that move by the session `handle` names or by the board's record (`heldByOwnMoveWith`), is asked again.
-  entryReleased?: (tabId: string, handle: BoardMoveHandle) => void;
+  /// The answer of a move this page asked for that captured tab `tabId`'s opted-in board as `handle` may have moved its file, with `evidence` the answer's word of it: the board looks its file up at the path it is at, with its id, on the session `handle` names or, with none, on its life's own socket. The kind answers true where the board's lookup runs from here, begun now or already under way, which then says whether the file is still there.
+  moveHinted?: (tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => boolean;
+  /// The entry of a move this page asked for that captured tab `tabId`'s board as `handle` is released with the tab where it was (`releaseEntries`): a word that the board's file went, held for that move by the session `handle` names or by the board's record (`heldByOwnMoveWith`), is asked again. The kind answers true where the board itself goes on asking about its file: its lookup still runs, or the session dialed again.
+  entryReleased?: (tabId: string, handle: BoardMoveHandle) => boolean;
 };
 
-/// What holds a drawing tab's board, as a move this page asked for captures it (`LiveSessionKind.moveHandle`): its live session, opaque here, or null with none; the client id the board dials with, null before its first dial; and whether the board's life opts in to move frames (an id minted, and the life no legacy board).
-export type BoardMoveHandle = { readonly session: object | null; readonly client: string | null; readonly opted: boolean };
+/// What holds a drawing tab's board, as a move this page asked for captures it (`LiveSessionKind.moveHandle`): its live session, opaque here, or null with none; the client id the board dials with, null before its first dial; and whether the board's life opts in to move frames (an id minted, and the life no legacy board). `ofLoad` says whether the handle is the one the tab's current load led to: its session the first the life took under that load, or no session where the life took none under it. A load reading at a move's send adopts only such a handle (`entryTab`).
+export type BoardMoveHandle = { readonly session: object | null; readonly client: string | null; readonly opted: boolean; readonly ofLoad?: boolean };
 
-/// A board as a word that its file went names it (`heldByOwnMoveWith`, `checkFileAfterRefusedAttach`): the session that heard it, or null for the board's record, and the board's client id.
+/// A board as a word that its file went names it (`heldByOwnMoveWith`, `checkFileAfterRefusedAttach`): the session that heard it, or, for the board's record, the session still registered for the tab or null with none; and the board's client id.
 export type BoardHolder = Pick<BoardMoveHandle, "session" | "client">;
 
 /// How a fenced classic write was taken (`LiveSessionKind.sourceWriteTaken`).
@@ -9881,8 +9881,8 @@ const classicWriteHolds: ((tabId: string, lifetime: string, saveHere: boolean) =
 const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; taken: (token: unknown, outcome: SourceWriteOutcome) => void }[] = [];
 const moveHandleQueries: ((tabId: string) => BoardMoveHandle | null)[] = [];
 const boardStopQueries: ((tabId: string, lifetime: string) => boolean)[] = [];
-const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => void)[] = [];
-const entryReleasedHooks: ((tabId: string, handle: BoardMoveHandle) => void)[] = [];
+const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none") => boolean)[] = [];
+const entryReleasedHooks: ((tabId: string, handle: BoardMoveHandle) => boolean)[] = [];
 
 /// What holds tab `tabId`'s board now (`LiveSessionKind.moveHandle`), null for a tab no kind keeps a board for.
 function boardHandleOf(tabId: string): BoardMoveHandle | null {
@@ -13835,6 +13835,8 @@ interface OwnMoveEntry {
   hub: Mirror | undefined;
   /// What held a drawing's board (`LiveSessionKind.moveHandle`): its session or none, and its client id; null for any other tab.
   board: BoardMoveHandle | null;
+  /// The answer had the drawing's board look its file up (`hintBoardEntry`): that lookup, not the files route, says at the release whether the file is gone.
+  lookedUp?: boolean;
   /// The request has ended without mapping the tab.
   ended: boolean;
   /// The answer leaves the tab's file where the tab is: nothing moved for the tab's source (a no-op, a skip, or a refusal before any rename), or the tab's pump has already followed the move the answer names and stands where that follow proved the document (`ReplicaPump.followed`). Its release asks nothing of the tab's file but what was put off while the move was out.
@@ -13923,9 +13925,9 @@ function answerBoardEntry(move: OwnMove, e: OwnMoveEntry, from: string, evidence
   }
 }
 
-/// The board `e` captured looks its file up at the path it is at, with `evidence` the answer's word of the move (`LiveSessionKind.moveHinted`).
+/// The board `e` captured looks its file up at the path it is at, with `evidence` the answer's word of the move (`LiveSessionKind.moveHinted`). Where that lookup runs, the entry is marked: its release leaves the file's absence to the lookup (`releaseEntries`).
 function hintBoardEntry(e: OwnMoveEntry, evidence: "provisional" | "none"): void {
-  for (const hinted of moveHintHooks) hinted(e.tabId, e.board!, evidence);
+  for (const hinted of moveHintHooks) if (hinted(e.tabId, e.board!, evidence)) e.lookedUp = true;
 }
 
 /// The tab `e` captured moves where the answer of `move` took its item, and a word that its file went, heard from the path it left while the move was out, ends in that turn (`clearMovedTabMissing`).
@@ -14005,7 +14007,7 @@ function mappedPath(path: string, from: string, to: string): string {
   return path === from ? to : `${to}${path.slice(from.length)}`;
 }
 
-/// The tab `e` captured, where it still stands as captured: the tab of that id and life, at the same path with the same renames followed, under the same load, held by the same pump and hub or by none, and a drawing's board by the same session or none, with the same client id (`sameBoard`). The load that was reading at the send may have bound a pump and hub since (its binding's version is its counter), installed classic text, or led its board to take a session: what it left is the tab as captured from then on, and a board adopts only the first session its install leads to. Any other change (a load begun since, a replacement under the same id, a rename followed, another pump, a board that took a session after the send or left the one it had) leaves null, and the move does nothing for that tab.
+/// The tab `e` captured, where it still stands as captured: the tab of that id and life, at the same path with the same renames followed, under the same load, held by the same pump and hub or by none, and a drawing's board by the same session or none, with the same client id (`sameBoard`). The load that was reading at the send may have bound a pump and hub since (its binding's version is its counter), installed classic text, or led its board to take a session: what it left is the tab as captured from then on, and a board adopts only the first session the life took under that load (`BoardMoveHandle.ofLoad`). Any other change (a load begun since, a replacement under the same id, a rename followed, another pump, a board that took a session after the send or left the one it had, a session taken after the load's own, as after a switch to Source and back) leaves null, and the move does nothing for that tab.
 function entryTab(e: OwnMoveEntry): FileTab | null {
   const t = liveFileTabById(e.tabId);
   if (t === null || t.tabLifetimeId !== e.lifetime || t.path !== e.path || renamesFollowed(t.id) !== e.renames ||
@@ -14019,20 +14021,22 @@ function entryTab(e: OwnMoveEntry): FileTab | null {
   }
   if (!e.reading || (binding !== null && binding.version !== e.loads)) return null;
   if (!sameBoard(board, e.board) && e.board?.session != null) return null;
+  if (!sameBoard(board, e.board) && board?.ofLoad === false) return null;
   e.binding = binding;
   e.hub = hub;
   e.board = board;
   return t;
 }
 
-/// Releases each entry whose move has ended without mapping its tab, once no move this page asked for takes its path away (`leavesByOwnMove`), whether or not that move captured the tab: one sent before the tab opened takes the file away all the same. A tab that still stands as captured (`entryTab`) takes up what it put off while the path was leaving, once. A load the move cut short, on a tab that still holds no buffer of its own, is read again at the path the tab names, as a first open reads it: a file put back there is installed, and one not there reads as missing. The check of the file the other tabs take would find a file there and read nothing, leaving an empty editor. A tab that holds a buffer keeps it and has its file asked about: a pump checks its own, and a tab with no live session is asked about at the files route (`checkFileIsThere`), since a move with no answer may have taken its file. Where the answer said nothing moved for the tab, its file is where it was, and only a word put off while the move was out is asked again: a cut load, a check a word started (`ownMoveDefers`), or a pump's check waiting for the move's end.
+/// Releases each entry whose move has ended without mapping its tab, once no move this page asked for takes its path away (`leavesByOwnMove`), whether or not that move captured the tab: one sent before the tab opened takes the file away all the same. A tab that still stands as captured (`entryTab`) takes up what it put off while the path was leaving, once. A load the move cut short, on a tab that still holds no buffer of its own, is read again at the path the tab names, as a first open reads it: a file put back there is installed, and one not there reads as missing. The check of the file the other tabs take would find a file there and read nothing, leaving an empty editor. A tab that holds a buffer keeps it and has its file asked about: a pump checks its own, and a tab with no live session is asked about at the files route (`checkFileIsThere`), since a move with no answer may have taken its file. A drawing whose board the answer had look its file up (`hintBoardEntry`) leaves that to the board while the board still asks (`LiveSessionKind.entryReleased`): its lookup speaks for the file, and a read now would ask a second time and mark the tab missing under it. One whose lookup ended with nothing left to ask again, as a session stopped for good after a word it held, is asked about at the files route. Where the answer said nothing moved for the tab, its file is where it was, and only a word put off while the move was out is asked again: a cut load, a check a word started (`ownMoveDefers`), or a pump's check waiting for the move's end.
 function releaseEntries(): void {
   for (const e of [...heldEntries]) {
     if (!e.ended || leavesByOwnMove(e.path)) continue;
     heldEntries.delete(e);
     const t = entryTab(e);
     if (t === null) continue;
-    if (e.board !== null) for (const released of entryReleasedHooks) released(t.id, e.board);
+    let boardAsks = false;
+    if (e.board !== null) for (const released of entryReleasedHooks) if (released(t.id, e.board)) boardAsks = true;
     const cut = takeCut(e);
     const putOff = takePutOff(e) || (pumpedLoad(t) && untrack(() => replicaReadingOf(t))?.checking === true);
     if (cut && !holdsOwnBuffer(t)) {
@@ -14041,7 +14045,7 @@ function releaseEntries(): void {
       void loadTabContent(t.id, t.path);
     } else if (e.unmoved && !cut && !putOff) continue;
     else if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
-    else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
+    else if (!isDocAttached(t) && !(e.lookedUp === true && boardAsks)) checkFileIsThere(t.id, t.path);
   }
 }
 
@@ -14112,13 +14116,13 @@ export function heldByOwnMove(tabId: string): boolean {
   return false;
 }
 
-/// Whether a move this page asked for that captured the tab of `tabId` still holds it as captured (`heldByOwnMove`), with its board held by `holder`: the same session object, or, for the board's record (a holder with no session), no session and the same client id. A word that the board's file went, heard through that holder while the move takes the path away, is the move's own, and the entry's release asks again (`LiveSessionKind.entryReleased`). A board opened or reopened after the send, one whose session changed since, and a word that names no holder have no such entry: what is said of the path is said of them.
+/// Whether a move this page asked for that captured the tab of `tabId` still holds it as captured (`heldByOwnMove`), with its board held by `holder`: the same session object, or, for a holder with no session (the board's record with no session registered), no session and the same client id. Each entry is read as it stands now (`entryTab`) before it is compared, so a load that was reading at the send has adopted the session its install led the board to take. A word that the board's file went, heard through that holder while the move takes the path away, is the move's own, and the entry's release asks again (`LiveSessionKind.entryReleased`). A board opened or reopened after the send, one whose session changed since, and a word that names no holder have no such entry: what is said of the path is said of them.
 export function heldByOwnMoveWith(tabId: string, holder: BoardHolder | undefined): boolean {
   if (holder === undefined) return false;
   for (const e of heldEntries) {
-    if (e.tabId !== tabId || e.board === null) continue;
+    if (e.tabId !== tabId || entryTab(e) === null || e.board === null) continue;
     const held = holder.session !== null ? e.board.session === holder.session : e.board.session === null && e.board.client === holder.client;
-    if (held && entryTab(e) !== null) return true;
+    if (held) return true;
   }
   return false;
 }

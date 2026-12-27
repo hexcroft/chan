@@ -14,6 +14,7 @@ import {
   installSceneSockets,
   lastSceneSocket,
   removeSceneSockets,
+  SCENE_BUFFER,
   SCENE_PATH,
   sceneElement,
   sceneSnapshot,
@@ -45,6 +46,7 @@ import {
   forgetFileChecksForTests,
   holdsUncheckedFileText,
   layout,
+  openInPane,
   reloadTabFromDisk,
   renamesFollowed,
   saveTab,
@@ -426,6 +428,7 @@ describe("a board in Source whose move gets no answer", () => {
     typeInSource(tab);
     const move = await sendMove();
     await move.answer("lost");
+    expect({ reads: [...reads], missing: readTab(tab.id)?.fileMissing != null }, "the move's end reads nothing and leaves the tab's file to the record's lookup").toEqual({ reads: [], missing: false });
     const lookup = nextDial();
     expect(dialOf(lookup)).toEqual(followDial(A, client));
     lookup.open();
@@ -759,5 +762,263 @@ describe("a board whose push is refused as its file moves", () => {
 
     expect({ refused, dials: [dialOf(busy), dialOf(source)], pushedAgain })
       .toEqual({ refused: { closed: true, pending: ["stroke"] }, dials: [dial, dial], pushedAgain: true });
+  });
+});
+
+describe("a board with no live session whose move's answer has it look its file up", () => {
+  /// What the move's end left: the reads of a whole file the page asked for, and whether the tab is missing its file.
+  const atEnd = (tab: FileTab) => ({ reads: [...reads], missing: missing(tab.id) });
+
+  test("in Source, the move answered with a durable item: at the move's end nothing is read and the tab is not missing, and the record's lookup answered at Done, then the destination's snapshot, moves the tab there", async () => {
+    const tab = installBoard();
+    const { client } = liveBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("durable");
+    const end = atEnd(tab);
+    const lookup = nextDial();
+    lookup.open();
+    lookup.hello();
+    lookup.frame({ type: "moved", from: A, to: B, client, intent_id: intent(1), done: true });
+    const probe = nextDial();
+    probe.open();
+    probe.hello();
+    probe.frame(echoedSnapshot(probe, [sceneElement("there")]));
+    await settle();
+
+    expect({ end, dials: [dialOf(lookup), dialOf(probe)], ...placeOf(tab), reads, missing: missing(tab.id) }).toEqual({
+      end: { reads: [], missing: false },
+      dials: [followDial(A, client), followDial(B, client)],
+      path: B,
+      renames: 1,
+      reads: [],
+      missing: false,
+    });
+  });
+
+  test("in Source, the move answered by an older server with no items: at the move's end nothing is read and the tab is not missing, and the record's lookup finding the file at the old path leaves the tab there with nothing more dialed or read", async () => {
+    const tab = installBoard();
+    const { client } = liveBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("older");
+    const end = atEnd(tab);
+    const lookup = nextDial();
+    lookup.open();
+    lookup.hello();
+    lookup.frame(echoedSnapshot(lookup, [sceneElement("there")]));
+    await settle();
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+    await settle();
+
+    expect({ end, lookup: dialOf(lookup), ...placeOf(tab), reads, missing: missing(tab.id), dialed: sceneSockets.length - dials }).toEqual({
+      end: { reads: [], missing: false },
+      lookup: followDial(A, client),
+      path: A,
+      renames: 0,
+      reads: [],
+      missing: false,
+      dialed: 0,
+    });
+  });
+
+  test("in Source, the move's request failing on its way with the file gone: at the move's end nothing is read and the tab is not missing, and the record's lookup refused reads the old path itself, whose 404 leaves the tab missing its file", async () => {
+    gone.add(A);
+    const tab = installBoard();
+    const { client } = liveBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("lost");
+    const end = atEnd(tab);
+    const lookup = nextDial();
+    lookup.open();
+    lookup.hello();
+    await oldPathGone(lookup, "refused");
+    await settle();
+
+    expect({ end, lookup: dialOf(lookup), ...placeOf(tab), reads, missing: missing(tab.id) }).toEqual({
+      end: { reads: [], missing: false },
+      lookup: followDial(A, client),
+      path: A,
+      renames: 0,
+      reads: [A],
+      missing: true,
+    });
+  });
+
+  test("on its canvas with its session degraded, the move answered with a durable item: at the move's end nothing is read and the tab is not missing, and the session's lookup answered at Done, then the destination's snapshot, moves the tab there", async () => {
+    const tab = installBoard();
+    const { session, client } = liveBoard(tab);
+    session.degrade();
+    expect(readTab(tab.id)?.doc?.state, "fixture: the session is degraded").toBe("degraded");
+    const move = await sendMove();
+    await move.answer("durable");
+    const end = atEnd(tab);
+    const lookup = nextDial();
+    lookup.open();
+    lookup.hello();
+    lookup.frame({ type: "moved", from: A, to: B, client, intent_id: intent(1), done: true });
+    const probe = nextDial();
+    probe.open();
+    probe.hello();
+    probe.frame(echoedSnapshot(probe, [sceneElement("there")]));
+    await settle();
+
+    expect({ end, dials: [dialOf(lookup), dialOf(probe)], ...placeOf(tab), reads, missing: missing(tab.id) }).toEqual({
+      end: { reads: [], missing: false },
+      dials: [followDial(A, client), followDial(B, client)],
+      path: B,
+      renames: 1,
+      reads: [],
+      missing: false,
+    });
+  });
+});
+
+describe("a board first opened as this page's move is sent, its read still out", () => {
+  /// Opens a drawing at the old path in a new tab of the pane on its canvas, its read parked: the tab's id, and the read's answer with the file's text.
+  async function openReading(): Promise<{ id: string; install(): Promise<void> }> {
+    const parked: (() => void)[] = [];
+    vi.spyOn(api, "readStream").mockImplementation((path: string) => new Promise<FileResponse>((resolve) => {
+      parked.push(() => resolve({ path, content: SCENE_BUFFER, mtime: 1, mtime_ns: "1000000000", writable: true } as FileResponse));
+    }));
+    resetLayout([], { id: PANE });
+    void openInPane(PANE, A, { mode: "canvas" });
+    await settle();
+    const opened = (layout.nodes[PANE] as LeafNode).tabs.find((t) => t.kind === "file" && t.path === A);
+    expect(opened !== undefined && readTab(opened.id)?.loading, "fixture: the open is reading").toBe(true);
+    return {
+      id: opened!.id,
+      install: async () => {
+        parked[0]!();
+        await settle();
+        expect(readTab(opened!.id)?.loading, "fixture: the open installed").toBe(false);
+      },
+    };
+  }
+
+  test("its install takes the board live and the session hears that its file went while the move is out: the tab is not missing, and the move refused, its end asks again by one dial of the old path with the board's id and reads nothing", async () => {
+    const { id, install } = await openReading();
+    const move = await sendMove();
+    await install();
+    const { sock, client } = liveBoard(readTab(id)!);
+    sock.frame({ type: "removed" });
+    await settle();
+    const during = missing(id);
+    const dials = sceneSockets.length;
+    await move.answer("refused");
+
+    expect({ during, dialed: sceneSockets.slice(dials).map(dialOf), reads, missing: missing(id) })
+      .toEqual({ during: false, dialed: [followDial(A, client)], reads: [], missing: false });
+  });
+
+  test("its install takes the board live, the person leaves for Source and comes back, and the new session hears that its file went while the move is out: the tab is missing its file at once with its scene kept, and an answer that moved the item with no intent recorded leaves the tab where it is", async () => {
+    const { id, install } = await openReading();
+    const move = await sendMove();
+    await install();
+    liveBoard(readTab(id)!);
+    toSource(readTab(id)!);
+    const { sock } = backOnCanvas(readTab(id)!);
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
+    const text = readTab(id)?.content;
+    sock.frame({ type: "removed" });
+    await settle();
+    const during = { missing: missing(id), content: readTab(id)?.content };
+    await move.answer("null");
+
+    expect({ during, ...placeOf(readTab(id)!) }).toEqual({ during: { missing: true, content: text }, path: A, renames: 0 });
+  });
+});
+
+describe("a board whose session's lookup of a move on its way is refused while this page's move is out", () => {
+  /// The old path refuses the attach of the socket `sock`, and closes it.
+  const refuse = (sock: FakeSceneSocket) => {
+    sock.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    sock.closeFromServer(1008);
+  };
+
+  test("the session the move captured hears the move on its way and its lookup of the old path is refused: nothing is read and the tab is not missing while the move is out, and the move's end asks again by one lookup with the board's id, whose refusal then reads the old path and leaves the tab missing its file", async () => {
+    gone.add(A);
+    const tab = installBoard();
+    const { sock, client } = liveBoard(tab);
+    const move = await sendMove();
+    sock.frame({ type: "moved", from: A, to: B, client, intent_id: intent(1), done: false });
+    const lookup = nextDial();
+    expect(dialOf(lookup), "fixture: the session looks the old path up").toEqual(followDial(A, client));
+    lookup.open();
+    lookup.hello();
+    refuse(lookup);
+    await settle();
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+    await settle();
+    const during = { missing: missing(tab.id), reads: [...reads], dialed: sceneSockets.length - dials };
+    await move.answer("lost");
+    const again = lastSceneSocket();
+    const asked = { dialed: sceneSockets.length - dials, dial: dialOf(again), reads: [...reads] };
+    again.open();
+    again.hello();
+    refuse(again);
+    await settle();
+
+    expect({ during, asked, reads, missing: missing(tab.id) }).toEqual({
+      during: { missing: false, reads: [], dialed: 0 },
+      asked: { dialed: 1, dial: followDial(A, client), reads: [] },
+      reads: [A],
+      missing: true,
+    });
+  });
+
+  test("two moves of the file out at once, the first answered with a durable item while the second is out: the session's lookup hears that its file went and its next dial is refused, so the session dials no more, and once the second move is refused the old path is read, whose 404 leaves the tab missing its file (control)", async () => {
+    gone.add(A);
+    const tab = installBoard();
+    const { client } = liveBoard(tab);
+    const first = await sendMove();
+    const second = await sendMove();
+    await first.answer("durable");
+    const lookup = nextDial();
+    expect(dialOf(lookup), "fixture: the session looks the old path up").toEqual(followDial(A, client));
+    lookup.open();
+    lookup.hello();
+    lookup.frame({ type: "removed" });
+    lookup.closeFromServer(1006);
+    const redial = nextDial();
+    redial.open();
+    redial.hello();
+    refuse(redial);
+    await settle();
+    const during = { reads: [...reads], missing: missing(tab.id) };
+    const dials = sceneSockets.length;
+    await second.answer("refused");
+
+    expect({ during, dialed: sceneSockets.length - dials, reads, missing: missing(tab.id) })
+      .toEqual({ during: { reads: [], missing: false }, dialed: 0, reads: [A], missing: true });
+  });
+
+  test("a session taken after the send, back from Source, hears the move on its way and its lookup of the old path is refused: the old path is read at once, and the tab is missing its file with its text kept (control)", async () => {
+    gone.add(A);
+    const tab = installBoard();
+    liveBoard(tab);
+    toSource(tab);
+    const text = readTab(tab.id)?.content;
+    const move = await sendMove();
+    const { sock } = backOnCanvas(tab);
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
+    const client = dialOf(sock).client;
+    sock.frame({ type: "moved", from: A, to: B, client, intent_id: intent(1), done: false });
+    const lookup = nextDial();
+    lookup.open();
+    lookup.hello();
+    refuse(lookup);
+    await settle();
+    const during = { reads: [...reads], missing: missing(tab.id), content: readTab(tab.id)?.content };
+    await move.answer("lost");
+
+    expect(during).toEqual({ reads: [A], missing: true, content: text });
   });
 });
