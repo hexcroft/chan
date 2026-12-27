@@ -700,6 +700,32 @@ describe("a board's first snapshot with no file time held as the board leaves fo
 
     expect(shown()).toEqual(before);
   });
+
+  test("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, with a stroke's push acked as changing the scene and not yet written, so that the socket stays for the write as the board leaves; then a move on its way heard on that socket: the board's record looks the old path up with the same id and resume=1, and once that lookup finds the file there the text typed in Source is written there once", async () => {
+    const { puts } = filesRoute(WRITTEN);
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    sock.frame({ type: "push-ok", changed: true, version: 2 });
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [sceneElement("held")], { appState: WHITE, mtime_ns: null, version: 9 }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    toSource(tab);
+    expect(next.closedByClient, "fixture: the socket stays for the unwritten push").toBe(false);
+    next.frame(moved(A, B, client, intent(1), false));
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    typeBlue(tab);
+    await cmdS(tab);
+    const heldOnLookup = puts.length;
+    lookup.frame(echoedSnapshot(lookup, [], { appState: WHITE }));
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ heldOnLookup, puts }).toEqual({ heldOnLookup: 0, puts: [{ path: A, text: BLUE_TEXT }] });
+  });
 });
 
 describe("a board's claims when a write of its text from Source lands nowhere", () => {

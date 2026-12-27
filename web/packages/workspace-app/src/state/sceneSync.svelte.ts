@@ -3558,9 +3558,13 @@ export class SceneSession {
     this.record.unboundClaims = this.unboundClaims;
     if (awaitAnswer) {
       // The socket stays for the push's answer alone: a first snapshot held
-      // for the no-file rule's wait is never taken by a session let go, and
-      // its bound must not run once the tab has none.
-      this.endNoFileWait();
+      // for the no-file rule's wait is never taken by a session let go, so
+      // its bound must not run once the tab has none. The snapshot itself
+      // stays held until the socket goes (`endAnswerWait`), so the socket
+      // still counts as answered (`attempt`) for a move on its way heard on
+      // it meanwhile, which the life's record then follows.
+      if (this.noFileTimer !== null) clearTimeout(this.noFileTimer);
+      this.noFileTimer = null;
       this.awaitAnswerAfterRelease(wireClaimRevs);
     } else {
       this.clearPushInFlight("unresolved");
