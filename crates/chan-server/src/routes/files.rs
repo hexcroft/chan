@@ -18020,12 +18020,13 @@ struct MovedLinks {
 ///
 /// Three things end the pass early, each leaving the note at hand and every
 /// note after it in `conflicts`, none of those after it admitted: a close of
-/// the editors found at a note, by its history's load, at its job's look or
-/// by its write through its session, nothing of the note written; the cutoff
-/// passed at the look taken before each note, the note at hand not admitted
-/// either; and a note's visit not answered by the cutoff, which is left to
-/// its own end in its task, under the note's lease once admitted, so that
-/// note may hold the new text a moment after the answer.
+/// the editors found at a note, by its history's load, at its job's look, by
+/// its write through its session or at the look before that write, nothing
+/// of the note written; the cutoff passed at the look taken before each
+/// note, the note at hand not admitted either; and a note's visit not
+/// answered by the cutoff, which is left to its own end in its task, under
+/// the note's lease once admitted, so that note may hold the new text a
+/// moment after the answer.
 /// The answer is what it did, or the failed task where a note's visit or its
 /// job did not return while it was waited for, which ends the pass.
 async fn rewrite_moved_links(
@@ -18281,8 +18282,10 @@ enum NoteRewrite {
     /// holds is never written on the disk.
     Unsettled,
     /// A close of the editors was under way at the look in the note's job,
-    /// nothing noted or read, or at the load of its stored history, nothing
-    /// loaded.
+    /// nothing noted or read, at the load of its stored history, nothing
+    /// loaded, or at the look before the note's write through its session
+    /// read the session's view, at its first try or at a try again on a head
+    /// a push moved, nothing written.
     Frozen,
     /// The note's visit, the task it runs in from before its history's load
     /// to the end of its job, had not answered by the move's cutoff. It goes
@@ -18621,16 +18624,19 @@ async fn rewrite_note(
 /// for a pinned note whichever held it once the note's judgment answered its
 /// pin's node. It runs under `held`, the visit's admission of the note
 /// ([`rewrite_note`]), in tries. Each try first looks at `cutoff`: past it
-/// the visit is [`NoteRewrite::Busy`], nothing more read or written.
-/// Otherwise the session's text, the id of its object and its head are read
-/// from one view ([`DocSession::http_read_view`]); a view that names no
-/// object, which a document session's never does, is
-/// [`NoteRewrite::Unmatched`]. A text `rewrite` leaves as it is is
-/// [`chan_workspace::RewriteStep::Unchanged`], nothing written; any other is
-/// written through the session as one `$links` update claiming that object
-/// and that head, with `cutoff` its issue deadline ([`replace_held_at`]), so
-/// a head a push moved after the view was read is refused as stale, never
-/// written over.
+/// the visit is [`NoteRewrite::Busy`], nothing more read or written. Then it
+/// looks at a close of the editors ([`editors_closing`]): one under way is
+/// [`NoteRewrite::Frozen`], nothing more read or written, which ends the
+/// pass at this note whether or not the rewrite changes its text
+/// ([`rewrite_moved_links`]). Otherwise the session's text, the id of its
+/// object and its head are read from one view
+/// ([`DocSession::http_read_view`]); a view that names no object, which a
+/// document session's never does, is [`NoteRewrite::Unmatched`]. A text
+/// `rewrite` leaves as it is is [`chan_workspace::RewriteStep::Unchanged`],
+/// nothing written; any other is written through the session as one `$links`
+/// update claiming that object and that head, with `cutoff` its issue
+/// deadline ([`replace_held_at`]), so a head a push moved after the view was
+/// read is refused as stale, never written over.
 ///
 /// A write refused stale by the object the try claimed, its head at another
 /// version than the try read, so a push on that object landed since the
@@ -18653,6 +18659,12 @@ async fn rewrite_through_session(
     loop {
         if tokio::time::Instant::now() >= cutoff {
             return NoteRewrite::Busy;
+        }
+        // A close of the editors ends the pass at this note whether or not
+        // its text changes, and at every try, so no note after it is
+        // admitted under the close.
+        if editors_closing(state) {
+            return NoteRewrite::Frozen;
         }
         let view = session.http_read_view();
         let Some(epoch) = view.epoch else {
@@ -56179,6 +56191,118 @@ mod text_safety_tests {
              on, what the gate holds)"
         );
         drop(freeze);
+    }
+
+    /// A close of the editors found at a note a move's link rewrite writes
+    /// through its session ends the pass there whether or not the rewrite
+    /// changes the note's text, and lists that note and every note after it
+    /// in the order listed, none of those after it admitted. In each arm a
+    /// fresh app: `t.md` holding `t`, and the folder `u`; `t.md` moves to
+    /// `u/t.md`, held before the first note's admission, where the gate's
+    /// admission attempts are counted and a freeze begun, then let go. With
+    /// `n.md` holding `plain`, not indexed, a page on it before the move, so
+    /// the pass visits it first, as a live note whose text names no old path:
+    /// the move answers 200 with nothing rewritten and `n.md` and `u/t.md` in
+    /// `conflicts`, and `n.md` is byte-unchanged. With `v.md` linking to
+    /// `t.md`, indexed, with no page, and a page attached to `u/t.md`, whose
+    /// text names nothing the move changes, at the visit of `u/t.md`, the
+    /// first of the pinned notes, before the freeze: the move answers 200
+    /// with nothing rewritten and `u/t.md` and `v.md` in `conflicts`, `v.md`
+    /// is byte-unchanged and the page hears no update. In both the gate
+    /// counted one admission attempt from the freeze on, the first note's
+    /// own, and nothing is held. Every wait is bounded and read as one of the
+    /// readings, all asserted at the end.
+    #[tokio::test]
+    async fn a_close_of_the_editors_found_at_an_unchanged_session_note_lists_every_note_in_order() {
+        const PLAIN: &str = "plain\n";
+        const LINKED: &str = "see [t](t.md)\n";
+
+        // A live note the rewrite leaves as it is, visited first.
+        let live = {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("t.md", "t\n").unwrap();
+            workspace.write_text("n.md", PLAIN).unwrap();
+            workspace.create_dir("u").unwrap();
+            let page = attach_page(&state, "n.md", "w-page").await;
+            let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "n.md");
+            let moving = move_t(&state);
+            let held = held_before_moved(&mut at, &moving).await;
+            let before = state.gate.test_attempts();
+            let freeze = held.then(|| crate::routes::metadata::EditorFreeze::new(&state));
+            let _ = release.send(());
+            let moved = move_answer(moving).await;
+            let reading = (
+                held,
+                moved,
+                state.gate.test_attempts() - before,
+                gate_held(&state),
+                std::fs::read_to_string(root.path().join("n.md")).ok(),
+            );
+            drop(freeze);
+            drop(page);
+            reading
+        };
+
+        // A pinned note a page attached to at its visit, the rewrite leaving
+        // its text as it is, the first of the pinned notes.
+        let pinned = {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("t.md", "t\n").unwrap();
+            workspace.write_text("v.md", LINKED).unwrap();
+            workspace.index_file("v.md").unwrap();
+            workspace.create_dir("u").unwrap();
+            let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "u/t.md");
+            let moving = move_t(&state);
+            let held = held_before_moved(&mut at, &moving).await;
+            let mut page = if held {
+                Some(attach_page(&state, "u/t.md", "w-page").await)
+            } else {
+                None
+            };
+            let before = state.gate.test_attempts();
+            let freeze = held.then(|| crate::routes::metadata::EditorFreeze::new(&state));
+            let _ = release.send(());
+            let moved = move_answer(moving).await;
+            let reading = (
+                held,
+                moved,
+                state.gate.test_attempts() - before,
+                gate_held(&state),
+                std::fs::read_to_string(root.path().join("v.md")).ok(),
+                page.as_mut().map(|(_, frames, _)| update_clients(frames)),
+            );
+            drop(freeze);
+            drop(page);
+            reading
+        };
+
+        assert_eq!(
+            (live, pinned),
+            (
+                (
+                    true,
+                    moved_t(&[], &["n.md", "u/t.md"]),
+                    1,
+                    (0, true, true),
+                    Some(PLAIN.to_owned()),
+                ),
+                (
+                    true,
+                    moved_t(&[], &["u/t.md", "v.md"]),
+                    1,
+                    (0, true, true),
+                    Some(LINKED.to_owned()),
+                    Some(Vec::<String>::new()),
+                ),
+            ),
+            "((the move held at n.md, (the status, the answer) of the move, admission attempts \
+             from the freeze on, what the gate holds, n.md) with n.md live and unchanged; (the \
+             move held at u/t.md, (the status, the answer) of the move, admission attempts from \
+             the freeze on, what the gate holds, v.md, the updates u/t.md's page heard by \
+             author) with a page attached to u/t.md at its visit)"
+        );
     }
 
     /// A gate closed while a move's link rewrite runs, as a reset or an import
