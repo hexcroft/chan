@@ -35,6 +35,7 @@ import {
 } from "../api/transport";
 import { sessionWindowId, type ConflictDisk } from "../api/client";
 import { isDraftPath } from "./workspace.svelte";
+import { newUuid } from "./ids";
 import { isExcalidraw } from "./fileTypes";
 import { readStorageFlag } from "./storage";
 import { windowCaps } from "./windowCaps";
@@ -156,14 +157,26 @@ export function isSceneSyncEligible(tab: FileTab): boolean {
   return true;
 }
 
-export function sceneWsPath(path: string, windowId: string): string {
+/// What a board's dial opts in to: move frames for the board's client id,
+/// and with `resume` the id's binding from an earlier socket of its life.
+export type BoardOptIn = { client: string; resume: boolean };
+
+/// The scene socket's path and query. A board that opts in adds `move=1`,
+/// its client id and, where it resumes that id, `resume=1`; one that does
+/// not dials exactly what a board of the previous release dialed.
+export function sceneWsPath(path: string, windowId: string, optIn?: BoardOptIn): string {
   const params = new URLSearchParams({ path, w: windowId, replace_retry: "1" });
+  if (optIn !== undefined) {
+    params.set("move", "1");
+    params.set("client", optIn.client);
+    if (optIn.resume) params.set("resume", "1");
+  }
   return `/api/scene/ws?${params.toString()}`;
 }
 
-function sceneWsUrl(path: string): string {
+function sceneWsUrl(path: string, optIn: BoardOptIn | undefined): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const p = withTokenQuery(sceneWsPath(path, sessionWindowId()));
+  const p = withTokenQuery(sceneWsPath(path, sessionWindowId(), optIn));
   return `${proto}//${window.location.host}${p}`;
 }
 
@@ -199,6 +212,10 @@ type ServerFrame =
       mtime_ns: string | null;
       size?: number;
       cursors: ScenePeerCursorFrame[];
+      /// The client id the socket opted in with, which a server that takes a
+      /// board's opt-in echoes on the socket's first snapshot. Absent from an
+      /// older server and from a socket that did not opt in.
+      client?: string;
     }
   | {
       type: "update";
@@ -222,6 +239,12 @@ type ServerFrame =
   /// and a resolution's frames and answer, never this frame.
   | { type: "conflict"; active: boolean; disk_mtime_ns?: string | null; disk_side?: string }
   | { type: "removed" }
+  /// A move of the file a board's socket dialed, sent only to a socket that
+  /// opted in: `from` is the path that socket dialed, `to` the file's own
+  /// destination, `client` the board's id, `intent_id` the move's intent, and
+  /// `done` says whether the move is answered at Done (a lookup's first
+  /// answer) or still on its way. `onFrame` has no arm for it.
+  | { type: "moved"; from: string; to: string; client: string; intent_id: string; done: boolean }
   | { type: "error"; message: string; reason?: string }
   | { type: "closed"; reason?: string };
 
@@ -300,6 +323,18 @@ const UNBOUND_FALLBACK_REASON =
 /// fail identically). Transient reasons (bad-scene, malformed-frame,
 /// session-closed) recover through reconnect + snapshot instead.
 const PERMANENT_ERROR_REASONS = new Set(["attach-failed", "doc-too-large"]);
+
+/// Error reasons with which a server that takes a board's opt-in refuses to
+/// bind the board's client id to the scene it dialed: it cannot verify the
+/// board across a move (`move-unverified`), or a socket of another holds that
+/// id (`client-id-in-use`). Either stops the board for its tab's life
+/// (`stopOnRecord`) with what it claims kept, which is why neither is a
+/// permanent error, whose stop ends the claims. `path-busy` is transient.
+const BOARD_STOP_REASONS = new Set(["move-unverified", "client-id-in-use"]);
+
+/// The save line of a board stopped for its tab's life (`stopOnRecord`).
+const BOARD_STOPPED_REASON =
+  "the server could not confirm this drawing's live session, so its edits stay in this tab; close and reopen it to edit it live again";
 
 /// Error reasons with which the server refuses a push whole and applies
 /// none of it: a move holds the session it wrote for its rename (`moving`),
@@ -416,10 +451,26 @@ function resolutionOutAt(path: string, out: boolean): void {
 /// a reopen takes the closed tab's id back as a new life. The record goes
 /// when its life ends, at the tab's close or when a new life takes its id
 /// (`dropEndedBoardRecords`).
+///
+/// The record also holds what every dial of the life opts in with
+/// (`boardDial`): the board's client id, whether a server ever echoed it,
+/// whether the life runs as a legacy board, and the terminal stop.
 type BoardRecord = {
   readonly tabId: string;
   readonly lifetime: string;
   appStateClaim: WireAppState | null;
+  /// The client id the life's board dials with; null before its first dial.
+  client: string | null;
+  /// A socket's first snapshot echoed `client`: the server bound it, so
+  /// every later dial resumes it.
+  admitted: boolean;
+  /// The life's board opted in at an open no server had admitted, and its
+  /// first snapshot echoed nothing: an older server's. Every later dial of
+  /// the life opts in to nothing.
+  legacy: boolean;
+  /// The server could not bind the board's id (`stopOnRecord`): no session
+  /// of the life dials again.
+  stopped: boolean;
 };
 
 /// Board records by tab life.
@@ -429,7 +480,7 @@ const boardRecords = new Map<string, BoardRecord>();
 function boardRecordOf(tab: FileTab): BoardRecord {
   let record = boardRecords.get(tab.tabLifetimeId);
   if (record === undefined) {
-    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null };
+    record = { tabId: tab.id, lifetime: tab.tabLifetimeId, appStateClaim: null, client: null, admitted: false, legacy: false, stopped: false };
     boardRecords.set(tab.tabLifetimeId, record);
   }
   return record;
@@ -630,6 +681,10 @@ export class SceneSession {
   private status: DocSyncStatus = $state("connecting");
   private ws: WebSocket | null = $state.raw(null);
   private sawFrameOnSocket = false;
+  /// What the current socket opted in with: the board's client id and the
+  /// path it dialed. Null for a socket that opted in to nothing, and from
+  /// the first snapshot of one an older server answered (`takesBoardEcho`).
+  private optIn: { client: string; path: string } | null = null;
   private closedByUs = false;
   private retryStopped = false;
   private backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
@@ -842,7 +897,8 @@ export class SceneSession {
     this.disposeTransportReplaced = onMobileTransportReplaced(() =>
       this.recoverAfterTransportReplacement(),
     );
-    this.dial();
+    if (this.record.stopped) this.haltStopped();
+    else this.dial();
   }
 
   /// On generic wake, only expedite a socket already waiting in reconnect
@@ -1939,7 +1995,7 @@ export class SceneSession {
   }
 
   private send(frame: unknown): string | undefined {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.echoPending()) return;
     try {
       const wire = JSON.stringify(frame);
       this.ws.send(wire);
@@ -1954,7 +2010,7 @@ export class SceneSession {
   /// live board may offer it again. Keep the same slot and claims through
   /// every challenge, so the queued successor waits for a real ack.
   private retryPush(replace: string): void {
-    if (!this.pushInFlight) return;
+    if (!this.pushInFlight || this.echoPending()) return;
     const ws = this.ws;
     const push = this.unacked;
     if (!ws || ws.readyState !== WebSocket.OPEN || !push?.wire || this.holdsPushes() || push.tookDisk) {
@@ -1983,6 +2039,94 @@ export class SceneSession {
     this.clearPushInFlight("settled");
   }
 
+  // ---- board opt-in ------------------------------------------------------
+
+  /// What a dial opts in with: nothing for a life that runs as a legacy
+  /// board, else the life's client id. The id is minted fresh while the
+  /// board holds no work and no server has echoed its id, at the life's
+  /// first dial and at one after a dial whose answer was lost, where the
+  /// server may hold the earlier id bound to a socket that is gone. From the
+  /// first echo, or once the board holds work, every dial of the life, of
+  /// every session the life takes, carries that id with `resume=1`.
+  private boardDial(): BoardOptIn | undefined {
+    const record = this.record;
+    if (record.legacy) return undefined;
+    if (record.client !== null && (record.admitted || this.holdsWork())) {
+      return { client: record.client, resume: true };
+    }
+    record.client = newUuid();
+    return { client: record.client, resume: false };
+  }
+
+  /// Whether the board holds work of this window's: a claim (queued, handed
+  /// back with no board, or an appState key), a push on the wire or in
+  /// doubt, or text that differs from the tab's saved text, which is where a
+  /// change the board made reaches. The board's own pending term is not
+  /// asked: a board seeded from the buffer reads its whole scene as pending
+  /// until a snapshot marks it.
+  private holdsWork(): boolean {
+    if (!this.nothingClaimed() || this.pushInFlight || this.pushOutcomeUnresolved) return true;
+    return this.tab.unresolvedLivePush === true || this.tab.content !== this.tab.saved;
+  }
+
+  /// Whether the current socket opted in and its first snapshot has not yet
+  /// echoed the client id and named the path it dialed. Nothing goes out on
+  /// such a socket.
+  private echoPending(): boolean {
+    return this.optIn !== null && this.snapshotSocket !== this.ws;
+  }
+
+  /// The first snapshot on a socket that opted in. A server that takes the
+  /// opt-in echoes the client id the socket dialed and names the path it
+  /// dialed, and only then is the snapshot taken: the life counts as
+  /// admitted. One that echoes nothing is an older server's, which the board
+  /// runs under only at an open of a life no server admitted: the life runs
+  /// as a legacy board from here on. Any other snapshot stops the board
+  /// (`stopOnRecord`). Answers whether the snapshot may be taken.
+  private takesBoardEcho(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
+    const optIn = this.optIn!;
+    if (f.client === optIn.client && f.path === optIn.path) {
+      this.record.admitted = true;
+      return true;
+    }
+    if (f.client === undefined && !this.record.admitted) {
+      this.record.legacy = true;
+      this.optIn = null;
+      return true;
+    }
+    this.stopOnRecord();
+    return false;
+  }
+
+  /// The server could not bind the board's client id to the scene it
+  /// dialed: a first snapshot that echoes another id, echoes none on a life
+  /// a server admitted, or names another path, or a refusal of the id
+  /// (`BOARD_STOP_REASONS`). The board stops for its tab's life, a session
+  /// the life takes later included, until the person reopens the tab, whose
+  /// new life dials with an id of its own, or a load installs the file's
+  /// text in it (`bufferEnded`), after which the life mints a new id.
+  private stopOnRecord(): void {
+    this.record.stopped = true;
+    this.haltStopped();
+  }
+
+  /// Stop a session of a stopped life. Nothing the socket said is taken and
+  /// nothing more is dialed or sent. What the session claims stays, unlike
+  /// at `stopRetrying`, and passes to the record at its end: the board keeps
+  /// what it shows, a push on the wire or queued goes back to it, and the
+  /// tab reads unsaved with its line, its text there to download.
+  private haltStopped(): void {
+    this.retryStopped = true;
+    this.clearReconnectTimer();
+    this.clearAttachTimer();
+    this.releaseUnaccepted();
+    this.queued = null;
+    this.clearPushInFlight("unresolved");
+    this.closeSocket();
+    this.degrade();
+    withholdLiveSave(this.tab, BOARD_STOPPED_REASON);
+  }
+
   // ---- socket lifecycle ------------------------------------------------
 
   private dial(): void {
@@ -1992,14 +2136,16 @@ export class SceneSession {
     if (this.pushInFlight) this.clearPushInFlight("unresolved");
     this.closeSocket();
     this.sawFrameOnSocket = false;
+    const optIn = this.boardDial();
     let ws: WebSocket;
     try {
-      ws = createSocket(sceneWsUrl(this.path));
+      ws = createSocket(sceneWsUrl(this.path, optIn));
     } catch {
       this.onSocketClosed();
       return;
     }
     this.ws = ws;
+    this.optIn = optIn === undefined ? null : { client: optIn.client, path: this.path };
     this.attachTimer = setTimeout(() => {
       // No frame within the window: count the dial as failed.
       if (!this.sawFrameOnSocket) this.closeSocket(), this.onSocketClosed();
@@ -2188,6 +2334,10 @@ export class SceneSession {
           if (this.removedHeld) this.closeSocket();
           return;
         }
+        if (this.optIn !== null && f.reason !== undefined && BOARD_STOP_REASONS.has(f.reason)) {
+          this.stopOnRecord();
+          return;
+        }
         const permanent = f.reason !== undefined && PERMANENT_ERROR_REASONS.has(f.reason);
         const pushOut = this.pushInFlight;
         // A refusal of the push on the wire is its answer: the server applied
@@ -2252,6 +2402,7 @@ export class SceneSession {
     // over the snapshot's, and a claim no push carries is pushed once the
     // snapshot has been applied.
     const later = this.ws !== null && this.snapshotSocket === this.ws;
+    if (!later && this.optIn !== null && !this.takesBoardEcho(f)) return;
     // A socket's first snapshot from an authority that holds no file
     // (`holdsNoFile`) carries the scene that authority let go when its file
     // went, which no file and no record holds, and `removed` follows it. A
@@ -2951,10 +3102,20 @@ registerLiveSessionKind({
   tookDisk(tabId: string) {
     registry.get(tabId)?.tookDisk();
   },
-  // A load keeps the tab's life and its record; a close ends both.
+  // A load keeps the tab's life and its record; a close ends both. A load
+  // installs the file's text the person chose, which, beside a reopen, is
+  // how a stopped board edits live again: the life's next dial mints an id
+  // of its own.
   bufferEnded(tabId: string) {
     forgetReleasedPush(tabId);
-    dropEndedBoardRecords(tabId, liveFileTabById(tabId)?.tabLifetimeId);
+    const life = liveFileTabById(tabId)?.tabLifetimeId;
+    dropEndedBoardRecords(tabId, life);
+    const record = life === undefined ? undefined : boardRecords.get(life);
+    if (record?.stopped === true) {
+      record.stopped = false;
+      record.client = null;
+      record.admitted = false;
+    }
   },
   diskConflictAt(tabId: string) {
     return registry.get(tabId)?.diskConflictAt();

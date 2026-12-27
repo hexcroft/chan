@@ -95,6 +95,7 @@ export function sceneElement(id: string, version = 1, extra: Record<string, unkn
 
 export type SnapshotExtra = Partial<{
   path: string;
+  version: number;
   client: string | null;
   dirty: boolean;
   conflicted: boolean;
