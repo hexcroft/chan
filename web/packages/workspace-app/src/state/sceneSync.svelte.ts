@@ -52,7 +52,7 @@ import {
   isMissingFileError,
   leavesByOwnMove,
   markTabFileMissing,
-  missingMarkOf,
+  missingSpellOf,
   allPaneTabs,
   clearUnresolvedLiveSave,
   layout,
@@ -505,12 +505,14 @@ type BoardRecord = {
 };
 
 /// What the record's proof that the file went from the tab's path left: the
-/// tab's count of missing marks once the proof marked it (`missingMarkOf`),
-/// which tells that mark from a later one, the address the tab was at, and
-/// whether a push of the board's left in doubt was let go for the person's
-/// Save here (`boardRefusesClassicWrite`).
+/// spell the tab's missing its file was in once the proof marked it
+/// (`missingSpellOf`), which tells a tab still missing its file since, told
+/// so again or not, from one that had its file and was told once more it is
+/// gone; the address the tab was at; and whether a push of the board's left
+/// in doubt was let go for the person's Save here
+/// (`boardRefusesClassicWrite`).
 type BoardAbsence = {
-  readonly mark: number;
+  readonly spell: number;
   readonly path: string;
   readonly renames: number;
   pushLifted: boolean;
@@ -663,19 +665,21 @@ function followIsCurrent(record: BoardRecord): boolean {
 }
 
 /// Whether the hold `record`'s absent file left stands (`BoardRecord.absent`):
-/// the tab of the life is still missing its file by the very mark the
-/// record's proof made, at the address it was at then. The mark can clear
-/// with no write landing and no load replacing the text: the person's Save
-/// here finds a file there and asks about it, a check of the file reads it
-/// there, or a load keeps the tab's text over a file back there. A later mark
-/// is another word's, made after the tab had its file again, and a rename the
+/// the tab of the life is still missing its file in the very spell the
+/// record's proof marked, at the address it was at then. Another word that
+/// the file is gone while the tab stays missing it (a check whose read finds
+/// no file, a load that finds none) goes on with that spell, and the hold
+/// stands. The mark can clear with no write landing and no load replacing
+/// the text: the person's Save here finds a file there and asks about it, a
+/// check of the file reads it there, or a load keeps the tab's text over a
+/// file back there. A mark after that begins another spell, and a rename the
 /// page followed takes the tab to another path. None of these leaves the
 /// record anything to hold.
 function absentHoldStands(record: BoardRecord): boolean {
   const absent = record.absent;
   const tab = tabOfRecord(record);
   if (absent === null || tab === null) return false;
-  const marked = tab.fileMissing != null && missingMarkOf(tab.id) === absent.mark;
+  const marked = tab.fileMissing != null && missingSpellOf(tab.id) === absent.spell;
   return marked && tab.path === absent.path && renamesFollowed(tab.id) === absent.renames;
 }
 
@@ -3741,9 +3745,9 @@ class RecordFollow {
   /// file as a session that hears its file went marks it (`fileWent`), its
   /// tokens of that file dropped, with the board's claims on the record and
   /// the tab's text kept, and nothing is written for it: every automatic
-  /// write stays held while the tab is missing its file by this mark, until
-  /// the person's Save here, which writes the file again, lands or a load
-  /// replaces the text (`BoardRecord.absent`).
+  /// write stays held while the tab is missing its file in the spell this
+  /// mark is in, until the person's Save here, which writes the file again,
+  /// lands or a load replaces the text (`BoardRecord.absent`).
   private absent(): void {
     const record = this.record;
     this.close();
@@ -3755,7 +3759,7 @@ class RecordFollow {
     tab.savedMtime = null;
     tab.authorityVersion = null;
     markTabFileMissing(tab.id);
-    record.absent = { mark: missingMarkOf(tab.id), path: tab.path, renames: renamesFollowed(tab.id), pushLifted: false };
+    record.absent = { spell: missingSpellOf(tab.id), path: tab.path, renames: renamesFollowed(tab.id), pushLifted: false };
   }
 
   /// End the follow at the address the snapshot proved, applying nothing of
@@ -3842,6 +3846,12 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
   // The session takes the follow the record carries on: the record's socket
   // and its timers go first, so one socket carries the board's id at a time.
   boardRecords.get(tab.tabLifetimeId)?.own?.close();
+  // An absent file's hold that no longer stands ends before the session is
+  // made, as a write asked for would end it, so a push of the board's let go
+  // for the person's Save here is in doubt again when the session's first
+  // snapshot answers it, and no later write takes up a push it answered.
+  const record = boardRecords.get(tab.tabLifetimeId);
+  if (record !== undefined && record.absent !== null && !absentHoldStands(record)) endAbsence(record, tabOfRecord(record), true);
   const session = new SceneSession(tab);
   registry.set(tab.id, session);
   registryRevision = ++registryMoves;

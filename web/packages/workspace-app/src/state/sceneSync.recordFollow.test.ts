@@ -4,7 +4,7 @@
 //
 // A first snapshot on the record's socket that holds no file proves nothing until the no-file bound has passed with no `removed`. At the old path, a `removed` within that bound, or a refused attach whose read of the old path answers 404, leaves the tab missing its file with its text kept and every automatic write held until the person's Save here; at the destination the same answers stop the board with the tab where it was, the refusal's read being of the destination and void once the record's attempt has passed.
 //
-// That hold lasts only while the tab is missing its file by the mark the record made, at the path it made it: once the tab has its file there again with no write or load (the person's Save here finding a file and asking, a check reading the file, a load keeping the tab's text over a file back there) or has followed a rename, writes go out as for any tab, and a later mark brings no hold back. The person's Save here under the hold is let through by a session still registered for the tab, and by a push of the board's left in doubt, which holds every other write again once the hold has ended.
+// That hold lasts only while the tab is missing its file in the spell the record's mark was in, at the path it marked: another word that the file is gone while the tab stays missing it (a check whose read finds no file, a load that finds none) keeps the hold; once the tab has its file there again with no write or load (the person's Save here finding a file and asking, a check reading the file, a load keeping the tab's text over a file back there) or has followed a rename, writes go out as for any tab, and a later mark brings no hold back. The person's Save here under the hold is let through by a session still registered for the tab, and by a push of the board's left in doubt, which holds every other write again once the hold has ended, and which a session the tab takes after that finds in doubt for its first snapshot to answer.
 //
 // The record's socket waits under a bound until its snapshot or an answer that ends the attempt, and its read of a refusal under the attach bound, that read counting only for the load the tab held when it was asked. A session that hands its follow to the record lets its own socket go before the record dials the same id, and a move heard on a socket a release kept speaks for nothing once a session took the tab. Run as a peer window, on fake time.
 
@@ -18,6 +18,7 @@ import {
   boardTab,
   echoedSnapshot,
   SCENE_BUFFER,
+  SCENE_MTIME,
   FakeSceneSocket,
   installSceneSockets,
   lastSceneSocket,
@@ -882,5 +883,63 @@ describe("a move heard on a socket a release kept, once a session took the tab b
 
     expect({ keptClosed: kept.closedByClient, takenOpen: !taken.closedByClient, dialed: sceneSockets.length - dials, line: readTab(tab.id)?.saveError ?? null, state: readTab(tab.id)?.doc?.state })
       .toEqual({ keptClosed: true, takenOpen: true, dialed: 0, line: null, state: "attached" });
+  });
+});
+
+describe("a board whose record found its file gone, told again that its file is gone while the tab stays missing it", () => {
+  afterEach(() => forgetFileChecksForTests());
+
+  test.each([
+    ["a check of the file whose read finds no file there", "check"],
+    ["a load that finds no file there", "load"],
+  ] as const)("%s, then a Cmd+S: nothing is written, the tab is still missing its file, and the save line says the drawing's file is gone", async (_case, how) => {
+    const write = spyWrites();
+    const gone = [A];
+    const read = spyReads(gone);
+    const tab = installBoard();
+    await absentFromSource(tab, gone);
+    const loads = vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
+    if (how === "check") await checkFile(tab);
+    else await reloadTabFromDisk(tab.id);
+    expect({ reads: read.length, loads: loads.mock.calls.length }, "fixture: the word read the old path and found no file").toEqual(how === "check" ? { reads: 2, loads: 0 } : { reads: 1, loads: 1 });
+    await cmdS(tab);
+
+    expect({ writes: write.mock.calls.length, missing: readTab(tab.id)?.fileMissing != null, line: absentLineShows(tab) })
+      .toEqual({ writes: 0, missing: true, line: true });
+  });
+});
+
+describe("a board whose record found its file gone, back with its file when a session takes it", () => {
+  test("a push of the board's left in doubt, the person's Save here whose create meets a file there, then a session taken at once whose first snapshot answers the push: a Cmd+S whose flush the server does not answer within its bound writes the drawn text once at the old path, naming the file time the snapshot gave, and says nothing of an unconfirmed push", async () => {
+    const write = spyWrites();
+    spyReads([A]);
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke", 2)];
+    canvas.flushPendingLocal();
+    readTab(tab.id)!.content = DRAWN;
+    expect(sock.frames("push").length, "fixture: a push of the board's is on the wire").toBe(1);
+    sock.frame(moved(A, B, client, intent(1), false));
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    await oldPathGone(lookup, "refused");
+    // The host lets the session go as the tab turns missing.
+    releaseSceneSession(tab.id, { immediate: true });
+    expect({ missing: readTab(tab.id)?.fileMissing != null, pushInDoubt: readTab(tab.id)?.unresolvedLivePush }, "fixture: the tab is missing its file with the push in doubt").toEqual({ missing: true, pushInDoubt: true });
+    write.mockRejectedValueOnce(new ApiError(409, "write conflict", { code: "write_conflict", current_mtime: 3, current_mtime_ns: "3000000000" }));
+    await saveMissingTabHere(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect({ tried: createsOf(write), missing: readTab(tab.id)?.fileMissing != null, asked: conflictDialog.open && conflictDialog.tabId === tab.id }, "fixture: the create met a file there").toEqual({ tried: [{ path: A, text: DRAWN, createOnly: true }], missing: false, asked: true });
+    const session = acquireSceneSession(readTab(tab.id)!);
+    expect(session, "fixture: the board takes a session").not.toBeNull();
+    bindFakeCanvas(session!);
+    const taken = lastSceneSocket();
+    taken.open();
+    taken.hello();
+    // The authority holds the pushed stroke and has not written it.
+    taken.frame(echoedSnapshot(taken, [sceneElement("there"), sceneElement("stroke", 2)], { dirty: true }));
+    await cmdS(tab);
+
+    expect({ writes: writesOf(write).slice(1), line: readTab(tab.id)?.saveError ?? null, pushInDoubt: readTab(tab.id)?.unresolvedLivePush === true })
+      .toEqual({ writes: [{ path: A, text: DRAWN, token: SCENE_MTIME }], line: null, pushInDoubt: false });
   });
 });

@@ -9804,7 +9804,7 @@ export type LiveSessionKind = {
   /// file may have left. Where the board's follow found the file gone from
   /// the tab's path, it answers true for every write but the person's Save
   /// here, which writes the file again, while the tab stays missing it there
-  /// by the mark that finding made (`missingMarkOf`). A kind that holds a
+  /// in the spell that finding marked (`missingSpellOf`). A kind that holds a
   /// write says why on the tab's save line. A life the kind keeps nothing for
   /// answers false.
   holdsClassicWrite?: (tabId: string, lifetime: string, saveHere: boolean) => boolean;
@@ -10799,15 +10799,19 @@ function missingFragment(content: string): string | null {
 /// How often each file tab was told its file is gone (`markFileMissing`), by tab id. A tab told so again, over the state it had or after its file came back, holds another missing state than the one something asked over before (`saveHereAsked`).
 const missingMarks = new Map<string, number>();
 
-/// How often tab `tabId` was told its file is gone (`missingMarks`). A mark that clears leaves the count as it was and a later one moves it, so a reader that kept the count its own mark left tells that mark from any other.
-export function missingMarkOf(tabId: string): number {
-  return missingMarks.get(tabId) ?? 0;
+/// How often each file tab began to miss its file, by tab id: a mark (`markFileMissing`) of a tab that had its file begins a spell, a mark of a tab still missing it goes on with the spell it is in, and the tab having its file again ends the spell.
+const missingSpells = new Map<string, number>();
+
+/// The spell of tab `tabId`'s missing its file (`missingSpells`). A reader that kept the spell its own mark was in, and finds the tab still missing its file in that spell, knows the tab has not had its file since, however often it was told again that the file is gone.
+export function missingSpellOf(tabId: string): number {
+  return missingSpells.get(tabId) ?? 0;
 }
 
 function markFileMissing(t: FileTab): void {
   t.error = null;
   t.loading = false;
   missingMarks.set(t.id, (missingMarks.get(t.id) ?? 0) + 1);
+  if (t.fileMissing === null) missingSpells.set(t.id, (missingSpells.get(t.id) ?? 0) + 1);
   t.fileMissing = {
     path: t.path,
     // A pumped tab's text is its hub's alone: its saved text is its load's, which the file may have left long since.
