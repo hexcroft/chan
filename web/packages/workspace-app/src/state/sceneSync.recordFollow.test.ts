@@ -4,7 +4,9 @@
 //
 // A first snapshot on the record's socket that holds no file proves nothing until the no-file bound has passed with no `removed`. At the old path, a `removed` within that bound, or a refused attach whose read of the old path answers 404, leaves the tab missing its file with its text kept and every automatic write held until the person's Save here; at the destination the same answers stop the board with the tab where it was, the refusal's read being of the destination and void once the record's attempt has passed.
 //
-// That hold lasts only while the tab is missing its file by the mark the record made, at the path it made it: once the tab has its file there again with no write or load (the person's Save here finding a file and asking, a check reading the file, a load keeping the tab's text over a file back there) or has followed a rename, writes go out as for any tab, and a later mark brings no hold back. The person's Save here under the hold is let through by a session still registered for the tab, and by a push of the board's left in doubt, which holds every other write again once the hold has ended. Run as a peer window, on fake time.
+// That hold lasts only while the tab is missing its file by the mark the record made, at the path it made it: once the tab has its file there again with no write or load (the person's Save here finding a file and asking, a check reading the file, a load keeping the tab's text over a file back there) or has followed a rename, writes go out as for any tab, and a later mark brings no hold back. The person's Save here under the hold is let through by a session still registered for the tab, and by a push of the board's left in doubt, which holds every other write again once the hold has ended.
+//
+// The record's socket waits under a bound until its snapshot or an answer that ends the attempt, and its read of a refusal under the attach bound, that read counting only for the load the tab held when it was asked. A session that hands its follow to the record lets its own socket go before the record dials the same id, and a move heard on a socket a release kept speaks for nothing once a session took the tab. Run as a peer window, on fake time.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
@@ -32,8 +34,10 @@ import {
   sceneBoardBack,
   sceneBoardLeft,
   sceneSessionFor,
+  SCENE_ATTACH_TIMEOUT_MS,
   SCENE_FALLBACK_SETTLE_MS,
   SCENE_FLUSH_TIMEOUT_MS,
+  SCENE_SNAPSHOT_TIMEOUT_MS,
   type SceneSession,
 } from "./sceneSync.svelte";
 import {
@@ -753,5 +757,130 @@ describe("the person's Save here of a board whose record found its file gone", (
 
     expect({ tried, writes: write.mock.calls.length, line: readTab(tab.id)?.saveError, paused: isDocSavePaused(readTab(tab.id)!) })
       .toEqual({ tried: [{ path: A, text: TYPED, createOnly: true }], writes: 1, line: UNRESOLVED_LIVE_PUSH_REASON, paused: true });
+  });
+});
+
+/// Every read of a file held until `answer` is called for the last one: with a 404, or with the file.
+function holdReads(): { answer(gone: boolean): void; paths(): string[] } {
+  let answer: (gone: boolean) => void = () => {};
+  const read = vi.spyOn(api, "read").mockImplementation((path: string) => new Promise<FileResponse>((resolve, reject) => {
+    answer = (gone) => (gone ? reject(new ApiError(404, "not found")) : resolve(fileAt(path)));
+  }));
+  vi.spyOn(api, "search").mockResolvedValue([]);
+  return { answer: (gone) => answer(gone), paths: () => read.mock.calls.map((c) => c[0]) };
+}
+
+describe("a board's record that waits on its socket or on its read", () => {
+  test("a peer's pointer on the record's lookup after the hello, and no snapshot: once the snapshot's bound has passed, the record dials the old path again with the same id", () => {
+    const tab = installBoard();
+    const { sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    toSource(tab);
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    lookup.frame({ type: "cursor", id: 7, w: "w-peer", x: 1, y: 2 });
+    vi.advanceTimersByTime(SCENE_SNAPSHOT_TIMEOUT_MS);
+    const again = nextDial();
+
+    expect({ closed: lookup.closedByClient, dial: dialOf(again) }).toEqual({ closed: true, dial: followDial(A, client) });
+  });
+
+  test("a refused attach whose read of the old path never answers: once the attach bound has passed, the record dials the old path again, and the read's late 404 then marks nothing", async () => {
+    const reads = holdReads();
+    const tab = installBoard();
+    const { client, lookup } = lookingUpFromSource(tab);
+    const token = readTab(tab.id)!.savedMtimeNs;
+    expect(token, "fixture: the tab names the file's time").not.toBeNull();
+    lookup.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    lookup.closeFromServer(1008);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads.paths(), "fixture: the read of the old path is out").toEqual([A]);
+    vi.advanceTimersByTime(SCENE_ATTACH_TIMEOUT_MS);
+    const again = nextDial();
+    reads.answer(true);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ dial: dialOf(again), open: !again.closedByClient, missing: readTab(tab.id)?.fileMissing != null, token: readTab(tab.id)?.savedMtimeNs })
+      .toEqual({ dial: followDial(A, client), open: true, missing: false, token });
+  });
+
+  test("a refused attach whose read of the old path is still out when a Reload installs the file's text: the read's late 404 leaves the tab with its file and the file time the Reload gave it", async () => {
+    const reads = holdReads();
+    const tab = installBoard();
+    const { sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    toSource(tab);
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    lookup.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    lookup.closeFromServer(1008);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads.paths(), "fixture: the read of the old path is out").toEqual([A]);
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: A, content: SCENE_BUFFER, mtime: 3, mtime_ns: "3000000000", writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    await reloadTabFromDisk(tab.id);
+    expect(readTab(tab.id)?.savedMtimeNs, "fixture: the Reload installed the file").toBe("3000000000");
+    reads.answer(true);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ missing: readTab(tab.id)?.fileMissing != null, token: readTab(tab.id)?.savedMtimeNs, path: readTab(tab.id)?.path })
+      .toEqual({ missing: false, token: "3000000000", path: A });
+  });
+});
+
+describe("a live board's session that hands its follow to the record", () => {
+  test.each([
+    ["a refused attach, whose read of the old path finds the file", { type: "error", reason: "attach-failed", message: "attach-failed" }],
+    ["a refusal for good", { type: "error", reason: "doc-too-large", message: "doc-too-large" }],
+  ] as const)("its lookup meets %s: when the record dials the board's id, the session's socket is already closed by the page", async (_case, frame) => {
+    spyReads([]);
+    const tab = installBoard();
+    const { sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    // At each dial, how many sockets that carry the board's id are still open.
+    const openWithId: number[] = [];
+    setSocketFactory((url) => {
+      openWithId.push(sceneSockets.filter((s) => s.query().get("client") === client && !s.closedByClient && s.readyState !== 3).length);
+      return new FakeSceneSocket(url) as unknown as WebSocket;
+    });
+    lookup.frame(frame);
+    await vi.advanceTimersByTimeAsync(0);
+    const own = nextDial();
+
+    expect({ openAtDial: openWithId[openWithId.length - 1], sessionClosed: lookup.closedByClient, dial: dialOf(own) })
+      .toEqual({ openAtDial: 0, sessionClosed: true, dial: followDial(A, client) });
+  });
+});
+
+describe("a move heard on a socket a release kept, once a session took the tab back", () => {
+  /// A board at A with a push of its stroke on the wire, left for Source with no typing, its socket kept for the push's answer; then back on the canvas, where a session takes the tab and its socket's echoed snapshot attaches it.
+  function takenBackWhileWaiting(tab: FileTab): { kept: FakeSceneSocket; taken: FakeSceneSocket; client: string | null } {
+    const { canvas, sock, client } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke", 2)];
+    canvas.flushPendingLocal();
+    expect(sock.frames("push").length, "fixture: a push of the board's is on the wire").toBe(1);
+    toSource(tab);
+    expect(sock.closedByClient, "fixture: the socket stays for the push's answer").toBe(false);
+    expect(backOnCanvas(tab), "fixture: the board takes a session").not.toBeNull();
+    const taken = lastSceneSocket();
+    taken.open();
+    taken.hello();
+    taken.frame(echoedSnapshot(taken, [sceneElement("there")]));
+    expect(readTab(tab.id)?.doc?.state, "fixture: the session holds the tab").toBe("attached");
+    return { kept: sock, taken, client };
+  }
+
+  test.each([
+    ["a move on its way", "valid"],
+    ["a move that names another board", "invalid"],
+  ] as const)("%s on the kept socket: the session keeps its socket, nothing more is dialed, and a Cmd+S is neither held nor stopped", async (_case, word) => {
+    spyWrites();
+    const tab = installBoard();
+    const { kept, taken, client } = takenBackWhileWaiting(tab);
+    kept.frame(moved(A, B, word === "valid" ? client : "another-board", intent(1), false));
+    const dials = sceneSockets.length;
+    vi.advanceTimersByTime(WS_RECONNECT_BACKOFF_MAX_MS * 2);
+    await cmdS(tab);
+
+    expect({ keptClosed: kept.closedByClient, takenOpen: !taken.closedByClient, dialed: sceneSockets.length - dials, line: readTab(tab.id)?.saveError ?? null, state: readTab(tab.id)?.doc?.state })
+      .toEqual({ keptClosed: true, takenOpen: true, dialed: 0, line: null, state: "attached" });
   });
 });

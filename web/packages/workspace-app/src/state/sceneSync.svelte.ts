@@ -61,6 +61,7 @@ import {
   renamesFollowed,
   scheduleAutosave,
   setTabDocState,
+  tabLoadOf,
   UNRESOLVED_LIVE_PUSH_REASON,
   withholdLiveSave,
   withholdUnresolvedLiveSave,
@@ -1980,6 +1981,19 @@ export class SceneSession {
     followOnRecord(this.record, refused);
   }
 
+  /// Stop retrying with the board's follow still on, which the record takes
+  /// on a socket of its own dialing this one's client id (`followOnRecord`).
+  /// The server closes a socket after the refusal it ends, and a close that
+  /// reaches it later than the record's dial would have it refuse that dial
+  /// as `client-id-in-use`, which stops the board. So the page lets this
+  /// socket go first, and what its close would run, runs now.
+  private handFollowToRecord(refused: boolean): void {
+    this.closeSocket();
+    this.stopRetrying(refused);
+    this.degrade();
+    this.onSocketClosed();
+  }
+
   /// The unsaved mark where this session ends: a stop for good or a release.
   /// The tab of a live board reads saved at each ack, before the authority
   /// has written the file. An end leaves that write to the server, and the
@@ -2691,8 +2705,7 @@ export class SceneSession {
       const verdict = judgeBoardAnswer(this.record.follow, this.attempt(), f);
       if (verdict?.kind === "absent" && f.type === "error" && f.reason === "attach-failed") {
         this.attachRefused = !this.pushInFlight;
-        this.stopRetrying(true);
-        this.degrade();
+        this.handFollowToRecord(true);
         return;
       }
       if (verdict?.kind === "absent") {
@@ -2797,8 +2810,12 @@ export class SceneSession {
         if (permanent) {
           // With no push on the wire the refusal answers the attach.
           this.attachRefused = !pushOut;
-          this.stopRetrying();
-          this.degrade();
+          if (this.record.follow !== null) {
+            this.handFollowToRecord(false);
+          } else {
+            this.stopRetrying();
+            this.degrade();
+          }
           // An attach refused for good can be one that found no file.
           if (f.reason === "attach-failed") checkFileAfterRefusedAttach(this.tabId, this.path);
         }
@@ -3341,8 +3358,15 @@ export class SceneSession {
         // Word of a move of the file this socket dialed, read as any socket of
         // the board's reads it. The wait ends with the socket, and the life's
         // record follows the move on a socket of its own, so the text typed in
-        // Source goes to no path the file may have left.
+        // Source goes to no path the file may have left. A wait that no longer
+        // speaks for its tab only ends: a session took the tab since, which
+        // reads the move on sockets of its own, and starts no follow or stop
+        // under it.
         if (this.optIn === null) return;
+        if (!this.speaksForTab()) {
+          this.endAnswerWait();
+          return;
+        }
         const verdict = judgeBoardAnswer(this.record.follow, this.attempt(), f)!;
         let stops = verdict.kind === "stop";
         if (verdict.kind === "redial" && this.record.follow === null) this.startFollow("provisional");
@@ -3477,7 +3501,8 @@ class RecordFollow {
   private answers = 0;
   private backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  /// Holds the first-frame timer, then the post-hello snapshot timer.
+  /// Holds the first-frame timer, then the post-hello snapshot timer, or the
+  /// bound on a refusal's read (`checkRefusal`).
   private attachTimer: ReturnType<typeof setTimeout> | null = null;
   /// A first snapshot that holds no file, kept while the record waits for the
   /// `removed` that follows such a snapshot, and the bound on that wait.
@@ -3555,15 +3580,23 @@ class RecordFollow {
     } catch {
       return;
     }
-    this.clearAttachTimer();
     if (!this.sawFrame) {
       this.sawFrame = true;
       this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
-      // A slow attach is no failed dial: the snapshot has the session's bound
-      // after the hello.
-      if (f.type === "hello") this.attachTimer = setTimeout(() => this.redial(), SCENE_SNAPSHOT_TIMEOUT_MS);
+      // A slow attach is no failed dial: the hello ends the attach bound, and
+      // the snapshot has the session's bound after it.
+      if (f.type === "hello") {
+        this.clearAttachTimer();
+        this.attachTimer = setTimeout(() => this.redial(), SCENE_SNAPSHOT_TIMEOUT_MS);
+      }
     }
     if (f.type === "hello") return;
+    // Only the snapshot, or an answer that ends the attempt (which lets the
+    // bound go itself), ends the bound. A frame the follow does not read, a
+    // peer's pointer or update or a replace's challenge, leaves the socket
+    // waiting under it, so one that never brings its snapshot is dialed
+    // again. The no-file rule bounds its own wait.
+    if (f.type === "snapshot") this.clearAttachTimer();
     this.answers += 1;
     this.onFrame(f);
   }
@@ -3670,23 +3703,32 @@ class RecordFollow {
   /// path. Only a current 404 says the file is not there: at the old path the
   /// file is gone from where the tab is (`absent`); at a destination the
   /// probe proved nothing there, which stops the board with the tab where it
-  /// is. Any other answer, or one that comes after the attempt, the target,
-  /// the tab's address or its count changed, proves nothing, and the phase is
-  /// dialed again in backoff.
+  /// is. Any other answer, one that comes after the attempt, the target,
+  /// the tab's address or its count changed, or after a load of the tab began
+  /// (`tabLoadOf`), which read the file itself, proves nothing, and the phase
+  /// is dialed again in backoff. So does a read with no answer within the
+  /// attach bound: the attempt passes, and an answer that comes later is of
+  /// none.
   private checkRefusal(target: string): void {
     const record = this.record;
     const follow = record.follow!;
     const tab = tabOfRecord(record)!;
     const address = tab.path;
     const renames = renamesFollowed(tab.id);
+    const loads = tabLoadOf(tab.id);
     this.closeSocket();
     this.clearAttachTimer();
     const attempt = ++this.attempts;
+    this.attachTimer = setTimeout(() => {
+      this.attempts += 1;
+      this.redial();
+    }, SCENE_ATTACH_TIMEOUT_MS);
     void api.read(target).then(() => false, (e: unknown) => isMissingFileError(e)).then((gone) => {
       if (attempt !== this.attempts || record.own !== this) return;
+      this.clearAttachTimer();
       const now = tabOfRecord(record);
       const current = record.follow === follow && follow.target === target && now !== null && now.path === address &&
-        renamesFollowed(now.id) === renames;
+        renamesFollowed(now.id) === renames && tabLoadOf(now.id) === loads;
       if (!gone || !current) this.redial();
       else if (follow.phase === "probe") stopRecord(record);
       else this.absent();

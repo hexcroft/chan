@@ -3956,6 +3956,12 @@ async function confirmCloseTabs(
 /// touches the tab: in Svelte 5, mutations through the original
 /// object literal don't propagate to the array element.
 const tabLoadVersions = new Map<string, number>();
+
+/// The generation of the last load begun for tab `tabId` (`tabLoadVersions`), undefined before its first. A read of the tab's file asked under one generation says nothing of the text a load begun since read or installed, as a file check's read is bound.
+export function tabLoadOf(tabId: string): number | undefined {
+  return tabLoadVersions.get(tabId);
+}
+
 /// The load whose text each tab holds, by tab id: the generation (`tabLoadVersions`) of the last load that installed into it. A read that fails, is cut off or is superseded installs nothing and leaves this as it was, so a classic write built over the buffer such a read left is still that buffer's write (`classicWriteAdmitted`).
 const tabInstalledLoads = new Map<string, number>();
 const tabLoadControllers = new Map<string, AbortController>();
