@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 //
-// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move.
+// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload.
 //
 // Each write goes through the real files client, which hands it to fetch only while the save still admits it, and fetch is answered by hand. Run as a peer window, on fake time.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
+import { ApiError } from "../api/errors";
 import { setFetchImpl } from "../api/transport";
 import type { FileResponse } from "../api/types";
 import {
@@ -16,20 +17,33 @@ import {
   installSceneSockets,
   lastSceneSocket,
   removeSceneSockets,
+  sceneElement,
   sceneSockets,
   type FakeCanvas,
 } from "../__tests__/sceneSockets";
 import { readTab, resetLayout } from "../__tests__/tabs";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import {
   acquireSceneSession,
   releaseSceneSession,
   resetSceneSyncForTests,
   sceneBoardBack,
   sceneBoardLeft,
+  sceneSessionFor,
   type SceneSession,
   type WireAppState,
+  type WireElement,
 } from "./sceneSync.svelte";
-import { conflictDialog, reloadConflictedTab, saveTabByPerson, setTabContentByPerson, type FileTab } from "./tabs.svelte";
+import {
+  conflictDialog,
+  forceReloadFromDisk,
+  isLocalUnflushed,
+  reloadConflictedTab,
+  reloadTabFromDisk,
+  saveTabByPerson,
+  setTabContentByPerson,
+  type FileTab,
+} from "./tabs.svelte";
 
 const PANE = "pane-source-write";
 const A = "boards/a.excalidraw";
@@ -359,5 +373,110 @@ describe("a board's claims when a write of its text from Source lands nowhere", 
 
     expect({ resolved: resolve.mock.calls.map((c) => c[1]), content: readTab(tab.id)?.content, ...endOf(canvas) })
       .toEqual({ resolved: ["reload"], content: DISK_TEXT, redPushes: 0, handed: WHITE });
+  });
+});
+
+/// The resolve route's answer to a Reload that takes the disk's scene, naming the version the session holds it at.
+const TOOK_DISK = { path: A, content: DISK_TEXT, mtime: 4, mtime_ns: "4000000000", authority_version: 4, writable: true } as FileResponse;
+
+/// The pushes sent on any socket that carry the person's stroke.
+const strokePushes = () => sceneSockets.flatMap((s) => s.frames("push"))
+  .filter((f) => (f.elements as WireElement[]).some((el) => el.id === "stroke")).length;
+
+/// The ids of the elements `canvas` was handed, snapshot by snapshot, and of those it holds to offer.
+const strokesOn = (canvas: FakeCanvas) => ({
+  handed: canvas.snapshots.flatMap((s) => s.elements.map((el) => el.id)),
+  pending: canvas.pending.map((el) => el.id),
+});
+
+/// A board taken live whose authority holds a disk conflict, with the person's stroke pushed and no answer to it.
+function strokeOnTheWire(tab: FileTab): { session: SceneSession; canvas: FakeCanvas; sock: FakeSceneSocket } {
+  const session = acquireSceneSession(tab)!;
+  const canvas = bindFakeCanvas(session);
+  const sock = lastSceneSocket();
+  sock.open();
+  sock.hello();
+  sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted: true }));
+  canvas.pending = [sceneElement("stroke")];
+  canvas.flushPendingLocal();
+  return { session, canvas, sock };
+}
+
+/// Reload from disk of the conflicted tab, its question answered yes.
+async function reloadFromDisk(tab: FileTab): Promise<void> {
+  const reloading = forceReloadFromDisk(tab.id);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(confirmState.open, "fixture: Reload from disk asks first").toBe(true);
+  resolveConfirm(true);
+  await reloading;
+}
+
+/// A board's stroke pushed with no answer, Reload from disk taking the disk's scene through the board's session where `reload`, then its canvas gone and the board left for Source before the answer, and back on its canvas: whether the session was live with the push on the wire before, the resolutions sent, the pushes that carried the stroke, and what of it the board was handed and holds to offer.
+async function strokeAcrossSource(reload: boolean) {
+  filesRoute(WRITTEN);
+  const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
+  const tab = installBoard();
+  const { session, canvas } = strokeOnTheWire(tab);
+  const before = { live: sceneSessionFor(tab.id) === session, inFlight: session.closeReading().pushInFlight, strokePushes: strokePushes() };
+  if (reload) await reloadFromDisk(tab);
+  session.unbindCanvas(canvas);
+  toSource(tab);
+  const { canvas: back } = backOnCanvas(tab, WHITE);
+  return { before, resolved: resolve.mock.calls.map((c) => c[1]), strokePushes: strokePushes(), ...strokesOn(back) };
+}
+
+describe("a board's pushes and claims around a Reload", () => {
+  test("a stroke's push on the wire with no answer, then Reload from disk takes the disk's scene through the board's session, and its canvas goes and the board leaves for Source before the answer: back on the canvas the stroke is neither handed to the board nor pushed again", async () => {
+    expect(await strokeAcrossSource(true)).toEqual({
+      before: { live: true, inFlight: true, strokePushes: 1 }, resolved: ["reload"], strokePushes: 1, handed: [], pending: [],
+    });
+  });
+
+  test("a stroke's push on the wire with no answer, its canvas gone and the board left for Source before the answer: back on the canvas the next session hands the stroke to the board and pushes it again (control)", async () => {
+    expect(await strokeAcrossSource(false)).toEqual({
+      before: { live: true, inFlight: true, strokePushes: 1 }, resolved: [], strokePushes: 2, handed: ["stroke"], pending: [],
+    });
+  });
+
+  test("red picked while the board's socket is down, Source at once with blue typed and its Cmd+S held, then a Reload of the tab whose read fails, then the write lands: the tab reads saved, and back on the canvas 100 ms after the switch no push carries red and the board is handed blue", async () => {
+    const route = filesRoute(WRITTEN, true);
+    const reads = vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(500, "the read failed"));
+    const tab = installBoard();
+    redWhileDownThenSource(tab);
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    await reloadTabFromDisk(tab.id);
+    const reloaded = { reads: reads.mock.calls.length, content: readTab(tab.id)?.content, loading: readTab(tab.id)?.loading };
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    const saved = readTab(tab.id)?.saved === BLUE_TEXT;
+    await vi.advanceTimersByTimeAsync(100);
+    const { canvas } = backOnCanvas(tab, BLUE);
+
+    expect({ reloaded, saved, ...endOf(canvas) })
+      .toEqual({ reloaded: { reads: 1, content: BLUE_TEXT, loading: false }, saved: true, redPushes: 0, handed: BLUE });
+  });
+
+  test("a stroke's push left in doubt by its socket's loss with no canvas bound, then Reload from disk takes the disk's scene while the session dials again: the next socket's first snapshot, holding changes the authority has not written, still judges the push in doubt, and the tab reads unsaved with its change unflushed until a clean flush", async () => {
+    filesRoute(WRITTEN);
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
+    const tab = installBoard();
+    const { session, canvas, sock } = strokeOnTheWire(tab);
+    session.unbindCanvas(canvas);
+    sock.closeFromServer(1006);
+    const inDoubt = readTab(tab.id)?.unresolvedLivePush === true;
+    await reloadFromDisk(tab);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, dirty: true }));
+    const judged = { unflushed: isLocalUnflushed(tab.id), unsaved: readTab(tab.id)?.unresolvedLiveSave === true };
+    next.frame({ type: "flush", dirty: false, mtime_ns: "5000000000" });
+    const flushed = { unflushed: isLocalUnflushed(tab.id), unsaved: readTab(tab.id)?.unresolvedLiveSave === true };
+
+    expect({ inDoubt, resolved: resolve.mock.calls.map((c) => c[1]), judged, flushed })
+      .toEqual({ inDoubt: true, resolved: ["reload"], judged: { unflushed: true, unsaved: true }, flushed: { unflushed: false, unsaved: false } });
   });
 });

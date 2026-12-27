@@ -1942,17 +1942,25 @@ export class SceneSession {
   /// closure does not establish its outcome. Called at close and at the next
   /// socket's first snapshot. The appState of a discarded push stays this
   /// window's claim.
+  ///
+  /// With no board bound, a push on the wire that a Reload gave up
+  /// (`tookDisk`) is retained as nothing: its parts are of the scene the
+  /// person gave up, and as claims they would pass to the life's next
+  /// session through the record and be offered over the disk's scene. A
+  /// bound board only drops its marks of them, and offers again only what it
+  /// still holds.
   private releaseUnaccepted(): void {
     const wire = this.unacked;
     const queued = this.queued;
     this.unacked = null;
+    const kept = this.binding === null && wire?.tookDisk === true ? null : wire;
     const elements = [
-      ...(wire?.elements.values() ?? []),
+      ...(kept?.elements.values() ?? []),
       ...(queued?.elements.values() ?? []),
     ];
     const files =
-      wire?.files !== null && wire?.files !== undefined
-        ? { ...wire.files, ...(queued?.files ?? {}) }
+      kept?.files !== null && kept?.files !== undefined
+        ? { ...kept.files, ...(queued?.files ?? {}) }
         : (queued?.files ?? undefined);
     if (elements.length === 0 && files === undefined) return;
     if (this.binding) {
@@ -2351,10 +2359,14 @@ export class SceneSession {
     }
     // Elements and files handed back with no board are of that scene too,
     // the pushes they came from among what the person gave up. A load or a
-    // release that follows would otherwise hand them to the record.
+    // release that follows would otherwise hand them to the record. With
+    // nothing left on the wire or queued the session's push has a known
+    // outcome, but only once its socket's snapshot is in: before it, a push
+    // an earlier socket or session left in doubt may sit unwritten in the
+    // authority, and that first snapshot judges it.
     if (this.unboundClaims !== null) {
       this.dropUnboundClaims();
-      if (!this.pushInFlight && this.queued === null) this.clearPushInFlight("settled");
+      if (this.haveSnapshot && !this.pushInFlight && this.queued === null) this.clearPushInFlight("settled");
     }
     if (keepsScene && this.binding !== null && this.haveSnapshot) {
       this.binding.replaceScene([...this.shadowElements.values()], this.sceneAppState(), this.shadowFiles);

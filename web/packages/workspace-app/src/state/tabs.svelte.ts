@@ -9823,12 +9823,12 @@ export type LiveSessionKind = {
   /// null for a life it keeps nothing for. A drawing's fences the write with
   /// the claim revision of the life's board.
   sourceWriteSent?: (tabId: string, lifetime: string) => unknown;
-  /// The write `token` fenced reached the tab of its life at the address,
-  /// renames and load it was sent over: it landed (`written`), or a live
-  /// session took it and could not write the file, naming the version it
-  /// holds the text at (`unflushed`). Any other answer, and one the tab no
-  /// longer stands for, calls nothing. A drawing's record retires the claims
-  /// the sent text covers.
+  /// The write `token` fenced reached the tab of its life at the address and
+  /// renames it was sent over, holding the text of the load it held then: it
+  /// landed (`written`), or a live session took it and could not write the
+  /// file, naming the version it holds the text at (`unflushed`). Any other
+  /// answer, and one the tab no longer stands for, calls nothing. A drawing's
+  /// record retires the claims the sent text covers.
   sourceWriteTaken?: (token: unknown, outcome: SourceWriteOutcome) => void;
 };
 
@@ -9867,9 +9867,9 @@ function fenceSourceWrite(t: FileTab): SourceWriteTokens {
   return tokens;
 }
 
-/// The answer `outcome` of a classic write fenced with `tokens` reached `now`, the tab of the write's life at the address and renames it went to (`tabOfWrite`) holding what it was sent over: each kind is told where the tab still holds the load the write was built over, which `holdsWhatWasSentOver` passes for a later load that left the same tokens.
+/// The answer `outcome` of a classic write fenced with `tokens` reached `now`, the tab of the write's life at the address and renames it went to (`tabOfWrite`) holding what it was sent over: each kind is told where no load installed into the tab since the write was built, the token the classic write's own fence keeps (`classicWriteRefusal`). A load that began and installed nothing (a failed read, or one that ended with the tab's text kept) leaves the tab taking the answer over the same buffer, so the answer is told; one that installed already gave up what the kinds held for the buffer it replaced (`LiveSessionKind.bufferReplaced`), and `holdsWhatWasSentOver` passes it where it left the same tokens.
 function sourceWriteTaken(tokens: SourceWriteTokens, now: FileTab, sent: SentOver, outcome: SourceWriteOutcome): void {
-  if (tabLoadVersions.get(now.id) !== sent.loads) return;
+  if (tabInstalledLoads.get(now.id) !== sent.installed) return;
   for (const { taken, token } of tokens) taken(token, outcome);
 }
 
