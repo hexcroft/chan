@@ -3847,6 +3847,45 @@ pub(super) mod move_renamed_step {
     }
 }
 
+/// Runs a test's step inside a move's rename job ([`rename_plans`]), on the
+/// blocking pool under the move's lease turned shared, once the lease's
+/// downgrade is done and before the record: once for each plan whose rename
+/// answered true, in the order renamed, keyed by that plan's source, while
+/// the publication of the move's record is still reserved
+/// ([`chan_workspace::RenameReservation`]). A step that waits for its test
+/// keeps the job, its lease and its reservation.
+#[cfg(test)]
+pub(super) mod move_downgraded_step {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` in the next move of `rel` under `root`, a transfer's
+    /// included, once its lease is turned shared and before its record,
+    /// where the rename of `rel` answered true.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
 /// Runs a test's step at the end of a delete's look ([`look_before_delete`]),
 /// on the blocking pool with nothing of the gate held, once the look reserved
 /// the removal of a file or a folder and before the delete's admission: for a
@@ -16885,7 +16924,10 @@ struct MoveRewrite {
 /// ([`ExclusiveLease::downgrade`](crate::path_gate::ExclusiveLease::downgrade)),
 /// always, whatever the renames answered; then, under the shared lease,
 /// each plan whose rename answered true told to `renamed` in the order
-/// renamed, and those renames, and only those, recorded once in that order
+/// renamed, a test build then running the step a test set for each of their
+/// sources in that order, the publication still reserved
+/// (`move_downgraded_step`), and those renames, and only those, recorded
+/// once in that order
 /// ([`chan_workspace::Workspace::record_renames`]), whose answer is their
 /// link rewrite's plan; then the reservation dropped, once the record has
 /// returned, or with no record where no rename answered true, so the rename
@@ -16933,6 +16975,12 @@ fn rename_plans(
         .collect();
     for plan in &recorded {
         renamed(plan);
+    }
+    // A test's step for each source renamed runs here, inside the job, the
+    // lease shared and the publication still reserved.
+    #[cfg(test)]
+    for plan in &recorded {
+        move_downgraded_step::run(workspace.root(), plan.from_path());
     }
     let plan = (!recorded.is_empty()).then(|| workspace.record_renames(&recorded));
     // The publication reserved at the comparison ends once the record has
@@ -50887,6 +50935,250 @@ mod text_safety_tests {
             ],
             "(arm, (the status, the answer) of the move in the gap, of the held move once let \
              go, n.md, m.md, z2.md)"
+        );
+    }
+
+    /// Hold the indexer of `state` once it has forgotten `forgotten` and
+    /// before it indexes `indexed`, the test standing in for the watcher,
+    /// which this app does not run. A hook is armed after the indexer's
+    /// apply of `forgotten` (`crate::indexer::test_hooks::on_after_apply`),
+    /// the removal of `forgotten` is sent on the app's index channel, and,
+    /// once the indexer says it is held at that hook, within ten seconds of
+    /// the real clock, the creation of `indexed` is sent: the indexer's
+    /// listener, a task apart from the worker the hook holds, queues it, and
+    /// the worker applies it once let go. The creation waits for that
+    /// arrival because the app's index channel holds one event
+    /// (`AppState::index_events_tx`): a send before the listener has taken
+    /// the event before it overwrites that event, the listener then reads a
+    /// lag, which asks for a full rebuild, so the removal is lost, the hook
+    /// never runs, and the rebuild indexes `indexed` from the disk. The
+    /// worker applies only what the listener queued, so the arrival proves
+    /// the listener took the removal. The answer is whether the indexer was
+    /// held there in time, nothing being sent after a removal that was not,
+    /// and the release end, which lets the indexer go once sent or dropped.
+    async fn indexer_held_after_forget(
+        state: &AppState,
+        workspace: &chan_workspace::Workspace,
+        forgotten: &str,
+        indexed: &str,
+    ) -> (bool, tokio::sync::oneshot::Sender<()>) {
+        let (arrived, mut at_hold) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        crate::indexer::test_hooks::on_after_apply(
+            &workspace.root().join(forgotten),
+            (arrived, held),
+        );
+        let event =
+            |kind: WatchKind, path: &str| WatchEvent::file(kind, path, workspace.generation());
+        let _ = state
+            .index_events_tx
+            .send(event(WatchKind::Removed, forgotten));
+        let forgot = within_ten_seconds(|| at_hold.try_recv().is_ok()).await;
+        if forgot {
+            let _ = state
+                .index_events_tx
+                .send(event(WatchKind::Created, indexed));
+        }
+        (forgot, release)
+    }
+
+    /// A move that plans its link rewrite while another move's rename waits
+    /// between that move's downgrade and its record plans it again before
+    /// its renames. The move of b.md, which links to t.md, to y.md is held
+    /// at its step after its downgrade, its rename done and not recorded,
+    /// and the indexer is held once it has forgotten b.md and before it
+    /// indexes y.md, so the graph knows neither name. The move of t.md into
+    /// the folder u plans meanwhile and is held at its gap. Let go, the first
+    /// move answers 200 and the rename log maps b.md to y.md; let go, the
+    /// move of t.md answers 200 with y.md rewritten to name u/t.md, and
+    /// nothing is held.
+    #[tokio::test]
+    async fn links_plan_sees_a_rename_recorded_after_its_downgrade() {
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
+        workspace.index_file("t.md").unwrap();
+        workspace.index_file("b.md").unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (entered, at_step) = tokio::sync::oneshot::channel();
+        super::move_downgraded_step::set(
+            workspace.root(),
+            "b.md",
+            Box::new(move || {
+                let _ = entered.send(());
+                let _ = wait.recv();
+            }),
+        );
+        let mut first = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"b.md","to":"y.md"}"#,
+                )
+                .await
+            }
+        });
+        at_move_seam("downgraded", "b.md", at_step, &mut first).await;
+        let (forgot, indexer) = indexer_held_after_forget(&state, &workspace, "b.md", "y.md").await;
+        let kinds = {
+            let graph = workspace.graph().unwrap();
+            (
+                graph.node_kind("b.md").unwrap(),
+                graph.node_kind("y.md").unwrap(),
+            )
+        };
+        let (second, release) = held_move(&state, "t.md", "u/t.md").await;
+        drop(go);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("the first move is answered once its step lets go")
+            .unwrap();
+        let log = recorded_renames(&workspace);
+        let second = release_move(second, release).await;
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        let y = read("y.md");
+        let _ = indexer.send(());
+        let moved = |from: &str, to: &str, rewritten: &[&str]| {
+            (
+                StatusCode::OK,
+                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+            )
+        };
+        assert_eq!(
+            (forgot, kinds, first, log, second, y, held_by_gate(&state)),
+            (
+                true,
+                (None, None),
+                moved("b.md", "y.md", &[]),
+                renames(&[("b.md", "y.md")]),
+                moved("t.md", "u/t.md", &["y.md"]),
+                Some("see [t](u/t.md)\n".to_owned()),
+                (0, true, true),
+            ),
+            "(the indexer held after its forget of b.md, the graph's node kinds at b.md and y.md \
+             then, (the status, the answer) of the first move, the rename log once it answered, \
+             (the status, the answer) of the move of t.md, y.md, what the gate holds)"
+        );
+    }
+
+    /// A move's planning reads the graph at one point. An earlier move has
+    /// renamed b.md, which links to t.md, to y.md and recorded it, and the
+    /// indexer is held once it has forgotten b.md and before it indexes
+    /// y.md. The move of t.md into the folder u is held in its planning
+    /// after its graph batches and inside their read: meanwhile an observer
+    /// on a connection of its own to the graph's database finds no node at
+    /// b.md or y.md, the indexer is let go, and the observer finds y.md
+    /// indexed, a file, with its link to t.md. The planning's own read of the
+    /// links into t.md then finds none. Let go, the move answers 200 with
+    /// y.md, the earlier move's destination, rewritten to name u/t.md, and
+    /// nothing is held.
+    #[tokio::test]
+    async fn links_plan_reads_one_graph_snapshot() {
+        use chan_workspace::{EdgeKind, NodeKind};
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("t.md", "t\n").unwrap();
+        workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
+        workspace.index_file("t.md").unwrap();
+        workspace.index_file("b.md").unwrap();
+        let earlier = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"b.md","to":"y.md"}"#,
+        )
+        .await;
+        let (forgot, indexer) = indexer_held_after_forget(&state, &workspace, "b.md", "y.md").await;
+        let target = ["t.md".to_owned()];
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (entered, at_hook) = tokio::sync::oneshot::channel();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let hook = chan_workspace::workspace::rewrite_preview_hooks::after_batches(&workspace, {
+            let seen = Arc::clone(&seen);
+            let target = target.clone();
+            move |snapshot| {
+                let _ = entered.send(());
+                let _ = wait.recv();
+                let sources = snapshot
+                    .edges_to(&target, &[EdgeKind::Link])
+                    .map(|edges| edges.into_iter().map(|edge| edge.src).collect::<Vec<_>>())
+                    .map_err(|error| error.to_string());
+                *seen.lock().unwrap() = Some(sources);
+            }
+        });
+        let mut moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"t.md","to":"u/t.md"}"#,
+                )
+                .await
+            }
+        });
+        at_move_seam("planning", "t.md", at_hook, &mut moving).await;
+        let observer =
+            chan_workspace::graph::GraphObserver::open(&workspace.paths().graph_db).unwrap();
+        let held_kinds = (
+            observer.node_kind("b.md").unwrap(),
+            observer.node_kind("y.md").unwrap(),
+        );
+        let _ = indexer.send(());
+        let found = within_ten_seconds(|| {
+            observer
+                .edges_to(&target, &[EdgeKind::Link])
+                .is_ok_and(|edges| edges.iter().any(|edge| edge.src == "y.md"))
+        })
+        .await;
+        let indexed_kind = observer.node_kind("y.md").unwrap();
+        drop(go);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+            .await
+            .expect("the move is answered once its planning lets go")
+            .unwrap();
+        drop(hook);
+        let planned = seen.lock().unwrap().clone();
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        let moved = |from: &str, to: &str, rewritten: &[&str]| {
+            (
+                StatusCode::OK,
+                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+            )
+        };
+        assert_eq!(
+            (
+                earlier,
+                forgot,
+                held_kinds,
+                found,
+                indexed_kind,
+                planned,
+                answer,
+                read("y.md"),
+                held_by_gate(&state),
+            ),
+            (
+                moved("b.md", "y.md", &[]),
+                true,
+                (None, None),
+                true,
+                Some(NodeKind::File),
+                Some(Ok(Vec::new())),
+                moved("t.md", "u/t.md", &["y.md"]),
+                Some("see [t](u/t.md)\n".to_owned()),
+                (0, true, true),
+            ),
+            "((the status, the answer) of the earlier move, the indexer held after its forget of \
+             b.md, the observer's node kinds at b.md and y.md then, the observer found y.md's \
+             link to t.md once the indexer was let go, its node kind at y.md then, the sources \
+             of the links into t.md the planning's own read found after that, (the status, the \
+             answer) of the move of t.md, y.md, what the gate holds)"
         );
     }
 
