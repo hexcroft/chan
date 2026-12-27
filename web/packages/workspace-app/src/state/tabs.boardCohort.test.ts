@@ -1208,6 +1208,7 @@ describe("an opted-in board whose move is answered before its first snapshot", (
     ["its move answered with a durable item after its hello: its session looks the old path up with the same id and resume=1", "after-hello"],
     ["its move's answer lost on its way after its hello: its session looks the old path up with the same id and resume=1", "lost"],
     ["in Source, its move answered with a durable item and its record's lookup echoed at the old path: back on its canvas, its session dials the old path with the same id and resume=1", "record-abort"],
+    ["in Source, its move answered by a server that names no items and its record's lookup echoed at the old path: back on its canvas, its session dials the old path with the same id and resume=1", "older-record-abort"],
     ["in Source, its move answered with a durable item and its record's lookup greeted: back on its canvas, its session takes the lookup over at the old path with the same id and resume=1", "takeover"],
     ["its move answered with an item that moved with no intent recorded after its hello: the session its host takes at the destination dials it with the same id and resume=1", "no-intent"],
     ["its move answered with a durable item after its first snapshot echoed its id: its session looks the old path up with the same id and resume=1 (control)", "echoed"],
@@ -1215,16 +1216,17 @@ describe("an opted-in board whose move is answered before its first snapshot", (
     const tab = installBoard();
     const { client, sock } = greetedBoard(tab);
     if (how === "echoed") sock.frame(echoedSnapshot(sock, [sceneElement("there")]));
-    if (how === "record-abort" || how === "takeover") toSource(tab);
+    const inSource = how === "record-abort" || how === "older-record-abort" || how === "takeover";
+    if (inSource) toSource(tab);
     const move = await sendMove();
-    await move.answer(how === "no-intent" ? "null" : how === "lost" ? "lost" : "durable");
+    await move.answer(how === "no-intent" ? "null" : how === "lost" ? "lost" : how === "older-record-abort" ? "older" : "durable");
     let dial: FakeSceneSocket;
     if (how === "no-intent") {
       hostAcquires(tab);
       dial = lastSceneSocket();
-    } else if (how === "record-abort" || how === "takeover") {
+    } else if (inSource) {
       const lookup = recordLookup(client);
-      if (how === "record-abort") lookup.frame(echoedSnapshot(lookup, [sceneElement("there")]));
+      if (how !== "takeover") lookup.frame(echoedSnapshot(lookup, [sceneElement("there")]));
       dial = backOnCanvas(tab).sock;
     } else {
       dial = nextDial();
