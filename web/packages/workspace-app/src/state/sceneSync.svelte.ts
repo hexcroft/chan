@@ -60,6 +60,7 @@ import {
   renamesFollowed,
   scheduleAutosave,
   setTabDocState,
+  tabInstalledLoadOf,
   tabLoadOf,
   UNRESOLVED_LIVE_PUSH_REASON,
   withholdLiveSave,
@@ -4120,9 +4121,10 @@ class RecordFollow {
   /// file is gone from where the tab is (`absent`); at a destination the
   /// probe proved nothing there, which stops the board with the tab where it
   /// is. Any other answer, one that comes after the attempt, the target,
-  /// the tab's address or its count changed, or after a load of the tab began
-  /// (`tabLoadOf`), which read the file itself, proves nothing, and the phase
-  /// is dialed again in backoff. So does a read with no answer within the
+  /// the tab's address or its count changed, after a load of the tab began
+  /// (`tabLoadOf`), which read the file itself, or after a load already
+  /// reading as the read went out installed its text (`tabInstalledLoadOf`),
+  /// proves nothing, and the phase is dialed again in backoff. So does a read with no answer within the
   /// attach bound: the attempt passes, and an answer that comes later is of
   /// none.
   private checkRefusal(target: string): void {
@@ -4135,6 +4137,7 @@ class RecordFollow {
     const address = tab.path;
     const renames = renamesFollowed(tab.id);
     const loads = tabLoadOf(tab.id);
+    const installed = tabInstalledLoadOf(tab.id);
     this.closeSocket();
     this.clearAttachTimer();
     const attempt = ++this.attempts;
@@ -4148,7 +4151,9 @@ class RecordFollow {
       const now = tabOfRecord(record);
       const current = record.follow === follow && follow.target === target && now !== null && now.path === address &&
         renamesFollowed(now.id) === renames && tabLoadOf(now.id) === loads;
-      if (!gone || !current) this.redial();
+      // A Reload begun before the read went out counts as the same load, and may have installed the file's text since.
+      const reloaded = now !== null && tabInstalledLoadOf(now.id) !== installed;
+      if (!gone || !current || reloaded) this.redial();
       else if (follow.phase === "probe") stopRecord(record);
       else this.absentAtOldPath();
     });

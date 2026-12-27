@@ -3971,6 +3971,11 @@ export function tabLoadOf(tabId: string): number | undefined {
 
 /// The load whose text each tab holds, by tab id: the generation (`tabLoadVersions`) of the last load that installed into it. A read that fails, is cut off or is superseded installs nothing and leaves this as it was, so a classic write built over the buffer such a read left is still that buffer's write (`classicWriteAdmitted`).
 const tabInstalledLoads = new Map<string, number>();
+
+/// The load whose text tab `tabId` holds (`tabInstalledLoads`), undefined before any installed. A read of the tab's file asked while a load was already reading says nothing of the text that load installs once it is answered, which `tabLoadOf` alone, counted as the load began, does not tell.
+export function tabInstalledLoadOf(tabId: string): number | undefined {
+  return tabInstalledLoads.get(tabId);
+}
 const tabLoadControllers = new Map<string, AbortController>();
 /// Tabs whose last read failed for a reason other than a missing file while
 /// they held no buffer, as a first open does. Such a tab's buffer is not the

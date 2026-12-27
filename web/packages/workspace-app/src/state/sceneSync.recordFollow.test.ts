@@ -824,6 +824,86 @@ describe("a board's record that waits on its socket or on its read", () => {
     expect({ missing: readTab(tab.id)?.fileMissing != null, token: readTab(tab.id)?.savedMtimeNs, path: readTab(tab.id)?.path })
       .toEqual({ missing: false, token: "3000000000", path: A });
   });
+
+  /// A Reload of the tab whose read is held until `install` lets it answer with the file's text and the time 3000000000; `done` is the Reload's end.
+  async function heldReload(tab: FileTab): Promise<{ install(): void; done: Promise<unknown> }> {
+    let answer: () => void = () => {};
+    vi.spyOn(api, "readStream").mockImplementation(() => new Promise((resolve) => {
+      answer = () => resolve({ path: A, content: SCENE_BUFFER, mtime: 3, mtime_ns: "3000000000", writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    }));
+    const done = reloadTabFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readTab(tab.id)?.loading, "fixture: the Reload reads").toBe(true);
+    return { install: () => answer(), done };
+  }
+
+  /// Move time on until a socket is dialed after the ones there are now, or the backoff's cap has passed twice with none: each dial made, at most one.
+  function dialedNext(): ReturnType<typeof dialOf>[] {
+    const dials = sceneSockets.length;
+    for (let waited = 0; sceneSockets.length === dials && waited < WS_RECONNECT_BACKOFF_MAX_MS * 2; waited += 50) vi.advanceTimersByTime(50);
+    return sceneSockets.slice(dials).map(dialOf);
+  }
+
+  /// What the person sees of the tab once the refusal's read answered: whether it is missing its file, its file time, whether it reads unsaved and whether its save line says something.
+  const afterRead = (tab: FileTab) => ({
+    missing: readTab(tab.id)?.fileMissing != null,
+    token: readTab(tab.id)?.savedMtimeNs,
+    unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
+    line: lineShows(tab),
+  });
+
+  test.each([
+    ["of the old path", "lookup"],
+    ["of the destination its lookup named, as a probe", "probe"],
+  ] as const)("a Reload begun before a refused attach %s, whose read is still out when the Reload installs the file's text: the read's 404 leaves the tab with its file and the Reload's file time, stops nothing, and the same phase is dialed again with the board's id", async (_case, phase) => {
+    const reads = holdReads();
+    const tab = installBoard();
+    const { sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    toSource(tab);
+    let refused = greetedFollowDial(nextDial(), A, client);
+    if (phase === "probe") {
+      refused.frame(moved(A, B, client, intent(1), true));
+      refused = greetedFollowDial(nextDial(), B, client);
+    }
+    const reload = await heldReload(tab);
+    refused.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    refused.closeFromServer(1008);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads.paths(), "fixture: the refusal's read is out").toEqual([phase === "probe" ? B : A]);
+    reload.install();
+    await reload.done;
+    expect(readTab(tab.id)?.savedMtimeNs, "fixture: the Reload installed the file").toBe("3000000000");
+    reads.answer(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const seen = afterRead(tab);
+
+    expect({ seen, dialed: dialedNext(), path: readTab(tab.id)?.path })
+      .toEqual({ seen: { missing: false, token: "3000000000", unsaved: false, line: false }, dialed: [followDial(phase === "probe" ? B : A, client)], path: A });
+  });
+
+  test("a refused attach whose read of the old path answers 404 while a Reload begun after the refusal still reads: the tab is not missing its file and keeps its file time (control)", async () => {
+    const reads = holdReads();
+    const tab = installBoard();
+    const { sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    toSource(tab);
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    const token = readTab(tab.id)!.savedMtimeNs;
+    expect(token, "fixture: the tab names the file's time").not.toBeNull();
+    lookup.frame({ type: "error", reason: "attach-failed", message: "attach-failed" });
+    lookup.closeFromServer(1008);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads.paths(), "fixture: the read of the old path is out").toEqual([A]);
+    const reload = await heldReload(tab);
+    reads.answer(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const seen = afterRead(tab);
+    reload.install();
+    await reload.done;
+
+    expect({ seen, dialed: dialedNext() }).toEqual({ seen: { missing: false, token, unsaved: false, line: false }, dialed: [followDial(A, client)] });
+  });
 });
 
 describe("a live board's session that hands its follow to the record", () => {
