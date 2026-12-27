@@ -583,6 +583,11 @@ pub enum RewriteStep {
 /// the second.
 const REWRITE_KEYS_PER_QUERY: usize = 500;
 
+/// How many pairs, or entries of the rename log, the one-pass redirect of
+/// [`Workspace::preview_rewrite`] ([`redirected`]) works through between two
+/// asks of its cancel.
+const REDIRECT_PAIRS_PER_POLL: usize = 1024;
+
 /// The link rewrite of a move, planned before any of its renames
 /// ([`Workspace::preview_rewrite`]): the rename log's revision as planning
 /// read it with the log, each planned item, and the notes to visit, each
@@ -1960,7 +1965,10 @@ pub mod rebuild_hooks {
 /// hook runs once, on the planning's own thread, in the next planning of
 /// that workspace that reads the graph, and the guard [`after_batches`]
 /// returns removes a hook no planning ran; a fault holds while the guard
-/// [`fail_graph`] returns lives.
+/// [`fail_graph`] returns lives. [`allowance_reads`] counts the plannings of
+/// a workspace that took their pin allowance, kept by graph directory too.
+/// [`graph_checkouts`] counts those that reached their graph checkout, kept
+/// the same way.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod rewrite_preview_hooks {
@@ -1972,8 +1980,11 @@ pub mod rewrite_preview_hooks {
     use std::sync::{LazyLock, Mutex, PoisonError};
 
     type Hook = Box<dyn FnOnce(&GraphSnapshot<'_>) + Send>;
+    type Counts = LazyLock<Mutex<HashMap<PathBuf, usize>>>;
     static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
     static FAULTS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    static ALLOWANCE_READS: Counts = LazyLock::new(Default::default);
+    static CHECKOUTS: Counts = LazyLock::new(Default::default);
 
     /// Removes its hook if no planning ran it.
     pub struct HookGuard(PathBuf);
@@ -2023,6 +2034,43 @@ pub mod rewrite_preview_hooks {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone());
         FaultGuard(key)
+    }
+
+    /// How many plannings of `workspace` took their pin allowance, from a
+    /// budget set for it or from the descriptor table.
+    pub fn allowance_reads(workspace: &Workspace) -> usize {
+        count_in(&ALLOWANCE_READS, workspace)
+    }
+
+    pub(super) fn allowance_read(workspace: &Workspace) {
+        record_in(&ALLOWANCE_READS, workspace);
+    }
+
+    /// How many plannings of `workspace` reached their graph checkout, past
+    /// the cancel asked just before it.
+    pub fn graph_checkouts(workspace: &Workspace) -> usize {
+        count_in(&CHECKOUTS, workspace)
+    }
+
+    pub(super) fn checkout(workspace: &Workspace) {
+        record_in(&CHECKOUTS, workspace);
+    }
+
+    fn count_in(counts: &Counts, workspace: &Workspace) -> usize {
+        counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&workspace.paths.graph_dir)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_in(counts: &Counts, workspace: &Workspace) {
+        *counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(workspace.paths.graph_dir.clone())
+            .or_default() += 1;
     }
 
     pub(super) fn before_batch(workspace: &Workspace) -> Result<()> {
@@ -5387,6 +5435,8 @@ impl Workspace {
     /// it ([`RewritePreview`]). `plans` are the move's plans, in the order
     /// they will be renamed, recorded nowhere. In this order:
     ///
+    /// - `cancelled` is asked, a yes being [`ChanError::Cancelled`] before
+    ///   anything is read: not the descriptor table, the log or the graph;
     /// - the allowance of identity pins is read once, from one snapshot of
     ///   the process's descriptor table (`fd_budget::rewrite_pin_allowance`):
     ///   the lesser of 256 and the descriptors free beyond the 64 a reindex
@@ -5397,13 +5447,16 @@ impl Workspace {
     /// - the keys are every old path of the log as read and of the plans'
     ///   pairs, with the stems of the `.md` pairs: the keys a
     ///   [`RewritePlan`] recorded from that log and those plans asks the
-    ///   graph about;
-    /// - where there is a key, the graph's link edges into the keys are read
-    ///   in one snapshot ([`GraphView::snapshot`]), one reader checkout and
-    ///   one read transaction, in batches of at most 500 keys, `cancelled`
-    ///   asked before each (a yes is [`ChanError::Cancelled`]); a graph that
-    ///   cannot be opened, a checkout that times out or a batch that fails is
-    ///   the error, and no part of the listing is answered;
+    ///   graph about. The plans' pairs are redirected into the log as read
+    ///   in one pass, `cancelled` asked before each 1024 pairs or log
+    ///   entries (a yes is [`ChanError::Cancelled`]);
+    /// - where there is a key, `cancelled` is asked once more just before the
+    ///   checkout, then the graph's link edges into the keys are read in one
+    ///   snapshot ([`GraphView::snapshot`]), one reader checkout and one read
+    ///   transaction, in batches of at most 500 keys, `cancelled` asked
+    ///   before each (a yes is [`ChanError::Cancelled`]); a graph that cannot
+    ///   be opened, a checkout that times out or a batch that fails is the
+    ///   error, and no part of the listing is answered;
     /// - the candidates are the source of each edge, taken through the log as
     ///   read (one lookup, the source itself where the log maps none), each
     ///   file a plan moves, at its old path, and each path the log as read
@@ -5455,17 +5508,25 @@ impl Workspace {
     /// writer puts at its new one; on the Windows folder path the reopen
     /// after the renames compares it with its record instead. It changes
     /// nothing: no file, no graph row, neither the log nor its revision. Its
-    /// cost is one graph statement per 500 keys, all on the one checkout,
-    /// which waits at most 2 s, then one look per candidate that is not
-    /// live, and a read of each recorded file; it holds at most the
-    /// allowance of open handles, until the preview and its targets let
-    /// them go.
+    /// cost is the one-pass redirect of the plans' pairs into the log, linear
+    /// in the log and the pairs, then one graph statement per 500 keys, all
+    /// on the one checkout, which waits at most 2 s, then one look per
+    /// candidate that is not live, and a read of each recorded file; it
+    /// holds at most the allowance of open handles, until the preview and
+    /// its targets let them go.
     pub fn preview_rewrite(
         &self,
         plans: &[RenamePlan],
         live: &dyn Fn(&str) -> bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<RewritePreview> {
+        // A planning asked past its cutoff reads nothing: not the descriptor
+        // table, the log or the graph.
+        if cancelled() {
+            return Err(ChanError::Cancelled);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        rewrite_preview_hooks::allowance_read(self);
         #[cfg(any(test, feature = "test-hooks"))]
         let allowance = rewrite_pin_hooks::allowance(self)
             .unwrap_or_else(crate::fd_budget::rewrite_pin_allowance);
@@ -5492,11 +5553,8 @@ impl Workspace {
             .collect();
 
         // The keys of the plan `record_renames` would answer for these plans
-        // over the log as read.
-        let mut effective = log.clone();
-        for (old, new) in items.iter().flat_map(|item| &item.pairs) {
-            redirect(&mut effective, old, new);
-        }
+        // over the log as read, in one pass that asks the cancel as it goes.
+        let effective = redirected(&log, items.iter().flat_map(|item| &item.pairs), cancelled)?;
         let mut keys: Vec<String> = RewritePlan::new(effective, std::iter::empty())
             .augmented
             .into_keys()
@@ -5506,6 +5564,12 @@ impl Workspace {
         let mut reached: std::collections::BTreeMap<String, PlannedCandidate> =
             std::collections::BTreeMap::new();
         if !keys.is_empty() {
+            // Asked again before the checkout, which can wait 2 s.
+            if cancelled() {
+                return Err(ChanError::Cancelled);
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            rewrite_preview_hooks::checkout(self);
             let edges = self.graph()?.snapshot(|snapshot| {
                 let mut edges = Vec::new();
                 for batch in keys.chunks(REWRITE_KEYS_PER_QUERY) {
@@ -8560,6 +8624,66 @@ fn redirect(map: &mut HashMap<String, String>, old: &str, new: &str) {
         }
     }
     map.insert(old.to_string(), new.to_string());
+}
+
+/// The map [`redirect`] leaves after redirecting each pair of `pairs`, in
+/// order, into a copy of `log`, made in one pass: O(|log| + pairs), where
+/// the pair-by-pair redirect walks the whole map for each pair. `cancelled`
+/// is asked before each run of [`REDIRECT_PAIRS_PER_POLL`] pairs and before
+/// each run of that many entries of `log`, a yes being
+/// [`ChanError::Cancelled`].
+///
+/// A step `(old, new)` of `redirect` makes every value equal to `old` into
+/// `new`, then sets `old` to `new`, overwriting what `old` held; the entry
+/// it sets is not touched by its own step. So a value is mapped by each
+/// later step whose `old` it equals, one step at a time: a chain follows
+/// (`a -> b` then `b -> c` leaves `a -> c` and `b -> c`), a swap `(a, b),
+/// (b, a)` leaves `a -> a` and `b -> a`, a key set twice keeps its last
+/// pair's value as the steps after that pair map it, and a pair `(a, a)`
+/// leaves `a -> a`.
+///
+/// The pairs are walked once from the last. `onward` maps a value to where
+/// the steps after the one at hand take it (a value it lacks stays as it
+/// is), so a step's key ends at its `new` taken through `onward`, and from
+/// that step back a value equal to its `old` ends there too. The first
+/// step the walk meets for a key is the key's last, whose value it keeps.
+/// An entry of `log` whose key no step sets ends at its value taken through
+/// `onward`, which by then holds every step.
+fn redirected<'a>(
+    log: &HashMap<String, String>,
+    pairs: impl IntoIterator<Item = &'a (String, String)>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<HashMap<String, String>> {
+    let pairs: Vec<&'a (String, String)> = pairs.into_iter().collect();
+    let mut onward: HashMap<&str, &str> = HashMap::new();
+    let mut inserted: HashMap<&str, &str> = HashMap::new();
+    for (step, (old, new)) in pairs.into_iter().rev().enumerate() {
+        if step % REDIRECT_PAIRS_PER_POLL == 0 && cancelled() {
+            return Err(ChanError::Cancelled);
+        }
+        let fin = onward.get(new.as_str()).copied().unwrap_or(new.as_str());
+        onward.insert(old.as_str(), fin);
+        inserted.entry(old.as_str()).or_insert(fin);
+    }
+    let mut map = HashMap::with_capacity(log.len() + inserted.len());
+    for (entry, (key, value)) in log.iter().enumerate() {
+        if entry % REDIRECT_PAIRS_PER_POLL == 0 && cancelled() {
+            return Err(ChanError::Cancelled);
+        }
+        if !inserted.contains_key(key.as_str()) {
+            let value = onward
+                .get(value.as_str())
+                .copied()
+                .unwrap_or(value.as_str());
+            map.insert(key.clone(), value.to_string());
+        }
+    }
+    map.extend(
+        inserted
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+    Ok(map)
 }
 
 /// Read the persisted rename log from `graph_dir/rename_log.json`.
@@ -16331,6 +16455,262 @@ mod tests {
         assert!(
             unreadable.is_err(),
             "a preview of an unreadable graph answered: {unreadable:?}"
+        );
+    }
+
+    /// A preview asks its cancel before it reads anything: with no plan and
+    /// an empty log, where nothing after would ask it, a cancel that answers
+    /// yes is `Cancelled` at its first poll; with a plan of 4000 pairs while
+    /// another thread holds the rename log's mutex, it is `Cancelled` at its
+    /// first poll without waiting for the mutex. Neither takes its pin
+    /// allowance, so the descriptor table is not scanned either.
+    #[test]
+    fn a_preview_cancelled_at_its_start_reads_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"a\n")]);
+        let mut plan = workspace
+            .plan_rename("a.md", "b.md", None, &never_cancelled)
+            .unwrap();
+        plan.renamed = (0..4000)
+            .map(|i| (format!("d/{i}.md"), format!("e/{i}.md")))
+            .collect();
+
+        let reads = || rewrite_preview_hooks::allowance_reads(&workspace);
+
+        let read = reads();
+        let polls = std::cell::Cell::new(0);
+        let answer = workspace.preview_rewrite(&[], &|_| false, &|| {
+            polls.set(polls.get() + 1);
+            true
+        });
+        let empty = (
+            (matches!(answer, Err(ChanError::Cancelled)), polls.get()),
+            reads() - read,
+        );
+
+        // The planning runs on its own thread while this one holds the log's
+        // mutex; its answer is read for at most 5 s before the mutex goes.
+        let read = reads();
+        let (sent, answered) = std::sync::mpsc::channel();
+        let held = workspace.rename_log.lock().unwrap();
+        let planning = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || {
+                let polls = std::cell::Cell::new(0);
+                let answer = workspace.preview_rewrite(&[plan], &|_| false, &|| {
+                    polls.set(polls.get() + 1);
+                    true
+                });
+                let cancelled = matches!(answer, Err(ChanError::Cancelled));
+                let _ = sent.send((cancelled, polls.get()));
+            }
+        });
+        let locked = answered.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        planning.join().unwrap();
+        let locked = (locked, reads() - read);
+
+        assert_eq!(
+            (empty, locked),
+            (((true, 1), 0), (Ok((true, 1)), 0)),
+            "a preview with no plan, and one under a held log, as ((cancelled, polls), \
+             allowance reads)"
+        );
+    }
+
+    /// A preview asks its cancel before it takes a graph reader: over a plan
+    /// of 4000 pairs and an empty log, a yes at its first poll, at a poll
+    /// inside the redirect of the pairs into the log, or at the poll just
+    /// before the checkout is `Cancelled` with no checkout taken; never
+    /// cancelled, it answers and takes one.
+    #[test]
+    fn a_preview_cancelled_before_its_graph_reads_takes_no_reader() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"a\n")]);
+        let mut plan = workspace
+            .plan_rename("a.md", "b.md", None, &never_cancelled)
+            .unwrap();
+        plan.renamed = (0..4000)
+            .map(|i| (format!("d/{i}.md"), format!("e/{i}.md")))
+            .collect();
+        let plans = [plan];
+        let reached = || rewrite_preview_hooks::graph_checkouts(&workspace);
+        // The preview's answer, the polls it made and the checkouts it took,
+        // with a cancel that answers yes at the poll `yes` alone.
+        let preview = |yes: Option<usize>| {
+            let polls = std::cell::Cell::new(0);
+            let before = reached();
+            let answer = workspace.preview_rewrite(&plans, &|_| false, &|| {
+                polls.set(polls.get() + 1);
+                Some(polls.get()) == yes
+            });
+            let answer = match answer {
+                Ok(_) => "answered",
+                Err(ChanError::Cancelled) => "cancelled",
+                Err(_) => "failed",
+            };
+            (answer, polls.get(), reached() - before)
+        };
+
+        // The first poll, one per 1024 pairs of the redirect over the empty
+        // log, then the one before the checkout.
+        let before_checkout = 1 + 4000usize.div_ceil(REDIRECT_PAIRS_PER_POLL) + 1;
+        let first = preview(Some(1));
+        let in_redirect = preview(Some(3));
+        let at_checkout = preview(Some(before_checkout));
+        let (answered, polls, checkouts) = preview(None);
+        eprintln!("a preview never cancelled polled {polls} times");
+
+        assert_eq!(
+            (first, in_redirect, at_checkout, (answered, checkouts)),
+            (
+                ("cancelled", 1, 0),
+                ("cancelled", 3, 0),
+                ("cancelled", before_checkout, 0),
+                ("answered", 1)
+            ),
+            "previews cancelled at the first poll, in the redirect and before the checkout \
+             as (answer, polls, checkouts), and one never cancelled as (answer, checkouts)"
+        );
+    }
+
+    /// The one-pass redirect of a move's pairs into the rename log is the
+    /// log [`redirect`] leaves after each pair in turn: over 4000 pairs and
+    /// a log of 500 entries some of which the pairs meet, over chains across
+    /// items, over a swap, a key planned twice, a pair onto itself and a
+    /// pair onto an earlier pair's old path, and over pseudo-random series
+    /// of a dozen names where repeats, cycles and collisions with the log
+    /// all occur. It asks its cancel before each 1024 pairs and each 1024
+    /// log entries, stops at a yes, and asks nothing over no pair and an
+    /// empty log.
+    #[test]
+    fn a_redirected_log_is_the_log_redirected_one_pair_at_a_time() {
+        type Map = HashMap<String, String>;
+        fn sequential(log: &Map, pairs: &[(String, String)]) -> Map {
+            let mut map = log.clone();
+            for (old, new) in pairs {
+                redirect(&mut map, old, new);
+            }
+            map
+        }
+        fn spelled(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(old, new)| (old.to_string(), new.to_string()))
+                .collect()
+        }
+        // The cases whose one-pass map is not the pair-by-pair one.
+        let mut unequal: Vec<String> = Vec::new();
+        let mut check = |case: String, log: &Map, items: &[Vec<(String, String)>]| {
+            let one_pass = redirected(log, items.iter().flatten(), &never_cancelled);
+            if one_pass.ok() != Some(sequential(log, &items.concat())) {
+                unequal.push(case);
+            }
+        };
+
+        // Earlier renames into the moved folder, entries the pairs set
+        // again, entries onto a planned destination, and the rest apart.
+        let moved: Vec<(String, String)> = (0..4000)
+            .map(|i| (format!("d/{i}.md"), format!("e/{i}.md")))
+            .collect();
+        let mut log = Map::new();
+        log.extend((0..100).map(|j| (format!("old/{j}.md"), format!("d/{j}.md"))));
+        log.extend((1000..1050).map(|j| (format!("d/{j}.md"), format!("f/{j}.md"))));
+        log.extend((2000..2010).map(|j| (format!("g/{j}.md"), format!("e/{j}.md"))));
+        log.extend((0..340).map(|j| (format!("x/{j}.md"), format!("y/{j}.md"))));
+        assert_eq!(log.len(), 500);
+        check(
+            "(a) 4000 pairs over 500 entries".to_string(),
+            &log,
+            std::slice::from_ref(&moved),
+        );
+
+        check(
+            "(b) chains across items".to_string(),
+            &Map::from([
+                ("p".to_string(), "a".to_string()),
+                ("q".to_string(), "c".to_string()),
+            ]),
+            &[
+                spelled(&[("a", "b")]),
+                spelled(&[("b", "c")]),
+                spelled(&[("c", "d"), ("x", "a")]),
+            ],
+        );
+
+        let overlapped = Map::from([
+            ("p".to_string(), "a".to_string()),
+            ("q".to_string(), "b".to_string()),
+            ("a".to_string(), "z".to_string()),
+        ]);
+        for (case, pairs) in [
+            ("(c) a swap", spelled(&[("a", "b"), ("b", "a")])),
+            (
+                "(c) a key planned twice",
+                spelled(&[("a", "b"), ("a", "c")]),
+            ),
+            ("(c) a pair onto itself", spelled(&[("a", "a")])),
+            (
+                "(c) a pair onto an earlier old",
+                spelled(&[("a", "b"), ("c", "a")]),
+            ),
+        ] {
+            check(case.to_string(), &overlapped, &[pairs]);
+        }
+
+        // A fixed-seed linear congruential generator over 12 names.
+        let names: Vec<String> = (0..12).map(|i| format!("n{i}.md")).collect();
+        for seed in 0..20u64 {
+            let mut state = seed;
+            let mut next = |bound: usize| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as usize % bound
+            };
+            let log: Map = (0..next(21))
+                .map(|_| (names[next(12)].clone(), names[next(12)].clone()))
+                .collect();
+            let series: Vec<(String, String)> = (0..next(301))
+                .map(|_| (names[next(12)].clone(), names[next(12)].clone()))
+                .collect();
+            let items: Vec<Vec<(String, String)>> =
+                series.chunks(next(40) + 1).map(<[_]>::to_vec).collect();
+            eprintln!(
+                "series {seed}: {} pairs in {} items over {} entries",
+                series.len(),
+                items.len(),
+                log.len()
+            );
+            check(format!("(d) series {seed}"), &log, &items);
+        }
+
+        let counted = |log: &Map, pairs: &[(String, String)], yes: bool| {
+            let polls = std::cell::Cell::new(0);
+            let answer = redirected(log, pairs, &|| {
+                polls.set(polls.get() + 1);
+                yes
+            });
+            (answer, polls.get())
+        };
+        let (_, never) = counted(&log, &moved, false);
+        let (answer, polls) = counted(&log, &moved, true);
+        let yes_first = (matches!(answer, Err(ChanError::Cancelled)), polls);
+        let (answer, polls) = counted(&Map::new(), &[], false);
+        let nothing = (answer.ok().map(|map| map.len()), polls);
+
+        assert_eq!(
+            (unequal, never, yes_first, nothing),
+            (
+                Vec::<String>::new(),
+                4000usize.div_ceil(REDIRECT_PAIRS_PER_POLL)
+                    + 500usize.div_ceil(REDIRECT_PAIRS_PER_POLL),
+                (true, 1),
+                (Some(0), 0)
+            ),
+            "(cases unequal to the pair-by-pair redirect, polls never cancelled over 4000 \
+             pairs and 500 entries, a yes at the first poll as (cancelled, polls), no pair \
+             and no log as (entries, polls))"
         );
     }
 
