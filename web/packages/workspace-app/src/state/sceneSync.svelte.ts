@@ -1902,17 +1902,19 @@ export class SceneSession {
   /// SCENE_RELEASE_LINGER_MS so a canvas remount (cross-pane move) can
   /// re-acquire; an immediate release (tab close, rename rekey, file
   /// discard) detaches now, which also tells the server to flush
-  /// promptly. A release made while the tab loads ends the appState claim.
+  /// promptly. A release made while the tab loads hands what the session
+  /// claims to the record as any release does: the load's install puts the
+  /// file in the place of the buffer the claims were picked on and retires
+  /// them there (`bufferReplaced`), while a load that installs nothing (a
+  /// refusal, a stale or failed read, a missing file with the text kept)
+  /// leaves them for the life's next session, since only the person's choice
+  /// of the file's text gives them up.
   /// `leavingPath` says a rename is taking the tab from this session's path.
   /// `untilAnswered`, at a release at once of a board that leaves for
   /// Source, keeps the socket of a push on the wire for its answer, or of a
   /// push acked and not yet written for its flush (`awaitAnswerAfterRelease`).
   release(opts?: { immediate?: boolean; leavingPath?: boolean; untilAnswered?: boolean }): void {
     if (opts?.leavingPath) this.leavingPath = true;
-    // A tab that reads its file again puts the file in the place of the
-    // buffer a claim was picked on, so the claim ends with that buffer: the
-    // session its host acquires again inside the linger replays none of it.
-    if (this.tab.loading) this.narrowAppStateClaim(null);
     if (opts?.immediate) {
       this.destroy(opts.untilAnswered === true);
       return;
@@ -4158,6 +4160,13 @@ registerLiveSessionKind({
       record.client = null;
       record.admitted = false;
     }
+  },
+  // The file's text the person chose replaced the buffer the claims of that
+  // very life were picked on, so none of them is offered again. A newer life
+  // under the same tab id keeps its own.
+  bufferReplaced(tabId: string, lifetime: string) {
+    const record = boardRecords.get(lifetime);
+    if (record !== undefined && record.tabId === tabId) retireClaims(record, Infinity);
   },
   diskConflictAt(tabId: string) {
     return registry.get(tabId)?.diskConflictAt();

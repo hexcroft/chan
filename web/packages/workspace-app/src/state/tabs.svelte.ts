@@ -4412,6 +4412,8 @@ async function loadTabContent(
     t.refusedUnwritten = false;
     t.unresolvedLivePush = false;
     noteBufferEnded(t.id);
+    // Before the load's end lets a live session be taken for the tab again.
+    noteBufferReplaced(t);
     // A read that names the file's time gives the tab a token, so a Save
     // here's create only ends, on the tab's own path or a re-open's.
     if (namesFileTime(r)) t.createOnly = false;
@@ -9770,7 +9772,7 @@ export type LiveSessionKind = {
   /// either kind, what a released session of the tab kept for a push of its
   /// own that the server had not written ends: the file holds the tab's text.
   fallbackSaved: (tabId: string) => void;
-  /// `tabId` took the disk's content through a conflict's resolution, which runs no load: its buffer is the answer's, and the user discarded with it whatever of this window's the session still held for the buffer that went. A pump attaches again for the server's text. A drawing's session ends its appState claim and drops the push it had queued and the elements and files it holds for no board; with no session, the record of the tab's life retires the claims it holds. A load tells a session the same by releasing it while the tab loads.
+  /// `tabId` took the disk's content through a conflict's resolution, which runs no load: its buffer is the answer's, and the user discarded with it whatever of this window's the session still held for the buffer that went. A pump attaches again for the server's text. A drawing's session ends its appState claim and drops the push it had queued and the elements and files it holds for no board; with no session, the record of the tab's life retires the claims it holds. A load tells a kind the same at its install (`bufferReplaced`).
   tookDisk: (tabId: string) => void;
   /// A Reload `tabId` asked for was answered with a version older than a
   /// later writer's change its session heard, and the person made no edit
@@ -9795,6 +9797,13 @@ export type LiveSessionKind = {
   /// that the server had not written protects that buffer, and ends with it
   /// (`localUnflushed`).
   bufferEnded?: (tabId: string) => void;
+  /// A load's accepted install put the file's text in tab `tabId`'s buffer,
+  /// of life `lifetime`, in place of the one it held: the person's choice of
+  /// the file's text. Only there: a load that installs nothing, a close and a
+  /// resolution's answer call nothing. A drawing's record of that life, and
+  /// of no other life under the tab's id, retires the claims picked on the
+  /// buffer that went.
+  bufferReplaced?: (tabId: string, lifetime: string) => void;
   /// Does the kind hold the classic write of tab `tabId`'s life `lifetime`
   /// asked for now, whether or not a session of it lives? `saveHere` says the
   /// write is the person's Save here of the tab (`saveMissingTabHere`). A
@@ -9840,6 +9849,7 @@ const diskConflictQueries: ((tabId: string) => ConflictDisk | undefined)[] = [];
 const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const bufferEndedHooks: ((tabId: string) => void)[] = [];
+const bufferReplacedHooks: ((tabId: string, lifetime: string) => void)[] = [];
 const classicWriteHolds: ((tabId: string, lifetime: string, saveHere: boolean) => boolean)[] = [];
 /// Each kind's fence of a classic write, its two members kept as one pair, so a token goes back to the kind that made it.
 const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; taken: (token: unknown, outcome: SourceWriteOutcome) => void }[] = [];
@@ -9878,6 +9888,11 @@ function noteBufferEnded(tabId: string): void {
   for (const hook of bufferEndedHooks) hook(tabId);
 }
 
+/// Tell the live-session kinds that a load's install replaced the buffer of `t`'s life (`LiveSessionKind.bufferReplaced`).
+function noteBufferReplaced(t: FileTab): void {
+  for (const hook of bufferReplacedHooks) hook(t.id, t.tabLifetimeId);
+}
+
 /// Register a live-session kind, once per sync module at ITS module load.
 /// A kind answers for the tab ids it holds and defers on the rest, so the
 /// members run in registration order and the first non-classic answer wins.
@@ -9896,6 +9911,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.readConflictDisk) readConflictDiskHooks.push(kind.readConflictDisk);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
+  if (kind.bufferReplaced) bufferReplacedHooks.push(kind.bufferReplaced);
   if (kind.holdsClassicWrite) classicWriteHolds.push(kind.holdsClassicWrite);
   if (kind.sourceWriteSent && kind.sourceWriteTaken) sourceWriteFences.push({ sent: kind.sourceWriteSent, taken: kind.sourceWriteTaken });
 }

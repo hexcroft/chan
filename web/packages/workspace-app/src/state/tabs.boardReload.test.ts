@@ -1,0 +1,279 @@
+// @vitest-environment jsdom
+//
+// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does.
+//
+// Each write goes through the real files client, with fetch answered by hand. Run as a peer window, on fake time.
+
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { api } from "../api/client";
+import { ApiError } from "../api/errors";
+import { setFetchImpl } from "../api/transport";
+import type { FileResponse } from "../api/types";
+import {
+  bindFakeCanvas,
+  boardTab,
+  echoedSnapshot,
+  installSceneSockets,
+  lastSceneSocket,
+  removeSceneSockets,
+  sceneElement,
+  sceneSockets,
+  type FakeCanvas,
+  type FakeSceneSocket,
+} from "../__tests__/sceneSockets";
+import { readTab, resetLayout } from "../__tests__/tabs";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
+import {
+  acquireSceneSession,
+  releaseSceneSession,
+  resetSceneSyncForTests,
+  sceneBoardBack,
+  sceneBoardLeft,
+  type WireAppState,
+} from "./sceneSync.svelte";
+import {
+  closeTab,
+  conflictDialog,
+  forceReloadFromDisk,
+  reloadConflictedTab,
+  reopenClosedTab,
+  saveTabByPerson,
+  setTabContentByPerson,
+  type FileTab,
+} from "./tabs.svelte";
+
+const PANE = "pane-board-reload";
+const A = "boards/a.excalidraw";
+
+const WHITE = { viewBackgroundColor: "#ffffff" };
+const RED = { viewBackgroundColor: "#ff0000" };
+const BLUE = { viewBackgroundColor: "#0000ff" };
+const GRID = { gridModeEnabled: true };
+
+/// A drawing's text whose appState is `appState`, with an element where `element` names one.
+const drawing = (appState: WireAppState, element?: string) =>
+  JSON.stringify({ type: "excalidraw", version: 2, source: "test", elements: element === undefined ? [] : [sceneElement(element)], appState, files: {} });
+
+/// The text typed in Source: the background named blue.
+const TYPED = drawing(BLUE);
+
+/// The file's text a Reload reads: the background named blue, beside an element the file holds.
+const ON_DISK = drawing(BLUE, "on-disk");
+
+/// How the files route answers a write: its status and body.
+type WriteAnswer = { status: number; body: unknown };
+
+/// The write conflict, over the disk's side where `disk`.
+const conflict = (disk: boolean): WriteAnswer => ({
+  status: 409,
+  body: { error: "write conflict", code: "write_conflict", current_mtime: 3, current_mtime_ns: "3000000000", current_authority_version: 3, disk_conflicted: disk },
+});
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  localStorage.setItem("chan.scenesync", "1");
+  installSceneSockets();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(api, "read").mockImplementation(async (path: string) => ({ path, content: ON_DISK, mtime: 3, mtime_ns: "3000000000" }) as FileResponse);
+});
+
+afterEach(() => {
+  if (confirmState.open) resolveConfirm(false);
+  resetSceneSyncForTests();
+  removeSceneSockets();
+  setFetchImpl(null);
+  resetLayout([]);
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  localStorage.clear();
+});
+
+/// The files route as fetch reaches it: each write handed to fetch answered with `answer`; the paths written. Any other request is answered empty.
+function filesRoute(answer: WriteAnswer): string[] {
+  const puts: string[] = [];
+  setFetchImpl(async (input, init) => {
+    if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+    const url = new URL(input, "http://page.test");
+    puts.push(decodeURIComponent(url.pathname.slice(url.pathname.indexOf("/api/fs/") + "/api/fs/".length)));
+    return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } });
+  });
+  return puts;
+}
+
+/// Every load's read of the file: answered with the file's text and time, failed with `fails`, or, for the first read alone where `holdsFirst`, held until `release`; the paths read.
+function fileReads(how: { fails?: ApiError; holdsFirst?: boolean } = {}): { paths: string[]; release(): void } {
+  const paths: string[] = [];
+  const waiting: (() => void)[] = [];
+  vi.spyOn(api, "readStream").mockImplementation(async (path: string) => {
+    paths.push(path);
+    if (how.holdsFirst && paths.length === 1) await new Promise<void>((resolve) => waiting.push(resolve));
+    if (how.fails !== undefined) throw how.fails;
+    return { path, content: ON_DISK, mtime: 3, mtime_ns: "3000000000", writable: true } as Awaited<ReturnType<typeof api.readStream>>;
+  });
+  return { paths, release: () => { for (const go of waiting.splice(0)) go(); } };
+}
+
+/// A board tab at A in the layout, as the layout holds it.
+function installBoard(): FileTab {
+  const made = boardTab({ path: A });
+  resetLayout([made], { id: PANE });
+  return readTab(made.id)!;
+}
+
+/// A board taken live, its first snapshot echoed with the authority's appState white, then its socket lost.
+function boardDown(tab: FileTab): FakeCanvas {
+  const session = acquireSceneSession(tab)!;
+  const canvas = bindFakeCanvas(session);
+  const sock = lastSceneSocket();
+  sock.open();
+  sock.hello();
+  sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+  sock.closeFromServer(1006);
+  return canvas;
+}
+
+/// The person picks `appState` on the board.
+function pick(canvas: FakeCanvas, appState: WireAppState): void {
+  canvas.pendingAppState = appState;
+  canvas.flushPendingLocal();
+}
+
+/// The board leaves for Source as its host lets it go: at once, its socket kept only for a push's answer.
+function toSource(tab: FileTab): void {
+  sceneBoardLeft(readTab(tab.id)!);
+  readTab(tab.id)!.mode = "source";
+  releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+}
+
+/// A board picks red while its socket is down and leaves for Source at once, where the person types.
+function redThenSource(tab: FileTab): void {
+  pick(boardDown(tab), RED);
+  toSource(tab);
+  expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+}
+
+/// A Cmd+S of the tab as the layout holds it, its answer let in.
+async function cmdS(tab: FileTab): Promise<void> {
+  const saving = saveTabByPerson(readTab(tab.id)!);
+  await vi.advanceTimersByTimeAsync(0);
+  await saving;
+}
+
+/// The board back on its canvas from Source, a session taken and a board bound to it, and that session's first snapshot echoed with the authority's appState `held`: the board, and the socket.
+function backOnCanvas(tab: FileTab, held: WireAppState): { canvas: FakeCanvas; sock: FakeSceneSocket } {
+  readTab(tab.id)!.mode = "canvas";
+  sceneBoardBack(readTab(tab.id)!);
+  const session = acquireSceneSession(readTab(tab.id)!);
+  expect(session, "fixture: the board takes a session").not.toBeNull();
+  const canvas = bindFakeCanvas(session!);
+  const sock = lastSceneSocket();
+  sock.open();
+  sock.hello();
+  sock.frame(echoedSnapshot(sock, [], { appState: held }));
+  return { canvas, sock };
+}
+
+/// The appState of every push sent on any socket.
+const pushedAppStates = () => sceneSockets.flatMap((s) => s.frames("push")).map((f) => f.appState);
+
+/// What the board shows once it is back: the tab's text, every push sent on any socket, and the appState the board was last handed.
+const endOf = (tab: FileTab, canvas: FakeCanvas) => ({ content: readTab(tab.id)?.content, pushed: pushedAppStates(), handed: canvas.snapshots.at(-1)?.appState });
+
+describe("a board's claims once the person's Reload replaces the text typed in Source", () => {
+  test.each([
+    ["100 ms", "", 100],
+    ["300 ms", " (control)", 300],
+  ] as const)("red picked while the board's socket is down, Source at once with text typed and its Cmd+S refused as the conflict, then Reload, which reads the file and installs it; back on the canvas %s after the switch: no push at all, and the board is handed the file's blue%s", async (_case, _control, back) => {
+    const puts = filesRoute(conflict(false));
+    const reads = fileReads();
+    const tab = installBoard();
+    redThenSource(tab);
+    await cmdS(tab);
+    expect({ open: conflictDialog.open, disk: conflictDialog.diskConflicted }, "fixture: the question is over another writer's change").toEqual({ open: true, disk: false });
+    await reloadConflictedTab();
+    await vi.advanceTimersByTimeAsync(back);
+    const { canvas } = backOnCanvas(tab, BLUE);
+
+    expect({ puts, reads: reads.paths, ...endOf(tab, canvas) }).toEqual({ puts: [A], reads: [A], content: ON_DISK, pushed: [], handed: BLUE });
+  });
+
+  test("red picked while the board's socket is down, Source at once with text typed and its Cmd+S refused as the conflict over the disk's side, then Reload, which no session holds the path to resolve, reads the file and installs it; back on the canvas 100 ms after the switch: no push at all, and the board is handed the file's blue", async () => {
+    filesRoute(conflict(true));
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(404, "no session holds the path"));
+    const reads = fileReads();
+    const tab = installBoard();
+    redThenSource(tab);
+    await cmdS(tab);
+    expect({ open: conflictDialog.open, disk: conflictDialog.diskConflicted }, "fixture: the question is over the disk's side").toEqual({ open: true, disk: true });
+    await reloadConflictedTab();
+    await vi.advanceTimersByTimeAsync(100);
+    const { canvas } = backOnCanvas(tab, BLUE);
+
+    expect({ resolved: resolve.mock.calls.length, reads: reads.paths, ...endOf(tab, canvas) }).toEqual({ resolved: 1, reads: [A], content: ON_DISK, pushed: [], handed: BLUE });
+  });
+
+  test("red picked while the board's socket is down, Source at once with text typed, then Reload from disk, its question answered yes, which reads the file and installs it; back on the canvas 100 ms after the switch: no push at all, and the board is handed the file's blue", async () => {
+    const reads = fileReads();
+    const tab = installBoard();
+    redThenSource(tab);
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = confirmState.open;
+    resolveConfirm(true);
+    await reloading;
+    await vi.advanceTimersByTimeAsync(100);
+    const { canvas } = backOnCanvas(tab, BLUE);
+
+    expect({ asked, reads: reads.paths, ...endOf(tab, canvas) }).toEqual({ asked: true, reads: [A], content: ON_DISK, pushed: [], handed: BLUE });
+  });
+});
+
+describe("a board's claims under a tab closed and reopened while a Reload of its closed life reads", () => {
+  test("red picked, Source with text typed, its Cmd+S refused as the conflict and Reload's read held; the tab closed and reopened under its id, its board taking the grid while down and leaving for Source; the held read then answers: back on the canvas the reopened tab offers the grid alone, with no red", async () => {
+    filesRoute(conflict(false));
+    const reads = fileReads({ holdsFirst: true });
+    const tab = installBoard();
+    const life = tab.tabLifetimeId;
+    redThenSource(tab);
+    await cmdS(tab);
+    const reloading = reloadConflictedTab();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads.paths, "fixture: the Reload's read is out").toEqual([A]);
+    await closeTab(PANE, tab.id, { force: true });
+    expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    expect({ newLife: reopened.tabLifetimeId !== life, loading: reopened.loading }, "fixture: the reopened tab is another life, done loading").toEqual({ newLife: true, loading: false });
+    pick(boardDown(reopened), GRID);
+    toSource(reopened);
+    reads.release();
+    await reloading;
+    await vi.advanceTimersByTimeAsync(0);
+    const { sock } = backOnCanvas(reopened, WHITE);
+
+    expect({ offered: sock.frames("push").map((f) => f.appState), pushed: pushedAppStates() })
+      .toEqual({ offered: [{ ...WHITE, ...GRID }], pushed: [{ ...WHITE, ...GRID }] });
+  });
+});
+
+describe("a board's claims when the Reload replaces nothing", () => {
+  test.each([
+    ["its Cmd+S refused as the conflict and the question left unanswered", "unanswered"],
+    ["its Cmd+S refused as the conflict, then Reload, whose read fails", "failed"],
+  ] as const)("red picked while the board's socket is down, Source at once with text typed, %s; the Source text put back to the saved text, back on the canvas 100 ms after the switch: the next session offers red (control)", async (_case, how) => {
+    filesRoute(conflict(false));
+    const reads = fileReads({ fails: new ApiError(500, "the read failed") });
+    const tab = installBoard();
+    redThenSource(tab);
+    await cmdS(tab);
+    if (how === "failed") {
+      await reloadConflictedTab();
+      expect(reads.paths, "fixture: the Reload read the file").toEqual([A]);
+    }
+    expect(setTabContentByPerson(readTab(tab.id)!, readTab(tab.id)!.saved)).toBe("applied");
+    await vi.advanceTimersByTimeAsync(100);
+    const { sock } = backOnCanvas(tab, WHITE);
+
+    expect(sock.frames("push").map((f) => f.appState)).toEqual([{ ...WHITE, ...RED }]);
+  });
+});
