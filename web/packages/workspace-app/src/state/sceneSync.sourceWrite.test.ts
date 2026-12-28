@@ -902,6 +902,39 @@ describe("a board's background pick acked after the board left for Source", () =
 
     expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...WHITE, ...RED }, { ...GREEN, ...GRID }], redPushes: 2 });
   });
+
+  test("a pick whose push is out as the board leaves for Source, the board back on its canvas offering it again and the same key picked again to wait behind that offer; a Reload from disk through the session still out as the session degrades and another key is picked; the kept socket's ack and flush, then the offer's ack, which holds the push that waited for the Reload's answer, and a peer's newer background: once the Reload fails, the push that waited carries the later pick over the peer's background (control)", async () => {
+    let failReload: () => void = () => {};
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((_, reject) => {
+      failReload = () => reject(new ApiError(500, "disk on fire"));
+    }));
+    const tab = installBoard();
+    const sock = pickedWhileOut(tab, RED);
+    toSource(tab);
+    const { canvas, sock: back } = boardBack(tab);
+    snapshotOn(back, WHITE);
+    expect(pushedOn(back), "fixture: the new session offers the pick again").toEqual([{ ...WHITE, ...RED }]);
+    pick(canvas, BLUE);
+    const session = sceneSessionFor(tab.id)!;
+    expect(session.closeReading().queued, "fixture: the later pick waits behind the offer").toBe(true);
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirmState.open, "fixture: Reload from disk asks first").toBe(true);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolve.mock.calls.length, "fixture: the Reload's resolution is out").toBe(1);
+    session.degrade();
+    pick(canvas, { zenModeEnabled: true });
+    ackedAndFlushed(sock);
+    back.frame({ type: "push-ok", changed: true, version: 3 });
+    expect(pushedOn(back).length, "fixture: the push that waited is held for the Reload's answer").toBe(1);
+    back.frame({ type: "update", version: 4, elements: [], appState: GREEN });
+    failReload();
+    await reloading.catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...WHITE, ...RED }, { ...GREEN, ...BLUE }], redPushes: 2 });
+  });
 });
 
 describe("a board's first snapshot with no file time held as the board leaves for Source", () => {
