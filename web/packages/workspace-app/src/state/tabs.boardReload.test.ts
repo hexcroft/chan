@@ -883,6 +883,31 @@ describe("a board's check of its file after a refused attach, once Reload from d
     expect({ atWait, missing: readTab(tab.id)?.fileMissing != null, unchecked: holdsUncheckedFileText(readTab(tab.id)!) })
       .toEqual({ atWait: { reads: 2, unchecked: true }, missing: true, unchecked: false });
   });
+});
+
+describe("a board's check of its file after the watcher's word that it was removed, once Reload from disk resolves the disk conflict through the resolve route", () => {
+  afterEach(() => forgetFileChecksForTests());
+
+  /// The resolve route's answer to a Reload that takes the disk's scene, naming the file's time.
+  const TOOK_DISK = { path: A, content: drawing(WHITE), mtime: 4, mtime_ns: "4000000000", authority_version: 4, writable: true } as FileResponse;
+
+  /// Every read of the whole file parked until answered by hand: 404, or a failure that says nothing.
+  function parkReads(): { path: string; answer(how: "gone" | "failed"): void }[] {
+    const parked: { path: string; answer(how: "gone" | "failed"): void }[] = [];
+    vi.mocked(api.read).mockImplementation((path: string) => new Promise<FileResponse>((_resolve, reject) => {
+      parked.push({ path, answer: (how) => reject(how === "gone" ? new ApiError(404, `not found: ${path}`) : new ApiError(500, "disk on fire")) });
+    }));
+    return parked;
+  }
+
+  /// Reload from disk of the tab, its question answered yes.
+  async function reloadFromDisk(tab: FileTab): Promise<void> {
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirmState.open, "fixture: Reload from disk asks first").toBe(true);
+    resolveConfirm(true);
+    await reloading;
+  }
 
   /// What the tab shows of its file once the watcher's read has answered: whether it is missing its file, its file time, and whether it holds text a check has not answered for.
   const checkedFileOf = (tab: FileTab) => ({
