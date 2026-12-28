@@ -1966,8 +1966,15 @@ where
 /// that text as a draft and tells of it as a `recovered_draft` warning: a
 /// reload keeps the head it lets go, where that head holds text the file
 /// lacks, and an overwrite keeps the file's text it writes over, byte for
-/// byte, where its look read the file as text. The draft's lifecycle is held
-/// and the draft proved again before the resolution takes its record slot;
+/// byte, where its look read the file as text, and any other regular file it
+/// writes over (bytes that are not UTF-8, a file past the look's bound)
+/// whole, as `original.bin` with a `draft.md` naming its size and SHA-256.
+/// Such a file is kept only within the transfer ceiling (413 past it) and
+/// by the filesystem's native no-replace rename (501 without one), and one
+/// that moved before its draft is published takes nothing and is answered
+/// 409 `stale_resolution`; an overwrite over a name that holds no regular
+/// file takes nothing and answers 409. The draft's lifecycle is held and the
+/// draft proved again before the resolution takes its record slot;
 /// with the slot held it looks at the file's name once more and checks again
 /// what it decided over, and a drift (another file at the name, a push since
 /// it decided, save for an overwrite that names no version over a side it
@@ -1985,8 +1992,9 @@ where
 /// take is held, and `draft_stale` for a draft discarded meanwhile; 503
 /// `draft_busy` where a pin or another lifecycle still held the draft at the
 /// lifecycle's deadline, and 503 `path_busy` where the path's gate refused
-/// the resolution's admission again between tries of the lifecycle. A draft
-/// told of before a refusal stays, with its warning.
+/// the resolution's admission again between tries of the lifecycle, or after
+/// an overwrite let it go to stage a file it keeps whole. A draft told of
+/// before a refusal stays, with its warning.
 ///
 /// A document's overwrite that was recorded and whose write of the file did
 /// not land answers 503 `write_unflushed`, naming the version and the
@@ -6276,8 +6284,10 @@ fn stale_resolution_response(kind: &str) -> Response {
 /// is held; 503 `path_busy` where the path gate refused the resolution's
 /// admission again before its draft's lifecycle was held; any other error of
 /// the draft's keep or lifecycle as that error answers (503 `draft_busy`,
-/// 409 `draft_stale`). The conflict and the session's text stay, and the
-/// person chooses again.
+/// 409 `draft_stale`, and for an overwrite's draft of a file it keeps whole
+/// 413 past the transfer ceiling and 501 where the filesystem has no native
+/// no-replace rename to publish it with). The conflict and the session's
+/// text stay, and the person chooses again.
 fn doc_refusal_response(refusal: DocRefusal) -> Response {
     let (error, code) = match refusal {
         DocRefusal::Unreadable => (
@@ -42855,6 +42865,277 @@ mod text_safety_tests {
             "(the overwrite's answer, its code, the session (conflicted, text), (a record \
              before, the same record after), the drafts (name, draft.md), the notices, the \
              file's bytes)"
+        );
+    }
+
+    /// The name of the disk side a conflict holds of `path`'s file in
+    /// `workspace` where that file is not a text, from one look at it: the
+    /// side's name ([`crate::collab_sessions::SessionConflict::disk_side`])
+    /// over the hash of the file's marker
+    /// ([`crate::collab_sessions::unreadable_disk_hash`]) and its time; none
+    /// for a text and for a look that had no stat.
+    fn marker_side(workspace: &chan_workspace::Workspace, path: &str) -> Option<String> {
+        let side = workspace.classify_side(path);
+        let (stat, words) = (side.stat()?, side.words()?);
+        let hash = crate::collab_sessions::unreadable_disk_hash(stat, words);
+        let time = stat
+            .mtime_ns
+            .map_or_else(|| "gone".to_string(), |ns| ns.to_string());
+        Some(format!(
+            "{:016x}",
+            crate::disk_echo::content_hash(&format!("{hash:016x}:{time}"))
+        ))
+    }
+
+    /// A session of `a.md` holding `mine`, an unnamed page attached with the
+    /// frames it was sent until then taken, in conflict with bytes it cannot
+    /// read as text: another program's `theirs`, the file then set to `len`
+    /// bytes where it names a length (the bytes past `theirs` zeroes), at a
+    /// later time, which one reconcile takes in at once as the conflict's
+    /// side by the file's marker.
+    async fn conflicted_over_bytes(
+        state: &Arc<AppState>,
+        mine: &str,
+        theirs: &[u8],
+        len: Option<u64>,
+    ) -> (DocAttachHandle, UnboundedReceiver<String>) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let mut frames = page.take_frames();
+        page.session().apply_replace("$test", mine).unwrap();
+        let root = workspace.root().to_path_buf();
+        std::fs::write(root.join("a.md"), theirs).unwrap();
+        if let Some(len) = len {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join("a.md"))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        }
+        advance_mtime(&root, "a.md");
+        crate::doc_sessions::reconcile_session(page.session(), &workspace).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                view.content.as_str(),
+                view.conflict_disk_side,
+                view.conflict_mtime_ns
+            ),
+            (
+                mine,
+                marker_side(&workspace, "a.md"),
+                Some(workspace.stat("a.md").unwrap().mtime_ns)
+            ),
+            "fixture: (the head, the side its conflict holds by the file's marker, its time)"
+        );
+        drain(&mut frames);
+        (page, frames)
+    }
+
+    /// The length and SHA-256 of the file at `at`, read in chunks; none
+    /// where it cannot be read.
+    fn len_and_sha(at: &std::path::Path) -> Option<(u64, [u8; 32])> {
+        use sha2::{Digest, Sha256};
+        let mut file = std::fs::File::open(at).ok()?;
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut digest = Sha256::new();
+        let mut len = 0u64;
+        loop {
+            let got = std::io::Read::read(&mut file, &mut chunk).ok()?;
+            if got == 0 {
+                break;
+            }
+            digest.update(&chunk[..got]);
+            len += got as u64;
+        }
+        Some((len, digest.finalize().into()))
+    }
+
+    /// Whether `workspace`'s store holds a recovered original's stage: an
+    /// entry of its staging directory whose name starts
+    /// `recovered-original`.
+    fn original_staged(workspace: &chan_workspace::Workspace) -> bool {
+        let staging = workspace.drafts_dir().with_file_name("drafts-staging");
+        std::fs::read_dir(staging).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("recovered-original")
+            })
+        })
+    }
+
+    /// An overwrite over a file it did not read as text keeps that file
+    /// whole as a draft before it writes, `original.bin` holding its bytes
+    /// and `draft.md` naming their size and SHA-256, tells of the draft as
+    /// one the resolution kept and names it in its answer, then writes the
+    /// session's text: over bytes that are not UTF-8 within the look's bound
+    /// and over a file past that bound alike. A file past the transfer
+    /// ceiling is refused 413 before anything is kept: no draft, no notice,
+    /// no stage, and the conflict, the head and the file stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overwrite_keeps_a_binary_or_large_side_as_original_bin() {
+        const LARGE: u64 = 51 * 1024 * 1024;
+        const CAP: u64 = 4096;
+        let mut kept = Vec::new();
+        let mut expected = Vec::new();
+        for (arm, theirs, len) in [
+            (
+                "bytes that are not UTF-8",
+                &[0xff, 0xfe, 0x00, 0x41][..],
+                None,
+            ),
+            ("past the look's bound", &b"x"[..], Some(LARGE)),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (page, _frames) = conflicted_over_bytes(&state, "mine\n", theirs, len).await;
+            let side = len_and_sha(&root.path().join("a.md")).expect("fixture: the side");
+            let shown = page.session().http_read_view();
+            let response = resolve_over(
+                &state,
+                "a.md",
+                "overwrite",
+                shown.authority_version,
+                shown.epoch.as_deref(),
+            )
+            .await;
+            let status = response.status();
+            let body = body_json(response).await;
+            let saved = body.get("saved_draft").cloned().unwrap_or(Value::Null);
+            let draft_id = saved["draft_id"].as_str().unwrap_or_default().to_string();
+            let draft = workspace.drafts_dir().join("recovered-a.md");
+            let note = std::fs::read_to_string(draft.join("draft.md")).unwrap_or_default();
+            kept.push((
+                arm,
+                status,
+                saved,
+                state.doc_sessions.recovery_notices(),
+                len_and_sha(&draft.join("original.bin")),
+                note.contains(&format!("- Size: {} bytes", side.0)),
+                note.contains(&format!("- SHA-256: `{}`", hex(&side.1))),
+                std::fs::read(root.path().join("a.md")).is_ok_and(|bytes| bytes == b"mine\n"),
+            ));
+            expected.push((
+                arm,
+                StatusCode::OK,
+                json!({ "draft": "recovered-a.md", "draft_id": draft_id }),
+                vec![RecoveryNotice::Draft {
+                    path: "a.md".into(),
+                    draft: "recovered-a.md".into(),
+                    draft_id: draft_id.clone(),
+                    cause: DraftCause::Resolution,
+                }],
+                Some(side),
+                true,
+                true,
+                true,
+            ));
+        }
+        let capped = {
+            let (_cfg, root, state) = super::doc_divert_tests::divert_app_with_tenant(
+                crate::state::test_support::make_test_bulk_transfer_tenant(),
+                Some(CAP),
+            );
+            let workspace = state.try_workspace().unwrap();
+            let (page, _frames) =
+                conflicted_over_bytes(&state, "mine\n", &[0xff], Some(CAP + 1)).await;
+            let before = std::fs::read(root.path().join("a.md")).ok();
+            let shown = page.session().http_read_view();
+            let response = resolve_over(
+                &state,
+                "a.md",
+                "overwrite",
+                shown.authority_version,
+                shown.epoch.as_deref(),
+            )
+            .await;
+            let status = response.status();
+            let body = body_json(response).await;
+            let view = page.session().http_read_view();
+            (
+                status,
+                body.get("saved_draft").is_some(),
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+                original_staged(&workspace),
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == before,
+            )
+        };
+        assert_eq!(
+            (kept, capped),
+            (
+                expected,
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    (true, "mine\n".to_string()),
+                    true,
+                )
+            ),
+            "((the side, the overwrite's answer, its saved_draft, the notices, the length and \
+             SHA-256 of the draft's original.bin, its draft.md names the side's size, its \
+             draft.md names the side's SHA-256, the file holds the session's text) per side, \
+             past the transfer ceiling (the answer, a saved_draft in it, the drafts (name, \
+             draft.md), the notices, a stage left, the session (conflicted, text), the file as \
+             it was))"
+        );
+    }
+
+    /// A side kept whole as a draft is published only by the filesystem's
+    /// native no-replace rename of its stage: where there is none the
+    /// overwrite is refused 501 with nothing made at the draft's name, its
+    /// stage removed, nothing told of, and the conflict, the head and the
+    /// file stay.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_companion_needs_the_native_no_replace_rename() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let _no_native = chan_workspace::recovered_original_hooks::force_no_native(&workspace);
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+        let shown = page.session().http_read_view();
+        let response = resolve_over(
+            &state,
+            "a.md",
+            "overwrite",
+            shown.authority_version,
+            shown.epoch.as_deref(),
+        )
+        .await;
+        let status = response.status();
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                workspace.drafts_dir().join("recovered-a.md").exists(),
+                original_staged(&workspace),
+                state.doc_sessions.recovery_notices(),
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok(),
+            ),
+            (
+                StatusCode::NOT_IMPLEMENTED,
+                false,
+                false,
+                Vec::new(),
+                (true, "mine\n".to_string()),
+                Some(theirs.to_vec()),
+            ),
+            "(the overwrite's answer, anything at the draft's name, a stage left, the notices, \
+             the session (conflicted, text), the file's bytes)"
         );
     }
 

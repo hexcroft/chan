@@ -677,6 +677,8 @@ pub struct DocSession {
     resolve_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
     reload_look_gate: Mutex<Option<RecordGate>>,
+    #[cfg(all(test, unix))]
+    companion_stage_gate: Mutex<Option<CompanionStageGate>>,
     #[cfg(test)]
     draft_told_gate: Mutex<Option<DraftToldGate>>,
     #[cfg(test)]
@@ -2835,6 +2837,41 @@ impl HeldWrite {
     }
 }
 
+/// Where a [`CompanionStageGate`] holds the stage job of a conflict's
+/// overwrite that keeps a side it did not read as text.
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StagePoint {
+    /// Before the side is streamed: the side as the first look left it.
+    BeforeStream,
+    /// Once the stage is made, before the job returns.
+    AfterStream,
+}
+
+/// A test's hold on the stage job of the next conflict's overwrite that
+/// keeps a side it did not read as text, at one point of the job (`at`):
+/// the job says it is there, then waits for its release within a bound, so
+/// a test that never releases it, or that panics and drops its end, still
+/// ends.
+#[cfg(all(test, unix))]
+pub(crate) struct CompanionStageGate {
+    pub(crate) at: StagePoint,
+    pub(crate) entered: tokio::sync::oneshot::Sender<()>,
+    pub(crate) release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(all(test, unix))]
+impl CompanionStageGate {
+    /// Inside the blocking job, at `point`: where `gate` holds there, say so
+    /// and wait for its release, once.
+    fn hold_at(gate: &mut Option<Self>, point: StagePoint) {
+        if let Some(gate) = gate.take_if(|gate| gate.at == point) {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv_timeout(Duration::from_secs(10));
+        }
+    }
+}
+
 /// Whether `lock` is free within five seconds: a job that owns its guard
 /// keeps it until the job's output is dropped.
 #[cfg(test)]
@@ -3212,9 +3249,10 @@ struct ReloadDecision {
 /// id and disk side of the conflict it holds, never the conflict's authority
 /// version, which a push moves, and whether that conflict is protected; with
 /// whether the head may move on before the overwrite's capture (`advances`):
-/// only over a side the overwrite keeps as a draft, one its look read as
-/// text, or a gone side. The overwrite captures and writes only while none of
-/// them moved ([`OverwriteBase::holds`]).
+/// only over a side the overwrite keeps as a draft, a side its look read as
+/// text from its decision on and a side it keeps whole once that draft is
+/// proven, or over a gone side. The overwrite captures and writes only while
+/// none of them moved ([`OverwriteBase::holds`]).
 struct OverwriteBase {
     generation: u64,
     id: String,
@@ -3243,8 +3281,15 @@ impl OverwriteBase {
     /// Whether nothing the overwrite decided over moved in `st`, its head
     /// moved on only where it `advances`.
     fn holds(&self, st: &DocState) -> bool {
+        self.holds_over(st, self.advances)
+    }
+
+    /// [`Self::holds`], the head let move on where `advances` says so: a
+    /// check made before the overwrite holds its slot, which leaves the head
+    /// to the check under it.
+    fn holds_over(&self, st: &DocState, advances: bool) -> bool {
         let head =
-            st.image.version == self.version || (self.advances && st.image.version > self.version);
+            st.image.version == self.version || (advances && st.image.version > self.version);
         st.generation == self.generation
             && st.image.id == self.id
             && head
@@ -4248,16 +4293,46 @@ const DRAFT_LIFECYCLE_PACE: Duration = Duration::from_millis(10);
 /// that draft's lifecycle ([`DocSession::hold_draft_lifecycle`]).
 const DRAFT_LIFECYCLE_WAIT: Duration = Duration::from_secs(1);
 
-/// A draft a resolution kept of the text it lets go (a reload's head, an
-/// overwrite's disk side), and told of ([`ResolveEnv::keep_draft`]): the
-/// draft as the answer names it, beside what its proof again under its
-/// lifecycle takes, its primary file's name and the text kept, and the
-/// instant it was told of, which its lifecycle's deadline is counted from.
+/// A draft a resolution kept of what it lets go (a reload's head, an
+/// overwrite's disk side), and told of ([`ResolveEnv::keep_draft`],
+/// [`ResolveEnv::keep_original`]): the draft as the answer names it, beside
+/// what its proof again under its lifecycle takes, and the instant it was
+/// told of, which its lifecycle's deadline is counted from.
 struct KeptHead {
     saved: SavedDraft,
-    primary: String,
-    text: String,
+    payload: DraftPayload,
     told: tokio::time::Instant,
+}
+
+/// What a draft a resolution kept holds, as its proof again under its
+/// lifecycle takes it ([`chan_workspace::RecoveredPayload`]).
+enum DraftPayload {
+    /// A text, in the draft's primary file `primary`.
+    Text { primary: String, text: String },
+    /// A side kept whole, as its stage made it: the note the draft's
+    /// `draft.md` carries and the size and SHA-256 of its `original.bin`.
+    Original {
+        note: String,
+        size: u64,
+        sha256: [u8; 32],
+    },
+}
+
+impl DraftPayload {
+    /// The payload as the draft store proves it again.
+    fn recovered(&self) -> chan_workspace::RecoveredPayload<'_> {
+        match self {
+            Self::Text { primary, text } => chan_workspace::RecoveredPayload::Text {
+                primary_leaf: primary,
+                content: text,
+            },
+            Self::Original { note, size, sha256 } => chan_workspace::RecoveredPayload::Original {
+                note,
+                size: *size,
+                sha256: *sha256,
+            },
+        }
+    }
 }
 
 /// A draft a resolution kept, proven again under its lifecycle, which the
@@ -4331,6 +4406,63 @@ impl ResolveEnv {
                 "a resolution's draft task failed: {error}"
             )))
         })?;
+        self.tell_kept(path, kept, |primary| DraftPayload::Text {
+            primary,
+            text: head,
+        })
+    }
+
+    /// Publish `stage`, the side of `path` a conflict's overwrite of a
+    /// session of `kind` staged whole and is about to write over, as a draft
+    /// proven durable ([`recovery::publish_original_proven`]), on the
+    /// blocking pool, where the stage is let go whatever its publication
+    /// answers, and tell the notices of it at once, as [`Self::keep_draft`]
+    /// tells of a text: the draft, with what its proof again takes (`note`,
+    /// the note the stage was given, and the stage's size and SHA-256), and
+    /// the instant it was told of. A draft not proven, every name taken and
+    /// any other error, a filesystem with no native no-replace rename
+    /// ([`ChanError::NoReplaceUnsupported`]) included, tell of nothing and
+    /// are the refusal.
+    async fn keep_original(
+        &self,
+        workspace: &Arc<Workspace>,
+        kind: RecoveryKind,
+        path: &str,
+        mut stage: chan_workspace::StagedOriginal,
+        note: String,
+    ) -> Result<KeptHead, DocRefusal> {
+        let (size, sha256) = (stage.size(), stage.sha256());
+        let (ws, at) = (Arc::clone(workspace), path.to_string());
+        let kept = tokio::task::spawn_blocking(move || {
+            let kept = recovery::publish_original_proven(&ws, kind, &at, &mut stage);
+            // A stage left unpublished removes its directory as it drops.
+            drop(stage);
+            kept
+        })
+        .await
+        .map_err(|error| {
+            DocRefusal::Chan(ChanError::Io(format!(
+                "a resolution's draft task failed: {error}"
+            )))
+        })?;
+        self.tell_kept(path, kept, |_| DraftPayload::Original {
+            note,
+            size,
+            sha256,
+        })
+    }
+
+    /// Tell the notices of `kept`, a draft a resolution of `path` kept,
+    /// where it is proven, as a draft a resolution kept, and answer it with
+    /// what its proof again takes, `payload` of the name of its primary
+    /// file, and the instant it was told of. A draft not proven, every name
+    /// taken and any other error tell of nothing and are the refusal.
+    fn tell_kept(
+        &self,
+        path: &str,
+        kept: KeptDraft,
+        payload: impl FnOnce(String) -> DraftPayload,
+    ) -> Result<KeptHead, DocRefusal> {
         match kept {
             KeptDraft::Proven { name, primary, id } => {
                 let notice = RecoveryNotice::Draft {
@@ -4345,8 +4477,7 @@ impl ResolveEnv {
                         draft: name,
                         draft_id: id,
                     },
-                    primary,
-                    text: head,
+                    payload: payload(primary),
                     told: tokio::time::Instant::now(),
                 })
             }
@@ -5215,6 +5346,8 @@ impl DocSession {
             resolve_gate: Mutex::new(None),
             #[cfg(test)]
             reload_look_gate: Mutex::new(None),
+            #[cfg(all(test, unix))]
+            companion_stage_gate: Mutex::new(None),
             #[cfg(test)]
             draft_told_gate: Mutex::new(None),
             #[cfg(test)]
@@ -5700,6 +5833,8 @@ impl DocSession {
             resolve_gate: Mutex::new(None),
             #[cfg(test)]
             reload_look_gate: Mutex::new(None),
+            #[cfg(all(test, unix))]
+            companion_stage_gate: Mutex::new(None),
             #[cfg(test)]
             draft_told_gate: Mutex::new(None),
             #[cfg(test)]
@@ -6478,6 +6613,28 @@ impl DocSession {
             let _ = gate.entered.send(());
             let _ = gate.release.await;
         }
+    }
+
+    /// Hold this session's next conflict's overwrite that keeps a side it did
+    /// not read as text, in the job that stages that side, at the point
+    /// `gate` names.
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_hold_in_companion_stage(&self, gate: CompanionStageGate) {
+        *self
+            .companion_stage_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// The hold a test set on this session's next stage job
+    /// ([`Self::test_hold_in_companion_stage`]), taken for the job about to
+    /// be built.
+    #[cfg(all(test, unix))]
+    fn take_companion_stage_gate(&self) -> Option<CompanionStageGate> {
+        self.companion_stage_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
     }
 
     /// Hold this session's next resolution that keeps a draft of the text it
@@ -10104,8 +10261,7 @@ impl DocSession {
     ) -> Result<(HeldDraft, ResolveAdmission, IoGuard), DocRefusal> {
         let KeptHead {
             saved,
-            primary,
-            text,
+            payload,
             told,
         } = kept;
         let deadline = told + DRAFT_LIFECYCLE_WAIT;
@@ -10157,11 +10313,7 @@ impl DocSession {
             saved.draft_id.clone(),
         );
         let proven = tokio::task::spawn_blocking(move || {
-            let payload = chan_workspace::RecoveredPayload::Text {
-                primary_leaf: &primary,
-                content: &text,
-            };
-            ws.reprove_recovered_draft(&name, &id, payload)
+            ws.reprove_recovered_draft(&name, &id, payload.recovered())
         })
         .await;
         let error = match proven {
@@ -10620,25 +10772,35 @@ impl DocSession {
     /// kept or written: no look read bytes anyone chose over. Then the
     /// request is stale where it names the disk side it was shown and the
     /// file is not that side: another program wrote, removed or created it
-    /// since. What the decision was made over is captured with it, under the
-    /// same lock ([`OverwriteBase`]): the session object, its head and its
-    /// lineage generation, its state, the conflict's id, disk side and
-    /// protection, and whether the head may move on before the write, only
-    /// over a side the overwrite keeps as a draft or a gone side.
+    /// since. A name that holds no regular file (a directory, a symlink, a
+    /// special file) fails it next, told as a failed flush is, with nothing
+    /// judged, kept, recorded or written. What the decision was made over is
+    /// captured with it, under the same lock ([`OverwriteBase`]): the session
+    /// object, its head and its lineage generation, its state, the
+    /// conflict's id, disk side and protection, and whether the head may move
+    /// on before the write, only over a side the overwrite keeps as a draft
+    /// or a gone side.
     ///
     /// Once the request is checked and the side judged (below), the text of
     /// a side the look read as text is kept as a draft, as the file holds it,
     /// line ends and all, and equal to the session's text or not, since a
     /// push may move the head past it before the write
-    /// ([`ResolveEnv::keep_draft`]), and told of at once. The draft's
-    /// lifecycle is then held and the draft proven again under it
-    /// ([`Self::hold_draft_lifecycle`]). A refusal of either is the answer,
-    /// nothing recorded or written, and a draft told of stays with its
-    /// warning. The lifecycle is held through the flush, the settle of an
+    /// ([`ResolveEnv::keep_draft`]), and told of at once. A side the look did
+    /// not read as text (bytes that are not UTF-8, a file past the look's
+    /// bound) is kept whole ([`Self::keep_whole`]): refused past the
+    /// transfer ceiling by the look's own stat, else judged from the look's
+    /// own handle, streamed through it into a stage on the blocking pool
+    /// with the io lock and the admission let go, nothing of the path held,
+    /// checked again once admitted again, and published as the draft
+    /// ([`ResolveEnv::keep_original`]) and told of at once; the head may
+    /// move on before the write over it once that draft is proven. The
+    /// draft's lifecycle is then held and the draft proven again under it
+    /// ([`Self::hold_draft_lifecycle`]). A refusal of any of these is the
+    /// answer, nothing recorded or written, and a draft told of stays with
+    /// its warning. The lifecycle is held through the flush, the settle of an
     /// unpublished publication and the record step, and let go, never
     /// retired, when the overwrite answers; a `Resolved` answer names the
-    /// draft. A gone side and a side the look did not read as text keep no
-    /// draft.
+    /// draft. A gone side keeps no draft.
     ///
     /// Only then, its preflight passed and its write's reservation made, does
     /// the overwrite take its record slot ([`Self::hold_slot`]); a preflight
@@ -10676,13 +10838,13 @@ impl DocSession {
     /// the flush, still under the io lock, the record step of what the pair
     /// owes runs, as the flusher's tick runs it.
     ///
-    /// The overwrite of a side the look read as text, and of a gone side, is
-    /// a judged publication, whatever the conflict's protection, and so is a
-    /// protected conflict's overwrite of any side. Once the request is
-    /// checked against the look as above, the file the look found is judged
-    /// anew, strictly, so its change time is held too, and held against that
-    /// look and the conflict's time ([`Self::judged_side`]), a side that is
-    /// neither that file nor a proved absence refusing the request. The
+    /// Every overwrite is a judged publication, whatever the conflict's
+    /// protection. Once the request is checked against the look as above, a
+    /// file the look read as text is judged anew, strictly, so its change
+    /// time is held too, and held against that look and the conflict's time
+    /// ([`Self::judged_side`]), a side that is neither that file nor a proved
+    /// absence refusing the request; a file kept whole is judged from the
+    /// look's own handle, strictly, as above. The
     /// flush then records the conflicted record with a guarded intent, which
     /// takes the place of the conflict's mark where it holds one, before it
     /// publishes over the judged file, or creates the file at a name proved
@@ -10700,20 +10862,12 @@ impl DocSession {
     /// file did not land. A flush that failed before its guarded record was
     /// stored answers `Failed`, nothing recorded.
     ///
-    /// An unprotected conflict's overwrite of a side the look did not read
-    /// as text is published by the conflict's time alone. A write answered
-    /// `No` withdraws its intent and leaves the conflict as it was, a
-    /// `WriteConflict` not tried again (its reconcile takes the changed file
-    /// in as the conflict's side, and the person chooses again), and one
-    /// answered `Unknown` keeps its intent, maybe published, and the
-    /// conflict: each answers `Failed`, as a flush that ends before its
-    /// intent does.
-    ///
     /// The overwrite runs under `admission`, the resolution's admission to
     /// the session's path, whose lease its io lock is taken under and goes
-    /// with the io lock into its flush. It lets both go only between tries of
-    /// its draft's lifecycle, admitted again through `env`, and holds the
-    /// last it took until it returns.
+    /// with the io lock into its flush. It lets both go only while a file it
+    /// keeps whole streams and between tries of its draft's lifecycle,
+    /// admitted again through `env` each time, and holds the last it took
+    /// until it returns.
     pub(crate) async fn overwrite_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -10759,7 +10913,12 @@ impl DocSession {
         } else {
             None
         };
-        let (side, judging, identity, base) = {
+        // The side, with what judges it anew where the look read it as text
+        // or found it gone, what the look found at the name, the capture,
+        // and, for a side the look did not read as text, the file as the
+        // request is held against it again before that side's draft is
+        // published; or the words of an entry that is no regular file.
+        let decided = {
             let st = self.lock_state();
             if editors.held() {
                 return Ok(Resolution::Frozen.into());
@@ -10797,28 +10956,46 @@ impl DocSession {
                 return Ok(Resolution::Stale.into());
             }
             match (held, looked) {
-                (Some(conflict), Some(looked)) => {
-                    // A side the look read as text, and a gone side, is
-                    // published judged whatever the conflict's protection;
-                    // any other side is judged where the conflict is
-                    // protected.
-                    let judged =
-                        matches!(looked.over, Over::Kept { .. } | Over::Absent) || st.protected();
-                    let judging = judged.then_some((looked.raw, conflict.disk_mtime_ns));
-                    // The head may move on before the capture only over a
-                    // side kept as a draft, one the look read as text, or a
-                    // gone side.
-                    let advances =
-                        looked.found.text.is_some() || matches!(looked.over, Over::Absent);
-                    let base = OverwriteBase::of(&st, advances);
-                    let side = OverwriteSide {
-                        expected_disk: looked.found.text,
-                        over: looked.over,
-                        judged: None,
-                    };
-                    (side, judging, looked.identity, base)
-                }
+                (Some(conflict), Some(looked)) => match looked.refused {
+                    // A name that holds no regular file holds no side to
+                    // judge or keep.
+                    Some(words) => Err(words),
+                    None => {
+                        // A side the look read as text, and a gone side, is
+                        // judged anew; any other, a regular file the look did
+                        // not read as text, is kept whole and judged from the
+                        // look's own handle. Each is published judged,
+                        // whatever the conflict's protection.
+                        let whole = matches!(looked.over, Over::Nothing);
+                        let judging = (!whole).then_some((looked.raw, conflict.disk_mtime_ns));
+                        let (expected_disk, kept_whole) = if whole {
+                            (None, Some(looked.found))
+                        } else {
+                            (looked.found.text, None)
+                        };
+                        // The head may move on before the capture only over a
+                        // side kept as a draft, one the look read as text from
+                        // here and one kept whole once its draft is proven, or
+                        // over a gone side.
+                        let advances =
+                            expected_disk.is_some() || matches!(looked.over, Over::Absent);
+                        let base = OverwriteBase::of(&st, advances);
+                        let side = OverwriteSide {
+                            expected_disk,
+                            over: looked.over,
+                            judged: None,
+                        };
+                        Ok((side, judging, looked.identity, base, kept_whole))
+                    }
+                },
                 _ => return Ok(Resolution::Failed.into()),
+            }
+        };
+        let (side, judging, identity, mut base, kept_whole) = match decided {
+            Ok(decided) => decided,
+            Err(words) => {
+                self.note_flush_failure(words);
+                return Ok(Resolution::Failed.into());
             }
         };
         let mut side = match judging {
@@ -10833,12 +11010,12 @@ impl DocSession {
         // The text of a side the look read as text is kept as a draft before
         // anything is written over it, as the file holds it, equal to the
         // session's text or not: a push may move the head past it before the
-        // write. A gone side holds no text, and a side the look did not read
-        // as text keeps none. A text side's publication is judged, which
-        // never reads the text it expects, so the text moves into the draft.
-        let (draft, _admission, io) = match side.expected_disk.take() {
-            None => (None, admission, io),
-            Some(text) => {
+        // write. A text side's publication is judged, which never reads the
+        // text it expects, so the text moves into the draft. A side the look
+        // did not read as text is kept whole and judged from the look's
+        // handle. A gone side holds no text and keeps none.
+        let (draft, _admission, io, identity) = match (side.expected_disk.take(), kept_whole) {
+            (Some(text), _) => {
                 let kept = env
                     .keep_draft(workspace, RecoveryKind::Document, &self.path, text)
                     .await?;
@@ -10847,8 +11024,36 @@ impl DocSession {
                 let (held, admission, io) = self
                     .hold_draft_lifecycle(workspace, env, kept, admission, io)
                     .await?;
-                (Some(held), admission, io)
+                (Some(held), admission, io, identity)
             }
+            (None, Some(found)) => {
+                let whole = self
+                    .keep_whole(
+                        workspace, env, editors, chosen, &base, found, identity, admission, io,
+                    )
+                    .await;
+                let KeptWhole {
+                    judgment,
+                    kept,
+                    identity,
+                    admission,
+                    io,
+                } = match whole {
+                    Ok(whole) => whole,
+                    Err(ended) => return ended,
+                };
+                side.judged = Some(JudgedSide::File(judgment));
+                #[cfg(test)]
+                self.wait_after_draft_told(kept.told).await;
+                let (held, admission, io) = self
+                    .hold_draft_lifecycle(workspace, env, kept, admission, io)
+                    .await?;
+                // Its draft proven, the side is kept, and the head may move
+                // on before the capture.
+                base.advances = true;
+                (Some(held), admission, io, identity)
+            }
+            (None, None) => (None, admission, io, identity),
         };
         // The canonical strict write preflight performs filesystem
         // syscalls, so it runs off the async runtime, before the slot; the
@@ -11004,6 +11209,225 @@ impl DocSession {
         moved.then_some(Resolution::Stale)
     }
 
+    /// Keep `identity`, the regular file a conflict's overwrite's look found
+    /// and did not read as text (bytes that are not UTF-8, a file past the
+    /// look's bound), whole as a draft, under `admission` and `io`, the
+    /// overwrite's decision captured as `base` and the file as the request
+    /// was held against it as `found`.
+    ///
+    /// A file past the transfer ceiling by the look's own stat is refused
+    /// ([`ChanError::WriteTooLarge`]) before anything is let go. Otherwise
+    /// the file is judged from the look's own handle, strictly
+    /// ([`chan_workspace::FileJudgment::strict`]), so the judgment pins the
+    /// file the request was checked against, never one an open of the name
+    /// meets later, and a judgment that cannot be taken fails the request,
+    /// told as a failed flush is. Then the overwrite lets its io lock and its
+    /// admission go, every share of its lease with them, and the file is
+    /// streamed through that handle into a stage on the blocking pool
+    /// ([`Workspace::stage_recovered_original`]), with nothing of the path
+    /// held; a file past the ceiling as it streams, and any error but a file
+    /// that moved while it was copied, is the refusal at once. The overwrite
+    /// is admitted to its path again through `env` by
+    /// [`path_gate::ADMISSION_WAIT`] (a busy gate is
+    /// [`DocRefusal::PathBusy`]), takes its io lock again and, before the
+    /// stage is published, checks again what it decided over
+    /// ([`Self::whole_recheck`]) and, in a job that owns the io lock's guard,
+    /// that the name still holds the file the look found, unwritten
+    /// ([`SideIdentity::still_named`]). Another file there, or one that moved
+    /// while it was copied, is [`Resolution::Stale`] once one forced
+    /// reconcile has observed the file found, which takes it in once it has
+    /// held as any change; a look that fails is [`Resolution::Failed`]. The
+    /// stage is then published as the draft and told of
+    /// ([`ResolveEnv::keep_original`]).
+    ///
+    /// Answers the judgment, the draft told of and the file as the stage
+    /// handed it back, with the admission and the io lock held now; or the
+    /// overwrite's answer, nothing recorded or written and no draft kept,
+    /// every stage left unpublished let go on the blocking pool.
+    #[allow(clippy::too_many_arguments)]
+    async fn keep_whole(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        env: &ResolveEnv,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+        base: &OverwriteBase,
+        found: DiskFound,
+        identity: SideIdentity,
+        admission: ResolveAdmission,
+        io: IoGuard,
+    ) -> Result<KeptWhole, Result<DocResolved, NotOverwritten>> {
+        let refused = |refusal: DocRefusal| Err(Err(NotOverwritten::Refused(refusal)));
+        let cap = workspace.transfer_max_bytes();
+        if let Some(stat) = identity.stat().filter(|stat| stat.size > cap) {
+            return refused(DocRefusal::Chan(ChanError::WriteTooLarge {
+                kind: WHOLE_SIDE_KIND,
+                size: stat.size,
+                limit: cap,
+            }));
+        }
+        let judgment = match identity.judgment() {
+            Ok(judgment) => judgment.strict(),
+            Err(error) => {
+                self.note_flush_failure(flush_failure_words(&error));
+                return Err(Ok(Resolution::Failed.into()));
+            }
+        };
+        let Some(side) = identity.into_side() else {
+            return Err(Ok(Resolution::Failed.into()));
+        };
+        let note = whole_side_note(&self.path);
+        let job = self.stage_job(workspace, side, note.clone(), cap);
+        // Nothing of the path is held while the file streams.
+        drop(io);
+        drop(admission);
+        let (side, staged) = match tokio::task::spawn_blocking(job).await {
+            Ok(staged) => staged,
+            Err(error) => {
+                return refused(DocRefusal::Chan(ChanError::Io(format!(
+                    "a resolution's stage task failed: {error}"
+                ))))
+            }
+        };
+        let stage = match staged {
+            Ok(stage) => Some(stage),
+            // The file moved while it was copied: answered once admitted
+            // again, as a look at the name that finds another file is.
+            Err(ChanError::WriteConflict { .. }) => None,
+            Err(error) => return refused(DocRefusal::Chan(error)),
+        };
+        let cutoff = tokio::time::Instant::now() + path_gate::ADMISSION_WAIT;
+        let admission = match (env.readmit)(cutoff).await {
+            Ok(admission) => admission,
+            Err(busy) => {
+                let_stage_go(stage).await;
+                return refused(match busy {
+                    Refused::Busy => DocRefusal::PathBusy,
+                    Refused::Failed(error) => DocRefusal::Chan(error),
+                });
+            }
+        };
+        let io = self.lock_io(admission.lease.share()).await;
+        if let Some(moved) = self.whole_recheck(base, editors, chosen, &found) {
+            let_stage_go(stage).await;
+            return Err(Ok(moved.into()));
+        }
+        let identity = SideIdentity::from(side);
+        let Some(stage) = stage else {
+            // One forced reconcile observes the file found at once.
+            drop(reconcile_session_locked(self, workspace, true, io).await);
+            return Err(Ok(Resolution::Stale.into()));
+        };
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let (named, io) = self
+            .off_lock_held(io, move || {
+                let named = identity.still_named(&ws, &path);
+                (named, identity)
+            })
+            .await;
+        let identity = match named {
+            Some((Ok(true), identity)) => identity,
+            Some((Ok(false), _)) => {
+                let_stage_go(Some(stage)).await;
+                // One forced reconcile observes the file found at once.
+                drop(reconcile_session_locked(self, workspace, true, io).await);
+                return Err(Ok(Resolution::Stale.into()));
+            }
+            Some((Err(error), _)) => {
+                tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "an overwrite cannot look at its file's name again before it keeps the file; \
+                     the overwrite is refused"
+                );
+                let_stage_go(Some(stage)).await;
+                return Err(Ok(Resolution::Failed.into()));
+            }
+            None => {
+                let_stage_go(Some(stage)).await;
+                return Err(Ok(Resolution::Failed.into()));
+            }
+        };
+        let kept = match env
+            .keep_original(workspace, RecoveryKind::Document, &self.path, stage, note)
+            .await
+        {
+            Ok(kept) => kept,
+            Err(refusal) => return refused(refusal),
+        };
+        Ok(KeptWhole {
+            judgment,
+            kept,
+            identity,
+            admission,
+            io,
+        })
+    }
+
+    /// What refuses a side a conflict's overwrite keeps whole before its
+    /// draft is published, once the overwrite is admitted to its path again
+    /// and holds its io lock ([`Self::keep_whole`]): frozen editors and a
+    /// close, answered as its decision answers them; and, as
+    /// [`Resolution::Stale`], a version or an object the request names that
+    /// the session has passed ([`ChosenOver::passed_by`]), a move's hold,
+    /// anything of `base` that moved but the head, which a request that
+    /// names no version lets move on and the check under the slot judges
+    /// ([`Self::overwrite_recheck`]), and a conflict that no longer holds
+    /// `found`, the file as the request was held against it
+    /// ([`ChosenOver::finds`]).
+    fn whole_recheck(
+        &self,
+        base: &OverwriteBase,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+        found: &DiskFound,
+    ) -> Option<Resolution> {
+        let st = self.lock_state();
+        if editors.held() {
+            return Some(Resolution::Frozen);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Some(Resolution::Closed);
+        }
+        let held = match &st.session_state {
+            SessionState::Conflicted(conflict) => Some(conflict),
+            _ => None,
+        };
+        let moved = chosen.passed_by(st.image.version, Some(&st.image.id))
+            || st.held_by_move()
+            || !base.holds_over(&st, true)
+            || !chosen.finds(Some(found), held);
+        moved.then_some(Resolution::Stale)
+    }
+
+    /// The blocking job that stages `side`, the file of this session's path
+    /// that a conflict's overwrite keeps whole, as a recovered original that
+    /// `note` describes, refusing more than `cap` bytes
+    /// ([`Workspace::stage_recovered_original`]), and hands the side back
+    /// with the stage.
+    fn stage_job(
+        &self,
+        workspace: &Arc<Workspace>,
+        side: DiskSide,
+        note: String,
+        cap: u64,
+    ) -> impl FnOnce() -> (DiskSide, Result<chan_workspace::StagedOriginal, ChanError>) + Send + 'static
+    {
+        let ws = Arc::clone(workspace);
+        #[cfg(all(test, unix))]
+        let mut gate = self.take_companion_stage_gate();
+        move || {
+            #[cfg(all(test, unix))]
+            CompanionStageGate::hold_at(&mut gate, StagePoint::BeforeStream);
+            let staged = ws.stage_recovered_original(&side, &note, cap);
+            #[cfg(all(test, unix))]
+            if staged.is_ok() {
+                CompanionStageGate::hold_at(&mut gate, StagePoint::AfterStream);
+            }
+            (side, staged)
+        }
+    }
+
     /// Settle at once, under `io`, the guarded intent of a judged
     /// publication that did not answer success, by one look at the file
     /// ([`settle_first`], [`settle_guarded`]): nothing withdraws it, whether
@@ -11031,10 +11455,11 @@ impl DocSession {
         (Some(settled), io)
     }
 
-    /// The side a judged overwrite publishes over, judged, or the refusal of
+    /// The side an overwrite publishes over, judged anew, or the refusal of
     /// the request: the overwrite of a side its look read as text and of a
-    /// gone side, whatever the conflict's protection, and a protected
-    /// conflict's of any side. `side` is what the overwrite's look found,
+    /// gone side, whatever the conflict's protection; a side the look did not
+    /// read as text is judged from the look's own handle instead
+    /// ([`Self::keep_whole`]). `side` is what the overwrite's look found,
     /// `raw` the length and SHA-256 of the regular file that look read, and
     /// `disk_mtime_ns` the time of the side the conflict holds, each already
     /// held against the request ([`ChosenOver::finds`]).
@@ -11045,21 +11470,16 @@ impl DocSession {
     ///   strictly ([`chan_workspace::FileJudgment::strict`]), so the judged
     ///   look and the publication also ask the change time it read, and
     ///   looked at through that judgment ([`Workspace::judged_look`]).
-    ///   Where the overwrite's look read the file, the judgment is taken only
-    ///   where it pins those bytes at the conflict's time. Where that look
-    ///   could not read it, nobody chose over its bytes and the side is the
-    ///   file at the conflict's time: the judgment is taken where the judged
-    ///   look finds that time, the strength of an ordinary overwrite's
-    ///   compare by time alone, with the file pinned from then on. A file
-    ///   moved or written since is [`Resolution::Stale`], and the person
-    ///   chooses again.
+    ///   The judgment is taken only where it pins the bytes the overwrite's
+    ///   look read at the conflict's time (where no bytes are given, where
+    ///   the judged look finds that time). A file moved or written since is
+    ///   [`Resolution::Stale`], and the person chooses again.
     /// - A name that holds no regular file to judge (a directory, a symlink,
-    ///   a special file), and a file the judged look cannot read (one it is
-    ///   refused, one over its bound), is [`Resolution::Failed`], told as a
-    ///   failed flush is, with the reason: a missing time alone is never
-    ///   taken for absence, and no time read by name stands in for a look
-    ///   through the judgment. Such a conflict is resolved once the file can
-    ///   be read.
+    ///   a special file) by the time the judgment looks, and a file the
+    ///   judged look cannot read (one it is refused, one over its bound), is
+    ///   [`Resolution::Failed`], told as a failed flush is, with the reason: a
+    ///   missing time alone is never taken for absence, and no time read by
+    ///   name stands in for a look through the judgment.
     ///
     /// A refusal changes nothing: the conflict stays as it was.
     async fn judged_side(
@@ -11497,7 +11917,9 @@ struct FlushJob {
 enum JudgedSide {
     /// The regular file this judgment pins, taken once the request was
     /// checked and found to hold the bytes and the time the person chose
-    /// over: the publication replaces that very file or nothing.
+    /// over, anew for a side the look read as text and from the look's own
+    /// handle for a side kept whole: the publication replaces that very file
+    /// or nothing.
     File(chan_workspace::FileJudgment),
     /// A name proved to hold nothing: the publication creates the file and
     /// replaces nothing.
@@ -11523,13 +11945,33 @@ struct OverwriteLook {
     /// the same: no request chose over bytes no look read, and the
     /// overwrite is refused ([`DocRefusal::Unreadable`]).
     unreadable: bool,
+    /// The words of an entry refused before anything was opened
+    /// ([`DiskSide::Refused`]: a directory, a symlink, a special file, a
+    /// folder on the way the look cannot open), which `found` names by its
+    /// marker all the same: no regular file to judge or keep, so the
+    /// overwrite fails, told as a failed flush is.
+    refused: Option<String>,
     /// What the look found at the name, which the overwrite holds the name to
     /// once more with its record slot held ([`SideIdentity::still_named`]).
     identity: SideIdentity,
 }
 
+/// A side a conflict's overwrite keeps whole as a draft
+/// ([`DocSession::keep_whole`]): its judgment, taken from the look's own
+/// handle, the draft told of, and the file the look found as its stage
+/// handed it back, with the admission and the io lock the overwrite holds
+/// now.
+struct KeptWhole {
+    judgment: chan_workspace::FileJudgment,
+    kept: KeptHead,
+    identity: SideIdentity,
+    admission: ResolveAdmission,
+    io: IoGuard,
+}
+
 /// What a conflict's overwrite's look found at its file's name, kept for the
-/// one look at the name the overwrite takes with its record slot held
+/// looks at the name the overwrite takes before it publishes a side it keeps
+/// whole and with its record slot held
 /// ([`DocSession::overwrite_conflict_under`]).
 enum SideIdentity {
     /// A regular file the look read whole, by the handle it read it through.
@@ -11540,10 +11982,61 @@ enum SideIdentity {
     Gone,
     /// An entry the look holds no handle of: one refused before anything was
     /// opened, which is no regular file, or a file it could not open or read.
+    /// The overwrite refuses either before any look at the name again, so
+    /// none reaches one.
     Unheld,
 }
 
+impl From<DiskSide> for SideIdentity {
+    fn from(side: DiskSide) -> Self {
+        match side {
+            DiskSide::Within(read) => Self::Read(Box::new(read)),
+            DiskSide::Past(past) => Self::Past(Box::new(past)),
+            DiskSide::Absent(_) => Self::Gone,
+            DiskSide::NoLook(_) | DiskSide::Refused { .. } | DiskSide::Inaccessible { .. } => {
+                Self::Unheld
+            }
+        }
+    }
+}
+
 impl SideIdentity {
+    /// The stat of the regular file the look read or opened, its handle's;
+    /// none for any other entry.
+    fn stat(&self) -> Option<&FileStat> {
+        match self {
+            Self::Read(read) => Some(read.looked().stat()),
+            Self::Past(past) => Some(past.stat()),
+            Self::Gone | Self::Unheld => None,
+        }
+    }
+
+    /// A judgment of the regular file the look read or opened, through a
+    /// clone of the look's own handle ([`chan_workspace::ReadSide::judgment`],
+    /// [`chan_workspace::PastSide::judgment`]): the file the look saw,
+    /// whatever holds its name now. Any other entry is the error, with
+    /// nothing to judge.
+    fn judgment(&self) -> Result<chan_workspace::FileJudgment, ChanError> {
+        match self {
+            Self::Read(read) => read.judgment(),
+            Self::Past(past) => past.judgment(),
+            Self::Gone | Self::Unheld => Err(ChanError::Io(
+                "the overwrite's look held no file to judge".to_string(),
+            )),
+        }
+    }
+
+    /// The regular file the look read or opened, as the look's side, for
+    /// its stage ([`Workspace::stage_recovered_original`]); none for any
+    /// other entry.
+    fn into_side(self) -> Option<DiskSide> {
+        match self {
+            Self::Read(read) => Some(DiskSide::Within(*read)),
+            Self::Past(past) => Some(DiskSide::Past(*past)),
+            Self::Gone | Self::Unheld => None,
+        }
+    }
+
     /// Whether `path`'s name in `ws` still holds what the look found, by one
     /// look at it that reads no byte: the very file the look read or opened,
     /// unwritten ([`chan_workspace::ReadSide::still_named`],
@@ -11552,7 +12045,7 @@ impl SideIdentity {
     /// ([`Workspace::classify_workspace_path`]). An entry the look holds no
     /// handle of is the error, since nothing ties the name to it, and so is a
     /// look that fails. Blocking.
-    fn still_named(self, ws: &Workspace, path: &str) -> Result<bool, ChanError> {
+    fn still_named(&self, ws: &Workspace, path: &str) -> Result<bool, ChanError> {
         match self {
             Self::Read(read) => read.still_named(),
             Self::Past(past) => past.still_named(),
@@ -11575,14 +12068,12 @@ struct OverwriteSide {
     /// judged publication never reads it, so the overwrite takes it out
     /// before the capture. None for a gone side, which the write creates,
     /// and for a side the look did not read as text (bytes that are no text,
-    /// a file it was refused, a file past its bound), which an unprotected
-    /// conflict's write compares by its time alone.
+    /// a file past its bound), which the overwrite keeps whole.
     expected_disk: Option<String>,
     /// What the overwrite's intent is captured over.
     over: Over,
-    /// What a judged overwrite publishes over, judged
-    /// ([`DocSession::judged_side`]); none for an unprotected conflict's
-    /// overwrite of a side the look did not read as text.
+    /// What the overwrite publishes over, judged ([`DocSession::judged_side`],
+    /// [`DocSession::keep_whole`]); none until it is judged.
     judged: Option<JudgedSide>,
 }
 
@@ -11601,9 +12092,11 @@ struct OverwriteSide {
 /// later look can class those bytes, and None where the look had no stat. So
 /// a file past the bound is named by its marker over the look's stat and
 /// none of its bytes is read, and a regular file whose open or read failed
-/// is named by its marker and told apart as `unreadable`. The side is kept
-/// for the look at the name the overwrite takes under its slot (`identity`):
-/// a regular file's by the handle the look had. Blocking.
+/// is named by its marker and told apart as `unreadable`, and an entry that
+/// is no regular file by its marker and the words that refuse it
+/// (`refused`). The side is kept for the looks at the name the overwrite
+/// takes again (`identity`), a regular file's by the handle the look had,
+/// which a side kept whole is judged by and streamed through. Blocking.
 fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
     // A side that is not a text, by the marker of `stat` and `words`, with
     // the raw bytes of a file the look read whole where a look gives them.
@@ -11654,21 +12147,40 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
         DiskSide::Past(past) => unread(past.stat(), &past_words(&side), None),
     }?;
     let unreadable = matches!(side, DiskSide::Inaccessible { .. });
-    let identity = match side {
-        DiskSide::Within(read) => SideIdentity::Read(Box::new(read)),
-        DiskSide::Past(past) => SideIdentity::Past(Box::new(past)),
-        DiskSide::Absent(_) => SideIdentity::Gone,
-        DiskSide::NoLook(_) | DiskSide::Refused { .. } | DiskSide::Inaccessible { .. } => {
-            SideIdentity::Unheld
-        }
+    let refused = match &side {
+        DiskSide::Refused { error, .. } => Some(flush_failure_words(error)),
+        _ => None,
     };
     Some(OverwriteLook {
         found,
         over,
         raw,
         unreadable,
-        identity,
+        refused,
+        identity: SideIdentity::from(side),
     })
+}
+
+/// What a conflict's overwrite refuses a side it would keep whole as, past
+/// the transfer ceiling, as the stage that keeps it names it
+/// ([`ChanError::WriteTooLarge`]).
+const WHOLE_SIDE_KIND: &str = "recovered original";
+
+/// The note of the draft that keeps whole the file at `path` a conflict's
+/// overwrite writes over, made of the path alone, so a retry over the same
+/// file gives the same note and reuses the draft published before.
+fn whole_side_note(path: &str) -> String {
+    format!(
+        "The file `{path}` as it was when a conflict's overwrite wrote the session's text over it."
+    )
+}
+
+/// Let `stage`, a stage left unpublished, go on the blocking pool, where
+/// the removal of its directory may block, and wait for it.
+async fn let_stage_go(stage: Option<chan_workspace::StagedOriginal>) {
+    if let Some(stage) = stage {
+        let _ = tokio::task::spawn_blocking(move || drop(stage)).await;
+    }
 }
 
 impl DocAttachHandle {
@@ -44685,7 +45197,7 @@ mod tests {
 
         /// Reconcile `session` twice, the read the first one keeps as its
         /// pending observation aged between them, so the second takes it in.
-        async fn reconcile_held(session: &Arc<DocSession>, fx: &Fixture) {
+        pub(super) async fn reconcile_held(session: &Arc<DocSession>, fx: &Fixture) {
             super::census::reconcile(session, fx).await;
             backdate_conflict_observation(session);
             super::census::reconcile(session, fx).await;
@@ -47111,6 +47623,141 @@ mod tests {
             );
         }
 
+        /// A side the overwrite did not read as text is judged from its first
+        /// look's handle, strictly, and published judged whatever the
+        /// conflict's protection. Between the judgment and the publication,
+        /// a file of other bytes of the same length renamed in at the name
+        /// with the side's time put back, and a side past the look's bound
+        /// rewritten in place, through a handle open on it, to another first
+        /// byte at its length with its time put back, are each not the file
+        /// the overwrite judged, and are not written: one look settles the
+        /// intent, the conflict stays, protected, and the request is answered
+        /// as recorded and not landed. The side the look found is kept whole
+        /// as the draft's `original.bin`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_refuses_a_same_time_replacement() {
+            use super::overwrite_keeps::{
+                large, marker_now, original_of, unreadable, BASE, LARGE, NOT_TEXT,
+            };
+            let run = |act: &RunOnce| {
+                let act = Arc::clone(act);
+                move || {
+                    let act = act.lock().unwrap().take();
+                    if let Some(act) = act {
+                        act();
+                    }
+                }
+            };
+
+            let renamed_in = {
+                let name: &'static str = "renamed-in.md";
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (_handle, _frames, session) = unreadable(&fx, name).await;
+                let held = holds(&session);
+                assert_eq!(
+                    (held.protected, held.side),
+                    (false, marker_now(&fx, name)),
+                    "fixture: (protected, the side its conflict holds by the file's marker)"
+                );
+                let at = fx.workspace.root().join(name);
+                let file = fx.root.path().join(name);
+                let other = NOT_TEXT.to_ascii_uppercase();
+                // Whichever writer publishes runs the swap, once, at its
+                // publish point.
+                let swap: RunOnce = {
+                    let (root, file, other) =
+                        (fx.root.path().to_path_buf(), file.clone(), other.clone());
+                    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+                    Arc::new(Mutex::new(Some(Box::new(move || {
+                        let twin = root.join("twin.tmp");
+                        std::fs::write(&twin, &other).unwrap();
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&twin)
+                            .unwrap()
+                            .set_times(std::fs::FileTimes::new().set_modified(modified))
+                            .unwrap();
+                        std::fs::rename(&twin, &file).unwrap();
+                    }))))
+                };
+                let _judged_hook = chan_workspace::judged_publish_hooks::set(&at, run(&swap));
+                let _cas_hook =
+                    chan_workspace::workspace::cas_write_hooks::before_publish(&at, run(&swap));
+                let resolved = overwrite(&session, &fx)
+                    .await
+                    .map_err(|unflushed| (unflushed.version, unflushed.epoch == session.epoch()));
+                let held = holds(&session);
+                (
+                    resolved,
+                    std::fs::read(&file).unwrap() == other,
+                    held.protected,
+                    held.side == marker_now(&fx, name),
+                    original_of(&fx, name),
+                )
+            };
+
+            let rewritten = {
+                let name: &'static str = "rewritten-large.md";
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (_handle, _frames, session, _stat) = large(&fx, name).await;
+                assert!(
+                    !holds(&session).protected,
+                    "fixture: the conflict over the large side is not protected"
+                );
+                let at = fx.workspace.root().join(name);
+                let file = fx.root.path().join(name);
+                // Whichever writer publishes runs the rewrite, once, at its
+                // publish point.
+                let rewrite: RunOnce = {
+                    let file = file.clone();
+                    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+                    Arc::new(Mutex::new(Some(Box::new(move || {
+                        let mut open = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+                        std::io::Write::write_all(&mut open, &[0xfe]).unwrap();
+                        open.set_times(std::fs::FileTimes::new().set_modified(modified))
+                            .unwrap();
+                    }))))
+                };
+                let _judged_hook = chan_workspace::judged_publish_hooks::set(&at, run(&rewrite));
+                let _cas_hook =
+                    chan_workspace::workspace::cas_write_hooks::before_publish(&at, run(&rewrite));
+                let resolved = overwrite(&session, &fx)
+                    .await
+                    .map_err(|unflushed| (unflushed.version, unflushed.epoch == session.epoch()));
+                let mut first = [0u8; 1];
+                std::io::Read::read_exact(&mut std::fs::File::open(&file).unwrap(), &mut first)
+                    .unwrap();
+                (
+                    resolved,
+                    first[0],
+                    std::fs::metadata(&file).unwrap().len(),
+                    holds(&session).protected,
+                )
+            };
+
+            assert_eq!(
+                (renamed_in, rewritten),
+                (
+                    (
+                        Err((1, true)),
+                        true,
+                        true,
+                        true,
+                        Some(NOT_TEXT.to_vec())
+                    ),
+                    (
+                        Err((1, true)),
+                        0xfe,
+                        LARGE,
+                        true
+                    )
+                ),
+                "((the overwrite (its version, its history), the file holds the bytes renamed in, protected, the side its \
+                 conflict holds by their marker, the draft's original.bin), (the overwrite, the \
+                 file's first byte, its length, protected))"
+            );
+        }
+
         /// An unprotected conflict's overwrite of a text side that meets a
         /// file swapped in at its publish point, with the same bytes and the
         /// same time, while a push lands, is answered as recorded and not
@@ -47463,8 +48110,8 @@ mod tests {
         /// (readable again, its time moved after the look, or still
         /// write-only): nobody can choose over bytes no look reads. The
         /// refusal records and writes nothing, and the conflict stays. Bytes
-        /// that are no text are read by both looks, and are overwritten as
-        /// the bytes the look read.
+        /// that are no text are judged from the first look's handle and kept
+        /// whole as a draft, and are overwritten as the file that look read.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_over_a_side_its_look_cannot_read_goes_by_the_files_time() {
             use std::os::unix::fs::PermissionsExt;
@@ -49021,7 +49668,7 @@ mod tests {
         use chan_workspace::sidecar_store::stages::Stage;
 
         /// The file's text before the conflict, the conflict's baseline.
-        const BASE: &str = "alpha\nbeta\n";
+        pub(super) const BASE: &str = "alpha\nbeta\n";
 
         /// The page's first edit, which conflicts with [`DISK`].
         const MINE: &str = "alpha local\nbeta\n";
@@ -49569,7 +50216,7 @@ mod tests {
         const PAST_THE_BOUND: &str = "larger than the look's bound";
 
         /// The length of a large side, 51 MiB: past the look's bound.
-        const LARGE: u64 = 51 * 1024 * 1024;
+        pub(super) const LARGE: u64 = 51 * 1024 * 1024;
 
         /// The marker of a file past the look's bound whose stat is `stat`,
         /// as the text a forced conflict takes in: the conflict holds its
@@ -50945,13 +51592,13 @@ mod tests {
         }
 
         /// Bytes that are not UTF-8, another program's side of a conflict.
-        const NOT_TEXT: &[u8] = b"alpha \xff disk\nbeta\n";
+        pub(super) const NOT_TEXT: &[u8] = b"alpha \xff disk\nbeta\n";
 
         /// The page and the session of `name` in `fx`, whose file holds
         /// [`BASE`]: the page's push of [`MINE`], then another program's
         /// [`NOT_TEXT`], which the session cannot read as text and takes in
         /// as a conflict at once; the page's frames drained.
-        async fn unreadable(
+        pub(super) async fn unreadable(
             fx: &Fixture,
             name: &str,
         ) -> (
@@ -50979,13 +51626,138 @@ mod tests {
             (handle, frames, session)
         }
 
-        /// An overwrite over a side its look cannot read as text expects no
-        /// bytes at the name and compares the file by its time alone: at the
-        /// conflict's time the write replaces the file, and a rewrite that
-        /// moved the file's time between the look and the write is not
-        /// replaced, the request answering `Failed` with the conflict held.
+        /// The page and the session of `name` in `fx`, whose file holds
+        /// [`BASE`]: the page's push of [`MINE`], then another program's
+        /// rewrite of the file as [`LARGE`] bytes that are not UTF-8
+        /// ([`rewrite_large`]), taken in by one reconcile as a conflict over
+        /// the marker of its stat; the page's frames drained. Answers the
+        /// side's stat too.
+        pub(super) async fn large(
+            fx: &Fixture,
+            name: &str,
+        ) -> (
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            Arc<DocSession>,
+            FileStat,
+        ) {
+            let (handle, mut frames) = attach(fx, name, "w1", None).await;
+            let session = Arc::clone(handle.session());
+            assert_eq!(
+                push(&handle, fx, 0, json!([5, [0, " local"], 6])).await,
+                "acknowledged",
+                "fixture: mine"
+            );
+            let stat = rewrite_large(fx, name, false);
+            reconcile_session(&session, &fx.workspace).await;
+            assert_eq!(
+                (
+                    state_word(&session),
+                    conflict_hash(&session),
+                    conflict_time(&session)
+                ),
+                (
+                    "conflicted",
+                    Some(unreadable_disk_hash(&stat, &PAST_THE_BOUND)),
+                    Some(stat.mtime_ns)
+                ),
+                "fixture: (the session, the side its conflict holds, its time)"
+            );
+            drain(&mut frames);
+            (handle, frames, session, stat)
+        }
+
+        /// The marker one look at `name`'s file in `fx` names it by where it
+        /// is not a text ([`Workspace::classify_side`],
+        /// [`unreadable_disk_hash`]), with its time; none for a text and for
+        /// a look that had no stat.
+        pub(super) fn marker_now(fx: &Fixture, name: &str) -> Option<(u64, Option<i64>)> {
+            let side = fx.workspace.classify_side(name);
+            let (stat, words) = (side.stat()?, side.words()?);
+            Some((unreadable_disk_hash(stat, words), stat.mtime_ns))
+        }
+
+        /// Assert, as a fixture, that `session`'s conflict holds `name`'s
+        /// file in `fx` by its marker and its time ([`marker_now`]).
+        fn assert_marked(fx: &Fixture, name: &str, session: &DocSession) {
+            assert_eq!(
+                conflict_hash(session).zip(conflict_time(session)),
+                marker_now(fx, name),
+                "fixture: the side its conflict holds (its hash, its time) is the file's marker"
+            );
+        }
+
+        /// Where the draft `recovered-<name>` in `fx`'s workspace keeps a
+        /// side whole: its `original.bin`.
+        fn original_path(fx: &Fixture, name: &str) -> std::path::PathBuf {
+            fx.workspace
+                .drafts_dir()
+                .join(format!("recovered-{name}"))
+                .join("original.bin")
+        }
+
+        /// The bytes of the `original.bin` of the draft `recovered-<name>` in
+        /// `fx`'s workspace; none where there is none.
+        pub(super) fn original_of(fx: &Fixture, name: &str) -> Option<Vec<u8>> {
+            std::fs::read(original_path(fx, name)).ok()
+        }
+
+        /// Whether `fx`'s store holds a recovered original's stage: an entry
+        /// of its staging directory whose name starts `recovered-original`.
+        fn staged(fx: &Fixture) -> bool {
+            let staging = fx.workspace.drafts_dir().with_file_name("drafts-staging");
+            std::fs::read_dir(staging).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("recovered-original")
+                })
+            })
+        }
+
+        /// The observation `session`'s conflict holds pending: the hash and
+        /// the time of the file it saw; none where none is pending.
+        fn observation(session: &DocSession) -> Option<(u64, Option<i64>)> {
+            session
+                .lock_state()
+                .session_state
+                .conflict_observation()
+                .map(|(hash, mtime_ns, _)| (hash, mtime_ns))
+        }
+
+        /// Hold `session`'s next overwrite that keeps a side it did not read
+        /// as text in the job that stages the side, at `at`: the receiver
+        /// hears the job is there, and the job waits until the sender is used
+        /// or dropped, so a test that panics lets it go.
+        fn held_in_stage(
+            session: &DocSession,
+            at: StagePoint,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered, at_hold) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            session.test_hold_in_companion_stage(CompanionStageGate {
+                at,
+                entered,
+                release: released,
+            });
+            (at_hold, release)
+        }
+
+        /// An overwrite over a side its look cannot read as text keeps that
+        /// side whole as a draft (`original.bin`) and judges it from the
+        /// look's own handle, strictly: the file the look found, unwritten,
+        /// is replaced, and a rewrite of it between the look and the write is
+        /// not. That request is answered as on record and not landed, the
+        /// conflict protected over the rewrite, which one look settled the
+        /// intent over; the draft stays either way.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn an_overwrite_over_a_side_it_cannot_read_as_text_compares_its_time_alone() {
+        async fn an_overwrite_over_a_side_it_cannot_read_as_text_is_judged_by_its_first_look() {
+            let mut seen = Vec::new();
+            let mut expected = Vec::new();
             for moved in [false, true] {
                 let name = if moved {
                     "unreadable-and-moved.md"
@@ -51002,7 +51774,7 @@ mod tests {
                         entered: entered_tx,
                         release: release_rx,
                     });
-                    let overwrite = overwriting(&session, &fx);
+                    let overwrite = overwriting_whole(&session, &fx);
                     bounded(entered)
                         .await
                         .expect("fixture: the overwrite took its capture and holds");
@@ -51011,20 +51783,47 @@ mod tests {
                     let _ = release.send(());
                     bounded(overwrite).await.unwrap()
                 } else {
-                    bounded(overwriting(&session, &fx)).await.unwrap()
+                    bounded(overwriting_whole(&session, &fx)).await.unwrap()
                 };
                 let file = std::fs::read(fx.root.path().join(name)).unwrap();
-                let (expected, left): (_, &[u8]) = if moved {
-                    ((Resolution::Failed, "conflicted"), rewritten)
+                let protected = session.lock_state().protected();
+                let (expected_end, left): (_, &[u8]) = if moved {
+                    (
+                        (
+                            Err(Unflushed {
+                                version: 1,
+                                epoch: session.epoch(),
+                            }),
+                            "conflicted",
+                            true,
+                            marker_now(&fx, name).map(|(hash, _)| hash),
+                        ),
+                        rewritten,
+                    )
                 } else {
-                    ((Resolution::Resolved, "clean"), MINE.as_bytes())
+                    (
+                        (Ok(Resolution::Resolved), "clean", false, None),
+                        MINE.as_bytes(),
+                    )
                 };
-                assert_eq!(
-                    ((resolution, state_word(&session)), file == left),
-                    (expected, true),
-                    "{name}: ((the answer, the session), the file as expected)"
-                );
+                seen.push((
+                    name,
+                    (
+                        resolution,
+                        state_word(&session),
+                        protected,
+                        conflict_hash(&session),
+                    ),
+                    file == left,
+                    original_of(&fx, name),
+                ));
+                expected.push((name, expected_end, true, Some(NOT_TEXT.to_vec())));
             }
+            assert_eq!(
+                seen, expected,
+                "(the file's name, (the answer, the session, protected, the side its conflict \
+                 holds), the file as expected, the draft's original.bin)"
+            );
         }
 
         /// What each overwrite's intent is captured over, read from its slot
@@ -52090,25 +52889,20 @@ mod tests {
         }
 
         /// An overwrite answered `Unknown` at its publication call, where it
-        /// is not the intent's bytes that the name comes to hold:
-        /// - a judged one, of a side read as text or of a gone side: the one
-        ///   look that settles its guarded intent at once finds the side it
-        ///   was captured over, so the conflict stays, protected over it, and
-        ///   the request is answered as on record and not landed; the pass
-        ///   then makes no writer call, and the store holds the conflict's
-        ///   mark. Another program's text put at the time of that side is
-        ///   kept, and the conflict, whose side's time it did not move, stays
-        ///   over that side; that side with other line ends is taken in by
-        ///   the reconcile as the conflict's side, and a new request writes
-        ///   its own intent and publishes; the gone side, still gone, stays
-        ///   the conflict's, and no file is created;
-        /// - an unprotected conflict's over a side the session cannot read as
-        ///   text, published by its time alone, its request answered
-        ///   `Failed`: still there, that side is the conflict's own, which an
-        ///   intent captured over nothing does not prove, so the pass
-        ///   supersedes the intent at once, with no writer call and the
-        ///   conflict held, and a new request writes its own intent and
-        ///   publishes.
+        /// is not the intent's bytes that the name comes to hold, is judged,
+        /// over a side read as text, a side the session cannot read as text
+        /// and a gone side alike: the one look that settles its guarded
+        /// intent at once finds the side it was captured over, so the
+        /// conflict stays, protected over it, and the request is answered as
+        /// on record and not landed; the pass then makes no writer call, and
+        /// the store holds the conflict's mark. Another program's text put at
+        /// the time of that side is kept, and the conflict, whose side's time
+        /// it did not move, stays over that side; that side with other line
+        /// ends is taken in by the reconcile as the conflict's side, and a new
+        /// request writes its own intent and publishes; the side that cannot
+        /// be read as text, still there, stays the conflict's, and a new
+        /// request writes its own intent and publishes; the gone side, still
+        /// gone, stays the conflict's, and no file is created.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrites_intent_is_settled_by_the_side_the_pass_finds() {
             let mut seen = Vec::new();
@@ -52202,8 +52996,8 @@ mod tests {
                     ),
                     (
                         "the side that cannot be read",
-                        Ok(Resolution::Failed),
-                        (0, "conflicted", None, false),
+                        Err((1, true)),
+                        (0, "conflicted", None, true),
                         Some(Resolution::Resolved),
                         1,
                         "clean",
@@ -52850,10 +53644,10 @@ mod tests {
         /// the same bytes and time while the draft is proved again, and a file
         /// put at a gone side's name while it waits for the slot, each make it
         /// stale, nothing recorded and the file left as it is, a draft kept
-        /// where it kept one. An entry its look held no handle of (a link, the
-        /// file its judgment found at the conflict's time put in its place)
-        /// fails it there, since nothing ties the name to what the person
-        /// chose over.
+        /// where it kept one. A protected conflict over an entry that is no
+        /// regular file (a link) fails it at its decision, before any
+        /// judgment, told as a failed flush: nothing is judged, kept, recorded
+        /// or written, and the link stays.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_refuses_a_side_that_moved_before_its_slot() {
             use std::os::unix::fs::MetadataExt;
@@ -52867,7 +53661,7 @@ mod tests {
                 };
                 let fx = Arc::new(fixture(&[(name, BASE)]));
                 let at = fx.root.path().join(name);
-                let (reached, answered, put) = match arm {
+                let (reached, answered, put, failures) = match arm {
                     "text side replaced" => {
                         let (_handle, _frames, session) = conflicted(&fx, name).await;
                         let (at_sync, release) = paused_at_draft_sync(&fx);
@@ -52885,7 +53679,8 @@ mod tests {
                         let put = std::fs::metadata(&beside).unwrap().ino();
                         std::fs::rename(&beside, &at).unwrap();
                         drop(release);
-                        (reached, bounded(overwrite).await.unwrap(), put)
+                        let answered = bounded(overwrite).await.unwrap();
+                        (reached, answered, put, session.test_flush_failures().0)
                     }
                     "gone side taken" => {
                         let (_handle, _frames, session) = gone(&fx, name).await;
@@ -52896,9 +53691,16 @@ mod tests {
                         std::fs::write(&at, "theirs\n").unwrap();
                         let put = std::fs::metadata(&at).unwrap().ino();
                         drop(slot);
-                        (reached, bounded(overwrite).await.unwrap(), put)
+                        let answered = bounded(overwrite).await.unwrap();
+                        (reached, answered, put, session.test_flush_failures().0)
                     }
                     _ => {
+                        // A protected conflict over a link: the overwrite
+                        // refuses the entry before any judgment, so the hook
+                        // that would put a regular file at the name at the
+                        // conflict's time is never reached. The look at the
+                        // name under the slot, which holds no handle of such
+                        // an entry, is not reached either.
                         let (_handle, _frames, session) = conflicted(&fx, name).await;
                         std::fs::remove_file(&at).unwrap();
                         std::os::unix::fs::symlink("elsewhere.md", &at).unwrap();
@@ -52939,7 +53741,12 @@ mod tests {
                         };
                         let answered = bounded(overwriting_whole(&session, &fx)).await.unwrap();
                         let put = *swapped.lock().unwrap();
-                        (ran.load(Ordering::SeqCst), answered, put)
+                        (
+                            ran.load(Ordering::SeqCst),
+                            answered,
+                            put,
+                            session.test_flush_failures().0,
+                        )
                     }
                 };
                 seen.push((
@@ -52950,6 +53757,8 @@ mod tests {
                     std::fs::metadata(&at).is_ok_and(|now| now.ino() == put),
                     record_if_any(&fx, name),
                     draft_texts(&fx),
+                    std::fs::symlink_metadata(&at).is_ok_and(|now| now.file_type().is_symlink()),
+                    failures,
                 ));
                 expected.push(match arm {
                     "text side replaced" => (
@@ -52960,6 +53769,8 @@ mod tests {
                         true,
                         Some(("conflicted", 2, None)),
                         vec![DISK.to_string()],
+                        false,
+                        0,
                     ),
                     "gone side taken" => (
                         arm,
@@ -52969,22 +53780,371 @@ mod tests {
                         true,
                         Some(("conflicted", 1, None)),
                         Vec::new(),
+                        false,
+                        0,
                     ),
                     _ => (
                         arm,
-                        true,
+                        false,
                         Ok(Resolution::Failed),
-                        Some("swapped\n".to_string()),
-                        true,
+                        None,
+                        false,
                         Some(("conflicted", 2, None)),
                         Vec::new(),
+                        true,
+                        1,
                     ),
                 });
             }
             assert_eq!(
                 seen, expected,
                 "(the arm, its hold reached, the overwrite's answer, the file, the file the one \
-                 put there, the record (lifecycle, version, intent), the drafts' texts)"
+                 put there, the record (lifecycle, version, intent), the drafts' texts, a link \
+                 at the name, the flush failures noted)"
+            );
+        }
+
+        /// A side the overwrite did not read as text is judged from its first
+        /// look's handle and streamed through that handle alone, with nothing
+        /// of the path held while it streams, and rechecked before its draft
+        /// is published:
+        /// - a side past the look's bound replaced before its stream by a file
+        ///   of the same size and time, other bytes, renamed over the name, is
+        ///   met by the stage's own check of the handle, and the request is
+        ///   stale, nothing kept or staged; the conflict, refreshed by one
+        ///   reconcile, holds the file found by the same marker, nothing
+        ///   pending, and no reader read the file;
+        /// - a side past the look's bound whose publication is not known to
+        ///   have landed is judged as a side read as text is: on record and
+        ///   not landed, the version its capture took, the conflict protected
+        ///   over the side, the side kept whole as the draft's `original.bin`
+        ///   and the file not read or written;
+        /// - a side within the bound rewritten in place before its stream, and
+        ///   one replaced by a rename after it, each make the request stale,
+        ///   nothing kept or staged, the conflict still over its side with the
+        ///   file found its pending observation.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn large_side_judgment_is_the_first_looks() {
+            use chan_workspace::read_counts::{side_bytes, whole_reads};
+            use std::os::unix::fs::MetadataExt;
+            // The whole reads of `at`, and the bytes of it a side's look read.
+            let reads = |at: &std::path::Path| (whole_reads(at), side_bytes(at));
+
+            let replaced = {
+                let name = "large-replaced.md";
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (_handle, _frames, session, _stat) = large(&fx, name).await;
+                let at = fx.root.path().join(name);
+                let counted = fx.workspace.root().join(name);
+                let marker = marker_now(&fx, name);
+                let before = reads(&counted);
+                let (at_hold, release) = held_in_stage(&session, StagePoint::BeforeStream);
+                let overwrite = choosing_whole(&session, &fx, shown(&session));
+                let reached = heard_within(at_hold).await;
+                let free = io_free(session.test_io_lock()).await;
+                let modified = std::fs::metadata(&at).unwrap().modified().unwrap();
+                let beside = fx.root.path().join("replacement.tmp");
+                let mut replacement = std::fs::File::create(&beside).unwrap();
+                std::io::Write::write_all(&mut replacement, &[0xfe]).unwrap();
+                replacement.set_len(LARGE).unwrap();
+                replacement
+                    .set_times(std::fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+                drop(replacement);
+                let put = std::fs::metadata(&beside).unwrap().ino();
+                std::fs::rename(&beside, &at).unwrap();
+                drop(release);
+                let answered = bounded(overwrite).await.unwrap();
+                (
+                    reached,
+                    free,
+                    answered,
+                    draft_texts(&fx),
+                    staged(&fx),
+                    conflict_hash(&session).zip(conflict_time(&session)) == marker,
+                    marker_now(&fx, name) == marker,
+                    observation(&session),
+                    reads(&counted) == before,
+                    std::fs::metadata(&at).unwrap().ino() == put,
+                )
+            };
+
+            let unknown = {
+                let name = "large-unknown.md";
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (_handle, _frames, session, stat) = large(&fx, name).await;
+                let counted = fx.workspace.root().join(name);
+                let before = reads(&counted);
+                let captured = session.lock_state().image.version;
+                let seam = WriterSeam::new(&fx, name, At::Publish, false);
+                let answered = bounded(overwriting_whole(&session, &fx)).await.unwrap();
+                drop(seam);
+                let now = fx.workspace.stat(name).unwrap();
+                let protected = session.lock_state().protected();
+                (
+                    answered
+                        == Err(Unflushed {
+                            version: captured,
+                            epoch: session.epoch(),
+                        }),
+                    protected,
+                    conflict_hash(&session) == Some(unreadable_disk_hash(&stat, &PAST_THE_BOUND)),
+                    reads(&counted) == before,
+                    draft_texts(&fx).len(),
+                    std::fs::metadata(original_path(&fx, name))
+                        .map(|meta| meta.len())
+                        .ok(),
+                    (now.size, now.mtime_ns) == (stat.size, stat.mtime_ns),
+                )
+            };
+
+            let mut changed_sides = Vec::new();
+            for (arm, point) in [
+                ("(c)", StagePoint::BeforeStream),
+                ("(d)", StagePoint::AfterStream),
+            ] {
+                let name = if point == StagePoint::BeforeStream {
+                    "unreadable-rewritten.md"
+                } else {
+                    "unreadable-replaced.md"
+                };
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (_handle, _frames, session) = unreadable(&fx, name).await;
+                assert_marked(&fx, name, &session);
+                let side = conflict_hash(&session);
+                let at = fx.root.path().join(name);
+                let (at_hold, release) = held_in_stage(&session, point);
+                let overwrite = overwriting_whole(&session, &fx);
+                let reached = heard_within(at_hold).await;
+                let changed = [NOT_TEXT, b"!"].concat();
+                let later =
+                    std::fs::metadata(&at).unwrap().modified().unwrap() + Duration::from_secs(2);
+                let put = if point == StagePoint::BeforeStream {
+                    // Rewritten in place, one byte longer, its time moved.
+                    let mut open = std::fs::OpenOptions::new().write(true).open(&at).unwrap();
+                    std::io::Write::write_all(&mut open, &changed).unwrap();
+                    open.set_times(std::fs::FileTimes::new().set_modified(later))
+                        .unwrap();
+                    std::fs::metadata(&at).unwrap().ino()
+                } else {
+                    // Another file, one byte longer, at a later time, renamed
+                    // over the name.
+                    let beside = fx.root.path().join("replacement.tmp");
+                    std::fs::write(&beside, &changed).unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&beside)
+                        .unwrap()
+                        .set_times(std::fs::FileTimes::new().set_modified(later))
+                        .unwrap();
+                    let put = std::fs::metadata(&beside).unwrap().ino();
+                    std::fs::rename(&beside, &at).unwrap();
+                    put
+                };
+                drop(release);
+                let answered = bounded(overwrite).await.unwrap();
+                changed_sides.push((
+                    arm,
+                    reached,
+                    answered,
+                    draft_texts(&fx),
+                    staged(&fx),
+                    conflict_hash(&session) == side,
+                    observation(&session) == marker_now(&fx, name),
+                    observation(&session).is_some(),
+                    std::fs::read(&at).unwrap() == changed,
+                    std::fs::metadata(&at).unwrap().ino() == put,
+                ));
+            }
+
+            let stale = Ok(Resolution::Stale);
+            assert_eq!(
+                (replaced, unknown, changed_sides),
+                (
+                    (
+                        true,
+                        true,
+                        stale.clone(),
+                        Vec::new(),
+                        false,
+                        true,
+                        true,
+                        None,
+                        true,
+                        true
+                    ),
+                    (true, true, true, true, 1, Some(LARGE), true),
+                    vec![
+                        (
+                            "(c)",
+                            true,
+                            stale.clone(),
+                            Vec::new(),
+                            false,
+                            true,
+                            true,
+                            true,
+                            true,
+                            true
+                        ),
+                        (
+                            "(d)",
+                            true,
+                            stale,
+                            Vec::new(),
+                            false,
+                            true,
+                            true,
+                            true,
+                            true,
+                            true
+                        ),
+                    ]
+                ),
+                "(a) (its hold reached, the io lock free there, the answer, the drafts, \
+                 a stage left, the conflict over the side's marker and time, the replacement \
+                 named by the same marker, the pending observation, (whole reads, bytes a side's \
+                 look read) as before, the file the replacement); (b) (the answer the captured \
+                 version on record and not landed, protected, the conflict over the side's \
+                 marker, (whole reads, bytes a side's look read) as before, the drafts, the \
+                 draft's original.bin length, the file's size and time as before); (c) and (d) \
+                 (its hold reached, the answer, the drafts, a stage left, the conflict over its \
+                 side, the file found pending as its observation, an observation pending, the \
+                 file the changed bytes, the file the one put there)"
+            );
+        }
+
+        /// An overwrite over a side it did not read as text keeps that side
+        /// whole as a draft (`original.bin`) and proves it again under the
+        /// draft's lifecycle before it takes its slot, and once the draft is
+        /// proven a push meanwhile may move the head on: a request that names
+        /// no version writes the newer head, over a conflict protected or
+        /// not, and one that names the version it was shown is stale, the
+        /// draft kept and the file left as it is.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_keeps_a_side_not_read_as_text_and_only_an_unnamed_one_advances() {
+            use chan_workspace::recovered_original_hooks::{self, Step};
+            const NEWER: &str = "alpha local\nbeta\ngamma\n";
+            let mut seen = Vec::new();
+            let mut expected = Vec::new();
+            for arm in ["unnamed", "named", "unnamed over a protected conflict"] {
+                let name = match arm {
+                    "unnamed" => "kept-unnamed.md",
+                    "named" => "kept-named.md",
+                    _ => "kept-protected.md",
+                };
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (handle, _frames, session) = unreadable(&fx, name).await;
+                assert_marked(&fx, name, &session);
+                if arm == "unnamed over a protected conflict" {
+                    session.lock_state().protected = true;
+                }
+                let protected = session.lock_state().protected();
+                let chosen = if arm == "named" {
+                    shown(&session)
+                } else {
+                    ChosenOver::UNNAMED
+                };
+                let (entered, at_pause) = tokio::sync::oneshot::channel();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let _pause = recovered_original_hooks::at(
+                    &fx.workspace,
+                    &format!("recovered-{name}"),
+                    Step::Rehashed,
+                    move || {
+                        let _ = entered.send(());
+                        let _ = released.recv();
+                    },
+                );
+                let overwrite = choosing_whole(&session, &fx, chosen);
+                let paused = heard_within(at_pause).await;
+                let pushed = push(&handle, &fx, 1, json!([17, [0, "gamma", ""]])).await;
+                drop(release);
+                let answered = bounded(overwrite).await.unwrap();
+                let version = session.lock_state().image.version;
+                seen.push((
+                    arm,
+                    protected,
+                    paused,
+                    pushed,
+                    answered,
+                    state_word(&session),
+                    version,
+                    std::fs::read(fx.root.path().join(name)).unwrap(),
+                    original_of(&fx, name),
+                ));
+                let (answer, state, file): (_, _, &[u8]) = match arm {
+                    "named" => (Ok(Resolution::Stale), "conflicted", NOT_TEXT),
+                    _ => (Ok(Resolution::Resolved), "clean", NEWER.as_bytes()),
+                };
+                expected.push((
+                    arm,
+                    arm == "unnamed over a protected conflict",
+                    true,
+                    "acknowledged".to_string(),
+                    answer,
+                    state,
+                    2,
+                    file.to_vec(),
+                    Some(NOT_TEXT.to_vec()),
+                ));
+            }
+            assert_eq!(
+                seen, expected,
+                "(the arm, the conflict protected, the reproof paused, the push meanwhile, the \
+                 answer, the session, its version, the file, the draft's original.bin)"
+            );
+        }
+
+        /// A name that holds no regular file (a directory) is no side an
+        /// overwrite can judge or keep: taken in as an unprotected conflict's
+        /// side, it fails the overwrite, which records no intent, writes no
+        /// `cancel` frame, keeps no draft and leaves the directory and the
+        /// conflict as they are.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_over_a_name_that_holds_no_regular_file_writes_no_intent() {
+            use super::judged_guard::reconcile_held;
+            let name = "no-regular-file.md";
+            let fx = Arc::new(fixture(&[(name, BASE)]));
+            let (_handle, _frames, session) = conflicted(&fx, name).await;
+            let at = fx.root.path().join(name);
+            std::fs::remove_file(&at).unwrap();
+            std::fs::create_dir(&at).unwrap();
+            reconcile_held(&session, &fx).await;
+            let protected = session.lock_state().protected();
+            assert_eq!(
+                (
+                    state_word(&session),
+                    protected,
+                    conflict_hash(&session) != Some(content_hash(DISK))
+                ),
+                ("conflicted", false, true),
+                "fixture: (the session, protected, the directory its conflict's side)"
+            );
+            let kinds = journal_kinds(&fx, name);
+            let answered = bounded(overwriting_whole(&session, &fx)).await.unwrap();
+            let text = session.lock_state().text.clone();
+            assert_eq!(
+                (
+                    answered,
+                    journal_kinds(&fx, name),
+                    intent_in_store(&fx, name),
+                    draft_texts(&fx),
+                    at.is_dir(),
+                    state_word(&session),
+                    text
+                ),
+                (
+                    Ok(Resolution::Failed),
+                    kinds,
+                    None,
+                    Vec::<String>::new(),
+                    true,
+                    "conflicted",
+                    HEAD.to_string()
+                ),
+                "(the answer, the journal's frames as before it, an intent in the store, the \
+                 drafts, the directory still there, the session, its text)"
             );
         }
     }

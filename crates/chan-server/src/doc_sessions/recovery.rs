@@ -2160,20 +2160,22 @@ pub(crate) fn keep_as_draft(
     )
 }
 
-/// What [`keep_draft_proven`] made of a text.
+/// What [`keep_draft_proven`] made of a text, and [`publish_original_proven`]
+/// of a staged original.
 #[derive(Debug)]
 pub(super) enum KeptDraft {
-    /// The draft `name`, whose primary file is `primary`, holds the text
-    /// under the lifetime ID `id`, proven as
-    /// [`Workspace::keep_recovered_draft`] proves it.
+    /// The draft `name`, whose primary file is `primary`, holds the text, or
+    /// the original, under the lifetime ID `id`, proven as
+    /// [`Workspace::keep_recovered_draft`] proves a text.
     Proven {
         name: String,
         primary: String,
         id: String,
     },
     /// The draft `name` was published or synced again under `id` for the
-    /// text, but the text is not known to be durable in it: a sync failed or
-    /// a name changed meanwhile, which `error` says. No later name is tried.
+    /// text, or the original, but it is not known to be durable there: a
+    /// sync failed or a name changed meanwhile, which `error` says. No later
+    /// name is tried.
     Unproven {
         name: String,
         id: String,
@@ -2205,9 +2207,7 @@ pub(super) fn keep_draft_proven(
     text: &str,
 ) -> KeptDraft {
     let base = draft_name(kind, path);
-    let tries = std::iter::once(base.clone())
-        .chain((2..=DRAFT_NAME_TRIES + 1).map(|n| format!("{base}-{n}")));
-    for name in tries {
+    for name in draft_names(&base) {
         let primary = draft_primary(kind, &name);
         match workspace.keep_recovered_draft(&name, &primary, text) {
             Ok(RecoveredDraft::Proven { id }) => return KeptDraft::Proven { name, primary, id },
@@ -2219,6 +2219,53 @@ pub(super) fn keep_draft_proven(
         }
     }
     KeptDraft::Exhausted { base }
+}
+
+/// Publish `stage`, a file of `path` held in a session of `kind` that a
+/// resolution staged whole ([`Workspace::stage_recovered_original`]), as a
+/// draft and prove it durable there
+/// ([`Workspace::publish_recovered_original`]), under the names
+/// [`keep_draft_proven`] tries: the path's draft name ([`draft_name`]), or
+/// where another draft holds that, the first of its numbered names, `-2` up
+/// to `-65` ([`DRAFT_NAME_TRIES`] past the first), that no other draft
+/// holds. A name the publication finds taken (`PathAlreadyExists`, `stage`
+/// kept whole) moves to the next; a draft this workspace object published
+/// there for an equal original (the same note, length and SHA-256) is
+/// proven again instead of a second copy. The first publication that does
+/// not find its name taken ends the selection, whatever it answers: a
+/// filesystem with no native no-replace rename
+/// ([`ChanError::NoReplaceUnsupported`]) has removed `stage` and is the
+/// error. Nothing is announced and no draft's lifecycle is taken: those are
+/// the caller's, and so is letting `stage` go, where its removal may block.
+pub(super) fn publish_original_proven(
+    workspace: &Workspace,
+    kind: RecoveryKind,
+    path: &str,
+    stage: &mut chan_workspace::StagedOriginal,
+) -> KeptDraft {
+    let base = draft_name(kind, path);
+    for name in draft_names(&base) {
+        match workspace.publish_recovered_original(stage, &name) {
+            Ok(RecoveredDraft::Proven { id }) => {
+                let primary = draft_primary(kind, &name);
+                return KeptDraft::Proven { name, primary, id };
+            }
+            Ok(RecoveredDraft::Unproven { id, error }) => {
+                return KeptDraft::Unproven { name, id, error }
+            }
+            Err(ChanError::PathAlreadyExists(_)) => {}
+            Err(error) => return KeptDraft::Failed(error),
+        }
+    }
+    KeptDraft::Exhausted { base }
+}
+
+/// The names a recovered draft whose first name is `base` tries, in order:
+/// `base`, then its numbered names, `-2` up to `-65` ([`DRAFT_NAME_TRIES`]
+/// past the first).
+fn draft_names(base: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(base.to_string())
+        .chain((2..=DRAFT_NAME_TRIES + 1).map(move |n| format!("{base}-{n}")))
 }
 
 /// A document's live index must retire its history under the draft hold,

@@ -547,10 +547,12 @@ impl ChosenOver {
     /// names no disk side's time.
     ///
     /// The caller looks under the session's io lock, which every reconcile
-    /// takes, so the conflict takes no other side meanwhile. The write that
-    /// follows compares the file's time with the conflict's and its bytes
-    /// with those the look read, so a change after the look fails it; a file
-    /// the look could not read as text is compared by its time alone.
+    /// takes, so the conflict takes no other side meanwhile. A change after
+    /// the look fails the write that follows: a document's overwrite
+    /// publishes over the very file its judgment pins, held strictly
+    /// ([`chan_workspace::FileJudgment::strict`]); a drawing's compares the
+    /// file's time with the conflict's and its bytes with those the look
+    /// read, and a file the look could not read as text by its time alone.
     pub(crate) fn finds(&self, found: Option<&DiskFound>, held: Option<&SessionConflict>) -> bool {
         let at_the_named_time = self
             .disk_mtime_ns
