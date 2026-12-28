@@ -38,6 +38,7 @@ import {
   type WireElement,
 } from "./sceneSync.svelte";
 import {
+  applyFsWritable,
   closeTab,
   conflictDialog,
   forceReloadFromDisk,
@@ -609,6 +610,63 @@ describe("a degraded board's claims once a write of its text is answered while i
     const drained = (sock.frames("push")[1]?.elements as WireElement[] | undefined)?.map((el) => el.id);
 
     expect({ pushed: pushedOn(sock), drained, redPushes: redPushes() }).toEqual({ pushed: [undefined, undefined], drained: ["second"], redPushes: 0 });
+  });
+
+  /// A stroke's push on the wire of a live board, red picked to wait behind it, then the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held; where `flip`, the tab turned read only and writable again as its host reports it; the authority's snapshot naming white heals the session, and `later` is picked where it names one; then the authority's update names blue and the write is taken by a session that cannot write the file, naming the version it holds: the board's socket.
+  async function readOnlyAndBackWhileWriteHeld(tab: FileTab, flip: boolean, later: WireAppState | null): Promise<FakeSceneSocket> {
+    const route = filesRoute(UNFLUSHED, true);
+    const { session, canvas, sock } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    pick(canvas, RED);
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+      .toEqual({ pushed: [undefined], queued: true });
+    session.degrade();
+    pick(canvas, BLUE);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    if (flip) {
+      applyFsWritable(tab.id, false);
+      session.tabTurnedReadOnly();
+      expect(session.closeReading().appStateClaim, "fixture: the read-only turn ends the session's claim").toBe(false);
+      applyFsWritable(tab.id, true);
+    }
+    sock.frame(sceneSnapshot([], { path: A, appState: WHITE, version: 6 }));
+    if (later !== null) pick(canvas, later);
+    sock.frame({ type: "update", version: 7, elements: [], appState: BLUE });
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    expect(readTab(tab.id)!.saved, "fixture: the write is taken").toBe(BLUE_TEXT);
+    return sock;
+  }
+
+  test.each([
+    ["the tab turned read only and writable again", "the grid picked", "blue with the grid", "", true, GRID, [{ ...BLUE, ...GRID }]],
+    ["the tab left writable", "the grid picked", "blue with the grid", " (control)", false, GRID, [{ ...BLUE, ...GRID }]],
+    ["the tab turned read only and writable again", "nothing picked", "nothing", " (control)", true, null, []],
+    ["the tab turned read only and writable again", "green picked", "blue with green", " (control)", true, GREEN, [{ ...BLUE, ...GREEN }]],
+  ] as const)("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held; %s, the authority's snapshot healing the session and %s; the write taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, then the stroke's push challenged and acked: the push that waited sends %s, and no push carries red%s", async (_turn, _picked, _sent, _control, flip, later, drained) => {
+    const tab = installBoard();
+    const sock = await readOnlyAndBackWhileWriteHeld(tab, flip, later);
+    sock.frame({ type: "retry-push", replace: "7" });
+    sock.frame({ type: "push-ok", changed: true, version: 8 });
+
+    expect({ pushed: pushedOn(sock), redPushes: redPushes() }).toEqual({ pushed: [undefined, undefined, ...drained], redPushes: 0 });
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held; the tab turned read only and writable again, the authority's snapshot healing the session and the grid picked; the write taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, then the socket lost before the stroke's push is acked: the next socket's snapshot has the session offer blue with the grid, and no push carries red", async () => {
+    const tab = installBoard();
+    const sock = await readOnlyAndBackWhileWriteHeld(tab, true, GRID);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: BLUE, version: 7 }));
+
+    expect({ offered: pushedOn(next), redPushes: redPushes() }).toEqual({ offered: [{ ...BLUE, ...GRID }], redPushes: 0 });
   });
 });
 

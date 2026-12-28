@@ -1855,11 +1855,21 @@ export class SceneSession {
         // carries and drops none: a key the session's claim lost meanwhile
         // (its tab turned read only and back) is still on the board and
         // still this push's to send, and joins the claim again now. The two
-        // are one object again, so the push's ack ends the claim.
+        // are one object again, so the push's ack ends the claim. Such a key
+        // rejoins at the revision it joined the push at: it was not picked
+        // again, so a write of the tab's text sent since still covers it,
+        // and only a pick after that write went out earns a later one. A key
+        // with no revision kept in the push is stamped now.
         if (q.claim !== null) {
           const rejoined = Object.keys(q.claim).filter((key) => this.appStateClaim === null || !(key in this.appStateClaim));
           this.appStateClaim = { ...q.claim, ...this.appStateClaim };
-          stampClaims(this.record, "appState", rejoined);
+          const unstamped: string[] = [];
+          for (const key of rejoined) {
+            const rev = q.claimRevs?.get(key);
+            if (rev !== undefined) this.record.claimRevs.appState.set(key, rev);
+            else unstamped.push(key);
+          }
+          stampClaims(this.record, "appState", unstamped);
         }
         q.claim = this.appStateClaim;
         // Each key the push carries now, at the revision it has now: what a
