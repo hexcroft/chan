@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A live board closed the same way and reopened inside the linger with no canvas taking a session takes nothing from the closed life's session: its wait for a push's answer protects, stamps and holds nothing of the reopened tab, and its flush, its word that the file was removed and its refused attach leave the reopened tab's marks, file and tokens as they are, so the reopened board's own session that later says its write is in the file ends its unsaved mark and that write's save line together, while a board that leaves for Source with no close still waits for its push's answer. A reopened board whose canvas asks for a session it cannot take yet, its text past the size a session takes or a save of it out, lets the closed life's session go at once all the same. While it lingers, the closed life's session answers nothing for a reopened tab that takes none: a close of that tab protects at once only what it protects past the linger, its Cmd+S writes though that session's socket is down past the reconnect grace, and it does not read as holding a change its file lacks, while a board moved to another pane inside the linger keeps its session's protection and its hold on the save. Nor does the closed life's first snapshot, heard late, answer the watcher's word that the file was removed for the reopened tab: that tab's check reads the file and marks the tab missing, while a board's own first snapshot still answers the word it kept while it connected. A word the watcher said while the closed board was attached passes, as that board's session ends, to the check of the tab reopened under the id inside the linger, which reads the file, and is dropped when no tab holds the id by then, so a tab reopened after the linger holds no text unchecked. A peer window that joins the closed board on its socket inside the linger keeps that word for the tab reopened after it, and begins the check of a tab reopened before it at the join; that check reads the file once the missing-file check's debounce has passed, so the read lands inside the linger only when the join comes more than that debounce before the linger ends. A board closed while a save of its closed tab's text is out and reopened keeps its own unflushed write's save line for its own flush to take off, whatever that closed save meets. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
+// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after leaves the tab with its file, and its wait to ask again, armed before the Reload, sends no read once it passes, so the tab holds no text unchecked. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A live board closed the same way and reopened inside the linger with no canvas taking a session takes nothing from the closed life's session: its wait for a push's answer protects, stamps and holds nothing of the reopened tab, and its flush, its word that the file was removed and its refused attach leave the reopened tab's marks, file and tokens as they are, so the reopened board's own session that later says its write is in the file ends its unsaved mark and that write's save line together, while a board that leaves for Source with no close still waits for its push's answer. A reopened board whose canvas asks for a session it cannot take yet, its text past the size a session takes or a save of it out, lets the closed life's session go at once all the same. While it lingers, the closed life's session answers nothing for a reopened tab that takes none: a close of that tab protects at once only what it protects past the linger, its Cmd+S writes though that session's socket is down past the reconnect grace, and it does not read as holding a change its file lacks, while a board moved to another pane inside the linger keeps its session's protection and its hold on the save. Nor does the closed life's first snapshot, heard late, answer the watcher's word that the file was removed for the reopened tab: that tab's check reads the file and marks the tab missing, while a board's own first snapshot still answers the word it kept while it connected. A word the watcher said while the closed board was attached passes, as that board's session ends, to the check of the tab reopened under the id inside the linger, which reads the file, and is dropped when no tab holds the id by then, so a tab reopened after the linger holds no text unchecked. A peer window that joins the closed board on its socket inside the linger keeps that word for the tab reopened after it, and begins the check of a tab reopened before it at the join; that check reads the file once the missing-file check's debounce has passed, so the read lands inside the linger only when the join comes more than that debounce before the linger ends. A board closed while a save of its closed tab's text is out and reopened keeps its own unflushed write's save line for its own flush to take off, whatever that closed save meets. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
 //
 // Each write goes through the real files client, with fetch answered by hand. Run as a peer window, on fake time.
 
@@ -773,7 +773,7 @@ describe("a board's check of its file after a refused attach, once Reload from d
   /// How the board stands when the check's read answers: on its canvas, in Source, or in Source and back on its canvas with a new session after the Reload.
   type Where = "canvas" | "source" | "back";
 
-  /// A conflicted board whose attach is refused, standing `where`, its check's read answered `first` (out until the Reload where null), then Reload from disk resolving through the resolve route (none where `reloads` is false), then the check's latest read answering 404, past any wait to ask again; then text typed in Source and an autosave come due: what the tab shows of its file, the reads of the file, and the writes.
+  /// A conflicted board whose attach is refused, standing `where`, its check's read answered `first` (out until the Reload where null), then Reload from disk resolving through the resolve route (none where `reloads` is false), then the check's latest read answering 404 where it is still out, past any wait to ask again; then text typed in Source and an autosave come due: what the tab shows of its file, the reads of the file, and the writes.
   async function checkAcrossReload(where: Where, how: { first?: "failed"; reloads?: boolean } = {}) {
     vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
     const parked = parkReads();
@@ -798,7 +798,7 @@ describe("a board's check of its file after a refused attach, once Reload from d
     }
     if (how.first !== undefined) {
       await vi.advanceTimersByTimeAsync(FIRST_RETRY_MS);
-      expect(parked.length, "fixture: the check asks again past its wait").toBe(2);
+      expect(parked.length, "fixture: past its wait the check asks nothing again").toBe(1);
     }
     parked.at(-1)!.answer("gone");
     await vi.advanceTimersByTimeAsync(0);
@@ -825,8 +825,8 @@ describe("a board's check of its file after a refused attach, once Reload from d
     expect(await checkAcrossReload(where)).toEqual(keptOverReload(1));
   });
 
-  test("a conflicted board left for Source whose attach was refused: its check's read failing with no 404, its wait to ask again armed as Reload from disk installs the disk's text through the resolve route, then the read asked again past that wait answers 404: the tab keeps its file and the Reload's file time, holds no text left unchecked, shows no save line, and an autosave of text typed in Source writes it once over that time", async () => {
-    expect(await checkAcrossReload("source", { first: "failed" })).toEqual(keptOverReload(2));
+  test("a conflicted board left for Source whose attach was refused: its check's read failing with no 404, its wait to ask again armed as Reload from disk installs the disk's text through the resolve route: past that wait nothing is read again, and the tab keeps its file and the Reload's file time, holds no text left unchecked, shows no save line, and an autosave of text typed in Source writes it once over that time", async () => {
+    expect(await checkAcrossReload("source", { first: "failed" })).toEqual(keptOverReload(1));
   });
 
   test("a conflicted board left for Source whose attach was refused: its check's read still out as Reload from disk installs the disk's text through the resolve route and the board comes back on its canvas with a new session, then the read answers 404: the tab keeps its file and the Reload's file time, holds no text left unchecked, shows no save line, and an autosave of text typed in Source writes it once over that time (regression control)", async () => {
@@ -840,6 +840,48 @@ describe("a board's check of its file after a refused attach, once Reload from d
     const { answered } = await checkAcrossReload(where, { reloads: false });
 
     expect(answered).toEqual({ missing: true, token: SCENE_MTIME, unchecked: false, line: null });
+  });
+
+  /// A conflicted board whose attach is refused, its check's read failing with no 404 so that its wait to ask again is armed, then left for Source; Reload from disk resolving through the resolve route where `reloads`, and where `back` the board back on its canvas with a new session; then that wait passed: the tab, the reads parked, and, as the wait passes, the reads sent and whether the tab holds text a check has not answered for.
+  async function retryAfter(where: "source" | "back", reloads: boolean) {
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
+    const parked = parkReads();
+    const tab = installBoard();
+    conflictedThenRefused(tab);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(parked.map((r) => r.path), "fixture: the check's read is out").toEqual([A]);
+    parked[0]!.answer("failed");
+    await vi.advanceTimersByTimeAsync(0);
+    toSource(tab);
+    if (reloads) {
+      await reloadFromDisk(tab);
+      expect(readTab(tab.id)?.savedMtimeNs, "fixture: the Reload installed the disk's text").toBe("4000000000");
+    }
+    if (where === "back") {
+      readTab(tab.id)!.mode = "canvas";
+      sceneBoardBack(readTab(tab.id)!);
+      expect(acquireSceneSession(readTab(tab.id)!), "fixture: a new session takes the board").not.toBeNull();
+    }
+    await vi.advanceTimersByTimeAsync(FIRST_RETRY_MS);
+    return { tab, parked, atWait: { reads: parked.length, unchecked: holdsUncheckedFileText(readTab(tab.id)!) } };
+  }
+
+  test.each([
+    ["", "source"],
+    [", and the board back on its canvas with a new session", "back"],
+  ] as const)("a conflicted board left for Source whose attach was refused: its check's read failing with no 404, its wait to ask again armed as Reload from disk installs the disk's text through the resolve route%s: past that wait no read is sent and the tab holds no text left unchecked", async (_case, where) => {
+    const { atWait } = await retryAfter(where, true);
+
+    expect(atWait).toEqual({ reads: 1, unchecked: false });
+  });
+
+  test("a conflicted board left for Source whose attach was refused, with no Reload: its check's read failing with no 404, past its wait to ask again the read is sent again and the tab holds text left unchecked while it is out, and its 404 marks the tab missing its file (control)", async () => {
+    const { tab, parked, atWait } = await retryAfter("source", false);
+    parked.at(-1)!.answer("gone");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ atWait, missing: readTab(tab.id)?.fileMissing != null, unchecked: holdsUncheckedFileText(readTab(tab.id)!) })
+      .toEqual({ atWait: { reads: 2, unchecked: true }, missing: true, unchecked: false });
   });
 });
 

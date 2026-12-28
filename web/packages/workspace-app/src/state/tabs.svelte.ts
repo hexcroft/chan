@@ -14424,6 +14424,11 @@ function askFileRoute(check: FileCheck): void {
     fileCheckAnswered(check.tabId);
     return;
   }
+  // Nor does one whose read had not gone out when a resolution's install replaced the tab's buffer, as a wait to ask again that passes after Reload from disk through the resolve route: the tab holds text the person chose after the check began, so a read would say nothing the check can act on and would only keep the tab unchecked while it is out.
+  if (boardCheckResolvedSince(check)) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
   // A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not: a word that the file is gone stops the tab reading as loading and ends no read. A tab shown loading waits as well, controller or not: a load is under way for it or about to be, and the check reads once the tab is past loading.
   if (t.loading || tabLoadControllers.has(t.id)) {
     askFileCheckAgain(check.tabId, () => askFileRoute(check));
