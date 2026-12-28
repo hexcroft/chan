@@ -1183,6 +1183,41 @@ describe("a live board closed with its session left to the release's linger and 
     return { session, canvas };
   }
 
+  /// The files route as fetch reaches it: the first write refused as the disk fails it, and each later one written. The paths written.
+  function firstWriteFails(): string[] {
+    const puts: string[] = [];
+    setFetchImpl(async (input, init) => {
+      if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+      const url = new URL(input, "http://page.test");
+      puts.push(decodeURIComponent(url.pathname.slice(url.pathname.indexOf("/api/fs/") + "/api/fs/".length)));
+      const answer: WriteAnswer = puts.length === 1 ? { status: 500, body: { error: "disk on fire" } } : { status: 200, body: { mtime: 5, mtime_ns: "5000000000" } };
+      return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } });
+    });
+    return puts;
+  }
+
+  /// A live board, its first snapshot echoed and a stroke's push acked as changing the scene and not yet written; a Cmd+S whose flush the server answers that it could not write the file, and whose classic write then fails, so the session degrades with its socket still open; then red picked on the degraded board, which no push carries, so the session holds it unconfirmed: the session and its board.
+  async function degradedWithSocketUp(tab: FileTab): Promise<{ session: SceneSession; canvas: FakeCanvas }> {
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    readTab(tab.id)!.content = drawing(WHITE, "stroke");
+    sock.frame({ type: "push-ok", changed: true, version: 2 });
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    sock.frame({ type: "flush", dirty: true, error: "disk full" });
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    pick(canvas, RED);
+    expect({ state: readTab(tab.id)?.doc?.state, socketKept: !sock.closedByClient, claimed: session.closeReading().appStateClaim, pushed: sock.frames("push").map((f) => f.appState ?? null) }, "fixture: the degraded session keeps its socket and holds red, which no push carries").toEqual({ state: "degraded", socketKept: true, claimed: true, pushed: [null] });
+    return { session, canvas };
+  }
+
   /// The tab's save line, and whether it reads unsaved.
   const lineOf = (tab: FileTab) => ({ line: readTab(tab.id)?.saveError ?? null, unsaved: readTab(tab.id)?.unresolvedLiveSave === true });
 
@@ -1345,6 +1380,34 @@ describe("a live board closed with its session left to the release's linger and 
     await cmdS(reopened);
 
     expect({ puts, lingers: sceneSessionFor(tab.id) === session }).toEqual({ puts: [A], lingers: true });
+  });
+
+  test("a live board whose Cmd+S the server could not write and whose classic write then failed, its session degraded with its socket still open and holding red picked on the board, all its pane's tabs closed at once, its canvas left to the release's linger, then reopened inside the linger with no canvas taking a session: a Cmd+S of text typed in the reopened tab inside the linger writes it once, and through the linger's end no scene socket is dialed and no push is sent", async () => {
+    const puts = firstWriteFails();
+    const tab = installBoard();
+    const { session, canvas } = await degradedWithSocketUp(tab);
+    expect(puts, "fixture: the closed tab's classic write went out and failed").toEqual([A]);
+    expect(await closeTabsInPane(PANE, { force: true }), "fixture: the tab closed").toBe(true);
+    session.unbindCanvas(canvas);
+    releaseSceneSession(tab.id);
+    expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    expect({ newLife: reopened.tabLifetimeId !== tab.tabLifetimeId, lingers: sceneSessionFor(tab.id) === session }, "fixture: the reopened tab is another life, inside the closed one's linger").toEqual({ newLife: true, lingers: true });
+    const dials = sceneSockets.length;
+    const pushes = sceneSockets.flatMap((s) => s.frames("push")).length;
+    expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+    await cmdS(reopened);
+    // A socket dialed from here is greeted with its first snapshot, which is when a session offers what it claims.
+    const dialed = sceneSockets.slice(dials);
+    for (const sock of dialed) {
+      sock.open();
+      sock.hello();
+      sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+    }
+    vi.advanceTimersByTime(300);
+
+    expect({ writes: puts.slice(1), dialed: dialed.length, pushed: sceneSockets.flatMap((s) => s.frames("push")).slice(pushes).map((f) => f.appState ?? null) }).toEqual({ writes: [A], dialed: 0, pushed: [] });
   });
 
   test("a live board with a stroke's push acked as changing the scene and not yet written, all its pane's tabs closed at once, its canvas left to the release's linger, then reopened inside the linger with no canvas taking a session: the reopened tab does not read as holding a change its file lacks, at once or past the linger", async () => {
