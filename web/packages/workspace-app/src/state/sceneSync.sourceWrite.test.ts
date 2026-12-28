@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. So is a value waiting behind a push on the wire of a degraded board: one picked before the write went out is dropped from the push that waited, however the board's claim changed since, and a pick made after it is offered once the board's socket is back. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload. The clean flush that ends the tab's unsaved mark after a write a session took and could not write ends that write's failure on the save line too, while a later write's failure, in the same words, stays. The socket a board keeps for its push's answer as it leaves for Source still reads the board's terminal answers while it speaks for the tab: a refusal of the board's id, or a first snapshot that does not echo the id and the path dialed, stops the board, and nothing typed in Source is written to that path. A first snapshot there that echoes both answers the socket, with nothing of it taken, so a move on its way heard after it is followed by the board's record with the same id. Only the socket's first snapshot is judged by the echo: a later one, which a resolution in any window sends to every socket of the file naming no id, stops nothing. A greeting there arms no bound on a snapshot, so the Source tab never shows a session again.
+// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. So is a value waiting behind a push on the wire of a degraded board: one picked before the write went out is dropped from the push that waited, however the board's claim changed since, and a pick made after it is offered once the board's socket is back. One picked after it that waits behind a push on the wire still goes when that push is acked. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload. The clean flush that ends the tab's unsaved mark after a write a session took and could not write ends that write's failure on the save line too, while a later write's failure, in the same words, stays. The socket a board keeps for its push's answer as it leaves for Source still reads the board's terminal answers while it speaks for the tab: a refusal of the board's id, or a first snapshot that does not echo the id and the path dialed, stops the board, and nothing typed in Source is written to that path. A first snapshot there that echoes both answers the socket, with nothing of it taken, so a move on its way heard after it is followed by the board's record with the same id. Only the socket's first snapshot is judged by the echo: a later one, which a resolution in any window sends to every socket of the file naming no id, stops nothing. A greeting there arms no bound on a snapshot, so the Source tab never shows a session again.
 //
 // Each write goes through the real files client, which hands it to fetch only while the save still admits it, and fetch is answered by hand. Run as a peer window, on fake time.
 
@@ -517,6 +517,43 @@ describe("a degraded board's claims once a write of its text is answered while i
     next.frame(echoedSnapshot(next, [], { appState: BLUE }));
 
     expect({ acked, redPushes: redPushes(), offered: pushedOn(next) }).toEqual({ acked: [undefined, undefined], redPushes: 0, offered });
+  });
+
+  test("a degraded board's Cmd+S of a text that names blue sent and held, its socket lost and the next one's snapshot in before the answer; a stroke's push on that socket, then green picked, which waits behind it; the session degraded again and the grid picked on it; the write taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, then the stroke's push acked: the push that waited carries green over blue, and once it is acked and the socket lost the next one's snapshot has the session offer green and the grid over blue (control)", async () => {
+    const route = filesRoute(UNFLUSHED, true);
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    session.degrade();
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    sock.closeFromServer(1006);
+    const wire = nextDial();
+    wire.open();
+    wire.hello();
+    wire.frame(echoedSnapshot(wire, [], { appState: WHITE }));
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    pick(canvas, GREEN);
+    expect({ pushed: pushedOn(wire), queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and green waits behind it")
+      .toEqual({ pushed: [undefined], queued: true });
+    session.degrade();
+    pick(canvas, GRID);
+    wire.frame({ type: "update", version: 7, elements: [], appState: BLUE });
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    wire.frame({ type: "push-ok", changed: true, version: 8 });
+    const drained = pushedOn(wire);
+    wire.frame({ type: "push-ok", changed: true, version: 9 });
+    wire.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: BLUE }));
+
+    expect({ drained, offered: pushedOn(next) }).toEqual({ drained: [undefined, { ...BLUE, ...GREEN }], offered: [{ ...BLUE, ...GREEN, ...GRID }] });
   });
 
   test("red picked on a degraded board, its Cmd+S of a text that names blue sent and held, then the grid picked; the socket lost and the next one's snapshot in before the answer, so the session offers both picks in one push; then the write taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, and that socket lost too: the next one's snapshot has the session offer the grid over blue and nothing of red (control)", async () => {
