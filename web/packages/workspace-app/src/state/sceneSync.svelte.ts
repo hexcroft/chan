@@ -1229,11 +1229,13 @@ export class SceneSession {
   /// The scene's frames that came on the socket after the snapshot kept
   /// above, in their order, held while the wait lasts (`onFrame`): they are
   /// taken after that snapshot once it is the socket's first. Where it never
-  /// is, what their flushes and updates say of the file is read, and a later
-  /// snapshot on the socket that takes its place lays its own word over
-  /// theirs (`takeHeldFramesWord`); conflict and cursor frames among them
-  /// are dropped. A write that lands meanwhile drops them all unread
-  /// (`healAfterFallbackSave`).
+  /// is, what their flushes and updates say of the file is read
+  /// (`takeHeldFramesWord`): as the socket goes, the session ends or stops
+  /// or the file went, and before a later snapshot on the socket takes the
+  /// kept one's place, whose own word goes over theirs at once, or at its
+  /// own bound where it is kept for its file in turn. Conflict and cursor
+  /// frames among them are dropped. A write that lands meanwhile drops them
+  /// all unread (`healAfterFallbackSave`).
   private noFileDeferred: ServerFrame[] = [];
   /// True from the promotion of the snapshot those frames are held behind
   /// until the last of them is taken over it (`onSnapshot`): a Save waiting
@@ -1249,15 +1251,17 @@ export class SceneSession {
   /// scene, so `flush()` can resolve immediately when there is nothing
   /// unflushed.
   private serverDirty = false;
-  /// Whether what the authority has not written holds a change the board did
-  /// not make: another writer's update, or a snapshot that holds changes. The
-  /// board reports a handed change at the render it schedules for a later
-  /// task, and only then mirrors it into the buffer, so a board that leaves
-  /// in between leaves a buffer without it, as it does an update held for a
-  /// snapshot the session never took (`takeHeldFramesWord`), and a save
-  /// naming the flush's file time would write over it (`destroy`). A clean
-  /// flush or snapshot ends it, but for a flush read after such a held
-  /// update, which names no file time either (`onFlush`).
+  /// Whether the authority took a change the board did not make that the
+  /// buffer may lack: another writer's update, or a snapshot that holds
+  /// changes. The board reports a handed change at the render it schedules
+  /// for a later task, and only then mirrors it into the buffer, so a board
+  /// that leaves in between leaves a buffer without it, as it does an update
+  /// held for a snapshot the session never took (`takeHeldFramesWord`), and
+  /// a save naming the flush's file time would write over it (`destroy`). A
+  /// clean flush or snapshot ends it, but for a flush read after such a held
+  /// update: the board was never handed that update, so the buffer lacks it
+  /// once the file holds it too, and that flush names no file time either
+  /// (`onFlush`).
   private handedUnwritten = false;
   /// Whether a push of this window's changed the scene and the authority has
   /// not said the file holds it: set by the ack of a push that changed the
@@ -3758,10 +3762,11 @@ export class SceneSession {
   }
 
   /// `overUnhanded`: the flush came after an update the board was never
-  /// handed (`takeHeldFramesWord`), so the file it names holds a change the
-  /// buffer lacks. It says whether the authority holds anything unwritten,
-  /// and its error, but gives no file time and ends neither that change's
-  /// hold on the buffer (`handedUnwritten`) nor the tab's unsaved mark.
+  /// handed (`takeHeldFramesWord`), so the buffer lacks a change the
+  /// authority holds, which the file it names may hold too. It says whether
+  /// the authority holds anything unwritten, and its error, but gives no
+  /// file time and ends neither that change's hold on the buffer
+  /// (`handedUnwritten`) nor the tab's unsaved mark.
   ///
   /// `leavesSave`: the flush is read in a task that hands the board a change
   /// after it (`takeHeldFramesWord`), as frames replayed over the snapshot
@@ -3776,9 +3781,11 @@ export class SceneSession {
       // Repeated flush failure server-side, or a close of the session over a
       // scene its file does not hold (`closed` follows); a session that stays
       // alive keeps the content in memory and on every client, so the board
-      // stays and the save line says the file lacks it. Any pending save
-      // falls back through the degrade path. The server holds changes it
-      // could not write, whatever the page last heard of its dirty flag.
+      // stays and the save line says the file lacks it. A pending save falls
+      // back through the degrade path, here, or later where the board is
+      // handed a change after the flush in the same task (`leavesSave`). The
+      // server holds changes it could not write, whatever the page last
+      // heard of its dirty flag.
       // Where a board has adopted this session's scene the tab's buffer
       // mirrors them and reads saved at each ack, so the tab is marked
       // unsaved, whether or not a save waits, as a document's is: it keeps
