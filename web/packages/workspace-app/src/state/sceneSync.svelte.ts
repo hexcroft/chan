@@ -4420,22 +4420,30 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
   if (!sceneSyncEnabled()) return null;
   // A tab the layout closed takes no session, whoever asks for one.
   if (draftHoldsClosedFileTab(tab.id)) return null;
+  // Only a session of this tab's life is taken back. One of an earlier life
+  // under the same id, left to its linger by a close and reopened inside
+  // it, holds that closed life's record, its stop and its id included. It
+  // goes at once, before anything below refuses this life a session, so it
+  // answers nothing for this tab while the tab has no session of its own,
+  // and its end writes nothing into this life's tab (`SceneSession.liveTab`).
+  // A session of this life always finds its life's record, which only a
+  // later life of the tab drops (`dropEndedBoardRecords`).
+  const lifeRecord = boardRecords.get(tab.tabLifetimeId);
+  let existing = registry.get(tab.id);
+  if (existing !== undefined && (lifeRecord === undefined || !existing.isOfRecord(lifeRecord))) {
+    existing.release({ immediate: true });
+    existing = undefined;
+  }
   // A drawing back on its board with text typed in Source takes none until a
   // write of that text lands (`sceneBoardBack`).
   if (sourceTextUnwritten.has(tab.id)) {
     if (tab.content !== tab.saved) return null;
     sourceTextUnwritten.delete(tab.id);
   }
-  const existing = registry.get(tab.id);
-  // Only a session of this tab's life is taken back. One of an earlier life
-  // under the same id, left to its linger by a close and reopened inside
-  // it, holds that closed life's record, its stop and its id included.
-  // Where this life takes a session, that one is let go at once below,
-  // writing nothing into this life's tab (`SceneSession.liveTab`), and this
-  // life dials a session of its own. Nor is one halted by a stop of this
-  // life that a chosen Reload has ended: it would never dial again.
-  const lifeRecord = boardRecords.get(tab.tabLifetimeId);
-  if (existing?.path === tab.path && lifeRecord !== undefined && existing.isOfRecord(lifeRecord) && !existing.outlivedStop()) {
+  // This life's session at the tab's path is taken back, but not one halted
+  // by a stop of this life that a chosen Reload has ended: it would never
+  // dial again.
+  if (existing?.path === tab.path && !existing.outlivedStop()) {
     existing.retain();
     return existing;
   }
