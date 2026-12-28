@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A live board closed the same way and reopened inside the linger with no canvas taking a session takes nothing from the closed life's session: its wait for a push's answer protects, stamps and holds nothing of the reopened tab, and its flush, its word that the file was removed and its refused attach leave the reopened tab's marks, file and tokens as they are, so the reopened board's own session that later says its write is in the file ends its unsaved mark and that write's save line together, while a board that leaves for Source with no close still waits for its push's answer. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
+// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A live board closed the same way and reopened inside the linger with no canvas taking a session takes nothing from the closed life's session: its wait for a push's answer protects, stamps and holds nothing of the reopened tab, and its flush, its word that the file was removed and its refused attach leave the reopened tab's marks, file and tokens as they are, so the reopened board's own session that later says its write is in the file ends its unsaved mark and that write's save line together, while a board that leaves for Source with no close still waits for its push's answer. Nor does the closed life's first snapshot, heard late, answer the watcher's word that the file was removed for the reopened tab: that tab's check reads the file and marks the tab missing, while a board's own first snapshot still answers the word it kept while it connected. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
 //
 // Each write goes through the real files client, with fetch answered by hand. Run as a peer window, on fake time.
 
@@ -49,6 +49,7 @@ import {
   reopenClosedTab,
   saveTabByPerson,
   scheduleAutosave,
+  scheduleMissingFileCheck,
   setTabContentByPerson,
   splitPane,
   UNRESOLVED_LIVE_PUSH_REASON,
@@ -1194,6 +1195,97 @@ describe("a live board closed with its session left to the release's linger and 
 
     expect({ line: readTab(tab.id)?.saveError ?? null, unsaved: readTab(tab.id)?.unresolvedLiveSave === true, puts }).toEqual({ line: UNRESOLVED_LIVE_PUSH_REASON, unsaved: true, puts: [] });
   });
+});
+
+describe("a live board whose socket's first snapshot is held, closed with its session left to the release's linger and reopened inside it, while the watcher says its file was removed", () => {
+  afterEach(() => forgetFileChecksForTests());
+
+  /// Where the board's socket stands as the tab closes: greeted on the board's first attach, or greeted again after its first socket was lost.
+  type Greeted = "first attach" | "reconnect";
+
+  /// Move time on until a socket is dialed after the ones there are now, and hand it back.
+  function nextDial(): FakeSceneSocket {
+    const dials = sceneSockets.length;
+    for (let waited = 0; sceneSockets.length === dials && waited < 30_000; waited += 50) vi.advanceTimersByTime(50);
+    expect(sceneSockets.length, "fixture: the board dials again").toBe(dials + 1);
+    return lastSceneSocket();
+  }
+
+  /// A live board whose socket is greeted as `greeted` says and holds its first snapshot; every tab of its pane closed at once, its host tearing the board down with the release's linger, and the tab reopened under its id inside that linger, where nothing takes a session for it: the reopened tab as the layout holds it, and the closed tab's socket.
+  async function reopenedWithSnapshotHeld(greeted: Greeted): Promise<{ reopened: FileTab; sock: FakeSceneSocket }> {
+    const tab = installBoard();
+    const life = tab.tabLifetimeId;
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    let sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    if (greeted === "reconnect") {
+      sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+      sock.closeFromServer(1006);
+      sock = nextDial();
+      sock.open();
+      sock.hello();
+    }
+    expect(await closeTabsInPane(PANE, { force: true }), "fixture: the tab closed").toBe(true);
+    session.unbindCanvas(canvas);
+    releaseSceneSession(tab.id);
+    expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    expect({ newLife: reopened.tabLifetimeId !== life, lingers: sceneSessionFor(tab.id) === session, socketKept: !sock.closedByClient }, "fixture: the reopened tab is another life, inside the closed one's linger").toEqual({ newLife: true, lingers: true, socketKept: true });
+    return { reopened, sock };
+  }
+
+  /// The watcher says the file of `tab` was removed, where every read of the file answers 404 and a search finds it nowhere: the paths read.
+  function removedFromDisk(tab: FileTab): string[] {
+    const reads = fileReads({ fails: new ApiError(404, "not found") });
+    vi.spyOn(api, "search").mockResolvedValue([]);
+    scheduleMissingFileCheck(tab.id, A);
+    return reads.paths;
+  }
+
+  /// What the tab shows of its file: whether it holds text a check has not answered for, and whether it is missing its file.
+  const fileOf = (tab: FileTab) => ({ unchecked: holdsUncheckedFileText(readTab(tab.id)!), missing: readTab(tab.id)?.fileMissing != null });
+
+  test.each([
+    ["on its first attach", "first attach"],
+    ["again after its first socket was lost", "reconnect"],
+  ] as const)("a live board greeted %s with that socket's first snapshot held, all its pane's tabs closed at once, its canvas left to the release's linger and reopened inside it, the watcher then saying the file was removed: the closed tab's late first snapshot leaves the reopened tab's check standing, which reads the file and marks the tab missing", async (_greeted, greeted) => {
+    const { reopened, sock } = await reopenedWithSnapshotHeld(greeted);
+    const reads = removedFromDisk(reopened);
+    const heard = fileOf(reopened);
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+    const snapshot = fileOf(reopened);
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    expect({ heard, snapshot, reads, end: fileOf(reopened) }).toEqual({ heard: { unchecked: true, missing: false }, snapshot: { unchecked: true, missing: false }, reads: [A], end: { unchecked: false, missing: true } });
+  });
+
+  test("a live board greeted on its first attach with that socket's first snapshot held, all its pane's tabs closed at once, its canvas left to the release's linger and reopened inside it, the watcher then saying the file was removed, and no snapshot heard on the closed tab's socket: the reopened tab's check reads the file and marks the tab missing (control)", async () => {
+    const { reopened } = await reopenedWithSnapshotHeld("first attach");
+    const reads = removedFromDisk(reopened);
+    const heard = fileOf(reopened);
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    expect({ heard, reads, end: fileOf(reopened) }).toEqual({ heard: { unchecked: true, missing: false }, reads: [A], end: { unchecked: false, missing: true } });
+  });
+
+  test("a live board greeted on its first attach with that socket's first snapshot held, the watcher saying the file was removed while it connects, then that snapshot echoed: nothing is read, the tab's text is held unchecked only until the snapshot, and it is not marked missing (control)", async () => {
+    const tab = installBoard();
+    bindFakeCanvas(acquireSceneSession(tab)!);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    const reads = removedFromDisk(tab);
+    const heard = fileOf(tab);
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+    const snapshot = fileOf(tab);
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    expect({ heard, snapshot, reads, end: fileOf(tab) }).toEqual({ heard: { unchecked: true, missing: false }, snapshot: { unchecked: false, missing: false }, reads: [], end: { unchecked: false, missing: false } });
+  });
+
 });
 
 describe("a board that follows a move of its file, closed and reopened", () => {

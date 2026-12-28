@@ -13784,7 +13784,11 @@ const removalsHeard = new SvelteMap<string, string>();
 /// leaves the check to the files route, as for a tab with no session.
 ///
 /// A session that answered (`answered`, its attachment) also speaks past the watcher's check of the tab begun before it, whichever step that check is at: the word's wait, the commit of the editor's input, its read or reload, a wait for a load or to ask again. That check ends here (`fileCheckAnswered`), so nothing it hears later hands its word to the session (`wordPassesToLiveWriter`), which no second attachment would settle, or marks the tab missing, even once the session has let go. A check a move's end or a refused attach asked (`checkFileIsThere`) stands: it asks the files route of the tab's path, hands nothing to a session and ends as its own read answers, and a refused attach's session dials no more.
-function settleRemovalHeard(t: FileTab, answered: boolean): void {
+///
+/// The checks and the removals are kept by tab id, so only a session of the life the layout holds under that id settles them, on the layout's object of that life (a move replaces the object and keeps the life). A session of a closed life, lingering in its release or answering a push, speaks for nothing of a tab reopened under the id: its attachment ends none of that tab's checks, and its end hands no removal on to a check of that tab. A removal it heard stays on the id, as one heard for the tab that holds the id, until that tab's own session answers it or the watcher says the file is back.
+function settleRemovalHeard(asked: FileTab, answered: boolean): void {
+  const t = liveFileTabById(asked.id);
+  if (t === null || t.tabLifetimeId !== asked.tabLifetimeId) return;
   if (answered) {
     if (watcherFileChecks.get(t.id) === fileCheckGenerations.get(t.id)) fileCheckAnswered(t.id);
     removalsHeard.delete(t.id);
