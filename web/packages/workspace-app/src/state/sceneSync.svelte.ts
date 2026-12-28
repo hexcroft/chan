@@ -1229,8 +1229,11 @@ export class SceneSession {
   /// The scene's frames that came on the socket after the snapshot kept
   /// above, in their order, held while the wait lasts (`onFrame`): they are
   /// taken after that snapshot once it is the socket's first. Where it never
-  /// is, what they say of the file still stands (`takeHeldFramesWord`), but
-  /// where a later snapshot on the socket ends the wait with them unread.
+  /// is, what their flushes and updates say of the file is read, and a later
+  /// snapshot on the socket that takes its place lays its own word over
+  /// theirs (`takeHeldFramesWord`); conflict and cursor frames among them
+  /// are dropped. A write that lands meanwhile drops them all unread
+  /// (`healAfterFallbackSave`).
   private noFileDeferred: ServerFrame[] = [];
   /// True from the promotion of the snapshot those frames are held behind
   /// until the last of them is taken over it (`onSnapshot`): a Save waiting
@@ -1252,7 +1255,8 @@ export class SceneSession {
   /// in between leaves a buffer without it, as it does an update held for a
   /// snapshot the session never took (`takeHeldFramesWord`), and a save
   /// naming the flush's file time would write over it (`destroy`). A clean
-  /// flush or snapshot ends it.
+  /// flush or snapshot ends it, but for a flush read after such a held
+  /// update, which names no file time either (`onFlush`).
   private handedUnwritten = false;
   /// Whether a push of this window's changed the scene and the authority has
   /// not said the file holds it: set by the ack of a push that changed the
@@ -3261,13 +3265,17 @@ export class SceneSession {
 
   /// Read what the frames held behind a first snapshot kept for its file
   /// say, where that snapshot will never be taken over them: the socket they
-  /// came on goes, the session ends or stops, or the file went. Each is the
-  /// authority's word and stands as when such a frame was read at once, in
-  /// their order. A flush: the file's time a save names, its error, and
-  /// whether the authority holds anything unwritten. An update: the version
-  /// a save names, and that what the authority has not written holds another
+  /// came on goes, the session ends or stops, the file went, or a later
+  /// snapshot on the socket takes its place. They are read in their order,
+  /// as frames read at once are, but for what the board was never handed. A
+  /// flush: the file's time a save names, its error, and whether the
+  /// authority holds anything unwritten. An update: the version a save
+  /// names, and that what the authority has not written holds another
   /// writer's change the buffer lacks (`handedUnwritten`): the board was
-  /// never handed it, and is handed nothing here. The list is emptied.
+  /// never handed it, and is handed nothing here, so the tab is never left
+  /// naming both that authority's file time and the version of a change the
+  /// buffer lacks (below). Conflict and cursor frames are dropped. The list
+  /// is emptied.
   private takeHeldFramesWord(): void {
     const held = this.noFileDeferred;
     this.noFileDeferred = [];
@@ -3892,8 +3900,8 @@ export class SceneSession {
     // base.
     //
     // A session let go takes nothing of a first snapshot kept for its file
-    // or of the frames held behind it (below), but what the flushes and
-    // updates among them say stands, and decides whether the socket stays
+    // or of the frames held behind it (below). What their flushes and
+    // updates say of the file is read, and decides whether the socket stays
     // (`takeHeldFramesWord`).
     this.takeHeldFramesWord();
     const flushOfOwnPush = this.serverDirty && this.boardAdopted && !this.handedUnwritten;
