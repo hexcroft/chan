@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A live board closed the same way and reopened inside the linger with no canvas taking a session takes nothing from the closed life's session: its wait for a push's answer protects, stamps and holds nothing of the reopened tab, and its flush, its word that the file was removed and its refused attach leave the reopened tab's marks, file and tokens as they are, so the reopened board's own session that later says its write is in the file ends its unsaved mark and that write's save line together, while a board that leaves for Source with no close still waits for its push's answer. Nor does the closed life's first snapshot, heard late, answer the watcher's word that the file was removed for the reopened tab: that tab's check reads the file and marks the tab missing, while a board's own first snapshot still answers the word it kept while it connected. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
+// A board's claims once the person's Reload in Source replaces the tab's text with the file's. The person picks a background on the board while its socket is down and goes to Source at once, where the text names another background. A load that installs the file's text, whichever way the person asked for it (Reload after a write refused as the conflict, the same Reload where no session holds the path, or Reload from disk), gives up every claim the board held for that life of the tab: back on its canvas, at once or long after, the board offers none of them and is handed the file's background. A load that installs nothing, and a refused write left unanswered, give up nothing, and a later life of the tab under the same id keeps its own claims whatever a load of the closed life does. A check of the board's file that a refused attach began before Reload from disk resolved the disk conflict says nothing of the text that Reload installed: a 404 it hears after, its read asked again included, leaves the tab with its file. A board stopped for its tab's life and then closed reopens without the stop's line, which told the person to reopen it, through its new session's attach and the flush of a stroke; a line that still says something true of the reopened tab, a push left in doubt or a file a Reload found gone, stays, and a stop of the new life shows its line again. A stopped board closed with its session left to the release's linger and reopened inside it takes a session of its own and goes live, and the closed life's session ends without writing its push in doubt, its marks or its close protection into the reopened tab, while a board moved to another pane inside the linger keeps its session. A live board closed the same way and reopened inside the linger with no canvas taking a session takes nothing from the closed life's session: its wait for a push's answer protects, stamps and holds nothing of the reopened tab, and its flush, its word that the file was removed and its refused attach leave the reopened tab's marks, file and tokens as they are, so the reopened board's own session that later says its write is in the file ends its unsaved mark and that write's save line together, while a board that leaves for Source with no close still waits for its push's answer. Nor does the closed life's first snapshot, heard late, answer the watcher's word that the file was removed for the reopened tab: that tab's check reads the file and marks the tab missing, while a board's own first snapshot still answers the word it kept while it connected. A board closed while a save of its closed tab's text is out and reopened keeps its own unflushed write's save line for its own flush to take off, whatever that closed save meets. A board whose save line said its file is moving, and that was then closed, reopens without that line through its new session's attach and the flush of a stroke, and a line saying its file is gone stays.
 //
 // Each write goes through the real files client, with fetch answered by hand. Run as a peer window, on fake time.
 
@@ -40,6 +40,7 @@ import {
   closePane,
   closeTab,
   closeTabsInPane,
+  confirmPaneClose,
   conflictDialog,
   forceReloadFromDisk,
   forgetFileChecksForTests,
@@ -1286,6 +1287,101 @@ describe("a live board whose socket's first snapshot is held, closed with its se
     expect({ heard, snapshot, reads, end: fileOf(tab) }).toEqual({ heard: { unchecked: true, missing: false }, snapshot: { unchecked: false, missing: false }, reads: [], end: { unchecked: false, missing: false } });
   });
 
+});
+
+describe("a board left for Source, closed and reopened while a save of the closed tab's text is out", () => {
+  /// The server's session took a write and cannot write the file yet, naming the version it holds the text at.
+  const UNFLUSHED: WriteAnswer = { status: 503, body: { error: "the file could not be written", code: "write_unflushed", authority_version: 9 } };
+
+  /// The same refusal in the same words, naming no version.
+  const UNFLUSHED_UNNAMED: WriteAnswer = { status: 503, body: { error: "the file could not be written", code: "write_unflushed" } };
+
+  /// The files route as fetch reaches it: the first write held until failed by hand, and each later one answered by the next of `later`. How many writes went out, and the hand that fails the held one.
+  function firstWriteHeld(later: WriteAnswer[]): { sent(): number; failFirst(): void } {
+    let sent = 0;
+    let fail: () => void = () => {};
+    setFetchImpl(async (_input, init) => {
+      if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+      sent += 1;
+      const json = (answer: WriteAnswer) => new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } });
+      if (sent === 1) return new Promise<Response>((answer) => { fail = () => answer(json({ status: 500, body: { error: "disk on fire" } })); });
+      return json(later[sent - 2]!);
+    });
+    return { sent: () => sent, failFirst: () => fail() };
+  }
+
+  /// The tab's save line, and whether it reads unsaved.
+  const lineOf = (tab: FileTab) => ({ line: readTab(tab.id)?.saveError ?? null, unsaved: readTab(tab.id)?.unresolvedLiveSave === true });
+
+  /// A live board left for Source with text typed there, a close of its pane that asks first saving that text, whose write is held; every tab of the pane then closed at once and the tab reopened under its id, where other text is typed and a Cmd+S of it is taken by the server's session that cannot write it yet. The writes after the held one are answered by `later`, the first of them being that Cmd+S's. The reopened tab as the layout holds it, what it shows after that Cmd+S, and the hand that fails the closed tab's save.
+  async function reopenedOverUnflushedWrite(later: WriteAnswer[]): Promise<{ reopened: FileTab; written: { line: string | null; unsaved: boolean }; failClosedSave(): Promise<void> }> {
+    const route = firstWriteHeld(later);
+    const tab = installBoard();
+    bindFakeCanvas(acquireSceneSession(tab)!);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
+    toSource(tab);
+    expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+    const consent = confirmPaneClose(PANE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.sent(), "fixture: the close's save of the typed text is out").toBe(1);
+    expect(await closeTabsInPane(PANE, { force: true }), "fixture: the tab closed").toBe(true);
+    expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    expect(reopened.tabLifetimeId !== tab.tabLifetimeId, "fixture: the reopened tab is another life").toBe(true);
+    expect(setTabContentByPerson(readTab(tab.id)!, drawing(RED))).toBe("applied");
+    await cmdS(reopened);
+    const written = lineOf(reopened);
+    expect({ sent: route.sent(), line: written.line !== null, unsaved: written.unsaved }, "fixture: the reopened tab's write left it unsaved with its line").toEqual({ sent: 2, line: true, unsaved: true });
+    const failClosedSave = async () => {
+      route.failFirst();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await consent, "fixture: the close's question is given for neither life").toBe(false);
+    };
+    return { reopened, written, failClosedSave };
+  }
+
+  /// The reopened board back on its canvas takes a session of its own, a board bound to it, whose socket opens and is greeted: the socket.
+  function ownSessionOnCanvas(reopened: FileTab): FakeSceneSocket {
+    readTab(reopened.id)!.mode = "canvas";
+    sceneBoardBack(readTab(reopened.id)!);
+    const session = acquireSceneSession(readTab(reopened.id)!);
+    expect(session, "fixture: the reopened board takes a session").not.toBeNull();
+    bindFakeCanvas(session!);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    return sock;
+  }
+
+  test("a live board left for Source with text typed, a close of its pane that asks first saving that text, then all its pane's tabs closed at once and the tab reopened, whose Cmd+S of other text the server's session takes and cannot write yet; the closed tab's save then fails, and the reopened board back on its canvas takes a session of its own whose first snapshot says that text is not written and whose flush then says it is: the tab reads unsaved with that write's save line until the flush, and after it shows no save line and no unsaved mark", async () => {
+    const { reopened, written, failClosedSave } = await reopenedOverUnflushedWrite([UNFLUSHED]);
+    await failClosedSave();
+    const closedFailed = lineOf(reopened);
+    const own = ownSessionOnCanvas(reopened);
+    own.frame(echoedSnapshot(own, [], { appState: RED, dirty: true }));
+    const attached = lineOf(reopened);
+    own.frame({ type: "flush", dirty: false, mtime_ns: "6000000000" });
+
+    expect({ closedFailed, attached, flushed: lineOf(reopened) }).toEqual({ closedFailed: written, attached: written, flushed: { line: null, unsaved: false } });
+  });
+
+  test("a live board left for Source with text typed, a close of its pane that asks first saving that text, then all its pane's tabs closed at once and the tab reopened, whose Cmd+S of other text the server's session takes and cannot write yet, and whose Cmd+S of more text is then refused in the same words naming no version, that text then put back to the text written; the closed tab's save then fails, and the reopened board back on its canvas takes a session of its own whose first snapshot says that text is not written and whose flush then says it is: after the flush the tab keeps the later refusal's line and reads saved (control)", async () => {
+    const { reopened, written, failClosedSave } = await reopenedOverUnflushedWrite([UNFLUSHED, UNFLUSHED_UNNAMED]);
+    expect(setTabContentByPerson(readTab(reopened.id)!, drawing(RED, "more"))).toBe("applied");
+    await cmdS(reopened);
+    const refused = lineOf(reopened);
+    expect(setTabContentByPerson(readTab(reopened.id)!, drawing(RED))).toBe("applied");
+    await failClosedSave();
+    const own = ownSessionOnCanvas(reopened);
+    own.frame(echoedSnapshot(own, [], { appState: RED, dirty: true }));
+    own.frame({ type: "flush", dirty: false, mtime_ns: "6000000000" });
+
+    expect({ refused, flushed: lineOf(reopened) }).toEqual({ refused: written, flushed: { line: written.line, unsaved: false } });
+  });
 });
 
 describe("a board that follows a move of its file, closed and reopened", () => {

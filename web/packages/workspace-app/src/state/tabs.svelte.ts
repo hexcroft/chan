@@ -3845,13 +3845,13 @@ function classicSaveFailure(error: unknown): string {
   return `${CLASSIC_SAVE_FAILURE_PREFIX}${(error as Error).message})`;
 }
 
-/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it. Nor on a board stopped for its life (`boardStopStands`), which holds every write asked once it stopped, so the failure is of a write admitted before the stop, whose line it keeps. The line is the unflushed write's own only where `error` is that write's failure (`unflushedWriteLines`); any other failure said here takes the line from it, in the same words or not.
+/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it. Nor on a board stopped for its life (`boardStopStands`), which holds every write asked once it stopped, so the failure is of a write admitted before the stop, whose line it keeps. The line is the unflushed write's own only where `error` is that write's failure (`unflushedWriteLines`); any other failure said here takes the line from it, in the same words or not. That takes only a line of `live`'s own life: a caller that finds the layout holds no tab of the write's life says the failure on its closed copy, and a tab reopened under the id keeps its own write's entry for its own flush.
 function sayClassicSaveFailure(live: FileTab, error: unknown): void {
   if (pumpedLoad(live) || boardStopStands(live)) return;
   live.saveError = classicSaveFailure(error);
   const unflushed = unflushedWriteLines.get(live.id);
   if (unflushed !== undefined && unflushed.error === error && unflushed.lifetime === live.tabLifetimeId) unflushed.line = live.saveError;
-  else unflushedWriteLines.delete(live.id);
+  else if (unflushed?.lifetime === live.tabLifetimeId) unflushedWriteLines.delete(live.id);
 }
 
 /// The classic write of each tab's text that a live session took and could not write to the file, naming the version it holds the text at (the accepted `write_unflushed` refusal), by tab id: the life it was of, its failure, and the save line that failure put on the tab (`sayClassicSaveFailure`), null until said. The session holds the sent text, so the flush that ends the tab's unsaved mark writes it, and that line goes with the mark (`endUnsavedMark`). A failure said since, of another write and in the same words or not, holds the line in its stead, and a line anything else wrote since is not that write's: either stays.
