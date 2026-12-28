@@ -883,6 +883,97 @@ describe("a board's check of its file after a refused attach, once Reload from d
     expect({ atWait, missing: readTab(tab.id)?.fileMissing != null, unchecked: holdsUncheckedFileText(readTab(tab.id)!) })
       .toEqual({ atWait: { reads: 2, unchecked: true }, missing: true, unchecked: false });
   });
+
+  /// What the tab shows of its file once the watcher's read has answered: whether it is missing its file, its file time, and whether it holds text a check has not answered for.
+  const checkedFileOf = (tab: FileTab) => ({
+    missing: readTab(tab.id)?.fileMissing != null,
+    token: readTab(tab.id)?.savedMtimeNs ?? null,
+    unchecked: holdsUncheckedFileText(readTab(tab.id)!),
+  });
+
+  /// A conflicted board taken live, all its pane's tabs closed at once with its session let go, and the tab reopened in Source with text typed there; the watcher's word that its file was removed heard before the close and handed to the reopened tab by a frame on the closed tab's socket ("late"), heard by the reopened tab itself ("own"), or not heard ("none"); past the word's wait its read is out, every read parked: the reopened tab and the reads.
+  async function reopenedUnderWord(word: "late" | "own" | "none") {
+    const tab = installBoard();
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted: true }));
+    const parked = parkReads();
+    vi.spyOn(api, "search").mockResolvedValue([]);
+    if (word === "late") scheduleMissingFileCheck(tab.id, A);
+    expect(await closeTabsInPane(PANE, { force: true })).toBe(true);
+    session.unbindCanvas(canvas);
+    releaseSceneSession(tab.id);
+    expect(reopenClosedTab()).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const reopened = readTab(tab.id)!;
+    reopened.mode = "source";
+    expect(setTabContentByPerson(reopened, TYPED)).toBe("applied");
+    if (word === "own") scheduleMissingFileCheck(reopened.id, A);
+    if (word === "late") sock.frame({ type: "cursor", id: 7, w: "peer", x: 1, y: 2 });
+    await vi.advanceTimersByTimeAsync(420);
+    expect(parked.length, "fixture: the word's read is out").toBe(word === "none" ? 0 : 1);
+    return { tab: reopened, parked };
+  }
+
+  /// Reload from disk of the reopened tab resolving through the resolve route, checked as installing the disk's text and file time.
+  async function reloadThroughResolve(tab: FileTab): Promise<void> {
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
+    await reloadFromDisk(tab);
+    expect({ resolves: resolve.mock.calls.length, token: readTab(tab.id)?.savedMtimeNs }, "fixture: the Reload installed the disk's text through the resolve route")
+      .toEqual({ resolves: 1, token: "4000000000" });
+  }
+
+  test.each([
+    ["heard before the close and handed to the reopened tab by a frame on the closed tab's socket", "late"],
+    ["heard by the reopened tab itself", "own"],
+  ] as const)("a conflicted board closed and reopened in Source with text typed there, the watcher's word that its file was removed %s: its read still out as Reload from disk installs the disk's text through the resolve route, then the read answers 404: the tab keeps its file and the Reload's file time and holds no text left unchecked", async (_case, word) => {
+    const { tab, parked } = await reopenedUnderWord(word);
+    await reloadThroughResolve(tab);
+    parked[0]!.answer("gone");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(checkedFileOf(tab)).toEqual({ missing: false, token: "4000000000", unchecked: false });
+  });
+
+  test.each([
+    ["heard before the close and handed to the reopened tab by a frame on the closed tab's socket", "late"],
+    ["heard by the reopened tab itself", "own"],
+  ] as const)("a conflicted board closed and reopened in Source with text typed there, the watcher's word that its file was removed %s: its read answers 404 before Reload from disk installs the disk's text through the resolve route, and the tab keeps its file and the Reload's file time and holds no text left unchecked (control)", async (_case, word) => {
+    const { tab, parked } = await reopenedUnderWord(word);
+    parked[0]!.answer("gone");
+    await vi.advanceTimersByTimeAsync(0);
+    await reloadThroughResolve(tab);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(checkedFileOf(tab)).toEqual({ missing: false, token: "4000000000", unchecked: false });
+  });
+
+  test.each([
+    ["heard before the close and handed to the reopened tab by a frame on the closed tab's socket", "late"],
+    ["heard by the reopened tab itself", "own"],
+  ] as const)("a conflicted board closed and reopened in Source with text typed there, the watcher's word that its file was removed %s, with no Reload: its read answers 404, and the tab is missing its file with its file time kept and holds no text left unchecked (control)", async (_case, word) => {
+    const { tab, parked } = await reopenedUnderWord(word);
+    parked[0]!.answer("gone");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(checkedFileOf(tab)).toEqual({ missing: true, token: SCENE_MTIME, unchecked: false });
+  });
+
+  test("a conflicted board closed and reopened in Source with text typed there, Reload from disk installing the disk's text through the resolve route, then text typed again and the watcher's word that its file was removed heard by the tab: its read answers 404, and the tab is missing its file with the Reload's file time kept and holds no text left unchecked (control)", async () => {
+    const { tab, parked } = await reopenedUnderWord("none");
+    await reloadThroughResolve(tab);
+    expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
+    scheduleMissingFileCheck(tab.id, A);
+    await vi.advanceTimersByTimeAsync(420);
+    expect(parked.length, "fixture: the word's read is out").toBe(1);
+    parked[0]!.answer("gone");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(checkedFileOf(tab)).toEqual({ missing: true, token: "4000000000", unchecked: false });
+  });
 });
 
 describe("a board stopped for its tab's life, closed and reopened", () => {

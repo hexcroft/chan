@@ -14355,13 +14355,14 @@ function checkFileIsThere(tabId: string, path: string): void {
   askFileRoute(beginFileCheck(before.tab));
 }
 
-/// What a read of whether a tab's file is there was asked for: the tab's id and life, the path asked of, the renames the tab had followed, the load whose text it held (`tabInstalledLoads`) and the times it had been told its file is gone (`missingMarks`). The answer is of the file at that path then, and speaks for that tab alone (`askedTab`).
+/// What a read of whether a tab's file is there was asked for: the tab's id and life, the path asked of, the renames the tab had followed, the load whose text it held (`tabInstalledLoads`), how many resolution answers had replaced its buffer (`tabBufferReplacements`) and the times it had been told its file is gone (`missingMarks`). The answer is of the file at that path then, and speaks for that tab alone (`askedTab`).
 interface FileAsked {
   readonly tabId: string;
   readonly lifetime: string;
   readonly path: string;
   readonly renames: number;
   readonly installed: number | undefined;
+  readonly replaced: number | undefined;
   readonly missingMark: number;
 }
 
@@ -14371,7 +14372,7 @@ interface FileCheck extends FileAsked {
 }
 
 function fileAsked(t: FileTab, path: string): FileAsked {
-  return { tabId: t.id, lifetime: t.tabLifetimeId, path, renames: renamesFollowed(t.id), installed: tabInstalledLoads.get(t.id), missingMark: missingMarks.get(t.id) ?? 0 };
+  return { tabId: t.id, lifetime: t.tabLifetimeId, path, renames: renamesFollowed(t.id), installed: tabInstalledLoads.get(t.id), replaced: tabBufferReplacements.get(t.id), missingMark: missingMarks.get(t.id) ?? 0 };
 }
 
 /// The generation of a check of tab `tabId` that begins: the tab's latest from here, so a check begun before it hears nothing more of the tab's.
@@ -14572,6 +14573,11 @@ async function resolveMissingFileCheck(check: FileCheck): Promise<void> {
     }
     // A pump or a live session that took the tab while the read was out speaks for its path: the word passes to it, and the check ends with the tab left as it is, neither cleared nor marked missing nor asked again.
     if (wordPassesToLiveWriter(current, path)) {
+      fileCheckAnswered(tabId);
+      return;
+    }
+    // A resolution's answer that replaced the tab's buffer since the check began (Reload from disk through the resolve route) installed the text and the file time the person chose after the check began: whatever the read heard is older than that, and the check ends with the tab left as it is.
+    if (tabBufferReplacements.get(tabId) !== check.replaced) {
       fileCheckAnswered(tabId);
       return;
     }
