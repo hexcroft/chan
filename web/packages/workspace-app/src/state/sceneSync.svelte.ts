@@ -1003,14 +1003,16 @@ export function sceneBoardLeft(tab: FileTab): void {
 /// (`acquireSceneSession`), and the write is asked for now. The server's
 /// replace takes the text, each changed element at a version past its own,
 /// and meets a write over another writer's change as the conflict, which is
-/// asked. Where a release's wait for its push still runs, its end asks for
-/// the write.
+/// asked. Where a release's wait for its push still runs and speaks for the
+/// tab, its end asks for the write (`holdsSourceWrite`). A wait a session
+/// took the tab from since asks for nothing at its end, so past one the
+/// write is asked for now.
 export function sceneBoardBack(tab: FileTab): void {
   const left = boardLeftWith.get(tab.id);
   boardLeftWith.delete(tab.id);
   if (!isExcalidraw(tab.path) || tab.content === tab.saved || tab.content === left) return;
   sourceTextUnwritten.add(tab.id);
-  if (!releasedAwaitingAnswer.has(tab.id)) writeSourceText(tab.id);
+  if (releasedAwaitingAnswer.get(tab.id)?.holdsSourceWrite() !== true) writeSourceText(tab.id);
 }
 
 /// Ask for the write of a drawing's text typed in Source, back on its board.
@@ -1716,6 +1718,15 @@ export class SceneSession {
   /// the tab, and the text its push was made over is still the tab's.
   waitProtectsTab(): boolean {
     return this.answerWait !== null && !this.answerWait.forgotten && this.speaksForTab();
+  }
+
+  /// Whether the write of text typed in Source, with the tab back on its
+  /// board, waits for this released session's wait: only a wait that still
+  /// speaks for the tab asks for the write at its end (`endAnswerWait`).
+  /// One a session took the tab from since asks for nothing when it ends,
+  /// so the write is asked for at once (`sceneBoardBack`).
+  holdsSourceWrite(): boolean {
+    return this.speaksForTab();
   }
 
   /// A save over the files route, or a resolution's answer, landed for the

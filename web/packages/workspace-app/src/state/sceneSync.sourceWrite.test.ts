@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. So is a value waiting behind a push on the wire of a degraded board: one picked before the write went out is dropped from the push that waited, however the board's claim changed since, and a pick made after it is offered once the board's socket is back. One picked after it that waits behind a push on the wire still goes when that push is acked. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload. The clean flush that ends the tab's unsaved mark after a write a session took and could not write ends that write's failure on the save line too, while a later write's failure, in the same words, stays. The socket a board keeps for its push's answer as it leaves for Source still reads the board's terminal answers while it speaks for the tab: a refusal of the board's id, or a first snapshot that does not echo the id and the path dialed, stops the board, and nothing typed in Source is written to that path. A first snapshot there that echoes both answers the socket, with nothing of it taken, so a move on its way heard after it is followed by the board's record with the same id. Only the socket's first snapshot is judged by the echo: a later one, which a resolution in any window sends to every socket of the file naming no id, stops nothing. A greeting there arms no bound on a snapshot, so the Source tab never shows a session again. A Save that waits on the board's flush as its canvas unbinds, its session kept or let go with the release's linger, keeps the line of a board that stopped meanwhile for its life, and writes nothing.
+// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. So is a value waiting behind a push on the wire of a degraded board: one picked before the write went out is dropped from the push that waited, however the board's claim changed since, and a pick made after it is offered once the board's socket is back. One picked after it that waits behind a push on the wire still goes when that push is acked. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload. The clean flush that ends the tab's unsaved mark after a write a session took and could not write ends that write's failure on the save line too, while a later write's failure, in the same words, stays. The socket a board keeps for its push's answer as it leaves for Source still reads the board's terminal answers while it speaks for the tab: a refusal of the board's id, or a first snapshot that does not echo the id and the path dialed, stops the board, and nothing typed in Source is written to that path. A first snapshot there that echoes both answers the socket, with nothing of it taken, so a move on its way heard after it is followed by the board's record with the same id. Only the socket's first snapshot is judged by the echo: a later one, which a resolution in any window sends to every socket of the file naming no id, stops nothing. A greeting there arms no bound on a snapshot, so the Source tab never shows a session again. A Save that waits on the board's flush as its canvas unbinds, its session kept or let go with the release's linger, keeps the line of a board that stopped meanwhile for its life, and writes nothing. Text typed in Source waits for the kept socket's answer only while that socket's wait still speaks for the tab: once the board came back and took a session, its next return writes the text at once, however the kept socket ends.
 //
 // Each write goes through the real files client, which hands it to fetch only while the save still admits it, and fetch is answered by hand. Run as a peer window, on fake time.
 
@@ -107,18 +107,20 @@ afterEach(() => {
   localStorage.clear();
 });
 
-/// The files route as fetch reaches it: each write handed to fetch, its path and text, answered with `answer`, or held until `release` where `held`. Any other request is answered empty.
-function filesRoute(answer: WriteAnswer, held = false): { puts: { path: string; text: string }[]; release(): void } {
+/// The files route as fetch reaches it: each write handed to fetch, its path and text, and the file time it names (`tokens`, in the same order), answered with `answer`, or held until `release` where `held`. Any other request is answered empty.
+function filesRoute(answer: WriteAnswer, held = false): { puts: { path: string; text: string }[]; tokens: (string | null)[]; release(): void } {
   const puts: { path: string; text: string }[] = [];
+  const tokens: (string | null)[] = [];
   const waiting: (() => void)[] = [];
   setFetchImpl(async (input, init) => {
     if (init?.method !== "PUT") return new Response("{}", { status: 200 });
     const url = new URL(input, "http://page.test");
     puts.push({ path: decodeURIComponent(url.pathname.slice(url.pathname.indexOf("/api/fs/") + "/api/fs/".length)), text: String(init.body) });
+    tokens.push(url.searchParams.get("expected_mtime_ns"));
     if (held) await new Promise<void>((resolve) => waiting.push(resolve));
     return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } });
   });
-  return { puts, release: () => { for (const go of waiting.splice(0)) go(); } };
+  return { puts, tokens, release: () => { for (const go of waiting.splice(0)) go(); } };
 }
 
 /// A board tab at A in the layout, as the layout holds it.
@@ -1518,6 +1520,55 @@ describe("a board's socket kept for its push's answer as it leaves for Source", 
 
     expect({ dials: sceneSockets.length - dials, token: readTab(tab.id)?.savedMtimeNs, unsaved: markedUnsaved(tab), line: readTab(tab.id)?.saveError != null })
       .toEqual({ dials: 0, token, unsaved: true, line: true });
+  });
+
+  test.each([
+    ["the kept socket closed before the board came back (control)", "before", false],
+    ["the kept socket refused as its id in use and closed before the board came back (control)", "before", true],
+    ["then the kept socket closed", "after", false],
+    ["then the kept socket refused as its id in use and closed", "after", true],
+    ["then no answer on the kept socket until its wait runs out", "never", false],
+  ] as const)("the board back on its canvas, which takes the tab from the kept socket's wait, and left again for Source before its new socket answers, blue typed there and the board back on its canvas, where it takes no session, %s: the autosave writes the text typed once, the save is not held and has no line, and the board takes a session again", async (_case, when, refused) => {
+    const route = filesRoute(WRITTEN);
+    const tab = installBoard();
+    const { kept } = keptForFlush(tab, true);
+    const back = boardBack(tab);
+    expect(back.sock, "fixture: the board's new session dialed a socket of its own").not.toBe(kept);
+    toSource(tab);
+    typeBlue(tab);
+    const answer = () => {
+      if (refused) kept.frame(refusal("client-id-in-use")());
+      kept.closeFromServer(1006);
+    };
+    if (when === "before") answer();
+    readTab(tab.id)!.mode = "canvas";
+    sceneBoardBack(readTab(tab.id)!);
+    expect(acquireSceneSession(readTab(tab.id)!), "fixture: the board takes no session before the text typed is written").toBeNull();
+    if (when === "after") answer();
+    await vi.advanceTimersByTimeAsync(6_000);
+    const auto = route.puts.length;
+    if (auto === 0) await cmdS(tab);
+    const takes = acquireSceneSession(readTab(tab.id)!) !== null;
+
+    expect({ auto, puts: route.puts, takes, held: readTab(tab.id)?.unresolvedLivePush === true, line: readTab(tab.id)?.saveError ?? null })
+      .toEqual({ auto: 1, puts: [{ path: A, text: BLUE_TEXT }], takes: true, held: false, line: null });
+  });
+
+  test("blue typed in Source and the board back on its canvas while the kept socket still waits for its push's flush: nothing is written, then the flush comes and the text typed is written once, naming the file time the flush gave (control)", async () => {
+    const route = filesRoute(WRITTEN);
+    const tab = installBoard();
+    const { kept } = keptForFlush(tab, true);
+    typeBlue(tab);
+    readTab(tab.id)!.mode = "canvas";
+    sceneBoardBack(readTab(tab.id)!);
+    expect(acquireSceneSession(readTab(tab.id)!), "fixture: the board takes no session before the text typed is written").toBeNull();
+    await vi.advanceTimersByTimeAsync(2_000);
+    const whileWaiting = route.puts.length;
+    kept.frame({ type: "flush", dirty: false, mtime_ns: "4000000000" });
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect({ whileWaiting, puts: route.puts, tokens: route.tokens })
+      .toEqual({ whileWaiting: 0, puts: [{ path: A, text: BLUE_TEXT }], tokens: ["4000000000"] });
   });
 
   test("the kept socket greeted after the board left: past the bound on its snapshot the Source tab shows no session", async () => {
