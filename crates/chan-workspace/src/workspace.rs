@@ -27,9 +27,9 @@ use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
-    canonical_posix, describe_cap_file_kind, CopyFolder, CopySource, FolderRemoval, JudgedLook,
-    Look, MadeFolder, MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack, RenameLook,
-    RootedFs, StagedCopy, StagedWrite,
+    canonical_posix, describe_cap_file_kind, CopyFolder, CopySource, DiskSide, FolderRemoval,
+    JudgedLook, Look, MadeFolder, MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack,
+    Reclassified, RenameLook, RootedFs, StagedCopy, StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -4027,6 +4027,40 @@ impl Workspace {
         self.fs.look(rel)
     }
 
+    /// Look at the file `rel` names as one side of a choice, for a caller
+    /// that names the file by its bytes or, where they are not text, by its
+    /// stat and the words the editable-text read
+    /// ([`read_text_with_stat`](Self::read_text_with_stat)) fails it with,
+    /// and that may later judge or stream the very file it looked at. It
+    /// never follows a final symlink, never blocks on a FIFO and checks the
+    /// root first, as [`look`](Self::look) does, and answers one of six
+    /// things ([`DiskSide`]):
+    ///
+    /// - `Absent` and `NoLook`, as `look` answers them.
+    /// - `Refused`: refused before any byte was read; an entry that is not
+    ///   a regular file is told from its metadata with nothing opened.
+    /// - `Inaccessible`: a regular file whose open or read failed.
+    /// - `Within`: a regular file within [`RECOVERY_RECORD_LIMIT`], read
+    ///   whole through one handle between two stats of it that agree in its
+    ///   identity (node, length, modification and change time), so no
+    ///   answer holds bytes of two files; the handle, its folder's and the
+    ///   identity are kept.
+    /// - `Past`: a regular file past that bound, opened and not read at
+    ///   all, the handle and its identity kept for the one stream that
+    ///   reads it later.
+    ///
+    /// A side that is not text carries the words the editable-text read
+    /// gives the same entry ([`DiskSide::words`]), whether a file at a name
+    /// typed as nothing is text decided from its first bytes as read, with
+    /// no second open, so a name built from them is the one that read's
+    /// failure built; a side past the bound has the fixed words
+    /// `larger than the look's bound`. As for `look`, a write in place that
+    /// keeps the length and lands within one tick of the file system's
+    /// clock moves neither time and is not seen.
+    pub fn classify_side(&self, rel: &str) -> DiskSide {
+        self.fs.classify_side(rel)
+    }
+
     /// Atomically write UTF-8 text. Editable-text gate applies.
     /// Refuses to write through a path whose final component is a
     /// non-regular file (symlink, device, FIFO, socket); the user
@@ -4995,6 +5029,120 @@ impl Workspace {
             self.draft_operations.observe_id(name, id);
         }
         Ok(kept)
+    }
+
+    /// Stage the file `side`'s look opened as a recovered original that
+    /// `note` describes, for a caller about to drop that side for another
+    /// text, refusing more than `cap` bytes (the caller's transfer ceiling,
+    /// [`Self::transfer_max_bytes`]). `side` is [`Self::classify_side`]'s
+    /// answer for a regular file, within the look's bound or past it;
+    /// anything else is the error, naming why.
+    ///
+    /// The side is streamed from its first byte through the look's own
+    /// handle, never through its name, into a private stage beside the
+    /// drafts, which gets the draft's lifetime marker, `original.bin` with
+    /// the side's bytes and `draft.md` naming the note and their length and
+    /// SHA-256; each file is synced, read back and closed, and the stage is
+    /// sealed. No lock of the draft store is held meanwhile, so a keep
+    /// ([`Self::keep_recovered_draft`]) never waits behind a stream.
+    ///
+    /// A side past `cap` by the look's stat, or that grows while it is
+    /// streamed, is [`ChanError::WriteTooLarge`]. One whose handle no longer
+    /// has the look's identity (node, length, modification and change time),
+    /// or, read whole by the look, whose bytes are not the look's, changed
+    /// while it was copied: [`ChanError::WriteConflict`]. Either way nothing
+    /// is staged and the side is not written. Dropping the answer without
+    /// publishing it ([`Self::publish_recovered_original`]) removes the
+    /// stage.
+    pub fn stage_recovered_original(
+        &self,
+        side: &DiskSide,
+        note: &str,
+        cap: u64,
+    ) -> Result<crate::StagedOriginal> {
+        self.ensure_root_available()?;
+        self.draft_store()?.stage_original(side, note, cap)
+    }
+
+    /// Publish `stage` as the draft `name`, for a caller about to drop the
+    /// side it holds, and say whether this call proved it durable, as
+    /// [`Self::keep_recovered_draft`] proves a text. The draft store's locks
+    /// are held for the remembered reuse, the publication, its syncs and its
+    /// last look alone.
+    ///
+    /// A name this workspace object published through this method for an
+    /// equal original (the same note, length and SHA-256), whose draft still
+    /// holds the very directory and files its stage made, unwritten, makes
+    /// no second draft: it is synced and proven again under its remembered
+    /// ID, and `stage` is removed. Otherwise the stage's directory is
+    /// published whole by the filesystem's no-replace rename or not at all.
+    /// A name taken by anything else, a changed draft of this method's
+    /// included, is `PathAlreadyExists` with `stage` kept whole, so the
+    /// caller can publish it under the next name. A filesystem without that
+    /// rename is [`ChanError::NoReplaceUnsupported`], with nothing made at
+    /// the name and `stage` removed.
+    ///
+    /// [`RecoveredDraft::Proven`](crate::RecoveredDraft::Proven) and
+    /// [`RecoveredDraft::Unproven`](crate::RecoveredDraft::Unproven) mean
+    /// what they mean for a kept text: a sync that failed or a name that
+    /// changed after the publication is `Unproven`, never a collision.
+    pub fn publish_recovered_original(
+        &self,
+        stage: &mut crate::StagedOriginal,
+        name: &str,
+    ) -> Result<crate::RecoveredDraft> {
+        self.ensure_root_available()?;
+        let kept = self.draft_store()?.publish_original(stage, name)?;
+        // An unproven draft may no longer be what has the name.
+        if let crate::RecoveredDraft::Proven { id } = &kept {
+            self.draft_operations.observe_id(name, id);
+        }
+        Ok(kept)
+    }
+
+    /// Prove again, verify-only, that the draft `name` holds `payload` under
+    /// the lifetime ID `id`, as this workspace object kept it
+    /// ([`Self::keep_recovered_draft`], `payload` the primary's name and the
+    /// text) or published it ([`Self::publish_recovered_original`], `payload`
+    /// the note and the stage's size and SHA-256), for a caller about to act
+    /// on that draft holding the payload durably. Nothing is created,
+    /// written, renamed or removed, at the name or any other, and nothing
+    /// this object remembers of its drafts is forgotten or added.
+    ///
+    /// An original's `original.bin` is read whole first, through one handle
+    /// opened without following a link, with no lock of the draft store
+    /// held, so a keep or a publication never waits behind the read; it must
+    /// hold the payload's size in bytes, with its SHA-256. An original passed
+    /// as [`RecoveredPayload::OriginalUnread`](crate::RecoveredPayload::OriginalUnread)
+    /// is not read: only what follows proves it. Then, under the
+    /// store's locks, the name must be remembered under `id` for the same
+    /// kind and payload. For an original, the file read, where it was read,
+    /// must be the one its stage made, unchanged, and the draft must still
+    /// hold the very
+    /// directory and files its stage made, each unwritten, which are synced
+    /// and looked at again as a publication's reuse proves them; for a text,
+    /// the marker must carry `id` and the primary hold exactly the text,
+    /// synced and looked at again as a keep proves them.
+    ///
+    /// [`RecoveredDraft::Proven`](crate::RecoveredDraft::Proven) is all of
+    /// that with every sync of this call returned success.
+    /// [`RecoveredDraft::Unproven`](crate::RecoveredDraft::Unproven), with
+    /// `id` as given, is every refusal: a name gone or changed, another ID or
+    /// payload, a draft this object did not publish, or a sync that failed,
+    /// never `PathAlreadyExists`. An invalid name, and an unavailable root or
+    /// draft store, are the errors [`Self::keep_recovered_draft`] answers.
+    pub fn reprove_recovered_draft(
+        &self,
+        name: &str,
+        id: &str,
+        payload: crate::RecoveredPayload<'_>,
+    ) -> Result<crate::RecoveredDraft> {
+        self.ensure_root_available()?;
+        let proven = self.draft_store()?.reprove(name, id, payload)?;
+        if let crate::RecoveredDraft::Proven { id } = &proven {
+            self.draft_operations.observe_id(name, id);
+        }
+        Ok(proven)
     }
 
     /// Create an empty draft directory with its lifetime marker in the
@@ -8249,6 +8397,26 @@ impl Workspace {
         let report = self.report_state()?;
         let _serial = self.write_serial.lock().unwrap();
         report.replace_policy(self.root(), self.scope_policy(), None)
+    }
+}
+
+impl DiskSide {
+    /// Classify the path `rel` in `workspace` again by its metadata alone,
+    /// for a reader whose classification found a directory there: nothing
+    /// is opened and no byte is read, whatever has the path now. A regular
+    /// file, a Windows reparse point excepted, is [`Reclassified::File`],
+    /// whatever its name, size or bytes. Anything else is refused with the
+    /// error the editable-text read
+    /// ([`Workspace::read_text_with_stat`]) gives it, which that read
+    /// reaches without reading a byte: `NotEditableText` at a name the
+    /// extension classifier does not type as text, a directory included;
+    /// otherwise a Windows reparse point first, as `SpecialFile` of kind
+    /// `reparse point`, then `SpecialFile` of the kind its metadata names
+    /// (`directory` for a directory) with the validated relative path,
+    /// native separators. A look at the name that fails is refused with its
+    /// error the same way. So the words of a refusal are that read's.
+    pub fn reclassify(workspace: &Workspace, rel: &str) -> Reclassified {
+        workspace.fs.reclassify_side(rel)
     }
 }
 
@@ -22182,7 +22350,7 @@ mod look_tests {
     }
 
     #[cfg(unix)]
-    fn mkfifo(path: &Path) -> std::io::Result<()> {
+    pub(super) fn mkfifo(path: &Path) -> std::io::Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
         let path =
             std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
@@ -22717,5 +22885,1619 @@ mod look_tests {
             matches!(&synced, Err(error) if error.to_string().contains("injected sync failure above")),
             "{synced:?}"
         );
+    }
+}
+
+/// A side's look ([`Workspace::classify_side`]) and its reclassification by
+/// metadata ([`DiskSide::reclassify`]), held against the editable-text read
+/// with its stat ([`Workspace::read_text_with_stat`]), whose failure's words
+/// name a side that is not text, and against the read counts
+/// ([`crate::read_counts`]), which show what each call opened and read.
+#[cfg(test)]
+mod classify_side_tests {
+    use super::reported_create_tests::workspace;
+    use super::*;
+    use crate::rooted_fs::{PastSide, ReadSide};
+    use crate::{look_hooks, read_counts};
+
+    /// What one call added to the read counts of a file.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Counts {
+        opens: u64,
+        bytes: u64,
+        whole: u64,
+        sniffs: u64,
+    }
+
+    impl Counts {
+        fn of(path: &Path) -> Self {
+            Self {
+                opens: read_counts::side_opens(path),
+                bytes: read_counts::side_bytes(path),
+                whole: read_counts::whole_reads(path),
+                sniffs: read_counts::sniff_reads(path),
+            }
+        }
+    }
+
+    /// `call`'s answer, and what it added to the read counts of `rel`'s
+    /// file.
+    fn counted<T>(workspace: &Workspace, rel: &str, call: impl FnOnce() -> T) -> (T, Counts) {
+        let path = workspace.root().join(rel);
+        let before = Counts::of(&path);
+        let answer = call();
+        let after = Counts::of(&path);
+        let counts = Counts {
+            opens: after.opens - before.opens,
+            bytes: after.bytes - before.bytes,
+            whole: after.whole - before.whole,
+            sniffs: after.sniffs - before.sniffs,
+        };
+        (answer, counts)
+    }
+
+    /// The words the editable-text read with its stat fails `rel` with.
+    fn text_read_words(workspace: &Workspace, rel: &str) -> String {
+        match workspace.read_text_with_stat(rel) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("the text read of {rel} succeeded"),
+        }
+    }
+
+    fn words(side: &DiskSide) -> Option<String> {
+        side.words().map(ToString::to_string)
+    }
+
+    fn within(side: DiskSide) -> ReadSide {
+        match side {
+            DiskSide::Within(read) => read,
+            other => panic!("not within the bound: {other:?}"),
+        }
+    }
+
+    fn past(side: DiskSide) -> PastSide {
+        match side {
+            DiskSide::Past(past) => past,
+            other => panic!("not past the bound: {other:?}"),
+        }
+    }
+
+    fn refused(answer: Reclassified) -> ChanError {
+        match answer {
+            Reclassified::Refused(error) => error,
+            Reclassified::File => panic!("a regular file where none is"),
+        }
+    }
+
+    /// Write `prefix` at `path` and extend the file to `len` bytes without
+    /// writing the rest, so a file past the look's bound costs no disk.
+    fn write_sparse(path: &Path, prefix: &[u8], len: u64) {
+        std::fs::write(path, prefix).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    }
+
+    /// A regular file within the look's bound is read whole through one
+    /// open: its raw bytes, their length and SHA-256 and its stat, with no
+    /// words for a UTF-8 text.
+    #[test]
+    fn a_side_within_the_bound_is_read_whole_through_one_open() {
+        use sha2::{Digest, Sha256};
+        let (_cfg, root, workspace) = workspace();
+        let text = "hello\r\nworld\n";
+        std::fs::write(root.path().join("a.md"), text).unwrap();
+
+        let (side, counts) = counted(&workspace, "a.md", || workspace.classify_side("a.md"));
+
+        let len = text.len() as u64;
+        assert_eq!(
+            counts,
+            Counts {
+                opens: 1,
+                bytes: len,
+                ..Counts::default()
+            },
+            "{side:?}"
+        );
+        let sha256: [u8; 32] = Sha256::digest(text).into();
+        assert_eq!(side.raw(), Some((len, sha256)), "{side:?}");
+        assert_eq!(side.stat(), Some(&workspace.stat("a.md").unwrap()));
+        assert_eq!(words(&side), None);
+        assert_eq!(within(side).looked().bytes(), text.as_bytes());
+    }
+
+    /// A side that is not UTF-8 text is named by the words the editable-text
+    /// read with its stat fails it with, taken from the bytes its one open
+    /// read: bytes that are not UTF-8 at a name typed as text, binary first
+    /// bytes at a name typed as nothing (`NotEditableText`), and at such a
+    /// name a text by its first `TEXT_SNIFF_BYTES` whose last byte is not
+    /// UTF-8.
+    #[test]
+    fn a_side_that_is_not_text_is_named_by_the_text_reads_words() {
+        let (_cfg, root, workspace) = workspace();
+        let mut sniffed_as_text = vec![b'a'; fs_ops::TEXT_SNIFF_BYTES];
+        sniffed_as_text.push(0xff);
+        let cases: [(&str, Vec<u8>); 3] = [
+            ("raw.md", vec![0xff, 0xfe, b'a']),
+            ("blob.weird", vec![b'o', b'k', 0, 0xff]),
+            ("app.service", sniffed_as_text),
+        ];
+        for (rel, bytes) in cases {
+            std::fs::write(root.path().join(rel), &bytes).unwrap();
+
+            let (side, counts) = counted(&workspace, rel, || workspace.classify_side(rel));
+
+            assert_eq!(
+                counts,
+                Counts {
+                    opens: 1,
+                    bytes: bytes.len() as u64,
+                    ..Counts::default()
+                },
+                "{rel}: {side:?}"
+            );
+            assert_eq!(
+                words(&side),
+                Some(text_read_words(&workspace, rel)),
+                "{rel}: {side:?}"
+            );
+            assert!(matches!(side, DiskSide::Within(_)), "{rel}: {side:?}");
+        }
+        let side = workspace.classify_side("blob.weird");
+        assert!(
+            matches!(within(side).words(), Some(ChanError::NotEditableText(rel)) if rel == "blob.weird")
+        );
+    }
+
+    /// A regular file one byte past the look's bound is opened and not read:
+    /// no byte is counted, it is named by its stat and the fixed words, and
+    /// the answer keeps its handle, which reads the file's first bytes, and
+    /// its identity. The name holds that identity until a rewrite in place
+    /// of the same length moves the file's change time, its modification
+    /// time put back; looked at again, it holds until the file is renamed
+    /// away and another is put at the name.
+    #[test]
+    fn a_side_past_the_bound_is_opened_and_kept_unread() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("big.md");
+        let len = RECOVERY_RECORD_LIMIT + 1;
+        write_sparse(&file, b"hello", len);
+
+        let (side, counts) = counted(&workspace, "big.md", || workspace.classify_side("big.md"));
+
+        assert_eq!(
+            counts,
+            Counts {
+                opens: 1,
+                ..Counts::default()
+            },
+            "{side:?}"
+        );
+        assert_eq!(
+            words(&side).as_deref(),
+            Some("larger than the look's bound")
+        );
+        assert_eq!(side.raw(), None);
+        assert_eq!(side.stat().map(|stat| stat.size), Some(len));
+        let kept = past(side);
+        let mut first = [0u8; 5];
+        let got = fs_ops::read_at(kept.file(), &mut first, 0).unwrap();
+        assert_eq!(&first[..got], b"hello");
+        assert!(kept.still_named().unwrap());
+
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        wait_until_writes_are_stamped_after(&file);
+        {
+            use std::io::Write as _;
+            let mut rewrite = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            rewrite.write_all(b"HELLO").unwrap();
+            rewrite.set_modified(modified).unwrap();
+        }
+        let rewritten = std::fs::metadata(&file).unwrap();
+        assert_eq!(
+            (rewritten.len(), rewritten.modified().unwrap()),
+            (len, modified)
+        );
+        assert!(
+            !kept.still_named().unwrap(),
+            "a rewrite in place moved the change time"
+        );
+
+        let again = past(workspace.classify_side("big.md"));
+        assert!(again.still_named().unwrap());
+        std::fs::rename(&file, root.path().join("moved.md")).unwrap();
+        write_sparse(&file, b"hello", len);
+        assert!(!again.still_named().unwrap(), "another file has the name");
+    }
+
+    /// A side's judgment is the file its look opened, taken from that
+    /// handle, never from an open of the name after the look: a file renamed
+    /// onto the name after the look is not the judged file, and the file
+    /// left alone is.
+    #[test]
+    fn a_sides_judgment_is_the_file_its_look_opened() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "one").unwrap();
+        std::fs::write(root.path().join("b.md"), "two").unwrap();
+        std::fs::write(root.path().join("kept.md"), "kept").unwrap();
+        let renamed_over = within(workspace.classify_side("a.md"));
+        let left_alone = within(workspace.classify_side("kept.md"));
+        std::fs::rename(root.path().join("b.md"), root.path().join("a.md")).unwrap();
+
+        let judged = renamed_over.judgment().unwrap();
+        assert_eq!(
+            workspace.judged_look("a.md", &judged).unwrap(),
+            JudgedLook::Moved
+        );
+        let judged = left_alone.judgment().unwrap();
+        let live = workspace.judged_look("kept.md", &judged).unwrap();
+        assert!(matches!(live, JudgedLook::Live { .. }), "{live:?}");
+    }
+
+    /// What is not a regular file is refused from its metadata, nothing
+    /// opened, with the words the editable-text read with its stat refuses
+    /// it with: a directory at a name typed as text and at one typed as
+    /// nothing, and on Unix a symlink and a FIFO at each kind of name.
+    #[test]
+    fn a_side_that_is_no_regular_file_is_refused_unopened_with_the_text_reads_words() {
+        let (_cfg, root, workspace) = workspace();
+        let refused_unopened = |rel: &str| {
+            let (side, counts) = counted(&workspace, rel, || workspace.classify_side(rel));
+
+            assert_eq!(counts, Counts::default(), "{rel}: {side:?}");
+            assert!(
+                matches!(side, DiskSide::Refused { stat: Some(_), .. }),
+                "{rel}: {side:?}"
+            );
+            assert_eq!(
+                words(&side),
+                Some(text_read_words(&workspace, rel)),
+                "{rel}"
+            );
+        };
+        std::fs::create_dir(root.path().join("dir.md")).unwrap();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        for rel in ["dir.md", "notes"] {
+            refused_unopened(rel);
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(root.path().join("target.md"), "x").unwrap();
+            std::os::unix::fs::symlink("target.md", root.path().join("link.md")).unwrap();
+            super::look_tests::mkfifo(&root.path().join("fifo.md")).unwrap();
+            super::look_tests::mkfifo(&root.path().join("pipe")).unwrap();
+            for rel in ["link.md", "fifo.md", "pipe"] {
+                refused_unopened(rel);
+            }
+        }
+    }
+
+    /// A regular file whose open is refused for its permissions is
+    /// inaccessible, with its stat and the words the editable-text read with
+    /// its stat fails it with: the open's failure at a name typed as text,
+    /// and `NotEditableText` at one typed as nothing, whose sniff cannot
+    /// open it either.
+    #[cfg(unix)]
+    #[test]
+    fn a_side_whose_open_is_refused_is_inaccessible_with_the_text_reads_words() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_cfg, root, workspace) = workspace();
+        let rels = ["locked.md", "locked.service"];
+        for rel in rels {
+            let file = root.path().join(rel);
+            std::fs::write(&file, "x").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if std::fs::File::open(root.path().join("locked.md")).is_ok() {
+            eprintln!("SKIPPED: this process opens a 0o000 file");
+            return;
+        }
+        for rel in rels {
+            let side = workspace.classify_side(rel);
+
+            assert!(
+                matches!(side, DiskSide::Inaccessible { .. }),
+                "{rel}: {side:?}"
+            );
+            assert_eq!(
+                words(&side),
+                Some(text_read_words(&workspace, rel)),
+                "{rel}"
+            );
+        }
+    }
+
+    /// A write to the file between the side's two looks at its identity,
+    /// after every byte was read, is no look, as it is for the look
+    /// ([`Workspace::look`]): no answer holds bytes of two files. The write
+    /// waits for the file system's clock to pass the file's times, so it
+    /// moves them however coarse that clock.
+    #[test]
+    fn a_side_written_between_its_stats_is_no_look() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "before").unwrap();
+        let wrote = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_second_stat(&workspace.root().join("a.md"), {
+            let wrote = Arc::clone(&wrote);
+            move || {
+                use std::io::Write as _;
+                wait_until_writes_are_stamped_after(&file);
+                let mut same_length = std::fs::OpenOptions::new().write(true).open(&file)?;
+                same_length.write_all(b"BEFORE")?;
+                wrote.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let side = workspace.classify_side("a.md");
+
+        assert!(wrote.load(Ordering::SeqCst), "the write did not run");
+        assert!(matches!(side, DiskSide::NoLook(_)), "{side:?}");
+    }
+
+    /// A reclassification by metadata opens and reads nothing. A regular
+    /// file put at the path is a regular file whatever its name, size or
+    /// bytes: 8 KiB of binary bytes at a name typed as nothing, and a sparse
+    /// 51 MiB file. A directory is refused with the words the editable-text
+    /// read with its stat refuses it with: `SpecialFile` of kind
+    /// `directory` at a name typed as text, `NotEditableText` at one typed
+    /// as nothing.
+    #[test]
+    fn a_reclassification_by_metadata_opens_and_reads_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("app.service"), vec![0u8; 8 * 1024]).unwrap();
+        write_sparse(&root.path().join("big.md"), b"hello", 51 * 1024 * 1024);
+        for rel in ["app.service", "big.md"] {
+            let (answer, counts) =
+                counted(&workspace, rel, || DiskSide::reclassify(&workspace, rel));
+
+            assert_eq!(counts, Counts::default(), "{rel}: {answer:?}");
+            assert!(matches!(answer, Reclassified::File), "{rel}: {answer:?}");
+        }
+
+        std::fs::create_dir(root.path().join("dir.md")).unwrap();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        for rel in ["dir.md", "notes"] {
+            let (answer, counts) =
+                counted(&workspace, rel, || DiskSide::reclassify(&workspace, rel));
+
+            assert_eq!(counts, Counts::default(), "{rel}: {answer:?}");
+            let error = refused(answer);
+            assert_eq!(error.to_string(), text_read_words(&workspace, rel), "{rel}");
+            match rel {
+                "dir.md" => assert!(
+                    matches!(
+                        &error,
+                        ChanError::SpecialFile { kind, path }
+                            if kind == "directory" && path == Path::new("dir.md")
+                    ),
+                    "{error:?}"
+                ),
+                _ => assert!(
+                    matches!(&error, ChanError::NotEditableText(rel) if rel == "notes"),
+                    "{error:?}"
+                ),
+            }
+        }
+    }
+
+    /// The read counts count what reads a file: the editable-text read with
+    /// its stat over a text at a name typed as text counts one whole read
+    /// and no sniff, and the text sniff over a file at a name typed as
+    /// nothing counts one sniff.
+    #[test]
+    fn the_read_counts_count_a_whole_read_and_a_sniff() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "text").unwrap();
+        std::fs::write(root.path().join("app.service"), "[Unit]\n").unwrap();
+
+        let (read, counts) = counted(&workspace, "a.md", || workspace.read_text_with_stat("a.md"));
+        assert_eq!(read.unwrap().0, "text");
+        assert_eq!(
+            counts,
+            Counts {
+                whole: 1,
+                ..Counts::default()
+            }
+        );
+
+        let (sniffed, counts) = counted(&workspace, "app.service", || {
+            workspace.sniff_is_text("app.service")
+        });
+        assert!(sniffed);
+        assert_eq!(
+            counts,
+            Counts {
+                sniffs: 1,
+                ..Counts::default()
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod recovered_original_tests {
+    use super::reported_create_tests::{entries, workspace};
+    use super::*;
+    use crate::recovered_original_hooks::{self, Step};
+    use crate::{RecoveredDraft, StagedOriginal};
+    use sha2::{Digest, Sha256};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const NOTE: &str = "Kept from `notes/a.md` when its conflict was resolved.";
+
+    fn sha256(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
+    }
+
+    fn hex(hash: [u8; 32]) -> String {
+        use std::fmt::Write as _;
+        hash.iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
+
+    /// The length and SHA-256 of the file at `path`, read in chunks.
+    fn digest_of_file(path: &Path) -> (u64, [u8; 32]) {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).unwrap();
+        let mut digest = Sha256::new();
+        let mut chunk = vec![0u8; BINARY_STREAM_CHUNK_SIZE];
+        let mut len = 0u64;
+        loop {
+            let got = file.read(&mut chunk).unwrap();
+            if got == 0 {
+                break;
+            }
+            digest.update(&chunk[..got]);
+            len += got as u64;
+        }
+        (len, digest.finalize().into())
+    }
+
+    /// Write `prefix` at `path` and extend the file to `len` bytes without
+    /// writing the rest, so a file past the look's bound costs no disk.
+    fn write_sparse(path: &Path, prefix: &[u8], len: u64) {
+        std::fs::write(path, prefix).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    }
+
+    /// Write `bytes` over the start of the file at `path`, in place, its
+    /// length kept, once a write is stamped later than the file's times.
+    pub(super) fn write_in_place(path: &Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        wait_until_writes_are_stamped_after(path);
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    /// The entries of the workspace's drafts staging directory, none where
+    /// it was never made.
+    pub(super) fn staging_entries(workspace: &Workspace) -> Vec<String> {
+        let staging = workspace
+            .drafts_dir()
+            .parent()
+            .unwrap()
+            .join("drafts-staging");
+        if staging.exists() {
+            entries(&staging)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The side at `rel` staged with `note` under the transfer ceiling.
+    fn stage(workspace: &Workspace, rel: &str, note: &str) -> StagedOriginal {
+        let side = workspace.classify_side(rel);
+        workspace
+            .stage_recovered_original(&side, note, workspace.transfer_max_bytes())
+            .unwrap_or_else(|error| panic!("staging {rel} was refused: {error}"))
+    }
+
+    /// A stage streams the file its side's look opened, through that look's
+    /// handle, never the name: once the side's folder is renamed away,
+    /// which leaves the side's file and its times as they were, and a folder
+    /// holding another file is renamed onto the side's path, the stage has
+    /// the length and SHA-256 of the side's file, for a side past the look's
+    /// bound and for one within it.
+    #[test]
+    fn a_stage_streams_the_file_its_look_opened_whatever_holds_the_name_now() {
+        let (_cfg, root, workspace) = workspace();
+        for (folder, past) in [("past", true), ("within", false)] {
+            let dir = root.path().join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("side.md");
+            if past {
+                write_sparse(&file, b"the original\n", RECOVERY_RECORD_LIMIT + (1 << 20));
+            } else {
+                std::fs::write(&file, "the original\n").unwrap();
+            }
+            let rel = format!("{folder}/side.md");
+            let side = workspace.classify_side(&rel);
+            assert!(
+                matches!(
+                    (&side, past),
+                    (DiskSide::Past(_), true) | (DiskSide::Within(_), false)
+                ),
+                "{folder}: {side:?}"
+            );
+            let moved = root.path().join(format!("{folder}.moved"));
+            #[cfg(unix)]
+            let opened = {
+                std::fs::rename(&dir, &moved).unwrap();
+                let other = root.path().join(format!("{folder}.other"));
+                std::fs::create_dir(&other).unwrap();
+                std::fs::write(other.join("side.md"), "another file\n").unwrap();
+                std::fs::rename(&other, &dir).unwrap();
+                moved.join("side.md")
+            };
+            // The look holds the side's folder open without delete sharing,
+            // so Windows refuses the folder's rename and the name keeps the
+            // file the look opened.
+            #[cfg(windows)]
+            let opened = {
+                let rename = std::fs::rename(&dir, &moved);
+                assert!(
+                    matches!(&rename, Err(refused) if refused.raw_os_error() == Some(32)),
+                    "{folder}: the rename of the folder the look holds: {rename:?}"
+                );
+                file
+            };
+
+            let staged =
+                workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
+
+            let staged = match staged {
+                Ok(staged) => staged,
+                Err(error) => panic!("{folder}: the stage was refused: {error}"),
+            };
+            assert_eq!(
+                (staged.size(), staged.sha256()),
+                digest_of_file(&opened),
+                "{folder}: the stage holds the file the look opened"
+            );
+            assert_ne!(staged.sha256(), sha256(b"another file\n"), "{folder}");
+        }
+    }
+
+    /// A side written in place while it is streamed, its length kept and
+    /// the write landing in bytes already streamed, so the stream's bytes
+    /// are still the look's, is refused as changed while it was copied, and
+    /// its stage is removed.
+    #[test]
+    fn a_side_written_in_place_while_it_is_streamed_is_refused_and_its_stage_removed() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        let len = 3 * BINARY_STREAM_CHUNK_SIZE;
+        std::fs::write(&file, vec![b'a'; len]).unwrap();
+        let side = workspace.classify_side("a.md");
+        assert!(matches!(side, DiskSide::Within(_)), "{side:?}");
+        let written = file.clone();
+        let _hold = recovered_original_hooks::at(&workspace, "a.md", Step::Streamed, move || {
+            write_in_place(&written, b"b");
+        });
+
+        let refused =
+            workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
+
+        assert!(
+            matches!(refused, Err(ChanError::WriteConflict { .. })),
+            "a side written while it was copied: {refused:?}"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+        let now = std::fs::read(&file).unwrap();
+        assert_eq!((now.len(), now[0]), (len, b'b'));
+    }
+
+    /// A side past the caller's cap, and one that grows while it is
+    /// streamed, are too large: nothing is staged, and the side keeps its
+    /// length.
+    #[test]
+    fn a_side_past_the_cap_or_grown_while_it_is_streamed_is_too_large_with_nothing_truncated() {
+        let (_cfg, root, workspace) = workspace();
+        let big = root.path().join("big.md");
+        std::fs::write(&big, "0123456789").unwrap();
+        let side = workspace.classify_side("big.md");
+
+        let refused = workspace.stage_recovered_original(&side, NOTE, 4);
+
+        assert!(
+            matches!(
+                refused,
+                Err(ChanError::WriteTooLarge {
+                    size: 10,
+                    limit: 4,
+                    ..
+                })
+            ),
+            "a side past the cap: {refused:?}"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 10);
+
+        let grown = root.path().join("grown.md");
+        std::fs::write(&grown, "abc\n").unwrap();
+        let side = workspace.classify_side("grown.md");
+        let appended = grown.clone();
+        let _hold =
+            recovered_original_hooks::at(&workspace, "grown.md", Step::Streamed, move || {
+                use std::io::Write as _;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&appended)
+                    .unwrap();
+                file.write_all(b"more\n").unwrap();
+            });
+
+        let refused =
+            workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
+
+        assert!(
+            matches!(
+                refused,
+                Err(ChanError::WriteTooLarge {
+                    size: 9,
+                    limit: 4,
+                    ..
+                })
+            ),
+            "a side grown while it was streamed: {refused:?}"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+        assert_eq!(std::fs::read(&grown).unwrap(), b"abc\nmore\n");
+    }
+
+    /// A stage holds no lock of the draft store: with a stream held after
+    /// its first chunk, a text keep on another thread completes.
+    #[test]
+    fn a_text_keep_completes_while_an_originals_stream_is_held() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let _hold = recovered_original_hooks::at(&workspace, "a.md", Step::Streamed, move || {
+            let _ = reached_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let staging = {
+            let workspace = workspace.clone();
+            std::thread::spawn(move || {
+                let side = workspace.classify_side("a.md");
+                workspace
+                    .stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes())
+                    .map(|staged| staged.id().to_string())
+            })
+        };
+        reached_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the stream reached its hold");
+        let (kept_tx, kept_rx) = mpsc::channel();
+        let keeping = {
+            let workspace = workspace.clone();
+            std::thread::spawn(move || {
+                let _ =
+                    kept_tx.send(workspace.keep_recovered_draft("text", "draft.md", "# kept\n"));
+            })
+        };
+
+        let kept = kept_rx.recv_timeout(Duration::from_secs(10));
+        let _ = release_tx.send(());
+
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(_) => panic!("the text keep waited behind the held stream"),
+        };
+        assert!(
+            matches!(kept, Ok(RecoveredDraft::Proven { .. })),
+            "{kept:?}"
+        );
+        keeping.join().unwrap();
+        let staged = staging.join().unwrap();
+        assert!(staged.is_ok(), "{staged:?}");
+    }
+
+    /// A staged original publishes whole at a free name by the native
+    /// rename: the draft holds the marker with the stage's ID,
+    /// `original.bin` byte for byte as the side, and `draft.md` naming it,
+    /// the note, its size and its SHA-256; the answer is proven, and no
+    /// stage is left.
+    #[test]
+    fn a_staged_original_publishes_whole_at_a_free_name_by_the_native_rename() {
+        let (_cfg, root, workspace) = workspace();
+        let bytes = b"\xff\xfenot text\r\n\x00the original\n";
+        std::fs::write(root.path().join("blob.bin"), bytes).unwrap();
+        let side = workspace.classify_side("blob.bin");
+        let staged =
+            workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
+        let mut staged = match staged {
+            Ok(staged) => staged,
+            Err(error) => panic!("the stage was refused: {error}"),
+        };
+        let id = staged.id().to_string();
+
+        let kept = workspace.publish_recovered_original(&mut staged, "blob-original");
+
+        assert!(
+            matches!(&kept, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "{kept:?}"
+        );
+        let draft = workspace.drafts_dir().join("blob-original");
+        assert_eq!(
+            entries(&draft),
+            [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(draft.join(drafts::WORKSPACE_ID_FILE)).unwrap(),
+            format!("{id}\n")
+        );
+        assert_eq!(std::fs::read(draft.join("original.bin")).unwrap(), bytes);
+        let note = std::fs::read_to_string(draft.join("draft.md")).unwrap();
+        for named in [
+            "`original.bin`".to_string(),
+            NOTE.to_string(),
+            format!("{} bytes", bytes.len()),
+            hex(sha256(bytes)),
+        ] {
+            assert!(note.contains(&named), "draft.md names {named}: {note}");
+        }
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// Where the native rename is not there, a publication is unsupported:
+    /// nothing is made at the name and the stage is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_publication_without_the_native_rename_is_unsupported_and_removes_its_stage() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        let mut staged = stage(&workspace, "a.md", NOTE);
+        let _off = recovered_original_hooks::force_no_native(&workspace);
+
+        let refused = workspace.publish_recovered_original(&mut staged, "original");
+
+        assert!(
+            matches!(refused, Err(ChanError::NoReplaceUnsupported { .. })),
+            "{refused:?}"
+        );
+        let name = workspace.drafts_dir().join("original");
+        assert_eq!(
+            std::fs::symlink_metadata(&name)
+                .map_err(|error| error.kind())
+                .err(),
+            Some(std::io::ErrorKind::NotFound),
+            "nothing is made at the name"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A name another draft holds refuses the publication as taken, that
+    /// draft left as it is, and keeps the stage, which then publishes at
+    /// another name.
+    #[test]
+    fn a_name_taken_by_another_draft_refuses_the_publication_and_keeps_the_stage() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        workspace
+            .create_draft("taken", "draft.md", "someone else's\n")
+            .unwrap();
+        let mut staged = stage(&workspace, "a.md", NOTE);
+        let id = staged.id().to_string();
+
+        let taken = workspace.publish_recovered_original(&mut staged, "taken");
+
+        assert!(
+            matches!(&taken, Err(ChanError::PathAlreadyExists(name)) if name == "taken"),
+            "{taken:?}"
+        );
+        let other = workspace.drafts_dir().join("taken");
+        assert_eq!(entries(&other), [drafts::WORKSPACE_ID_FILE, "draft.md"]);
+        assert_eq!(
+            std::fs::read_to_string(other.join("draft.md")).unwrap(),
+            "someone else's\n"
+        );
+        assert_eq!(staging_entries(&workspace).len(), 1, "the stage is kept");
+
+        let kept = workspace.publish_recovered_original(&mut staged, "second");
+
+        assert!(
+            matches!(&kept, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "{kept:?}"
+        );
+        assert_eq!(
+            std::fs::read(workspace.drafts_dir().join("second").join("original.bin")).unwrap(),
+            b"the original\n"
+        );
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A stage of an equal side with the same note publishes at the name
+    /// this workspace object remembers as the remembered draft, with no
+    /// second copy and its own stage removed; a stage with another note, or
+    /// of another side, finds the name taken, and the remembered draft is
+    /// still reused after.
+    #[test]
+    fn an_equal_original_with_the_same_note_reuses_its_remembered_draft_and_any_other_collides() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        std::fs::write(root.path().join("b.md"), "the original\n").unwrap();
+        std::fs::write(root.path().join("c.md"), "another side\n").unwrap();
+        let mut first = stage(&workspace, "a.md", NOTE);
+        let id = first.id().to_string();
+        let kept = workspace.publish_recovered_original(&mut first, "original");
+        assert!(
+            matches!(&kept, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "{kept:?}"
+        );
+        let draft = workspace.drafts_dir().join("original");
+        let published = std::fs::metadata(draft.join("original.bin")).unwrap();
+
+        let mut equal = stage(&workspace, "b.md", NOTE);
+        let reused = workspace.publish_recovered_original(&mut equal, "original");
+
+        assert!(
+            matches!(&reused, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "an equal original reuses the remembered draft: {reused:?}"
+        );
+        assert_eq!(entries(workspace.drafts_dir()), ["original"]);
+        let now = std::fs::metadata(draft.join("original.bin")).unwrap();
+        assert_eq!(
+            (now.len(), now.modified().unwrap()),
+            (published.len(), published.modified().unwrap())
+        );
+        assert_eq!(
+            staging_entries(&workspace),
+            Vec::<String>::new(),
+            "its stage is removed"
+        );
+
+        for (rel, note) in [("a.md", "Another note."), ("c.md", NOTE)] {
+            let mut other = stage(&workspace, rel, note);
+            let taken = workspace.publish_recovered_original(&mut other, "original");
+            assert!(
+                matches!(&taken, Err(ChanError::PathAlreadyExists(name)) if name == "original"),
+                "{rel} with {note:?}: {taken:?}"
+            );
+            assert_eq!(
+                staging_entries(&workspace).len(),
+                1,
+                "{rel}: the stage is kept"
+            );
+        }
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+
+        let mut again = stage(&workspace, "b.md", NOTE);
+        let reused = workspace.publish_recovered_original(&mut again, "original");
+        assert!(
+            matches!(&reused, Ok(RecoveredDraft::Proven { id: proven }) if *proven == id),
+            "{reused:?}"
+        );
+    }
+
+    /// Each file of a published original's draft written in place since
+    /// the publication, its length kept, makes the name taken for a stage
+    /// of an equal side with the same note: the marker, `draft.md` and
+    /// `original.bin`.
+    #[test]
+    fn an_original_draft_written_in_place_since_its_publication_collides_with_an_equal_original() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "the original\n").unwrap();
+        for (arm, leaf) in [
+            ("marker", drafts::WORKSPACE_ID_FILE),
+            ("note", "draft.md"),
+            ("original", "original.bin"),
+        ] {
+            let name = format!("changed-{arm}");
+            let mut first = stage(&workspace, "a.md", NOTE);
+            let kept = workspace.publish_recovered_original(&mut first, &name);
+            assert!(
+                matches!(kept, Ok(RecoveredDraft::Proven { .. })),
+                "{leaf}: {kept:?}"
+            );
+            let file = workspace.drafts_dir().join(&name).join(leaf);
+            write_in_place(&file, b"~");
+
+            let mut equal = stage(&workspace, "a.md", NOTE);
+            let taken = workspace.publish_recovered_original(&mut equal, &name);
+
+            assert!(
+                matches!(&taken, Err(ChanError::PathAlreadyExists(taken)) if *taken == name),
+                "{leaf} written in place: {taken:?}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap()[0], b'~', "{leaf}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod recovered_draft_reproof_tests {
+    use super::recovered_original_tests::{staging_entries, write_in_place};
+    use super::reported_create_tests::{entries, workspace};
+    use super::*;
+    use crate::file_identity::{self, FileId, NodeId};
+    use crate::recovered_original_hooks::{self, Step};
+    use crate::{RecoveredDraft, RecoveredPayload};
+    use sha2::{Digest, Sha256};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const NOTE: &str = "Kept from `notes/a.md` when its conflict was resolved.";
+
+    /// The text the kept drafts of these tests hold.
+    const TEXT: &str = "# the only copy\n";
+
+    /// The bytes the originals of these tests hold.
+    const ORIGINAL: &[u8] = b"\xff\xfenot text\r\n\x00the original\n";
+
+    /// A lifetime ID no draft of these tests has.
+    const OTHER_ID: &str = "v1:0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn text(content: &str) -> RecoveredPayload<'_> {
+        RecoveredPayload::Text {
+            primary_leaf: "draft.md",
+            content,
+        }
+    }
+
+    /// The lifetime ID of the draft `name`, kept holding [`TEXT`].
+    fn keep(workspace: &Workspace, name: &str) -> String {
+        match workspace.keep_recovered_draft(name, "draft.md", TEXT) {
+            Ok(RecoveredDraft::Proven { id }) => id,
+            other => panic!("keeping {name}: {other:?}"),
+        }
+    }
+
+    /// The lifetime ID and the payload of the draft `name`, published from a
+    /// stage of the file `a.md` of the workspace root `root`, written with
+    /// [`ORIGINAL`] first.
+    fn publish(
+        workspace: &Workspace,
+        root: &Path,
+        name: &str,
+    ) -> (String, RecoveredPayload<'static>) {
+        std::fs::write(root.join("a.md"), ORIGINAL).unwrap();
+        let side = workspace.classify_side("a.md");
+        let mut staged = workspace
+            .stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes())
+            .unwrap_or_else(|error| panic!("staging {name} was refused: {error}"));
+        let payload = RecoveredPayload::Original {
+            note: NOTE,
+            size: staged.size(),
+            sha256: staged.sha256(),
+        };
+        match workspace.publish_recovered_original(&mut staged, name) {
+            Ok(RecoveredDraft::Proven { id }) => (id, payload),
+            other => panic!("publishing {name}: {other:?}"),
+        }
+    }
+
+    /// What a look at the draft `name` finds now: its directory, and each of
+    /// its files `leaves`.
+    fn marks(workspace: &Workspace, name: &str, leaves: &[&str]) -> (NodeId, Vec<FileId>) {
+        let drafts = cap_std::fs::Dir::open_ambient_dir(
+            workspace.drafts_dir(),
+            cap_std::ambient_authority(),
+        )
+        .unwrap();
+        let dir = file_identity::dir_at(&drafts, OsStr::new(name))
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} is a directory"));
+        let draft = drafts.open_dir(name).unwrap();
+        let files = leaves
+            .iter()
+            .map(|leaf| {
+                file_identity::file_at(&draft, OsStr::new(leaf))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{leaf} of {name} is a regular file"))
+            })
+            .collect();
+        (dir, files)
+    }
+
+    /// The store root the drafts directory is in.
+    fn store_root(workspace: &Workspace) -> PathBuf {
+        workspace.drafts_dir().parent().unwrap().to_path_buf()
+    }
+
+    #[track_caller]
+    fn assert_proven(answer: &Result<RecoveredDraft>, id: &str, case: &str) {
+        assert!(
+            matches!(answer, Ok(RecoveredDraft::Proven { id: proven }) if proven == id),
+            "{case}: {answer:?}"
+        );
+    }
+
+    #[track_caller]
+    fn assert_unproven(answer: &Result<RecoveredDraft>, id: &str, case: &str) {
+        assert!(
+            matches!(answer, Ok(RecoveredDraft::Unproven { id: unproven, .. }) if unproven == id),
+            "{case}: {answer:?}"
+        );
+    }
+
+    /// A kept text reproves as proven under its ID, and the reproof copies
+    /// and writes nothing: the drafts directory and the draft list the same
+    /// entries, nothing is staged, and the draft's directory, marker and
+    /// primary are the very ones they were, each unwritten.
+    #[test]
+    fn a_kept_text_reproves_proven_with_nothing_copied_or_written() {
+        let (_cfg, _root, workspace) = workspace();
+        let id = keep(&workspace, "kept");
+        let leaves = [drafts::WORKSPACE_ID_FILE, "draft.md"];
+        let draft = workspace.drafts_dir().join("kept");
+        let listed = (entries(workspace.drafts_dir()), entries(&draft));
+        let before = marks(&workspace, "kept", &leaves);
+
+        let reproved = workspace.reprove_recovered_draft("kept", &id, text(TEXT));
+
+        assert_proven(&reproved, &id, "a kept text");
+        assert_eq!((entries(workspace.drafts_dir()), entries(&draft)), listed);
+        assert_eq!(marks(&workspace, "kept", &leaves), before);
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A published original reproves as proven under its ID, and the
+    /// reproof copies and writes nothing: the same listings, nothing staged,
+    /// and the draft's directory, marker, `draft.md` and `original.bin` the
+    /// very ones they were, each unwritten.
+    #[test]
+    fn a_published_original_reproves_proven_with_nothing_copied_or_written() {
+        let (_cfg, root, workspace) = workspace();
+        let (id, payload) = publish(&workspace, root.path(), "original");
+        let leaves = [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"];
+        let draft = workspace.drafts_dir().join("original");
+        let listed = (entries(workspace.drafts_dir()), entries(&draft));
+        let before = marks(&workspace, "original", &leaves);
+
+        let reproved = workspace.reprove_recovered_draft("original", &id, payload);
+
+        assert_proven(&reproved, &id, "a published original");
+        assert_eq!((entries(workspace.drafts_dir()), entries(&draft)), listed);
+        assert_eq!(marks(&workspace, "original", &leaves), before);
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A published original proved again without a read of its
+    /// `original.bin` ([`RecoveredPayload::OriginalUnread`]) is proven while
+    /// the draft holds the very files its stage made, each unwritten, and is
+    /// unproven, with nothing made or written, once its `original.bin` is
+    /// written in place with its length kept (the bytes written left), once
+    /// its directory is removed (nothing at its name or any other), and under
+    /// another ID or with another size, digest or note.
+    #[test]
+    fn a_published_original_proved_unread_refuses_a_file_written_since() {
+        let (_cfg, root, workspace) = workspace();
+        let unread = |payload: RecoveredPayload<'static>| match payload {
+            RecoveredPayload::Original { note, size, sha256 } => {
+                RecoveredPayload::OriginalUnread { note, size, sha256 }
+            }
+            other => panic!("an original's payload: {other:?}"),
+        };
+        let answer = |name: &str, id: &str, payload| match workspace
+            .reprove_recovered_draft(name, id, payload)
+        {
+            Ok(RecoveredDraft::Proven { id: proven }) if proven == id => "proven".to_string(),
+            Ok(RecoveredDraft::Unproven { id: unproven, .. }) if unproven == id => {
+                "unproven".to_string()
+            }
+            other => format!("{other:?}"),
+        };
+
+        let (id, payload) = publish(&workspace, root.path(), "kept");
+        let kept = answer("kept", &id, unread(payload));
+        let RecoveredPayload::Original { size, sha256, .. } = payload else {
+            panic!("an original's payload: {payload:?}");
+        };
+        let others = [
+            (OTHER_ID, unread(payload)),
+            (
+                id.as_str(),
+                RecoveredPayload::OriginalUnread {
+                    note: NOTE,
+                    size: size + 1,
+                    sha256,
+                },
+            ),
+            (
+                id.as_str(),
+                RecoveredPayload::OriginalUnread {
+                    note: NOTE,
+                    size,
+                    sha256: Sha256::digest(b"other bytes").into(),
+                },
+            ),
+            (
+                id.as_str(),
+                RecoveredPayload::OriginalUnread {
+                    note: "Another note.",
+                    size,
+                    sha256,
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(other_id, other)| answer("kept", other_id, other))
+        .collect::<Vec<_>>();
+
+        let (id, payload) = publish(&workspace, root.path(), "written");
+        let file = workspace.drafts_dir().join("written").join("original.bin");
+        write_in_place(&file, b"~");
+        let listed = entries(workspace.drafts_dir());
+        let written = answer("written", &id, unread(payload));
+        let mut bytes = ORIGINAL.to_vec();
+        bytes[0] = b'~';
+        let written = (
+            written,
+            std::fs::read(&file).ok() == Some(bytes),
+            entries(workspace.drafts_dir()) == listed,
+        );
+
+        let (id, payload) = publish(&workspace, root.path(), "removed");
+        std::fs::remove_dir_all(workspace.drafts_dir().join("removed")).unwrap();
+        let listed = entries(workspace.drafts_dir());
+        let removed = (
+            answer("removed", &id, unread(payload)),
+            entries(workspace.drafts_dir()) == listed,
+        );
+
+        assert_eq!(
+            (kept, others, written, removed),
+            (
+                "proven".to_string(),
+                vec!["unproven".to_string(); 4],
+                ("unproven".to_string(), true, true),
+                ("unproven".to_string(), true),
+            ),
+            "(unchanged, unproven under another ID and with another size, digest and note, \
+             original.bin written in place (the answer, the bytes written left, nothing made), \
+             the directory removed (the answer, nothing made at the name or any other))"
+        );
+    }
+
+    /// A draft whose directory was renamed out of the drafts directory is
+    /// unproven, a text and an original alike, and nothing is made at its
+    /// name or at any other; the store still remembers it, so once it is
+    /// back it reproves as proven.
+    #[test]
+    fn a_draft_renamed_out_of_the_drafts_directory_is_unproven_and_nothing_is_made() {
+        let (_cfg, root, workspace) = workspace();
+        let text_id = keep(&workspace, "kept");
+        let (original_id, original) = publish(&workspace, root.path(), "original");
+        for (name, id, payload) in [
+            ("kept", text_id.as_str(), text(TEXT)),
+            ("original", original_id.as_str(), original),
+        ] {
+            let aside = store_root(&workspace).join(format!("{name}.aside"));
+            std::fs::rename(workspace.drafts_dir().join(name), &aside).unwrap();
+            let listed = entries(workspace.drafts_dir());
+
+            let reproved = workspace.reprove_recovered_draft(name, id, payload);
+
+            assert_eq!(
+                entries(workspace.drafts_dir()),
+                listed,
+                "{name}: nothing is made at the name or any other"
+            );
+            assert_unproven(&reproved, id, &format!("{name} gone"));
+            std::fs::rename(&aside, workspace.drafts_dir().join(name)).unwrap();
+            let back = workspace.reprove_recovered_draft(name, id, payload);
+            assert_proven(&back, id, &format!("{name} renamed back"));
+        }
+    }
+
+    /// A draft with a file written since it was kept or published is
+    /// unproven, and the drafts directory lists the same entries: a text's
+    /// primary, a text's marker given another ID, and an original's
+    /// `original.bin` with other bytes of the same length, its `draft.md`
+    /// and its marker given another ID. So is an `original.bin` written in
+    /// place with its marks as they were, which a look cannot tell from no
+    /// write (a write within a tick of the file system's clock, here its
+    /// modification time set back and its change time answered as it was
+    /// by the file-number seam): only its bytes tell.
+    #[test]
+    fn a_draft_written_since_it_was_kept_or_published_is_unproven() {
+        let (_cfg, root, workspace) = workspace();
+        let other_marker = format!("{OTHER_ID}\n");
+        for (name, original, leaf, bytes) in [
+            ("text-primary", false, "draft.md", "~"),
+            (
+                "text-marker",
+                false,
+                drafts::WORKSPACE_ID_FILE,
+                other_marker.as_str(),
+            ),
+            ("original-bytes", true, "original.bin", "~"),
+            ("original-note", true, "draft.md", "~"),
+            (
+                "original-marker",
+                true,
+                drafts::WORKSPACE_ID_FILE,
+                other_marker.as_str(),
+            ),
+        ] {
+            let (id, payload) = if original {
+                publish(&workspace, root.path(), name)
+            } else {
+                (keep(&workspace, name), text(TEXT))
+            };
+            write_in_place(
+                &workspace.drafts_dir().join(name).join(leaf),
+                bytes.as_bytes(),
+            );
+            let listed = entries(workspace.drafts_dir());
+
+            let reproved = workspace.reprove_recovered_draft(name, &id, payload);
+
+            assert_unproven(&reproved, &id, &format!("{leaf} of {name} written"));
+            assert_eq!(entries(workspace.drafts_dir()), listed, "{name}");
+        }
+
+        let name = "original-marks-kept";
+        let (id, payload) = publish(&workspace, root.path(), name);
+        let file = workspace.drafts_dir().join(name).join("original.bin");
+        let before = marks(&workspace, name, &["original.bin"]).1[0];
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        write_in_place(&file, b"~");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let written = marks(&workspace, name, &["original.bin"]).1[0];
+        let _reuse = file_identity::reuse_hooks::arm(before, written, false, true);
+        assert_eq!(
+            marks(&workspace, name, &["original.bin"]).1[0],
+            before,
+            "a look finds the marks of original.bin as they were"
+        );
+        let listed = entries(workspace.drafts_dir());
+
+        let reproved = workspace.reprove_recovered_draft(name, &id, payload);
+
+        assert_unproven(&reproved, &id, "original.bin written with its marks kept");
+        assert_eq!(entries(workspace.drafts_dir()), listed, "{name}");
+    }
+
+    /// The right name with another ID or payload is unproven: a text under
+    /// another ID or with another text, an original under another ID or
+    /// with another note, digest or size, an original's payload at a text's
+    /// name and a text's at an original's. Nothing is made, and the store
+    /// still remembers both drafts.
+    #[test]
+    fn another_id_or_payload_at_a_kept_name_is_unproven() {
+        let (_cfg, root, workspace) = workspace();
+        let text_id = keep(&workspace, "kept");
+        let (original_id, original) = publish(&workspace, root.path(), "original");
+        let RecoveredPayload::Original { size, sha256, .. } = original else {
+            panic!("an original's payload: {original:?}");
+        };
+        let other_digest = RecoveredPayload::Original {
+            note: NOTE,
+            size,
+            sha256: Sha256::digest(b"other bytes").into(),
+        };
+        let other_note = RecoveredPayload::Original {
+            note: "Another note.",
+            size,
+            sha256,
+        };
+        let other_size = RecoveredPayload::Original {
+            note: NOTE,
+            size: size + 1,
+            sha256,
+        };
+        let listed = entries(workspace.drafts_dir());
+        for (name, id, payload, case) in [
+            ("kept", OTHER_ID, text(TEXT), "a text under another ID"),
+            (
+                "kept",
+                text_id.as_str(),
+                text("# another text\n"),
+                "another text",
+            ),
+            (
+                "kept",
+                text_id.as_str(),
+                original,
+                "an original at a text's name",
+            ),
+            (
+                "original",
+                OTHER_ID,
+                original,
+                "an original under another ID",
+            ),
+            ("original", original_id.as_str(), other_note, "another note"),
+            (
+                "original",
+                original_id.as_str(),
+                other_digest,
+                "another digest",
+            ),
+            ("original", original_id.as_str(), other_size, "another size"),
+            (
+                "original",
+                original_id.as_str(),
+                text(TEXT),
+                "a text at an original's name",
+            ),
+        ] {
+            let reproved = workspace.reprove_recovered_draft(name, id, payload);
+
+            assert_unproven(&reproved, id, case);
+            assert_eq!(entries(workspace.drafts_dir()), listed, "{case}");
+        }
+        for (name, id, payload) in [
+            ("kept", text_id.as_str(), text(TEXT)),
+            ("original", original_id.as_str(), original),
+        ] {
+            let reproved = workspace.reprove_recovered_draft(name, id, payload);
+            assert_proven(&reproved, id, &format!("{name} still remembered"));
+        }
+    }
+
+    /// A draft this workspace object did not publish is unproven, also with
+    /// the right marker and files, and is not remembered after: one
+    /// `create_draft` made holding the text, a text made by hand, an
+    /// original an earlier workspace object on the same root published, and
+    /// a copy of it made by hand. Nothing is made.
+    #[test]
+    fn a_draft_this_workspace_object_did_not_publish_is_unproven() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let earlier = library.open_workspace(root.path()).unwrap();
+        let (earlier_id, original) = publish(&earlier, root.path(), "earlier");
+        drop(earlier);
+        let workspace = library.open_workspace(root.path()).unwrap();
+        let created = workspace.create_draft("created", "draft.md", TEXT).unwrap();
+        let hand_id = format!("v1:{}", "1".repeat(64));
+        let by_hand = workspace.drafts_dir().join("by-hand");
+        std::fs::create_dir(&by_hand).unwrap();
+        std::fs::write(
+            by_hand.join(drafts::WORKSPACE_ID_FILE),
+            format!("{hand_id}\n"),
+        )
+        .unwrap();
+        std::fs::write(by_hand.join("draft.md"), TEXT).unwrap();
+        let copied = workspace.drafts_dir().join("copied");
+        std::fs::create_dir(&copied).unwrap();
+        for leaf in [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"] {
+            std::fs::copy(
+                workspace.drafts_dir().join("earlier").join(leaf),
+                copied.join(leaf),
+            )
+            .unwrap();
+        }
+        let listed = entries(workspace.drafts_dir());
+        for (name, id, payload, case) in [
+            (
+                "created",
+                created.as_str(),
+                text(TEXT),
+                "a draft create_draft made",
+            ),
+            (
+                "by-hand",
+                hand_id.as_str(),
+                text(TEXT),
+                "a text made by hand",
+            ),
+            (
+                "earlier",
+                earlier_id.as_str(),
+                original,
+                "an original an earlier workspace object published",
+            ),
+            (
+                "copied",
+                earlier_id.as_str(),
+                original,
+                "an original copied by hand",
+            ),
+        ] {
+            for attempt in ["first", "second"] {
+                let reproved = workspace.reprove_recovered_draft(name, id, payload);
+
+                assert_unproven(&reproved, id, &format!("{case}, {attempt} reproof"));
+                assert_eq!(entries(workspace.drafts_dir()), listed, "{case}");
+            }
+        }
+    }
+
+    /// A reproof reads an original with no lock of the draft store held:
+    /// with its read held after the first chunk, a text keep on another
+    /// thread completes, and the reproof then proves the draft.
+    #[test]
+    fn a_text_keep_completes_while_a_reproofs_read_of_the_original_is_held() {
+        let (_cfg, root, workspace) = workspace();
+        let (id, payload) = publish(&workspace, root.path(), "original");
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let _hold =
+            recovered_original_hooks::at(&workspace, "original", Step::Rehashed, move || {
+                let _ = reached_tx.send(());
+                let _ = release_rx.recv();
+            });
+        let reproving = {
+            let workspace = workspace.clone();
+            let id = id.clone();
+            std::thread::spawn(move || workspace.reprove_recovered_draft("original", &id, payload))
+        };
+        reached_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the reproof's read reached its hold");
+        let (kept_tx, kept_rx) = mpsc::channel();
+        let keeping = {
+            let workspace = workspace.clone();
+            std::thread::spawn(move || {
+                let _ = kept_tx.send(workspace.keep_recovered_draft("text", "draft.md", TEXT));
+            })
+        };
+
+        let kept = kept_rx.recv_timeout(Duration::from_secs(10));
+        let _ = release_tx.send(());
+
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(_) => panic!("the text keep waited behind the reproof's held read"),
+        };
+        assert!(
+            matches!(kept, Ok(RecoveredDraft::Proven { .. })),
+            "{kept:?}"
+        );
+        keeping.join().unwrap();
+        let reproved = reproving.join().unwrap();
+        assert_proven(&reproved, &id, "the reproof once its read is released");
+    }
+
+    /// A reproof whose read of `original.bin` was of another file than the
+    /// one its name holds under the store's locks is unproven: a file with
+    /// the same bytes renamed over `original.bin` while it is read, and a
+    /// copy of the draft in a directory put at its name, read in place of
+    /// the draft's own, which is put back at the name while it is read, its
+    /// directory and files the very ones they were, unwritten.
+    #[test]
+    fn a_reproof_that_read_another_file_than_the_name_holds_is_unproven() {
+        let (_cfg, root, workspace) = workspace();
+        let (id, payload) = publish(&workspace, root.path(), "replaced");
+        let target = workspace.drafts_dir().join("replaced").join("original.bin");
+        let replacement = store_root(&workspace).join("replacement.bin");
+        let replaced = target.clone();
+        let _hold =
+            recovered_original_hooks::at(&workspace, "replaced", Step::Rehashed, move || {
+                std::fs::write(&replacement, ORIGINAL).unwrap();
+                std::fs::rename(&replacement, &replaced).unwrap();
+            });
+        let listed = entries(workspace.drafts_dir());
+
+        let reproved = workspace.reprove_recovered_draft("replaced", &id, payload);
+
+        assert_unproven(&reproved, &id, "original.bin replaced while it was read");
+        assert_eq!(entries(workspace.drafts_dir()), listed);
+        assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
+
+        let (id, payload) = publish(&workspace, root.path(), "swapped");
+        let leaves = [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"];
+        let before = marks(&workspace, "swapped", &leaves);
+        let draft = workspace.drafts_dir().join("swapped");
+        let copy = store_root(&workspace).join("swapped.copy");
+        #[cfg(unix)]
+        let _hold = {
+            let aside = store_root(&workspace).join("swapped.aside");
+            std::fs::rename(&draft, &aside).unwrap();
+            std::fs::create_dir(&draft).unwrap();
+            for leaf in leaves {
+                std::fs::copy(aside.join(leaf), draft.join(leaf)).unwrap();
+            }
+            let (at, own) = (draft.clone(), aside.clone());
+            recovered_original_hooks::at(&workspace, "swapped", Step::Rehashed, move || {
+                std::fs::rename(&at, &copy).unwrap();
+                std::fs::rename(&own, &at).unwrap();
+            })
+        };
+        // The reproof holds the draft's folder open without delete sharing
+        // while it reads `original.bin`, so Windows refuses the folder's
+        // rename and the read is of the draft's own file.
+        #[cfg(windows)]
+        let (_hold, renamed) = {
+            let (renamed_tx, renamed) = mpsc::channel();
+            let hold =
+                recovered_original_hooks::at(&workspace, "swapped", Step::Rehashed, move || {
+                    let _ = renamed_tx.send(std::fs::rename(&draft, &copy));
+                });
+            (hold, renamed)
+        };
+
+        let reproved = workspace.reprove_recovered_draft("swapped", &id, payload);
+
+        #[cfg(windows)]
+        {
+            let rename = renamed.try_recv();
+            assert!(
+                matches!(&rename, Ok(Err(refused)) if refused.raw_os_error() == Some(32)),
+                "the rename of the folder the reproof holds: {rename:?}"
+            );
+        }
+        assert_eq!(
+            marks(&workspace, "swapped", &leaves),
+            before,
+            "the name holds the draft's own directory and files again, unwritten"
+        );
+        #[cfg(unix)]
+        assert_unproven(
+            &reproved,
+            &id,
+            "the read was of a copy in another directory",
+        );
+        #[cfg(windows)]
+        assert_proven(&reproved, &id, "the draft's folder held while it was read");
+    }
+
+    /// An invalid name, an invalid or protected primary name, and a
+    /// standalone store are the errors a keep answers for them.
+    #[test]
+    fn a_reproof_answers_a_keeps_errors_for_an_invalid_name_and_a_standalone_store() {
+        let (_cfg, _root, workspace) = workspace();
+        let original = RecoveredPayload::Original {
+            note: NOTE,
+            size: 1,
+            sha256: [0; 32],
+        };
+        let mut cases = Vec::new();
+        for name in ["", "a/b", ".."] {
+            for payload in [text(TEXT), original] {
+                cases.push((name, payload, "draft.md"));
+            }
+        }
+        for leaf in ["", "a/b", drafts::WORKSPACE_ID_FILE] {
+            let payload = RecoveredPayload::Text {
+                primary_leaf: leaf,
+                content: TEXT,
+            };
+            cases.push(("draft", payload, leaf));
+        }
+        for (name, payload, leaf) in cases {
+            let reproved = workspace.reprove_recovered_draft(name, OTHER_ID, payload);
+            let kept = workspace.keep_recovered_draft(name, leaf, TEXT);
+
+            assert!(reproved.is_err(), "{name:?} {payload:?}: {reproved:?}");
+            assert_eq!(
+                format!("{:?}", reproved.err()),
+                format!("{:?}", kept.err()),
+                "{name:?} {payload:?}"
+            );
+        }
+        assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+
+        let state = tempfile::TempDir::new().unwrap();
+        let store = crate::DraftStore::open(state.path()).unwrap();
+        for payload in [text(TEXT), original] {
+            let reproved = store.reprove("draft", OTHER_ID, payload);
+            let kept = store.keep_recovered("draft", "draft.md", TEXT);
+
+            assert!(reproved.is_err(), "standalone {payload:?}: {reproved:?}");
+            assert_eq!(
+                format!("{:?}", reproved.err()),
+                format!("{:?}", kept.err()),
+                "standalone {payload:?}"
+            );
+        }
     }
 }

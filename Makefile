@@ -105,6 +105,7 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	no_replace::tests::a_published_stage_takes_a_free_name_and_a_refused_stage_stays_whole \
 	no_replace::tests::a_file_moved_aside_comes_back_by_publish_inode_and_never_onto_a_taken_name \
 	file_identity::tests::a_file_is_itself_until_it_is_written_replaced_or_relinked \
+	file_identity::tests::a_strict_judgment_refuses_a_rewrite_in_place_with_its_time_put_back \
 	rooted_fs::create_and_judged_tests::a_judged_replace_of_the_judged_file_lands \
 	rooted_fs::create_and_judged_tests::a_judged_replace_keeps_a_file_swapped_in_while_its_body_streams \
 	drafts::tests::a_merge_rollback_keeps_a_file_another_writer_added_inside_a_placed_directory \
@@ -114,6 +115,7 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	drafts::tests::a_merge_that_succeeds_leaves_no_stage_beside_its_target_and_retires_the_draft \
 	drafts::tests::a_merge_refused_midway_leaves_no_stage_beside_its_target_and_keeps_the_draft \
 	drafts::tests::a_new_directory_promotion_that_fails_at_its_publication_leaves_no_stage_and_keeps_the_draft \
+	workspace::recovered_original_tests::a_staged_original_publishes_whole_at_a_free_name_by_the_native_rename \
 	mini_workspace::tests::move_plain_refuses_a_file_created_inside_the_race_window \
 	mini_workspace::tests::move_plain_refuses_an_empty_directory_created_inside_the_race_window \
 	mini_workspace::tests::copy_plain_refuses_a_file_created_inside_the_race_window \

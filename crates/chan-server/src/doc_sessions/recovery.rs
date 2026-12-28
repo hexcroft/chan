@@ -47,15 +47,15 @@ use chan_workspace::sidecar_store::{
     AppendHandle, CopyAside, Outcome, StrictRead, RECOVERY_RECORDS, RECOVERY_SET_ASIDE,
 };
 use chan_workspace::{
-    AtomicWriteKind, AtomicWriteSink, ChanError, RecoveredDraft, SidecarStore, Workspace,
-    WorkspacePath,
+    AtomicWriteKind, AtomicWriteSink, ChanError, RecoveredDraft, RecoveredPayload, SidecarStore,
+    Workspace, WorkspacePath,
 };
 use serde::{Deserialize, Serialize};
 
 use super::changes::utf16_len;
 use super::journal::{self, Intent, JudgedUpload, Judgement, RecordView, Replayed};
 use super::lineage;
-use crate::collab_sessions::RecoveryNotice;
+use crate::collab_sessions::{DraftCause, RecoveryNotice};
 
 const RECOVERY_FORMAT: u8 = 1;
 
@@ -2106,14 +2106,15 @@ fn draft_primary(kind: RecoveryKind, name: &str) -> String {
 /// and then, with the draft held against writes, remove the record and, for
 /// a document, its journal. Returns the notice `told` was given.
 ///
-/// The draft is kept by [`Workspace::keep_recovered_draft`]: a name another
-/// draft holds is tried again with a number, also when that draft holds this
-/// very text, since a draft found on disk is never proof; only a draft this
-/// workspace object published there is synced again instead of a second
-/// copy. A draft not proven (`Proven`: every sync returned success and a
-/// look after them found the draft's directory, marker and primary to be the
-/// ones synced), or any error, keeps the pair and is the error, so the
-/// caller holds the text in a session.
+/// The draft is kept by [`keep_draft_proven`], through
+/// [`Workspace::keep_recovered_draft`]: a name another draft holds is tried
+/// again with a number, also when that draft holds this very text, since a
+/// draft found on disk is never proof; only a draft this workspace object
+/// published there is synced again instead of a second copy. A draft not
+/// proven (`Proven`: every sync returned success and a look after them found
+/// the draft's directory, marker and primary to be the ones synced), every
+/// name taken (`PathAlreadyExists`, naming the first), or any error, keeps
+/// the pair and is the error, so the caller holds the text in a session.
 ///
 /// A proven draft is told of before its pair's removal is tried, whatever
 /// that removal then answers, so a removal that half lands (its unlink took,
@@ -2124,13 +2125,15 @@ fn draft_primary(kind: RecoveryKind, name: &str) -> String {
 /// The pair then goes only while the draft is held against writes: the
 /// draft's lifecycle is begun ([`Workspace::begin_draft_lifecycle`]), which
 /// waits for the reads and writes pinned through the draft file facade to
-/// end and refuses new ones; the draft is kept again under it, which proves
-/// the same draft with no second copy or answers that it changed since; and
-/// only a draft proven again lets the pair go, record first, its removal
+/// end and refuses new ones; the draft is proven again under it, verify-only
+/// ([`Workspace::reprove_recovered_draft`]), on the same name, lifetime ID
+/// and text, which makes nothing at that name or any other, so a draft gone
+/// or changed since is the reproof's error and never a draft made again;
+/// and only a draft proven again lets the pair go, record first, its removal
 /// `Done` before the journal's. A lifecycle that cannot be begun
-/// (`BusyDraft`: a pin held past the wait), a second keep that is not
-/// `Proven`, and a removal that is not `Done` keep the pair and are the
-/// error. What follows is the caller's. The marked path's load and the load
+/// (`BusyDraft`: a pin held past the wait), a reproof that is not `Proven`,
+/// and a removal that is not `Done` keep the pair and are the error. What
+/// follows is the caller's. The marked path's load and the load
 /// of a pair whose text is not admitted refuse, and the next load in this
 /// process proves the same draft again and removes the pair. The load over a
 /// gone file, a document's open or a drawing's, holds the text in a session
@@ -2157,6 +2160,114 @@ pub(crate) fn keep_as_draft(
     )
 }
 
+/// What [`keep_draft_proven`] made of a text, and [`publish_original_proven`]
+/// of a staged original.
+#[derive(Debug)]
+pub(super) enum KeptDraft {
+    /// The draft `name`, whose primary file is `primary`, holds the text, or
+    /// the original, under the lifetime ID `id`, proven as
+    /// [`Workspace::keep_recovered_draft`] proves a text.
+    Proven {
+        name: String,
+        primary: String,
+        id: String,
+    },
+    /// The draft `name` was published or synced again under `id` for the
+    /// text, or the original, but it is not known to be durable there: a
+    /// sync failed or a name changed meanwhile, which `error` says. No later
+    /// name is tried.
+    Unproven {
+        name: String,
+        id: String,
+        error: ChanError,
+    },
+    /// Every name tried, `base` and its numbered names, is held by another
+    /// draft, and none was made.
+    Exhausted { base: String },
+    /// Any other error, which ends the selection with nothing proven.
+    Failed(ChanError),
+}
+
+/// Keep `text`, a text of `path` held in a session of `kind`, as a draft
+/// and prove it durable there ([`Workspace::keep_recovered_draft`]): under
+/// the path's draft name ([`draft_name`]), or where another draft holds
+/// that, the first of its numbered names, `-2` up to `-65`
+/// ([`DRAFT_NAME_TRIES`] past the first), that no other draft holds, each
+/// with its kind's primary file ([`draft_primary`]). A name the keep finds
+/// taken (`PathAlreadyExists`, also a draft holding this very text that
+/// this workspace object did not keep) moves to the next; a draft this
+/// workspace object kept there for the same text is synced and proven
+/// again instead of a second copy. The first keep that does not find its
+/// name taken ends the selection, whatever it answers. Nothing is announced
+/// and no draft's lifecycle is taken: those are the caller's.
+pub(super) fn keep_draft_proven(
+    workspace: &Workspace,
+    kind: RecoveryKind,
+    path: &str,
+    text: &str,
+) -> KeptDraft {
+    let base = draft_name(kind, path);
+    for name in draft_names(&base) {
+        let primary = draft_primary(kind, &name);
+        match workspace.keep_recovered_draft(&name, &primary, text) {
+            Ok(RecoveredDraft::Proven { id }) => return KeptDraft::Proven { name, primary, id },
+            Ok(RecoveredDraft::Unproven { id, error }) => {
+                return KeptDraft::Unproven { name, id, error }
+            }
+            Err(ChanError::PathAlreadyExists(_)) => {}
+            Err(error) => return KeptDraft::Failed(error),
+        }
+    }
+    KeptDraft::Exhausted { base }
+}
+
+/// Publish `stage`, a file of `path` held in a session of `kind` that a
+/// resolution staged whole ([`Workspace::stage_recovered_original`]), as a
+/// draft and prove it durable there
+/// ([`Workspace::publish_recovered_original`]), under the names
+/// [`keep_draft_proven`] tries: the path's draft name ([`draft_name`]), or
+/// where another draft holds that, the first of its numbered names, `-2` up
+/// to `-65` ([`DRAFT_NAME_TRIES`] past the first), that no other draft
+/// holds. A name the publication finds taken (`PathAlreadyExists`, `stage`
+/// kept whole) moves to the next; a draft this workspace object published
+/// there for an equal original (the same note, length and SHA-256) is
+/// proven again instead of a second copy. The first publication that does
+/// not find its name taken ends the selection, whatever it answers: a
+/// filesystem with no native no-replace rename
+/// ([`ChanError::NoReplaceUnsupported`]) has removed `stage` and is the
+/// error. Nothing is announced and no draft's lifecycle is taken: those are
+/// the caller's, and so is letting `stage` go, where its removal may block.
+pub(super) fn publish_original_proven(
+    workspace: &Workspace,
+    kind: RecoveryKind,
+    path: &str,
+    stage: &mut chan_workspace::StagedOriginal,
+) -> KeptDraft {
+    let base = draft_name(kind, path);
+    for name in draft_names(&base) {
+        match workspace.publish_recovered_original(stage, &name) {
+            Ok(RecoveredDraft::Proven { id }) => {
+                let primary = draft_primary(kind, &name);
+                return KeptDraft::Proven { name, primary, id };
+            }
+            Ok(RecoveredDraft::Unproven { id, error }) => {
+                return KeptDraft::Unproven { name, id, error }
+            }
+            Err(ChanError::PathAlreadyExists(_)) => {}
+            Err(error) => return KeptDraft::Failed(error),
+        }
+    }
+    KeptDraft::Exhausted { base }
+}
+
+/// The names a recovered draft whose first name is `base` tries, in order:
+/// `base`, then its numbered names, `-2` up to `-65` ([`DRAFT_NAME_TRIES`]
+/// past the first).
+fn draft_names(base: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(base.to_string())
+        .chain((2..=DRAFT_NAME_TRIES + 1).map(move |n| format!("{base}-{n}")))
+}
+
 /// A document's live index must retire its history under the draft hold,
 /// before the path can admit a replacement.
 pub(super) fn keep_as_draft_with_index(
@@ -2167,29 +2278,20 @@ pub(super) fn keep_as_draft_with_index(
     index: &lineage::index::Index,
 ) -> Result<RecoveryNotice, ChanError> {
     let path = record.path.as_str();
-    let base = draft_name(record.kind, path);
-    let mut tries = std::iter::once(base.clone())
-        .chain((2..=DRAFT_NAME_TRIES + 1).map(|n| format!("{base}-{n}")));
-    let (draft, primary, draft_id) = loop {
-        let Some(name) = tries.next() else {
-            return Err(ChanError::PathAlreadyExists(base));
-        };
-        let primary = draft_primary(record.kind, &name);
-        match workspace.keep_recovered_draft(&name, &primary, text) {
-            Ok(RecoveredDraft::Proven { id }) => break (name, primary, id),
-            Ok(RecoveredDraft::Unproven { id, error }) => {
-                tracing::warn!(
-                    path,
-                    draft = name,
-                    draft_id = id,
-                    %error,
-                    "a recovered text's draft is not known to be durable; its record stays"
-                );
-                return Err(error);
-            }
-            Err(ChanError::PathAlreadyExists(_)) => {}
-            Err(error) => return Err(error),
+    let (draft, primary, draft_id) = match keep_draft_proven(workspace, record.kind, path, text) {
+        KeptDraft::Proven { name, primary, id } => (name, primary, id),
+        KeptDraft::Unproven { name, id, error } => {
+            tracing::warn!(
+                path,
+                draft = name,
+                draft_id = id,
+                %error,
+                "a recovered text's draft is not known to be durable; its record stays"
+            );
+            return Err(error);
         }
+        KeptDraft::Exhausted { base } => return Err(ChanError::PathAlreadyExists(base)),
+        KeptDraft::Failed(error) => return Err(error),
     };
     tracing::info!(
         path,
@@ -2200,16 +2302,16 @@ pub(super) fn keep_as_draft_with_index(
         path: path.to_string(),
         draft: draft.clone(),
         draft_id: draft_id.clone(),
+        cause: DraftCause::Recovery,
     };
     told(notice.clone());
     let _held = workspace.begin_draft_lifecycle(&draft, &draft_id)?;
-    match workspace.keep_recovered_draft(&draft, &primary, text) {
-        Ok(RecoveredDraft::Proven { id }) if id == draft_id => {}
-        Ok(RecoveredDraft::Proven { .. }) | Err(ChanError::PathAlreadyExists(_)) => {
-            return Err(ChanError::Io(format!(
-                "draft `{draft}` changed before it was held; the record stays"
-            )));
-        }
+    let payload = RecoveredPayload::Text {
+        primary_leaf: &primary,
+        content: text,
+    };
+    match workspace.reprove_recovered_draft(&draft, &draft_id, payload) {
+        Ok(RecoveredDraft::Proven { .. }) => {}
         Ok(RecoveredDraft::Unproven { error, .. }) | Err(error) => return Err(error),
     }
     match record.kind {
@@ -5486,6 +5588,107 @@ mod tests {
                 (live(&workspace, "json"), live(&workspace, "journal")),
                 (None, None)
             );
+        }
+
+        /// Take `names` with drafts this workspace object did not keep, as
+        /// another program's or a person's would be.
+        fn take_names(workspace: &Workspace, names: &[String]) {
+            for name in names {
+                workspace
+                    .create_draft(name, "draft.md", "another text")
+                    .unwrap();
+            }
+        }
+
+        /// The name the answer proved, if it proved one.
+        fn proven_name(kept: &KeptDraft) -> Option<&str> {
+            match kept {
+                KeptDraft::Proven { name, .. } => Some(name),
+                _ => None,
+            }
+        }
+
+        /// A text kept where its first two names are taken by drafts this
+        /// workspace object did not keep is proven at the third, its primary
+        /// named for its kind and holding the text, and the drafts at the
+        /// taken names stay as they were.
+        #[test]
+        fn a_proven_draft_takes_the_first_name_no_other_draft_holds() {
+            for (kind, path, base, primary) in [
+                (RecoveryKind::Document, "a.md", "recovered-a.md", "draft.md"),
+                (
+                    RecoveryKind::Scene,
+                    "d/b.excalidraw",
+                    "recovered-d-b",
+                    "recovered-d-b-3.excalidraw",
+                ),
+            ] {
+                let (_config, _root, workspace) = fixture();
+                take_names(&workspace, &[base.to_string(), format!("{base}-2")]);
+                let kept = keep_draft_proven(&workspace, kind, path, "the text");
+                let third = format!("{base}-3");
+                let KeptDraft::Proven {
+                    name,
+                    primary: kept_primary,
+                    id,
+                } = kept
+                else {
+                    panic!("{kind:?}: a proven draft: {kept:?}");
+                };
+                assert_eq!(
+                    (name.as_str(), kept_primary.as_str(), id),
+                    (third.as_str(), primary, workspace.draft_id(&third).unwrap()),
+                    "{kind:?}: (name, primary, lifetime ID)"
+                );
+                let drafts = workspace.drafts_dir();
+                assert_eq!(
+                    std::fs::read_to_string(drafts.join(&third).join(primary)).unwrap(),
+                    "the text"
+                );
+                for taken in [base.to_string(), format!("{base}-2")] {
+                    assert_eq!(
+                        std::fs::read_to_string(drafts.join(taken).join("draft.md")).unwrap(),
+                        "another text"
+                    );
+                }
+                let mut names = draft_names(&workspace);
+                names.sort();
+                assert_eq!(names, vec![base.to_string(), format!("{base}-2"), third]);
+            }
+        }
+
+        /// A text is tried at its first name and at the numbered names up
+        /// to `-65`, and no further: with the first 64 taken it is proven at
+        /// the last, and with all 65 taken the answer is that they are
+        /// exhausted, naming the first, with no draft made.
+        #[test]
+        fn a_draft_tries_sixty_five_names_and_makes_nothing_once_all_are_taken() {
+            let base = "recovered-a.md".to_string();
+            let names = |count: u32| -> Vec<String> {
+                std::iter::once(base.clone())
+                    .chain((2..=count).map(|n| format!("{base}-{n}")))
+                    .collect()
+            };
+
+            let (_config, _root, workspace) = fixture();
+            take_names(&workspace, &names(64));
+            let kept = keep_draft_proven(&workspace, RecoveryKind::Document, "a.md", "the text");
+            assert_eq!(
+                proven_name(&kept),
+                Some("recovered-a.md-65"),
+                "64 names taken: {kept:?}"
+            );
+
+            let (_config, _root, workspace) = fixture();
+            take_names(&workspace, &names(65));
+            let before = draft_names(&workspace);
+            assert_eq!(before.len(), 65);
+            let kept = keep_draft_proven(&workspace, RecoveryKind::Document, "a.md", "the text");
+            assert!(
+                matches!(&kept, KeptDraft::Exhausted { base: first } if *first == base),
+                "65 names taken: {kept:?}"
+            );
+            assert_eq!(draft_names(&workspace), before, "no draft is made");
         }
     }
 }

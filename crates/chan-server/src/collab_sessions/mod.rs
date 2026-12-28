@@ -197,18 +197,20 @@ pub(crate) struct ConflictObservation {
 /// What the open-time load of a recovery record turned into that the
 /// person has to be told: unsaved text from before a restart that now
 /// conflicts with the file, that was kept as a draft because its file is
-/// gone, or that is in a record this reader cannot use.
+/// gone, or that is in a record this reader cannot use; or a text kept as
+/// a draft for another [`DraftCause`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RecoveryNotice {
     /// The path's session holds the recovered text and the file's, for the
     /// person to resolve.
     Conflict { path: String },
-    /// The recovered text of `path` is the draft `draft`, whose lifetime id
-    /// is `draft_id`.
+    /// A text of `path` is the draft `draft`, whose lifetime id is
+    /// `draft_id`, kept there for `cause`.
     Draft {
         path: String,
         draft: String,
         draft_id: String,
+        cause: DraftCause,
     },
     /// A record of `path` this reader cannot use, for `reason`, is set
     /// aside at `record`, a file in the chan home.
@@ -217,6 +219,20 @@ pub(crate) enum RecoveryNotice {
         record: String,
         reason: String,
     },
+}
+
+/// Why a draft's notice tells of its draft, which picks the words its
+/// warning says and nothing else. It lives in memory only, with the notice:
+/// nothing on the disk records it, and a draft's notice is one per draft
+/// whatever its cause ([`keep_notices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DraftCause {
+    /// A recovered text whose file is gone: unsaved text from before a
+    /// restart that the open-time load kept as a draft.
+    Recovery,
+    /// The text a conflict resolution replaced, kept as a draft before the
+    /// resolution let it go.
+    Resolution,
 }
 
 /// A recovery notice as a registry keeps it. A conflict's notice lasts while
@@ -310,12 +326,27 @@ impl RecoveryNotice {
     }
 
     /// Whether `other` tells of what this notice does: the same set-aside
-    /// file, or the same thing in the same words.
+    /// file; the same draft, by its path, name and lifetime id, whatever
+    /// its cause; or the same thing in the same words.
     fn tells_of(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Unusable { record, .. }, Self::Unusable { record: other, .. }) => {
                 record == other
             }
+            (
+                Self::Draft {
+                    path,
+                    draft,
+                    draft_id,
+                    ..
+                },
+                Self::Draft {
+                    path: other_path,
+                    draft: other_draft,
+                    draft_id: other_id,
+                    ..
+                },
+            ) => (path, draft, draft_id) == (other_path, other_draft, other_id),
             _ => self == other,
         }
     }
@@ -516,10 +547,12 @@ impl ChosenOver {
     /// names no disk side's time.
     ///
     /// The caller looks under the session's io lock, which every reconcile
-    /// takes, so the conflict takes no other side meanwhile. The write that
-    /// follows compares the file's time with the conflict's and its bytes
-    /// with those the look read, so a change after the look fails it; a file
-    /// the look could not read as text is compared by its time alone.
+    /// takes, so the conflict takes no other side meanwhile. A change after
+    /// the look fails the write that follows: a document's overwrite
+    /// publishes over the very file its judgment pins, held strictly
+    /// ([`chan_workspace::FileJudgment::strict`]); a drawing's compares the
+    /// file's time with the conflict's and its bytes with those the look
+    /// read, and a file the look could not read as text by its time alone.
     pub(crate) fn finds(&self, found: Option<&DiskFound>, held: Option<&SessionConflict>) -> bool {
         let at_the_named_time = self
             .disk_mtime_ns
@@ -997,7 +1030,98 @@ mod tests {
     use super::characterization::{
         ConflictTrace, HttpOutcomeTrace, HttpTrace, HttpViewTrace, LifecycleTrace,
     };
-    use super::{keep_notices, KeptNotice, RecoveryNotice};
+    use super::{keep_notices, DraftCause, KeptNotice, RecoveryNotice};
+
+    /// The notices `kept` holds, in order.
+    fn notices(kept: &[KeptNotice]) -> Vec<RecoveryNotice> {
+        kept.iter().map(|kept| kept.notice.clone()).collect()
+    }
+
+    /// One draft is one notice, whatever kept its text: a notice of the same
+    /// draft (its path, name and lifetime ID) told with the other cause
+    /// replaces the one kept, either way round, while a draft of another
+    /// lifetime at the same path and name is a notice of its own. A
+    /// conflict's notice is replaced only by the same notice, and a set-aside
+    /// file's by any notice of that file.
+    #[test]
+    fn a_draft_notice_told_with_the_other_cause_is_one_notice() {
+        let draft = |draft_id: &str, cause| RecoveryNotice::Draft {
+            path: "a.md".into(),
+            draft: "recovered-a.md".into(),
+            draft_id: draft_id.into(),
+            cause,
+        };
+        for (first, later) in [
+            (DraftCause::Recovery, DraftCause::Resolution),
+            (DraftCause::Resolution, DraftCause::Recovery),
+        ] {
+            let mut kept = Vec::new();
+            keep_notices(&mut kept, vec![KeptNotice::of(draft("one", first))]);
+            keep_notices(&mut kept, vec![KeptNotice::of(draft("one", later))]);
+            assert_eq!(
+                notices(&kept),
+                vec![draft("one", later)],
+                "told with {first:?}, then with {later:?}: one notice, the later"
+            );
+        }
+
+        let mut kept = Vec::new();
+        keep_notices(
+            &mut kept,
+            vec![KeptNotice::of(draft("one", DraftCause::Recovery))],
+        );
+        keep_notices(
+            &mut kept,
+            vec![KeptNotice::of(draft("two", DraftCause::Resolution))],
+        );
+        assert_eq!(
+            notices(&kept),
+            vec![
+                draft("one", DraftCause::Recovery),
+                draft("two", DraftCause::Resolution)
+            ],
+            "two lifetimes at one path and name are two notices"
+        );
+
+        let conflict = |path: &str| RecoveryNotice::Conflict { path: path.into() };
+        let aside = |reason: &str| RecoveryNotice::Unusable {
+            path: "a.md".into(),
+            record: "/chan/unusable/documents/a.md.json".into(),
+            reason: reason.into(),
+        };
+        let mut kept = Vec::new();
+        keep_notices(
+            &mut kept,
+            vec![
+                KeptNotice::of(conflict("a.md")),
+                KeptNotice::of(draft("one", DraftCause::Recovery)),
+            ],
+        );
+        keep_notices(
+            &mut kept,
+            vec![
+                KeptNotice::of(conflict("a.md")),
+                KeptNotice::of(aside("parse")),
+            ],
+        );
+        keep_notices(
+            &mut kept,
+            vec![
+                KeptNotice::of(aside("set aside as unusable")),
+                KeptNotice::of(conflict("b.md")),
+            ],
+        );
+        assert_eq!(
+            notices(&kept),
+            vec![
+                draft("one", DraftCause::Recovery),
+                conflict("a.md"),
+                aside("set aside as unusable"),
+                conflict("b.md"),
+            ],
+            "a conflict, a draft and a set-aside file at one path stay apart"
+        );
+    }
 
     /// One set-aside file is one warning, whatever reason each sight of it
     /// gave: the newest notice of a file replaces the one kept.

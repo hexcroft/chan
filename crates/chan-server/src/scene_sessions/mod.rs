@@ -9660,6 +9660,7 @@ mod tests {
                 path: "d/b.excalidraw".to_string(),
                 draft: "recovered-d-b".to_string(),
                 draft_id: fx.workspace.draft_id("recovered-d-b").unwrap(),
+                cause: crate::collab_sessions::DraftCause::Recovery,
             };
             let conflict = RecoveryNotice::Conflict {
                 path: "d/b.excalidraw".to_string(),

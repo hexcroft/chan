@@ -9,7 +9,7 @@ use axum::Json;
 use serde::Serialize;
 
 use super::preferences::{preferences_view, PreferencesView};
-use crate::collab_sessions::RecoveryNotice;
+use crate::collab_sessions::{DraftCause, RecoveryNotice};
 use crate::error::{err, err_state};
 use crate::routes::files::{FileIdentity, FileRoot};
 use crate::routes::{blocking_response, run_blocking};
@@ -147,10 +147,13 @@ fn workspace_info(
 /// opens), that was kept as a draft because its file is gone (kind
 /// `recovered_draft`, naming the draft as its source), or that is in a
 /// record this reader cannot use, set aside in the chan home (kind
-/// `unusable_recovery`, its message naming that file and why). A client
-/// that knows none of these kinds shows them as any other warning. A
-/// warning lasts while what it tells of is there: a draft the person deleted
-/// warns no more. Blocking: it looks at the disk of `workspace`.
+/// `unusable_recovery`, its message naming that file and why). The text a
+/// conflict resolution replaced and kept as a draft is a `recovered_draft`
+/// warning too, alike but for its message, which the notice's
+/// [`DraftCause`] picks. A client that knows none of these kinds shows them
+/// as any other warning. A warning lasts while what it tells of is there: a
+/// draft the person deleted warns no more. Blocking: it looks at the disk of
+/// `workspace`.
 pub(crate) fn recovery_warnings(
     state: &AppState,
     workspace: &chan_workspace::Workspace,
@@ -178,12 +181,19 @@ pub(crate) fn recovery_warnings(
                 path,
                 draft,
                 draft_id,
+                cause,
             } => WorkspaceWarning {
                 kind: "recovered_draft",
-                message: format!(
-                    "unsaved text of {path} recovered after a restart was kept as this draft, \
-                     because the file is gone"
-                ),
+                message: match cause {
+                    DraftCause::Recovery => format!(
+                        "unsaved text of {path} recovered after a restart was kept as this \
+                         draft, because the file is gone"
+                    ),
+                    DraftCause::Resolution => format!(
+                        "the text of {path} that resolving its conflict replaced was kept as \
+                         this draft"
+                    ),
+                },
                 source: Some(FileIdentity {
                     root: FileRoot::Draft,
                     path: draft.clone(),
@@ -260,7 +270,7 @@ pub(crate) fn workspace_warnings(workspace: &chan_workspace::Workspace) -> Vec<W
 #[cfg(test)]
 mod tests {
     use super::{recovery_warnings, workspace_warnings, FileRoot};
-    use crate::collab_sessions::RecoveryNotice;
+    use crate::collab_sessions::{DraftCause, RecoveryNotice};
 
     /// The warnings a page reads from `GET /api/workspace` include what the
     /// open-time loads of both registries recovered as a conflict or a
@@ -294,6 +304,7 @@ mod tests {
                 path: "gone/b.md".into(),
                 draft: "recovered-gone-b.md".into(),
                 draft_id: id_b,
+                cause: DraftCause::Recovery,
             });
         state
             .scene_sessions
@@ -301,6 +312,7 @@ mod tests {
                 path: "gone/c.excalidraw".into(),
                 draft: "recovered-gone-c".into(),
                 draft_id: id_c,
+                cause: DraftCause::Recovery,
             });
         let response = crate::router(state.clone())
             .oneshot(
@@ -355,6 +367,83 @@ mod tests {
         );
         let warnings = recovery_warnings(&state, &state.try_workspace().unwrap());
         assert!(warnings[1].message.contains("gone/b.md"));
+    }
+
+    /// A draft's warning says what kept its text: a recovered text whose
+    /// file is gone, or the text resolving a conflict replaced. Either way
+    /// it is a `recovered_draft` warning at the path, whose source and name
+    /// are the draft's.
+    #[tokio::test]
+    async fn a_drafts_warning_says_what_kept_its_text() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        for name in ["recovered-a.md", "recovered-b.md"] {
+            workspace.create_draft(name, "draft.md", "kept").unwrap();
+        }
+        let id_a = workspace.draft_id("recovered-a.md").unwrap();
+        let id_b = workspace.draft_id("recovered-b.md").unwrap();
+        let state = std::sync::Arc::new(crate::state::test_support::workspace_app_state(
+            lib,
+            root.path().to_path_buf(),
+            workspace,
+        ));
+        for (path, draft, draft_id, cause) in [
+            ("a.md", "recovered-a.md", &id_a, DraftCause::Recovery),
+            ("b.md", "recovered-b.md", &id_b, DraftCause::Resolution),
+        ] {
+            state
+                .doc_sessions
+                .test_note_recovery(RecoveryNotice::Draft {
+                    path: path.into(),
+                    draft: draft.into(),
+                    draft_id: draft_id.clone(),
+                    cause,
+                });
+        }
+        let shapes: Vec<_> = recovery_warnings(&state, &state.try_workspace().unwrap())
+            .into_iter()
+            .map(|warning| {
+                (
+                    warning.kind,
+                    warning.path,
+                    warning.message,
+                    warning
+                        .source
+                        .map(|source| (source.root, source.path, source.draft_id)),
+                    warning.draft_name,
+                )
+            })
+            .collect();
+        let draft_source =
+            |name: &str, id: &str| Some((FileRoot::Draft, name.to_string(), Some(id.to_string())));
+        assert_eq!(
+            shapes,
+            vec![
+                (
+                    "recovered_draft",
+                    "a.md".to_string(),
+                    "unsaved text of a.md recovered after a restart was kept as this draft, \
+                     because the file is gone"
+                        .to_string(),
+                    draft_source("recovered-a.md", &id_a),
+                    Some("recovered-a.md".to_string()),
+                ),
+                (
+                    "recovered_draft",
+                    "b.md".to_string(),
+                    "the text of b.md that resolving its conflict replaced was kept as this \
+                     draft"
+                        .to_string(),
+                    draft_source("recovered-b.md", &id_b),
+                    Some("recovered-b.md".to_string()),
+                ),
+            ],
+            "(kind, path, message, source, draft name) of a recovered text's draft and of a \
+             resolution's"
+        );
     }
 
     #[test]
@@ -470,6 +559,7 @@ mod tests {
                 path: "a.md".into(),
                 draft: "recovered-a.md".into(),
                 draft_id,
+                cause: DraftCause::Recovery,
             });
         let sealed = cfg.path().join("sealed");
         std::fs::create_dir(&sealed).unwrap();
