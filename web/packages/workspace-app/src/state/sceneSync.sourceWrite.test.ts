@@ -1136,6 +1136,19 @@ describe("a board's background pick acked after the board left for Source", () =
     expect(handed).toEqual(RED);
   });
 
+  test("a pick whose push is out as the board leaves for Source, the board back on its canvas with a Reload from disk out, so that the new session offers nothing, and its first snapshot naming the authority's white from before that push landed; the new socket's update for that push, then a peer's newer background, both before the kept socket's ack and flush: the board is last handed the peer's background", async () => {
+    const tab = installBoard();
+    const { canvas, sock, back, failReload } = await backWithOfferHeld(tab);
+    back.frame(redUpdate);
+    back.frame({ type: "update", version: 3, elements: [], appState: GREEN });
+    expect(canvas.updates.at(-1)?.appState, "fixture: the board shows red over the peer's background").toEqual(RED);
+    ackedAndFlushed(sock);
+    const handed = canvas.updates.at(-1)?.appState;
+    await failReload();
+
+    expect(handed).toEqual(GREEN);
+  });
+
   test("a pick whose push is out as the board leaves for Source, the board back on its canvas offering it again and the grid picked to wait behind that offer; a Reload from disk through the session still out as the session degrades and another key is picked; the kept socket's ack and flush, then the offer's ack, which holds the push that waited for the Reload's answer, and a peer's newer background: once the Reload fails, the push that waited carries the peer's background with the grid and nothing of the acked pick", async () => {
     let failReload: () => void = () => {};
     const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((_, reject) => {
