@@ -1059,8 +1059,9 @@ type QueuedPush = {
   /// a key from it by that revision, whatever the session's claim holds of
   /// the key since. As the push goes on the wire (`sendPush`) they are taken
   /// again, as the change of each key its ack confirms: a key picked again
-  /// since has a later one, and one picked again before the push went out
-  /// is left out.
+  /// since has a later one, one picked again before the push went out is
+  /// left out, and one the session's claim lost meanwhile (its tab turned
+  /// read only and back) keeps the revision it joined at.
   claimRevs?: ReadonlyMap<string, number>;
   files: WireFiles | null;
   /// For a push queued behind the one on the wire, what the session's shadow
@@ -1880,25 +1881,9 @@ export class SceneSession {
       if (sent !== undefined) {
         q.appState = sent;
         // An offer that joins a queued push adds to the keys that push
-        // carries and drops none: a key the session's claim lost meanwhile
-        // (its tab turned read only and back) is still on the board and
-        // still this push's to send, and joins the claim again now. The two
-        // are one object again, so the push's ack ends the claim. Such a key
-        // rejoins at the revision it joined the push at: it was not picked
-        // again, so a write of the tab's text sent since still covers it,
-        // and only a pick after that write went out earns a later one. A key
-        // with no revision kept in the push is stamped now.
-        if (q.claim !== null) {
-          const rejoined = Object.keys(q.claim).filter((key) => this.appStateClaim === null || !(key in this.appStateClaim));
-          this.appStateClaim = { ...q.claim, ...this.appStateClaim };
-          const unstamped: string[] = [];
-          for (const key of rejoined) {
-            const rev = q.claimRevs?.get(key);
-            if (rev !== undefined) this.record.claimRevs.appState.set(key, rev);
-            else unstamped.push(key);
-          }
-          stampClaims(this.record, "appState", unstamped);
-        }
+        // carries and drops none (`rejoinPushClaim`). The two are one object
+        // again, so the push's ack ends the claim.
+        this.rejoinPushClaim(q);
         q.claim = this.appStateClaim;
         // Each key the push carries now, at the revision it has now: what a
         // retirement drops it by, however the claim changes later.
@@ -1915,6 +1900,29 @@ export class SceneSession {
     }
     this.sendPush(claimedPush(elements, sent, files, sent !== undefined ? this.appStateClaim : null), elements);
     return true;
+  }
+
+  /// Each key of the claim `push` carries that this window's claim lost
+  /// meanwhile (its tab turned read only and back) is still on the board
+  /// and still this push's to send, and joins the claim again now; a key the
+  /// claim holds keeps the claim's value, the newer. Such a key rejoins at
+  /// the revision it joined the push at: it was not picked again, so a
+  /// write of the tab's text sent since still covers it, and only a pick
+  /// after that write went out earns a later one. A key with no revision
+  /// kept in the push is stamped now. The claim is a new object even when
+  /// nothing rejoins: the ack of a push on the wire ends the claim by
+  /// identity, which only a push that carries this claim may do.
+  private rejoinPushClaim(push: QueuedPush | null): void {
+    if (push === null || push.claim === null) return;
+    const rejoined = Object.keys(push.claim).filter((key) => this.appStateClaim === null || !(key in this.appStateClaim));
+    this.appStateClaim = { ...push.claim, ...this.appStateClaim };
+    const unstamped: string[] = [];
+    for (const key of rejoined) {
+      const rev = push.claimRevs?.get(key);
+      if (rev !== undefined) this.record.claimRevs.appState.set(key, rev);
+      else unstamped.push(key);
+    }
+    stampClaims(this.record, "appState", unstamped);
   }
 
   /// The board put a change in its tab's buffer without offering it
@@ -2134,6 +2142,17 @@ export class SceneSession {
     const wire = this.unacked;
     const queued = this.queued;
     this.unacked = null;
+    // The keys of this window's claim that the pushes carry stay on the
+    // board and are offered again: a key the claim lost meanwhile (its tab
+    // turned read only and back) joins it again, the queued push's before
+    // the wire's so the newer value wins. A tab still read only takes no
+    // claim back, nor does a session whose claim ended as it stopped
+    // retrying with no follow (`stopRetrying`), and a push on the wire a
+    // Reload gave up carries the scene the person gave up.
+    if (!this.isReadOnlyAttach() && (!this.retryStopped || this.halted || this.record.follow !== null)) {
+      this.rejoinPushClaim(queued);
+      if (wire?.tookDisk !== true) this.rejoinPushClaim(wire);
+    }
     const kept = this.binding === null && wire?.tookDisk === true ? null : wire;
     const elements = [
       ...(kept?.elements.values() ?? []),
@@ -2414,11 +2433,18 @@ export class SceneSession {
     this.unacked = q;
     // A key whose value in the claim is not the one the push carries was
     // picked again after it joined a push still queued, and its revision is
-    // that later pick's.
+    // that later pick's. A key the claim lost meanwhile (its tab turned read
+    // only and back) has no revision on the record and keeps the one it
+    // joined the push at: a write of the tab's text sent since still covers
+    // it, and the push's release hands it back at that revision.
     const carried = new Map<string, number>();
     for (const [key, value] of Object.entries(q.claim ?? {})) {
       const rev = this.record.claimRevs.appState.get(key);
       if (rev !== undefined && this.appStateClaim?.[key] === value) carried.set(key, rev);
+      else if (rev === undefined && (this.appStateClaim === null || !(key in this.appStateClaim))) {
+        const joined = q.claimRevs?.get(key);
+        if (joined !== undefined) carried.set(key, joined);
+      }
     }
     q.claimRevs = carried;
     q.wire = this.send({

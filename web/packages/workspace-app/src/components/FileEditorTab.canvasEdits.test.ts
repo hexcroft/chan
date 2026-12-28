@@ -3291,6 +3291,117 @@ describe("a live drawing", () => {
         });
       },
     );
+
+    /// A board attached at white, a stroke's push on the wire and red picked
+    /// to wait behind it, then the session degraded and blue picked, and the
+    /// board's Cmd+S held at fetch. The tab turns read only and writable
+    /// again through its host, the authority's snapshot heals the session and
+    /// the grid is switched on, then the tab turns read only and writable
+    /// again once more, which leaves the grid in the push that waited alone,
+    /// and `later` is picked where one is named. The authority's update
+    /// naming blue at version 7 comes before the write's answer; then the
+    /// socket is lost before the stroke's push is acked, and the next one's
+    /// snapshot echoes the board at version 7 with blue and the stroke, not
+    /// yet written. What the board shows and what the session pushed on that
+    /// socket.
+    async function pickAcrossLoss(later: string | null) {
+      const { tab, write } = await loadedTab("notes/picks.excalidraw", DRAWING);
+      const { board } = await mountBoard(tab);
+      // The seed's and the snapshot's renders run in order on fake time.
+      board.holdRenders();
+      await board.start();
+      await tick();
+      await vi.waitFor(() => expect(sceneSockets).toHaveLength(1));
+      vi.useFakeTimers();
+      const socket = sceneSockets[0]!;
+      const session = sceneSessionFor(tab.id)!;
+      const client = new URL(socket.url).searchParams.get("client");
+      const snapshot = {
+        type: "snapshot", path: tab.path, version: 1, elements: [ON_DISK], appState: { viewBackgroundColor: "#ffffff" },
+        files: {}, dirty: false, mtime_ns: "1000000000", cursors: [],
+      };
+      const wait = async (ms = 235) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await tick();
+      };
+      const turnReadOnlyAndBack = async () => {
+        applyFsWritable(tab.id, false);
+        await wait(10);
+        applyFsWritable(tab.id, true);
+        await wait(10);
+      };
+      socket.open();
+      socket.frame({ type: "hello" });
+      socket.frame({ ...snapshot, client });
+      await board.render();
+      await wait();
+      board.stroke(STROKE);
+      await wait();
+      board.pickBackground(RED);
+      await wait();
+      expect({ pushes: socket.pushes().length, queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+        .toEqual({ pushes: 1, queued: true });
+      session.degrade();
+      board.pickBackground(BLUE);
+      await wait();
+      const puts: string[] = [];
+      let answer!: () => void;
+      setFetchImpl(async (_input, init) => {
+        if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+        puts.push(String(init.body));
+        return new Promise((done) => {
+          answer = () => done(new Response(JSON.stringify(UNFLUSHED_AT_7), { status: 503, headers: { "content-type": "application/json" } }));
+        });
+      });
+      try {
+        const saving = saveTabByPerson(tab);
+        await wait(0);
+        expect({ writes: write.mock.calls.length, puts: puts.length }, "fixture: the write went out").toEqual({ writes: 1, puts: 1 });
+        await turnReadOnlyAndBack();
+        socket.frame({ ...snapshot, version: 6 });
+        await wait();
+        board.switchGrid(true);
+        await wait();
+        await turnReadOnlyAndBack();
+        expect({ claim: session.closeReading().appStateClaim, queued: session.closeReading().queued }, "fixture: the grid waits behind the stroke's push and the session's claim has ended")
+          .toEqual({ claim: false, queued: true });
+        if (later !== null) {
+          board.pickBackground(later);
+          await wait();
+        }
+        socket.frame({ type: "update", version: 7, elements: [STROKE], appState: { viewBackgroundColor: BLUE } });
+        await wait();
+        answer();
+        await wait(0);
+        await saving;
+      } finally {
+        setFetchImpl(null);
+      }
+      socket.drop();
+      const next = await nextSocket();
+      next.frame({ type: "hello" });
+      next.frame({ ...snapshot, client, version: 7, elements: [ON_DISK, STROKE], appState: { viewBackgroundColor: BLUE }, dirty: true });
+      await wait(350);
+      return {
+        background: board.appState.viewBackgroundColor,
+        grid: board.appState.gridModeEnabled,
+        pushes: next.pushes().map((p) => p.appState),
+      };
+    }
+
+    test.each([
+      ["", "blue", null, BLUE],
+      [" and green picked", "green", "#00ff00", "#00ff00"],
+    ] as const)(
+      "the tab turned read only and writable again, the authority's snapshot healing the session and the grid switched on, then the tab turned read only and writable again once more%s; the authority's update names blue before the write is taken by a session that cannot write the file, naming the version it holds, then the socket lost before the stroke's push is acked: on the next socket's snapshot the board shows the grid, and the session offers %s with the grid",
+      async (_picked, _offered, later, background) => {
+        expect(await pickAcrossLoss(later)).toEqual({
+          background,
+          grid: true,
+          pushes: [{ viewBackgroundColor: background, gridModeEnabled: true }],
+        });
+      },
+    );
   });
 
   test.each([
