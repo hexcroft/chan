@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A drawing's board that a move this page asks for captures as its request goes out acts on the move's answer through that capture alone: the session that held the board, or none, and the board's client id. A board that opts in to move frames takes the legacy rekey, keeping its id, from an item that moved with no intent recorded, and the session its host takes at the destination resumes that id there; any other word that the item may have moved (a durable intent, an older server's answer with no items, an answer the page cannot stand on, no answer at all) has the board look its file up at the path it is at, with its id and resume=1, on its session or, with none, on its tab life's own socket, and never retargets it. A board stopped for its life while the move is out takes nothing from the answer. A board opened, reopened or reloaded after the send, and one at the destination, are untouched, and a legacy board takes today's rekey with no opt-in. A board in Source whose move gets no answer finds its file gone through its record's own lookup, keeping the typed text and writing nothing. A record's lookup whose first snapshot echoes the board's id admits the life at once, a scene that holds no file included, so a session taken while that scene waits on the no-file rule resumes the id. A key a session of the life keeps claimed after it stopped retrying is the life's work, so the record's lookup snapshot that echoes nothing stops the board rather than running it legacy.
+// A drawing's board that a move this page asks for captures as its request goes out acts on the move's answer through that capture alone: the session that held the board, or none, and the board's client id. A board that opts in to move frames takes the legacy rekey, keeping its id, from an item that moved with no intent recorded, and the session its host takes at the destination resumes that id there; any other word that the item may have moved (a durable intent, an older server's answer with no items, an answer the page cannot stand on, no answer at all) has the board look its file up at the path it is at, with its id and resume=1, on its session or, with none, on its tab life's own socket, and never retargets it. A board stopped for its life while the move is out takes nothing from the answer. A board opened, reopened or reloaded after the send, and one at the destination, are untouched, and a legacy board takes today's rekey with no opt-in. A board in Source whose move gets no answer finds its file gone through its record's own lookup, keeping the typed text and writing nothing. A record's lookup whose first snapshot echoes the board's id admits the life at once, a scene that holds no file included, so a session taken while that scene waits on the no-file rule resumes the id. A key a session of the life keeps claimed after it stopped retrying is the life's work, so the record's lookup snapshot that echoes nothing stops the board rather than running it legacy. Once the record runs the life legacy, its dials opt in to nothing and a move frame on its socket is no word of a move.
 //
 // Through the real tab, store and scene modules, the move's request answered by hand, the scene sockets fakes, on fake time.
 
@@ -1332,6 +1332,25 @@ describe("an opted-in board whose move is answered before its first snapshot", (
     await settle();
 
     expect({ unsaved: readTab(tab.id)?.unresolvedLiveSave === true, line: readTab(tab.id)?.saveError != null }).toEqual({ unsaved: true, line: true });
+  });
+
+  test.each([
+    ["in Source before its first snapshot, its move answered by a server that names no items, and its record's lookup snapshot that echoes nothing with no file time, which runs the board legacy: that lookup lost, the record dials the old path again opting in to nothing", "lost"],
+    ["in Source before its first snapshot, its move answered by a server that names no items, and its record's lookup snapshot that echoes nothing with no file time, which runs the board legacy: a move on its way heard on that lookup dials nothing", "hint"],
+  ] as const)("%s", async (_case, how) => {
+    const tab = installBoard();
+    const { client } = greetedBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("older");
+    const lookup = recordLookup(client);
+    const dials = sceneSockets.length;
+    lookup.frame(sceneSnapshot([], { path: A, mtime_ns: null }));
+    if (how === "hint") lookup.frame({ type: "moved", client, from: A, to: B, intent_id: intent(5), done: false });
+    else lookup.closeFromServer(1006);
+    vi.advanceTimersByTime(2_000);
+
+    expect(sceneSockets.slice(dials).map(dialOf)).toEqual(how === "lost" ? [plainDial(A)] : []);
   });
 
   /// A board taken live whose first socket is open with no frame yet: the id it dialed with and the canvas bound.

@@ -3928,7 +3928,8 @@ function followEnded(record: BoardRecord): void {
 
 /// A board's follow carried on by its tab life's record while no session of
 /// the life is live. It dials the follow's phase on one socket of its own,
-/// with the board's id and `resume=1`, and sends nothing at all on it: no
+/// with the board's id and `resume=1`, or opting in to nothing once the life
+/// runs as a legacy board, and sends nothing at all on it: no
 /// push, no cursor, no answer to a replace's challenge. It reads that socket
 /// by the board's rules (`judgeBoardAnswer`, and the echo of the id and the
 /// dialed path a first snapshot must carry, but for an older server's at a
@@ -4019,7 +4020,9 @@ class RecordFollow {
     const path = record.follow!.target;
     let ws: WebSocket;
     try {
-      ws = createSocket(sceneWsUrl(path, { client: record.client!, resume: true }));
+      // A legacy life's dials opt in to nothing, as its sessions' do
+      // (`boardDial`): the older server it runs under binds no id.
+      ws = createSocket(sceneWsUrl(path, record.legacy ? undefined : { client: record.client!, resume: true }));
     } catch {
       this.redial();
       return;
@@ -4101,6 +4104,10 @@ class RecordFollow {
       this.checkRefusal(this.dialedPath);
       return;
     }
+    // A legacy life opted in to no move frames, so a `moved` is no word of
+    // a move for it, as a session with no opt-in reads none
+    // (`SceneSession.onMoved`).
+    if (f.type === "moved" && record.legacy) return;
     const verdict = judgeBoardAnswer(record.follow, this.attempt(), f);
     if (verdict !== null) this.take(verdict);
   }
