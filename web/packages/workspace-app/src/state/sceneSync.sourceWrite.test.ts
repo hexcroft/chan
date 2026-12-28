@@ -2008,6 +2008,57 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect(peerOutcome(tab, writes)).toEqual({ over: 0, settled: true });
   });
+
+  /// A live board's socket lost and a Cmd+S of a text typed on the board, which waits on the board's flush while the session reconnects; a second on, the next socket's echoed first snapshot with no file time held for the removal, then `held` on that socket; the Save's wait ends before the no-file bound and its write of the text lands, and past the bound: what the tab says of its file (`tabWord`) and whether it reads saved.
+  async function savedAcrossHold(held: Record<string, unknown>[]) {
+    filesRoute(WRITTEN);
+    const tab = installBoard();
+    const { sock } = liveBoard(tab);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(1_000);
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
+    for (const f of held) next.frame(f);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS);
+    await saving;
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS);
+    return { ...tabWord(tab), saved: readTab(tab.id)?.content === readTab(tab.id)?.saved };
+  }
+
+  test("a live board's socket lost and a Cmd+S that waits on the board's flush while it reconnects, the next socket's echoed first snapshot with no file time held for the removal and a flush on that socket that says the server could not write the scene, then the Save's wait ending before the no-file bound and its write of the text landing: the tab reads saved and names the write's file time, with no save line", async () => {
+    expect(await savedAcrossHold([HELD_FLUSH_ERROR])).toEqual({ token: "2000000000", version: null, line: null, unsaved: false, saved: true });
+  });
+
+  test("a live board's socket lost and a Cmd+S that waits on the board's flush while it reconnects, the next socket's echoed first snapshot with no file time held for the removal with nothing behind it, then the Save's wait ending before the no-file bound and its write of the text landing: the tab reads saved and names the write's file time, with no save line (control)", async () => {
+    expect(await savedAcrossHold([])).toEqual({ token: "2000000000", version: null, line: null, unsaved: false, saved: true });
+  });
+
+  test("a live board whose authority holds a disk conflict, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a flush on that socket that says the server could not write the scene, Reload from disk resolving the conflict before the no-file bound, and the board left for Source: the tab names the answer's file time and version and reads saved, with no save line", async () => {
+    filesRoute(WRITTEN);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(TOOK_DISK);
+    const tab = installBoard();
+    const session = acquireSceneSession(tab)!;
+    bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted: true }));
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
+    next.frame(HELD_FLUSH_ERROR);
+    await reloadFromDisk(tab);
+    toSource(tab);
+
+    expect({ ...tabWord(tab), saved: readTab(tab.id)?.content === readTab(tab.id)?.saved })
+      .toEqual({ token: "4000000000", version: 4, line: null, unsaved: false, saved: true });
+  });
 });
 
 describe("a board's claims when a write of its text from Source lands nowhere", () => {

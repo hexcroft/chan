@@ -1776,11 +1776,20 @@ export class SceneSession {
   /// heals the status and replays whatever is still only local. Sessions
   /// degraded by a socket-down outage keep their own retry loop, and a
   /// permanently stopped one stays stopped.
+  ///
+  /// A first snapshot held for its file (`onSnapshot`), and the frames held
+  /// behind it, are older than the write: taken at the wait's bound, or read
+  /// as the socket goes (`takeHeldFramesWord`), they would put their file
+  /// time, version, mark or line over the write's. So a write that lands
+  /// while they are held, a resolution's answer to a session that is not
+  /// degraded included, drops them unread and dials again, and the board
+  /// takes what they changed from the next snapshot.
   healAfterFallbackSave(): void {
     if (this.retryStopped || this.closedByUs) return;
-    if (this.status !== "degraded") return;
+    if (this.status !== "degraded" && this.noFileSnapshot === null) return;
     if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return;
-    this.setStatus("reconnecting");
+    this.endNoFileWait();
+    if (this.status === "degraded") this.setStatus("reconnecting");
     this.dial();
   }
 
