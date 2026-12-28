@@ -4,8 +4,9 @@
 //! its [`OpId`] and to the request input it runs on. An [`Admit`] is the
 //! right to run exactly one operation once: its type names the operation,
 //! and it carries where it was minted, the gate and generation it was minted
-//! in, and the input bound to it. Only this module tree mints one, and an
-//! operation's first act is [`Admit::verify`].
+//! in, and the input bound to it. An HTTP request's admit is made from the
+//! ticket its row was holding and from nothing else ([`Admit::from_row`]),
+//! and an operation's first act is [`Admit::verify`].
 
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
@@ -13,13 +14,20 @@ use std::sync::{Arc, Weak};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use super::http::{Nonce, RowKey};
-use super::{Binding, PathGate, TenantWorkspace};
+use super::http::{Nonce, RowKey, Spent};
+#[cfg(test)]
+use super::witness::Step;
+use super::{GateTicket, PathGate, TenantWorkspace, WorkspaceCell};
 use crate::route_authority::{self, Arm, ArmEffect, Branch, OpId, RouteEffect, TenantTable};
 use crate::state::StateAccessError;
 
 mod sealed {
+    /// Seals [`TypedOp`](super::TypedOp).
     pub trait Sealed {}
+
+    /// Seals [`HttpOp`](super::HttpOp): a marker is an operation of a row
+    /// only where this module says so.
+    pub trait Http {}
 }
 
 /// A typed operation's marker: its identity in the route tables and the
@@ -34,7 +42,10 @@ pub(crate) trait TypedOp: sealed::Sealed + Sized + 'static {
 }
 
 /// An operation a route's row names: an HTTP request may be admitted to it.
-pub(crate) trait HttpOp: TypedOp {}
+/// Only this module says which operations those are: the trait's sealing
+/// supertrait is private to it, so no other module implements the trait,
+/// for a marker declared here or for any other type.
+pub(crate) trait HttpOp: TypedOp + sealed::Http {}
 
 /// Queue a full rebuild of the workspace's index.
 pub(crate) struct RequestRebuild(());
@@ -45,6 +56,8 @@ impl TypedOp for RequestRebuild {
     const ID: OpId = OpId::RequestRebuild;
     type Input = ();
 }
+
+impl sealed::Http for RequestRebuild {}
 
 impl HttpOp for RequestRebuild {}
 
@@ -76,16 +89,23 @@ pub(crate) struct Admit<O: TypedOp> {
 }
 
 impl<O: HttpOp> Admit<O> {
-    /// The admit of a request to `row` of `table`, minted in `binding`'s
-    /// gate and generation, on `input`.
-    pub(in crate::path_gate) fn from_row(
-        table: TenantTable,
-        row: RowKey,
-        branch: Option<Branch>,
-        nonce: Nonce,
-        binding: Binding,
-        input: O::Input,
-    ) -> Self {
+    /// The admit of the request whose row was `spent`, on `input`: in the
+    /// gate and generation of the row's ticket, for the row the ticket was
+    /// minted for. The ticket is consumed.
+    ///
+    /// It is the one way to an HTTP admit. A [`Spent`] is built only where a
+    /// [`Row`](super::Row) is consumed, from the context the request's mint
+    /// issued it, so no admit names a gate, a generation or a row that a
+    /// mint did not put in a ticket.
+    pub(in crate::path_gate) fn from_row(spent: Spent, input: O::Input) -> Self {
+        let Spent {
+            table,
+            branch,
+            nonce,
+            ticket,
+            ..
+        } = spent;
+        let GateTicket { binding, row } = ticket;
         Self {
             op: PhantomData,
             source: Source::Http {
@@ -147,6 +167,7 @@ impl<O: TypedOp> Admit<O> {
         if !own_gate || !names_op {
             tracing::error!(
                 op = ?O::ID,
+                class = ?O::ID.class(),
                 ?table,
                 verb = ?row.verb,
                 path = row.path,
@@ -204,11 +225,60 @@ impl IntoResponse for OpRefused {
 }
 
 impl TenantWorkspace {
-    /// The check an operation that admits no path makes immediately before
-    /// its effect: the gate is open, in the generation the operation's admit
-    /// was minted in. It reads the gate's life and never the cell, so a held
+    /// Run `effect`, the effect of an operation that admits no path, on the
+    /// cell as it is, in the generation the operation's admit was minted in:
+    /// `expected`, as [`Admit::verify`] handed it over. Every such operation
+    /// whose effect is quick and waits for nothing runs it here, after its
+    /// `verify` and with nothing of its own between.
+    ///
+    /// The gate's life is judged first: a gate that is closed, or has left
+    /// `expected`, is [`OpRefused::Busy`] whatever state the cell is in.
+    /// Then the cell is read without waiting. A held cell is
+    /// [`OpRefused::State`], but only once the life is judged again: where
+    /// the reset or the import that holds the cell has begun a new
+    /// generation since the first look, the admit is stale, and that is
+    /// said before the held cell is. With the read guard held the life is
+    /// judged a last time, and this answer stands for as long as the guard
+    /// does, because a reset and an import close the gate and begin a
+    /// generation only under the cell's write guard. An empty cell is
+    /// [`OpRefused::State`]. `effect` then runs under the guard, so no reset
+    /// or import comes between the last check and the effect: the effect
+    /// reaches the workspace and the indexer of the generation its request
+    /// was minted in, or it does not run.
+    ///
+    /// The guard is held across `effect`, which therefore neither blocks nor
+    /// awaits. An operation whose effect does either makes these checks the
+    /// same way, takes what its work needs out of the cell under the guard,
+    /// lets the guard go, and carries `expected` into the work, which is
+    /// judged against the gate's generation again wherever it would touch
+    /// the workspace.
+    pub(in crate::path_gate) fn with_cell_in<T>(
+        &self,
+        expected: u64,
+        effect: impl FnOnce(&WorkspaceCell) -> T,
+    ) -> Result<T, OpRefused> {
+        #[cfg(test)]
+        self.gate.test_witness().step(Step::Verified);
+        self.open_in(expected)?;
+        #[cfg(test)]
+        self.gate.test_witness().step(Step::Judged);
+        let Ok(cell) = self.cell.try_read() else {
+            self.open_in(expected)?;
+            return Err(OpRefused::State(StateAccessError::Busy));
+        };
+        self.open_in(expected)?;
+        let Some(cell) = cell.as_ref() else {
+            return Err(OpRefused::State(self.empty_cell()));
+        };
+        #[cfg(test)]
+        self.gate.test_witness().step(Step::Checked);
+        Ok(effect(cell))
+    }
+
+    /// Whether the gate is open, in the generation `expected`: `Busy`
+    /// otherwise. It reads the gate's life and never the cell, so a held
     /// cell cannot hide a generation that moved on.
-    pub(in crate::path_gate) fn open_in(&self, expected: u64) -> Result<(), OpRefused> {
+    fn open_in(&self, expected: u64) -> Result<(), OpRefused> {
         let (generation, open) = self.gate.sampled();
         if open && generation == expected {
             Ok(())

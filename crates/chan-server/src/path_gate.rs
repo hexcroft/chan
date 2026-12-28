@@ -1377,7 +1377,7 @@ pub(crate) type FencedPaths = Fenced<doc_sessions::Claim>;
 /// provisional from before its stage job starts until the write has ended,
 /// its take-back of them included, and every folder a move's destination
 /// lacked, registered from before its seal's job is spawned until the move
-/// has ended (`routes::files::seal_move`): for each folder, how many live
+/// has ended (`http::files::seal_move`): for each folder, how many live
 /// holds ([`ProvisionalHold`]) name it, and a count of the holds of a folder
 /// or more that were let go. While a hold names a folder, the write or the
 /// move that holds it may still remove that folder, if the write ends with
@@ -1501,34 +1501,15 @@ struct Binding {
     generation: u64,
 }
 
-impl Binding {
-    /// The binding of no gate. It equals no tenant's, so an admit made from
-    /// it is refused by every operation.
-    fn unbound() -> Self {
-        Self {
-            gate: Weak::new(),
-            generation: 0,
-        }
-    }
-}
-
 /// What a route's mint issues a request whose row may run a typed
 /// operation: the gate and generation the request was minted in, and the
-/// row it was minted for. It is the one thing an HTTP admit is made from.
-/// It cannot be cloned or copied, and only the mint builds one.
+/// row it was minted for. It is the one thing an HTTP admit is made from:
+/// the admit takes its gate, its generation and its row from the ticket its
+/// request's row was holding, which is consumed for it. It cannot be cloned
+/// or copied, and only the mint builds one.
 pub(crate) struct GateTicket {
     binding: Binding,
     row: http::RowKey,
-}
-
-impl GateTicket {
-    /// The ticket of a request to `row`, minted at `gate` in `generation`.
-    fn mint(gate: Weak<PathGate>, generation: u64, row: http::RowKey) -> Self {
-        Self {
-            binding: Binding { gate, generation },
-            row,
-        }
-    }
 }
 
 /// One tenant's workspace as the path gate's own code holds it: the cell

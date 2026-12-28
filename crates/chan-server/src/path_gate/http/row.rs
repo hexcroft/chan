@@ -7,13 +7,15 @@
 //! them takes the context out, so a request yields its context once.
 //!
 //! A handler names the row it serves by the endpoint marker of its
-//! [`Row<E>`]: extraction refuses a context minted for any other row, so the
-//! handler's signature, not the request, picks the operation its admit is
-//! for.
+//! [`Row<E>`]: extraction refuses a context minted for any other row, or by
+//! any other tenant's mint, so the handler's signature, not the request,
+//! picks the operation its admit is for. The marker also says what the row
+//! holds of its context's ticket, and a row of one operation holds the
+//! ticket itself: consuming the row ([`Row::admit`]) is the one way to an
+//! admit of an HTTP request.
 
-use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -21,8 +23,8 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use super::super::op::{Admit, HttpOp, RequestRebuild, TypedOp};
-use super::super::{Binding, GateTicket};
-use crate::route_authority::{OpId, RouteEffect, TenantTable, Verb};
+use super::super::{GateTicket, PathGate};
+use crate::route_authority::{Branch, OpId, RouteEffect, TenantTable, Verb};
 use crate::state::AppState;
 
 /// A row of a tenant table, by its key.
@@ -47,13 +49,16 @@ impl Nonce {
 }
 
 /// What a mint issues one request: the table and row it is bound to, the
-/// row's effect, the request's nonce, and a ticket where the effect may run
-/// a typed operation.
+/// row's effect, the request's nonce, the gate of the mint's tenant, and a
+/// ticket where the effect may run a typed operation.
 pub(super) struct RowContext {
     pub(super) table: TenantTable,
     pub(super) row: RowKey,
     pub(super) effect: RouteEffect,
     pub(super) nonce: Nonce,
+    /// The gate the context was minted for, on every row: what ties a
+    /// context to its tenant where it holds no ticket.
+    pub(super) gate: Weak<PathGate>,
     pub(super) ticket: Option<GateTicket>,
 }
 
@@ -77,7 +82,7 @@ impl TicketSlot {
 }
 
 mod sealed {
-    use super::{OpId, RowKey, TenantTable};
+    use super::{GateTicket, OpId, RowKey, TenantTable};
 
     /// What ties an endpoint marker to the rows it may extract.
     pub trait Bound {
@@ -86,6 +91,23 @@ mod sealed {
         /// The operation every one of those rows runs, for a marker whose
         /// rows are gated rows of one operation.
         const SINGLE: Option<OpId>;
+        /// What a row of the endpoint holds of its context's ticket: the
+        /// ticket itself where every one of those rows holds one.
+        type Ticket: Hold;
+    }
+
+    /// How a row holds its context's ticket.
+    pub trait Hold: Sized + Send + 'static {
+        /// `ticket` as the row holds it, or none where the context does not
+        /// hold what the endpoint's rows do.
+        fn of(ticket: Option<GateTicket>) -> Option<Self>;
+    }
+
+    /// The ticket itself: a context with none is not such a row's.
+    impl Hold for GateTicket {
+        fn of(ticket: Option<GateTicket>) -> Option<Self> {
+            ticket
+        }
     }
 }
 
@@ -93,9 +115,9 @@ mod sealed {
 /// [`Row<E>`]. Implemented only here and never constructed.
 pub(crate) trait Endpoint: sealed::Bound + Sized + 'static {}
 
-/// An endpoint whose rows run one typed operation: its row is consumed by
-/// [`Row::admit`].
-pub(crate) trait SingleOp: Endpoint {
+/// An endpoint whose rows run one typed operation: its row holds its ticket
+/// and is consumed by [`Row::admit`].
+pub(crate) trait SingleOp: Endpoint + sealed::Bound<Ticket = GateTicket> {
     /// The operation.
     type Op: HttpOp;
 }
@@ -112,6 +134,7 @@ impl sealed::Bound for PostIndexRebuild {
         },
     )];
     const SINGLE: Option<OpId> = Some(<RequestRebuild as TypedOp>::ID);
+    type Ticket = GateTicket;
 }
 
 impl Endpoint for PostIndexRebuild {}
@@ -121,13 +144,15 @@ impl SingleOp for PostIndexRebuild {
 }
 
 /// The context of the request, taken from its slot: what a handler of the
-/// endpoint `E` extracts first and consumes to act on its row.
+/// endpoint `E` extracts first and consumes to act on its row. It keeps the
+/// context's ticket as `E`'s rows hold it.
 ///
 /// Extraction answers 500 `unticketed` unless the request passed the mint of
 /// one of `E`'s rows on this tenant and its context is still there to take.
 pub(crate) struct Row<E: Endpoint> {
-    context: RowContext,
-    endpoint: PhantomData<fn() -> E>,
+    table: TenantTable,
+    nonce: Nonce,
+    ticket: E::Ticket,
 }
 
 impl<E: Endpoint> FromRequestParts<Arc<AppState>> for Row<E> {
@@ -141,28 +166,50 @@ impl<E: Endpoint> FromRequestParts<Arc<AppState>> for Row<E> {
         let Some(context) = slot.and_then(|slot| slot.take()) else {
             return Err(unticketed("the request holds no context"));
         };
-        if !E::ROWS.contains(&(context.table, context.row)) {
+        let RowContext {
+            table,
+            row,
+            effect,
+            nonce,
+            gate,
+            ticket,
+        } = context;
+        let own = |minted_for: &Weak<PathGate>| {
+            std::ptr::eq(minted_for.as_ptr(), Arc::as_ptr(&state.workspace.gate))
+        };
+        // Every context is its tenant's own, a ticket in it or not.
+        if !own(&gate) {
+            return Err(unticketed("the context is another tenant's"));
+        }
+        if !E::ROWS.contains(&(table, row)) {
             return Err(unticketed("the context is another row's"));
         }
-        if let Some(ticket) = &context.ticket {
-            let own_gate = std::ptr::eq(
-                ticket.binding.gate.as_ptr(),
-                Arc::as_ptr(&state.workspace.gate),
-            );
-            if !own_gate || ticket.row != context.row {
+        // Whatever the endpoint holds, a row whose effect may run a typed
+        // operation has its ticket.
+        if effect.ticketed() && ticket.is_none() {
+            return Err(unticketed("the row's context holds no ticket"));
+        }
+        if let Some(ticket) = &ticket {
+            if !own(&ticket.binding.gate) || ticket.row != row {
                 return Err(unticketed(
                     "the ticket is another tenant's or another row's",
                 ));
             }
         }
         if let Some(op) = E::SINGLE {
-            if context.effect != RouteEffect::Gated(op) || context.ticket.is_none() {
+            if effect != RouteEffect::Gated(op) {
                 return Err(unticketed("the row does not run the endpoint's operation"));
             }
         }
+        let Some(ticket) = <E::Ticket as sealed::Hold>::of(ticket) else {
+            return Err(unticketed(
+                "the context does not hold what the endpoint's rows hold",
+            ));
+        };
         Ok(Self {
-            context,
-            endpoint: PhantomData,
+            table,
+            nonce,
+            ticket,
         })
     }
 }
@@ -173,25 +220,34 @@ fn unticketed(why: &'static str) -> Response {
     crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, "unticketed".into())
 }
 
+/// A row, consumed: what [`Row::admit`] hands over for the admit, the
+/// row's ticket in it. Only this module builds one, its last field being
+/// private to it, and only from a row it extracted, so an admit of an HTTP
+/// request is always made from the ticket that request's mint issued.
+pub(in crate::path_gate) struct Spent {
+    pub(in crate::path_gate) table: TenantTable,
+    /// The branch the row's resolver took; none for a row of one operation.
+    pub(in crate::path_gate) branch: Option<Branch>,
+    pub(in crate::path_gate) nonce: Nonce,
+    pub(in crate::path_gate) ticket: GateTicket,
+    _built_here: (),
+}
+
 impl<E: SingleOp> Row<E> {
     /// The admit of the row's operation on `input`, what of the request the
-    /// operation runs on. The row is consumed: a request admits once.
+    /// operation runs on. The row and its ticket are consumed: a request
+    /// admits once.
     pub(crate) fn admit(self, input: <E::Op as TypedOp>::Input) -> Admit<E::Op> {
-        let RowContext {
-            table,
-            row,
-            nonce,
-            ticket,
-            ..
-        } = self.context;
-        // Extraction took a ticket for every row of one operation. A row
-        // without one yields an admit no gate owns, which every operation
-        // refuses.
-        let binding = match ticket {
-            Some(ticket) => ticket.binding,
-            None => Binding::unbound(),
-        };
-        Admit::from_row(table, row, None, nonce, binding, input)
+        Admit::from_row(
+            Spent {
+                table: self.table,
+                branch: None,
+                nonce: self.nonce,
+                ticket: self.ticket,
+                _built_here: (),
+            },
+            input,
+        )
     }
 }
 
@@ -265,30 +321,73 @@ mod tests {
     }
 
     const REBUILD: &str = "/api/index/rebuild";
+    const SESSION: &str = "/api/session";
 
-    /// The extensions of a request to `path`, as the row's own mint leaves
-    /// them for the handler.
+    /// `PUT /api/session` as both tenants mount it: the workspace's row runs
+    /// a typed operation and holds a ticket, and the terminal's holds none.
+    /// No handler extracts this row, so the marker is declared here, for
+    /// these tests alone: over both rows, holding a ticket where the row's
+    /// context has one.
+    struct PutSession(());
+
+    impl sealed::Bound for PutSession {
+        const ROWS: &'static [(TenantTable, RowKey)] = &[
+            (
+                TenantTable::Workspace,
+                RowKey {
+                    verb: Verb::Put,
+                    path: SESSION,
+                },
+            ),
+            (
+                TenantTable::Terminal,
+                RowKey {
+                    verb: Verb::Put,
+                    path: SESSION,
+                },
+            ),
+        ];
+        const SINGLE: Option<OpId> = None;
+        type Ticket = Option<GateTicket>;
+    }
+
+    impl Endpoint for PutSession {}
+
+    /// A ticket or none, as the row's context has it.
+    impl sealed::Hold for Option<GateTicket> {
+        fn of(ticket: Option<GateTicket>) -> Option<Self> {
+            Some(ticket)
+        }
+    }
+
+    /// The extensions of a request to `verb` on `path`, as the row's own
+    /// mint leaves them for the handler.
     async fn minted_extensions(
         state: &Arc<AppState>,
         table: TenantTable,
+        verb: Verb,
         path: &'static str,
     ) -> Extensions {
         let (seen, minted) = tokio::sync::oneshot::channel();
         let seen = Arc::new(Mutex::new(Some(seen)));
+        let capture = move |request: Request| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let seen = seen.lock().unwrap().take().expect("one request");
+                let _ = seen.send(request.extensions().clone());
+            }
+        };
         let mut assembly = Assembly::new(&state.workspace, table);
-        let router = assembly
-            .post(path, move |request: Request| {
-                let seen = Arc::clone(&seen);
-                async move {
-                    let seen = seen.lock().unwrap().take().expect("one request");
-                    let _ = seen.send(request.extensions().clone());
-                }
-            })
-            .with_state(Arc::clone(state));
+        let (method, router) = match verb {
+            Verb::Post => ("POST", assembly.post(path, capture)),
+            Verb::Put => ("PUT", assembly.put(path, capture)),
+            other => panic!("no capture route for {other:?}"),
+        };
         let response = router
+            .with_state(Arc::clone(state))
             .oneshot(
                 Request::builder()
-                    .method("POST")
+                    .method(method)
                     .uri(path)
                     .body(Body::empty())
                     .expect("request"),
@@ -315,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn a_cloned_request_yields_its_context_once() {
         let state = make_test_state(false);
-        let original = minted_extensions(&state, TenantTable::Workspace, REBUILD).await;
+        let original = minted_extensions(&state, TenantTable::Workspace, Verb::Post, REBUILD).await;
         let clone = original.clone();
         let first = extract::<PostIndexRebuild>(original, &state).await;
         let second = extract::<PostIndexRebuild>(clone, &state).await;
@@ -327,7 +426,7 @@ mod tests {
         );
 
         // The other order: the clone takes it, and the original finds none.
-        let original = minted_extensions(&state, TenantTable::Workspace, REBUILD).await;
+        let original = minted_extensions(&state, TenantTable::Workspace, Verb::Post, REBUILD).await;
         let clone = original.clone();
         assert!(extract::<PostIndexRebuild>(clone, &state).await.is_ok());
         assert_eq!(
@@ -337,7 +436,8 @@ mod tests {
     }
 
     /// Extraction refuses a request with no slot, a context minted for
-    /// another row, and a ticket of another tenant's gate.
+    /// another row, and a context another tenant's mint issued, whether it
+    /// holds a ticket or, as a terminal tenant's rows do, none.
     #[tokio::test]
     async fn extraction_refuses_what_is_not_its_rows_context_on_its_tenant() {
         let state = make_test_state(false);
@@ -348,21 +448,80 @@ mod tests {
             Some(StatusCode::INTERNAL_SERVER_ERROR),
             "no slot"
         );
-        let other_row =
-            minted_extensions(&state, TenantTable::Workspace, "/api/storage/reset").await;
+        let other_row = minted_extensions(
+            &state,
+            TenantTable::Workspace,
+            Verb::Post,
+            "/api/storage/reset",
+        )
+        .await;
         assert_eq!(
             extract::<PostIndexRebuild>(other_row, &state).await.err(),
             Some(StatusCode::INTERNAL_SERVER_ERROR),
             "another row's context"
         );
         let other_tenant = make_test_state(false);
-        let foreign = minted_extensions(&other_tenant, TenantTable::Workspace, REBUILD).await;
+        let foreign =
+            minted_extensions(&other_tenant, TenantTable::Workspace, Verb::Post, REBUILD).await;
         assert_eq!(
             extract::<PostIndexRebuild>(foreign, &state).await.err(),
             Some(StatusCode::INTERNAL_SERVER_ERROR),
             "another tenant's ticket"
         );
-        let own = minted_extensions(&state, TenantTable::Workspace, REBUILD).await;
+        let own = minted_extensions(&state, TenantTable::Workspace, Verb::Post, REBUILD).await;
         assert!(extract::<PostIndexRebuild>(own, &state).await.is_ok());
+
+        // A row with no ticket is its tenant's by its context alone.
+        let foreign =
+            minted_extensions(&other_tenant, TenantTable::Terminal, Verb::Put, SESSION).await;
+        assert_eq!(
+            extract::<PutSession>(foreign, &state).await.err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR),
+            "another tenant's context, with no ticket in it"
+        );
+        let own = minted_extensions(&state, TenantTable::Terminal, Verb::Put, SESSION).await;
+        let Ok(row) = extract::<PutSession>(own, &state).await else {
+            panic!("the tenant's own context, with no ticket in it, is taken");
+        };
+        assert!(row.ticket.is_none(), "the terminal's row holds no ticket");
+    }
+
+    /// A context of a row whose effect may run a typed operation is refused
+    /// where it holds no ticket, whatever the endpoint's rows hold. A mint
+    /// issues such a context only once its tenant's gate is gone, and
+    /// another tenant then refuses it as not its own, so this test builds
+    /// the context itself, with the extracting tenant's own gate in it.
+    #[tokio::test]
+    async fn a_context_of_a_ticketed_row_with_no_ticket_is_refused() {
+        let state = make_test_state(false);
+        let row = RowKey {
+            verb: Verb::Put,
+            path: SESSION,
+        };
+        let effect = table_row(TenantTable::Workspace, row)
+            .expect("the workspace table holds the row")
+            .3;
+        assert!(effect.ticketed());
+        let mut ticketless = Extensions::new();
+        ticketless.insert(TicketSlot::holding(RowContext {
+            table: TenantTable::Workspace,
+            row,
+            effect,
+            nonce: Nonce::draw(),
+            gate: Arc::downgrade(&state.workspace.gate),
+            ticket: None,
+        }));
+        assert_eq!(
+            extract::<PutSession>(ticketless, &state).await.err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR),
+            "a ticketed row's context with no ticket"
+        );
+
+        // The same row's context as its mint issues it, ticket and all.
+        let minted = minted_extensions(&state, TenantTable::Workspace, Verb::Put, SESSION).await;
+        let Ok(row) = extract::<PutSession>(minted, &state).await else {
+            panic!("the row's own minted context is taken");
+        };
+        assert!(row.ticket.is_some(), "the workspace's row holds its ticket");
     }
 }

@@ -18,13 +18,13 @@
 //! router. A router registers its routes against its table: a tenant's
 //! assembly (`crate::path_gate`) looks each registration up and binds what
 //! it issues to the row, and the launcher and the devserver pass theirs
-//! through [`checked`]. A registration with no row serves a 500 and nothing
-//! else, so a route cannot be added without somebody classifying it. A test
-//! walks each assembled router and fails on a mounted route with no row and
-//! on a row with no route, a second holds each tenant table's effects to a
-//! fixture written apart from it, and a third sends every row through its
-//! router as each kind of caller and fails where the router's gates disagree
-//! with the row.
+//! through [`checked`] and their fallbacks through [`checked_fallback`]. A
+//! registration with no row serves a 500 and nothing else, so a route cannot
+//! be added without somebody classifying it. A test walks each assembled
+//! router and fails on a mounted route with no row and on a row with no
+//! route, a second holds each tenant table's effects to a fixture written
+//! apart from it, and a third sends every row through its router as each
+//! kind of caller and fails where the router's gates disagree with the row.
 
 /// An HTTP verb a route answers. HEAD is served by the GET handler unless a
 /// route registers its own, so a GET row covers it.
@@ -356,9 +356,13 @@ pub(crate) fn row(table: RouteTable, verb: Verb, path: &str) -> Option<&'static 
 }
 
 /// `method_router` as it is where `table` has a row for `verb` on `path`,
-/// and otherwise an answer of [`unclassified_route`] to every method of the
-/// path: a route nobody classified serves nothing. A method router that
-/// names several verbs is passed through once for each.
+/// and otherwise, in its place, an answer of [`unclassified_route`] to `verb`
+/// alone: a route nobody classified serves nothing. The refusal names one
+/// method, so two methods of one path that are registered apart and both
+/// lack a row merge into the path's method router as their routes would. A
+/// method router that names several verbs is passed through once for each,
+/// and its handlers are served only where every one of those verbs has a
+/// row.
 pub(crate) fn checked<S>(
     table: RouteTable,
     verb: Verb,
@@ -368,12 +372,49 @@ pub(crate) fn checked<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
+    use axum::routing;
+
     if row(table, verb, path).is_some() {
-        method_router
-    } else {
-        tracing::error!(?verb, path, "route registered with no row in its table");
-        axum::routing::any(unclassified_route)
+        return method_router;
     }
+    tracing::error!(?verb, path, "route registered with no row in its table");
+    match verb {
+        Verb::Get => routing::get(unclassified_route),
+        #[cfg(test)]
+        Verb::Head => routing::head(unclassified_route),
+        Verb::Post => routing::post(unclassified_route),
+        Verb::Put => routing::put(unclassified_route),
+        Verb::Patch => routing::patch(unclassified_route),
+        Verb::Delete => routing::delete(unclassified_route),
+        Verb::Options => routing::options(unclassified_route),
+        Verb::Trace => routing::trace(unclassified_route),
+        Verb::Connect => routing::connect(unclassified_route),
+        Verb::Any => routing::any(unclassified_route),
+    }
+}
+
+/// `fallback`, a router of a fallback and nothing else, as it is where
+/// `table`'s fallback row states `effect`, and otherwise a fallback that
+/// answers [`unclassified_route`]: a fallback nobody classified, or one its
+/// table classifies as something else, serves nothing.
+pub(crate) fn checked_fallback<S>(
+    table: RouteTable,
+    effect: RouteEffect,
+    fallback: axum::Router<S>,
+) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let stated = row(table, Verb::Any, FALLBACK).map(|row| row.3);
+    if stated == Some(effect) {
+        return fallback;
+    }
+    tracing::error!(
+        ?stated,
+        expected = ?effect,
+        "fallback registered with no row of its effect in its table"
+    );
+    axum::Router::new().fallback(unclassified_route)
 }
 
 /// The answer of a route registered with no row in its table.
@@ -1320,7 +1361,7 @@ pub(crate) mod test_support {
 
     use std::collections::BTreeSet;
 
-    use super::{Authority, RouteTable, Verb, EVERY_VERB, FALLBACK};
+    use super::{Authority, RouteEffect, RouteRow, RouteTable, Verb, EVERY_VERB, FALLBACK};
 
     const FORMAT: &str = "axum's Router Debug output no longer has the shape this walker reads; \
                           the enumeration must be rewritten against the new axum version, not skipped";
@@ -1461,6 +1502,33 @@ pub(crate) mod test_support {
             paths.insert(id, path);
             rest = &tail[end + 1..];
         }
+    }
+
+    /// `table` without its fallback row: what a test registers a router
+    /// against to see what a fallback with no row serves. A table lives as
+    /// long as the process, so the copy is leaked.
+    pub(crate) fn without_fallback(table: RouteTable) -> RouteTable {
+        let rows: Vec<RouteRow> = table
+            .iter()
+            .copied()
+            .filter(|(verb, ..)| *verb != Verb::Any)
+            .collect();
+        assert_eq!(rows.len() + 1, table.len(), "one fallback row to leave out");
+        rows.leak()
+    }
+
+    /// `table` with its fallback row restated as `effect`, leaked as
+    /// [`without_fallback`] leaks its copy.
+    pub(crate) fn with_fallback_effect(table: RouteTable, effect: RouteEffect) -> RouteTable {
+        let rows: Vec<RouteRow> = table
+            .iter()
+            .map(|&(verb, path, authority, stated)| {
+                let stated = if verb == Verb::Any { effect } else { stated };
+                (verb, path, authority, stated)
+            })
+            .collect();
+        assert_ne!(rows, table, "a fallback row to restate");
+        rows.leak()
     }
 
     /// Fail unless `table` has exactly one row for every route `router`
@@ -2007,7 +2075,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Request, Response};
-    use axum::routing::{any, get, put};
+    use axum::routing::{any, get, patch, post, put};
     use axum::Router;
 
     use super::test_support::{
@@ -2015,8 +2083,8 @@ mod tests {
         assert_table_matches, assert_uncounted_verbs_refused, mounted_routes,
     };
     use super::{
-        Arm, ArmEffect, Branch, ExternalKind, OpId, RouteEffect, RouteTable, Verb, DEVSERVER,
-        FALLBACK, LAUNCHER, PHONE_LAUNCHER, TERMINAL_TENANT, WORKSPACE_TENANT,
+        Arm, ArmEffect, Branch, ExternalKind, OpClass, OpId, RouteEffect, RouteTable, Verb,
+        DEVSERVER, FALLBACK, LAUNCHER, PHONE_LAUNCHER, TERMINAL_TENANT, WORKSPACE_TENANT,
     };
 
     /// The ratchet is only as good as the walk, so pin the walk against a
@@ -2642,6 +2710,111 @@ mod tests {
         assert_eq!(TERMINAL_TENANT.len(), 41);
     }
 
+    /// Each operation is of the class this list gives it, a list written
+    /// apart from the operations' own: thirteen writers of workspace paths,
+    /// two reads behind a ticket, three session operations, two swaps of the
+    /// cell, seven writers of the draft store and the layout blobs, and the
+    /// writers of settings and derived state. It names every operation the
+    /// workspace table's rows and arms run, and no other.
+    #[test]
+    fn every_operation_is_of_its_class() {
+        use OpClass::{Admin, Direct, Lifecycle, Session, Sidecar, TicketRead};
+
+        let always = [
+            (OpId::WriteFile, Direct),
+            (OpId::DeletePath, Direct),
+            (OpId::CreatePath, Direct),
+            (OpId::UploadFile, Direct),
+            (OpId::FsCreateUpload, Direct),
+            (OpId::MovePaths, Direct),
+            (OpId::TransferPaths, Direct),
+            (OpId::ResolveConflict, Direct),
+            (OpId::PromoteDraft, Direct),
+            (OpId::AttachFile, Direct),
+            (OpId::ImportContacts, Direct),
+            (OpId::WriteTeamConfig, Direct),
+            (OpId::OpenPath, Direct),
+            (OpId::ReadFile, TicketRead),
+            (OpId::ReadDraft, TicketRead),
+            (OpId::DocSocket, Session),
+            (OpId::SceneSocket, Session),
+            (OpId::DocSync, Session),
+            (OpId::StorageReset, Lifecycle),
+            (OpId::MetadataImport, Lifecycle),
+            (OpId::DraftCreate, Sidecar),
+            (OpId::DiagramCreate, Sidecar),
+            (OpId::DraftDiscard, Sidecar),
+            (OpId::DraftWrite, Sidecar),
+            (OpId::DraftAttach, Sidecar),
+            (OpId::SessionPut, Sidecar),
+            (OpId::SessionDelete, Sidecar),
+            (OpId::RequestRebuild, Admin),
+            (OpId::SetReports, Admin),
+            (OpId::SetScreensaver, Admin),
+            (OpId::SetScreensaverPin, Admin),
+            (OpId::ClearScreensaverPin, Admin),
+            (OpId::SetExcludedDirs, Admin),
+            (OpId::PreflightDecision, Admin),
+        ];
+        #[cfg(feature = "embeddings")]
+        let semantic = [
+            (OpId::SetSemantic, Admin),
+            (OpId::SetSemanticModel, Admin),
+            (OpId::DownloadSemanticModel, Admin),
+        ];
+        #[cfg(not(feature = "embeddings"))]
+        let semantic: [(OpId, OpClass); 0] = [];
+        let listed: Vec<(OpId, OpClass)> = always.into_iter().chain(semantic).collect();
+        for (op, class) in &listed {
+            assert_eq!(op.class(), *class, "{op:?}");
+        }
+        for (class, count) in [
+            (Direct, 13),
+            (TicketRead, 2),
+            (Session, 3),
+            (Lifecycle, 2),
+            (Sidecar, 7),
+            (Admin, if cfg!(feature = "embeddings") { 10 } else { 7 }),
+        ] {
+            assert_eq!(
+                listed.iter().filter(|(_, of)| *of == class).count(),
+                count,
+                "{class:?}"
+            );
+        }
+
+        let mut run: Vec<OpId> = Vec::new();
+        for &(.., effect) in WORKSPACE_TENANT {
+            let ops: Vec<OpId> = match effect {
+                RouteEffect::Gated(op) => vec![op],
+                RouteEffect::Mixed(arms) => arms
+                    .iter()
+                    .filter_map(|Arm(_, arm)| match arm {
+                        ArmEffect::Gated(op) | ArmEffect::Pinned(op) => Some(*op),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for op in ops {
+                if !run.contains(&op) {
+                    run.push(op);
+                }
+            }
+        }
+        for op in &run {
+            assert!(
+                listed.iter().any(|(named, _)| named == op),
+                "{op:?} has no class in the list"
+            );
+        }
+        assert_eq!(
+            run.len(),
+            listed.len(),
+            "the list names an operation no row runs, or one twice"
+        );
+    }
+
     /// The launcher's and the devserver's rows are their own management,
     /// the process's readings and the shell: none touches a workspace.
     #[test]
@@ -2835,13 +3008,35 @@ mod tests {
         }
     }
 
+    async fn answer(router: &Router, method: &str, uri: &str) -> (axum::http::StatusCode, String) {
+        use tower::ServiceExt;
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible router");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    const UNCLASSIFIED: &str = r#"{"error":"unclassified route"}"#;
+
     /// A method router registered for a row its table holds is served as it
-    /// is; one registered for no row answers the unclassified refusal to
-    /// every method of its path.
+    /// is; one registered for no row answers the unclassified refusal to the
+    /// method it was registered for, and to no other.
     #[tokio::test]
     async fn a_registration_with_no_row_serves_the_unclassified_answer() {
         use axum::http::StatusCode;
-        use tower::ServiceExt;
 
         async fn ok() {}
         let router: Router = Router::new()
@@ -2855,44 +3050,119 @@ mod tests {
             )
             .route(
                 "/api/library/workspaces",
-                super::checked(LAUNCHER, Verb::Patch, "/api/library/workspaces", get(ok)),
+                super::checked(LAUNCHER, Verb::Patch, "/api/library/workspaces", patch(ok)),
             );
         for (method, uri, expected) in [
             ("GET", "/api/metrics", StatusCode::OK),
             ("GET", "/api/unlisted", StatusCode::INTERNAL_SERVER_ERROR),
-            ("POST", "/api/unlisted", StatusCode::INTERNAL_SERVER_ERROR),
+            // The refusal is the registered method's alone.
+            ("POST", "/api/unlisted", StatusCode::METHOD_NOT_ALLOWED),
             // The path has rows, but none for the verb the registration named.
             (
-                "GET",
+                "PATCH",
                 "/api/library/workspaces",
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
+            (
+                "GET",
+                "/api/library/workspaces",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
         ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(uri)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("infallible router");
-            assert_eq!(response.status(), expected, "{method} {uri}");
+            let (status, body) = answer(&router, method, uri).await;
+            assert_eq!(status, expected, "{method} {uri}");
             if expected == StatusCode::INTERNAL_SERVER_ERROR {
-                let body = axum::body::to_bytes(response.into_body(), 1 << 16)
-                    .await
-                    .expect("body");
+                assert_eq!(body, UNCLASSIFIED, "{method} {uri}");
+            }
+        }
+        // The walker reads a registration with no row as the one verb it
+        // named, so the table match names it.
+        let mounted = mounted_routes(&router);
+        assert!(mounted.contains(&(Verb::Get, "/api/unlisted".to_string())));
+        assert!(!mounted.contains(&(Verb::Post, "/api/unlisted".to_string())));
+    }
+
+    /// Two methods of one path, registered apart as the launcher registers
+    /// its window list and its window mint, and neither with a row: the two
+    /// refusals merge into the path's one method router, and each answers
+    /// its own method.
+    #[tokio::test]
+    async fn two_registrations_of_one_path_with_no_row_each_refuse_their_own_method() {
+        use axum::http::StatusCode;
+
+        async fn ok() {}
+        const PATH: &str = "/api/unlisted";
+        let list: Router =
+            Router::new().route(PATH, super::checked(LAUNCHER, Verb::Get, PATH, get(ok)));
+        let mint: Router =
+            Router::new().route(PATH, super::checked(LAUNCHER, Verb::Post, PATH, post(ok)));
+        let router = list.merge(mint);
+        for method in ["GET", "POST"] {
+            assert_eq!(
+                answer(&router, method, PATH).await,
+                (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED.to_string()),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            answer(&router, "PUT", PATH).await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            mounted_routes(&router),
+            BTreeSet::from([
+                (Verb::Get, PATH.to_string()),
+                (Verb::Post, PATH.to_string())
+            ])
+        );
+    }
+
+    /// A fallback is served as it is where its table's fallback row states
+    /// the effect its router says it has, and answers the unclassified
+    /// refusal where the row is missing or states another.
+    #[tokio::test]
+    async fn a_fallback_is_served_only_where_its_row_states_its_effect() {
+        use axum::http::StatusCode;
+
+        use super::test_support::{with_fallback_effect, without_fallback};
+
+        async fn ok() {}
+        let over = |table: RouteTable, effect: RouteEffect| {
+            super::checked_fallback(table, effect, Router::new().fallback(ok))
+        };
+        for (name, table, effect) in [
+            ("launcher", LAUNCHER, RouteEffect::Static),
+            ("phone launcher", PHONE_LAUNCHER, RouteEffect::Static),
+            ("devserver", DEVSERVER, RouteEffect::HostAdmin),
+        ] {
+            let other = if effect == RouteEffect::Static {
+                RouteEffect::HostAdmin
+            } else {
+                RouteEffect::Static
+            };
+            assert_eq!(
+                answer(&over(table, effect), "GET", "/anything").await.0,
+                StatusCode::OK,
+                "{name}: its own table"
+            );
+            for (case, refused) in [
+                ("no fallback row", over(without_fallback(table), effect)),
+                (
+                    "a fallback row of another effect",
+                    over(with_fallback_effect(table, other), effect),
+                ),
+                ("another effect asked of its own table", over(table, other)),
+            ] {
                 assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&body).expect("json"),
-                    serde_json::json!({"error": "unclassified route"}),
-                    "{method} {uri}"
+                    answer(&refused, "POST", "/anything").await,
+                    (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED.to_string()),
+                    "{name}: {case}"
+                );
+                assert!(
+                    mounted_routes(&refused).contains(&(Verb::Any, FALLBACK.to_string())),
+                    "{name}: {case}: the refusal is still the router's fallback"
                 );
             }
         }
-        // The walker reads a registration with no row as every verb of its
-        // path, so the table match names it.
-        assert!(mounted_routes(&router).contains(&(Verb::Connect, "/api/unlisted".to_string())));
     }
 }

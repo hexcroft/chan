@@ -1,12 +1,12 @@
 //! Standalone Files routes over the `/`-rooted `MiniWorkspace`.
 //!
-//! Siblings of the workspace handlers in `routes/files.rs`, never the same
-//! functions: those divert through live doc/scene sessions, rewrite links,
-//! classify contacts, and note `SelfWrites`, all of which either do not
-//! exist or are wrong on the shared standalone tenant. What IS shared is
-//! the wire: the list/read/write/move/transfer shapes come from `files.rs`
-//! so the SPA cannot tell the tenants apart, and the same active-content
-//! and bulk-lane defenses apply.
+//! Siblings of the workspace handlers in `path_gate/http/files.rs`, never
+//! the same functions: those divert through live doc/scene sessions, rewrite
+//! links, classify contacts, and note `SelfWrites`, all of which either do
+//! not exist or are wrong on the shared standalone tenant. What IS shared is
+//! the wire: the list/read/write/move/transfer shapes come from
+//! `routes/files.rs` so the SPA cannot tell the tenants apart, and the same
+//! active-content and bulk-lane defenses apply.
 //!
 //! Every handler snapshots `state.standalone_files` and answers 404 on a
 //! tenant that did not construct the bundle, so mounting these routes on

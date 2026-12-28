@@ -5,6 +5,10 @@
 //! a log. An effect record carries the nonce of the request that caused it,
 //! which a test reads from the request's response, so an effect of another
 //! request cannot stand in for the one a test looks for.
+//!
+//! A test can also step into an operation that admits no path ([`Step`]):
+//! the hook it sets on the gate's log runs between the operation's checks,
+//! where a reset or an import of another request would have to come in.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -43,9 +47,30 @@ pub(crate) enum Effect {
     },
 }
 
-/// One gate's records, in the order they were written.
+/// Where an operation that admits no path is, between its checks
+/// ([`TenantWorkspace::with_cell_in`](super::TenantWorkspace::with_cell_in)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Its admit is verified, and it has looked at neither the gate's life
+    /// nor the cell.
+    Verified,
+    /// It has judged the gate's life once, and has not read the cell.
+    Judged,
+    /// It holds the cell and has judged the gate's life under it: its
+    /// effect is next.
+    Checked,
+}
+
+/// What a test runs at each step.
+type StepHook = Box<dyn FnMut(Step) + Send>;
+
+/// One gate's records, in the order they were written, and the hook a test
+/// set on its operations' steps.
 #[derive(Default)]
-pub(crate) struct Log(Mutex<Records>);
+pub(crate) struct Log {
+    records: Mutex<Records>,
+    hook: Mutex<Option<StepHook>>,
+}
 
 #[derive(Default)]
 struct Records {
@@ -55,7 +80,31 @@ struct Records {
 
 impl Log {
     fn records(&self) -> MutexGuard<'_, Records> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hook(&self) -> MutexGuard<'_, Option<StepHook>> {
+        self.hook.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `hook` at each step of every operation at this gate that admits
+    /// no path, from now on. The gate owns the hook: one that holds the gate
+    /// holds it weakly.
+    pub(crate) fn on_step(&self, hook: impl FnMut(Step) + Send + 'static) {
+        *self.hook() = Some(Box::new(hook));
+    }
+
+    /// An operation is at `step`: run the test's hook, where it set one. The
+    /// hook is out of its slot while it runs, so it may read the records.
+    pub(in crate::path_gate) fn step(&self, step: Step) {
+        let Some(mut hook) = self.hook().take() else {
+            return;
+        };
+        hook(step);
+        let mut slot = self.hook();
+        if slot.is_none() {
+            *slot = Some(hook);
+        }
     }
 
     /// Note an admission the gate granted.

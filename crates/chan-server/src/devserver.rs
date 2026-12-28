@@ -3990,15 +3990,20 @@ fn build_devserver_app(
     state: Arc<DevserverState>,
     host: Arc<WorkspaceHost>,
 ) -> (Router, Arc<OnceLock<SocketAddr>>) {
-    // Each route is registered against its row of the devserver's table: a
-    // route with no row answers a refusal instead of its handler.
+    devserver_app_over(crate::route_authority::DEVSERVER, state, host)
+}
+
+/// [`build_devserver_app`] with every route, and the host's dispatch that is
+/// its fallback, registered against its row of `table`: a route with no row,
+/// and a fallback whose row is missing or states another effect than the
+/// host's own dispatch, answers a refusal instead of its handler.
+fn devserver_app_over(
+    table: crate::route_authority::RouteTable,
+    state: Arc<DevserverState>,
+    host: Arc<WorkspaceHost>,
+) -> (Router, Arc<OnceLock<SocketAddr>>) {
     let row = |verb, path, method_router| {
-        crate::route_authority::checked(
-            crate::route_authority::DEVSERVER,
-            verb,
-            path,
-            method_router,
-        )
+        crate::route_authority::checked(table, verb, path, method_router)
     };
     let public = Router::new()
         .route(
@@ -4128,9 +4133,14 @@ fn build_devserver_app(
         Some(Arc::new(removal)),
         Some(Arc::new(feed_gate)),
     ));
+    let dispatch = crate::route_authority::checked_fallback(
+        table,
+        crate::route_authority::RouteEffect::HostAdmin,
+        host.router(),
+    );
     let app = public
         .merge(authed)
-        .merge(host.router())
+        .merge(dispatch)
         .method_not_allowed_fallback(crate::error::method_not_allowed)
         .layer(middleware::from_fn_with_state(
             state,
@@ -11642,6 +11652,87 @@ mod tests {
             Some(bearer),
         )
         .await;
+    }
+
+    /// The host's dispatch, into the tenants and the launcher, is the
+    /// devserver's fallback only while the fallback row of the devserver's
+    /// table says so. With that row left out, or restated as another effect,
+    /// every path no route matched answers the unclassified refusal, and a
+    /// named route is served as before.
+    #[tokio::test]
+    async fn the_devserver_dispatches_only_through_its_tables_fallback_row() {
+        use crate::route_authority::test_support::{with_fallback_effect, without_fallback};
+        use crate::route_authority::{RouteEffect, RouteTable, DEVSERVER};
+
+        async fn answer(app: &Router, method: &str, uri: &str) -> (StatusCode, String, String) {
+            use tower::ServiceExt;
+
+            let request = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                content_type,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+        }
+        let app_over = |table: RouteTable| {
+            let home = tempfile::tempdir().expect("home");
+            let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+            let host = state.host.clone();
+            let (app, _serve_addr) = devserver_app_over(table, state, host);
+            (home, app)
+        };
+        // The generated manifest is the launcher's shell, whether or not its
+        // bundle is built: the dispatch reached the installed launcher.
+        const MANIFEST: &str = "/manifest.webmanifest";
+        const UNCLASSIFIED: &str = r#"{"error":"unclassified route"}"#;
+
+        let (_home, served) = app_over(DEVSERVER);
+        let (status, content_type, _) = answer(&served, "GET", MANIFEST).await;
+        assert_eq!(
+            (status, content_type.as_str()),
+            (StatusCode::OK, "application/manifest+json"),
+            "the host's dispatch serves the launcher"
+        );
+
+        for (case, table) in [
+            ("no fallback row", without_fallback(DEVSERVER)),
+            (
+                "a fallback row of another effect",
+                with_fallback_effect(DEVSERVER, RouteEffect::Static),
+            ),
+        ] {
+            let (_home, refused) = app_over(table);
+            for (method, uri) in [
+                ("GET", "/"),
+                ("GET", MANIFEST),
+                ("POST", "/api/library/workspaces"),
+            ] {
+                let (status, _, body) = answer(&refused, method, uri).await;
+                assert_eq!(
+                    (status, body.as_str()),
+                    (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED),
+                    "{case}: {method} {uri}"
+                );
+            }
+            // A route with its row answers for itself.
+            let (status, _, _) = answer(&refused, "GET", "/api/health").await;
+            assert_eq!(status, StatusCode::OK, "{case}: a named route");
+        }
     }
 
     #[test]

@@ -31,11 +31,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{self, MethodRouter};
 use axum::Router;
 
+pub(in crate::path_gate) use self::row::Spent;
 pub(crate) use self::row::{Nonce, Row, RowKey};
 use self::row::{RowContext, TicketSlot};
-use super::{GateTicket, PathGate, TenantWorkspace};
+use super::{Binding, GateTicket, PathGate, TenantWorkspace};
 use crate::route_authority::{
-    self, unclassified_route, ExternalKind, OpClass, RouteEffect, RouteRow, TenantTable, Verb,
+    self, unclassified_route, ExternalKind, OpId, RouteEffect, RouteRow, TenantTable, Verb,
     EVERY_VERB, FALLBACK,
 };
 use crate::state::AppState;
@@ -239,13 +240,11 @@ impl Assembly {
         T: 'static,
     {
         self.produced.insert((Verb::Any, FALLBACK));
-        match route_authority::row(self.table.rows(), Verb::Any, FALLBACK) {
-            Some((.., RouteEffect::Static)) => Router::new().fallback(handler),
-            _ => {
-                tracing::error!("fallback registered with no static row in its table");
-                Router::new().fallback(unclassified_route)
-            }
-        }
+        route_authority::checked_fallback(
+            self.table.rows(),
+            RouteEffect::Static,
+            Router::new().fallback(handler),
+        )
     }
 
     /// The rows of the table nothing was registered for, in the table's
@@ -275,22 +274,39 @@ struct Mint {
     gate: Weak<PathGate>,
 }
 
+impl GateTicket {
+    /// The ticket of a request to `row`, minted at `gate` in `generation`.
+    /// It is declared beside the mint, its one caller, and is private to
+    /// this module.
+    fn mint(gate: Weak<PathGate>, generation: u64, row: RowKey) -> Self {
+        Self {
+            binding: Binding { gate, generation },
+            row,
+        }
+    }
+}
+
 /// What the WebSocket upgrade answers a method other than GET, in its own
 /// words: the mint refuses a HEAD of a socket route as the upgrade would.
 const METHOD_NOT_GET: &str = "Request method must be `GET`";
 
 /// The mint: the innermost layer of one registered method. It puts the
 /// row's context in the request for the handler's [`Row`] to take: the
-/// table and row it is bound to, a fresh nonce, and, where the row's effect
-/// may run a typed operation, a ticket of the gate's generation as it is
-/// now.
+/// table and row it is bound to, a fresh nonce, the tenant's gate, and,
+/// where the row's effect may run a typed operation, a ticket of the gate's
+/// generation as it is now.
 ///
 /// A router with no HEAD endpoint serves HEAD from its GET endpoint, through
-/// this layer. A socket row has nothing to answer a HEAD with, so the mint
-/// refuses it with the upgrade's own 405 and issues nothing.
+/// this layer. The two socket rows, a document's and a drawing's upgrade,
+/// have nothing to answer a HEAD with, so the mint refuses it with the
+/// upgrade's own 405 and issues nothing.
 async fn mint(State(mint): State<Mint>, mut request: Request, next: Next) -> Response {
     let (verb, path, _, effect) = *mint.row;
-    let socket = matches!(effect, RouteEffect::Gated(op) if op.class() == OpClass::Session);
+    let socket = verb == Verb::Get
+        && matches!(
+            effect,
+            RouteEffect::Gated(OpId::DocSocket | OpId::SceneSocket)
+        );
     if socket && request.method() == Method::HEAD {
         let response = (StatusCode::METHOD_NOT_ALLOWED, METHOD_NOT_GET).into_response();
         #[cfg(test)]
@@ -321,6 +337,7 @@ async fn mint(State(mint): State<Mint>, mut request: Request, next: Next) -> Res
             row,
             effect,
             nonce,
+            gate: Weak::clone(&mint.gate),
             ticket,
         }));
     let response = next.run(request).await;

@@ -1,7 +1,7 @@
 //! Typed operations on a workspace's settings and on the state it derives
-//! from its own files. None admits a path at the gate: each checks its admit,
-//! takes its snapshot of the cell, and checks the gate's life immediately
-//! before its effect.
+//! from its own files. None admits a path at the gate: each checks its admit
+//! and then runs its effect on the cell, in the generation the admit was
+//! minted in ([`TenantWorkspace::with_cell_in`]).
 
 use super::super::op::{Admit, Admitted, OpRefused, RequestRebuild};
 use super::super::TenantWorkspace;
@@ -12,10 +12,12 @@ impl TenantWorkspace {
     /// background; this answers once it is queued.
     ///
     /// Refused with nothing queued: an admit that is not this tenant's own
-    /// for this operation, a cell that is held, empty or being filled again,
-    /// and a gate that is closed or has left the generation the admit was
-    /// minted in, so a request minted before a reset or an import never
-    /// reaches the indexer of the workspace that replaced its own.
+    /// for this operation, a gate that is closed or has left the generation
+    /// the admit was minted in, and a cell that is held or empty in that
+    /// generation. The request is queued with the cell held, so a request
+    /// minted before a reset or an import never reaches the indexer of the
+    /// workspace that came after its own, nor its own workspace once a
+    /// reset has put it back.
     pub(crate) fn op_request_rebuild(&self, admit: Admit<RequestRebuild>) -> Result<(), OpRefused> {
         let Admitted {
             input: (),
@@ -23,36 +25,35 @@ impl TenantWorkspace {
             #[cfg(test)]
             source,
         } = admit.verify(self)?;
-        let (_workspace, indexer) = self.snapshot().map_err(OpRefused::State)?;
-        self.open_in(expected)?;
-        indexer.request_rebuild();
-        #[cfg(test)]
-        {
-            use super::super::op::{Source, TypedOp};
-            use super::super::witness::{Effect, EffectRecord};
+        self.with_cell_in(expected, |cell| {
+            cell.indexer.request_rebuild();
+            #[cfg(test)]
+            {
+                use super::super::op::{Source, TypedOp};
+                use super::super::witness::{Effect, EffectRecord};
 
-            let Source::Http { nonce, .. } = source;
-            self.gate.test_witness().effect(EffectRecord {
-                nonce,
-                generation: expected,
-                effect: Effect::Admin {
-                    op: RequestRebuild::ID,
-                    setting: "index",
-                    value: "rebuild".into(),
-                },
-            });
-        }
-        Ok(())
+                let Source::Http { nonce, .. } = source;
+                self.gate.test_witness().effect(EffectRecord {
+                    nonce,
+                    generation: expected,
+                    effect: Effect::Admin {
+                        op: RequestRebuild::ID,
+                        setting: "index",
+                        value: "rebuild".into(),
+                    },
+                });
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use axum::body::Body;
-    use axum::extract::State;
     use axum::http::{header, Request, StatusCode};
     use axum::response::{IntoResponse, Response};
     use axum::Router;
@@ -61,8 +62,8 @@ mod tests {
     use tower::ServiceExt;
 
     use super::super::super::endpoint::PostIndexRebuild;
-    use super::super::super::witness::{Effect, EffectRecord};
-    use super::super::super::Row;
+    use super::super::super::witness::{Effect, EffectRecord, Step};
+    use super::super::super::{PathGate, Row, WorkspaceCellLock};
     use super::super::{Assembly, Issued, MintWitness};
     use super::*;
     use crate::route_authority::{OpId, TenantTable};
@@ -236,32 +237,35 @@ mod tests {
     }
 
     /// A gate that leaves the request's generation, or closes, between the
-    /// mint and the operation: the real handler answers 503 `path_busy` with
-    /// `Retry-After: 1`, asks no rebuild and writes no record.
+    /// mint and the operation's first look at it: the tenant's own router
+    /// answers 503 `path_busy` with `Retry-After: 1`, asks no rebuild and
+    /// writes no record.
     #[tokio::test]
     async fn a_gate_that_moved_on_after_the_mint_refuses_the_rebuild() {
         for (name, disturb) in [
             (
                 "a new generation",
-                (|state: &AppState| state.gate.test_advance_generation()) as fn(&AppState),
+                (|gate: &PathGate| gate.test_advance_generation()) as fn(&PathGate),
             ),
-            ("a closed gate", |state: &AppState| state.gate.test_close()),
+            ("a closed gate", |gate: &PathGate| gate.test_close()),
         ] {
             let tenant = tenant(false);
             let before = asked(&tenant.workspace).await;
-            let mut assembly = Assembly::new(&tenant.state.workspace, TenantTable::Workspace);
-            let router = assembly
-                .post(
-                    REBUILD,
-                    move |row: Row<PostIndexRebuild>, State(state): State<Arc<AppState>>| async move {
-                        // After the mint and the row's extraction, before
-                        // the handler and its operation.
-                        disturb(&state);
-                        crate::routes::api_index_rebuild(row, State(state)).await
-                    },
-                )
-                .with_state(Arc::clone(&tenant.state));
-            let response = post(&router).await;
+            let disturbed = Arc::new(AtomicUsize::new(0));
+            tenant.state.gate.test_witness().on_step({
+                let gate = Arc::downgrade(&tenant.state.gate);
+                let disturbed = Arc::clone(&disturbed);
+                move |step: Step| {
+                    // After the mint, the row's extraction and the admit's
+                    // verification, before the operation looks at the gate.
+                    if step == Step::Verified {
+                        disturb(&gate.upgrade().expect("the tenant's gate"));
+                        disturbed.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            let response = post(&crate::router(Arc::clone(&tenant.state))).await;
+            assert_eq!(disturbed.load(Ordering::SeqCst), 1, "{name}");
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{name}");
             assert_eq!(response.headers()[header::RETRY_AFTER], "1", "{name}");
             let issued = issued(&response);
@@ -304,5 +308,206 @@ mod tests {
             serde_json::json!({"error": "workspace cell missing outside a reset or import window"})
         );
         assert_eq!(state.gate.test_witness().effects(), []);
+    }
+
+    /// What a reset that is refused does to its tenant, as far as it goes
+    /// without waiting: the cell's write guard, its first fence's close into
+    /// a new generation, the workspace out of the cell and, the reset
+    /// refused, back in it, and the gate open again. False where the cell is
+    /// held, which a reset waits for.
+    fn refused_reset(cell: &WorkspaceCellLock, gate: &PathGate) -> bool {
+        let Ok(mut held) = cell.try_write() else {
+            return false;
+        };
+        gate.test_close();
+        gate.test_advance_generation();
+        let workspace = held.take();
+        *held = workspace;
+        gate.enable();
+        true
+    }
+
+    /// A reset that came between a rebuild's last check and its effect, and
+    /// put the same workspace back, would leave the effect to reach that
+    /// workspace from a request of the generation before. The operation
+    /// holds the cell from its last check to the end of its effect, so the
+    /// reset does not have the cell there, and the rebuild is queued in the
+    /// generation it was minted in.
+    #[tokio::test]
+    async fn no_reset_comes_between_a_rebuilds_last_check_and_its_effect() {
+        let tenant = tenant(false);
+        let before = asked(&tenant.workspace).await;
+        let generation = tenant.state.gate.test_generation();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let reset = Arc::new(AtomicBool::new(false));
+        tenant.state.gate.test_witness().on_step({
+            let cell = Arc::clone(&tenant.state.workspace_cell);
+            let gate = Arc::downgrade(&tenant.state.gate);
+            let (reached, reset) = (Arc::clone(&reached), Arc::clone(&reset));
+            move |step: Step| {
+                if step == Step::Checked {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    let gate = gate.upgrade().expect("the tenant's gate");
+                    if refused_reset(&cell, &gate) {
+                        reset.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+        let response = post(&crate::router(Arc::clone(&tenant.state))).await;
+        assert_eq!(
+            reached.load(Ordering::SeqCst),
+            1,
+            "the operation came to its effect once"
+        );
+        let reset = reset.load(Ordering::SeqCst);
+        let rebuilt = tenant.workspace.recovery_status().generation > before;
+        let rebuilt_after_reset = reset && rebuilt;
+        assert!(
+            !rebuilt_after_reset,
+            "a rebuild minted in the generation before reached the workspace a reset put back"
+        );
+        assert!(
+            !reset,
+            "a reset had the cell between the operation's last check and its effect"
+        );
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let issued = issued(&response);
+        assert_eq!(
+            tenant.state.gate.test_witness().effects(),
+            [EffectRecord {
+                nonce: issued.nonce,
+                generation,
+                effect: Effect::Admin {
+                    op: OpId::RequestRebuild,
+                    setting: "index",
+                    value: "rebuild".into(),
+                },
+            }]
+        );
+        assert_eq!(tenant.state.gate.test_generation(), generation);
+        assert!(rebuilt, "the rebuild was asked in its own generation");
+        // The operation is done, and a reset has the cell at once.
+        assert!(refused_reset(
+            &tenant.state.workspace_cell,
+            &tenant.state.gate
+        ));
+    }
+
+    /// A reset that ran whole between a rebuild's first look at the gate
+    /// and its read of the cell, and put the same workspace back: the cell
+    /// is free and filled, the gate is open, and only the gate's generation
+    /// says the request is of the workspace's life before. The rebuild is
+    /// refused, 503 `path_busy` with `Retry-After: 1`, and does not reach
+    /// the workspace.
+    #[tokio::test]
+    async fn a_rebuild_minted_before_a_reset_that_put_the_workspace_back_is_refused() {
+        let tenant = tenant(false);
+        let before = asked(&tenant.workspace).await;
+        let generation = tenant.state.gate.test_generation();
+        let reset = Arc::new(AtomicBool::new(false));
+        tenant.state.gate.test_witness().on_step({
+            let cell = Arc::clone(&tenant.state.workspace_cell);
+            let gate = Arc::downgrade(&tenant.state.gate);
+            let reset = Arc::clone(&reset);
+            move |step: Step| {
+                if step == Step::Judged {
+                    let gate = gate.upgrade().expect("the tenant's gate");
+                    if refused_reset(&cell, &gate) {
+                        reset.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+        let response = post(&crate::router(Arc::clone(&tenant.state))).await;
+        assert!(
+            reset.load(Ordering::SeqCst),
+            "the reset ran after the operation's first look at the gate"
+        );
+        assert_eq!(tenant.state.gate.test_generation(), generation + 1);
+        assert!(tenant.state.gate.test_open());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert!(issued(&response).ticket, "the request was minted");
+        assert_eq!(json(response).await["code"], "path_busy");
+        let log = tenant.state.gate.test_witness();
+        assert_eq!(log.effects(), []);
+        assert_eq!(log.admissions(), []);
+        assert_eq!(
+            tenant.workspace.recovery_status().generation,
+            before,
+            "no rebuild reached the workspace the reset put back"
+        );
+    }
+
+    /// A request minted before a reset's first fence, whose operation looks
+    /// at the cell once the reset holds it and has closed the gate into a
+    /// new generation: its sample is stale, and it is told so, 503
+    /// `path_busy` with `Retry-After: 1`, the held cell notwithstanding,
+    /// whether the reset came before the operation's first look at the gate
+    /// or between that look and its read of the cell. A request that meets
+    /// the held cell in its own generation, before the reset's fence, is
+    /// answered by the cell.
+    #[tokio::test]
+    async fn a_held_cell_never_hides_a_rebuilds_stale_generation() {
+        for (at, fenced) in [
+            (Step::Verified, true),
+            (Step::Judged, true),
+            (Step::Verified, false),
+            (Step::Judged, false),
+        ] {
+            let name = format!("at {at:?}, fenced {fenced}");
+            let tenant = tenant(false);
+            let before = asked(&tenant.workspace).await;
+            let held = Arc::new(Mutex::new(None));
+            tenant.state.gate.test_witness().on_step({
+                let cell = Arc::clone(&tenant.state.workspace_cell);
+                let gate = Arc::downgrade(&tenant.state.gate);
+                let held = Arc::clone(&held);
+                move |step: Step| {
+                    if step != at {
+                        return;
+                    }
+                    // What a reset does first: the cell's write guard, then
+                    // its first fence, which closes the gate into a new
+                    // generation.
+                    let guard = Arc::clone(&cell)
+                        .try_write_owned()
+                        .expect("the cell is free");
+                    if fenced {
+                        let gate = gate.upgrade().expect("the tenant's gate");
+                        gate.test_close();
+                        gate.test_advance_generation();
+                    }
+                    *held.lock().unwrap() = Some(guard);
+                }
+            });
+            let response = post(&crate::router(Arc::clone(&tenant.state))).await;
+            assert!(
+                held.lock().unwrap().is_some(),
+                "{name}: the reset took the cell after the mint"
+            );
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{name}");
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1", "{name}");
+            assert!(issued(&response).ticket, "{name}: the request was minted");
+            let answer = json(response).await;
+            if fenced {
+                assert_eq!(answer["code"], "path_busy", "{name}: a stale sample");
+            } else {
+                assert_eq!(
+                    answer,
+                    serde_json::json!({"error": crate::error::WORKSPACE_BUSY}),
+                    "{name}: a held cell in the request's own generation"
+                );
+            }
+            let log = tenant.state.gate.test_witness();
+            assert_eq!(log.effects(), [], "{name}");
+            assert_eq!(log.admissions(), [], "{name}");
+            assert_eq!(
+                tenant.workspace.recovery_status().generation,
+                before,
+                "{name}: no rebuild was asked"
+            );
+        }
     }
 }

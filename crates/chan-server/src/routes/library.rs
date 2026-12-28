@@ -39,7 +39,9 @@ use super::ws::PONG_FRAME;
 use crate::devserver::{bytes_eq, ForceQuery};
 use crate::error::{live_terminals_refusal, workspace_open_elsewhere, workspace_still_releasing};
 use crate::extract::{Bytes, Json, Path as AxumPath, Query};
-use crate::route_authority::{checked, Verb, LAUNCHER, PHONE_LAUNCHER};
+use crate::route_authority::{
+    checked, checked_fallback, RouteEffect, RouteTable, Verb, LAUNCHER, PHONE_LAUNCHER,
+};
 use crate::static_assets::{serve_launcher, serve_phone_launcher, LauncherSurface};
 use crate::{
     CloseOpPolicy, CloseOutcome, CreateWindow, DesktopWindowOp, DevserverEntry, DevserverInput,
@@ -427,7 +429,28 @@ fn admitting_launcher_router(
     )
 }
 
+/// The launcher's router over its surface's own table: the phone's where the
+/// policy carries a listener proof, and the launcher's otherwise.
 fn build_launcher_router(
+    host: LauncherHost,
+    desktop_bridge: bool,
+    serve_addr: Option<Arc<OnceLock<SocketAddr>>>,
+    policy: LauncherPolicy,
+) -> Router {
+    let table = if policy.listener_proof.is_some() {
+        PHONE_LAUNCHER
+    } else {
+        LAUNCHER
+    };
+    launcher_router_over(table, host, desktop_bridge, serve_addr, policy)
+}
+
+/// The launcher's router with every route, and the shell that is its
+/// fallback, registered against its row of `table`: a route with no row, and
+/// a fallback whose row is missing or states another effect than the shell's,
+/// answers a refusal instead of its handler.
+fn launcher_router_over(
+    table: RouteTable,
     host: LauncherHost,
     desktop_bridge: bool,
     serve_addr: Option<Arc<OnceLock<SocketAddr>>>,
@@ -441,13 +464,6 @@ fn build_launcher_router(
         removal,
         feed_gate,
     } = policy;
-    // Every route below is registered against its row of the surface's
-    // table: a route with no row answers a refusal instead of its handler.
-    let table = if listener_proof.is_some() {
-        PHONE_LAUNCHER
-    } else {
-        LAUNCHER
-    };
     // The launcher surface descriptor the injected meta advertises: no serve
     // address is the read-only surface; a serve address plus a desktop bridge is
     // the desktop loopback; a serve address without one is a devserver
@@ -1089,13 +1105,14 @@ checked(table, Verb::Post, "/_chan/mobile/listener-proof", post(move |req: Reque
     } else {
         app
     };
-    let app = app.fallback(move |req: Request<Body>| async move {
+    let shell: Router = Router::new().fallback(move |req: Request<Body>| async move {
         if local_workspaces_allowed {
             serve_launcher(req.uri().clone(), surface).await
         } else {
             serve_phone_launcher(req.uri().clone(), surface).await
         }
     });
+    let app = app.merge(checked_fallback(table, RouteEffect::Static, shell));
     #[cfg(test)]
     let app = crate::refusal_check::check(app);
     app
@@ -11863,5 +11880,153 @@ mod phone_launcher_policy_tests {
             .unwrap();
         let response = router.oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod fallback_row_tests {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use axum::Router;
+    use chan_workspace::Library;
+    use tower::ServiceExt;
+
+    use super::{
+        launcher_router_over, phone_tenant_gate, LauncherHost, LauncherPolicy, ListenerProof,
+    };
+    use crate::route_authority::test_support::{with_fallback_effect, without_fallback};
+    use crate::route_authority::{RouteEffect, RouteTable, LAUNCHER, PHONE_LAUNCHER};
+    use crate::WorkspaceHost;
+
+    /// The launcher's router over `table`, as the desktop and the devserver
+    /// install theirs or, for `phone`, as the phone installs its own.
+    fn launcher(table: RouteTable, phone: bool) -> (tempfile::TempDir, Router) {
+        let cfg = tempfile::tempdir().unwrap();
+        let library = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        let builder = if phone {
+            crate::phone_route_builder()
+        } else {
+            crate::route_builder()
+        };
+        let host = Arc::new(WorkspaceHost::new(library, builder));
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let serve_addr = Arc::new(OnceLock::new());
+        serve_addr.set(local).unwrap();
+        let listener_proof = phone.then(|| ListenerProof {
+            key: Arc::new([7u8; 32]),
+            addr: Arc::new(RwLock::new(Some(local))),
+        });
+        let router = launcher_router_over(
+            table,
+            LauncherHost::Direct(host),
+            false,
+            Some(serve_addr),
+            LauncherPolicy {
+                bearer: None,
+                listener_proof,
+                local_workspaces_allowed: !phone,
+                admission: None,
+                removal: None,
+                feed_gate: None,
+            },
+        );
+        let router = if phone {
+            phone_tenant_gate(router)
+        } else {
+            router
+        };
+        (cfg, router)
+    }
+
+    /// The status, content type and body of a request's answer.
+    async fn answer(router: &Router, method: &str, uri: &str) -> (StatusCode, String, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            content_type,
+            String::from_utf8_lossy(&body).into_owned(),
+        )
+    }
+
+    /// The generated manifest, which the shell serves whether or not the
+    /// launcher's bundle is built, and a path under `/api` that no route
+    /// matches, which the shell answers 404 in the envelope.
+    const MANIFEST: &str = "/manifest.webmanifest";
+    const NO_ROUTE: &str = "/api/not-a-route";
+    const UNCLASSIFIED: &str = r#"{"error":"unclassified route"}"#;
+
+    /// The shell is a launcher's fallback only while the fallback row of its
+    /// surface's table says so. With that row left out, or restated as
+    /// another effect, every path no route matched answers the unclassified
+    /// refusal, and a named route is served as before.
+    async fn serves_its_shell_only_through_its_fallback_row(table: RouteTable, phone: bool) {
+        let (_cfg, served) = launcher(table, phone);
+        let (status, content_type, _) = answer(&served, "GET", MANIFEST).await;
+        assert_eq!(
+            (status, content_type.as_str()),
+            (StatusCode::OK, "application/manifest+json"),
+            "the shell's manifest"
+        );
+        let (status, _, body) = answer(&served, "GET", NO_ROUTE).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::NOT_FOUND, r#"{"error":"not found"}"#),
+            "the shell's answer under /api"
+        );
+
+        for (case, table) in [
+            ("no fallback row", without_fallback(table)),
+            (
+                "a fallback row of another effect",
+                with_fallback_effect(table, RouteEffect::HostAdmin),
+            ),
+        ] {
+            let (_cfg, refused) = launcher(table, phone);
+            for (method, uri) in [("GET", "/"), ("GET", MANIFEST), ("POST", NO_ROUTE)] {
+                let (status, _, body) = answer(&refused, method, uri).await;
+                assert_eq!(
+                    (status, body.as_str()),
+                    (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED),
+                    "{case}: {method} {uri}"
+                );
+            }
+            // A route with its row answers for itself: the path's two
+            // methods are its own, and a third is refused as theirs.
+            let (status, _, body) = answer(&refused, "PATCH", "/api/library/windows").await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    r#"{"error":"method not allowed"}"#
+                ),
+                "{case}: a named route"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_launcher_serves_its_shell_only_through_its_tables_fallback_row() {
+        serves_its_shell_only_through_its_fallback_row(LAUNCHER, false).await;
+    }
+
+    #[tokio::test]
+    async fn the_phone_launcher_serves_its_shell_only_through_its_tables_fallback_row() {
+        serves_its_shell_only_through_its_fallback_row(PHONE_LAUNCHER, true).await;
     }
 }
