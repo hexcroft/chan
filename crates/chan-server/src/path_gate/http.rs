@@ -1,0 +1,403 @@
+//! The HTTP side of the path gate: how a tenant's router is assembled over
+//! its route table, and what each registered route is given per request.
+//!
+//! A tenant's routes are registered through an [`Assembly`], one method and
+//! one path at a time. The assembly looks the registration up in the
+//! tenant's table and wraps that one method in the mint, a layer bound to
+//! the row it found, so what a request is issued never depends on what a
+//! handler says about itself. A registration with no row is mounted as a
+//! refusal. The mint is the innermost layer of its route: a request the
+//! tenant's bearer check or a lane's guard refused never reaches it.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::handler::Handler;
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{self, MethodRouter};
+use axum::Router;
+
+use crate::route_authority::{
+    self, unclassified_route, ExternalKind, OpClass, RouteEffect, RouteRow, TenantTable, Verb,
+    EVERY_VERB, FALLBACK,
+};
+use crate::state::AppState;
+
+/// The routes of one tenant's router as they are registered: the table they
+/// are looked up in, and every `(verb, path)` registered so far.
+///
+/// Each registration method answers a router of that one route, which the
+/// tenant's builder merges into its lanes; routes of one path merge into one
+/// method router. A builder names a path and a handler and never a row, an
+/// effect or a layer of the mint's.
+pub(in crate::path_gate) struct Assembly {
+    table: TenantTable,
+    produced: BTreeSet<(Verb, &'static str)>,
+}
+
+impl Assembly {
+    /// An assembly over `table` with nothing registered.
+    pub(in crate::path_gate) fn new(table: TenantTable) -> Self {
+        Self {
+            table,
+            produced: BTreeSet::new(),
+        }
+    }
+
+    /// `handler` on GET `path`. HEAD is answered by the same route.
+    pub(in crate::path_gate) fn get<H, T>(
+        &mut self,
+        path: &'static str,
+        handler: H,
+    ) -> Router<Arc<AppState>>
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        self.register(
+            Verb::Get,
+            path,
+            routing::get(handler),
+            routing::get(unclassified_route),
+        )
+    }
+
+    /// `handler` on POST `path`.
+    pub(in crate::path_gate) fn post<H, T>(
+        &mut self,
+        path: &'static str,
+        handler: H,
+    ) -> Router<Arc<AppState>>
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        self.register(
+            Verb::Post,
+            path,
+            routing::post(handler),
+            routing::post(unclassified_route),
+        )
+    }
+
+    /// `handler` on PUT `path`.
+    pub(in crate::path_gate) fn put<H, T>(
+        &mut self,
+        path: &'static str,
+        handler: H,
+    ) -> Router<Arc<AppState>>
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        self.register(
+            Verb::Put,
+            path,
+            routing::put(handler),
+            routing::put(unclassified_route),
+        )
+    }
+
+    /// `handler` on PATCH `path`.
+    pub(in crate::path_gate) fn patch<H, T>(
+        &mut self,
+        path: &'static str,
+        handler: H,
+    ) -> Router<Arc<AppState>>
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        self.register(
+            Verb::Patch,
+            path,
+            routing::patch(handler),
+            routing::patch(unclassified_route),
+        )
+    }
+
+    /// `handler` on DELETE `path`.
+    pub(in crate::path_gate) fn delete<H, T>(
+        &mut self,
+        path: &'static str,
+        handler: H,
+    ) -> Router<Arc<AppState>>
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        self.register(
+            Verb::Delete,
+            path,
+            routing::delete(handler),
+            routing::delete(unclassified_route),
+        )
+    }
+
+    /// One method on one path: `method_router`, which names that method
+    /// alone, under the mint bound to the row the table holds for it. With
+    /// no row the route answers `unclassified` instead.
+    ///
+    /// `route_layer` wraps the method's endpoint and leaves the method
+    /// router's fallback alone, so the mint never runs for a method the
+    /// path does not serve.
+    fn register(
+        &mut self,
+        verb: Verb,
+        path: &'static str,
+        method_router: MethodRouter<Arc<AppState>>,
+        unclassified: MethodRouter<Arc<AppState>>,
+    ) -> Router<Arc<AppState>> {
+        self.produced.insert((verb, path));
+        let endpoint = match route_authority::row(self.table.rows(), verb, path) {
+            Some(row) => {
+                method_router.route_layer(middleware::from_fn_with_state(Mint { row }, mint))
+            }
+            None => {
+                tracing::error!(?verb, path, "route registered with no row in its table");
+                unclassified
+            }
+        };
+        Router::new().route(path, endpoint)
+    }
+
+    /// `handler` on every method of `path`, with no mint: a proxy to an
+    /// extension's own process, which holds no ticket. Each of the eight
+    /// verbs must have a row that says so, or the path answers the
+    /// unclassified refusal.
+    pub(in crate::path_gate) fn any_external<H, T>(
+        &mut self,
+        path: &'static str,
+        handler: H,
+    ) -> Router<Arc<AppState>>
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        let rows = self.table.rows();
+        let classified = EVERY_VERB.iter().all(|verb| {
+            matches!(
+                route_authority::row(rows, *verb, path),
+                Some((.., RouteEffect::External(ExternalKind::Extension)))
+            )
+        });
+        for verb in EVERY_VERB {
+            self.produced.insert((verb, path));
+        }
+        let endpoint = if classified {
+            routing::any(handler)
+        } else {
+            tracing::error!(
+                path,
+                "every-method route registered without its eight extension rows"
+            );
+            routing::any(unclassified_route)
+        };
+        Router::new().route(path, endpoint)
+    }
+
+    /// `handler` as the router's fallback, with no mint: the embedded shell
+    /// and its assets. The table's fallback row must say so, or the fallback
+    /// answers the unclassified refusal.
+    pub(in crate::path_gate) fn fallback_static<H, T>(
+        &mut self,
+        handler: H,
+    ) -> Router<Arc<AppState>>
+    where
+        H: Handler<T, Arc<AppState>>,
+        T: 'static,
+    {
+        self.produced.insert((Verb::Any, FALLBACK));
+        match route_authority::row(self.table.rows(), Verb::Any, FALLBACK) {
+            Some((.., RouteEffect::Static)) => Router::new().fallback(handler),
+            _ => {
+                tracing::error!("fallback registered with no static row in its table");
+                Router::new().fallback(unclassified_route)
+            }
+        }
+    }
+
+    /// The rows of the table nothing was registered for, in the table's
+    /// order.
+    pub(in crate::path_gate) fn finish(self) -> Vec<(Verb, &'static str)> {
+        self.table
+            .rows()
+            .iter()
+            .map(|(verb, path, ..)| (*verb, *path))
+            .filter(|key| !self.produced.contains(key))
+            .collect()
+    }
+
+    /// Every `(verb, path)` registered so far, with or without a row.
+    #[cfg(test)]
+    pub(in crate::path_gate) fn produced(&self) -> BTreeSet<(Verb, &'static str)> {
+        self.produced.clone()
+    }
+}
+
+/// What the mint of one registered method is bound to: the row the assembly
+/// found for it.
+#[derive(Clone)]
+struct Mint {
+    row: &'static RouteRow,
+}
+
+/// What the WebSocket upgrade answers a method other than GET, in its own
+/// words: the mint refuses a HEAD of a socket route as the upgrade would.
+const METHOD_NOT_GET: &str = "Request method must be `GET`";
+
+/// The mint: the innermost layer of one registered method.
+///
+/// A router with no HEAD endpoint serves HEAD from its GET endpoint, through
+/// this layer. A socket row has nothing to answer a HEAD with, so the mint
+/// refuses it here with the upgrade's own 405.
+async fn mint(State(mint): State<Mint>, request: Request, next: Next) -> Response {
+    let socket = matches!(mint.row.3, RouteEffect::Gated(op) if op.class() == OpClass::Session);
+    if socket && request.method() == Method::HEAD {
+        let response = (StatusCode::METHOD_NOT_ALLOWED, METHOD_NOT_GET).into_response();
+        #[cfg(test)]
+        let response = witnessed(response, mint.row, true);
+        return response;
+    }
+    let response = next.run(request).await;
+    #[cfg(test)]
+    let response = witnessed(response, mint.row, false);
+    response
+}
+
+/// What a response carries, in tests, from the mint its request passed
+/// through: the row the mint is bound to, and whether the mint answered the
+/// request itself. A response with none never reached a mint.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MintWitness {
+    pub(crate) verb: Verb,
+    pub(crate) path: &'static str,
+    /// The mint refused the request before the route's handler.
+    pub(crate) refused: bool,
+}
+
+#[cfg(test)]
+fn witnessed(mut response: Response, row: &'static RouteRow, refused: bool) -> Response {
+    response.extensions_mut().insert(MintWitness {
+        verb: row.0,
+        path: row.1,
+        refused,
+    });
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::state::test_support::make_test_state;
+
+    async fn ok() {}
+
+    async fn answer(
+        router: Router<Arc<AppState>>,
+        method: &str,
+        uri: &str,
+    ) -> (StatusCode, String) {
+        let response = router
+            .with_state(make_test_state(false))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible router");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    const UNCLASSIFIED: &str = r#"{"error":"unclassified route"}"#;
+
+    /// A method registered for a row of the table is served by its handler;
+    /// one registered for no row answers the unclassified refusal, on that
+    /// method alone.
+    #[tokio::test]
+    async fn a_registration_with_no_row_serves_the_unclassified_answer() {
+        let mut assembly = Assembly::new(TenantTable::Terminal);
+        let router = Router::new()
+            .merge(assembly.get("/api/build-info", ok))
+            .merge(assembly.get("/api/unlisted", ok))
+            // The path has rows, and none for this verb.
+            .merge(assembly.patch("/api/session", ok));
+        assert_eq!(
+            answer(router.clone(), "GET", "/api/build-info").await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            answer(router.clone(), "GET", "/api/unlisted").await,
+            (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED.to_string())
+        );
+        assert_eq!(
+            answer(router.clone(), "PATCH", "/api/session").await,
+            (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED.to_string())
+        );
+        assert_eq!(
+            answer(router, "POST", "/api/unlisted").await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    /// An every-method registration is served only where each of the eight
+    /// verbs has an extension row: the terminal table has none.
+    #[tokio::test]
+    async fn an_every_method_registration_needs_its_eight_extension_rows() {
+        const PROXY: &str = "/_chan/extensions/{id}/{capability}/";
+        let mut workspace = Assembly::new(TenantTable::Workspace);
+        let served = workspace.any_external(PROXY, ok);
+        assert_eq!(
+            answer(served, "TRACE", "/_chan/extensions/a/b/").await.0,
+            StatusCode::OK
+        );
+        let mut terminal = Assembly::new(TenantTable::Terminal);
+        let refused = terminal.any_external(PROXY, ok);
+        assert_eq!(
+            answer(refused, "TRACE", "/_chan/extensions/a/b/").await,
+            (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED.to_string())
+        );
+        // A path with rows of another effect is refused as well.
+        let mut terminal = Assembly::new(TenantTable::Terminal);
+        let refused = terminal.any_external("/api/session", ok);
+        assert_eq!(
+            answer(refused, "GET", "/api/session").await,
+            (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED.to_string())
+        );
+    }
+
+    /// `finish` names every row of the table nothing was registered for, and
+    /// no row that was.
+    #[test]
+    fn finish_reports_the_rows_never_produced() {
+        let table = TenantTable::Terminal.rows();
+        let untouched = Assembly::new(TenantTable::Terminal);
+        assert_eq!(untouched.finish().len(), table.len());
+
+        let mut assembly = Assembly::new(TenantTable::Terminal);
+        let _ = assembly.get("/api/build-info", ok);
+        let _ = assembly.fallback_static(ok);
+        let _ = assembly.get("/api/unlisted", ok);
+        assert!(assembly.produced().contains(&(Verb::Get, "/api/unlisted")));
+        let missing = assembly.finish();
+        assert_eq!(missing.len(), table.len() - 2);
+        assert!(!missing.contains(&(Verb::Get, "/api/build-info")));
+        assert!(!missing.contains(&(Verb::Any, FALLBACK)));
+        assert!(missing.contains(&(Verb::Get, "/api/health")));
+    }
+}

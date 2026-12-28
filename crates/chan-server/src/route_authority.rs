@@ -1,4 +1,5 @@
-//! The declared caller authority of every route chan-server mounts.
+//! The declared caller authority and workspace effect of every route
+//! chan-server mounts.
 //!
 //! A devserver serves the same app on its loopback bind and, through the
 //! gateway tunnel, to callers the gateway authenticated. `auth_middleware`
@@ -12,19 +13,26 @@
 //! inspection) and some GETs confer shell or write access (the terminal and
 //! document WebSocket upgrades).
 //!
-//! So each route's authority is written down, one row per `(verb, path)` a
-//! router mounts, in the table for that router. The tables describe the
-//! routers; nothing at runtime consults them. A test walks each assembled
-//! router and fails on a mounted route with no row and on a row with no route,
-//! so a route cannot be added without somebody classifying it. A second test
-//! sends every row through its router as each kind of caller and fails where
-//! the router's gates disagree with the row.
+//! So each route's authority and its effect ([`RouteEffect`]) are written
+//! down, one row per `(verb, path)` a router mounts, in the table for that
+//! router. A router registers its routes against its table: a tenant's
+//! assembly (`crate::path_gate`) looks each registration up and binds what
+//! it issues to the row, and the launcher and the devserver pass theirs
+//! through [`checked`]. A registration with no row serves a 500 and nothing
+//! else, so a route cannot be added without somebody classifying it. A test
+//! walks each assembled router and fails on a mounted route with no row and
+//! on a row with no route, a second holds each tenant table's effects to a
+//! fixture written apart from it, and a third sends every row through its
+//! router as each kind of caller and fails where the router's gates disagree
+//! with the row.
 
 /// An HTTP verb a route answers. HEAD is served by the GET handler unless a
 /// route registers its own, so a GET row covers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Verb {
     Get,
+    /// No row names it: only the walker's probes send it.
+    #[cfg(test)]
     Head,
     Post,
     Put,
@@ -215,6 +223,65 @@ pub(crate) enum OpId {
     DownloadSemanticModel,
 }
 
+/// What kind of work a typed operation is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpClass {
+    /// A write of workspace paths, admitted at the gate.
+    Direct,
+    /// A read that holds a ticket.
+    TicketRead,
+    /// A document or drawing socket, or one sync exchange of a document.
+    Session,
+    /// A swap of the tenant's workspace cell.
+    Lifecycle,
+    /// A write of the draft store or of a window's layout blob.
+    Sidecar,
+    /// A write of settings or of state the workspace derives.
+    Admin,
+}
+
+impl OpId {
+    /// The operation's class.
+    pub(crate) const fn class(self) -> OpClass {
+        match self {
+            Self::WriteFile
+            | Self::DeletePath
+            | Self::CreatePath
+            | Self::UploadFile
+            | Self::FsCreateUpload
+            | Self::MovePaths
+            | Self::TransferPaths
+            | Self::ResolveConflict
+            | Self::PromoteDraft
+            | Self::AttachFile
+            | Self::ImportContacts
+            | Self::WriteTeamConfig
+            | Self::OpenPath => OpClass::Direct,
+            Self::ReadFile | Self::ReadDraft => OpClass::TicketRead,
+            Self::DocSocket | Self::SceneSocket | Self::DocSync => OpClass::Session,
+            Self::StorageReset | Self::MetadataImport => OpClass::Lifecycle,
+            Self::DraftCreate
+            | Self::DiagramCreate
+            | Self::DraftDiscard
+            | Self::DraftWrite
+            | Self::DraftAttach
+            | Self::SessionPut
+            | Self::SessionDelete => OpClass::Sidecar,
+            Self::RequestRebuild
+            | Self::SetReports
+            | Self::SetScreensaver
+            | Self::SetScreensaverPin
+            | Self::ClearScreensaverPin
+            | Self::SetExcludedDirs
+            | Self::PreflightDecision => OpClass::Admin,
+            #[cfg(feature = "embeddings")]
+            Self::SetSemantic | Self::SetSemanticModel | Self::DownloadSemanticModel => {
+                OpClass::Admin
+            }
+        }
+    }
+}
+
 /// One row of a route table: the verb and path exactly as the router
 /// registers them, what each kind of caller meets there, and what the route
 /// may do.
@@ -226,6 +293,39 @@ pub(crate) type RouteTable = &'static [RouteRow];
 /// The path of a router's fallback row. Never a routable path: every axum
 /// route path starts with `/`.
 pub(crate) const FALLBACK: &str = "{fallback}";
+
+/// The concrete verbs a route reaches when it answers every method (an
+/// `any()` handler or a mounted service). HEAD is folded into GET, as for
+/// a plain GET route.
+pub(crate) const EVERY_VERB: [Verb; 8] = [
+    Verb::Get,
+    Verb::Post,
+    Verb::Put,
+    Verb::Patch,
+    Verb::Delete,
+    Verb::Options,
+    Verb::Trace,
+    Verb::Connect,
+];
+
+/// A table whose router issues tickets: one of the two tenant tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TenantTable {
+    /// [`WORKSPACE_TENANT`].
+    Workspace,
+    /// [`TERMINAL_TENANT`].
+    Terminal,
+}
+
+impl TenantTable {
+    /// The table's rows.
+    pub(crate) fn rows(self) -> RouteTable {
+        match self {
+            Self::Workspace => WORKSPACE_TENANT,
+            Self::Terminal => TERMINAL_TENANT,
+        }
+    }
+}
 
 /// The row `table` holds for `verb` on `path`, spelled as the router
 /// registers it.
@@ -337,7 +437,7 @@ const TERMINAL_UPLOAD_ARMS: &[Arm] = &[
     ),
 ];
 
-/// The workspace tenant: `router_with_extensions` in `lib.rs`.
+/// The workspace tenant: `workspace_routes` in `path_gate::host`.
 pub(crate) static WORKSPACE_TENANT: RouteTable = &[
     // The settings-write lane. `settings_guard` refuses it on a
     // `--no-settings` serve for every caller alike; it never consults who the
@@ -675,9 +775,10 @@ pub(crate) static WORKSPACE_TENANT: RouteTable = &[
     (Any, FALLBACK, Public, Static),
 ];
 
-/// The standalone terminal tenant: `terminal_router` in `lib.rs`. No gate on
-/// it consults who the caller is, so every caller reaches every route it
-/// mounts, the PTY spawn and the transfer lane re-rooted at `/` included.
+/// The standalone terminal tenant: `terminal_routes` in `path_gate::host`.
+/// No gate on it consults who the caller is, so every caller reaches every
+/// route it mounts, the PTY spawn and the transfer lane re-rooted at `/`
+/// included.
 pub(crate) static TERMINAL_TENANT: RouteTable = &[
     (Get, "/api/terminal/ws", NonOwner, External(Pty)),
     (Get, "/api/terminal/next-name", NonOwner, External(Pty)),
@@ -1199,21 +1300,7 @@ pub(crate) mod test_support {
 
     use std::collections::BTreeSet;
 
-    use super::{Authority, RouteTable, Verb, FALLBACK};
-
-    /// The concrete verbs a route reaches when it answers every method (an
-    /// `any()` handler or a mounted service). HEAD is folded into GET, as for
-    /// a plain GET route.
-    const EVERY_VERB: [Verb; 8] = [
-        Verb::Get,
-        Verb::Post,
-        Verb::Put,
-        Verb::Patch,
-        Verb::Delete,
-        Verb::Options,
-        Verb::Trace,
-        Verb::Connect,
-    ];
+    use super::{Authority, RouteTable, Verb, EVERY_VERB, FALLBACK};
 
     const FORMAT: &str = "axum's Router Debug output no longer has the shape this walker reads; \
                           the enumeration must be rewritten against the new axum version, not skipped";
@@ -1847,6 +1934,14 @@ pub(crate) mod test_support {
                 "the {name} walk provoked no {status} in the envelope: {enveloped:?}"
             );
         }
+    }
+
+    /// A request for `verb` on `path`, each capture filled with a
+    /// placeholder, for a caller to stamp and give a body.
+    pub(crate) fn probe(verb: Verb, path: &str) -> axum::http::request::Builder {
+        axum::http::Request::builder()
+            .method(method(verb))
+            .uri(fill_captures(path))
     }
 
     fn method(verb: Verb) -> axum::http::Method {

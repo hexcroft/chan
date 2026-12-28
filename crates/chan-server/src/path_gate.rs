@@ -177,8 +177,10 @@ use crate::state::StateAccessError;
 pub(crate) mod collab_sessions;
 #[path = "doc_sessions/mod.rs"]
 pub(crate) mod doc_sessions;
+pub(crate) mod host;
 #[path = "hosted_text.rs"]
 pub(crate) mod hosted_text;
+mod http;
 #[path = "indexer.rs"]
 pub(crate) mod indexer;
 #[path = "scene_sessions/mod.rs"]

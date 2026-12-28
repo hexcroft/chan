@@ -124,7 +124,9 @@ fn permanent_exception(
     }
     // A WebSocket extractor rejects before a handler can upgrade; the
     // browser WebSocket API exposes the failed connection, never its body.
-    ((*method == Method::GET && WEBSOCKETS.contains(&path))
+    // A HEAD is served by the GET endpoint and refused in the same words,
+    // which the server strips from the answer after this check has run.
+    (((*method == Method::GET || *method == Method::HEAD) && WEBSOCKETS.contains(&path))
         || path.starts_with("/_chan/extensions/"))
         && WEBSOCKET_REJECTIONS
             .iter()

@@ -59,6 +59,7 @@ use crate::devserver_api::{
     WorkspaceEntry, DEVSERVER_API_PROTOCOL,
 };
 use crate::extract::{Json, Path as AxumPath, Query};
+use crate::route_authority::Verb;
 use crate::routes::WindowFeedRefusal;
 use crate::{Error, ServeConfig, WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceStatus};
 use chan_library::host::{registry_row_keys, RemovalProgress};
@@ -3989,27 +3990,70 @@ fn build_devserver_app(
     state: Arc<DevserverState>,
     host: Arc<WorkspaceHost>,
 ) -> (Router, Arc<OnceLock<SocketAddr>>) {
+    // Each route is registered against its row of the devserver's table: a
+    // route with no row answers a refusal instead of its handler.
+    let row = |verb, path, method_router| {
+        crate::route_authority::checked(
+            crate::route_authority::DEVSERVER,
+            verb,
+            path,
+            method_router,
+        )
+    };
     let public = Router::new()
-        .route("/api/devserver/info", get(handle_info))
+        .route(
+            "/api/devserver/info",
+            row(Verb::Get, "/api/devserver/info", get(handle_info)),
+        )
         // The launcher root the devserver serves has no `/api/health` of its own
         // (only the per-tenant routers under each workspace prefix do), so the
         // `--service` supervisor's watchdog probes `http://<addr>/api/health` and
         // must reach a live route here, not the root fallback's 404.
-        .route("/api/health", get(handle_health))
+        .route(
+            "/api/health",
+            row(Verb::Get, "/api/health", get(handle_health)),
+        )
         .with_state(state.clone());
     let authed = Router::new()
         .route(
             "/api/devserver/workspaces",
-            get(handle_list).post(handle_open),
+            row(
+                Verb::Get,
+                "/api/devserver/workspaces",
+                row(
+                    Verb::Post,
+                    "/api/devserver/workspaces",
+                    get(handle_list).post(handle_open),
+                ),
+            ),
         )
         .route(
             "/api/devserver/workspaces/{*prefix}",
-            delete(handle_forget).post(handle_set_workspace_on),
+            row(
+                Verb::Delete,
+                "/api/devserver/workspaces/{*prefix}",
+                row(
+                    Verb::Post,
+                    "/api/devserver/workspaces/{*prefix}",
+                    delete(handle_forget).post(handle_set_workspace_on),
+                ),
+            ),
         )
-        .route("/api/devserver/rotate-token", post(handle_rotate_token))
+        .route(
+            "/api/devserver/rotate-token",
+            row(
+                Verb::Post,
+                "/api/devserver/rotate-token",
+                post(handle_rotate_token),
+            ),
+        )
         .route(
             "/api/devserver/terminal-sessions/drain",
-            post(handle_terminal_sessions_drain),
+            row(
+                Verb::Post,
+                "/api/devserver/terminal-sessions/drain",
+                post(handle_terminal_sessions_drain),
+            ),
         )
         // Before the gate, so the bearer check answers a wrong method first.
         .method_not_allowed_fallback(crate::error::method_not_allowed)

@@ -58,7 +58,6 @@ mod preferences;
 #[cfg(test)]
 mod refusal_check;
 mod round_trip_bus;
-#[cfg(test)]
 mod route_authority;
 mod routes;
 mod self_writes;
@@ -163,38 +162,11 @@ use crate::terminal_sessions::{
     ControlSocketEnv, Registry as TerminalRegistry, RegistryConfig as TerminalRegistryConfig,
     TerminalProfilePrefs, TerminalProfilesResolver,
 };
-use auth::{auth_middleware, load_or_create_token, load_or_create_token_at, random_token};
+use auth::{load_or_create_token, load_or_create_token_at, random_token};
 use bus::{make_progress_broadcast, make_watch_bridge};
-use routes::{
-    api_backlinks, api_build_info, api_cloud_workspaces, api_create_diagram, api_create_draft,
-    api_create_file, api_create_terminal, api_delete_file, api_delete_session, api_delete_terminal,
-    api_discard_draft, api_doc_sync, api_doc_ws, api_draft_terminal_paths, api_excluded_dirs_get,
-    api_excluded_dirs_put, api_extensions, api_fs_graph, api_fs_transfer, api_get_config,
-    api_get_contacts, api_get_mentions, api_get_session, api_get_workspace, api_graph,
-    api_headings, api_health, api_index_rebuild, api_index_status, api_indexing_state,
-    api_inspect_draft, api_inspector, api_language_graph, api_link_targets, api_links,
-    api_list_drafts, api_list_files, api_list_sessions, api_list_windows, api_metadata_export,
-    api_metadata_import, api_move, api_open, api_patch_config, api_post_attachment,
-    api_post_contacts_import, api_preflight, api_preflight_decision, api_promote_draft,
-    api_put_session, api_read_file, api_report_dir, api_report_file, api_report_prefix,
-    api_reports_disable, api_reports_enable, api_reports_state, api_resolve_link,
-    api_resolve_session_conflict, api_restart_terminal, api_scene_ws, api_screensaver_clear_pin,
-    api_screensaver_patch, api_screensaver_set_pin, api_screensaver_state, api_screensaver_verify,
-    api_search_content, api_search_files, api_search_workspace, api_session_handover_reply,
-    api_set_terminal_broadcast, api_storage_reset, api_survey_reply, api_team_config_read,
-    api_team_config_write, api_terminal_next_name, api_terminal_shells, api_terminal_tmux_request,
-    api_terminal_ws, api_terminals_roster, api_upload_file, api_window_reply,
-    api_workspace_bootstrap, api_write_file, extension_response_policy, proxy_extension,
-    proxy_extension_root, spawn_roster_broadcaster, ws_upgrade,
-};
-#[cfg(feature = "embeddings")]
-use routes::{
-    api_semantic_disable, api_semantic_download, api_semantic_enable, api_semantic_model_patch,
-    api_semantic_models, api_semantic_state,
-};
+use routes::spawn_roster_broadcaster;
 use signal::{graceful_serve, now_unix_secs, spawn_idle_watcher};
 use state::{AppState, WorkspaceCell};
-use static_assets::serve_static;
 // The terminal-session registry lives in chan-library. Re-export it at the
 // crate root so the route layer reaches it as `crate::terminal_sessions::…`.
 pub(crate) use chan_library::terminal_sessions;
@@ -206,17 +178,12 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use axum::extract::DefaultBodyLimit;
-use axum::middleware;
-use axum::routing::{any, delete, get, patch, post, put};
 use axum::Router;
 use chan_workspace::{
     Library, ProgressCallback, ProgressEvent, ProgressStage, WatchEvent, Workspace,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
-use tower_http::compression::CompressionLayer;
-use tower_http::trace::TraceLayer;
 
 /// Both tenant routers hide extension path capabilities and query bearers
 /// from the request span through the redacting formatter.
@@ -1429,12 +1396,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // route reachable at `/foo<route>` without changing any handler.
     // axum strips the prefix from the inner URI, so handlers continue
     // to see paths starting with `/api`, `/ws`, etc.
-    let inner = match tenant {
-        TenantKind::Workspace {
-            extension_catalog, ..
-        } => router_with_extensions(state.clone(), extension_catalog),
-        TenantKind::Terminal { .. } => terminal_router(state.clone()),
-    };
+    let inner = path_gate::host::tenant_router(&state, &tenant);
     let app = if config.prefix.is_empty() {
         inner
     } else {
@@ -1581,195 +1543,11 @@ const FS_CREATE_BODY_LIMIT: usize = 16 * 1024 * 1024;
 /// pushes at update boundaries to stay under it.
 const DOC_SYNC_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// Slim sibling of [`router_with_extensions`] for a workspace-less terminal
-/// tenant.
-///
-/// Mounts ONLY the routes a terminal-only SPA needs: the terminal PTY
-/// surface (ws + CRUD + restart), the per-window session blob, the
-/// event/pane `/ws` bus, build-info / health, and the SPA shell
-/// fallback. No file / graph / index / drafts / contacts / inspector /
-/// settings route is present (they all require a live workspace), so a stray
-/// workspace-content request 404s. Auth + serve_static are layered identically to
-/// [`router_with_extensions`] so `/api/*` stays tokened -- a PTY is shell
-/// access.
+/// The terminal tenant's router as a test builds it
+/// ([`path_gate::host::tenant_router`] is what a tenant serves).
+#[cfg(test)]
 fn terminal_router(state: Arc<AppState>) -> Router {
-    let api = Router::new()
-        .route("/api/terminal/ws", get(api_terminal_ws))
-        // Per-tenant Terminal-N name sequence: standalone terminal windows
-        // share this one tenant -> one global sequence. The full router
-        // mounts the same route for per-workspace sequences.
-        .route("/api/terminal/next-name", get(api_terminal_next_name))
-        // Selectable shells. Mounted here as well as on the full router: a
-        // terminal-only window is served by THIS one and is the likeliest
-        // place to want a profile picker.
-        .route("/api/terminal/shells", get(api_terminal_shells))
-        // Cross-window roster seed; live updates ride the `/ws` bus.
-        .route("/api/terminals/roster", get(api_terminals_roster))
-        .route("/api/terminals", post(api_create_terminal))
-        .route("/api/terminals/{session}", delete(api_delete_terminal))
-        .route(
-            "/api/terminals/{session}/restart",
-            post(api_restart_terminal),
-        )
-        // Cross-window broadcast toggle (Group broadcast / per-row, other windows).
-        .route(
-            "/api/terminals/{session}/broadcast",
-            post(api_set_terminal_broadcast),
-        )
-        .route(
-            "/api/terminals/{session}/tmux-request",
-            post(api_terminal_tmux_request),
-        )
-        // Standalone-terminal file transfer: `cs upload` / `cs download` from a
-        // workspace-less terminal land here (cwd / shell-uid scoped). The
-        // handlers re-root the path at `/` and pre-flight read/write access.
-        .route(
-            "/api/fs/upload",
-            post(crate::routes::transfer::api_terminal_upload_file)
-                .layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/api/transfers/cancel",
-            post(crate::routes::transfer::api_cancel_transfer),
-        )
-        .route(
-            "/api/fs/{*path}",
-            get(crate::routes::transfer::api_terminal_read_file),
-        )
-        // Standalone Files application over `state.standalone_files`. Every
-        // handler snapshots that bundle and answers 404 on a tenant that did
-        // not construct it, so the unconditional mounts are safe on control
-        // terminals too. The bare-GET read and the `?app=files` upload are
-        // NOT mounted here: those paths belong to the transfer handlers
-        // above (axum refuses a duplicate method+path at build time), which
-        // dispatch into the Files lanes internally.
-        .route(
-            "/api/fs/context",
-            get(crate::routes::standalone_fs::api_standalone_fs_context),
-        )
-        .route(
-            "/api/fs",
-            get(crate::routes::standalone_fs::api_standalone_list_files),
-        )
-        .route(
-            "/api/fs",
-            post(crate::routes::standalone_fs::api_standalone_create_file)
-                .layer(DefaultBodyLimit::max(FS_CREATE_BODY_LIMIT)),
-        )
-        // The progressive raw-text sink owns the semantic limit
-        // (max(existing size, TEXT_WRITE_LIMIT)); a fixed framework cap
-        // would reject a valid legacy-file shrink before it reaches that
-        // policy, same as the workspace mount.
-        .route(
-            "/api/fs/{*path}",
-            put(crate::routes::standalone_fs::api_standalone_write_file)
-                .layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/api/fs/{*path}",
-            delete(crate::routes::standalone_fs::api_standalone_delete_file),
-        )
-        .route(
-            "/api/move",
-            post(crate::routes::standalone_fs::api_standalone_move),
-        )
-        .route(
-            "/api/fs/transfer",
-            post(crate::routes::standalone_fs::api_standalone_fs_transfer),
-        )
-        // Same attachment cap as the workspace mount so an upload passing
-        // the editor's client-side preflight also passes here.
-        .route(
-            "/api/attachments",
-            post(crate::routes::standalone_fs::api_standalone_post_attachment)
-                .layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
-        )
-        // Per-library drafts over `state.standalone_files.drafts`. Same
-        // wire shapes as the workspace draft routes; paths are mini wire
-        // paths, so draft content rides the `/api/fs` lanes above. Each
-        // handler answers 404 on a tenant that serves no drafts, so the
-        // unconditional mounts are safe on control terminals too.
-        .route(
-            "/api/drafts/new",
-            post(crate::routes::standalone_drafts::api_standalone_create_draft),
-        )
-        .route(
-            "/api/diagrams/new",
-            post(crate::routes::standalone_drafts::api_standalone_create_diagram),
-        )
-        .route(
-            "/api/drafts/inspect",
-            post(crate::routes::standalone_drafts::api_standalone_inspect_draft),
-        )
-        .route(
-            "/api/drafts/discard",
-            post(crate::routes::standalone_drafts::api_standalone_discard_draft),
-        )
-        .route(
-            "/api/drafts/promote",
-            post(crate::routes::standalone_drafts::api_standalone_promote_draft),
-        )
-        .route("/api/build-info", get(api_build_info))
-        .route("/api/metrics", get(crate::routes::metrics::api_metrics))
-        .route("/api/health", get(api_health))
-        // Global preferences: Settings opens the shared configuration surface,
-        // which reads and writes the `terminal` sub-config here. Both handlers
-        // are workspace-free (editor_prefs + server_config + the registry
-        // view), so they are safe on the slim tenant. PATCH skips the tunnel
-        // settings_guard: a terminal window is always a local desktop mount,
-        // never a tunnel run.
-        .route("/api/config", get(api_get_config).patch(api_patch_config))
-        // Per-window layout blob: the terminal SPA persists its split /
-        // tab layout here keyed by `?w=<window-label>`, same contract as
-        // workspace mode.
-        .route(
-            "/api/session",
-            get(api_get_session)
-                .put(api_put_session)
-                .delete(api_delete_session),
-        )
-        .route("/api/sessions", get(api_list_sessions))
-        .route("/api/session/resume", post(routes::api_resume_client))
-        // Window enumeration (connected / saved), each row stamped with
-        // the desktop's OS title. No desktop or web frontend fetches it:
-        // the desktop's Window menu and `cs window list` read the
-        // library's window records.
-        .route("/api/windows", get(api_list_windows))
-        // Blocked-CLI reply routes: the SPA completes `cs pane`
-        // (window bus) and `cs terminal survey` (survey bus) round
-        // trips here. Both buses are workspace-free, and the terminal
-        // tenant's control socket parks on the same Arcs. `cs paste`
-        // rides the same window bus and its reply carries a base64 image,
-        // so the body limit is raised past axum's 2 MiB default to clear
-        // a `MAX_CLIPBOARD_BYTES` payload (else a normal photo 413s).
-        .route(
-            "/api/window/reply",
-            post(api_window_reply).layer(DefaultBodyLimit::max(
-                chan_shell::MAX_CONTROL_REQUEST_BYTES as usize,
-            )),
-        )
-        .route("/api/survey/reply", post(api_survey_reply))
-        // cs session handover reply: the leader accepts/rejects a parked
-        // `cs session handover`, unblocking the requester's CLI.
-        .route(
-            "/api/session/handover/reply",
-            post(api_session_handover_reply),
-        )
-        // Events / broadcast / pane bus.
-        .route("/ws", get(ws_upgrade));
-    let app = Router::new()
-        .merge(api)
-        .fallback(serve_static)
-        .method_not_allowed_fallback(crate::error::method_not_allowed)
-        .layer(TraceLayer::new_for_http().make_span_with(redacted_request_span))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ))
-        .with_state(state);
-    #[cfg(test)]
-    let app = crate::refusal_check::check(app);
-    app
+    path_gate::host::test_terminal_router(&state)
 }
 
 /// chan-server's implementation of chan-library's tenant-construction boundary.
@@ -2412,321 +2190,20 @@ async fn cancel_reindex_at_shutdown(
     }
 }
 
+/// The workspace tenant's router with no extension, as a test builds it.
 #[cfg(test)]
 fn router(state: Arc<AppState>) -> Router {
     router_with_extensions(state, extensions::empty_catalog())
 }
 
+/// The workspace tenant's router as a test builds it
+/// ([`path_gate::host::tenant_router`] is what a tenant serves).
+#[cfg(test)]
 fn router_with_extensions(
     state: Arc<AppState>,
     extension_catalog: Arc<extensions::ExtensionCatalog>,
 ) -> Router {
-    let extension_tenant = extensions::ExtensionTenantContext {
-        scope: state.instance_id.clone(),
-        shutdown_rx: state.shutdown_rx.clone(),
-    };
-    // ---- Settings-write gate ----------------------------------------
-    //
-    // Refused with 403 by `tunnel_guard::settings_guard` on a
-    // `--no-settings` serve (kiosk / shared workstation). Reads of the
-    // same areas stay open via the main router below; the SPA can still
-    // populate values in view mode. The middleware runs as a route_layer
-    // on this sub-router so it fires before the JSON / query extractors
-    // and a malformed body cannot leak the request schema via 422.
-    let settings_writes = Router::new()
-        .route("/api/config", patch(api_patch_config))
-        .route("/api/storage/reset", post(api_storage_reset))
-        .route("/api/index/rebuild", post(api_index_rebuild));
-    // Per-workspace semantic-search write endpoints. Same
-    // settings-gated lane as `/api/index/rebuild` since flipping
-    // the workspace's `semantic_enabled` is a settings change and the
-    // download path mutates the per-machine model cache.
-    #[cfg(feature = "embeddings")]
-    let settings_writes = settings_writes
-        .route("/api/index/semantic/enable", post(api_semantic_enable))
-        .route("/api/index/semantic/disable", post(api_semantic_disable))
-        .route("/api/index/semantic/download", post(api_semantic_download))
-        .route("/api/index/semantic/model", patch(api_semantic_model_patch));
-    // Reports feature toggle endpoints. Mirror the
-    // semantic shape but NOT gated on `embeddings`; reports are
-    // part of the BM25-only baseline. Settings-writes lane because
-    // flipping the toggle is a settings change.
-    let settings_writes = settings_writes
-        .route("/api/index/reports/enable", post(api_reports_enable))
-        .route("/api/index/reports/disable", post(api_reports_disable));
-    // Screensaver overlay state + PIN endpoints.
-    // PATCH/state, POST/pin, DELETE/pin land in settings-writes.
-    // POST/verify is a read-side action (checks the stored hash)
-    // so it stays in the unrestricted lane below; non-owners
-    // can still trigger the verify path to dismiss the overlay.
-    let settings_writes = settings_writes
-        .route("/api/screensaver/state", patch(api_screensaver_patch))
-        .route("/api/screensaver/pin", post(api_screensaver_set_pin))
-        .route("/api/screensaver/pin", delete(api_screensaver_clear_pin));
-    let settings_writes = settings_writes.route("/api/metadata/export", post(api_metadata_export));
-    let settings_writes = settings_writes.route(
-        "/api/metadata/import",
-        post(api_metadata_import).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
-    );
-    // Before the gate, so the settings gate answers a wrong method first.
-    let settings_writes =
-        settings_writes.method_not_allowed_fallback(crate::error::method_not_allowed);
-    let settings_writes = settings_writes.route_layer(middleware::from_fn_with_state(
-        state.clone(),
-        tunnel_guard::settings_guard,
-    ));
-
-    // ---- Open routes ------------------------------------------------
-    //
-    // Everything not in the gated sub-router above: read-only
-    // endpoints, workspace-content writes (allowed in tunnel mode by
-    // design), and per-window session storage.
-    let api = Router::new()
-        .route("/api/workspace", get(api_get_workspace))
-        .route("/api/workspace/bootstrap", get(api_workspace_bootstrap))
-        .route("/api/cloud-workspaces", get(api_cloud_workspaces))
-        .route("/api/fs", get(api_list_files))
-        .route(
-            "/api/fs",
-            post(api_create_file).layer(DefaultBodyLimit::max(FS_CREATE_BODY_LIMIT)),
-        )
-        .route(
-            "/api/fs/upload",
-            post(api_upload_file).layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/api/transfers/cancel",
-            post(crate::routes::transfer::api_cancel_transfer),
-        )
-        // Draft files live in a sidecar root and need a tagged root and
-        // lifetime ID for file reads and writes.
-        .route("/api/drafts", get(api_list_drafts))
-        .route("/api/drafts/new", post(api_create_draft))
-        .route("/api/diagrams/new", post(api_create_diagram))
-        .route("/api/drafts/inspect", post(api_inspect_draft))
-        .route("/api/drafts/discard", post(api_discard_draft))
-        .route("/api/drafts/promote", post(api_promote_draft))
-        .route("/api/drafts/terminal-paths", post(api_draft_terminal_paths))
-        .route(
-            "/api/session-conflicts/resolve",
-            post(api_resolve_session_conflict),
-        )
-        // Path-based chan-team.toml read/write for the Team Work
-        // dialog's New/Load flow.
-        // Deliberately outside the workspace sandbox (user path,
-        // default /tmp); see routes/team_config.rs module docs.
-        .route("/api/team-config/read", post(api_team_config_read))
-        .route("/api/team-config/write", post(api_team_config_write))
-        // cs terminal survey reply: completes the parked survey
-        // oneshot on the survey bus.
-        .route("/api/survey/reply", post(api_survey_reply))
-        // cs pane / cs paste reply: completes the parked window-bus oneshot
-        // with the SPA's layout snapshot or clipboard payload. The clipboard
-        // reply carries a base64 image, so the body limit clears a
-        // `MAX_CLIPBOARD_BYTES` payload past axum's 2 MiB default.
-        .route(
-            "/api/window/reply",
-            post(api_window_reply).layer(DefaultBodyLimit::max(
-                chan_shell::MAX_CONTROL_REQUEST_BYTES as usize,
-            )),
-        )
-        // Command-launcher Open: `cs open` semantics over HTTP (Contract C).
-        // Workspace tenants only (a standalone terminal has no workspace to
-        // open into); tunnel-reachable by design, see routes/open.rs.
-        .route("/api/open", post(api_open))
-        // cs session handover reply: the leader accepts/rejects a parked
-        // `cs session handover`, unblocking the requester's CLI.
-        .route(
-            "/api/session/handover/reply",
-            post(api_session_handover_reply),
-        )
-        .route(
-            "/api/fs/{*path}",
-            get(api_read_file).delete(api_delete_file),
-        )
-        // The progressive raw-text sink owns the semantic limit:
-        // max(existing size, TEXT_WRITE_LIMIT). Any fixed framework
-        // cap would reject a valid legacy-file shrink before it reaches
-        // that policy and its atomic cleanup path.
-        .route(
-            "/api/fs/{*path}",
-            put(api_write_file).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/api/move", post(api_move))
-        .route("/api/fs/transfer", post(api_fs_transfer))
-        .route("/api/search/files", get(api_search_files))
-        .route("/api/search/content", get(api_search_content))
-        .route("/api/search/workspace", post(api_search_workspace))
-        .route("/api/index/status", get(api_index_status))
-        .route("/api/indexing/state", get(api_indexing_state))
-        // Per-workspace directory blocklist (additions on top of the global
-        // baseline). PUT re-walks off the executor via the indexer.
-        .route(
-            "/api/index/excluded-dirs",
-            get(api_excluded_dirs_get).put(api_excluded_dirs_put),
-        )
-        // First-boot workspace readiness for the locked OverlayShell:
-        // poll the snapshot, submit a step decision.
-        .route("/api/preflight", get(api_preflight))
-        .route("/api/preflight/decision", post(api_preflight_decision))
-        .route("/api/link-targets", get(api_link_targets))
-        .route("/api/resolve-link", get(api_resolve_link))
-        .route("/api/headings/{*path}", get(api_headings))
-        .route("/api/links", get(api_links))
-        // The whole workspace's graph is megabytes of JSON that repeats its
-        // keys and paths, and a window fetches it again after every change.
-        // A client that accepts gzip is sent a small fraction of it.
-        .route(
-            "/api/graph",
-            get(api_graph).layer(CompressionLayer::new().gzip(true)),
-        )
-        .route("/api/graph/languages", get(api_language_graph))
-        .route("/api/fs-graph", get(api_fs_graph))
-        .route("/api/inspector", get(api_inspector))
-        // Prefix-matched mention completion. Editor
-        // queries this to surface `@@<Name>` references across the
-        // broader markdown corpus (not just contacts).
-        .route("/api/mentions", get(api_get_mentions))
-        .route("/api/backlinks/{*path}", get(api_backlinks))
-        .route("/api/report/file", get(api_report_file))
-        .route("/api/report/prefix", get(api_report_prefix))
-        .route("/api/report/dir", get(api_report_dir))
-        .route("/api/config", get(api_get_config))
-        .route("/api/build-info", get(api_build_info))
-        .route("/api/metrics", get(crate::routes::metrics::api_metrics))
-        .route("/api/extensions", get(api_extensions))
-        // Session blob keyed by window id (?w=<id>). The frontend
-        // sends the window id as a query string (path-segment encode
-        // would force special-character escaping for free-form ids);
-        // the server matches that contract. GET on a missing key
-        // returns 204, not 404, since "no session yet" is the normal
-        // first-launch state.
-        .route(
-            "/api/session",
-            get(api_get_session)
-                .put(api_put_session)
-                .delete(api_delete_session),
-        )
-        .route("/api/sessions", get(api_list_sessions))
-        .route("/api/session/resume", post(routes::api_resume_client))
-        // Window enumeration (connected / saved), each row stamped with the
-        // desktop's OS title. No desktop or web frontend fetches it: the
-        // desktop's Window menu and `cs window list` read the library's
-        // window records.
-        .route("/api/windows", get(api_list_windows))
-        .route(
-            "/api/attachments",
-            // Image attachments cap. Axum's default body limit is
-            // 2 MiB, which rejects routine phone photos and
-            // screenshots; 50 MiB matches the editor's client-side
-            // pre-flight in `imageBubble.ts` so an upload that
-            // passes the browser check also passes here.
-            post(api_post_attachment).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
-        )
-        .route("/api/contacts", get(api_get_contacts))
-        // Google Contacts CSV exports run a few hundred KB for normal
-        // address books and into the low MB for power users. axum's
-        // 2 MB default would silently 413 the larger ones; cap at
-        // 32 MiB so we cover the realistic ceiling without inviting
-        // accidental DoS via huge uploads.
-        .route(
-            "/api/contacts/import",
-            post(api_post_contacts_import).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
-        )
-        .route("/api/health", get(api_health))
-        .route("/api/terminal/ws", get(api_terminal_ws))
-        // Live co-editing doc sessions: one duplex socket per (editor
-        // mount, document). Wire contract pinned in routes/doc.rs.
-        .route("/api/doc/ws", get(api_doc_ws))
-        // One exchange of that socket over HTTP, for a page that cannot
-        // hold one.
-        .route(
-            "/api/doc/sync",
-            post(api_doc_sync).layer(DefaultBodyLimit::max(DOC_SYNC_BODY_LIMIT)),
-        )
-        // Live Excalidraw scene sessions: one duplex socket per (canvas
-        // mount, scene). Wire contract pinned in routes/scene.rs.
-        .route("/api/scene/ws", get(api_scene_ws))
-        // Per-workspace Terminal-N sequence + cross-window roster seed.
-        // Same handlers as the slim terminal router; the per-tenant registry
-        // gives each workspace its own name sequence and roster.
-        .route("/api/terminal/next-name", get(api_terminal_next_name))
-        .route("/api/terminal/shells", get(api_terminal_shells))
-        .route("/api/terminals/roster", get(api_terminals_roster))
-        .route("/api/terminals", post(api_create_terminal))
-        .route("/api/terminals/{session}", delete(api_delete_terminal))
-        .route(
-            "/api/terminals/{session}/restart",
-            post(api_restart_terminal),
-        )
-        .route(
-            "/api/terminals/{session}/broadcast",
-            post(api_set_terminal_broadcast),
-        )
-        .route(
-            "/api/terminals/{session}/tmux-request",
-            post(api_terminal_tmux_request),
-        )
-        .route("/ws", get(ws_upgrade));
-    // Read-only semantic-search state. Gated on
-    // `embeddings` because the SemanticState payload + the
-    // `chan-workspace` resolver behind it only exist when the candle
-    // stack compiles in. Write routes (`enable` / `disable` /
-    // `download`) sit in `settings_writes` and merge below.
-    #[cfg(feature = "embeddings")]
-    let api = api
-        .route("/api/index/semantic/state", get(api_semantic_state))
-        .route("/api/index/semantic/models", get(api_semantic_models));
-    // Reports state is read-only + not settings-
-    // gated (read-only views can land in any lane).
-    let api = api.route("/api/index/reports/state", get(api_reports_state));
-    // Screensaver state + verify are read-side.
-    // /verify is unrestricted so non-owners can still unlock the
-    // overlay on shared-machine scenarios.
-    let api = api
-        .route("/api/screensaver/state", get(api_screensaver_state))
-        .route("/api/screensaver/verify", post(api_screensaver_verify));
-    let api = api.merge(settings_writes);
-    // Extension capability proxy. Over the gateway only the owner and a
-    // grantee reach it, as they reach every tenant route: the gateway binds
-    // an extension frame's link to the signed-in user who opened it and
-    // forwards the frame's requests as that user.
-    let extension_proxy = Router::new()
-        .route(
-            "/_chan/extensions/{id}/{capability}/",
-            any(proxy_extension_root),
-        )
-        .route(
-            "/_chan/extensions/{id}/{capability}/{*path}",
-            any(proxy_extension),
-        )
-        // Outermost on the namespace: every response leaving these
-        // routes carries the extension response policy so the
-        // opaque-origin frame reads true statuses instead of a CORS mask.
-        .route_layer(middleware::from_fn(extension_response_policy));
-    let api = api.merge(extension_proxy);
-    let app = Router::new()
-        .merge(api)
-        .fallback(serve_static)
-        .method_not_allowed_fallback(crate::error::method_not_allowed)
-        .layer(axum::Extension(extension_tenant))
-        .layer(axum::Extension(extension_catalog))
-        .layer(TraceLayer::new_for_http().make_span_with(redacted_request_span))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ))
-        .with_state(state);
-    #[cfg(test)]
-    let app = crate::refusal_check::check(app);
-    // Each request is a top-level operation of the path gate's checks.
-    #[cfg(test)]
-    let app = app.layer(middleware::from_fn(
-        |request: axum::extract::Request, next: middleware::Next| {
-            crate::path_gate::top_level(next.run(request))
-        },
-    ));
-    app
+    path_gate::host::test_workspace_router(&state, extension_catalog)
 }
 
 #[cfg(test)]

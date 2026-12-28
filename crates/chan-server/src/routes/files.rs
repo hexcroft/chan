@@ -11926,38 +11926,35 @@ mod write_tests {
 
     #[test]
     fn route_table_delegates_streaming_limits_to_semantic_sinks() {
-        let route_table = include_str!("../lib.rs");
+        // The tenants' routes are registered in the path gate's host module.
+        let route_table = include_str!("../path_gate/host.rs");
         // Four semantic sinks own the streaming limit, so this enumeration keeps the global count tied to reviewed routes.
         let semantic_sink_mounts = [
             (
                 "terminal upload via /api/fs",
-                r#".route(
-            "/api/fs/upload",
-            post(crate::routes::transfer::api_terminal_upload_file)
-                .layer(DefaultBodyLimit::disable()),
-        )"#,
+                r#"asm.post(
+                    "/api/fs/upload",
+                    crate::routes::transfer::api_terminal_upload_file,
+                )
+                .route_layer(DefaultBodyLimit::disable()),"#,
             ),
             (
                 "standalone write via /api/fs",
-                r#".route(
-            "/api/fs/{*path}",
-            put(crate::routes::standalone_fs::api_standalone_write_file)
-                .layer(DefaultBodyLimit::disable()),
-        )"#,
+                r#"asm.put(
+                    "/api/fs/{*path}",
+                    crate::routes::standalone_fs::api_standalone_write_file,
+                )
+                .route_layer(DefaultBodyLimit::disable()),"#,
             ),
             (
                 "workspace upload via /api/fs",
-                r#".route(
-            "/api/fs/upload",
-            post(api_upload_file).layer(DefaultBodyLimit::disable()),
-        )"#,
+                r#"asm.post("/api/fs/upload", api_upload_file)
+                    .route_layer(DefaultBodyLimit::disable()),"#,
             ),
             (
                 "workspace write via /api/fs",
-                r#".route(
-            "/api/fs/{*path}",
-            put(api_write_file).layer(DefaultBodyLimit::disable()),
-        )"#,
+                r#"asm.put("/api/fs/{*path}", api_write_file)
+                    .route_layer(DefaultBodyLimit::disable()),"#,
             ),
         ];
 
@@ -11977,10 +11974,21 @@ mod write_tests {
     #[test]
     fn the_files_alias_is_not_mounted() {
         // `/api/files` was a compatibility alias for the `/api/fs` content and
-        // transfer routes; nothing may mount it again. The refusal tests in
-        // lib.rs mention the alias in request URLs, so this pin matches the
-        // exact quoted mount literals rather than any occurrence.
-        let route_table = include_str!("../lib.rs");
+        // transfer routes; nothing may mount it again. The pin matches the
+        // exact quoted mount literals in the file that registers the tenants'
+        // routes, which it first shows to be that file by the mounts the
+        // alias stood for.
+        let route_table = include_str!("../path_gate/host.rs");
+        for mount in [
+            r#""/api/fs""#,
+            r#""/api/fs/upload""#,
+            r#""/api/fs/{*path}""#,
+        ] {
+            assert!(
+                route_table.contains(mount),
+                "the route table read here does not mount {mount}"
+            );
+        }
         for mount in [
             r#""/api/files""#,
             r#""/api/files/upload""#,
