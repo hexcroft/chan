@@ -2799,6 +2799,7 @@ export class SceneSession {
   /// one taken after the send or whose tab no entry holds included, reads the
   /// word as any session does: no entry ends a hold of it.
   private fileWent(): void {
+    this.takeHeldFramesWord();
     this.endNoFileWait();
     if (this.pushInFlight) this.clearPushInFlight("settled");
     if (heldByOwnMoveWith(this.tabId, this.holder())) {
@@ -3200,6 +3201,9 @@ export class SceneSession {
       this.endAnswerWait();
       return;
     }
+    // The frames held on the socket that closed are never taken over its
+    // snapshot (`takeHeldFramesWord`).
+    this.takeHeldFramesWord();
     this.clearAttachTimer();
     this.shadowAppStateVersion = null;
     this.maskedAppStateKeys.clear();
@@ -3244,7 +3248,33 @@ export class SceneSession {
     this.noFileDeferred = [];
   }
 
+  /// Read what the frames held behind a first snapshot kept for its file
+  /// say, where that snapshot will never be taken over them: the socket they
+  /// came on goes, the session ends or stops, or the file went. Each is the
+  /// authority's word and stands as when such a frame was read at once, in
+  /// their order. A flush: the file's time a save names, its error, and
+  /// whether the authority holds anything unwritten. An update: the version
+  /// a save names, and that what the authority has not written holds another
+  /// writer's change the buffer lacks (`handedUnwritten`): the board was
+  /// never handed it, and is handed nothing here. The list is emptied.
+  private takeHeldFramesWord(): void {
+    const held = this.noFileDeferred;
+    this.noFileDeferred = [];
+    for (const f of held) {
+      if (f.type === "flush") {
+        this.onFlush(f);
+      } else if (f.type === "update") {
+        this.tab.authorityVersion = f.version;
+        this.serverDirty = true;
+        this.handedUnwritten = true;
+      }
+    }
+  }
+
   private closeSocket(): void {
+    // The frames held on the socket that goes are never taken over its
+    // snapshot (`takeHeldFramesWord`).
+    this.takeHeldFramesWord();
     this.endNoFileWait();
     const w = this.ws;
     this.ws = null;
@@ -3399,7 +3429,11 @@ export class SceneSession {
           }
         }
         if (permanent) {
-          // With no push on the wire the refusal answers the attach.
+          // The stop reads whether the authority holds anything unwritten
+          // (`settleMarkAtEnd`), the frames held on this socket included
+          // (`takeHeldFramesWord`). With no push on the wire the refusal
+          // answers the attach.
+          this.takeHeldFramesWord();
           this.attachRefused = !pushOut;
           if (this.record.follow !== null) {
             this.handFollowToRecord(false);
@@ -3423,7 +3457,9 @@ export class SceneSession {
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume. No session of the server's is
-        // left to write what this one took (`settleMarkAtEnd`).
+        // left to write what this one took (`settleMarkAtEnd`), which reads
+        // the frames held on this socket first (`takeHeldFramesWord`).
+        this.takeHeldFramesWord();
         this.closedByServer = true;
         this.stopRetrying();
         this.setStatus("off");
@@ -3820,25 +3856,11 @@ export class SceneSession {
     // another life, and the push says nothing of that tab's save, close or
     // base.
     //
-    // A flush or an update held behind a first snapshot kept for its file
-    // came on this socket before the release, and a session let go takes
-    // nothing of that snapshot or of the frames behind it (below). What each
-    // says stands all the same, in their order, as when it was read at once,
-    // and decides whether the socket stays. A flush: the file's time a save
-    // from Source names, and whether the authority holds anything unwritten.
-    // An update: the version that save names, and that what the authority
-    // has not written holds another writer's change, which the buffer lacks
-    // (`handedUnwritten`): the board that leaves was never handed it. The
-    // board is handed nothing.
-    for (const f of this.noFileDeferred) {
-      if (f.type === "flush") {
-        this.onFlush(f);
-      } else if (f.type === "update") {
-        this.tab.authorityVersion = f.version;
-        this.serverDirty = true;
-        this.handedUnwritten = true;
-      }
-    }
+    // A session let go takes nothing of a first snapshot kept for its file
+    // or of the frames held behind it (below), but what the flushes and
+    // updates among them say stands, and decides whether the socket stays
+    // (`takeHeldFramesWord`).
+    this.takeHeldFramesWord();
     const flushOfOwnPush = this.serverDirty && this.boardAdopted && !this.handedUnwritten;
     const awaitAnswer = untilAnswered && this.record.follow === null && (this.pushInFlight || flushOfOwnPush) &&
       this.liveTab !== null && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
