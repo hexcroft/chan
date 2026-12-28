@@ -232,10 +232,6 @@ pub(crate) enum DraftCause {
     Recovery,
     /// The text a conflict resolution replaced, kept as a draft before the
     /// resolution let it go.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "only tests tell of a resolution's draft")
-    )]
     Resolution,
 }
 

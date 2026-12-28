@@ -17,7 +17,8 @@ use crate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
 use crate::doc_sessions::{
-    flush_session_under, flush_written_under, DocSession, HttpWriteError, Issue, Unflushed,
+    flush_session_under, flush_written_under, DocRefusal, DocResolved, DocSession, HttpWriteError,
+    Issue, SavedDraft, Unflushed,
 };
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
@@ -1641,7 +1642,7 @@ pub async fn api_read_file(
     // and the pin only as far as the disk read, never into the response body.
     let held = match state.doc_sessions.http_read(&path, None, None).await {
         Ok(crate::doc_sessions::DocRead::Live(view, _)) => {
-            return read_via_session(&workspace, view, &path, &query).await;
+            return read_via_session(&workspace, view, &path, &query, None).await;
         }
         Ok(crate::doc_sessions::DocRead::Cold { hold, may_label }) => (hold, may_label),
         Err(crate::path_gate::Busy) => return crate::error::path_busy_response(),
@@ -1649,7 +1650,7 @@ pub async fn api_read_file(
     if let Some(session) = state.scene_sessions.get(&path).filter(|s| !s.is_removed()) {
         let view = session.http_read_view();
         drop(held);
-        return read_via_session(&workspace, view, &path, &query).await;
+        return read_via_session(&workspace, view, &path, &query, None).await;
     }
     let range_header = headers
         .get(header::RANGE)
@@ -1965,6 +1966,16 @@ where
 /// history the session holds the text at ([`overwrite_unflushed_response`]):
 /// the conflict stands, and the person chooses again. A resolution refused
 /// before anything of it was recorded answers 409.
+///
+/// A document's resolution is admitted as a mutation of its path, which it
+/// claims ([`AppState::admit_mutation`]). A document's reload keeps the head
+/// it lets go as a draft first, where that head holds text the file lacks,
+/// and tells of it as a `recovered_draft` warning; its 200 names that draft
+/// as `saved_draft` (`draft`, `draft_id`), absent where it kept none. A reload
+/// over a gone file still answers 404, its draft told of by the warning
+/// alone. A reload over a file it cannot open or read, one whose draft is
+/// not proven durable, and one whose draft names are all taken are refused
+/// ([`doc_refusal_response`]), and a draft told of before the refusal stays.
 pub async fn api_resolve_session_conflict(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConflictResolutionBody>,
@@ -2019,37 +2030,38 @@ pub async fn api_resolve_session_conflict(
         let session = Arc::clone(&writer.session);
         // The resolve runs as a task of its own: a request dropped meanwhile
         // drops only its wait, so an overwrite still takes in its writer's
-        // answer, and a reload still records the state it leaves.
+        // answer, and a reload still records the state it leaves. Its answer
+        // is what the session did, or the response of a refusal.
         let resolving = crate::routes::run_to_end("resolution", {
             let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
             let (action, chosen) = (body.action, chosen.clone());
             async move {
                 let session = &writer.session;
-                let Ok(lease) = state
-                    .gate
-                    .admit(
-                        crate::path_gate::Op::Resolve,
-                        vec![session.path.clone()],
-                        None,
-                    )
-                    .await
-                else {
-                    return None;
-                };
+                // The claim lives until the task ends, past the lease the
+                // session takes.
+                let admitted = admit_mutation(
+                    &state,
+                    &workspace,
+                    crate::path_gate::Op::Resolve,
+                    std::slice::from_ref(&session.path),
+                    &[],
+                    None,
+                )
+                .await?;
                 if editors_closing(&state) {
-                    return Some(Ok(Resolution::Frozen));
+                    return Ok(Resolution::Frozen.into());
                 }
                 if !state
                     .doc_sessions
                     .get(&session.path)
                     .is_some_and(|live| Arc::ptr_eq(session, &live))
                 {
-                    return Some(Ok(Resolution::Closed));
+                    return Ok(Resolution::Closed.into());
                 }
                 if session.is_removed()
                     && crate::doc_sessions::file_is_back(&workspace, &session.path).await
                 {
-                    return Some(Ok(Resolution::Stale));
+                    return Ok(Resolution::Stale.into());
                 }
                 let editors = state.doc_sessions.freezes();
                 match action {
@@ -2061,39 +2073,38 @@ pub async fn api_resolve_session_conflict(
                     // the reaper may close the session.
                     // Both run under the resolve's lease, which their io lock
                     // and their flush take a share of.
-                    ConflictResolutionAction::Reload => Some(Ok(session
+                    ConflictResolutionAction::Reload => session
                         .reload_from_disk_under(
                             &workspace,
                             &state.self_writes,
                             editors,
                             &chosen,
-                            lease,
+                            &state.doc_sessions.resolve_env(),
+                            admitted.lease,
                         )
-                        .await)),
-                    ConflictResolutionAction::Overwrite => Some(
-                        session
-                            .overwrite_conflict_under(
-                                &workspace,
-                                &state.self_writes,
-                                editors,
-                                &chosen,
-                                lease,
-                            )
-                            .await,
-                    ),
+                        .await
+                        .map_err(doc_refusal_response),
+                    ConflictResolutionAction::Overwrite => session
+                        .overwrite_conflict_under(
+                            &workspace,
+                            &state.self_writes,
+                            editors,
+                            &chosen,
+                            admitted.lease,
+                        )
+                        .await
+                        .map(DocResolved::from)
+                        .map_err(overwrite_unflushed_response),
                 }
             }
         });
-        // None: the path gate did not admit the resolve in time, and nothing
-        // was resolved.
         let resolved = match resolving.await {
-            Ok(Some(Ok(resolved))) => resolved,
-            Ok(Some(Err(unflushed))) => return overwrite_unflushed_response(unflushed),
-            Ok(None) => return crate::error::path_busy_response(),
+            Ok(Ok(resolved)) => resolved,
+            Ok(Err(refused)) => return refused,
             Err(failed) => return failed.into_response(),
         };
-        match resolved {
-            Resolution::Resolved => {}
+        let saved_draft = match resolved.resolution {
+            Resolution::Resolved => resolved.saved_draft,
             Resolution::Frozen => return editors_frozen_response("resolution"),
             Resolution::Closed => return session_closed_response("resolution"),
             Resolution::Stale => return stale_resolution_response("document"),
@@ -2103,7 +2114,7 @@ pub async fn api_resolve_session_conflict(
                     "document session conflict could not be resolved".into(),
                 )
             }
-        }
+        };
         // A reload that found the file gone let the session's text go and
         // left the session removed, which serves no read: the answer is the
         // disk's, as a read of the path gets, so a gone file is 404 and the
@@ -2116,6 +2127,7 @@ pub async fn api_resolve_session_conflict(
             session.http_read_view(),
             &path,
             &ReadFileQuery::default(),
+            saved_draft,
         )
         .await;
     }
@@ -2190,6 +2202,7 @@ pub async fn api_resolve_session_conflict(
             session.http_read_view(),
             &path,
             &ReadFileQuery::default(),
+            None,
         )
         .await;
     }
@@ -2219,12 +2232,14 @@ pub(crate) fn is_active_content_path(path: &str) -> bool {
 /// authority content under the session CAS token, in whichever of the
 /// three read modes the query picked. The wire shapes are those of the
 /// disk path with the authority's version filled in and, for a document
-/// session, the id of its history.
+/// session, the id of its history. A resolution's answer names the draft it
+/// kept of the text it let go, `saved_draft`, in its JSON body.
 async fn read_via_session(
     workspace: &Arc<chan_workspace::Workspace>,
     view: HttpReadView,
     path: &str,
     query: &ReadFileQuery,
+    saved_draft: Option<SavedDraft>,
 ) -> Response {
     let HttpReadView {
         content,
@@ -2316,21 +2331,34 @@ async fn read_via_session(
         }
         return ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response();
     }
-    Json(FileResponse {
-        path_class,
-        path: path.to_string(),
-        content,
-        mtime,
-        mtime_ns,
-        authority_version: Some(authority_version),
-        authority_epoch: epoch,
-        disk_conflicted,
-        conflict_disk_mtime_ns,
-        conflict_disk_side,
-        writable,
-        max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
+    Json(SessionFileResponse {
+        file: FileResponse {
+            path_class,
+            path: path.to_string(),
+            content,
+            mtime,
+            mtime_ns,
+            authority_version: Some(authority_version),
+            authority_epoch: epoch,
+            disk_conflicted,
+            conflict_disk_mtime_ns,
+            conflict_disk_side,
+            writable,
+            max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
+        },
+        saved_draft,
     })
     .into_response()
+}
+
+/// A session's JSON read: the disk path's shape, and the draft a
+/// resolution's answer names, absent where it kept none.
+#[derive(Serialize)]
+struct SessionFileResponse {
+    #[serde(flatten)]
+    file: FileResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_draft: Option<SavedDraft>,
 }
 
 async fn stream_read_file_response(
@@ -6183,6 +6211,39 @@ fn stale_resolution_response(kind: &str) -> Response {
         StatusCode::CONFLICT,
         format!("the {kind} changed since this choice was asked; nothing was resolved"),
         "stale_resolution",
+        serde_json::json!({}),
+    )
+}
+
+/// The refusal of a document's resolution that took nothing
+/// ([`DocRefusal`]): 409 `resolution_disk_unreadable` for a file it cannot
+/// open or read, `resolution_draft_unproven` for a draft of the text it would
+/// let go that is not known to be durable, and
+/// `resolution_draft_names_exhausted` where every name that draft may take
+/// is held; any other error of the draft's keep as that error answers. The
+/// conflict and the session's text stay, and the person chooses again.
+fn doc_refusal_response(refusal: DocRefusal) -> Response {
+    let (error, code) = match refusal {
+        DocRefusal::Unreadable => (
+            "the file could not be opened or read; nothing was resolved",
+            "resolution_disk_unreadable",
+        ),
+        DocRefusal::Unproven => (
+            "the draft of the text this resolution would replace is not known to be saved; \
+             nothing was resolved",
+            "resolution_draft_unproven",
+        ),
+        DocRefusal::NamesExhausted => (
+            "every name for a draft of the text this resolution would replace is taken; \
+             nothing was resolved",
+            "resolution_draft_names_exhausted",
+        ),
+        DocRefusal::Chan(error) => return err_from(&error),
+    };
+    err_code(
+        StatusCode::CONFLICT,
+        error.into(),
+        code,
         serde_json::json!({}),
     )
 }
@@ -25731,7 +25792,7 @@ mod scene_divert_tests {
 
     /// A resolve that names what the page decided over: the session's
     /// version and, where given, the session object that counts it.
-    async fn resolve_over(
+    pub(super) async fn resolve_over(
         state: &std::sync::Arc<crate::state::AppState>,
         path: &str,
         action: &str,
@@ -28494,8 +28555,10 @@ mod text_safety_tests {
     use serde_json::{json, Value};
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::doc_divert_tests::{divert_app, http};
+    use super::doc_divert_tests::{body_json, divert_app, http};
+    use super::scene_divert_tests::resolve_over;
     use super::WriteFileQuery;
+    use crate::collab_sessions::{DraftCause, RecoveryNotice};
     use crate::doc_sessions::changes::UpdateJson;
     use crate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry, HeldWrite};
     use crate::extract::Path as AxumPath;
@@ -41511,6 +41574,568 @@ mod text_safety_tests {
             "(the reload's answer, its body, the session (removed, conflicted, text))"
         );
         drop(page);
+    }
+
+    // ---- a reload's draft of the text it lets go -------------------------
+
+    /// Every frame a named page's socket was sent since its last look.
+    fn drain_wire(items: &mut UnboundedReceiver<crate::doc_sessions::OutItem>) -> Vec<Value> {
+        use crate::doc_sessions::OutItem;
+        let mut out = Vec::new();
+        while let Ok(item) = items.try_recv() {
+            let (OutItem::Frame(frame) | OutItem::ErrorClose { frame, .. }) = item;
+            out.push(serde_json::from_str(&frame).unwrap());
+        }
+        out
+    }
+
+    /// What a page heard: an `updates` frame by its author, a `conflict`
+    /// frame by whether it is active, any other by its type.
+    fn heard(frames: Vec<Value>) -> Vec<String> {
+        frames
+            .iter()
+            .map(|frame| match frame["type"].as_str() {
+                Some("updates") => format!("updates {}", frame["updates"][0]["clientID"]),
+                Some("conflict") => format!("conflict {}", frame["active"]),
+                kind => kind.unwrap_or("untyped").to_string(),
+            })
+            .collect()
+    }
+
+    /// Leave `session` holding `mine` in conflict with its file's `theirs`.
+    fn conflict_over(
+        session: &crate::doc_sessions::DocSession,
+        workspace: &chan_workspace::Workspace,
+        mine: &str,
+        theirs: &str,
+    ) {
+        session.apply_replace("$test", mine).unwrap();
+        workspace.write_text("a.md", theirs).unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        session.test_force_conflict(theirs.into(), &stat);
+    }
+
+    /// A session of `a.md` holding `mine` in conflict with its file's
+    /// `theirs`, with an unnamed page and a named one attached, each with
+    /// the frames it was sent until then taken.
+    async fn conflicted_pages(
+        state: &Arc<AppState>,
+        mine: &str,
+        theirs: &str,
+    ) -> (
+        (DocAttachHandle, UnboundedReceiver<String>),
+        (
+            DocAttachHandle,
+            UnboundedReceiver<crate::doc_sessions::OutItem>,
+        ),
+    ) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut unnamed = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let mut frames = unnamed.take_frames();
+        let mut named = state
+            .doc_sessions
+            .attach_wire(&workspace, "a.md", "w2", None, Some("page"), None, false)
+            .await
+            .unwrap();
+        let mut items = named.take_items();
+        conflict_over(unnamed.session(), &workspace, mine, theirs);
+        drain(&mut frames);
+        drain_wire(&mut items);
+        ((unnamed, frames), (named, items))
+    }
+
+    /// The drafts of `workspace`, each by its name and its `draft.md`.
+    fn drafts_of(workspace: &chan_workspace::Workspace) -> Vec<(String, Option<String>)> {
+        workspace
+            .list_drafts()
+            .unwrap()
+            .into_iter()
+            .map(|draft| {
+                let primary = workspace.drafts_dir().join(&draft.name).join("draft.md");
+                (draft.name, std::fs::read_to_string(primary).ok())
+            })
+            .collect()
+    }
+
+    /// A reload of `a.md` that names nothing the page was shown.
+    async fn reload_unnamed(state: &Arc<AppState>) -> (StatusCode, Value) {
+        http(
+            state,
+            "POST",
+            "/api/session-conflicts/resolve",
+            &json!({ "path": "a.md", "action": "reload" }).to_string(),
+        )
+        .await
+    }
+
+    /// A reload of a conflicted head that differs from the file keeps that
+    /// head as a draft before it lets it go, tells of the draft as one the
+    /// resolution kept, and names it in its answer. The draft is not retired:
+    /// a pin on it is taken. Every page hears the reload's frames, the same
+    /// for a named page and an unnamed one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_drafts_a_dirty_head_and_announces_it() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let ((unnamed, mut frames), (_named, mut items)) =
+            conflicted_pages(&state, "mine\n", "theirs\n").await;
+        let session = Arc::clone(unnamed.session());
+        let shown = session.http_read_view();
+        let response = resolve_over(
+            &state,
+            "a.md",
+            "reload",
+            shown.authority_version,
+            shown.epoch.as_deref(),
+        )
+        .await;
+        let status = response.status();
+        let body = body_json(response).await;
+        let saved = body.get("saved_draft").cloned().unwrap_or(Value::Null);
+        let draft_id = saved["draft_id"].as_str().unwrap_or_default().to_string();
+        let after = session.http_read_view();
+        let pinned = (!draft_id.is_empty())
+            .then(|| workspace.pin_draft("recovered-a.md", &draft_id).is_ok());
+        let ended = vec![
+            "updates \"$disk\"".to_string(),
+            "conflict false".to_string(),
+            "flush".to_string(),
+        ];
+        assert_eq!(
+            (
+                status,
+                saved,
+                state.doc_sessions.recovery_notices(),
+                drafts_of(&workspace),
+                (after.content, after.authority_version),
+                heard(drain_wire(&mut items)),
+                heard(drain(&mut frames)),
+                pinned,
+            ),
+            (
+                StatusCode::OK,
+                json!({ "draft": "recovered-a.md", "draft_id": draft_id }),
+                vec![RecoveryNotice::Draft {
+                    path: "a.md".into(),
+                    draft: "recovered-a.md".into(),
+                    draft_id: draft_id.clone(),
+                    cause: DraftCause::Resolution,
+                }],
+                vec![("recovered-a.md".to_string(), Some("mine\n".to_string()))],
+                ("theirs\n".to_string(), shown.authority_version + 1),
+                ended.clone(),
+                ended,
+                Some(true),
+            ),
+            "(the reload's answer, its saved_draft, the notices, the drafts (name, draft.md), \
+             the session's text and version, what the named page heard, what the unnamed page \
+             heard, a pin on the draft taken)"
+        );
+    }
+
+    /// A reload keeps no draft where it lets no text go that the file lacks:
+    /// a clean session's, a dirty head equal to the file's text with its
+    /// line ends folded, and a choice the session has passed, refused before
+    /// anything is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_never_drafts_a_clean_or_equal_head() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for arm in ["clean", "equal", "passed"] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (status, body, held, _pages) = match arm {
+                "clean" | "equal" => {
+                    workspace.write_text("a.md", "one\n").unwrap();
+                    let mut page = state
+                        .doc_sessions
+                        .attach(&workspace, "a.md", "w1", None)
+                        .await
+                        .unwrap();
+                    let frames = page.take_frames();
+                    let disk = if arm == "clean" {
+                        "two\n"
+                    } else {
+                        page.session().apply_replace("$test", "two\n").unwrap();
+                        "two\r\n"
+                    };
+                    std::fs::write(root.path().join("a.md"), disk).unwrap();
+                    let (status, body) = reload_unnamed(&state).await;
+                    let held = page.session().authority_view().0;
+                    (
+                        status,
+                        body,
+                        held,
+                        Box::new((page, frames)) as Box<dyn std::any::Any + Send>,
+                    )
+                }
+                _ => {
+                    let ((unnamed, frames), named) =
+                        conflicted_pages(&state, "mine\n", "theirs\n").await;
+                    let shown = unnamed.session().http_read_view();
+                    let response = resolve_over(
+                        &state,
+                        "a.md",
+                        "reload",
+                        shown.authority_version - 1,
+                        shown.epoch.as_deref(),
+                    )
+                    .await;
+                    let status = response.status();
+                    let body = body_json(response).await;
+                    let held = unnamed.session().authority_view().0;
+                    (
+                        status,
+                        body,
+                        held,
+                        Box::new(((unnamed, frames), named)) as Box<dyn std::any::Any + Send>,
+                    )
+                }
+            };
+            seen.push((
+                arm,
+                status,
+                body.get("code").cloned(),
+                body.get("saved_draft").is_some(),
+                held,
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+            ));
+            let (answer, code, held) = match arm {
+                "clean" => (StatusCode::OK, None, "two\n"),
+                "equal" => (StatusCode::OK, None, "two\n"),
+                _ => (
+                    StatusCode::CONFLICT,
+                    Some(json!("stale_resolution")),
+                    "mine\n",
+                ),
+            };
+            expected.push((
+                arm,
+                answer,
+                code,
+                false,
+                held.to_string(),
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        assert_eq!(
+            seen, expected,
+            "(the reload, its answer, its code, a saved_draft in it, the session's text, the \
+             drafts (name, draft.md), the notices)"
+        );
+    }
+
+    /// A reload over a file shown gone keeps the dirty head as a draft and
+    /// tells of it before it lets the head go; the answer is the disk's, 404
+    /// with no draft named, and every page hears `removed` last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_over_a_proved_deletion_drafts_the_dirty_head() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let mut frames = page.take_frames();
+        let mut named = state
+            .doc_sessions
+            .attach_wire(&workspace, "a.md", "w2", None, Some("page"), None, false)
+            .await
+            .unwrap();
+        let mut items = named.take_items();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, "peer typed", ""]]))],
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(root.path().join("a.md")).unwrap();
+        let removed = WatchEvent::file(WatchKind::Removed, "a.md", WorkspaceGeneration::default());
+        state
+            .doc_sessions
+            .reconcile_event(&workspace, removed)
+            .await;
+        page.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert!(
+            page.session().http_write_view().conflict_mtime_ns.is_some(),
+            "fixture: the document holds its removal as a conflict"
+        );
+        let head = page.session().authority_view().0;
+        drain(&mut frames);
+        drain_wire(&mut items);
+        let (status, body) = reload_unnamed(&state).await;
+        let notices = state.doc_sessions.recovery_notices();
+        let told = notices.iter().find_map(|notice| match notice {
+            RecoveryNotice::Draft {
+                path,
+                draft,
+                draft_id,
+                cause: DraftCause::Resolution,
+            } if path == "a.md" => Some((draft.clone(), draft_id.clone())),
+            _ => None,
+        });
+        let kept = told.as_ref().map(|(draft, draft_id)| {
+            (
+                workspace.draft_id(draft).ok() == Some(draft_id.clone()),
+                drafts_of(&workspace),
+            )
+        });
+        assert_eq!(
+            (
+                status,
+                body.get("saved_draft").is_some(),
+                notices.len(),
+                kept,
+                heard(drain_wire(&mut items)).last().cloned(),
+                heard(drain(&mut frames)).last().cloned(),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                false,
+                1,
+                Some((true, vec![("recovered-a.md".to_string(), Some(head))])),
+                Some("removed".to_string()),
+                Some("removed".to_string()),
+            ),
+            "(the reload's answer, a saved_draft in it, the notices, (the told id the draft's, \
+             the drafts (name, draft.md)), the named page's last frame, the unnamed page's)"
+        );
+    }
+
+    /// A reload keeps its draft at the path's draft name or the first of its
+    /// numbered names, `-2` to `-65`, that no other draft holds, and where
+    /// every one is held it keeps nothing and is refused, 409
+    /// `resolution_draft_names_exhausted`, the conflict and the head kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn draft_names_end_after_sixty_five() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace
+            .create_draft("recovered-a.md", "draft.md", "taken\n")
+            .unwrap();
+        for n in 2..=64 {
+            workspace
+                .create_draft(&format!("recovered-a.md-{n}"), "draft.md", "taken\n")
+                .unwrap();
+        }
+        let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
+        let (first, first_body) = reload_unnamed(&state).await;
+        // Another head: a draft this workspace kept of the same text would
+        // be kept again at its name.
+        conflict_over(page.session(), &workspace, "mine again\n", "theirs again\n");
+        let (second, second_body) = reload_unnamed(&state).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                (first, first_body["saved_draft"]["draft"].clone()),
+                (second, second_body["code"].clone()),
+                (view.disk_conflicted, view.content),
+                workspace.list_drafts().unwrap().len(),
+                state.doc_sessions.recovery_notices().len(),
+            ),
+            (
+                (StatusCode::OK, json!("recovered-a.md-65")),
+                (
+                    StatusCode::CONFLICT,
+                    json!("resolution_draft_names_exhausted")
+                ),
+                (true, "mine again\n".to_string()),
+                65,
+                1,
+            ),
+            "((the first reload's answer, its draft), (the second's answer, its code), the \
+             session (conflicted, text), the drafts, the notices)"
+        );
+    }
+
+    /// A drawing's reload and overwrite keep no draft and tell of none, and
+    /// its page hears what it always did: the reload's `update` and `flush`,
+    /// the overwrite's `flush` and `snapshot`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drawing_conflicts_draft_nothing() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let path = "b.excalidraw";
+        workspace.write_text(path, BOARD).unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, path, "w1")
+            .await
+            .unwrap();
+        let mut frames = canvas.take_frames();
+        let mut answers = Vec::new();
+        for (action, mine, theirs) in [
+            ("reload", "mine", "theirs"),
+            ("overwrite", "mine again", "theirs again"),
+        ] {
+            canvas.push(vec![element(mine, 1)], None, None).unwrap();
+            let disk = board_with(theirs);
+            workspace.write_text(path, &disk).unwrap();
+            let stat = workspace.stat(path).unwrap();
+            canvas.session().test_force_conflict(disk, &stat);
+            drain(&mut frames);
+            let (status, _) = http(
+                &state,
+                "POST",
+                "/api/session-conflicts/resolve",
+                &json!({ "path": path, "action": action }).to_string(),
+            )
+            .await;
+            let heard: Vec<String> = drain(&mut frames)
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or("untyped").to_string())
+                .collect();
+            answers.push((action, status, heard));
+        }
+        let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect();
+        assert_eq!(
+            (
+                answers,
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+                state.scene_sessions.recovery_notices(),
+            ),
+            (
+                vec![
+                    ("reload", StatusCode::OK, words(&["update", "flush"])),
+                    ("overwrite", StatusCode::OK, words(&["flush", "snapshot"])),
+                ],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            "((the resolution, its answer, the frames the page heard), the drafts, the \
+             documents' notices, the drawings' notices)"
+        );
+    }
+
+    /// A reload over a file it cannot open is refused, 409
+    /// `resolution_disk_unreadable`, before it keeps anything: the conflict,
+    /// the head and the record stay, and no draft is kept or told of.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_over_a_file_it_cannot_open_answers_resolution_disk_unreadable() {
+        use crate::doc_sessions::recovery::{self, RecoveryKind, Stored};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, "mine", ""]]))],
+        )
+        .await
+        .unwrap();
+        workspace.write_text("a.md", "theirs\n").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        page.session().test_force_conflict("theirs\n".into(), &stat);
+        let record = || match recovery::read(&workspace, RecoveryKind::Document, "a.md") {
+            Ok(Stored::Record(record)) => Some((
+                record.authority.content,
+                record.authority.version,
+                record.journal,
+            )),
+            Ok(Stored::Missing) => None,
+            Ok(_) | Err(_) => panic!("fixture: the store holds a record or none"),
+        };
+        let before = record();
+        let head = page.session().authority_view().0;
+        let at = root.path().join("a.md");
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&at).is_ok() {
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+            eprintln!("SKIPPED: this process reads a 0o000 file");
+            return;
+        }
+        let (status, body) = reload_unnamed(&state).await;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                (view.disk_conflicted, view.content),
+                (before.is_some(), record() == before),
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!("resolution_disk_unreadable"),
+                (true, head),
+                (true, true),
+                Vec::new(),
+                Vec::new(),
+            ),
+            "(the reload's answer, its code, the session (conflicted, text), (a record before, \
+             the same record after), the drafts (name, draft.md), the notices)"
+        );
+    }
+
+    /// A reload whose draft's sync fails is refused, 409
+    /// `resolution_draft_unproven`, and tells of no draft: the conflict and
+    /// the head stay. The draft it published is left at its name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_whose_draft_is_not_proven_answers_resolution_draft_unproven() {
+        use chan_workspace::draft_hold;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
+        let failed = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&failed);
+        draft_hold::on_step(
+            workspace.drafts_dir(),
+            draft_hold::DRAFTS_SYNCING,
+            move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("injected sync failure"))
+            },
+        );
+        let (status, body) = reload_unnamed(&state).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                failed.load(Ordering::SeqCst),
+                state.doc_sessions.recovery_notices(),
+                (view.disk_conflicted, view.content),
+                drafts_of(&workspace),
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!("resolution_draft_unproven"),
+                1,
+                Vec::new(),
+                (true, "mine\n".to_string()),
+                vec![("recovered-a.md".to_string(), Some("mine\n".to_string()))],
+            ),
+            "(the reload's answer, its code, the failed syncs, the notices, the session \
+             (conflicted, text), the drafts (name, draft.md))"
+        );
     }
 
     // ---- a write the editors' closes and stops race --------------------

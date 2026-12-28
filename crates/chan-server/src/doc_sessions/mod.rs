@@ -134,15 +134,15 @@ use crate::collab_sessions::FlushWrite;
 #[cfg(test)]
 use crate::collab_sessions::MergeOutcome;
 use crate::collab_sessions::{
-    keep_notices, unreadable_disk_hash, ClosedSessions, DiskFound, DurableBaseline, FreezeHold,
-    Freezes, HttpReadView, HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict,
+    keep_notices, unreadable_disk_hash, ClosedSessions, DiskFound, DraftCause, DurableBaseline,
+    FreezeHold, Freezes, HttpReadView, HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict,
     SessionState, REMOVED_DISK_MARKER, UNREADABLE_DISK_MARKER,
 };
 pub(crate) use crate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
-    GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind, RecoveryRecord,
-    RecoveryState,
+    GoneFiles, KeptDraft, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind,
+    RecoveryRecord, RecoveryState,
 };
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
 use crate::routes::doc::{PeerCursor, ServerFrame, WireUpdate};
@@ -3985,6 +3985,117 @@ pub(crate) struct Unflushed {
     pub(crate) version: u64,
     /// The id of the history that version counts in.
     pub(crate) epoch: String,
+}
+
+/// A draft a document's resolution kept of the text it let go, as the
+/// resolution's answer names it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SavedDraft {
+    /// The draft's name.
+    pub(crate) draft: String,
+    /// The draft's lifetime id.
+    pub(crate) draft_id: String,
+}
+
+/// What a document's resolution did and, where it took its side, the draft
+/// it kept of the text it let go, if it kept one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DocResolved {
+    pub(crate) resolution: Resolution,
+    pub(crate) saved_draft: Option<SavedDraft>,
+}
+
+impl From<Resolution> for DocResolved {
+    fn from(resolution: Resolution) -> Self {
+        Self {
+            resolution,
+            saved_draft: None,
+        }
+    }
+}
+
+/// Why a document's resolution took nothing, beside the answers a
+/// [`Resolution`] gives: the session keeps its state, its conflict and its
+/// record. A draft told of before the refusal stays, and so does its notice.
+#[derive(Debug)]
+pub(crate) enum DocRefusal {
+    /// The file is a regular file whose open or read failed.
+    Unreadable,
+    /// Every name the draft of the text the resolution would let go may take
+    /// is held by another draft, and none was kept.
+    NamesExhausted,
+    /// That draft is not known to be durable: a sync failed, or its name
+    /// changed meanwhile. It is told of nowhere.
+    Unproven,
+    /// Any other error of that draft's keep.
+    Chan(ChanError),
+}
+
+/// What a document's resolution reaches beyond its session: the notices of
+/// its registry ([`DocRegistry::resolve_env`]), where a draft it keeps is
+/// told of.
+pub(crate) struct ResolveEnv {
+    notices: Arc<Mutex<Vec<KeptNotice>>>,
+}
+
+impl ResolveEnv {
+    /// Keep `head`, a text of `path` that a session of `kind` holds and a
+    /// resolution is about to let go, as a draft proven durable
+    /// ([`recovery::keep_draft_proven`]), on the blocking pool, and tell the
+    /// notices of it at once, as a draft a resolution kept. A draft not
+    /// proven, every name taken and any other error tell of nothing and are
+    /// the refusal.
+    async fn keep_draft(
+        &self,
+        workspace: &Arc<Workspace>,
+        kind: RecoveryKind,
+        path: &str,
+        head: String,
+    ) -> Result<SavedDraft, DocRefusal> {
+        let (ws, at) = (Arc::clone(workspace), path.to_string());
+        let kept =
+            tokio::task::spawn_blocking(move || recovery::keep_draft_proven(&ws, kind, &at, &head))
+                .await
+                .map_err(|error| {
+                    DocRefusal::Chan(ChanError::Io(format!(
+                        "a resolution's draft task failed: {error}"
+                    )))
+                })?;
+        match kept {
+            KeptDraft::Proven { name, id, .. } => {
+                let notice = RecoveryNotice::Draft {
+                    path: path.to_string(),
+                    draft: name.clone(),
+                    draft_id: id.clone(),
+                    cause: DraftCause::Resolution,
+                };
+                tell(&self.notices, vec![KeptNotice::of(notice)]);
+                Ok(SavedDraft {
+                    draft: name,
+                    draft_id: id,
+                })
+            }
+            KeptDraft::Unproven { name, id, error } => {
+                tracing::warn!(
+                    path,
+                    draft = name,
+                    draft_id = id,
+                    %error,
+                    "a resolution's draft is not proven; the resolution is refused"
+                );
+                Err(DocRefusal::Unproven)
+            }
+            KeptDraft::Exhausted { base } => {
+                tracing::warn!(
+                    path,
+                    draft = base,
+                    "every name of a resolution's draft is taken; the resolution is refused"
+                );
+                Err(DocRefusal::NamesExhausted)
+            }
+            KeptDraft::Failed(error) => Err(DocRefusal::Chan(error)),
+        }
+    }
 }
 
 /// What a replacing upload brings to its path's session
@@ -9384,10 +9495,23 @@ impl DocSession {
     /// capture, which may lag further external writes), unflushed
     /// authority edits are discarded, and the baseline re-roots at the
     /// adopted read. Only a look that found the name absent with the root
-    /// available removes the session. An unreadable file, a directory or
-    /// symlink at the name, or an inconclusive look fails the reload and
-    /// keeps the recovery record. While `editors` is frozen the session
-    /// takes nothing, as it takes no push or classic write then.
+    /// available removes the session. A regular file it cannot open or read
+    /// refuses the reload ([`DocRefusal::Unreadable`]), and a directory or
+    /// symlink at the name or an inconclusive look fails it; each keeps the
+    /// recovery record. While `editors` is frozen the session takes nothing,
+    /// as it takes no push or classic write then.
+    ///
+    /// The text a reload lets go is kept first: where the session holds text
+    /// its file lacks, dirty or conflicted, and its head differs from the
+    /// file's text, line ends folded, or the file is gone, the head is kept
+    /// as a draft proven durable and told of through `env`'s notices before
+    /// the reload takes anything ([`ResolveEnv::keep_draft`]), and a reload
+    /// that takes its side names it ([`DocResolved::saved_draft`]). The
+    /// decision is made under the state lock, judged with the reload's
+    /// refusals, so a choice the session has passed keeps nothing; the keep
+    /// runs off it. A draft not proven, every draft name taken, and any other
+    /// error of the keep refuse the reload ([`DocRefusal`]), with nothing
+    /// taken.
     ///
     /// The reload takes the disk only while the session holds what the
     /// person chose over (`chosen`), judged under the state lock where the
@@ -9427,21 +9551,29 @@ impl DocSession {
         self_writes: &SelfWrites,
         editors: &Freezes,
         chosen: &ChosenOver,
+        env: &ResolveEnv,
         cover: Lease,
-    ) -> Resolution {
+    ) -> Result<DocResolved, DocRefusal> {
         let io = self.lock_io(cover).await;
-        let (resolution, _io) = self
-            .reload_locked(workspace, self_writes, editors, chosen, io)
+        let (answer, _io) = self
+            .reload_locked(workspace, self_writes, editors, chosen, env, io)
             .await;
         #[cfg(test)]
-        if resolution == Resolution::Resolved {
+        if matches!(
+            answer,
+            Ok(DocResolved {
+                resolution: Resolution::Resolved,
+                ..
+            })
+        ) {
             self.wait_at_resolve_gate().await;
         }
-        resolution
+        answer
     }
 
     /// [`Self::reload_from_disk_under`] for a test that drives the session
-    /// outside its registry's gate.
+    /// outside its registry's gate, telling of a draft it keeps to notices of
+    /// its own. Every refusal is [`Resolution::Failed`].
     #[cfg(test)]
     pub(crate) async fn reload_from_disk(
         self: &Arc<Self>,
@@ -9451,8 +9583,16 @@ impl DocSession {
         chosen: &ChosenOver,
     ) -> Resolution {
         let cover = test_cover(&self.path).await;
-        self.reload_from_disk_under(workspace, self_writes, editors, chosen, cover)
+        let env = ResolveEnv {
+            notices: Arc::default(),
+        };
+        match self
+            .reload_from_disk_under(workspace, self_writes, editors, chosen, &env, cover)
             .await
+        {
+            Ok(resolved) => resolved.resolution,
+            Err(_) => Resolution::Failed,
+        }
     }
 
     /// What refuses a reload of this session in `st`, before it takes
@@ -9475,6 +9615,39 @@ impl DocSession {
             .then_some(Resolution::Stale)
     }
 
+    /// The draft a reload keeps of the head it is about to let go, decided
+    /// under the state lock with the reload's refusals
+    /// ([`Self::reload_refusal`]): the head is kept only where the session
+    /// holds text its file lacks, dirty or conflicted, and the head differs
+    /// from `disk_text`, the file's text with its line ends folded, or the
+    /// file is gone (`None`). The keep runs off the state lock
+    /// ([`ResolveEnv::keep_draft`]). `Err` is the reload's answer: a refusal,
+    /// or the keep's.
+    async fn reload_draft(
+        &self,
+        workspace: &Arc<Workspace>,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+        env: &ResolveEnv,
+        disk_text: Option<&str>,
+    ) -> Result<Option<SavedDraft>, Result<DocResolved, DocRefusal>> {
+        let head = {
+            let st = self.lock_state();
+            if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
+                return Err(Ok(refused.into()));
+            }
+            (st.session_state.is_dirty() && disk_text.is_none_or(|disk| st.text != disk))
+                .then(|| st.text.clone())
+        };
+        let Some(head) = head else {
+            return Ok(None);
+        };
+        env.keep_draft(workspace, RecoveryKind::Document, &self.path, head)
+            .await
+            .map(Some)
+            .map_err(Err)
+    }
+
     /// [`Self::reload_from_disk`] with the caller's `io_lock` guard `io`,
     /// answered back.
     async fn reload_locked(
@@ -9483,11 +9656,12 @@ impl DocSession {
         self_writes: &SelfWrites,
         editors: &Freezes,
         chosen: &ChosenOver,
+        env: &ResolveEnv,
         mut io: IoGuard,
-    ) -> (Resolution, IoGuard) {
+    ) -> (Result<DocResolved, DocRefusal>, IoGuard) {
         let refused = self.reload_refusal(&self.lock_state(), editors, chosen);
         if let Some(refused) = refused {
-            return (refused, io);
+            return (Ok(refused.into()), io);
         }
         // The slot is waited for here only where the state says it holds an
         // intent: a reload with none takes the slot after its read and its
@@ -9504,7 +9678,7 @@ impl DocSession {
                         path = %self.path,
                         "a reload met a flush's intent it could not settle; the reload is refused"
                     );
-                    return (Resolution::Failed, io);
+                    return (Ok(Resolution::Failed.into()), io);
                 }
             }
         } else {
@@ -9523,15 +9697,27 @@ impl DocSession {
         })
         .await;
         let Ok((read, superseding)) = read else {
-            return (Resolution::Failed, io);
+            return (Ok(Resolution::Failed.into()), io);
         };
         let (disk_text, disk_stat, looked) = match read {
             DiskRead::Text { text, stat, looked } => (text, stat, Some(looked)),
             DiskRead::Absent => {
+                // A gone file holds none of the head the reload lets go.
+                let saved_draft = match self
+                    .reload_draft(workspace, editors, chosen, env, None)
+                    .await
+                {
+                    Ok(saved_draft) => saved_draft,
+                    Err(answer) => return (answer, io),
+                };
                 let gone = self
                     .reload_gone(workspace, editors, chosen, superseding.as_ref())
                     .await;
-                return (gone, io);
+                let resolved = DocResolved {
+                    resolution: gone,
+                    saved_draft: saved_draft.filter(|_| gone == Resolution::Resolved),
+                };
+                return (Ok(resolved), io);
             }
             // No session holds a text past the look's bound, so the reload
             // takes none, and reads none of it, as it takes no text it does
@@ -9541,14 +9727,21 @@ impl DocSession {
                     path = %self.path,
                     "a reload's file is past the look's bound; the reload is refused"
                 );
-                return (Resolution::Failed, io);
+                return (Ok(Resolution::Failed.into()), io);
             }
-            DiskRead::NoLook | DiskRead::Failed(_) => return (Resolution::Failed, io),
+            DiskRead::Inaccessible(_) => {
+                tracing::warn!(
+                    path = %self.path,
+                    "a reload's file cannot be opened or read; the reload is refused"
+                );
+                return (Err(DocRefusal::Unreadable), io);
+            }
+            DiskRead::NoLook | DiskRead::Failed(_) => return (Ok(Resolution::Failed.into()), io),
         };
         let disk_verbatim = !disk_text.contains('\r');
         let disk_text = normalize_lf(disk_text);
         if let Some(refused) = self.reload_refusal(&self.lock_state(), editors, chosen) {
-            return (refused, io);
+            return (Ok(refused.into()), io);
         }
         // The disk text is what the session would hold, under the write
         // budget the file's size leaves: one it does not admit is not taken.
@@ -9570,9 +9763,16 @@ impl DocSession {
                     path = %self.path,
                     "a reload's disk text is not admitted; the reload is refused"
                 );
-                return (Resolution::Failed, io);
+                return (Ok(Resolution::Failed.into()), io);
             }
-            Err(_) => return (Resolution::Failed, io),
+            Err(_) => return (Ok(Resolution::Failed.into()), io),
+        };
+        let saved_draft = match self
+            .reload_draft(workspace, editors, chosen, env, Some(&disk_text))
+            .await
+        {
+            Ok(saved_draft) => saved_draft,
+            Err(answer) => return (answer, io),
         };
         // The update is diffed off the state lock and committed while the
         // authority is still the text it was diffed against; otherwise it is
@@ -9586,12 +9786,12 @@ impl DocSession {
             let next = {
                 let st = self.lock_state();
                 if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
-                    return (refused, io);
+                    return (Ok(refused.into()), io);
                 }
                 // The name may have been recreated after the route checked
                 // it. Only a fresh session may adopt that file.
                 if matches!(st.session_state, SessionState::Removed) {
-                    return (Resolution::Stale, io);
+                    return (Ok(Resolution::Stale.into()), io);
                 }
                 let changes = if disk_text == st.text {
                     Some(None)
@@ -9643,12 +9843,12 @@ impl DocSession {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(path = %self.path, %error, "the reload lacks a proved checkpoint");
-                return (Resolution::Failed, io);
+                return (Ok(Resolution::Failed.into()), io);
             }
         };
         let checkpoint = candidate.image.checkpoint.clone();
         let Some(mut held) = self.repair_for_change(held, workspace).await else {
-            return (Resolution::Failed, io);
+            return (Ok(Resolution::Failed.into()), io);
         };
         let dirty = self.lock_state().session_state.is_dirty();
         if changes.is_some()
@@ -9666,7 +9866,7 @@ impl DocSession {
             }
             if let StepEnd::NotDone(error) | StepEnd::Unknown(error) = end {
                 tracing::warn!(path = %self.path, %error, "the reload awaits a proved selector");
-                return (Resolution::Failed, io);
+                return (Ok(Resolution::Failed.into()), io);
             }
             held = back;
         }
@@ -9676,7 +9876,7 @@ impl DocSession {
             // since the decision; a text that moved all the same was not the
             // one chosen over, and the reload does not discard it.
             if st.image.version != version {
-                return (Resolution::Stale, io);
+                return (Ok(Resolution::Stale.into()), io);
             }
             self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, changes);
             st.image.checkpoint = checkpoint;
@@ -9688,7 +9888,11 @@ impl DocSession {
             }
         }
         self.finish_held(held, workspace).await;
-        (Resolution::Resolved, io)
+        let resolved = DocResolved {
+            resolution: Resolution::Resolved,
+            saved_draft,
+        };
+        (Ok(resolved), io)
     }
 
     /// A reload over a file that is gone: the session turns removed, with no
@@ -12951,6 +13155,15 @@ impl DocRegistry {
         kept.iter().map(|kept| kept.notice.clone()).collect()
     }
 
+    /// What a document's resolution reaches beyond its session
+    /// ([`ResolveEnv`]): this registry's notices, where a draft it keeps is
+    /// told of.
+    pub(crate) fn resolve_env(&self) -> ResolveEnv {
+        ResolveEnv {
+            notices: Arc::clone(&self.notices),
+        }
+    }
+
     /// [`Self::recovery_notices`], after a look on the disk of `workspace`
     /// at what each tells of: a notice whose draft or set-aside record is
     /// gone ends. Blocking.
@@ -15563,7 +15776,13 @@ pub(crate) async fn flush_written_under(
             }
             Some((content_hash(&folded), stat.mtime_ns))
         }
-        Some(DiskRead::Absent | DiskRead::NoLook | DiskRead::Failed(_) | DiskRead::Past { .. })
+        Some(
+            DiskRead::Absent
+            | DiskRead::NoLook
+            | DiskRead::Failed(_)
+            | DiskRead::Inaccessible(_)
+            | DiskRead::Past { .. },
+        )
         | None => None,
     };
     {
@@ -16986,10 +17205,12 @@ enum DiskRead {
     /// The file changed during the look or the root or mount did not answer.
     NoLook,
     /// A file within the look's bound whose bytes are not a text, or an
-    /// entry refused or a file not read: the words that name the unreadable
-    /// side of a conflict ([`DiskSide::words`]), those a text read of it
-    /// fails with.
+    /// entry refused: the words that name the unreadable side of a conflict
+    /// ([`DiskSide::words`]), those a text read of it fails with.
     Failed(String),
+    /// A regular file whose open or read failed: the words that name the
+    /// unreadable side of a conflict, as for [`Self::Failed`].
+    Inaccessible(String),
     /// A regular file past the look's bound, opened and none of it read:
     /// the stat of the handle that opened it and the words that name it in
     /// its marker ([`past_words`]).
@@ -17047,10 +17268,11 @@ fn past_words(side: &DiskSide) -> String {
 /// Read `path` in `ws` through one look at it as a side
 /// ([`Workspace::classify_side`]): a text within the look's bound with the
 /// look that read it, whose handle is kept for a sync; any other side within
-/// the bound, and an entry refused or a file not read, by the words that
-/// name it, those a text read of it fails with, which name the file's side in
-/// a conflict; and a file past the bound, opened and never read, by its stat
-/// and the words its marker names it by. Blocking.
+/// the bound, an entry refused, and a regular file whose open or read failed
+/// (told apart), by the words that name it, those a text read of it fails
+/// with, which name the file's side in a conflict; and a file past the
+/// bound, opened and never read, by its stat and the words its marker names
+/// it by. Blocking.
 fn read_disk(ws: &Workspace, path: &str) -> DiskRead {
     match ws.classify_side(path) {
         DiskSide::Absent(_) => DiskRead::Absent,
@@ -17063,9 +17285,8 @@ fn read_disk(ws: &Workspace, path: &str) -> DiskRead {
             },
             Err(words) => DiskRead::Failed(words),
         },
-        DiskSide::Refused { error, .. } | DiskSide::Inaccessible { error, .. } => {
-            DiskRead::Failed(error.to_string())
-        }
+        DiskSide::Refused { error, .. } => DiskRead::Failed(error.to_string()),
+        DiskSide::Inaccessible { error, .. } => DiskRead::Inaccessible(error.to_string()),
         ref side @ DiskSide::Past(ref past) => DiskRead::Past {
             stat: past.stat().clone(),
             words: past_words(side),
@@ -17361,7 +17582,7 @@ async fn reconcile_session_locked(
         // A file it cannot read as text is named by the marker of the stat
         // that found it, and one past the look's bound by that of the stat
         // of the handle that opened it, none of it read.
-        Ok(DiskRead::Failed(words)) => Err((stat, words)),
+        Ok(DiskRead::Failed(words) | DiskRead::Inaccessible(words)) => Err((stat, words)),
         Ok(DiskRead::Past { stat, words }) => Err((stat, words)),
         Err(_) => return io,
     };
@@ -38909,7 +39130,9 @@ mod tests {
         /// the sync of its directory failing, leaves the mark armed, and the
         /// tick's repair, its empty record's publication failing, leaves it
         /// too. Closed and loaded again in this process, the load finds no
-        /// record, keeps no draft, serves the file and clears the mark.
+        /// record, keeps no draft of its own, serves the file and clears the
+        /// mark: the one draft is the one the reload kept of the text it let
+        /// go.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reload_whose_unlink_took_leaves_its_mark_and_the_next_load_keeps_no_draft() {
             let fx = fixture(&[("a.md", "hello")]);
@@ -38941,7 +39164,7 @@ mod tests {
                     (Resolution::Failed, 1, true, true),
                     (1, true),
                     Ok(json!("hello")),
-                    Vec::new(),
+                    vec![("recovered-a.md".to_string(), "hello!".to_string())],
                     (None, false),
                     false
                 ),
@@ -38952,9 +39175,11 @@ mod tests {
 
         /// A reload that lets unwritten text go disarms its mark once its
         /// invalidation is known. `Done`: the pair is gone and the path is not
-        /// marked, and a later load serves the file with no draft. `NotDone`:
-        /// the reload is refused, the session as it was and the path not
-        /// marked, and a later load serves the pair's head with no draft.
+        /// marked, and a later load serves the file and keeps no draft of its
+        /// own. `NotDone`: the reload is refused, the session as it was and
+        /// the path not marked, and a later load serves the pair's head and
+        /// keeps no draft of its own. Either way the one draft is the one the
+        /// reload kept of the text it let go, before its invalidation.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reloads_mark_is_disarmed_once_its_removal_is_done_or_not_done() {
             for done in [true, false] {
@@ -38968,6 +39193,7 @@ mod tests {
                 });
                 let after = (resolution, failed, state_of(&session), marked(&fx));
                 let later = closed_and_reopened(&fx).await;
+                let kept = vec![("recovered-a.md".to_string(), "hello!".to_string())];
                 let expected = if done {
                     (
                         (
@@ -38976,7 +39202,7 @@ mod tests {
                             ("hello".to_string(), "clean"),
                             false,
                         ),
-                        (Ok(json!("hello")), Vec::new(), (None, false), false),
+                        (Ok(json!("hello")), kept.clone(), (None, false), false),
                     )
                 } else {
                     (
@@ -38988,7 +39214,7 @@ mod tests {
                         ),
                         (
                             Ok(json!("hello!")),
-                            Vec::new(),
+                            kept,
                             (Some(("hello?".to_string(), 1, Some(ID.to_string()))), true),
                             false,
                         ),
@@ -53781,7 +54007,9 @@ mod tests {
         /// record step after it not done): the reload's invalidation is `Done`,
         /// which voids the pair and clears the mark under the slot, so once
         /// the session is closed for good with no workspace a later session
-        /// serves the file's text with no draft.
+        /// serves the file's text, keeps no draft of its own and tells of
+        /// none: the one draft is the one the reload kept of the text it let
+        /// go.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reloads_invalidation_done_clears_the_mark_of_a_refused_step() {
             let fx = Arc::new(fixture(&[("a.md", "hello")]));
@@ -53826,7 +54054,13 @@ mod tests {
                     true,
                     (Resolution::Resolved, "hello".to_string(), false),
                     Vec::<String>::new(),
-                    (Ok(json!("hello")), vec![], (None, false), false, vec![])
+                    (
+                        Ok(json!("hello")),
+                        vec![("recovered-a.md".to_string(), "hello!".to_string())],
+                        (None, false),
+                        false,
+                        vec![]
+                    )
                 ),
                 "((fixture: a push recorded, X refused, its failures), marked before the reload, \
                  (the reload, the text, marked) after it, the close's losses, (what a later \
