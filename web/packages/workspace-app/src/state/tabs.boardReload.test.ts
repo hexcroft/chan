@@ -1723,11 +1723,11 @@ describe("a live board that kept the watcher's word that its file was removed, c
     expect({ joined, insideLinger, reads, end: fileOf(reopened) }).toEqual({ joined: { unchecked: true, missing: false }, insideLinger: { lingers: true, reads: [A] }, reads: [A], end: { unchecked: false, missing: true } });
   });
 
-  test("a live board that kept the watcher's word that its file was removed, all its pane's tabs closed at once and its canvas left to the release's linger, the closed tab's socket then stopping the board as unable to verify it while no tab holds the id, and the tab reopened inside the linger, where nothing takes a session for it: as the closed tab's session ends with the linger, the reopened tab's check reads the file, its text held unchecked until the read, which answers 404 and marks the tab missing", async () => {
+  test("a live board that kept the watcher's word that its file was removed, all its pane's tabs closed at once and its canvas left to the release's linger, the server then letting its scene session go as a storage reset does, which turns the closed tab's board off while no tab holds the id, and the tab reopened inside the linger, where nothing takes a session for it: as the closed tab's session ends with the linger, the reopened tab's check reads the file, its text held unchecked until the read, which answers 404 and marks the tab missing", async () => {
     const { tab, session, sock, reads } = await closedHoldingRemoval("gone");
     const life = tab.tabLifetimeId;
-    sock.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
-    expect({ state: tab.doc?.state, socketClosed: sock.closedByClient, lingers: sceneSessionFor(tab.id) === session }, "fixture: the closed tab's board stopped inside its linger, its socket let go").toEqual({ state: "degraded", socketClosed: true, lingers: true });
+    sock.frame({ type: "closed", reason: "reset" });
+    expect({ state: tab.doc?.state, socketClosed: sock.closedByClient, lingers: sceneSessionFor(tab.id) === session }, "fixture: the closed tab's board turned off inside its linger, its socket let go").toEqual({ state: "off", socketClosed: true, lingers: true });
     expect(reopenClosedTab(), "fixture: the tab reopens").toBe(true);
     await vi.advanceTimersByTimeAsync(0);
     const reopened = readTab(tab.id)!;
