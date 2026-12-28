@@ -4688,9 +4688,11 @@ registerLiveSessionKind({
     const life = liveFileTabById(tabId)?.tabLifetimeId;
     const record = life === undefined ? undefined : boardRecords.get(life);
     // A session of the stopped life, on its canvas or let go with the
-    // linger, is halted and never dials again: it goes at once, so the
-    // canvas, now or at a remount, takes a fresh session that dials with
-    // the id the life mints next. What its end hands on of a push of its own
+    // linger, is stopped: halted by the stop, or stopped retrying, since a
+    // stop marked on the record (`stopRecord`) halts no session. Either
+    // way it never dials again, and it goes at once, so the canvas, now or
+    // at a remount, takes a fresh session that dials with the id the life
+    // mints next. What its end hands on of a push of its own
     // goes with the buffer. It settles the push it left in doubt first, so
     // its end puts no hold on the tab's save for it: the stop closed the
     // push's socket, so no answer can come, and the text the person chose
