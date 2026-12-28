@@ -1639,6 +1639,35 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
     expect({ inWait, after: pushedOn(lookup) }).toEqual({ inWait: [], after: [{ ...BLUE, ...GRID }] });
   });
 
+  /// Every snapshot and update the board is handed from now on, in the order it is handed them: the kind, the ids of the elements and the appState.
+  function handsFrom(canvas: FakeCanvas): () => { kind: string; elements: string[]; appState: WireAppState | undefined }[] {
+    const snapshots = vi.spyOn(canvas, "applySnapshot");
+    const updates = vi.spyOn(canvas, "applyUpdate");
+    return () => [
+      ...snapshots.mock.calls.map(([elements, appState], i) =>
+        [snapshots.mock.invocationCallOrder[i]!, { kind: "snapshot", elements: elements.map((el) => el.id as string), appState }] as const),
+      ...updates.mock.calls.map(([f], i) =>
+        [updates.mock.invocationCallOrder[i]!, { kind: "update", elements: f.elements.map((el) => el.id as string), appState: f.appState }] as const),
+    ].sort((a, b) => a[0] - b[0]).map(([, hand]) => hand);
+  }
+
+  test("a move on its way heard on a live board's socket and its session's lookup echoed at the old path with no file time, then a peer's update naming a new element and blue at a later version and a clean flush naming a file time: past the no-file bound the board is handed the lookup's snapshot and then the update over it", async () => {
+    const { canvas, lookup } = heldOnLookup("none");
+    const hands = handsFrom(canvas);
+    peerUpdateThenFlush(lookup);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS / 2);
+    const inWait = hands().length;
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 3);
+
+    expect({ inWait, pastBound: hands().slice(inWait) }).toEqual({
+      inWait: 0,
+      pastBound: [
+        { kind: "snapshot", elements: [], appState: WHITE },
+        { kind: "update", elements: ["later"], appState: BLUE },
+      ],
+    });
+  });
+
   test("a move on its way heard on a live board's socket and its session's lookup echoed at the old path with no file time, then a peer's update naming a new element and blue at a later version, a clean flush naming a file time, and a snapshot naming no id at that path with no file time at a later version still: past the no-file bound the tab reads that snapshot's version and no file time (control)", async () => {
     const { tab, lookup } = heldOnLookup("none");
     peerUpdateThenFlush(lookup);
