@@ -1021,7 +1021,7 @@ function writeSourceText(tabId: string): void {
   const tab = liveFileTabById(tabId);
   const paneId = paneOfTab(tabId);
   if (tab === null || paneId === null) return;
-  if (tab.unresolvedLivePush && !registry.has(tabId)) liftReleaseHold(tab);
+  if (tab.unresolvedLivePush && liveRegistrySession(tabId) === undefined) liftReleaseHold(tab);
   scheduleAutosave(paneId, tabId);
 }
 
@@ -2439,6 +2439,18 @@ export class SceneSession {
   /// Whether this session was made for the tab life `record` is of.
   isOfRecord(record: BoardRecord): boolean {
     return this.record === record;
+  }
+
+  /// Whether the tab life this session was made for is open (`liveTab`).
+  /// One of a life that closed, lingering for its release, answers nothing
+  /// for a tab reopened under its id (`liveRegistrySession`).
+  isOfLiveTab(): boolean {
+    return this.liveTab !== null;
+  }
+
+  /// Whether this session was made for the tab life `lifetime`.
+  isOfLifetime(lifetime: string): boolean {
+    return this.record.lifetime === lifetime;
   }
 
   /// Whether this session stopped for its life's stop and that stop has
@@ -3968,7 +3980,7 @@ function followEnded(record: BoardRecord): void {
   const tab = tabOfRecord(record);
   if (tab === null) return;
   endFollowLine(tab);
-  if (tab.content !== tab.saved && registry.get(tab.id)?.ownsSaves() !== true) writeSourceText(tab.id);
+  if (tab.content !== tab.saved && liveRegistrySession(tab.id)?.ownsSaves() !== true) writeSourceText(tab.id);
 }
 
 /// A board's follow carried on by its tab life's record while no session of
@@ -4183,14 +4195,16 @@ class RecordFollow {
     }
   }
 
-  /// The board as the record holds it: the session still registered for
-  /// the tab, one that stopped retrying and handed the follow here, or none,
-  /// and the life's client id (`heldByOwnMoveWith`). A move's entry that
-  /// captured that session holds what the record hears for it, as it holds
-  /// what the session heard; one that captured another session holds none of
-  /// it.
+  /// The board as the record holds it: the session of the record's life
+  /// still registered for the tab, one that stopped retrying and handed the
+  /// follow here, or none, and the life's client id (`heldByOwnMoveWith`).
+  /// A session of another life under the tab's id is none of the record's.
+  /// A move's entry that captured that session holds what the record hears
+  /// for it, as it holds what the session heard; one that captured another
+  /// session holds none of it.
   private holder(): BoardHolder {
-    return { session: registry.get(this.record.tabId) ?? null, client: this.record.client };
+    const session = registry.get(this.record.tabId);
+    return { session: session?.isOfRecord(this.record) === true ? session : null, client: this.record.client };
   }
 
   /// Whether a word that the file went from the old path is held for a move
@@ -4487,11 +4501,23 @@ export function sceneSessionFor(tabId: string): SceneSession | undefined {
   return registry.get(tabId);
 }
 
+/// The session registered for `tabId`, unless it is of a tab life that
+/// closed while a tab of another life holds the id: left to its release's
+/// linger by a close, the tab reopened under the id inside it. Its pushes,
+/// its outage, its claims and what its authority has not written are that
+/// closed life's, and nothing of it answers for the reopened tab's close,
+/// save or file. With no tab holding the id, the session answers as it is.
+function liveRegistrySession(tabId: string): SceneSession | undefined {
+  const session = registry.get(tabId);
+  if (session === undefined || session.isOfLiveTab()) return session;
+  return liveFileTabById(tabId) === null ? session : undefined;
+}
+
 /// The session a close reads and waits on for `tabId`: the live one, else
 /// one released with its push on the wire whose wait still speaks for the
 /// tab (`awaitAnswerAfterRelease`).
 export function sceneSessionForClose(tabId: string): SceneSession | undefined {
-  const live = registry.get(tabId);
+  const live = liveRegistrySession(tabId);
   if (live !== undefined) return live;
   const released = releasedAwaitingAnswer.get(tabId);
   return released?.waitProtectsTab() === true ? released : undefined;
@@ -4528,8 +4554,10 @@ export function resetSceneSyncForTests(): void {
 
 registerLiveSessionKind({
   async save(t: FileTab, _beforeSave?: () => void, saveHere = false) {
-    const session = registry.get(t.id);
-    if (!session) return "classic";
+    // Only a session of the life the save was asked for answers it: one of
+    // another life under the tab's id is not the tab's writer.
+    const session = liveRegistrySession(t.id);
+    if (!session || !session.isOfLifetime(t.tabLifetimeId)) return "classic";
     // A board that follows a move, or that stopped for its tab's life, has
     // no classic write either, whatever state its session is in, and its
     // save line says why at once: a flush of a follow's session proves
@@ -4569,10 +4597,10 @@ registerLiveSessionKind({
     resolutionOutAt(path, out);
   },
   savePaused(tabId: string) {
-    return registry.get(tabId)?.isOutagePaused() ?? false;
+    return liveRegistrySession(tabId)?.isOutagePaused() ?? false;
   },
   unflushed(tabId: string) {
-    return registry.get(tabId)?.hasUnflushedState() ?? false;
+    return liveRegistrySession(tabId)?.hasUnflushedState() ?? false;
   },
   // A release's wait for its push's answer or flush keeps the tab protected
   // while it runs, until a session takes the tab or its text is written or
@@ -4582,13 +4610,13 @@ registerLiveSessionKind({
   localUnflushed(tabId: string) {
     void registryRevision;
     if (releasedAwaitingAnswer.get(tabId)?.waitProtectsTab() === true || unflushedAfterRelease.has(tabId)) return true;
-    return registry.get(tabId)?.localUnflushed() ?? false;
+    return liveRegistrySession(tabId)?.localUnflushed() ?? false;
   },
   // A classic write of the tab's text, or a resolution's answer, which ends
   // here too, puts the tab's text in the file: a file the board's follow found
   // gone is there again.
   fallbackSaved(tabId: string) {
-    const session = registry.get(tabId);
+    const session = liveRegistrySession(tabId);
     session?.filesRouteSaved();
     session?.healAfterFallbackSave();
     forgetReleasedPush(tabId);
@@ -4597,7 +4625,7 @@ registerLiveSessionKind({
   // With no session the record holds the life's claims, and the person gave
   // up the scene they were picked on.
   tookDisk(tabId: string) {
-    const session = registry.get(tabId);
+    const session = liveRegistrySession(tabId);
     if (session !== undefined) {
       session.tookDisk();
       return;
@@ -4669,15 +4697,15 @@ registerLiveSessionKind({
     }
   },
   // The board of a tab's life, as a move of the page's captures it: the
-  // session registered for the tab, or none, the record's id, whether the
-  // life opts in, and whether the handle is the one the tab's current load
-  // led to (the first session the life took under it, or none before it
-  // took one). A tab whose life has no record holds no board.
+  // session of that life registered for the tab, or none, the record's id,
+  // whether the life opts in, and whether the handle is the one the tab's
+  // current load led to (the first session the life took under it, or none
+  // before it took one). A tab whose life has no record holds no board.
   moveHandle(tabId: string): BoardMoveHandle | null {
     const tab = liveFileTabById(tabId);
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
     if (record === undefined) return null;
-    const session = registry.get(tabId) ?? null;
+    const session = liveRegistrySession(tabId) ?? null;
     const first = record.loadSession !== null && record.loadSession.loads === tabLoadOf(tabId) ? record.loadSession.serial : null;
     return { session, client: record.client, opted: record.client !== null && !record.legacy, ofLoad: (session?.serial ?? null) === first };
   },
@@ -4708,7 +4736,7 @@ registerLiveSessionKind({
     const tab = liveFileTabById(tabId);
     const record = tab === null ? undefined : boardRecords.get(tab.tabLifetimeId);
     if (tab === null || record === undefined || record.stopped || record.legacy || record.client === null || record.client !== handle.client) return false;
-    const session = registry.get(tabId);
+    const session = liveRegistrySession(tabId);
     if (session !== undefined && session !== handle.session) return false;
     if (binds) record.admitted = true;
     if (session !== undefined && session.carriesFollowOf(record)) {
@@ -4743,7 +4771,7 @@ registerLiveSessionKind({
   // still runs (`followIsCurrent`). A follow the tab has left asks nothing
   // about the file at the tab's path and ends at its next step.
   entryReleased(tabId: string, handle: BoardMoveHandle) {
-    const session = registry.get(tabId) ?? null;
+    const session = liveRegistrySession(tabId) ?? null;
     if (session !== handle.session) return false;
     const dialed = session?.ownMoveEnded() === true;
     const tab = liveFileTabById(tabId);
@@ -4766,17 +4794,17 @@ registerLiveSessionKind({
     if (record !== undefined && record.tabId === tabId) retireClaims(record, Infinity);
   },
   diskConflictAt(tabId: string) {
-    return registry.get(tabId)?.diskConflictAt();
+    return liveRegistrySession(tabId)?.diskConflictAt();
   },
   readConflictDisk(path: string, disk: ConflictDisk) {
     for (const session of registry.values()) if (session.path === path) session.heardConflictDisk(disk);
   },
   keptPastReload(tabId: string) {
-    return registry.get(tabId)?.keepsHeardScene() ?? false;
+    return liveRegistrySession(tabId)?.keepsHeardScene() ?? false;
   },
   // A session whose board holds its scene takes an Overwrite's answer: the
   // board's scene and the conflict with the disk are the session's word.
   tookResolution(tabId: string, _answer: ResolvedText, took: ResolutionTook) {
-    return registry.get(tabId)?.takesResolution(took) ?? false;
+    return liveRegistrySession(tabId)?.takesResolution(took) ?? false;
   },
 });
