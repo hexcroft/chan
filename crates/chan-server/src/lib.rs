@@ -3452,7 +3452,7 @@ mod tenant_builder_tests {
         ] {
             let expected: BTreeSet<_> = table
                 .iter()
-                .map(|(verb, path, _)| (*verb, format!("{}{path}", config.prefix)))
+                .map(|(verb, path, ..)| (*verb, format!("{}{path}", config.prefix)))
                 .collect();
             // The Debug walker sees nested method routes but not the nested
             // fallback. Include that row by walking the tenant's inner router.
