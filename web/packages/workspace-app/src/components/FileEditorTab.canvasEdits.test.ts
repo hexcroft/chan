@@ -7,7 +7,7 @@ import { setNotifyHandler } from "../state/notify.svelte";
 import { EditorView } from "@codemirror/view";
 import FileEditorTab from "./FileEditorTab.svelte";
 import { api, sessionWindowId } from "../api/client";
-import { setSocketFactory } from "../api/transport";
+import { setFetchImpl, setSocketFactory } from "../api/transport";
 import { demoSocketFactory } from "../demo/socket";
 import { resetSceneSyncForTests, SCENE_RELEASE_ANSWER_MS, sceneSessionFor } from "../state/sceneSync.svelte";
 import { applySessionRoster } from "../state/session.svelte";
@@ -29,7 +29,7 @@ import {
   clearRecentlyClosedTabsForTest, isDirty, reloadTabFromDisk, reopenClosedTab, scheduleAutosave, setTabReadMode,
   forceReloadFromDisk, refreshTabFromDisk, layout, moveTab, rekeyTabsForRename, setTabContent, splitPane,
   conflictDialog, dismissConflict, isDocUnflushed, reloadConflictedTab, overwriteConflictedTab, overwriteDiskConflict, applyFsWritable,
-  ownMoveIsOut, UNRESOLVED_LIVE_PUSH_REASON,
+  ownMoveIsOut, saveTabByPerson, UNRESOLVED_LIVE_PUSH_REASON,
   type FileTab, type SerNode,
 } from "../state/tabs.svelte";
 import { demoFile, draftPath, writeDemoFile } from "../__tests__/drafts";
@@ -3145,6 +3145,152 @@ describe("a live drawing", () => {
       buffer: tab.content.includes(PICKED),
       dirty: isDirty(tab),
     }).toEqual({ readOnly: "#ffffff", background: BACKGROUND, offered: [], buffer: false, dirty: false });
+  });
+
+  describe("a background picked over one that waited behind a stroke, on a degraded board whose Cmd+S is held", () => {
+    const RED = "#ff0000";
+    const BLUE = "#0000ff";
+    /// What the files route answers the write once it is let in: a session
+    /// took it and could not write the file, naming the version it holds.
+    const UNFLUSHED_AT_7 = { error: "the file could not be written", code: "write_unflushed", authority_version: 7 };
+
+    /// A board attached at white, a stroke's push on the wire and red picked
+    /// to wait behind it, then the session degraded and blue picked, and the
+    /// board's Cmd+S held at fetch. Where `turn` the tab turns read only and
+    /// writable again through its host, then the authority's snapshot heals
+    /// the session, and the grid is switched on where `grid`. The authority's
+    /// update naming blue at version 7 comes `before` or `after` the write's
+    /// answer; then the stroke's push is challenged and acked, the push that
+    /// waited is acked, the scene is flushed clean, and the canvas's
+    /// serializer has run. What the board shows, what the tab holds and what
+    /// was pushed.
+    async function coveredPick(how: { turn: boolean; grid: boolean; update: "before" | "after" }) {
+      const { tab, write } = await loadedTab("notes/picks.excalidraw", DRAWING);
+      const { board } = await mountBoard(tab);
+      // The seed's and the snapshot's renders run in order on fake time.
+      board.holdRenders();
+      await board.start();
+      await tick();
+      await vi.waitFor(() => expect(sceneSockets).toHaveLength(1));
+      vi.useFakeTimers();
+      const socket = sceneSockets[0]!;
+      const session = sceneSessionFor(tab.id)!;
+      const snapshot = {
+        type: "snapshot", path: tab.path, version: 1, elements: [ON_DISK], appState: { viewBackgroundColor: "#ffffff" },
+        files: {}, dirty: false, mtime_ns: "1000000000", cursors: [],
+      };
+      const wait = async (ms = 235) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await tick();
+      };
+      socket.open();
+      socket.frame({ type: "hello" });
+      socket.frame({ ...snapshot, client: new URL(socket.url).searchParams.get("client") });
+      await board.render();
+      await wait();
+      board.stroke(STROKE);
+      await wait();
+      board.pickBackground(RED);
+      await wait();
+      expect({ pushes: socket.pushes().length, queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+        .toEqual({ pushes: 1, queued: true });
+      session.degrade();
+      board.pickBackground(BLUE);
+      await wait();
+      const puts: string[] = [];
+      let answer!: () => void;
+      setFetchImpl(async (_input, init) => {
+        if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+        puts.push(String(init.body));
+        return new Promise((done) => {
+          answer = () => done(new Response(JSON.stringify(UNFLUSHED_AT_7), { status: 503, headers: { "content-type": "application/json" } }));
+        });
+      });
+      try {
+        const saving = saveTabByPerson(tab);
+        await wait(0);
+        expect({ writes: write.mock.calls.length, puts: puts.length }, "fixture: the write went out").toEqual({ writes: 1, puts: 1 });
+        if (how.turn) {
+          applyFsWritable(tab.id, false);
+          await wait(10);
+          applyFsWritable(tab.id, true);
+          await wait(10);
+        }
+        socket.frame({ ...snapshot, version: 6 });
+        await wait();
+        if (how.grid) {
+          board.switchGrid(true);
+          await wait();
+        }
+        const blue = { type: "update", version: 7, elements: [STROKE], appState: { viewBackgroundColor: BLUE } };
+        if (how.update === "before") {
+          socket.frame(blue);
+          await wait();
+        }
+        answer();
+        await wait(0);
+        await saving;
+        if (how.update === "after") {
+          socket.frame(blue);
+          await wait();
+        }
+        socket.frame({ type: "retry-push", replace: "7" });
+        socket.frame({ type: "push-ok", changed: true, version: 8 });
+        if (how.grid) socket.frame({ type: "push-ok", changed: true, version: 9 });
+        socket.frame({ type: "flush", dirty: false, mtime_ns: "8000000000" });
+        // The canvas serializes the board into the tab's buffer after its
+        // debounce.
+        await wait(500);
+      } finally {
+        setFetchImpl(null);
+      }
+      return {
+        putBlue: puts[0]?.includes(BLUE),
+        background: board.appState.viewBackgroundColor,
+        grid: board.appState.gridModeEnabled,
+        red: tab.content.includes(RED),
+        savedRed: tab.saved.includes(RED),
+        dirty: isDirty(tab),
+        pushes: socket.pushes().map((p) => p.appState),
+      };
+    }
+
+    const SENT_WITH_GRID = [undefined, undefined, { viewBackgroundColor: BLUE, gridModeEnabled: true }];
+    test.each([
+      [
+        "the tab turned read only and writable again, the authority's snapshot healing the session and the grid switched on, then the authority's update names blue before the write is taken by a session that cannot write the file, naming the version it holds",
+        "with the grid", "the push that waited sends blue with the grid", "",
+        { turn: true, grid: true, update: "before" }, true, SENT_WITH_GRID,
+      ],
+      [
+        "the tab turned read only and writable again and the authority's snapshot healing the session, then the authority's update names blue before the write is taken by a session that cannot write the file, naming the version it holds",
+        "without the grid", "nothing else is pushed", "",
+        { turn: true, grid: false, update: "before" }, false, [undefined, undefined],
+      ],
+      [
+        "the tab turned read only and writable again, the authority's snapshot healing the session and the grid switched on, then the write taken by a session that cannot write the file, naming the version it holds, before the authority's update names blue",
+        "with the grid", "the push that waited sends blue with the grid", " (control)",
+        { turn: true, grid: true, update: "after" }, true, SENT_WITH_GRID,
+      ],
+      [
+        "the tab left writable, the authority's snapshot healing the session and the grid switched on, then the authority's update names blue before the write is taken by a session that cannot write the file, naming the version it holds",
+        "with the grid", "the push that waited sends blue with the grid", " (control)",
+        { turn: false, grid: true, update: "before" }, true, SENT_WITH_GRID,
+      ],
+    ] as const)(
+      "%s; the stroke's push challenged and acked and the scene flushed clean: the board shows blue %s, neither the tab's text nor its saved text names red, the tab reads saved, the stroke's push and its retry send no appState and %s%s",
+      async (_steps, _shown, _sent, _control, how, grid, pushes) => {
+        expect(await coveredPick(how)).toEqual({
+          putBlue: true,
+          background: BLUE,
+          grid,
+          red: false,
+          savedRed: false,
+          dirty: false,
+          pushes,
+        });
+      },
+    );
   });
 
   test.each([

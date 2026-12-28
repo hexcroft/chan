@@ -708,6 +708,111 @@ describe("a degraded board's claims once a write of its text is answered while i
   });
 });
 
+describe("the background a board shows once a write of its text covers a pick that waited behind a stroke", () => {
+  /// The tab turned read only and writable again, as its host reports it.
+  function turnReadOnlyAndBack(tab: FileTab, session: SceneSession): void {
+    applyFsWritable(tab.id, false);
+    session.tabTurnedReadOnly();
+    applyFsWritable(tab.id, true);
+  }
+
+  /// A stroke's push on the wire of a live board, red picked to wait behind it, then the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held by a files route that answers it as taken by a session that cannot write the file, naming version 7: the board, its socket, and the write's answer let in, which ends the save.
+  async function blueHeldOverQueuedRed(tab: FileTab): Promise<{ session: SceneSession; canvas: FakeCanvas; sock: FakeSceneSocket; answer(): Promise<void> }> {
+    const route = filesRoute(UNFLUSHED, true);
+    const { session, canvas, sock } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    pick(canvas, RED);
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+      .toEqual({ pushed: [undefined], queued: true });
+    session.degrade();
+    pick(canvas, BLUE);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    return {
+      session,
+      canvas,
+      sock,
+      async answer() {
+        route.release();
+        await vi.advanceTimersByTimeAsync(0);
+        await saving;
+        expect(readTab(tab.id)!.saved, "fixture: the write is taken").toBe(BLUE_TEXT);
+      },
+    };
+  }
+
+  /// The stroke's push challenged and acked, the push that waited acked, and a clean flush.
+  function drain(sock: FakeSceneSocket): void {
+    sock.frame({ type: "retry-push", replace: "7" });
+    sock.frame({ type: "push-ok", changed: true, version: 8 });
+    sock.frame({ type: "push-ok", changed: true, version: 9 });
+    sock.frame({ type: "flush", dirty: false, version: 9, mtime_ns: "11000" });
+  }
+
+  test.each([
+    ["the tab turned read only and writable again", ", then the tab turned read only and writable again once more", "", true, true],
+    ["the tab turned read only and writable again", "", "", true, false],
+    ["the tab left writable", "", " (control)", false, false],
+  ] as const)("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held; %s, the authority's snapshot healing the session and the grid picked%s; the authority's update names blue before the write is taken by a session that cannot write the file, naming the version it holds, then the pushes are acked and flushed: the push that waited sends blue with the grid, and the board is last handed blue with the grid%s", async (_turn, _again, _control, turn, again) => {
+    const tab = installBoard();
+    const { session, canvas, sock, answer } = await blueHeldOverQueuedRed(tab);
+    if (turn) turnReadOnlyAndBack(tab, session);
+    sock.frame(sceneSnapshot([], { path: A, appState: WHITE, version: 6 }));
+    pick(canvas, GRID);
+    if (again) turnReadOnlyAndBack(tab, session);
+    sock.frame({ type: "update", version: 7, elements: [], appState: BLUE });
+    await answer();
+    drain(sock);
+
+    expect({ sent: pushedOn(sock).slice(2), shown: canvas.updates.at(-1)?.appState }).toEqual({ sent: [{ ...BLUE, ...GRID }], shown: { ...BLUE, ...GRID } });
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held; the tab turned read only and writable again and the grid picked while the session stays degraded; the authority's update names blue before the write is taken by a session that cannot write the file, naming the version it holds: the board is last handed blue with the grid", async () => {
+    const tab = installBoard();
+    const { session, canvas, sock, answer } = await blueHeldOverQueuedRed(tab);
+    turnReadOnlyAndBack(tab, session);
+    pick(canvas, GRID);
+    sock.frame({ type: "update", version: 7, elements: [], appState: BLUE });
+    await answer();
+
+    expect(canvas.updates.at(-1)?.appState).toEqual({ ...BLUE, ...GRID });
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held; the tab turned read only and writable again, the authority's snapshot healing the session and the grid picked; the write taken by a session that cannot write the file, naming the version it holds, before the authority's update names blue: from the answer on the board is handed blue with the grid once, and never white (control)", async () => {
+    const tab = installBoard();
+    const { session, canvas, sock, answer } = await blueHeldOverQueuedRed(tab);
+    turnReadOnlyAndBack(tab, session);
+    sock.frame(sceneSnapshot([], { path: A, appState: WHITE, version: 6 }));
+    pick(canvas, GRID);
+    const handed = canvas.updates.length;
+    await answer();
+    sock.frame({ type: "update", version: 7, elements: [], appState: BLUE });
+
+    expect(canvas.updates.slice(handed).map((u) => u.appState)).toEqual([{ ...BLUE, ...GRID }]);
+  });
+
+  test("red picked on a degraded board that has heard nothing from the authority since, its Cmd+S of a text that names blue sent and held, then the write lands: the board is handed nothing at the answer, and no push carries red (control)", async () => {
+    const route = filesRoute(WRITTEN, true);
+    const tab = installBoard();
+    const { session, canvas } = liveBoard(tab);
+    session.degrade();
+    pick(canvas, RED);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    const handed = canvas.updates.length;
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+
+    expect({ handed: canvas.updates.slice(handed), redPushes: redPushes() }).toEqual({ handed: [], redPushes: 0 });
+  });
+});
+
 describe("a degraded board's admitted classic write answered after the board stopped", () => {
   /// A failure of the files route that says nothing of the file.
   const FAILED: WriteAnswer = { status: 500, body: { error: "disk on fire" } };

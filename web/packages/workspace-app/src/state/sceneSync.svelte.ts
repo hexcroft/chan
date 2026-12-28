@@ -1203,6 +1203,15 @@ export class SceneSession {
   private shadowElements = new Map<string, WireElement>();
   private shadowAppState: WireAppState = {};
   private shadowFiles: WireFiles = {};
+  /// The scene version whose frame set the appState held above: the
+  /// snapshot's, the update's or the ack's of the push that sent it, and
+  /// null until the socket's snapshot is in.
+  private shadowAppStateVersion: number | null = null;
+  /// The appState keys a snapshot or an update handed the board at this
+  /// window's values, laid over the authority's (`maskOverlay`). The board
+  /// shows such a key at a value the authority may never take, until a
+  /// retirement ends it there (`reconcileRetiredOverlay`).
+  private maskedAppStateKeys = new Set<string>();
   /// The socket the last snapshot came on. Every dial answers with a
   /// snapshot taken when that socket attached, so until the current socket's
   /// own has landed, a push would be applied after it and handed back by it
@@ -1494,6 +1503,7 @@ export class SceneSession {
   /// wire is the authority's to answer.
   endAppStateClaim(): void {
     this.narrowAppStateClaim(null);
+    this.maskedAppStateKeys.clear();
     if (this.queued !== null) {
       this.queued.appState = null;
       this.queued.claim = null;
@@ -2247,6 +2257,14 @@ export class SceneSession {
     return { ...held, ...this.queued?.claim, ...this.appStateClaim };
   }
 
+  /// The board was just handed the scene's appState over the authority's
+  /// own: each key of this window's claim or the queued push's shows there
+  /// at this window's value, which the authority holds only once a push of
+  /// it is acked.
+  private maskOverlay(): void {
+    for (const key of Object.keys({ ...this.queued?.claim, ...this.appStateClaim })) this.maskedAppStateKeys.add(key);
+  }
+
   /// Push this window's appState claim when no push carries it. Called once a
   /// snapshot has been applied and the canvas has pushed what it holds, at a
   /// bind's replay, and while a save waits. Elements and files that wait for
@@ -2532,6 +2550,32 @@ export class SceneSession {
     if (this.unacked !== null && this.unacked.claim !== left) this.unacked.claim = claimLeftInPush(this.unacked, bound);
     if (this.queued !== null && this.queued.claim !== left) this.queued.claim = claimLeftInPush(this.queued, bound);
     if (this.queued !== null && queuedClaim !== null && this.queued.claim === null) this.queued.appState = null;
+    this.reconcileRetiredOverlay({ ...queuedClaim, ...was });
+  }
+
+  /// A retirement left `before`, the keys the claim and the queued push laid
+  /// over the authority's appState, with some ended or at another value. A
+  /// key the board was handed at this window's value (`maskOverlay`) still
+  /// shows a value no push will send, and the tab's buffer would serialize
+  /// it and be confirmed saved with it: the board is handed the scene's
+  /// appState again, what is left of the overlay laid over the authority's.
+  /// That is the authority's only when the frame that set it is at or past
+  /// the version the write's answer named; otherwise the frame of that
+  /// version is still on its way and hands the scene's appState itself, and
+  /// handing the older one now would show a value the authority has left.
+  private reconcileRetiredOverlay(before: WireAppState): void {
+    const after: WireAppState = { ...this.queued?.claim, ...this.appStateClaim };
+    let masked = false;
+    for (const [key, value] of Object.entries(before)) {
+      if (key in after && JSON.stringify(after[key]) === JSON.stringify(value)) continue;
+      if (this.maskedAppStateKeys.delete(key)) masked = true;
+    }
+    if (!masked || !this.canvasAdopted || !this.haveSnapshot) return;
+    const current = this.tab.authorityVersion == null || this.shadowAppStateVersion == null || this.shadowAppStateVersion >= this.tab.authorityVersion;
+    if (!current) return;
+    // The board takes it in place of its own (`noteOffer`).
+    this.offeredAppState = null;
+    this.binding?.applyUpdate({ elements: [], appState: this.sceneAppState() });
   }
 
   /// Whether the session sends no push for now and its board keeps what it
@@ -3018,6 +3062,8 @@ export class SceneSession {
     this.sawFrameOnSocket = false;
     this.answersOnSocket = 0;
     this.echoedOnSocket = false;
+    this.shadowAppStateVersion = null;
+    this.maskedAppStateKeys.clear();
     const optIn = this.boardDial();
     // A board that follows a move dials its current phase.
     const path = this.record.follow?.target ?? this.path;
@@ -3093,6 +3139,8 @@ export class SceneSession {
       return;
     }
     this.clearAttachTimer();
+    this.shadowAppStateVersion = null;
+    this.maskedAppStateKeys.clear();
     this.ws = null;
     this.releaseUnaccepted();
     this.clearPushInFlight("unresolved");
@@ -3205,7 +3253,12 @@ export class SceneSession {
         // The authority holds the appState its push sent, and the ack is its
         // answer for the claim that appState carried. A claim that a key
         // joined since is another and stands.
-        if (this.unacked?.appState != null) this.shadowAppState = this.unacked.appState;
+        if (this.unacked?.appState != null) {
+          this.shadowAppState = this.unacked.appState;
+          this.shadowAppStateVersion = f.version;
+        }
+        // The keys it carried show on the board at the authority's values.
+        for (const key of Object.keys(this.unacked?.claim ?? {})) this.maskedAppStateKeys.delete(key);
         if (this.unacked?.claim != null && this.unacked.claim === this.appStateClaim) {
           this.narrowAppStateClaim(null);
         }
@@ -3363,6 +3416,7 @@ export class SceneSession {
     this.shadowElements = new Map();
     for (const el of f.elements) this.foldIntoShadow(el);
     this.shadowAppState = f.appState;
+    this.shadowAppStateVersion = f.version;
     this.shadowFiles = f.files;
     this.snapshotSocket = this.ws;
     this.tab.authorityVersion = f.version;
@@ -3440,6 +3494,8 @@ export class SceneSession {
         f.files,
       );
     }
+    // Bound or not: a board bound later is replayed this appState too.
+    if (this.wireAppState() === null) this.maskOverlay();
     this.promoteIfChannelUp();
     // Locally-newer elements survive the canvas reconciliation and must
     // reach the authority (offline-edit and reattach cases). This runs
@@ -3481,11 +3537,15 @@ export class SceneSession {
     // keys of this window's claim laid over it, and a push still queued
     // sends its appState over it.
     const taken = f.appState !== undefined && this.wireAppState() === null;
+    // With none of this window's on the wire, the appState held is the
+    // authority's at this version, an update that names none included.
+    if (this.wireAppState() === null) this.shadowAppStateVersion = f.version;
     for (const el of f.elements) this.foldIntoShadow(el);
     if (taken) {
       this.shadowAppState = f.appState!;
       // The board takes it in place of its own (`noteOffer`).
       this.offeredAppState = null;
+      this.maskOverlay();
     }
     if (f.files !== undefined) this.shadowFiles = { ...this.shadowFiles, ...f.files };
     this.serverDirty = true;
