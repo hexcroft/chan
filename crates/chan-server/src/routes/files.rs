@@ -1961,22 +1961,38 @@ where
 /// name the body names (a side the conflict took in after the page was
 /// shown another). A field the body leaves out is not compared.
 ///
+/// A document's resolution is admitted as a mutation of its path, which it
+/// claims ([`AppState::admit_mutation`]). Before it lets a text go it keeps
+/// that text as a draft and tells of it as a `recovered_draft` warning: a
+/// reload keeps the head it lets go, where that head holds text the file
+/// lacks, and an overwrite keeps the file's text it writes over, byte for
+/// byte, where its look read the file as text. The draft's lifecycle is held
+/// and the draft proved again before the resolution takes its record slot;
+/// with the slot held it looks at the file's name once more and checks again
+/// what it decided over, and a drift (another file at the name, a push since
+/// it decided, save for an overwrite that names no version over a side it
+/// kept as a draft or a gone side, which writes the newer head) takes nothing
+/// and is answered 409 `stale_resolution`. Its 200 names the draft it kept as
+/// `saved_draft` (`draft`, `draft_id`), absent where it kept none. A reload
+/// over a gone file still answers 404, its draft told of by the warning
+/// alone.
+///
+/// A resolution that could not be made answers 409. One refused over its
+/// file or its draft, with nothing of it recorded, says why
+/// ([`doc_refusal_response`]): 409 `resolution_disk_unreadable` for a file it
+/// cannot open or read, `resolution_draft_unproven` for a draft not proven
+/// durable, `resolution_draft_names_exhausted` where every name the draft may
+/// take is held, and `draft_stale` for a draft discarded meanwhile; 503
+/// `draft_busy` where a pin or another lifecycle still held the draft at the
+/// lifecycle's deadline, and 503 `path_busy` where the path's gate refused
+/// the resolution's admission again between tries of the lifecycle. A draft
+/// told of before a refusal stays, with its warning.
+///
 /// A document's overwrite that was recorded and whose write of the file did
 /// not land answers 503 `write_unflushed`, naming the version and the
-/// history of the text the overwrite captured when its flush began
-/// ([`overwrite_unflushed_response`]): the conflict stands, and the person
-/// chooses again. A resolution refused
-/// before anything of it was recorded answers 409.
-///
-/// A document's resolution is admitted as a mutation of its path, which it
-/// claims ([`AppState::admit_mutation`]). A document's reload keeps the head
-/// it lets go as a draft first, where that head holds text the file lacks,
-/// and tells of it as a `recovered_draft` warning; its 200 names that draft
-/// as `saved_draft` (`draft`, `draft_id`), absent where it kept none. A reload
-/// over a gone file still answers 404, its draft told of by the warning
-/// alone. A reload over a file it cannot open or read, one whose draft is
-/// not proven durable, and one whose draft names are all taken are refused
-/// ([`doc_refusal_response`]), and a draft told of before the refusal stays.
+/// history of the text the overwrite captured under its record slot
+/// ([`overwrite_unflushed_response`]): the conflict stands, its draft stays,
+/// and the person chooses again.
 pub async fn api_resolve_session_conflict(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConflictResolutionBody>,
@@ -44157,6 +44173,108 @@ mod text_safety_tests {
             ),
             "((the text, the file) after a dropped write and the next edit, (in conflict, the \
              file) after a dropped resolve and the flusher's ticks)"
+        );
+    }
+
+    /// A resolution whose request is dropped still runs to its end, in a task
+    /// of its own: a reload dropped while it waits for the record slot, its
+    /// draft of the head kept, takes the file as one that answered does; an
+    /// overwrite dropped there, its draft of the disk side kept, and one
+    /// dropped while its write of the file is held each write the session's
+    /// text over the file as one that answered does. Each leaves its draft
+    /// and the warning of it, and its pages hear the conflict end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_resolve_still_finishes() {
+        use crate::doc_sessions::{io_free, settle, HeldWrite};
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for arm in [
+            "reload at the slot",
+            "overwrite at the slot",
+            "overwrite in its write",
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let reload = arm == "reload at the slot";
+            let theirs = if reload { "theirs\n" } else { "a\r\nb\r\n" };
+            let ((page, mut frames), _named) = conflicted_pages(&state, "mine\n", theirs).await;
+            let session = Arc::clone(page.session());
+            let shown = session.http_read_view();
+            let (version, epoch) = (shown.authority_version, shown.epoch);
+            let in_write = arm == "overwrite in its write";
+            let slot = if in_write {
+                None
+            } else {
+                Some(session.test_hold_slot().await)
+            };
+            let parked = (!in_write).then(|| session.test_on_next_slot_wait());
+            let held = in_write.then(|| {
+                let (held, gate) = HeldWrite::new();
+                session.test_hold_in_next_write(gate);
+                held
+            });
+            let request = tokio::spawn({
+                let state = Arc::clone(&state);
+                let action = if reload { "reload" } else { "overwrite" };
+                async move { resolve_over(&state, "a.md", action, version, epoch.as_deref()).await }
+            });
+            let reached = match (parked, &held) {
+                (Some(parked), _) => matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), parked).await,
+                    Ok(Ok(()))
+                ),
+                (None, Some(held)) => held.entered(),
+                (None, None) => false,
+            };
+            request.abort();
+            let _ = request.await;
+            drop(slot);
+            let ended = held.as_ref().is_none_or(HeldWrite::release_and_end);
+            let free = io_free(session.test_io_lock()).await;
+            settle(&session, &workspace, &state.self_writes).await;
+            let view = session.http_read_view();
+            seen.push((
+                arm,
+                reached,
+                ended,
+                free,
+                (
+                    view.content,
+                    view.authority_version.checked_sub(version),
+                    view.disk_conflicted,
+                ),
+                std::fs::read(root.path().join("a.md")).ok(),
+                drafts_of(&workspace),
+                told_draft(&state).map(|(draft, _)| draft),
+                heard(drain(&mut frames)),
+            ));
+            let (text, moved, kept, told) = if reload {
+                (
+                    "theirs\n",
+                    1,
+                    "mine\n",
+                    vec!["updates \"$disk\"", "conflict false", "flush"],
+                )
+            } else {
+                ("mine\n", 0, theirs, vec!["conflict false", "flush"])
+            };
+            expected.push((
+                arm,
+                true,
+                true,
+                true,
+                (text.to_string(), Some(moved), false),
+                Some(text.as_bytes().to_vec()),
+                vec![("recovered-a.md".to_string(), Some(kept.to_string()))],
+                Some("recovered-a.md".to_string()),
+                told.into_iter().map(String::from).collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(
+            seen, expected,
+            "(the arm, its hold reached, its write's job ended, the session let go, the session \
+             (text, versions moved on, conflicted), the file's bytes, the drafts (name, \
+             draft.md), the draft the warning names, what the unnamed page heard)"
         );
     }
 
