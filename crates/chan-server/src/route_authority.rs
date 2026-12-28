@@ -116,6 +116,26 @@ pub(crate) enum RouteEffect {
     HostAdmin,
 }
 
+impl RouteEffect {
+    /// Whether a request to the row may run a typed operation, and so holds
+    /// a ticket: a gated row, or a mixed row with a gated or pinned arm.
+    pub(crate) fn ticketed(self) -> bool {
+        match self {
+            Self::Gated(_) => true,
+            Self::Mixed(arms) => arms.iter().any(|Arm(_, effect)| match effect {
+                ArmEffect::Gated(_) | ArmEffect::Pinned(_) => true,
+                ArmEffect::External(_)
+                | ArmEffect::Control
+                | ArmEffect::Forward
+                | ArmEffect::Refuse => false,
+            }),
+            Self::Read | Self::External(_) | Self::Control | Self::Static | Self::HostAdmin => {
+                false
+            }
+        }
+    }
+}
+
 /// One arm of a [`RouteEffect::Mixed`] row: the branch a request takes and
 /// what that branch does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

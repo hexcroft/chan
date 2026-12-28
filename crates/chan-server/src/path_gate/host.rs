@@ -70,14 +70,14 @@ fn workspace_router(
     state: &Arc<AppState>,
     extension_catalog: Arc<extensions::ExtensionCatalog>,
 ) -> Router {
-    let mut assembly = Assembly::new(TenantTable::Workspace);
+    let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
     let router = workspace_routes(&mut assembly, state, extension_catalog);
     finished(assembly, router)
 }
 
 /// A terminal tenant's router over [`TenantTable::Terminal`].
 fn terminal_router(state: &Arc<AppState>) -> Router {
-    let mut assembly = Assembly::new(TenantTable::Terminal);
+    let mut assembly = Assembly::new(&state.workspace, TenantTable::Terminal);
     let router = terminal_routes(&mut assembly, state);
     finished(assembly, router)
 }
@@ -603,7 +603,7 @@ mod tests {
     use super::super::http::MintWitness;
     use super::*;
     use crate::route_authority::test_support::probe;
-    use crate::route_authority::{ExternalKind, RouteEffect, RouteTable, Verb};
+    use crate::route_authority::{ArmEffect, ExternalKind, RouteEffect, RouteTable, Verb};
     use crate::state::test_support::{make_test_state, make_test_state_with_token};
 
     fn keys(table: RouteTable) -> BTreeSet<(Verb, &'static str)> {
@@ -618,12 +618,12 @@ mod tests {
     #[test]
     fn each_tenants_builder_produces_exactly_its_tables_keys() {
         let state = make_test_state(false);
-        let mut workspace = Assembly::new(TenantTable::Workspace);
+        let mut workspace = Assembly::new(&state.workspace, TenantTable::Workspace);
         let _ = workspace_routes(&mut workspace, &state, extensions::empty_catalog());
         assert_eq!(workspace.produced(), keys(TenantTable::Workspace.rows()));
         assert_eq!(workspace.finish(), []);
 
-        let mut terminal = Assembly::new(TenantTable::Terminal);
+        let mut terminal = Assembly::new(&state.workspace, TenantTable::Terminal);
         let _ = terminal_routes(&mut terminal, &state);
         assert_eq!(terminal.produced(), keys(TenantTable::Terminal.rows()));
         assert_eq!(terminal.finish(), []);
@@ -645,25 +645,44 @@ mod tests {
         .expect("infallible router")
     }
 
+    /// Whether a row of `effect` holds a ticket, said here apart from the
+    /// code under test: a gated row, or a mixed row with a gated or pinned
+    /// arm.
+    fn holds_ticket(effect: RouteEffect) -> bool {
+        match effect {
+            RouteEffect::Gated(_) => true,
+            RouteEffect::Mixed(arms) => arms
+                .iter()
+                .any(|arm| matches!(arm.1, ArmEffect::Gated(_) | ArmEffect::Pinned(_))),
+            _ => false,
+        }
+    }
+
     /// Every row a tenant registers by its method passes through the mint
-    /// bound to that row, and the rows registered without one, the extension
-    /// proxy's and the fallback, pass through none.
+    /// bound to that row, which issues it a slot of its own nonce and a
+    /// ticket exactly where its effect has a gated or pinned arm. The rows
+    /// registered without a mint, the extension proxy's and the fallback,
+    /// pass through none.
     #[tokio::test]
-    async fn every_registered_method_passes_the_mint_of_its_own_row() {
+    async fn every_registered_method_is_issued_what_its_effect_says() {
         let state = make_test_state(false);
-        for (name, router, table) in [
+        let workspace_tickets = if cfg!(feature = "embeddings") { 35 } else { 31 };
+        for (name, router, table, tickets) in [
             (
                 "workspace",
                 test_workspace_router(&state, extensions::empty_catalog()),
                 TenantTable::Workspace,
+                workspace_tickets,
             ),
             (
                 "terminal",
                 test_terminal_router(&state),
                 TenantTable::Terminal,
+                0,
             ),
         ] {
-            let mut minted = 0;
+            let mut nonces = BTreeSet::new();
+            let mut ticketed = 0;
             for &(verb, path, _, effect) in table.rows() {
                 let unminted =
                     verb == Verb::Any || effect == RouteEffect::External(ExternalKind::Extension);
@@ -677,20 +696,28 @@ mod tests {
                 let witness = response.extensions().get::<MintWitness>();
                 if unminted {
                     assert_eq!(witness, None, "{name}: {verb:?} {path} holds no mint");
-                } else {
-                    assert_eq!(
-                        witness,
-                        Some(&MintWitness {
-                            verb,
-                            path,
-                            refused: false
-                        }),
-                        "{name}: {verb:?} {path}"
-                    );
-                    minted += 1;
+                    continue;
                 }
+                let Some(witness) = witness else {
+                    panic!("{name}: {verb:?} {path} passed no mint");
+                };
+                assert_eq!((witness.verb, witness.path), (verb, path), "{name}");
+                let Some(issued) = witness.issued else {
+                    panic!("{name}: {verb:?} {path} was issued no slot");
+                };
+                assert_eq!(
+                    issued.ticket,
+                    holds_ticket(effect),
+                    "{name}: {verb:?} {path} with {effect:?}"
+                );
+                assert!(
+                    nonces.insert(issued.nonce.0),
+                    "{name}: {verb:?} {path} shares a nonce"
+                );
+                ticketed += usize::from(issued.ticket);
             }
-            assert!(minted > 0, "{name}: no minted row was sent");
+            assert!(!nonces.is_empty(), "{name}: no minted row was sent");
+            assert_eq!(ticketed, tickets, "{name}: rows that hold a ticket");
         }
     }
 
@@ -709,8 +736,8 @@ mod tests {
     }
 
     /// A HEAD of a socket row is refused by the mint with the upgrade's own
-    /// 405, whatever its query, and a HEAD of a file read is served by the
-    /// GET handler through its mint.
+    /// 405, whatever its query, and is issued no slot; a HEAD of a file read
+    /// is served by the GET handler through its mint, with the row's ticket.
     #[tokio::test]
     async fn the_mint_refuses_a_head_of_a_socket_row() {
         let router = test_workspace_router(&make_test_state(false), extensions::empty_catalog());
@@ -733,9 +760,9 @@ mod tests {
                 Some(&MintWitness {
                     verb: Verb::Get,
                     path,
-                    refused: true
+                    issued: None
                 }),
-                "{uri}"
+                "{uri}: the mint answered and issued no slot"
             );
             let body = axum::body::to_bytes(response.into_body(), 1 << 16)
                 .await
@@ -743,13 +770,14 @@ mod tests {
             assert!(body.is_empty(), "{uri}: a HEAD answer has no body");
         }
         let response = head(&router, "/api/fs/a.md").await;
-        assert_eq!(
-            response.extensions().get::<MintWitness>(),
-            Some(&MintWitness {
-                verb: Verb::Get,
-                path: "/api/fs/{*path}",
-                refused: false
-            })
+        let witness = response
+            .extensions()
+            .get::<MintWitness>()
+            .expect("a HEAD of a file read passes the GET row's mint");
+        assert_eq!((witness.verb, witness.path), (Verb::Get, "/api/fs/{*path}"));
+        assert!(
+            witness.issued.is_some_and(|issued| issued.ticket),
+            "the HEAD is issued the GET row's ticket"
         );
         // The handler answered: its cell is empty.
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);

@@ -27,6 +27,7 @@ use crate::path_gate::indexer::spine::{
     parent_dir, IndexingDirectoryState, IndexingStateNode, Mode, Scan,
 };
 use crate::path_gate::indexer::IndexStatus;
+use crate::path_gate::{endpoint, Row};
 use crate::routes::blocking_response;
 use crate::state::AppState;
 use crate::stream_bridge::{BridgeSender, StreamBridge};
@@ -610,17 +611,17 @@ fn stream_spine(
 /// snapshot transitions cleanly through Building -> Idle.
 /// Returns 202 Accepted: the work runs in the background and
 /// progress is observable via `/api/index/status`.
-pub async fn api_index_rebuild(State(state): State<Arc<AppState>>) -> Response {
-    match state.try_indexer() {
-        Ok(indexer) => {
-            indexer.request_rebuild();
-            (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({"queued": true})),
-            )
-                .into_response()
-        }
-        Err(e) => err_state(&e),
+pub async fn api_index_rebuild(
+    row: Row<endpoint::PostIndexRebuild>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    match state.workspace.op_request_rebuild(row.admit(())) {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"queued": true})),
+        )
+            .into_response(),
+        Err(refused) => refused.into_response(),
     }
 }
 

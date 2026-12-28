@@ -163,7 +163,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use chan_workspace::{WatchHandle, Workspace};
@@ -183,8 +183,13 @@ pub(crate) mod hosted_text;
 mod http;
 #[path = "indexer.rs"]
 pub(crate) mod indexer;
+pub(crate) mod op;
 #[path = "scene_sessions/mod.rs"]
 pub(crate) mod scene_sessions;
+#[cfg(test)]
+pub(crate) mod witness;
+
+pub(crate) use http::{endpoint, Row};
 
 /// How long one admission may wait, its contention retries included.
 pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(1);
@@ -466,6 +471,8 @@ impl<C: OwnedFences> Fenced<C> {
                 Ok(Some((tree, guards)))
             })
             .await?;
+        #[cfg(test)]
+        gate.witness.admission(op, &self.keys, self.generation);
         Ok(ExclusiveLease {
             _guards: guards,
             _tree: tree,
@@ -628,6 +635,10 @@ pub(crate) struct PathGate {
     /// How many attempts the gate's admissions have made.
     #[cfg(test)]
     attempts: std::sync::atomic::AtomicUsize,
+    /// What tests read of the gate's admissions and of the effects applied
+    /// without one.
+    #[cfg(test)]
+    witness: witness::Log,
 }
 
 impl PathGate {
@@ -640,6 +651,8 @@ impl PathGate {
             life: Mutex::default(),
             #[cfg(test)]
             attempts: Default::default(),
+            #[cfg(test)]
+            witness: Default::default(),
         })
     }
 
@@ -670,6 +683,15 @@ impl PathGate {
     /// the life again, and is refused where the gate closed meanwhile.
     pub(crate) fn admits(&self, op: Op) -> bool {
         self.admitted(op).is_some()
+    }
+
+    /// The gate's life as it is now: its generation, and whether it is open
+    /// to ordinary admissions. It takes the life's own lock, briefly, and
+    /// neither the workspace cell nor the tree: what a ticket is minted in,
+    /// and what an operation that admits no path checks before its effect.
+    fn sampled(&self) -> (u64, bool) {
+        let life = self.life();
+        (life.generation, life.open)
     }
 
     /// The generation the gate is in now. A hosted call reads it with its
@@ -785,6 +807,8 @@ impl PathGate {
         if self.fences.covers(path) {
             return None;
         }
+        #[cfg(test)]
+        self.witness.admission(op, &[path.to_owned()], generation);
         Some(Lease(Arc::new(Holding {
             _guards: vec![key],
             _tree: tree,
@@ -983,6 +1007,8 @@ impl PathGate {
                         drop(tree);
                         return Err(Refused::Busy);
                     }
+                    #[cfg(test)]
+                    self.witness.admission(op, &keys, generation);
                     let lease = Lease(Arc::new(Holding {
                         _guards: held,
                         _tree: tree,
@@ -1062,6 +1088,12 @@ impl PathGate {
     /// Whether the gate admits ordinary work now.
     pub(crate) fn test_open(&self) -> bool {
         self.life().open
+    }
+
+    /// The gate's records of its admissions and of the effects applied
+    /// without one.
+    pub(crate) fn test_witness(&self) -> &witness::Log {
+        &self.witness
     }
 
     /// Begin a new generation as a root fence does, without its tree.
@@ -1459,6 +1491,43 @@ impl MutationPaths {
             lease: self.lease,
         }
         .into_fenced()
+    }
+}
+
+/// The gate a ticket was minted at and the generation the gate was in then.
+/// The gate is held weakly: a ticket keeps no tenant alive.
+struct Binding {
+    gate: Weak<PathGate>,
+    generation: u64,
+}
+
+impl Binding {
+    /// The binding of no gate. It equals no tenant's, so an admit made from
+    /// it is refused by every operation.
+    fn unbound() -> Self {
+        Self {
+            gate: Weak::new(),
+            generation: 0,
+        }
+    }
+}
+
+/// What a route's mint issues a request whose row may run a typed
+/// operation: the gate and generation the request was minted in, and the
+/// row it was minted for. It is the one thing an HTTP admit is made from.
+/// It cannot be cloned or copied, and only the mint builds one.
+pub(crate) struct GateTicket {
+    binding: Binding,
+    row: http::RowKey,
+}
+
+impl GateTicket {
+    /// The ticket of a request to `row`, minted at `gate` in `generation`.
+    fn mint(gate: Weak<PathGate>, generation: u64, row: http::RowKey) -> Self {
+        Self {
+            binding: Binding { gate, generation },
+            row,
+        }
     }
 }
 

@@ -7,10 +7,20 @@
 //! the row it found, so what a request is issued never depends on what a
 //! handler says about itself. A registration with no row is mounted as a
 //! refusal. The mint is the innermost layer of its route: a request the
-//! tenant's bearer check or a lane's guard refused never reaches it.
+//! tenant's bearer check or a lane's guard refused never reaches it, and
+//! holds nothing.
+//!
+//! What the mint issues is a context of the row ([`row`]), with a ticket
+//! where the row may run a typed operation. Issuing and extracting touch no
+//! gate state: a request an extractor rejects after the mint drops its
+//! context unused, and only an operation's own checks and admissions decide
+//! what runs.
+
+mod admin;
+mod row;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use axum::extract::{Request, State};
 use axum::handler::Handler;
@@ -20,14 +30,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{self, MethodRouter};
 use axum::Router;
 
+pub(crate) use self::row::{Nonce, Row, RowKey};
+use self::row::{RowContext, TicketSlot};
+use super::{GateTicket, PathGate, TenantWorkspace};
 use crate::route_authority::{
     self, unclassified_route, ExternalKind, OpClass, RouteEffect, RouteRow, TenantTable, Verb,
     EVERY_VERB, FALLBACK,
 };
 use crate::state::AppState;
 
+/// The endpoint markers a handler names in its [`Row`].
+pub(crate) mod endpoint {
+    pub(crate) use super::row::PostIndexRebuild;
+}
+
 /// The routes of one tenant's router as they are registered: the table they
-/// are looked up in, and every `(verb, path)` registered so far.
+/// are looked up in, the tenant's gate, which every ticket the routes issue
+/// is bound to, and every `(verb, path)` registered so far.
 ///
 /// Each registration method answers a router of that one route, which the
 /// tenant's builder merges into its lanes; routes of one path merge into one
@@ -35,14 +54,17 @@ use crate::state::AppState;
 /// effect or a layer of the mint's.
 pub(in crate::path_gate) struct Assembly {
     table: TenantTable,
+    gate: Weak<PathGate>,
     produced: BTreeSet<(Verb, &'static str)>,
 }
 
 impl Assembly {
-    /// An assembly over `table` with nothing registered.
-    pub(in crate::path_gate) fn new(table: TenantTable) -> Self {
+    /// An assembly of `tenant`'s routes over `table`, with nothing
+    /// registered.
+    pub(in crate::path_gate) fn new(tenant: &TenantWorkspace, table: TenantTable) -> Self {
         Self {
             table,
+            gate: Arc::downgrade(&tenant.gate),
             produced: BTreeSet::new(),
         }
     }
@@ -154,7 +176,12 @@ impl Assembly {
         self.produced.insert((verb, path));
         let endpoint = match route_authority::row(self.table.rows(), verb, path) {
             Some(row) => {
-                method_router.route_layer(middleware::from_fn_with_state(Mint { row }, mint))
+                let bound = Mint {
+                    table: self.table,
+                    row,
+                    gate: Weak::clone(&self.gate),
+                };
+                method_router.route_layer(middleware::from_fn_with_state(bound, mint))
             }
             None => {
                 tracing::error!(?verb, path, "route registered with no row in its table");
@@ -239,53 +266,95 @@ impl Assembly {
 }
 
 /// What the mint of one registered method is bound to: the row the assembly
-/// found for it.
+/// found for it in its table, and the tenant's gate.
 #[derive(Clone)]
 struct Mint {
+    table: TenantTable,
     row: &'static RouteRow,
+    gate: Weak<PathGate>,
 }
 
 /// What the WebSocket upgrade answers a method other than GET, in its own
 /// words: the mint refuses a HEAD of a socket route as the upgrade would.
 const METHOD_NOT_GET: &str = "Request method must be `GET`";
 
-/// The mint: the innermost layer of one registered method.
+/// The mint: the innermost layer of one registered method. It puts the
+/// row's context in the request for the handler's [`Row`] to take: the
+/// table and row it is bound to, a fresh nonce, and, where the row's effect
+/// may run a typed operation, a ticket of the gate's generation as it is
+/// now.
 ///
 /// A router with no HEAD endpoint serves HEAD from its GET endpoint, through
 /// this layer. A socket row has nothing to answer a HEAD with, so the mint
-/// refuses it here with the upgrade's own 405.
-async fn mint(State(mint): State<Mint>, request: Request, next: Next) -> Response {
-    let socket = matches!(mint.row.3, RouteEffect::Gated(op) if op.class() == OpClass::Session);
+/// refuses it with the upgrade's own 405 and issues nothing.
+async fn mint(State(mint): State<Mint>, mut request: Request, next: Next) -> Response {
+    let (verb, path, _, effect) = *mint.row;
+    let socket = matches!(effect, RouteEffect::Gated(op) if op.class() == OpClass::Session);
     if socket && request.method() == Method::HEAD {
         let response = (StatusCode::METHOD_NOT_ALLOWED, METHOD_NOT_GET).into_response();
         #[cfg(test)]
-        let response = witnessed(response, mint.row, true);
+        let response = witnessed(response, mint.row, None);
         return response;
     }
+    let row = RowKey { verb, path };
+    let nonce = Nonce::draw();
+    // A gate that is gone has no generation to mint in: the context then
+    // carries no ticket, and a handler that needs one is refused.
+    let ticket = if effect.ticketed() {
+        mint.gate.upgrade().map(|gate| {
+            let (generation, _open) = gate.sampled();
+            GateTicket::mint(Weak::clone(&mint.gate), generation, row)
+        })
+    } else {
+        None
+    };
+    #[cfg(test)]
+    let issued = Issued {
+        nonce,
+        ticket: ticket.is_some(),
+    };
+    request
+        .extensions_mut()
+        .insert(TicketSlot::holding(RowContext {
+            table: mint.table,
+            row,
+            effect,
+            nonce,
+            ticket,
+        }));
     let response = next.run(request).await;
     #[cfg(test)]
-    let response = witnessed(response, mint.row, false);
+    let response = witnessed(response, mint.row, Some(issued));
     response
 }
 
 /// What a response carries, in tests, from the mint its request passed
-/// through: the row the mint is bound to, and whether the mint answered the
-/// request itself. A response with none never reached a mint.
+/// through: the row the mint is bound to and what it issued. A response
+/// with none never reached a mint.
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MintWitness {
     pub(crate) verb: Verb,
     pub(crate) path: &'static str,
-    /// The mint refused the request before the route's handler.
-    pub(crate) refused: bool,
+    /// The slot the mint issued; none where it answered the request itself.
+    pub(crate) issued: Option<Issued>,
+}
+
+/// One issued slot, as a test reads it: the request's nonce, which names
+/// the request in the gate's records, and whether the slot holds a ticket.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Issued {
+    pub(crate) nonce: Nonce,
+    pub(crate) ticket: bool,
 }
 
 #[cfg(test)]
-fn witnessed(mut response: Response, row: &'static RouteRow, refused: bool) -> Response {
+fn witnessed(mut response: Response, row: &'static RouteRow, issued: Option<Issued>) -> Response {
     response.extensions_mut().insert(MintWitness {
         verb: row.0,
         path: row.1,
-        refused,
+        issued,
     });
     response
 }
@@ -331,7 +400,7 @@ mod tests {
     /// method alone.
     #[tokio::test]
     async fn a_registration_with_no_row_serves_the_unclassified_answer() {
-        let mut assembly = Assembly::new(TenantTable::Terminal);
+        let mut assembly = Assembly::new(&make_test_state(false).workspace, TenantTable::Terminal);
         let router = Router::new()
             .merge(assembly.get("/api/build-info", ok))
             .merge(assembly.get("/api/unlisted", ok))
@@ -360,20 +429,21 @@ mod tests {
     #[tokio::test]
     async fn an_every_method_registration_needs_its_eight_extension_rows() {
         const PROXY: &str = "/_chan/extensions/{id}/{capability}/";
-        let mut workspace = Assembly::new(TenantTable::Workspace);
+        let mut workspace =
+            Assembly::new(&make_test_state(false).workspace, TenantTable::Workspace);
         let served = workspace.any_external(PROXY, ok);
         assert_eq!(
             answer(served, "TRACE", "/_chan/extensions/a/b/").await.0,
             StatusCode::OK
         );
-        let mut terminal = Assembly::new(TenantTable::Terminal);
+        let mut terminal = Assembly::new(&make_test_state(false).workspace, TenantTable::Terminal);
         let refused = terminal.any_external(PROXY, ok);
         assert_eq!(
             answer(refused, "TRACE", "/_chan/extensions/a/b/").await,
             (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED.to_string())
         );
         // A path with rows of another effect is refused as well.
-        let mut terminal = Assembly::new(TenantTable::Terminal);
+        let mut terminal = Assembly::new(&make_test_state(false).workspace, TenantTable::Terminal);
         let refused = terminal.any_external("/api/session", ok);
         assert_eq!(
             answer(refused, "GET", "/api/session").await,
@@ -386,10 +456,10 @@ mod tests {
     #[test]
     fn finish_reports_the_rows_never_produced() {
         let table = TenantTable::Terminal.rows();
-        let untouched = Assembly::new(TenantTable::Terminal);
+        let untouched = Assembly::new(&make_test_state(false).workspace, TenantTable::Terminal);
         assert_eq!(untouched.finish().len(), table.len());
 
-        let mut assembly = Assembly::new(TenantTable::Terminal);
+        let mut assembly = Assembly::new(&make_test_state(false).workspace, TenantTable::Terminal);
         let _ = assembly.get("/api/build-info", ok);
         let _ = assembly.fallback_static(ok);
         let _ = assembly.get("/api/unlisted", ok);
