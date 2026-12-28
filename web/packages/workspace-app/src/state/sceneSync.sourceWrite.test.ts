@@ -1872,6 +1872,29 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect(tabWord(tab)).toEqual({ token: tokenAtLoss, version: 4, line: DOC_SAVE_SENTENCES.stoppedUnwritten, unsaved: true });
   });
+
+  test("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, then a peer's update at a later version on that socket; past the no-file bound a stroke on the board and its Cmd+S, then another stroke before the first one's push is acked: at the ack the Save's wait has the board push the later stroke (control)", async () => {
+    filesRoute(WRITTEN);
+    const tab = installBoard();
+    const { canvas, sock } = liveBoard(tab);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 2 }));
+    next.frame({ type: "update", version: 3, elements: [], appState: BLUE });
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 100);
+    const pastBound = next.frames("push").length;
+    canvas.pending = [sceneElement("stroke")];
+    void saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    canvas.pending = [sceneElement("later")];
+    next.frame({ type: "push-ok", changed: true, version: 4 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ pastBound, pushed: next.frames("push").map((f) => (f.elements as WireElement[]).map((el) => el.id)) })
+      .toEqual({ pastBound: 0, pushed: [["stroke"], ["later"]] });
+  });
 });
 
 describe("a board's claims when a write of its text from Source lands nowhere", () => {
