@@ -656,11 +656,19 @@ function retireAckedAppState(record: BoardRecord, revs: ReadonlyMap<string, numb
   record.appStateClaim = appStateLeftPastAck(record, record.appStateClaim, revs);
 }
 
-/// `claim` without each key of `ended`: the same object where it holds none
-/// of them, and null where no key is left.
-function appStateWithout(claim: WireAppState | null, ended: readonly string[]): WireAppState | null {
-  if (claim === null || !ended.some((key) => key in claim)) return claim;
-  const left = Object.entries(claim).filter(([key]) => !ended.includes(key));
+/// What is left of the claim `push` carries once each key retires whose
+/// revision as it joined the push (`QueuedPush.claimRevs`) is at or below
+/// `bound` of that key; a key with no revision known stays. The same object
+/// where none retires, and null where no key is left.
+function claimLeftInPush(push: QueuedPush, bound: (key: string) => number): WireAppState | null {
+  const claim = push.claim;
+  if (claim === null) return null;
+  const covered = Object.keys(claim).filter((key) => {
+    const rev = push.claimRevs?.get(key);
+    return rev !== undefined && rev <= bound(key);
+  });
+  if (covered.length === 0) return claim;
+  const left = Object.entries(claim).filter(([key]) => !covered.includes(key));
   return left.length > 0 ? Object.fromEntries(left) : null;
 }
 
@@ -1042,12 +1050,15 @@ type QueuedPush = {
   /// end the claim and empty the push's appState (`endAppStateClaim`), or a
   /// write of the tab's text covers them, or the ack of a push an earlier
   /// session of the life kept on its socket past its release confirms them
-  /// (`retireAppStateClaimTo`).
+  /// (`retireAppStateClaimTo`), each by its own revision (`claimRevs`).
   claim: WireAppState | null;
-  /// The revision each key of `claim` had as the push went on the wire
-  /// (`sendPush`): the change of the key its ack confirms. A key picked again
-  /// since has a later one, and so has one picked again before the push went
-  /// out, which is not here.
+  /// The revision each key of `claim` had as it joined the push. A queued
+  /// push takes them as an offer joins it (`pushScene`): a retirement drops
+  /// a key from it by that revision, whatever the session's claim holds of
+  /// the key since. As the push goes on the wire (`sendPush`) they are taken
+  /// again, as the change of each key its ack confirms: a key picked again
+  /// since has a later one, and one picked again before the push went out
+  /// is left out.
   claimRevs?: ReadonlyMap<string, number>;
   files: WireFiles | null;
   /// For a push queued behind the one on the wire, what the session's shadow
@@ -1851,6 +1862,14 @@ export class SceneSession {
           stampClaims(this.record, "appState", rejoined);
         }
         q.claim = this.appStateClaim;
+        // Each key the push carries now, at the revision it has now: what a
+        // retirement drops it by, however the claim changes later.
+        const revs = new Map<string, number>();
+        for (const key of Object.keys(q.claim ?? {})) {
+          const rev = this.record.claimRevs.appState.get(key);
+          if (rev !== undefined) revs.set(key, rev);
+        }
+        q.claimRevs = revs;
       }
       if (files !== undefined) q.files = { ...(q.files ?? {}), ...files };
       this.queued = q;
@@ -2421,9 +2440,11 @@ export class SceneSession {
   /// changed at or before the write went out (`bound`) retire, as the
   /// record's do (`retireClaims`), so the snapshot this session takes next
   /// has none of them laid over it or offered. A claim changed since stays.
+  /// A value a push still queued carries from at or before then goes from
+  /// that push too, by its own revision (`retireAppStateClaimTo`).
   retireCoveredClaims(bound: number): void {
     const left = claimsLeftPast(this.record, bound, this.appStateClaim, this.unboundClaims);
-    this.retireAppStateClaimTo(left.appState);
+    this.retireAppStateClaimTo(left.appState, () => bound);
     this.unboundClaims = left.unbound;
   }
 
@@ -2432,9 +2453,11 @@ export class SceneSession {
   /// (`retireAckedAppState`): each key it carried that is still at the
   /// revision it had as that push went out (`revs`) is the authority's, and
   /// retires from this session's claim, with its revision. A key picked
-  /// again since stays, to be offered.
+  /// again since stays, to be offered. A push still queued goes without each
+  /// key it carries at or below the acked revision of that key: the acked
+  /// pick, or an older one it replaced.
   retireAckedClaim(revs: ReadonlyMap<string, number>): void {
-    this.retireAppStateClaimTo(appStateLeftPastAck(this.record, this.appStateClaim, revs));
+    this.retireAppStateClaimTo(appStateLeftPastAck(this.record, this.appStateClaim, revs), (key) => revs.get(key) ?? -Infinity);
   }
 
   /// Make `left`, what a retirement leaves of this window's appState claim,
@@ -2445,21 +2468,25 @@ export class SceneSession {
   /// appState, so no key the retirement ended goes out again in it. A push
   /// that carries an older claim, one a pick replaced while the session took
   /// no push (a degraded one, or one whose resolution's request is out),
-  /// loses the keys the retirement ended too and keeps the rest as it
-  /// carried them, so neither its drain nor an offer that joins it later
-  /// brings an ended key back. A queued push left with no key of this
-  /// window's sends no appState, as at `endAppStateClaim`: the authority's
-  /// own sent back would put it over a peer's change still on its way.
-  private retireAppStateClaimTo(left: WireAppState | null): void {
+  /// loses each key the retirement covers by the revision the key had as it
+  /// joined that push, at or below `bound` of the key (`claimLeftInPush`),
+  /// and keeps the rest as it carried them, so neither its drain nor an
+  /// offer that joins it later brings a covered value back. That holds
+  /// where the claim is left whole too: a key picked again since keeps its
+  /// later pick in the claim, to be offered, while the older value it
+  /// replaced still waits in the push. Only a queued push's keys go out
+  /// again; of the one on the wire only its identity is read. A queued push
+  /// left with no key of this window's sends no appState, as at
+  /// `endAppStateClaim`: the authority's own sent back would put it over a
+  /// peer's change still on its way.
+  private retireAppStateClaimTo(left: WireAppState | null, bound: (key: string) => number): void {
     const was = this.appStateClaim;
-    if (left === was) return;
     this.appStateClaim = left;
     const queuedClaim = this.queued?.claim ?? null;
     if (this.unacked !== null && this.unacked.claim === was) this.unacked.claim = left;
     if (this.queued !== null && this.queued.claim === was) this.queued.claim = left;
-    const ended = Object.keys(was ?? {}).filter((key) => left === null || !(key in left));
-    if (this.unacked !== null && this.unacked.claim !== left) this.unacked.claim = appStateWithout(this.unacked.claim, ended);
-    if (this.queued !== null && this.queued.claim !== left) this.queued.claim = appStateWithout(this.queued.claim, ended);
+    if (this.unacked !== null && this.unacked.claim !== left) this.unacked.claim = claimLeftInPush(this.unacked, bound);
+    if (this.queued !== null && this.queued.claim !== left) this.queued.claim = claimLeftInPush(this.queued, bound);
     if (this.queued !== null && queuedClaim !== null && this.queued.claim === null) this.queued.appState = null;
   }
 
