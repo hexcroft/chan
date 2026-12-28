@@ -4223,7 +4223,9 @@ pub(crate) enum DocRefusal {
     Unproven,
     /// The path gate refused the resolution's admission again, which it let
     /// go to try that draft's lifecycle again, while the lifecycle's deadline
-    /// was still ahead: the path is held, or the gate closed.
+    /// was still ahead (the path is held, or the gate closed); or the stager
+    /// of a side an overwrite keeps whole could not admit it again, its
+    /// re-entries all refused or its lane job ended ([`ResolveEnv`]).
     PathBusy,
     /// Any other error of that draft's keep or of its lifecycle: a lifecycle
     /// still held at its deadline is [`ChanError::BusyDraft`], and a draft
@@ -4233,8 +4235,9 @@ pub(crate) enum DocRefusal {
 
 /// Why a conflict's overwrite took no side
 /// ([`DocSession::overwrite_conflict_under`]), beside the answers a
-/// [`Resolution`] gives: refused before anything of it was recorded, or on
-/// record with its write of the file not landed.
+/// [`Resolution`] gives: refused before anything of it was recorded, on
+/// record with its write of the file not landed, or stopped to be run again
+/// with a slot of the transfer lane.
 #[derive(Debug)]
 pub(crate) enum NotOverwritten {
     /// Refused before anything was recorded ([`DocRefusal`]).
@@ -4242,6 +4245,12 @@ pub(crate) enum NotOverwritten {
     /// On record, its write of the file not landed or not known to have
     /// ([`Unflushed`]).
     Unflushed(Unflushed),
+    /// A side to keep whole met a stager that holds no slot of the transfer
+    /// lane to stage it on ([`ResolveEnv`]): nothing was judged, noted, kept
+    /// or recorded, and the io lock and the admission were let go, so the
+    /// caller reserves a slot before it admits the overwrite again and runs
+    /// it once more. Never answered as it is.
+    NeedsSlot,
 }
 
 impl From<DocRefusal> for NotOverwritten {
@@ -4253,12 +4262,13 @@ impl From<DocRefusal> for NotOverwritten {
 /// A document resolution's admission to its session's path, as a reload or
 /// an overwrite holds it: a share of the admission's lease, which the
 /// session's io lock is taken under, beside the admission itself, held whole
-/// and opaque.
+/// and opaque to the session, which hands it back whole to the stager of a
+/// side it keeps whole ([`Self::into_whole`]).
 /// Dropped with the io lock's guard, it lets the lease, its shares and the
 /// rest of the admission (a mutation's claim) go together.
 pub(crate) struct ResolveAdmission {
     lease: Lease,
-    _whole: Box<dyn Send>,
+    whole: Box<dyn std::any::Any + Send>,
 }
 
 impl ResolveAdmission {
@@ -4267,8 +4277,18 @@ impl ResolveAdmission {
     pub(crate) fn new(lease: Lease, whole: impl Send + 'static) -> Self {
         Self {
             lease,
-            _whole: Box::new(whole),
+            whole: Box::new(whole),
         }
+    }
+
+    /// The admission held whole, for the caller that made it, the share of
+    /// its lease this held let go first: with the io lock's guard let go
+    /// too, the admission holds its lease's last share, so a mutation's
+    /// admission turns into its fenced state whole.
+    pub(crate) fn into_whole(self) -> Box<dyn std::any::Any + Send> {
+        let Self { lease, whole } = self;
+        drop(lease);
+        whole
     }
 }
 
@@ -4283,6 +4303,41 @@ type Readmit = Box<
         + Send
         + Sync,
 >;
+
+/// A side a conflict's overwrite keeps whole, as the job that stages it
+/// hands it back ([`StageJob`]): the file the look found, and its stage,
+/// none for a file that moved while it was copied.
+pub(crate) struct StagedSide {
+    side: DiskSide,
+    stage: Option<chan_workspace::StagedOriginal>,
+}
+
+/// The blocking job that stages a side a conflict's overwrite keeps whole
+/// ([`DocSession::stage_job`]): the side with its stage, or with none for a
+/// file that moved while it was copied; any other error of the stage, its
+/// stage removed, is the overwrite's refusal.
+pub(crate) type StageJob = Box<dyn FnOnce() -> Result<StagedSide, ChanError> + Send>;
+
+/// The staging of a side a conflict's overwrite keeps whole, holding what
+/// it stages with ([`Stager`]): handed the overwrite's admission, its io
+/// lock let go, and the job that stages the side, it runs the job and
+/// answers the side with an admission of the overwrite to its path again,
+/// or the refusal, with the admission let go and any stage it made removed.
+pub(crate) type StageWhole = Box<
+    dyn FnOnce(
+            ResolveAdmission,
+            StageJob,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(ResolveAdmission, StagedSide), DocRefusal>,
+        > + Send,
+>;
+
+/// What stages a side a conflict's overwrite keeps whole ([`ResolveEnv`]):
+/// a staging that holds what it stages with, taken by the overwrite that
+/// asks for it, or none, and the overwrite is run again
+/// ([`NotOverwritten::NeedsSlot`]).
+type Stager = Box<dyn Fn() -> Option<StageWhole> + Send + Sync>;
 
 /// How often a resolution tries again the lifecycle of the draft it kept,
 /// counted from the instant it told of the draft
@@ -4355,20 +4410,27 @@ impl HeldDraft {
 
 /// What a document's resolution reaches beyond its session: the notices of
 /// its registry ([`DocRegistry::resolve_env`]), where a draft it keeps is
-/// told of, and its admission to its path again, which its caller supplies,
-/// for a resolution that lets its admission go to try its draft's lifecycle
-/// again.
+/// told of, and two things its caller supplies: its admission to its path
+/// again, for a resolution that lets its admission go to try its draft's
+/// lifecycle again, and the stager of a side an overwrite keeps whole
+/// ([`Stager`]), which the overwrite hands its admission and the job that
+/// stages the side, and which hands back the side with an admission to the
+/// path again. A reload never stages.
 pub(crate) struct ResolveEnv {
     notices: Arc<Mutex<Vec<KeptNotice>>>,
     readmit: Readmit,
+    stager: Stager,
 }
 
 impl ResolveEnv {
-    /// An env that tells of a draft to `notices` and admits a resolution to
-    /// its path again through `readmit`, by the cutoff it is given.
+    /// An env that tells of a draft to `notices`, admits a resolution to its
+    /// path again through `readmit`, by the cutoff it is given, and stages a
+    /// side an overwrite keeps whole by the staging `stager` hands it, where
+    /// it hands one.
     fn new<A>(
         notices: Arc<Mutex<Vec<KeptNotice>>>,
         readmit: impl Fn(tokio::time::Instant) -> A + Send + Sync + 'static,
+        stager: impl Fn() -> Option<StageWhole> + Send + Sync + 'static,
     ) -> Self
     where
         A: std::future::Future<Output = Result<ResolveAdmission, Refused<ChanError>>>
@@ -4378,6 +4440,7 @@ impl ResolveEnv {
         Self {
             notices,
             readmit: Box::new(move |cutoff| futures::FutureExt::boxed(readmit(cutoff))),
+            stager: Box::new(stager),
         }
     }
 
@@ -10081,10 +10144,14 @@ impl DocSession {
         chosen: &ChosenOver,
     ) -> Resolution {
         let path = self.path.clone();
-        let env = ResolveEnv::new(Arc::default(), move |_| {
-            let path = path.clone();
-            async move { Ok(ResolveAdmission::new(test_cover(&path).await, ())) }
-        });
+        let env = ResolveEnv::new(
+            Arc::default(),
+            move |_| {
+                let path = path.clone();
+                async move { Ok(ResolveAdmission::new(test_cover(&path).await, ())) }
+            },
+            || None,
+        );
         let admission = ResolveAdmission::new(test_cover(&self.path).await, ());
         match self
             .reload_from_disk_under(workspace, self_writes, editors, chosen, &env, admission)
@@ -10788,10 +10855,13 @@ impl DocSession {
     /// ([`ResolveEnv::keep_draft`]), and told of at once. A side the look did
     /// not read as text (bytes that are not UTF-8, a file past the look's
     /// bound) is kept whole ([`Self::keep_whole`]): refused past the
-    /// transfer ceiling by the look's own stat, else judged from the look's
-    /// own handle, streamed through it into a stage on the blocking pool
-    /// with the io lock and the admission let go, nothing of the path held,
-    /// checked again once admitted again, and published as the draft
+    /// transfer ceiling by the look's own stat, stopped for its caller to
+    /// run again where `env`'s stager holds no slot of the transfer lane
+    /// ([`NotOverwritten::NeedsSlot`]), else judged from the look's own
+    /// handle and streamed through it into a stage by that stager, with the
+    /// io lock let go and the admission handed to it (the route's holds only
+    /// the path's claim, its fences raised, while the side streams), checked
+    /// again once admitted again, and published as the draft
     /// ([`ResolveEnv::keep_original`]) and told of at once; the head may
     /// move on before the write over it once that draft is proven. The
     /// draft's lifecycle is then held and the draft proven again under it
@@ -10864,10 +10934,11 @@ impl DocSession {
     ///
     /// The overwrite runs under `admission`, the resolution's admission to
     /// the session's path, whose lease its io lock is taken under and goes
-    /// with the io lock into its flush. It lets both go only while a file it
-    /// keeps whole streams and between tries of its draft's lifecycle,
-    /// admitted again through `env` each time, and holds the last it took
-    /// until it returns.
+    /// with the io lock into its flush. While a file it keeps whole streams
+    /// it lets its io lock go and hands its admission to `env`'s stager,
+    /// which answers the admission it goes on under; it lets both go between
+    /// tries of its draft's lifecycle, admitted again through `env` each
+    /// time; and it holds the last it took until it returns.
     pub(crate) async fn overwrite_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -11152,7 +11223,9 @@ impl DocSession {
 
     /// [`Self::overwrite_conflict_under`] for a test that drives the session
     /// outside its registry's gate, telling of a draft it keeps to notices of
-    /// its own, each admission a lease of a gate of its own ([`test_cover`]).
+    /// its own, each admission a lease of a gate of its own ([`test_cover`]),
+    /// and staging a side it keeps whole inline: its admission let go, the
+    /// job on the blocking pool, and admitted again once the job returns.
     /// Every refusal is [`Resolution::Failed`].
     #[cfg(test)]
     pub(crate) async fn overwrite_conflict(
@@ -11162,18 +11235,40 @@ impl DocSession {
         editors: &Freezes,
         chosen: &ChosenOver,
     ) -> Result<Resolution, Unflushed> {
-        let path = self.path.clone();
-        let env = ResolveEnv::new(Arc::default(), move |_| {
-            let path = path.clone();
-            async move { Ok(ResolveAdmission::new(test_cover(&path).await, ())) }
-        });
+        let (path, staged) = (self.path.clone(), self.path.clone());
+        let env = ResolveEnv::new(
+            Arc::default(),
+            move |_| {
+                let path = path.clone();
+                async move { Ok(ResolveAdmission::new(test_cover(&path).await, ())) }
+            },
+            move || {
+                let path = staged.clone();
+                let staging: StageWhole =
+                    Box::new(move |admission: ResolveAdmission, job: StageJob| {
+                        futures::FutureExt::boxed(async move {
+                            drop(admission);
+                            let staged =
+                                tokio::task::spawn_blocking(job).await.map_err(|error| {
+                                    DocRefusal::Chan(ChanError::Io(format!(
+                                        "a resolution's stage task failed: {error}"
+                                    )))
+                                })?;
+                            let side = staged.map_err(DocRefusal::Chan)?;
+                            let admission = ResolveAdmission::new(test_cover(&path).await, ());
+                            Ok::<_, DocRefusal>((admission, side))
+                        })
+                    });
+                Some(staging)
+            },
+        );
         let admission = ResolveAdmission::new(test_cover(&self.path).await, ());
         match self
             .overwrite_conflict_under(workspace, self_writes, editors, chosen, &env, admission)
             .await
         {
             Ok(resolved) => Ok(resolved.resolution),
-            Err(NotOverwritten::Refused(_)) => Ok(Resolution::Failed),
+            Err(NotOverwritten::Refused(_) | NotOverwritten::NeedsSlot) => Ok(Resolution::Failed),
             Err(NotOverwritten::Unflushed(unflushed)) => Err(unflushed),
         }
     }
@@ -11216,20 +11311,24 @@ impl DocSession {
     /// was held against it as `found`.
     ///
     /// A file past the transfer ceiling by the look's own stat is refused
-    /// ([`ChanError::WriteTooLarge`]) before anything is let go. Otherwise
-    /// the file is judged from the look's own handle, strictly
+    /// ([`ChanError::WriteTooLarge`]) before anything is let go. Where
+    /// `env`'s stager holds no slot of the transfer lane, the overwrite
+    /// answers [`NotOverwritten::NeedsSlot`], its io lock and its admission
+    /// let go as it returns, nothing judged, noted or kept. Otherwise the
+    /// file is judged from the look's own handle, strictly
     /// ([`chan_workspace::FileJudgment::strict`]), so the judgment pins the
     /// file the request was checked against, never one an open of the name
     /// meets later, and a judgment that cannot be taken fails the request,
-    /// told as a failed flush is. Then the overwrite lets its io lock and its
-    /// admission go, every share of its lease with them, and the file is
-    /// streamed through that handle into a stage on the blocking pool
-    /// ([`Workspace::stage_recovered_original`]), with nothing of the path
-    /// held; a file past the ceiling as it streams, and any error but a file
-    /// that moved while it was copied, is the refusal at once. The overwrite
-    /// is admitted to its path again through `env` by
-    /// [`path_gate::ADMISSION_WAIT`] (a busy gate is
-    /// [`DocRefusal::PathBusy`]), takes its io lock again and, before the
+    /// told as a failed flush is. Then the overwrite lets its io lock go and
+    /// hands its admission to the stager with the job that streams the file
+    /// through that handle into a stage ([`Self::stage_job`]): the route's
+    /// stager turns the admission into the path's claim alone, its lease let
+    /// go and its fences raised, runs the job on its slot of the lane, and
+    /// re-enters the path to hand the stage back. A file past the ceiling as
+    /// it streams, any error of the stage but a file that moved while it was
+    /// copied, and a refusal of the stager (re-entries all refused, or a
+    /// lane job ended, is [`DocRefusal::PathBusy`]) is the refusal at once.
+    /// Admitted again, the overwrite takes its io lock again and, before the
     /// stage is published, checks again what it decided over
     /// ([`Self::whole_recheck`]) and, in a job that owns the io lock's guard,
     /// that the name still holds the file the look found, unwritten
@@ -11266,6 +11365,13 @@ impl DocSession {
                 limit: cap,
             }));
         }
+        // Only a stager that holds a slot of the transfer lane stages the
+        // file: with none, the overwrite lets its io lock and its admission
+        // go as it returns, judging, noting and keeping nothing, to be run
+        // again with a slot reserved before its admission.
+        let Some(stage_whole) = (env.stager)() else {
+            return Err(Err(NotOverwritten::NeedsSlot));
+        };
         let judgment = match identity.judgment() {
             Ok(judgment) => judgment.strict(),
             Err(error) => {
@@ -11278,34 +11384,12 @@ impl DocSession {
         };
         let note = whole_side_note(&self.path);
         let job = self.stage_job(workspace, side, note.clone(), cap);
-        // Nothing of the path is held while the file streams.
+        // The stager holds the admission while the file streams, and nothing
+        // of the session.
         drop(io);
-        drop(admission);
-        let (side, staged) = match tokio::task::spawn_blocking(job).await {
+        let (admission, StagedSide { side, stage }) = match stage_whole(admission, job).await {
             Ok(staged) => staged,
-            Err(error) => {
-                return refused(DocRefusal::Chan(ChanError::Io(format!(
-                    "a resolution's stage task failed: {error}"
-                ))))
-            }
-        };
-        let stage = match staged {
-            Ok(stage) => Some(stage),
-            // The file moved while it was copied: answered once admitted
-            // again, as a look at the name that finds another file is.
-            Err(ChanError::WriteConflict { .. }) => None,
-            Err(error) => return refused(DocRefusal::Chan(error)),
-        };
-        let cutoff = tokio::time::Instant::now() + path_gate::ADMISSION_WAIT;
-        let admission = match (env.readmit)(cutoff).await {
-            Ok(admission) => admission,
-            Err(busy) => {
-                let_stage_go(stage).await;
-                return refused(match busy {
-                    Refused::Busy => DocRefusal::PathBusy,
-                    Refused::Failed(error) => DocRefusal::Chan(error),
-                });
-            }
+            Err(refusal) => return refused(refusal),
         };
         let io = self.lock_io(admission.lease.share()).await;
         if let Some(moved) = self.whole_recheck(base, editors, chosen, &found) {
@@ -11404,28 +11488,34 @@ impl DocSession {
     /// that a conflict's overwrite keeps whole, as a recovered original that
     /// `note` describes, refusing more than `cap` bytes
     /// ([`Workspace::stage_recovered_original`]), and hands the side back
-    /// with the stage.
+    /// with the stage, or with none for a file that moved while it was
+    /// copied; any other error of the stage is the job's answer.
     fn stage_job(
         &self,
         workspace: &Arc<Workspace>,
         side: DiskSide,
         note: String,
         cap: u64,
-    ) -> impl FnOnce() -> (DiskSide, Result<chan_workspace::StagedOriginal, ChanError>) + Send + 'static
-    {
+    ) -> StageJob {
         let ws = Arc::clone(workspace);
         #[cfg(all(test, unix))]
         let mut gate = self.take_companion_stage_gate();
-        move || {
+        Box::new(move || {
             #[cfg(all(test, unix))]
             CompanionStageGate::hold_at(&mut gate, StagePoint::BeforeStream);
-            let staged = ws.stage_recovered_original(&side, &note, cap);
+            let stage = match ws.stage_recovered_original(&side, &note, cap) {
+                Ok(stage) => Some(stage),
+                // The file moved while it was copied: answered once admitted
+                // again, as a look at the name that finds another file is.
+                Err(ChanError::WriteConflict { .. }) => None,
+                Err(error) => return Err(error),
+            };
             #[cfg(all(test, unix))]
-            if staged.is_ok() {
+            if stage.is_some() {
                 CompanionStageGate::hold_at(&mut gate, StagePoint::AfterStream);
             }
-            (side, staged)
-        }
+            Ok(StagedSide { side, stage })
+        })
     }
 
     /// Settle at once, under `io`, the guarded intent of a judged
@@ -14489,18 +14579,21 @@ impl DocRegistry {
 
     /// What a document's resolution reaches beyond its session
     /// ([`ResolveEnv`]): this registry's notices, where a draft it keeps is
-    /// told of, and `readmit`, its caller's admission of the resolution to
-    /// its path again by the cutoff it is given.
+    /// told of, `readmit`, its caller's admission of the resolution to its
+    /// path again by the cutoff it is given, and `stager`, its caller's
+    /// stager of a side an overwrite keeps whole, which hands a staging
+    /// ([`StageWhole`]) where it holds a slot of the transfer lane for one.
     pub(crate) fn resolve_env<A>(
         &self,
         readmit: impl Fn(tokio::time::Instant) -> A + Send + Sync + 'static,
+        stager: impl Fn() -> Option<StageWhole> + Send + Sync + 'static,
     ) -> ResolveEnv
     where
         A: std::future::Future<Output = Result<ResolveAdmission, Refused<ChanError>>>
             + Send
             + 'static,
     {
-        ResolveEnv::new(Arc::clone(&self.notices), readmit)
+        ResolveEnv::new(Arc::clone(&self.notices), readmit, stager)
     }
 
     /// [`Self::recovery_notices`], after a look on the disk of `workspace`

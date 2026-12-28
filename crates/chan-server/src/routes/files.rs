@@ -18,7 +18,7 @@ use crate::collab_sessions::{
 };
 use crate::doc_sessions::{
     flush_session_under, flush_written_under, DocRefusal, DocSession, HttpWriteError, Issue,
-    NotOverwritten, ResolveAdmission, SavedDraft, Unflushed,
+    NotOverwritten, ResolveAdmission, SavedDraft, StageJob, StageWhole, StagedSide, Unflushed,
 };
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
@@ -1970,11 +1970,19 @@ where
 /// writes over (bytes that are not UTF-8, a file past the look's bound)
 /// whole, as `original.bin` with a `draft.md` naming its size and SHA-256.
 /// Such a file is kept only within the transfer ceiling (413 past it) and
-/// by the filesystem's native no-replace rename (501 without one), and one
-/// that moved before its draft is published takes nothing and is answered
-/// 409 `stale_resolution`; an overwrite over a name that holds no regular
-/// file takes nothing and answers 409. The draft's lifecycle is held and the
-/// draft proved again before the resolution takes its record slot;
+/// by the filesystem's native no-replace rename (501 without one). It
+/// streams on a slot of the tenant's transfer lane reserved before the
+/// resolution's admission: a first admission that finds such a file lets
+/// everything go, and the resolution is admitted again once a slot is
+/// reserved, 503 `path_busy` with nothing kept where the lane is full.
+/// While the file streams the resolution holds nothing of the path but its
+/// claim's fences; then it re-enters the path, up to three times, to
+/// publish the draft, 503 `path_busy` with nothing kept where every
+/// re-entry is refused. A file that moved before its draft is published
+/// takes nothing and is answered 409 `stale_resolution`; an overwrite over
+/// a name that holds no regular file takes nothing and answers 409. The
+/// draft's lifecycle is held and the draft proved again before the
+/// resolution takes its record slot;
 /// with the slot held it looks at the file's name once more and checks again
 /// what it decided over, and a drift (another file at the name, a push since
 /// it decided, save for an overwrite that names no version over a side it
@@ -1992,8 +2000,10 @@ where
 /// take is held, and `draft_stale` for a draft discarded meanwhile; 503
 /// `draft_busy` where a pin or another lifecycle still held the draft at the
 /// lifecycle's deadline, and 503 `path_busy` where the path's gate refused
-/// the resolution's admission again between tries of the lifecycle, or after
-/// an overwrite let it go to stage a file it keeps whole. A draft told of
+/// the resolution's admission again between tries of the lifecycle, where
+/// the transfer lane had no slot for a file an overwrite keeps whole, or
+/// where that overwrite's re-entries were all refused or the lane ended its
+/// job, a stage job that panicked on the lane included. A draft told of
 /// before a refusal stays, with its warning.
 ///
 /// A document's overwrite that was recorded and whose write of the file did
@@ -2064,7 +2074,10 @@ pub async fn api_resolve_session_conflict(
                 let session = &writer.session;
                 // The resolution holds the admission whole, its claim
                 // included, until it returns, letting it go only between
-                // tries of its draft's lifecycle.
+                // tries of its draft's lifecycle and, for an overwrite that
+                // keeps a side whole, to be admitted again once a lane slot
+                // is reserved, and turning it into its claim's fences alone
+                // while that side streams.
                 let admitted = admit_mutation(
                     &state,
                     &workspace,
@@ -2093,7 +2106,7 @@ pub async fn api_resolve_session_conflict(
                 // A resolution that let its admission go to try its draft's
                 // lifecycle again is admitted again as this one was, by the
                 // cutoff it names.
-                let env = state.doc_sessions.resolve_env({
+                let readmit = {
                     let (state, workspace, path) = (
                         Arc::clone(&state),
                         Arc::clone(&workspace),
@@ -2117,7 +2130,26 @@ pub async fn api_resolve_session_conflict(
                                 })
                         }
                     }
-                });
+                };
+                // An overwrite stages a side it keeps whole on the slot of the
+                // transfer lane reserved for it before its admission
+                // (`stage_whole`), and on none under its first admission.
+                let reserved = Arc::new(std::sync::Mutex::new(None));
+                let stager = {
+                    let reserved = Arc::clone(&reserved);
+                    move || {
+                        let slot = reserved
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()?;
+                        let staging: StageWhole =
+                            Box::new(move |admission: ResolveAdmission, job: StageJob| {
+                                futures::FutureExt::boxed(stage_whole(slot, admission, job))
+                            });
+                        Some(staging)
+                    }
+                };
+                let env = state.doc_sessions.resolve_env(readmit, stager);
                 let lease = admitted.lease.share();
                 let admission = ResolveAdmission::new(lease, admitted);
                 match action {
@@ -2140,22 +2172,59 @@ pub async fn api_resolve_session_conflict(
                         )
                         .await
                         .map_err(doc_refusal_response),
-                    ConflictResolutionAction::Overwrite => session
-                        .overwrite_conflict_under(
-                            &workspace,
-                            &state.self_writes,
-                            editors,
-                            &chosen,
-                            &env,
-                            admission,
-                        )
-                        .await
-                        .map_err(|not| match not {
-                            NotOverwritten::Refused(refusal) => doc_refusal_response(refusal),
-                            NotOverwritten::Unflushed(unflushed) => {
-                                overwrite_unflushed_response(unflushed)
+                    ConflictResolutionAction::Overwrite => {
+                        let mut overwritten = session
+                            .overwrite_conflict_under(
+                                &workspace,
+                                &state.self_writes,
+                                editors,
+                                &chosen,
+                                &env,
+                                admission,
+                            )
+                            .await;
+                        // One that met a side to keep whole with no slot to
+                        // stage it on let its admission go and took nothing:
+                        // it runs once more, a slot reserved before it is
+                        // admitted again.
+                        if matches!(overwritten, Err(NotOverwritten::NeedsSlot)) {
+                            let slot = overwrite_slot(&state).await?;
+                            *reserved
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slot);
+                            let admitted = admit_mutation(
+                                &state,
+                                &workspace,
+                                crate::path_gate::Op::Resolve,
+                                std::slice::from_ref(&session.path),
+                                &[],
+                                None,
+                            )
+                            .await?;
+                            let lease = admitted.lease.share();
+                            overwritten = session
+                                .overwrite_conflict_under(
+                                    &workspace,
+                                    &state.self_writes,
+                                    editors,
+                                    &chosen,
+                                    &env,
+                                    ResolveAdmission::new(lease, admitted),
+                                )
+                                .await;
+                        }
+                        match overwritten {
+                            Ok(resolved) => Ok(resolved),
+                            Err(NotOverwritten::Refused(refusal)) => {
+                                Err(doc_refusal_response(refusal))
                             }
-                        }),
+                            Err(NotOverwritten::Unflushed(unflushed)) => {
+                                Err(overwrite_unflushed_response(unflushed))
+                            }
+                            // An overwrite run with a slot never stops for one.
+                            Err(NotOverwritten::NeedsSlot) => Ok(Resolution::Failed.into()),
+                        }
+                    }
                 }
             }
         });
@@ -2277,6 +2346,136 @@ pub async fn api_resolve_session_conflict(
         StatusCode::NOT_FOUND,
         "path has no live document or scene session".into(),
     )
+}
+
+/// How many fresh admissions a document overwrite makes to re-enter its
+/// path, once the file it keeps whole is staged, before it lets the stage
+/// and its fences go and answers busy ([`stage_whole`]).
+const WHOLE_SIDE_REENTRIES: usize = 3;
+
+/// A slot of the tenant's transfer lane for a document overwrite that keeps
+/// a file whole, taken before the overwrite is admitted again and parked
+/// with nothing staged in it: a full lane, and a job the lane ended before
+/// it parked, answer 503 `path_busy`.
+async fn overwrite_slot(
+    state: &AppState,
+) -> Result<crate::bulk_transfer::ParkedBulkJob<()>, Response> {
+    use crate::bulk_transfer::{BulkFull, BulkOutcome, Staged, Staging};
+
+    let job = state
+        .bulk_transfer
+        .submit_parking::<(), Infallible, _>(|_| Staging::Park(()))
+        .map_err(|_: BulkFull| crate::error::path_busy_response())?;
+    match job.outcome().await {
+        BulkOutcome::Done(Staged::Parked(slot)) => Ok(slot),
+        _ => Err(crate::error::path_busy_response()),
+    }
+}
+
+/// The file a document overwrite keeps whole, staged on its lane job and
+/// parked there ([`stage_whole`]): taken out once the overwrite re-entered
+/// its path, for its publication, the job left parked holding its slot
+/// with nothing staged.
+struct ParkedSide(std::sync::Mutex<Option<StagedSide>>);
+
+impl ParkedSide {
+    /// The staged file, once: none once taken.
+    fn take(&self) -> Option<StagedSide> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// Stage the file a document overwrite keeps whole on `slot`, the slot of
+/// the transfer lane reserved for it, under its path's claim alone, and
+/// re-enter the path to publish it. `admission`, one the route made, is
+/// taken apart, the share of its lease let go first, and turns into its
+/// claim's fences ([`MutationPaths::into_fenced`]), whole since the
+/// overwrite let its io lock go: the lease goes, and the tree and the keys
+/// with it. The lane job runs `job`, which streams the file into a stage
+/// with no tree, key, lease share, io lock or lifecycle held, and parks with
+/// the file and its stage; a stage refused ends the job with its error,
+/// nothing staged, and the fences are lowered with nothing re-entered.
+/// Parked, the overwrite re-enters its path up to [`WHOLE_SIDE_REENTRIES`]
+/// times, each a fresh admission raced against the job's end, the stage and
+/// the fences kept between them. Re-entered, it takes the file and its
+/// stage out of the parked job and answers them with an admission of the
+/// re-entered lease, the fenced claim and the parked job, let go together,
+/// the lease first. A job the lane ended, a stage job that panicked
+/// included, and the last busy re-entry publish nothing
+/// ([`let_parked_side_go`]), the fences lowered after it, and answer
+/// [`DocRefusal::PathBusy`].
+async fn stage_whole(
+    slot: crate::bulk_transfer::ParkedBulkJob<()>,
+    admission: ResolveAdmission,
+    job: StageJob,
+) -> Result<(ResolveAdmission, StagedSide), DocRefusal> {
+    use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+
+    let paths = admission
+        .into_whole()
+        .downcast::<MutationPaths>()
+        .expect("the route's stager is handed only the admissions the route makes");
+    let fenced = paths.into_fenced();
+    let resumed = slot.resume_parking(move |(), _| match job() {
+        Ok(side) => Staging::Park(ParkedSide(std::sync::Mutex::new(Some(side)))),
+        Err(error) => Staging::Done(error),
+    });
+    let parked = match resumed.outcome().await {
+        BulkOutcome::Done(Staged::Parked(parked)) => parked,
+        BulkOutcome::Done(Staged::Done(error)) => {
+            drop(fenced);
+            return Err(DocRefusal::Chan(error));
+        }
+        // A job the lane ended while it staged: the lane removed what it
+        // parked.
+        BulkOutcome::Cancelled | BulkOutcome::ClientCancelled | BulkOutcome::Stalled => {
+            drop(fenced);
+            return Err(DocRefusal::PathBusy);
+        }
+    };
+    let mut attempts = 0;
+    let lease = loop {
+        attempts += 1;
+        let reentered = tokio::select! {
+            biased;
+            () = parked.cancelled() => {
+                // The lane ended the job: it goes with no lease held.
+                let_parked_side_go(parked).await;
+                drop(fenced);
+                return Err(DocRefusal::PathBusy);
+            }
+            reentered = fenced.reenter(crate::path_gate::Op::Resolve, None) => reentered,
+        };
+        match reentered {
+            Ok(lease) => break lease,
+            Err(crate::path_gate::Busy) if attempts < WHOLE_SIDE_REENTRIES => {}
+            Err(crate::path_gate::Busy) => {
+                let_parked_side_go(parked).await;
+                drop(fenced);
+                return Err(DocRefusal::PathBusy);
+            }
+        }
+    };
+    let side = parked
+        .staged()
+        .take()
+        .expect("a parked file is taken out once, at its re-entry");
+    let share = lease.share();
+    Ok((ResolveAdmission::new(share, (lease, fenced, parked)), side))
+}
+
+/// A document overwrite's file parked on its lane job that it publishes
+/// none of: the file and its stage taken out and let go on the blocking
+/// pool, where the stage's removal may block, and waited for, so no stage
+/// is left once the overwrite answers; then the job, holding nothing
+/// staged, which lets its slot go.
+async fn let_parked_side_go(parked: crate::bulk_transfer::ParkedBulkJob<ParkedSide>) {
+    let side = parked.staged().take();
+    let _ = run_blocking("let a staged file go", move || drop(side)).await;
+    drop(parked);
 }
 
 pub(crate) fn is_active_content_path(path: &str) -> bool {
@@ -6282,7 +6481,9 @@ fn stale_resolution_response(kind: &str) -> Response {
 /// let go that is not known to be durable, and
 /// `resolution_draft_names_exhausted` where every name that draft may take
 /// is held; 503 `path_busy` where the path gate refused the resolution's
-/// admission again before its draft's lifecycle was held; any other error of
+/// admission again before its draft's lifecycle was held, or where an
+/// overwrite's re-entries to publish a file it staged whole were all refused
+/// or the lane ended its job; any other error of
 /// the draft's keep or lifecycle as that error answers (503 `draft_busy`,
 /// 409 `draft_stale`, and for an overwrite's draft of a file it keeps whole
 /// 413 past the transfer ceiling and 501 where the filesystem has no native
@@ -43136,6 +43337,412 @@ mod text_safety_tests {
             ),
             "(the overwrite's answer, anything at the draft's name, a stage left, the notices, \
              the session (conflicted, text), the file's bytes)"
+        );
+    }
+
+    /// A session of `path` holding `mine`, an unnamed page attached with the
+    /// frames it was sent until then taken, in conflict with its file's
+    /// `theirs`.
+    async fn conflicted_at(
+        state: &Arc<AppState>,
+        path: &str,
+        mine: &str,
+        theirs: &str,
+    ) -> (DocAttachHandle, UnboundedReceiver<String>) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text(path, "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, path, "w1", None)
+            .await
+            .unwrap();
+        let mut frames = page.take_frames();
+        page.session().apply_replace("$test", mine).unwrap();
+        workspace.write_text(path, theirs).unwrap();
+        let stat = workspace.stat(path).unwrap();
+        page.session().test_force_conflict(theirs.into(), &stat);
+        drain(&mut frames);
+        (page, frames)
+    }
+
+    /// An overwrite of `path` naming the version and history `page`'s
+    /// session holds, sent as a task of its own.
+    fn overwrite_task(
+        state: &Arc<AppState>,
+        path: &'static str,
+        page: &DocAttachHandle,
+    ) -> tokio::task::JoinHandle<axum::response::Response> {
+        let shown = page.session().http_read_view();
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            resolve_over(
+                &state,
+                path,
+                "overwrite",
+                shown.authority_version,
+                shown.epoch.as_deref(),
+            )
+            .await
+        })
+    }
+
+    /// A hold of the stage of `a.md`'s side in `workspace` once its first
+    /// chunk is streamed into the stage: the hook's guard, whether the stage
+    /// got there within 10 s once `start` began it, and the hold's release,
+    /// which the hook waits for at most 30 s.
+    async fn held_mid_stream<T>(
+        workspace: &chan_workspace::Workspace,
+        start: impl FnOnce() -> T,
+    ) -> (
+        chan_workspace::recovered_original_hooks::HookGuard,
+        T,
+        bool,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use chan_workspace::recovered_original_hooks::{at, Step};
+        let (streamed, at_stream) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let hook = at(workspace, "a.md", Step::Streamed, move || {
+            let _ = streamed.send(());
+            let _ = held.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        let started = start();
+        let paused = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), at_stream).await,
+            Ok(Ok(()))
+        );
+        (hook, started, paused, release)
+    }
+
+    /// Whether an admission of `a.md` as a resolution's, bounded at 100 ms,
+    /// is refused busy (`Some(true)`), admitted (`Some(false)`, let go at
+    /// once) or refused otherwise (`None`).
+    async fn a_md_refused_busy(
+        state: &Arc<AppState>,
+        workspace: &Arc<chan_workspace::Workspace>,
+    ) -> Option<bool> {
+        let admitted = crate::path_gate::top_level(state.admit_mutation(
+            workspace,
+            crate::path_gate::Op::Resolve,
+            &["a.md".to_string()],
+            &[],
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+        ))
+        .await;
+        match admitted {
+            Ok(admitted) => {
+                drop(admitted);
+                Some(false)
+            }
+            Err(crate::path_gate::Refused::Busy) => Some(true),
+            Err(crate::path_gate::Refused::Failed(_)) => None,
+        }
+    }
+
+    /// While an overwrite streams a side it keeps whole, its path's claim
+    /// keeps its fences raised and it holds nothing else of the gate or the
+    /// session: paused mid-stream, another path's reload drafts and answers,
+    /// an unrelated move answers within 1 s past the admission wait its link
+    /// rewrite's visit of the fenced path spends, the session's io lock is
+    /// free and an admission of the path is refused busy; released, the side
+    /// is kept as `original.bin` and the session's text written. A side that
+    /// grows past the transfer ceiling while it streams is refused 413 with
+    /// nothing kept, no stage left, the file as it grew, and the fences
+    /// lowered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overwrite_streams_a_companion_side_under_fences_alone() {
+        const LARGE: u64 = 51 * 1024 * 1024;
+        const CAP: u64 = 4096;
+        let fenced = {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (page, _frames) =
+                conflicted_over_bytes(&state, "mine\n", &[0xff], Some(LARGE)).await;
+            let side = len_and_sha(&root.path().join("a.md")).expect("fixture: the side");
+            let (other, _other_frames) = conflicted_at(&state, "b.md", "mine\n", "theirs\n").await;
+            workspace.write_text("c.md", "c\n").unwrap();
+            let (_hook, request, paused, release) =
+                held_mid_stream(&workspace, || overwrite_task(&state, "a.md", &page)).await;
+            let mut reload = tokio::spawn({
+                let (state, shown) = (Arc::clone(&state), other.session().http_read_view());
+                async move {
+                    resolve_over(
+                        &state,
+                        "b.md",
+                        "reload",
+                        shown.authority_version,
+                        shown.epoch.as_deref(),
+                    )
+                    .await
+                }
+            });
+            let reload_joined =
+                tokio::time::timeout(std::time::Duration::from_secs(5), &mut reload)
+                    .await
+                    .ok();
+            let mut moving = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move {
+                    http(
+                        &state,
+                        "POST",
+                        "/api/move",
+                        r#"{"from":"c.md","to":"d.md"}"#,
+                    )
+                    .await
+                    .0
+                }
+            });
+            // The move's link rewrite visits every live document, a.md
+            // included, whose fence holds that visit's admission for one
+            // admission wait.
+            let move_joined = tokio::time::timeout(
+                crate::path_gate::ADMISSION_WAIT + std::time::Duration::from_secs(1),
+                &mut moving,
+            )
+            .await
+            .ok();
+            let io_free = crate::doc_sessions::io_free(page.session().test_io_lock()).await;
+            let refused = a_md_refused_busy(&state, &workspace).await;
+            let _ = release.send(());
+            let answered =
+                match tokio::time::timeout(std::time::Duration::from_secs(60), request).await {
+                    Ok(Ok(response)) => {
+                        let status = response.status();
+                        let body = body_json(response).await;
+                        Some((status, body.get("saved_draft").is_some()))
+                    }
+                    _ => None,
+                };
+            // Whatever a probe left running ends before the state goes.
+            if reload_joined.is_none() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), reload).await;
+            }
+            if move_joined.is_none() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), moving).await;
+            }
+            let reloaded = match reload_joined {
+                Some(Ok(response)) => {
+                    let status = response.status();
+                    let body = body_json(response).await;
+                    Some((status, body.get("saved_draft").is_some()))
+                }
+                _ => None,
+            };
+            let moved = move_joined.and_then(Result::ok);
+            let draft = workspace.drafts_dir().join("recovered-a.md");
+            (
+                paused,
+                reloaded,
+                moved,
+                io_free,
+                refused,
+                answered,
+                len_and_sha(&draft.join("original.bin")) == Some(side),
+                std::fs::read(root.path().join("a.md")).is_ok_and(|bytes| bytes == b"mine\n"),
+            )
+        };
+        let capped = {
+            let (_cfg, root, state) = super::doc_divert_tests::divert_app_with_tenant(
+                crate::state::test_support::make_test_bulk_transfer_tenant(),
+                Some(CAP),
+            );
+            let workspace = state.try_workspace().unwrap();
+            let theirs = [0xff, 0xfe, 0x00, 0x41];
+            let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+            let (_hook, request, paused, release) =
+                held_mid_stream(&workspace, || overwrite_task(&state, "a.md", &page)).await;
+            let mut grown = theirs.to_vec();
+            grown.resize(theirs.len() + usize::try_from(CAP).unwrap(), b'x');
+            std::io::Write::write_all(
+                &mut std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.path().join("a.md"))
+                    .unwrap(),
+                &grown[theirs.len()..],
+            )
+            .unwrap();
+            let _ = release.send(());
+            let status = tokio::time::timeout(std::time::Duration::from_secs(60), request)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|response| response.status());
+            let view = page.session().http_read_view();
+            (
+                paused,
+                status,
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+                original_staged(&workspace),
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == Some(grown),
+                a_md_refused_busy(&state, &workspace).await,
+            )
+        };
+        assert_eq!(
+            (fenced, capped),
+            (
+                (
+                    true,
+                    Some((StatusCode::OK, true)),
+                    Some(StatusCode::OK),
+                    true,
+                    Some(true),
+                    Some((StatusCode::OK, true)),
+                    true,
+                    true,
+                ),
+                (
+                    true,
+                    Some(StatusCode::PAYLOAD_TOO_LARGE),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    (true, "mine\n".to_string()),
+                    true,
+                    Some(false),
+                )
+            ),
+            "(paused mid-stream (held there within 10 s, b.md's reload (its answer, a saved_draft \
+             in it) within 5 s, the move's answer within 1 s past one admission wait, the io lock \
+             free, an admission of a.md refused busy), released (the answer, a saved_draft in \
+             it), the draft's original.bin holds the side, the file holds the session's text), \
+             grown past the transfer ceiling mid-stream (held there within 10 s, the answer, the \
+             drafts (name, draft.md), the notices, a stage left, the session (conflicted, text), \
+             the file holds what it grew to, an admission of a.md refused busy))"
+        );
+    }
+
+    /// An overwrite that keeps a side whole takes a slot of the transfer
+    /// lane before its admission: with the lane full it is refused 503
+    /// `path_busy` with nothing staged, kept or told, and the conflict, the
+    /// head and the file stay, while an overwrite over a text side, which
+    /// takes no slot, still resolves; once the lane has room the same
+    /// overwrite keeps the side and resolves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrite_of_a_side_kept_whole_answers_path_busy_while_the_transfer_lane_is_full() {
+        let (lane, saturator) = crate::bulk_transfer::test_support::isolated_tenant();
+        let (_cfg, root, state) =
+            super::doc_divert_tests::divert_app_with_tenant(lane.tenant(), None);
+        let workspace = state.try_workspace().unwrap();
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+        let (other, _other_frames) = conflicted_at(&state, "b.md", "mine\n", "theirs\n").await;
+        let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&saturator);
+        let full = {
+            let response = overwrite_task(&state, "a.md", &page).await.unwrap();
+            let status = response.status();
+            let body = body_json(response).await;
+            let view = page.session().http_read_view();
+            (
+                status,
+                body["code"].clone(),
+                original_staged(&workspace),
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
+            )
+        };
+        let text = overwrite_task(&state, "b.md", &other)
+            .await
+            .unwrap()
+            .status();
+        // Awaiting the held jobs is proof the slots are free.
+        drop(releases);
+        for job in held {
+            let _ = job.outcome().await;
+        }
+        let again = {
+            let response = overwrite_task(&state, "a.md", &page).await.unwrap();
+            let status = response.status();
+            let body = body_json(response).await;
+            (status, body.get("saved_draft").is_some())
+        };
+        assert_eq!(
+            (full, text, again),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!("path_busy"),
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    (true, "mine\n".to_string()),
+                    true,
+                ),
+                StatusCode::OK,
+                (StatusCode::OK, true),
+            ),
+            "(the lane full (the overwrite's answer, its code, a stage left, the drafts (name, \
+             draft.md), the notices, the session (conflicted, text), the file as it was), the \
+             overwrite over a text side's answer meanwhile, the lane with room (the answer, a \
+             saved_draft in it))"
+        );
+    }
+
+    /// An overwrite whose re-entry to its path, to publish the side it
+    /// staged whole, never comes (the gate begun a new generation while the
+    /// side was staged) publishes nothing: 503 `path_busy`, no stage left, no
+    /// draft, no notice, the fences lowered, and the conflict, the head and
+    /// the file stay.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_companion_whose_reentry_never_comes_publishes_nothing() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+        let (entered, at_hold) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        page.session()
+            .test_hold_in_companion_stage(crate::doc_sessions::CompanionStageGate {
+                at: crate::doc_sessions::StagePoint::BeforeStream,
+                entered,
+                release: held,
+            });
+        let request = overwrite_task(&state, "a.md", &page);
+        let reached = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), at_hold).await,
+            Ok(Ok(()))
+        );
+        state.gate.test_advance_generation();
+        let _ = release.send(());
+        let answered = match tokio::time::timeout(std::time::Duration::from_secs(30), request).await
+        {
+            Ok(Ok(response)) => {
+                let status = response.status();
+                let body = body_json(response).await;
+                Some((status, body["code"].clone()))
+            }
+            _ => None,
+        };
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                reached,
+                answered,
+                original_staged(&workspace),
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+                a_md_refused_busy(&state, &workspace).await,
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
+            ),
+            (
+                true,
+                Some((StatusCode::SERVICE_UNAVAILABLE, json!("path_busy"))),
+                false,
+                Vec::new(),
+                Vec::new(),
+                Some(false),
+                (true, "mine\n".to_string()),
+                true,
+            ),
+            "(held before the stream within 10 s, the overwrite's answer (status, code) within \
+             30 s, a stage left, the drafts (name, draft.md), the notices, an admission of a.md \
+             refused busy, the session (conflicted, text), the file as it was)"
         );
     }
 
