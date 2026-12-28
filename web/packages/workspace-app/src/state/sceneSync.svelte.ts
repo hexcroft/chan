@@ -3820,13 +3820,25 @@ export class SceneSession {
     // another life, and the push says nothing of that tab's save, close or
     // base.
     //
-    // A flush held behind a first snapshot kept for its file came on this
-    // socket before the release, and a session let go takes nothing of that
-    // snapshot or of the frames behind it (below). What the flush says of
-    // the file stands all the same, as when such a flush was read at once:
-    // the file's time a save from Source names, and whether the authority
-    // holds anything unwritten, which decides whether the socket stays.
-    for (const f of this.noFileDeferred) if (f.type === "flush") this.onFlush(f);
+    // A flush or an update held behind a first snapshot kept for its file
+    // came on this socket before the release, and a session let go takes
+    // nothing of that snapshot or of the frames behind it (below). What each
+    // says stands all the same, in their order, as when it was read at once,
+    // and decides whether the socket stays. A flush: the file's time a save
+    // from Source names, and whether the authority holds anything unwritten.
+    // An update: the version that save names, and that what the authority
+    // has not written holds another writer's change, which the buffer lacks
+    // (`handedUnwritten`): the board that leaves was never handed it. The
+    // board is handed nothing.
+    for (const f of this.noFileDeferred) {
+      if (f.type === "flush") {
+        this.onFlush(f);
+      } else if (f.type === "update") {
+        this.tab.authorityVersion = f.version;
+        this.serverDirty = true;
+        this.handedUnwritten = true;
+      }
+    }
     const flushOfOwnPush = this.serverDirty && this.boardAdopted && !this.handedUnwritten;
     const awaitAnswer = untilAnswered && this.record.follow === null && (this.pushInFlight || flushOfOwnPush) &&
       this.liveTab !== null && this.ws !== null && this.ws.readyState === WebSocket.OPEN;

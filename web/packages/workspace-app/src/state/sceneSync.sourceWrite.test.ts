@@ -1715,8 +1715,8 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
       .toEqual({ inWait: [], pastBound: [{ ...GREEN, ...GRID }], shown: { ...GREEN, ...GRID } });
   });
 
-  /// A live board with red picked and that push acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then, where `flushed`, a clean flush naming a file time on that socket; then the board leaves for Source, blue is typed there and a Cmd+S is sent: the files route, the tab, the next socket, the file time the tab had before the loss, and on the Cmd+S's turn whether the socket stayed, the writes and the file times they name, whether the person is asked and the save line.
-  async function sourceSaveAcrossHold(flushed: boolean) {
+  /// A live board with red picked and that push acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then, where `peerUpdate`, a peer's update naming a new element and green at version 4 on that socket, and, where `flushed`, a clean flush naming a file time there; then the board leaves for Source, blue is typed there and a Cmd+S is sent: the files route, the tab, the next socket, the file time the tab had before the loss, the tab's version as the board left, and on the Cmd+S's turn whether the socket stayed, the writes and the file times they name, whether the person is asked and the save line.
+  async function sourceSaveAcrossHold(flushed: boolean, peerUpdate = false) {
     const route = filesRoute(WRITTEN);
     const tab = installBoard();
     const { canvas, sock } = liveBoard(tab);
@@ -1728,14 +1728,16 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
     next.open();
     next.hello();
     next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
+    if (peerUpdate) next.frame({ type: "update", version: 4, elements: [sceneElement("peer")], appState: GREEN });
     if (flushed) next.frame({ type: "flush", dirty: false, mtime_ns: "123000" });
     toSource(tab);
     const kept = !next.closedByClient;
+    const versionAtRelease = readTab(tab.id)?.authorityVersion;
     typeBlue(tab);
     void saveTabByPerson(readTab(tab.id)!);
     await vi.advanceTimersByTimeAsync(0);
     const atSave = { kept, puts: [...route.puts], tokens: [...route.tokens], asked: confirmState.open, line: readTab(tab.id)?.saveError ?? null };
-    return { route, tab, next, tokenAtLoss, atSave };
+    return { route, tab, next, tokenAtLoss, versionAtRelease, atSave };
   }
 
   test("a live board's pick acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a clean flush naming a file time on that socket, and the board left for Source: no socket is kept, and the first Cmd+S of the text typed there writes it at once naming the flush's file time, with no save line and no question", async () => {
@@ -1755,6 +1757,32 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
       afterWait: { open: false, unsaved: true, puts: 0 },
       puts: [{ path: A, text: BLUE_TEXT }],
       tokens: [tokenAtLoss],
+    });
+  });
+
+  test("a live board's pick acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a peer's update naming a new element at a later version on that socket, and the board left for Source: no socket is kept and the tab names the update's version, the first Cmd+S of the text typed there writes it at once naming the file time the tab had before the loss, with no save line and no question, and no later Cmd+S names the file time of a clean flush that comes on that socket afterwards", async () => {
+    const { route, tab, next, tokenAtLoss, versionAtRelease, atSave } = await sourceSaveAcrossHold(false, true);
+    next.frame({ type: "flush", dirty: false, mtime_ns: "456000" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await cmdS(tab);
+
+    expect({ versionAtRelease, atSave, tokens: route.tokens }).toEqual({
+      versionAtRelease: 4,
+      atSave: { kept: false, puts: [{ path: A, text: BLUE_TEXT }], tokens: [tokenAtLoss], asked: false, line: null },
+      tokens: [tokenAtLoss, "2000000000"],
+    });
+  });
+
+  test("a live board's pick acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, with no frame behind it, and the board left for Source: the socket stays for the pick's flush, so the first Cmd+S of the text typed there writes nothing and says the live push is not confirmed, and once a clean flush comes on that socket the next Cmd+S writes the text naming that flush's file time (control)", async () => {
+    const { route, tab, next, versionAtRelease, atSave } = await sourceSaveAcrossHold(false);
+    next.frame({ type: "flush", dirty: false, mtime_ns: "456000" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await cmdS(tab);
+
+    expect({ versionAtRelease, atSave, tokens: route.tokens }).toEqual({
+      versionAtRelease: 2,
+      atSave: { kept: true, puts: [], tokens: [], asked: false, line: UNRESOLVED_LIVE_PUSH_REASON },
+      tokens: ["456000"],
     });
   });
 });
