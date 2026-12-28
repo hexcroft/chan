@@ -3532,7 +3532,10 @@ export class SceneSession {
     // socket's first then.
     if (!later && holdsNoFile(f) && this.noFileSnapshot !== f) {
       // Kept for the bound below: an authority that has said no `removed` by
-      // then let no file go, and its snapshot is the socket's first.
+      // then let no file go, and its snapshot is the socket's first. Frames
+      // held behind an earlier one on this socket are never taken over it:
+      // what they say of the file is read first (`takeHeldFramesWord`).
+      this.takeHeldFramesWord();
       this.endNoFileWait();
       this.noFileSnapshot = f;
       const socket = this.ws;
@@ -3557,6 +3560,11 @@ export class SceneSession {
       }, SCENE_FLUSH_TIMEOUT_MS);
       return;
     }
+    // A snapshot that ends the wait for one kept for its file takes its
+    // place: the frames held behind that one are never taken over it, so
+    // what they say of the file is read first (`takeHeldFramesWord`), and
+    // this snapshot's file time, version and dirtiness go over theirs.
+    this.takeHeldFramesWord();
     this.endNoFileWait();
     if (!later && this.record.follow !== null && !this.settleFollow(f)) return;
     this.shadowElements = new Map();

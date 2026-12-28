@@ -2059,6 +2059,29 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
     expect({ ...tabWord(tab), saved: readTab(tab.id)?.content === readTab(tab.id)?.saved })
       .toEqual({ token: "4000000000", version: 4, line: null, unsaved: false, saved: true });
   });
+
+  /// The tab's save line and whether it reads unsaved.
+  const lineAndMark = (tab: FileTab) => ({ line: tabWord(tab).line, unsaved: tabWord(tab).unsaved });
+
+  test("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, then a flush on that socket that says the server could not write the scene, and a dirty snapshot naming no id at that path with a file time, as a resolution in any window sends one: the tab reads unsaved and its save line says the server could not write it, until a clean flush says the scene is written", () => {
+    const { tab, next } = framesHeldOnNextSocket([HELD_FLUSH_ERROR], false);
+    next.frame(sceneSnapshot([], { path: A, appState: WHITE, version: 4, mtime_ns: "125000", dirty: true }));
+    const atSnapshot = lineAndMark(tab);
+    next.frame({ type: "flush", dirty: false, mtime_ns: "126000" });
+
+    expect({ atSnapshot, afterFlush: lineAndMark(tab) }).toEqual({
+      atSnapshot: { line: "the server could not write it (disk full)", unsaved: true },
+      afterFlush: { line: null, unsaved: false },
+    });
+  });
+
+  test("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, then a flush on that socket that says the server could not write the scene, and a snapshot naming no id at that path with no file time, as a resolution in any window sends one: past the no-file bound the tab reads unsaved and its save line says the server could not write it", async () => {
+    const { tab, next } = framesHeldOnNextSocket([HELD_FLUSH_ERROR], false);
+    next.frame(sceneSnapshot([], { path: A, appState: WHITE, version: 4, mtime_ns: null }));
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 100);
+
+    expect(lineAndMark(tab)).toEqual({ line: "the server could not write it (disk full)", unsaved: true });
+  });
 });
 
 describe("a board's claims when a write of its text from Source lands nowhere", () => {
