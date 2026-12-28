@@ -1058,10 +1058,12 @@ type QueuedPush = {
   /// push takes them as an offer joins it (`pushScene`): a retirement drops
   /// a key from it by that revision, whatever the session's claim holds of
   /// the key since. As the push goes on the wire (`sendPush`) they are taken
-  /// again, as the change of each key its ack confirms: a key picked again
-  /// since has a later one, one picked again before the push went out is
-  /// left out, and one the session's claim lost meanwhile (its tab turned
-  /// read only and back) keeps the revision it joined at.
+  /// again, as the change of each key its ack confirms: a key the session's
+  /// claim holds at the value the push carries, with a revision on the
+  /// record, takes that revision, a later one where it was picked again at
+  /// that value, and every other key keeps the one it joined at: one picked
+  /// again at another value before the push went out, or one the claim lost
+  /// meanwhile (its tab turned read only and back).
   claimRevs?: ReadonlyMap<string, number>;
   files: WireFiles | null;
   /// For a push queued behind the one on the wire, what the session's shadow
@@ -2436,17 +2438,21 @@ export class SceneSession {
     this.pushInFlight = true;
     this.pushOutcomeUnresolved = true;
     this.unacked = q;
-    // A key whose value in the claim is not the one the push carries was
-    // picked again after it joined a push still queued, and its revision is
-    // that later pick's. A key the claim lost meanwhile (its tab turned read
-    // only and back) has no revision on the record and keeps the one it
-    // joined the push at: a write of the tab's text sent since still covers
-    // it, and the push's release hands it back at that revision.
+    // A key the claim holds at the value the push carries, with a revision
+    // on the record, goes at that revision. Every other key goes at the
+    // revision it joined the push at, when it has one: one picked again at
+    // another value after it joined a push still queued, whose revision on
+    // the record is that later pick's, and one the claim lost meanwhile (its
+    // tab turned read only and back), which has none there. A write of the
+    // tab's text sent after the key joined still covers the value the push
+    // carries: the write's answer drops it from the push, and a release
+    // before that answer hands it back at that revision, which the answer
+    // still retires.
     const carried = new Map<string, number>();
     for (const [key, value] of Object.entries(q.claim ?? {})) {
       const rev = this.record.claimRevs.appState.get(key);
       if (rev !== undefined && this.appStateClaim?.[key] === value) carried.set(key, rev);
-      else if (rev === undefined && (this.appStateClaim === null || !(key in this.appStateClaim))) {
+      else {
         const joined = q.claimRevs?.get(key);
         if (joined !== undefined) carried.set(key, joined);
       }
