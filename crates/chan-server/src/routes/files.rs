@@ -18,7 +18,8 @@ use crate::collab_sessions::{
 };
 use crate::doc_sessions::{
     flush_session_under, flush_written_under, DocRefusal, DocSession, HttpWriteError, Issue,
-    NotOverwritten, ResolveAdmission, SavedDraft, StageJob, StageWhole, StagedSide, Unflushed,
+    NotOverwritten, ProofJob, ReenterWhole, RehashWhole, ResolveAdmission, SavedDraft, StageJob,
+    StageWhole, StagedSide, Unflushed,
 };
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
@@ -1978,7 +1979,12 @@ where
 /// While the file streams the resolution holds nothing of the path but its
 /// claim's fences; then it re-enters the path, up to three times, to
 /// publish the draft, 503 `path_busy` with nothing kept where every
-/// re-entry is refused. A file that moved before its draft is published
+/// re-entry is refused. Once the draft is published it holds those fences
+/// alone again while it holds the draft's lifecycle and proves the draft
+/// again on its slot of the lane; then it re-enters the path up to three
+/// times more, 503 `path_busy` with the draft kept where every re-entry is
+/// refused, and proves the draft once more, reading none of it, under the
+/// re-entered admission. A file that moved before its draft is published
 /// takes nothing and is answered 409 `stale_resolution`; an overwrite over
 /// a name that holds no regular file takes nothing and answers 409. The
 /// draft's lifecycle is held and the draft proved again before the
@@ -2000,11 +2006,12 @@ where
 /// take is held, and `draft_stale` for a draft discarded meanwhile; 503
 /// `draft_busy` where a pin or another lifecycle still held the draft at the
 /// lifecycle's deadline, and 503 `path_busy` where the path's gate refused
-/// the resolution's admission again between tries of the lifecycle, where
-/// the transfer lane had no slot for a file an overwrite keeps whole, or
-/// where that overwrite's re-entries were all refused or the lane ended its
-/// job, a stage job that panicked on the lane included. A draft told of
-/// before a refusal stays, with its warning.
+/// the resolution's admission again between tries of a text draft's
+/// lifecycle, where the transfer lane had no slot for a file an overwrite
+/// keeps whole, or where that overwrite's re-entries, before its draft's
+/// publication or after its proof again, were all refused or the lane ended
+/// its job, a stage or proof job that panicked on the lane included. A
+/// draft told of before a refusal stays, with its warning.
 ///
 /// A document's overwrite that was recorded and whose write of the file did
 /// not land answers 503 `write_unflushed`, naming the version and the
@@ -2074,10 +2081,12 @@ pub async fn api_resolve_session_conflict(
                 let session = &writer.session;
                 // The resolution holds the admission whole, its claim
                 // included, until it returns, letting it go only between
-                // tries of its draft's lifecycle and, for an overwrite that
-                // keeps a side whole, to be admitted again once a lane slot
-                // is reserved, and turning it into its claim's fences alone
-                // while that side streams.
+                // tries of a text draft's lifecycle and, for an overwrite
+                // that keeps a side whole, to be admitted again once a lane
+                // slot is reserved, and turning it into its claim's fences
+                // alone while that side streams and from its draft's
+                // publication until it re-enters once the draft is proved
+                // again.
                 let admitted = admit_mutation(
                     &state,
                     &workspace,
@@ -2398,20 +2407,21 @@ impl ParkedSide {
 /// with no tree, key, lease share, io lock or lifecycle held, and parks with
 /// the file and its stage; a stage refused ends the job with its error,
 /// nothing staged, and the fences are lowered with nothing re-entered.
-/// Parked, the overwrite re-enters its path up to [`WHOLE_SIDE_REENTRIES`]
-/// times, each a fresh admission raced against the job's end, the stage and
-/// the fences kept between them. Re-entered, it takes the file and its
-/// stage out of the parked job and answers them with an admission of the
-/// re-entered lease, the fenced claim and the parked job, let go together,
-/// the lease first. A job the lane ended, a stage job that panicked
-/// included, and the last busy re-entry publish nothing
-/// ([`let_parked_side_go`]), the fences lowered after it, and answer
+/// Parked, the overwrite re-enters its path ([`reenter_whole`]), each
+/// admission raced against the job's end, the stage and the fences kept
+/// between them. Re-entered, it takes the file and its stage out of the
+/// parked job and answers them with an admission of the re-entered lease
+/// alone, and with what holds the fenced claim and the parked job, which
+/// keeps its slot with nothing staged, until the overwrite proved its draft
+/// again and re-enters once more ([`rehash_whole`]). A job the lane ended, a
+/// stage job that panicked included, and the last busy re-entry publish
+/// nothing ([`let_parked_side_go`]), the fences lowered after it, and answer
 /// [`DocRefusal::PathBusy`].
 async fn stage_whole(
     slot: crate::bulk_transfer::ParkedBulkJob<()>,
     admission: ResolveAdmission,
     job: StageJob,
-) -> Result<(ResolveAdmission, StagedSide), DocRefusal> {
+) -> Result<(ResolveAdmission, StagedSide, RehashWhole), DocRefusal> {
     use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
 
     let paths = admission
@@ -2436,35 +2446,89 @@ async fn stage_whole(
             return Err(DocRefusal::PathBusy);
         }
     };
-    let mut attempts = 0;
-    let lease = loop {
-        attempts += 1;
-        let reentered = tokio::select! {
-            biased;
-            () = parked.cancelled() => {
-                // The lane ended the job: it goes with no lease held.
-                let_parked_side_go(parked).await;
-                drop(fenced);
-                return Err(DocRefusal::PathBusy);
-            }
-            reentered = fenced.reenter(crate::path_gate::Op::Resolve, None) => reentered,
-        };
-        match reentered {
-            Ok(lease) => break lease,
-            Err(crate::path_gate::Busy) if attempts < WHOLE_SIDE_REENTRIES => {}
-            Err(crate::path_gate::Busy) => {
-                let_parked_side_go(parked).await;
-                drop(fenced);
-                return Err(DocRefusal::PathBusy);
-            }
-        }
+    let Some(lease) = reenter_whole(&fenced, || parked.cancelled()).await else {
+        // Every re-entry refused, or the lane ended the job: it goes with no
+        // lease held.
+        let_parked_side_go(parked).await;
+        drop(fenced);
+        return Err(DocRefusal::PathBusy);
     };
     let side = parked
         .staged()
         .take()
         .expect("a parked file is taken out once, at its re-entry");
     let share = lease.share();
-    Ok((ResolveAdmission::new(share, (lease, fenced, parked)), side))
+    Ok((
+        ResolveAdmission::new(share, lease),
+        side,
+        rehash_whole(fenced, parked),
+    ))
+}
+
+/// Re-enter the path `fenced` claims as a document overwrite that keeps a
+/// file whole, by up to [`WHOLE_SIDE_REENTRIES`] fresh admissions
+/// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)), each raced
+/// against `ended`, the end of what the overwrite waits beside: the
+/// re-entered lease, or none where every admission was refused busy or
+/// `ended` came first. The fences stay raised whatever the answer.
+async fn reenter_whole<E: std::future::Future<Output = ()>>(
+    fenced: &crate::state::FencedPaths,
+    ended: impl Fn() -> E,
+) -> Option<crate::path_gate::Lease> {
+    for _ in 0..WHOLE_SIDE_REENTRIES {
+        tokio::select! {
+            biased;
+            () = ended() => return None,
+            reentered = fenced.reenter(crate::path_gate::Op::Resolve, None) => {
+                if let Ok(lease) = reentered {
+                    return Some(lease);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// What holds the path of a document overwrite that keeps a file whole from
+/// the publication of the file's draft until it re-enters the path once more
+/// ([`RehashWhole`]): `fenced`, its claim, the fences raised, and `parked`,
+/// the lane job the file was staged on, which keeps its slot with nothing
+/// staged. Handed the job that proves the draft again, it runs that job on
+/// the lane job's slot as the job's last phase, under the fences alone, so
+/// the slot is free once the proof returns, and answers what the proof
+/// answered with the overwrite's re-entry ([`reenter_whole`], with no job
+/// left to race), which answers an admission of the re-entered lease and
+/// the claim, held until the overwrite answers, or, every re-entry refused,
+/// [`DocRefusal::PathBusy`] with the fences lowered. A job the lane ended
+/// while it proved, a proof that panicked included, is
+/// [`DocRefusal::PathBusy`], the fences lowered.
+fn rehash_whole(
+    fenced: crate::state::FencedPaths,
+    parked: crate::bulk_transfer::ParkedBulkJob<ParkedSide>,
+) -> RehashWhole {
+    use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+
+    Box::new(move |job: ProofJob| {
+        futures::FutureExt::boxed(async move {
+            let proving = parked.resume_parking(move |_, _| Staging::<Infallible, _>::Done(job()));
+            let BulkOutcome::Done(Staged::Done(proven)) = proving.outcome().await else {
+                // A job the lane ended while it proved: nothing was staged.
+                drop(fenced);
+                return Err(DocRefusal::PathBusy);
+            };
+            let reenter: ReenterWhole = Box::new(move || {
+                futures::FutureExt::boxed(async move {
+                    let Some(lease) = reenter_whole(&fenced, std::future::pending).await else {
+                        drop(fenced);
+                        return Err(DocRefusal::PathBusy);
+                    };
+                    let share = lease.share();
+                    Ok(ResolveAdmission::new(share, (lease, fenced)))
+                })
+            });
+            Ok((proven, reenter))
+        })
+    })
 }
 
 /// A document overwrite's file parked on its lane job that it publishes
@@ -6481,9 +6545,10 @@ fn stale_resolution_response(kind: &str) -> Response {
 /// let go that is not known to be durable, and
 /// `resolution_draft_names_exhausted` where every name that draft may take
 /// is held; 503 `path_busy` where the path gate refused the resolution's
-/// admission again before its draft's lifecycle was held, or where an
-/// overwrite's re-entries to publish a file it staged whole were all refused
-/// or the lane ended its job; any other error of
+/// admission again before its text draft's lifecycle was held, or where an
+/// overwrite's re-entries, to publish a file it staged whole or once it
+/// proved that file's draft again, were all refused or the lane ended its
+/// job; any other error of
 /// the draft's keep or lifecycle as that error answers (503 `draft_busy`,
 /// 409 `draft_stale`, and for an overwrite's draft of a file it keeps whole
 /// 413 past the transfer ceiling and 501 where the filesystem has no native
@@ -28851,7 +28916,7 @@ mod text_safety_tests {
     use super::WriteFileQuery;
     use crate::collab_sessions::{DraftCause, RecoveryNotice};
     use crate::doc_sessions::changes::UpdateJson;
-    use crate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry, HeldWrite};
+    use crate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry, DocSession, HeldWrite};
     use crate::extract::Path as AxumPath;
     use crate::state::AppState;
 
@@ -43743,6 +43808,788 @@ mod text_safety_tests {
             "(held before the stream within 10 s, the overwrite's answer (status, code) within \
              30 s, a stage left, the drafts (name, draft.md), the notices, an admission of a.md \
              refused busy, the session (conflicted, text), the file as it was)"
+        );
+    }
+
+    /// The version `page`'s session holds, with a change from the client
+    /// `client` that appends the line `line` to its text.
+    fn appended(page: &DocAttachHandle, client: &str, line: &str) -> (u64, Vec<UpdateJson>) {
+        let view = page.session().http_read_view();
+        (
+            view.authority_version,
+            vec![update(client, json!([view.content.len(), [0, line, ""]]))],
+        )
+    }
+
+    /// The names of `workspace`'s drafts.
+    fn draft_names(workspace: &chan_workspace::Workspace) -> Vec<String> {
+        drafts_of(workspace)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Whether a pin of the draft a resolution's warning tells of is taken
+    /// now, let go at once; none where no warning tells of one.
+    fn told_draft_pinned(
+        state: &AppState,
+        workspace: &Arc<chan_workspace::Workspace>,
+    ) -> Option<bool> {
+        told_draft(state).map(|(draft, draft_id)| workspace.pin_draft(&draft, &draft_id).is_ok())
+    }
+
+    /// The status and the code of a resolution's answer, sent as a task of
+    /// its own, within 30 s; none past it.
+    async fn status_and_code(
+        request: tokio::task::JoinHandle<axum::response::Response>,
+    ) -> Option<(StatusCode, Value)> {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), request).await {
+            Ok(Ok(response)) => {
+                let status = response.status();
+                let body = body_json(response).await;
+                Some((status, body["code"].clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// An overwrite of `a.md` that names nothing the page was shown, sent as
+    /// a task of its own: its status and its JSON body.
+    fn overwrite_unnamed_task(
+        state: &Arc<AppState>,
+    ) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            http(
+                &state,
+                "POST",
+                "/api/session-conflicts/resolve",
+                &json!({ "path": "a.md", "action": "overwrite" }).to_string(),
+            )
+            .await
+        })
+    }
+
+    /// A hold of the proof again of the draft `recovered-a.md` in
+    /// `workspace` once the first chunk of its `original.bin` is read: the
+    /// hook's guard, what tells that the proof got there, and the hold's
+    /// release, which the hook waits for at most 30 s.
+    fn held_in_rehash(
+        workspace: &chan_workspace::Workspace,
+    ) -> (
+        chan_workspace::recovered_original_hooks::HookGuard,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use chan_workspace::recovered_original_hooks::{at, Step};
+        let (rehashed, in_rehash) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let hook = at(workspace, "recovered-a.md", Step::Rehashed, move || {
+            let _ = rehashed.send(());
+            let _ = held.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        (hook, in_rehash, release)
+    }
+
+    /// An overwrite of `a.md` naming the version and history its session
+    /// holds, sent as a task of its own, and held once it told of the draft
+    /// it kept, before it tries the draft's lifecycle: the request, the
+    /// instant the lifecycle's deadline is counted from, which the hold
+    /// reports within 10 s (none past it), and the hold's release.
+    async fn overwrite_told_and_held(
+        state: &Arc<AppState>,
+    ) -> (
+        tokio::task::JoinHandle<axum::response::Response>,
+        Option<tokio::time::Instant>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let session = state
+            .doc_sessions
+            .get("a.md")
+            .expect("fixture: a.md has a live session");
+        let (told, at_hold) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        session.test_hold_after_draft_told(crate::doc_sessions::DraftToldGate {
+            told,
+            release: held,
+        });
+        let shown = session.http_read_view();
+        let request = tokio::spawn({
+            let state = Arc::clone(state);
+            async move {
+                resolve_over(
+                    &state,
+                    "a.md",
+                    "overwrite",
+                    shown.authority_version,
+                    shown.epoch.as_deref(),
+                )
+                .await
+            }
+        });
+        let told = tokio::time::timeout(std::time::Duration::from_secs(10), at_hold)
+            .await
+            .ok()
+            .and_then(Result::ok);
+        (request, told, release)
+    }
+
+    /// An overwrite of `a.md` naming the version and history `page`'s
+    /// session holds, sent as a task of its own and held at the point
+    /// `hold` sets on that session: the request, whether the hold was
+    /// reached within 10 s, and the hold's release.
+    async fn overwrite_held_at(
+        state: &Arc<AppState>,
+        page: &DocAttachHandle,
+        hold: impl FnOnce(&DocSession, crate::doc_sessions::RecordGate),
+    ) -> (
+        tokio::task::JoinHandle<axum::response::Response>,
+        bool,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, at_hold) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        hold(
+            page.session(),
+            crate::doc_sessions::RecordGate {
+                entered,
+                release: held,
+            },
+        );
+        let request = overwrite_task(state, "a.md", page);
+        let reached = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), at_hold).await,
+            Ok(Ok(()))
+        );
+        (request, reached, release)
+    }
+
+    /// Write one other first byte over the file at `at`, in place, its
+    /// length kept, once a write is stamped later than the file's times: the
+    /// bytes it holds then; none where it could not be read or written.
+    fn rewrite_first_byte(at: &std::path::Path) -> Option<Vec<u8>> {
+        use std::io::Write as _;
+        let mut bytes = std::fs::read(at).ok()?;
+        *bytes.first_mut()? ^= 0x20;
+        chan_workspace::workspace::rewrite_pin_hooks::wait_until_writes_are_stamped_after(at);
+        let mut file = std::fs::OpenOptions::new().write(true).open(at).ok()?;
+        file.write_all(&bytes[..1]).ok()?;
+        drop(file);
+        std::fs::read(at).ok()
+    }
+
+    /// What other work met while an overwrite of `a.md` that keeps its side
+    /// whole is paused ([`beside_a_whole_side`]): a move's answer, an
+    /// attach made, a read's answer, a flush's answer, a push answered with
+    /// a `push-ok`, the io lock free and an admission of `a.md` refused
+    /// busy.
+    type BesideWholeSide = (
+        Option<StatusCode>,
+        bool,
+        Option<StatusCode>,
+        Option<bool>,
+        bool,
+        bool,
+        Option<bool>,
+    );
+
+    /// What other work meets while an overwrite of `a.md` that keeps its
+    /// side whole is paused, `page` being `a.md`'s page with its `frames`,
+    /// `other` a page of `b.md`, and `pause` the file a move takes, where it
+    /// moves it, a file no session holds and the line a push on `a.md`
+    /// appends: the move's answer within 1 s past the admission wait its
+    /// link rewrite's visit of `a.md` spends, none past it; whether the file
+    /// no session holds was attached within 5 s; the answer to a read of
+    /// `b.md` within 5 s; what a flush of `b.md` through the app's gate
+    /// answered within 5 s, once a push on it made it dirty; whether the
+    /// push on `a.md` answered within 5 s, with a `push-ok` among `frames`;
+    /// whether `a.md`'s io lock is free; and whether an admission of `a.md`
+    /// is refused busy ([`a_md_refused_busy`]). The move, where it did not
+    /// answer in time, is handed back for the caller to wait for.
+    async fn beside_a_whole_side(
+        state: &Arc<AppState>,
+        workspace: &Arc<chan_workspace::Workspace>,
+        (page, frames): (&DocAttachHandle, &mut UnboundedReceiver<String>),
+        other: &DocAttachHandle,
+        (from, to, attached, line): (&str, &str, &str, &str),
+    ) -> (BesideWholeSide, Option<tokio::task::JoinHandle<StatusCode>>) {
+        let five = std::time::Duration::from_secs(5);
+        let mut moving = tokio::spawn({
+            let state = Arc::clone(state);
+            let body = json!({ "from": from, "to": to }).to_string();
+            async move { http(&state, "POST", "/api/move", &body).await.0 }
+        });
+        // The move's link rewrite visits every live document, a.md
+        // included, whose fence holds that visit's admission for one
+        // admission wait.
+        let moved = tokio::time::timeout(
+            crate::path_gate::ADMISSION_WAIT + std::time::Duration::from_secs(1),
+            &mut moving,
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let attached = matches!(
+            tokio::time::timeout(
+                five,
+                state.doc_sessions.attach(workspace, attached, "w3", None)
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        let got = tokio::time::timeout(five, http(state, "GET", "/api/fs/b.md", ""))
+            .await
+            .ok()
+            .map(|(status, _)| status);
+        let (version, updates) = appended(other, "b1", "more");
+        let dirty = matches!(
+            tokio::time::timeout(five, other.push(Ok(workspace), version, None, updates)).await,
+            Ok(Ok(_))
+        );
+        let flushed = if dirty {
+            tokio::time::timeout(
+                five,
+                crate::path_gate::top_level(async {
+                    let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                    let lease = state
+                        .gate
+                        .admit(
+                            crate::path_gate::Op::Flush,
+                            vec!["b.md".to_string()],
+                            Some(cutoff),
+                        )
+                        .await
+                        .ok()?;
+                    state
+                        .doc_sessions
+                        .flush_path("b.md", workspace, &state.self_writes, &lease)
+                        .await
+                        .ok()
+                }),
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        drain(frames);
+        let (version, updates) = appended(page, "a1", line);
+        let pushed = matches!(
+            tokio::time::timeout(five, page.push(Ok(workspace), version, None, updates)).await,
+            Ok(Ok(_))
+        ) && drain(frames).iter().any(|frame| frame["type"] == "push-ok");
+        let io_free = crate::doc_sessions::io_free(page.session().test_io_lock()).await;
+        let refused = a_md_refused_busy(state, workspace).await;
+        let left = moved.is_none().then_some(moving);
+        (
+            (moved, attached, got, flushed, pushed, io_free, refused),
+            left,
+        )
+    }
+
+    /// A side an overwrite keeps whole is staged, and its draft proved
+    /// again, under its path's claim's fences alone, with no lease share and
+    /// no io lock: paused mid-stream, and again while it proves its
+    /// published draft again, an unrelated move answers 200 within 1 s past
+    /// the admission wait its link rewrite's visit of the fenced path spends,
+    /// an attach of a file no session holds, a read of another file and a
+    /// flush of that file through the app's gate complete, a push on the
+    /// overwrite's own session answers `push-ok`, the session's io lock is
+    /// free and an admission of its path is refused busy; released, the
+    /// overwrite, which names no version, keeps the side as `original.bin`
+    /// and writes the head both pushes made. With the gate's generation
+    /// advanced while the side streams, every re-entry to publish it is
+    /// refused: 503 `path_busy`, no stage, no draft, no notice, the fences
+    /// lowered, and the conflict, the head and the file stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn companion_staging_and_rehash_hold_only_fences() {
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let fenced = {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (page, mut frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+            workspace.write_text("b.md", "b\n").unwrap();
+            let mut other = state
+                .doc_sessions
+                .attach(&workspace, "b.md", "w2", None)
+                .await
+                .unwrap();
+            let _other_frames = other.take_frames();
+            let (version, updates) = appended(&other, "b1", "dirty");
+            other
+                .push(Ok(&workspace), version, None, updates)
+                .await
+                .unwrap();
+            for file in ["c.md", "e.md", "g.md", "h.md"] {
+                workspace.write_text(file, "x\n").unwrap();
+            }
+            let (_rehash, in_rehash, rehash_release) = held_in_rehash(&workspace);
+            let (_stream, request, streaming, stream_release) =
+                held_mid_stream(&workspace, || overwrite_unnamed_task(&state)).await;
+            let (mid_stream, moving) = beside_a_whole_side(
+                &state,
+                &workspace,
+                (&page, &mut frames),
+                &other,
+                ("c.md", "d.md", "g.md", "two"),
+            )
+            .await;
+            let _ = stream_release.send(());
+            let rehashing = matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(10), in_rehash).await,
+                Ok(Ok(()))
+            );
+            let (rehash, moving_again) = beside_a_whole_side(
+                &state,
+                &workspace,
+                (&page, &mut frames),
+                &other,
+                ("e.md", "f.md", "h.md", "three"),
+            )
+            .await;
+            let _ = rehash_release.send(());
+            let answered =
+                match tokio::time::timeout(std::time::Duration::from_secs(60), request).await {
+                    Ok(Ok((status, body))) => Some((status, body.get("saved_draft").is_some())),
+                    _ => None,
+                };
+            // Whatever a probe left running ends before the state goes.
+            for moving in [moving, moving_again].into_iter().flatten() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), moving).await;
+            }
+            let view = page.session().http_read_view();
+            (
+                (streaming, mid_stream),
+                (rehashing, rehash),
+                answered,
+                std::fs::read(
+                    workspace
+                        .drafts_dir()
+                        .join("recovered-a.md")
+                        .join("original.bin"),
+                )
+                .ok(),
+                (view.disk_conflicted, view.content),
+                std::fs::read_to_string(root.path().join("a.md")).ok(),
+            )
+        };
+        let reentry = {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+            let (_hook, request, paused, release) =
+                held_mid_stream(&workspace, || overwrite_task(&state, "a.md", &page)).await;
+            state.gate.test_advance_generation();
+            let _ = release.send(());
+            let answered = status_and_code(request).await;
+            let view = page.session().http_read_view();
+            (
+                paused,
+                answered,
+                original_staged(&workspace),
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+                a_md_refused_busy(&state, &workspace).await,
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
+            )
+        };
+        let beside = (
+            Some(StatusCode::OK),
+            true,
+            Some(StatusCode::OK),
+            Some(false),
+            true,
+            true,
+            Some(true),
+        );
+        let head = "mine\ntwo\nthree\n".to_string();
+        assert_eq!(
+            (fenced, reentry),
+            (
+                (
+                    (true, beside),
+                    (true, beside),
+                    Some((StatusCode::OK, true)),
+                    Some(theirs.to_vec()),
+                    (false, head.clone()),
+                    Some(head),
+                ),
+                (
+                    true,
+                    Some((StatusCode::SERVICE_UNAVAILABLE, json!("path_busy"))),
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(false),
+                    (true, "mine\n".to_string()),
+                    true,
+                ),
+            ),
+            "(((held mid-stream within 10 s, there (the move's answer within 1 s past one \
+             admission wait, g.md attached within 5 s, the read of b.md's answer within 5 s, the \
+             flush of b.md dirty within 5 s, the push on a.md answered push-ok within 5 s, the io \
+             lock free, an admission of a.md refused busy)), (held in the rehash within 10 s, \
+             there the same with e.md and h.md), released (the answer within 60 s, a saved_draft \
+             in it), the draft's original.bin, the session (conflicted, text), the file), the \
+             generation advanced mid-stream (held there within 10 s, the answer (status, code) \
+             within 30 s, a stage left, the drafts (name, draft.md), the notices, an admission of \
+             a.md refused busy, the session (conflicted, text), the file as it was))"
+        );
+    }
+
+    /// A proof again of a draft under its lifecycle never creates a draft: a
+    /// text draft whose directory is removed once the overwrite holds its
+    /// lifecycle answers 409 `resolution_draft_unproven` with nothing at its
+    /// name or any suffix of it, its warning, the conflict and the record
+    /// kept; a side kept whole whose `original.bin` is rewritten in place
+    /// there, the gate's generation advanced too, answers the same at once,
+    /// never re-entering its path, the draft holding the bytes written and
+    /// no other draft made, with no stage left, and neither file is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reproof_never_creates_a_draft() {
+        use crate::doc_sessions::recovery::{self, RecoveryKind, Stored};
+        let removed = {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            let mut page = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "w1", None)
+                .await
+                .unwrap();
+            let _frames = page.take_frames();
+            page.push(
+                Ok(&workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "mine", ""]]))],
+            )
+            .await
+            .unwrap();
+            workspace.write_text("a.md", "theirs\n").unwrap();
+            let stat = workspace.stat("a.md").unwrap();
+            page.session().test_force_conflict("theirs\n".into(), &stat);
+            let record = || match recovery::read(&workspace, RecoveryKind::Document, "a.md") {
+                Ok(Stored::Record(record)) => Some((
+                    record.authority.content,
+                    record.authority.version,
+                    record.journal,
+                )),
+                Ok(Stored::Missing) => None,
+                Ok(_) | Err(_) => panic!("fixture: the store holds a record or none"),
+            };
+            let before = record();
+            let head = page.session().authority_view().0;
+            let (request, reached, release) =
+                overwrite_held_at(&state, &page, DocSession::test_hold_once_lifecycle_held).await;
+            let gone =
+                std::fs::remove_dir_all(workspace.drafts_dir().join("recovered-a.md")).is_ok();
+            let _ = release.send(());
+            let answered = status_and_code(request).await;
+            let view = page.session().http_read_view();
+            (
+                (reached, gone),
+                answered,
+                drafts_of(&workspace),
+                told_draft(&state).map(|(draft, _)| draft),
+                (view.disk_conflicted, view.content == head),
+                (before.is_some(), record() == before),
+                std::fs::read_to_string(root.path().join("a.md")).ok(),
+            )
+        };
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let rewritten = {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+            let (request, reached, release) =
+                overwrite_held_at(&state, &page, DocSession::test_hold_once_lifecycle_held).await;
+            let original = workspace
+                .drafts_dir()
+                .join("recovered-a.md")
+                .join("original.bin");
+            let written = rewrite_first_byte(&original);
+            // A proof that went on to re-enter the path would meet another
+            // generation and answer 503 `path_busy`: an unproven draft is
+            // refused at once.
+            state.gate.test_advance_generation();
+            let _ = release.send(());
+            let answered = status_and_code(request).await;
+            let view = page.session().http_read_view();
+            (
+                (reached, written.is_some()),
+                answered,
+                draft_names(&workspace),
+                std::fs::read(&original).ok() == written,
+                told_draft(&state).map(|(draft, _)| draft),
+                original_staged(&workspace),
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
+            )
+        };
+        let unproven = Some((StatusCode::CONFLICT, json!("resolution_draft_unproven")));
+        assert_eq!(
+            (removed, rewritten),
+            (
+                (
+                    (true, true),
+                    unproven.clone(),
+                    Vec::new(),
+                    Some("recovered-a.md".to_string()),
+                    (true, true),
+                    (true, true),
+                    Some("theirs\n".to_string()),
+                ),
+                (
+                    (true, true),
+                    unproven,
+                    vec!["recovered-a.md".to_string()],
+                    true,
+                    Some("recovered-a.md".to_string()),
+                    false,
+                    (true, "mine\n".to_string()),
+                    true,
+                ),
+            ),
+            "(a text draft removed at the hold ((held once its lifecycle was held within 10 s, \
+             its directory removed), the answer (status, code) within 30 s, the drafts (name, \
+             draft.md), the draft the warning names, the session (conflicted, its head), (a \
+             record before, the same record after), the file), a side kept whole rewritten there, \
+             the generation advanced ((held within 10 s, its original.bin rewritten), the answer \
+             (status, code) within 30 s, the drafts' names, its original.bin the bytes written, the draft the warning \
+             names, a stage left, the session (conflicted, text), the file as it was))"
+        );
+    }
+
+    /// An overwrite that keeps a side whole holds its path's claim's fences
+    /// alone while it tries its draft's lifecycle, across its tries, and
+    /// re-enters its path once it holds the lifecycle and proved the draft
+    /// again: with the draft pinned at the warning and the gate's generation
+    /// advanced there, an admission of the path is refused busy while the
+    /// pin holds, and once the pin is let go 0.3 s after the warning the
+    /// re-entries in the old generation are refused, 503 `path_busy` with
+    /// `Retry-After: 1`; a pin kept past the lifecycle's budget answers 503
+    /// `draft_busy` with `Retry-After: 1` past 1 s and before 2 s from the
+    /// warning. Each keeps the draft and its warning, lets the lifecycle and
+    /// the fences go, and leaves the conflict, the head and the file, with no
+    /// stage left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_companion_keeps_its_fences_while_its_drafts_lifecycle_is_held() {
+        use std::time::Duration;
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        let mut measured = Vec::new();
+        for (arm, unpinned) in [
+            ("pinned within the budget", Duration::from_millis(300)),
+            ("pinned past the budget", Duration::from_secs(2)),
+        ] {
+            let within = arm == "pinned within the budget";
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+            let (request, told, release) = overwrite_told_and_held(&state).await;
+            let since = told.unwrap_or_else(tokio::time::Instant::now);
+            let at_hold = told_draft(&state);
+            let pin = at_hold
+                .as_ref()
+                .map(|(draft, draft_id)| workspace.pin_draft(draft, draft_id));
+            let pinned = pin.as_ref().map(Result::is_ok);
+            if within {
+                state.gate.test_advance_generation();
+            }
+            let _ = release.send(());
+            let refused = if within {
+                a_md_refused_busy(&state, &workspace).await
+            } else {
+                None
+            };
+            let ((response, elapsed), ()) = tokio::join!(
+                async {
+                    let response = tokio::time::timeout(Duration::from_secs(30), request)
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    (response, since.elapsed())
+                },
+                async move {
+                    tokio::time::sleep_until(since + unpinned).await;
+                    drop(pin);
+                },
+            );
+            measured.push((arm, elapsed));
+            let answer = match response {
+                Some(response) => {
+                    let (status, body, retry) = retry_answer(response).await;
+                    Some((status, body.get("code").cloned(), retry))
+                }
+                None => None,
+            };
+            let view = page.session().http_read_view();
+            seen.push((
+                arm,
+                (told.is_some(), at_hold.map(|(draft, _)| draft), pinned),
+                refused,
+                answer,
+                (!within).then_some((
+                    elapsed > Duration::from_secs(1),
+                    elapsed < Duration::from_secs(2),
+                )),
+                told_draft(&state).map(|(draft, _)| draft),
+                draft_names(&workspace),
+                told_draft_pinned(&state, &workspace),
+                a_md_refused_busy(&state, &workspace).await,
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
+                original_staged(&workspace),
+            ));
+            expected.push((
+                arm,
+                (true, Some("recovered-a.md".to_string()), Some(true)),
+                within.then_some(true),
+                Some((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(json!(if within { "path_busy" } else { "draft_busy" })),
+                    Some("1".to_string()),
+                )),
+                (!within).then_some((true, true)),
+                Some("recovered-a.md".to_string()),
+                vec!["recovered-a.md".to_string()],
+                Some(true),
+                Some(false),
+                (true, "mine\n".to_string()),
+                true,
+                false,
+            ));
+        }
+        eprintln!("answered after the warning: {measured:?}");
+        assert_eq!(
+            seen, expected,
+            "(the arm, (the warning's instant reported at the hold within 10 s, the draft the \
+             warning names there, the pin taken there), an admission of a.md refused busy while \
+             the pin holds, (the answer within 30 s, its code, its Retry-After), (past 1 s, \
+             within 2 s) from the warning, the draft the warning names, the drafts' names, a pin \
+             of the draft taken after the answer, an admission of a.md refused busy after it, \
+             the session (conflicted, text), the file as it was, a stage left); answered after \
+             the warning: {measured:?}"
+        );
+    }
+
+    /// An overwrite that keeps a side whole re-enters its path once it
+    /// proved its draft again under the draft's lifecycle: with the gate's
+    /// generation advanced while it proves the draft again, its every
+    /// re-entry is refused, 503 `path_busy`, the draft holding the side and
+    /// its warning kept, the lifecycle and the fences let go, and the
+    /// conflict, the head and the file stay, with no stage left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_companion_whose_second_reentry_never_comes_keeps_its_draft() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+        let (_hook, in_rehash, release) = held_in_rehash(&workspace);
+        let request = overwrite_task(&state, "a.md", &page);
+        let reached = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), in_rehash).await,
+            Ok(Ok(()))
+        );
+        state.gate.test_advance_generation();
+        let _ = release.send(());
+        let answered = status_and_code(request).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                reached,
+                answered,
+                draft_names(&workspace),
+                std::fs::read(
+                    workspace
+                        .drafts_dir()
+                        .join("recovered-a.md")
+                        .join("original.bin")
+                )
+                .ok(),
+                told_draft(&state).map(|(draft, _)| draft),
+                told_draft_pinned(&state, &workspace),
+                a_md_refused_busy(&state, &workspace).await,
+                original_staged(&workspace),
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
+            ),
+            (
+                true,
+                Some((StatusCode::SERVICE_UNAVAILABLE, json!("path_busy"))),
+                vec!["recovered-a.md".to_string()],
+                Some(theirs.to_vec()),
+                Some("recovered-a.md".to_string()),
+                Some(true),
+                Some(false),
+                false,
+                (true, "mine\n".to_string()),
+                true,
+            ),
+            "(held in the rehash within 10 s, the answer (status, code) within 30 s, the drafts' \
+             names, the draft's original.bin, the draft the warning names, a pin of the draft \
+             taken after the answer, an admission of a.md refused busy after it, a stage left, \
+             the session (conflicted, text), the file as it was)"
+        );
+    }
+
+    /// An overwrite that keeps a side whole proves its draft again, reading
+    /// none of it, once it re-entered its path and holds its io lock: an
+    /// `original.bin` rewritten in place after the draft's proof on the lane
+    /// answers 409 `resolution_draft_unproven`, the draft holding the bytes
+    /// written and no other draft made, its warning kept, the lifecycle and
+    /// the fences let go, and the conflict, the head and the file stay, with
+    /// no stage left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_companion_draft_written_after_its_proof_keeps_the_conflict() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+        let (request, reached, release) =
+            overwrite_held_at(&state, &page, DocSession::test_hold_once_draft_reproved).await;
+        let original = workspace
+            .drafts_dir()
+            .join("recovered-a.md")
+            .join("original.bin");
+        let written = rewrite_first_byte(&original);
+        let _ = release.send(());
+        let answered = status_and_code(request).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                (reached, written.is_some()),
+                answered,
+                draft_names(&workspace),
+                std::fs::read(&original).ok() == written,
+                told_draft(&state).map(|(draft, _)| draft),
+                told_draft_pinned(&state, &workspace),
+                a_md_refused_busy(&state, &workspace).await,
+                original_staged(&workspace),
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
+            ),
+            (
+                (true, true),
+                Some((StatusCode::CONFLICT, json!("resolution_draft_unproven"))),
+                vec!["recovered-a.md".to_string()],
+                true,
+                Some("recovered-a.md".to_string()),
+                Some(true),
+                Some(false),
+                false,
+                (true, "mine\n".to_string()),
+                true,
+            ),
+            "((held once its draft was proved again within 10 s, its original.bin rewritten), \
+             the answer (status, code) within 30 s, the drafts' names, its original.bin the \
+             bytes written, the draft the warning names, a pin of the draft taken after the \
+             answer, an admission of a.md refused busy after it, a stage left, the session \
+             (conflicted, text), the file as it was)"
         );
     }
 

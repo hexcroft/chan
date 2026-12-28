@@ -485,6 +485,18 @@ pub enum RecoveredPayload<'a> {
         /// The SHA-256 of those bytes.
         sha256: [u8; 32],
     },
+    /// A published original, proved with no read of its `original.bin`: the
+    /// draft must still hold the very files its stage made, each unwritten
+    /// since, as a proof of [`Self::Original`] finds them once it has read
+    /// the file.
+    OriginalUnread {
+        /// The note the draft's `draft.md` carries.
+        note: &'a str,
+        /// The number of bytes the draft's `original.bin` holds.
+        size: u64,
+        /// The SHA-256 of those bytes.
+        sha256: [u8; 32],
+    },
 }
 
 /// What a name this store remembers holds now ([`DraftStore::hold`],
@@ -1299,6 +1311,12 @@ impl DraftStore {
     ///   be the one its stage made, unchanged (node, length, modification and
     ///   change time), and the draft must hold what
     ///   [`hold_original`](Self::hold_original) proves.
+    /// - For an original proved unread ([`RecoveredPayload::OriginalUnread`]),
+    ///   no byte of it is read: under the remembered drafts and the serial,
+    ///   the name must be remembered under `id` for an original with the same
+    ///   note, length and SHA-256, and the draft must hold what
+    ///   [`hold_original`](Self::hold_original) proves, the very files its
+    ///   stage made, each unwritten since, synced.
     /// - For a text, under the remembered drafts, the name must be remembered
     ///   under `id` for a text, and the draft must hold what a keep proves of
     ///   a remembered name ([`remembered`](Self::remembered), which takes the
@@ -1333,6 +1351,15 @@ impl DraftStore {
                     sha256,
                 };
                 self.reprove_original(name, id, &original)
+            }
+            RecoveredPayload::OriginalUnread { note, size, sha256 } => {
+                let original = OriginalPayload {
+                    note: note.to_string(),
+                    len: size,
+                    sha256,
+                };
+                self.open_root()
+                    .and_then(|root| self.prove_published(&root, name, id, &original, None))
             }
         };
         Ok(RecoveredDraft::after(id.to_string(), proven))
@@ -1369,6 +1396,26 @@ impl DraftStore {
         // The handle stays open through the comparison below, so the
         // identity read from it is of the file read, whatever has its name.
         let (_read, rehashed) = self.rehash(&root, name, original)?;
+        self.prove_published(&root, name, id, original, Some(&rehashed))
+    }
+
+    /// The half of an original's proof again ([`reprove`](Self::reprove))
+    /// taken under the remembered drafts and the serial, `root` being the
+    /// store root, `original` the payload asked for and `read`, where the
+    /// proof read the draft's `original.bin`, the identity read from that
+    /// file: the name must be remembered under `id` for an original with the
+    /// same note, length and SHA-256, the file read must be the one its stage
+    /// made, unchanged, and the draft must hold what
+    /// [`hold_original`](Self::hold_original) proves. `Ok` where the draft
+    /// is proven, otherwise the error naming why not.
+    fn prove_published(
+        &self,
+        root: &cap_std::fs::Dir,
+        name: &str,
+        id: &str,
+        original: &OriginalPayload,
+        read: Option<&FileId>,
+    ) -> Result<()> {
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let _serial = self.serial();
         let made = match kept.get(name) {
@@ -1382,13 +1429,13 @@ impl DraftStore {
             }) if kept_id == id && kept_original == original => made,
             _ => return Err(not_remembered(name, "this original")),
         };
-        if !made.original.same_file_unchanged(&rehashed) {
+        if read.is_some_and(|read| !made.original.same_file_unchanged(read)) {
             return Err(changed_while_kept(
                 name,
                 "the `original.bin` read is not the file its stage made, unchanged",
             ));
         }
-        match self.hold_original(&root, name, made) {
+        match self.hold_original(root, name, made) {
             Remembered::Holds(proven) => proven,
             Remembered::Gone => Err(changed_while_kept(name, "nothing has its name")),
             Remembered::Changed => Err(changed_while_kept(

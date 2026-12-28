@@ -5112,10 +5112,13 @@ impl Workspace {
     /// An original's `original.bin` is read whole first, through one handle
     /// opened without following a link, with no lock of the draft store
     /// held, so a keep or a publication never waits behind the read; it must
-    /// hold the payload's size in bytes, with its SHA-256. Then, under the
+    /// hold the payload's size in bytes, with its SHA-256. An original passed
+    /// as [`RecoveredPayload::OriginalUnread`](crate::RecoveredPayload::OriginalUnread)
+    /// is not read: only what follows proves it. Then, under the
     /// store's locks, the name must be remembered under `id` for the same
-    /// kind and payload. For an original, the file read must be the one its
-    /// stage made, unchanged, and the draft must still hold the very
+    /// kind and payload. For an original, the file read, where it was read,
+    /// must be the one its stage made, unchanged, and the draft must still
+    /// hold the very
     /// directory and files its stage made, each unwritten, which are synced
     /// and looked at again as a publication's reuse proves them; for a text,
     /// the marker must carry `id` and the primary hold exactly the text,
@@ -23950,6 +23953,103 @@ mod recovered_draft_reproof_tests {
         assert_eq!((entries(workspace.drafts_dir()), entries(&draft)), listed);
         assert_eq!(marks(&workspace, "original", &leaves), before);
         assert_eq!(staging_entries(&workspace), Vec::<String>::new());
+    }
+
+    /// A published original proved again without a read of its
+    /// `original.bin` ([`RecoveredPayload::OriginalUnread`]) is proven while
+    /// the draft holds the very files its stage made, each unwritten, and is
+    /// unproven, with nothing made or written, once its `original.bin` is
+    /// written in place with its length kept (the bytes written left), once
+    /// its directory is removed (nothing at its name or any other), and under
+    /// another ID or with another size, digest or note.
+    #[test]
+    fn a_published_original_proved_unread_refuses_a_file_written_since() {
+        let (_cfg, root, workspace) = workspace();
+        let unread = |payload: RecoveredPayload<'static>| match payload {
+            RecoveredPayload::Original { note, size, sha256 } => {
+                RecoveredPayload::OriginalUnread { note, size, sha256 }
+            }
+            other => panic!("an original's payload: {other:?}"),
+        };
+        let answer = |name: &str, id: &str, payload| match workspace
+            .reprove_recovered_draft(name, id, payload)
+        {
+            Ok(RecoveredDraft::Proven { id: proven }) if proven == id => "proven".to_string(),
+            Ok(RecoveredDraft::Unproven { id: unproven, .. }) if unproven == id => {
+                "unproven".to_string()
+            }
+            other => format!("{other:?}"),
+        };
+
+        let (id, payload) = publish(&workspace, root.path(), "kept");
+        let kept = answer("kept", &id, unread(payload));
+        let RecoveredPayload::Original { size, sha256, .. } = payload else {
+            panic!("an original's payload: {payload:?}");
+        };
+        let others = [
+            (OTHER_ID, unread(payload)),
+            (
+                id.as_str(),
+                RecoveredPayload::OriginalUnread {
+                    note: NOTE,
+                    size: size + 1,
+                    sha256,
+                },
+            ),
+            (
+                id.as_str(),
+                RecoveredPayload::OriginalUnread {
+                    note: NOTE,
+                    size,
+                    sha256: Sha256::digest(b"other bytes").into(),
+                },
+            ),
+            (
+                id.as_str(),
+                RecoveredPayload::OriginalUnread {
+                    note: "Another note.",
+                    size,
+                    sha256,
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(other_id, other)| answer("kept", other_id, other))
+        .collect::<Vec<_>>();
+
+        let (id, payload) = publish(&workspace, root.path(), "written");
+        let file = workspace.drafts_dir().join("written").join("original.bin");
+        write_in_place(&file, b"~");
+        let listed = entries(workspace.drafts_dir());
+        let written = answer("written", &id, unread(payload));
+        let mut bytes = ORIGINAL.to_vec();
+        bytes[0] = b'~';
+        let written = (
+            written,
+            std::fs::read(&file).ok() == Some(bytes),
+            entries(workspace.drafts_dir()) == listed,
+        );
+
+        let (id, payload) = publish(&workspace, root.path(), "removed");
+        std::fs::remove_dir_all(workspace.drafts_dir().join("removed")).unwrap();
+        let listed = entries(workspace.drafts_dir());
+        let removed = (
+            answer("removed", &id, unread(payload)),
+            entries(workspace.drafts_dir()) == listed,
+        );
+
+        assert_eq!(
+            (kept, others, written, removed),
+            (
+                "proven".to_string(),
+                vec!["unproven".to_string(); 4],
+                ("unproven".to_string(), true, true),
+                ("unproven".to_string(), true),
+            ),
+            "(unchanged, unproven under another ID and with another size, digest and note, \
+             original.bin written in place (the answer, the bytes written left, nothing made), \
+             the directory removed (the answer, nothing made at the name or any other))"
+        );
     }
 
     /// A draft whose directory was renamed out of the drafts directory is

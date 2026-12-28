@@ -682,6 +682,10 @@ pub struct DocSession {
     #[cfg(test)]
     draft_told_gate: Mutex<Option<DraftToldGate>>,
     #[cfg(test)]
+    lifecycle_held_gate: Mutex<Option<RecordGate>>,
+    #[cfg(test)]
+    draft_reproved_gate: Mutex<Option<RecordGate>>,
+    #[cfg(test)]
     file_write_gate: Mutex<Option<StoreGate>>,
     #[cfg(test)]
     push_hooks: PushHooks,
@@ -4222,10 +4226,12 @@ pub(crate) enum DocRefusal {
     /// proof again under its lifecycle, or that proof could not be made.
     Unproven,
     /// The path gate refused the resolution's admission again, which it let
-    /// go to try that draft's lifecycle again, while the lifecycle's deadline
-    /// was still ahead (the path is held, or the gate closed); or the stager
-    /// of a side an overwrite keeps whole could not admit it again, its
-    /// re-entries all refused or its lane job ended ([`ResolveEnv`]).
+    /// go to try a text draft's lifecycle again, while the lifecycle's
+    /// deadline was still ahead (the path is held, or the gate closed); or an
+    /// overwrite that keeps a side whole could not re-enter its path, to
+    /// publish the side's draft or once it proved that draft again, its
+    /// re-entries all refused or the lane job it staged the side and proved
+    /// the draft on ended ([`ResolveEnv`], [`RehashWhole`]).
     PathBusy,
     /// Any other error of that draft's keep or of its lifecycle: a lifecycle
     /// still held at its deadline is [`ChanError::BusyDraft`], and a draft
@@ -4322,16 +4328,69 @@ pub(crate) type StageJob = Box<dyn FnOnce() -> Result<StagedSide, ChanError> + S
 /// it stages with ([`Stager`]): handed the overwrite's admission, its io
 /// lock let go, and the job that stages the side, it runs the job and
 /// answers the side with an admission of the overwrite to its path again,
-/// or the refusal, with the admission let go and any stage it made removed.
+/// which holds its lease alone, and what holds the rest of the path until
+/// the overwrite, once it proved the side's draft again, re-enters the path
+/// once more ([`RehashWhole`]); or the refusal, with the admission let go
+/// and any stage it made removed.
 pub(crate) type StageWhole = Box<
     dyn FnOnce(
             ResolveAdmission,
             StageJob,
         ) -> futures::future::BoxFuture<
             'static,
-            Result<(ResolveAdmission, StagedSide), DocRefusal>,
+            Result<(ResolveAdmission, StagedSide, RehashWhole), DocRefusal>,
         > + Send,
 >;
+
+/// What a proof again of a draft a resolution kept answered
+/// ([`Workspace::reprove_recovered_draft`]).
+pub(crate) type Reproved = Result<chan_workspace::RecoveredDraft, ChanError>;
+
+/// The blocking job that proves again a draft a resolution kept, under the
+/// draft's lifecycle ([`DraftPayload::proof`]).
+pub(crate) type ProofJob = Box<dyn FnOnce() -> Reproved + Send>;
+
+/// What holds the path of a conflict's overwrite that keeps a side whole
+/// from the publication of the side's draft until the overwrite re-enters
+/// the path once more ([`StageWhole`]): the path's claim, its fences raised,
+/// and the job of the transfer lane the side was staged on, which holds its
+/// slot with nothing staged. Handed the job that proves the draft again, it
+/// runs that job on the lane job's slot under the fences alone, which ends
+/// the lane job, and answers what the proof answered with the overwrite's
+/// re-entry to its path ([`ReenterWhole`]); a lane job the lane ended is
+/// [`DocRefusal::PathBusy`], the fences lowered. Dropped, it lowers the
+/// fences and lets the lane job go.
+pub(crate) type RehashWhole = Box<
+    dyn FnOnce(
+            ProofJob,
+        )
+            -> futures::future::BoxFuture<'static, Result<(Reproved, ReenterWhole), DocRefusal>>
+        + Send,
+>;
+
+/// The re-entry of a conflict's overwrite that keeps a side whole to its
+/// path, once it proved the side's draft again ([`RehashWhole`]), holding
+/// the path's claim, its fences raised: an admission of the re-entered lease
+/// that holds the claim until it drops, or, every re-entry refused,
+/// [`DocRefusal::PathBusy`] with the fences lowered. Dropped unrun, it
+/// lowers the fences.
+pub(crate) type ReenterWhole = Box<
+    dyn FnOnce() -> futures::future::BoxFuture<'static, Result<ResolveAdmission, DocRefusal>>
+        + Send,
+>;
+
+/// Run `job`, the proof again of a draft a resolution kept, on the blocking
+/// pool, and answer what it answered; a task that failed is an error of the
+/// proof.
+async fn reprove_on_pool(job: ProofJob) -> Reproved {
+    tokio::task::spawn_blocking(job)
+        .await
+        .unwrap_or_else(|error| {
+            Err(ChanError::Io(format!(
+                "a resolution's draft task failed: {error}"
+            )))
+        })
+}
 
 /// What stages a side a conflict's overwrite keeps whole ([`ResolveEnv`]):
 /// a staging that holds what it stages with, taken by the overwrite that
@@ -4348,6 +4407,39 @@ const DRAFT_LIFECYCLE_PACE: Duration = Duration::from_millis(10);
 /// that draft's lifecycle ([`DocSession::hold_draft_lifecycle`]).
 const DRAFT_LIFECYCLE_WAIT: Duration = Duration::from_secs(1);
 
+/// The tries a resolution makes of the lifecycle of the draft it kept
+/// ([`DocSession::hold_draft_lifecycle`],
+/// [`DocSession::hold_whole_lifecycle`]), counted from the instant it told
+/// of the draft: the first at once, each next one on a tick of a
+/// [`DRAFT_LIFECYCLE_PACE`] cadence, missed ticks skipped, until the
+/// lifecycle's deadline, [`DRAFT_LIFECYCLE_WAIT`] after that instant.
+struct LifecycleTries {
+    pace: tokio::time::Interval,
+    deadline: tokio::time::Instant,
+}
+
+impl LifecycleTries {
+    /// The tries of the lifecycle of a draft told of at `told`.
+    fn counted_from(told: tokio::time::Instant) -> Self {
+        let mut pace = tokio::time::interval_at(told + DRAFT_LIFECYCLE_PACE, DRAFT_LIFECYCLE_PACE);
+        pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            pace,
+            deadline: told + DRAFT_LIFECYCLE_WAIT,
+        }
+    }
+
+    /// Wait for the next try: whether it comes before the deadline.
+    async fn next(&mut self) -> bool {
+        let ticked = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(self.deadline) => false,
+            _ = self.pace.tick() => true,
+        };
+        ticked && tokio::time::Instant::now() < self.deadline
+    }
+}
+
 /// A draft a resolution kept of what it lets go (a reload's head, an
 /// overwrite's disk side), and told of ([`ResolveEnv::keep_draft`],
 /// [`ResolveEnv::keep_original`]): the draft as the answer names it, beside
@@ -4361,6 +4453,7 @@ struct KeptHead {
 
 /// What a draft a resolution kept holds, as its proof again under its
 /// lifecycle takes it ([`chan_workspace::RecoveredPayload`]).
+#[derive(Clone)]
 enum DraftPayload {
     /// A text, in the draft's primary file `primary`.
     Text { primary: String, text: String },
@@ -4388,6 +4481,44 @@ impl DraftPayload {
             },
         }
     }
+
+    /// The payload as the draft store proves it again reading none of a
+    /// side kept whole: the files its stage made, each unwritten since and
+    /// synced, with no read of its `original.bin`
+    /// ([`chan_workspace::RecoveredPayload::OriginalUnread`]); a text as
+    /// [`Self::recovered`] answers it, though no resolution proves a text
+    /// this way.
+    fn recovered_unread(&self) -> chan_workspace::RecoveredPayload<'_> {
+        match self {
+            Self::Text { .. } => self.recovered(),
+            Self::Original { note, size, sha256 } => {
+                chan_workspace::RecoveredPayload::OriginalUnread {
+                    note,
+                    size: *size,
+                    sha256: *sha256,
+                }
+            }
+        }
+    }
+
+    /// The blocking job that proves `saved`, a draft that holds this payload,
+    /// again in `workspace`, verify-only
+    /// ([`Workspace::reprove_recovered_draft`]), the payload handed to the
+    /// draft store as `proved` spells it ([`Self::recovered`],
+    /// [`Self::recovered_unread`]).
+    fn proof(
+        self,
+        workspace: &Arc<Workspace>,
+        saved: &SavedDraft,
+        proved: for<'a> fn(&'a Self) -> chan_workspace::RecoveredPayload<'a>,
+    ) -> ProofJob {
+        let (ws, name, id) = (
+            Arc::clone(workspace),
+            saved.draft.clone(),
+            saved.draft_id.clone(),
+        );
+        Box::new(move || ws.reprove_recovered_draft(&name, &id, proved(&self)))
+    }
 }
 
 /// A draft a resolution kept, proven again under its lifecycle, which the
@@ -4411,11 +4542,12 @@ impl HeldDraft {
 /// What a document's resolution reaches beyond its session: the notices of
 /// its registry ([`DocRegistry::resolve_env`]), where a draft it keeps is
 /// told of, and two things its caller supplies: its admission to its path
-/// again, for a resolution that lets its admission go to try its draft's
+/// again, for a resolution that lets its admission go to try a text draft's
 /// lifecycle again, and the stager of a side an overwrite keeps whole
 /// ([`Stager`]), which the overwrite hands its admission and the job that
 /// stages the side, and which hands back the side with an admission to the
-/// path again. A reload never stages.
+/// path again and what holds the rest of the path until the overwrite
+/// re-enters it once more ([`RehashWhole`]). A reload never stages.
 pub(crate) struct ResolveEnv {
     notices: Arc<Mutex<Vec<KeptNotice>>>,
     readmit: Readmit,
@@ -5414,6 +5546,10 @@ impl DocSession {
             #[cfg(test)]
             draft_told_gate: Mutex::new(None),
             #[cfg(test)]
+            lifecycle_held_gate: Mutex::new(None),
+            #[cfg(test)]
+            draft_reproved_gate: Mutex::new(None),
+            #[cfg(test)]
             file_write_gate: Mutex::new(None),
             #[cfg(test)]
             push_hooks: PushHooks::default(),
@@ -5900,6 +6036,10 @@ impl DocSession {
             companion_stage_gate: Mutex::new(None),
             #[cfg(test)]
             draft_told_gate: Mutex::new(None),
+            #[cfg(test)]
+            lifecycle_held_gate: Mutex::new(None),
+            #[cfg(test)]
+            draft_reproved_gate: Mutex::new(None),
             #[cfg(test)]
             file_write_gate: Mutex::new(None),
             #[cfg(test)]
@@ -6720,6 +6860,53 @@ impl DocSession {
             .take();
         if let Some(gate) = gate {
             let _ = gate.told.send(told);
+            let _ = gate.release.await;
+        }
+    }
+
+    /// Hold this session's next resolution that keeps a draft, once it holds
+    /// the draft's lifecycle and before it proves the draft again under it.
+    #[cfg(test)]
+    pub(crate) fn test_hold_once_lifecycle_held(&self, gate: RecordGate) {
+        *self
+            .lifecycle_held_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_once_lifecycle_held(&self) {
+        let gate = self
+            .lifecycle_held_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    /// Hold this session's next resolution that keeps a draft, once the
+    /// proof of the draft again under its lifecycle answered it proven and
+    /// before the resolution goes on.
+    #[cfg(test)]
+    pub(crate) fn test_hold_once_draft_reproved(&self, gate: RecordGate) {
+        *self
+            .draft_reproved_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_once_draft_reproved(&self) {
+        let gate = self
+            .draft_reproved_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
             let _ = gate.release.await;
         }
     }
@@ -10289,10 +10476,12 @@ impl DocSession {
             .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
     }
 
-    /// Hold the lifecycle of `kept`, the draft a resolution (a reload or an
-    /// overwrite) kept of the text it is about to let go and told of, and
-    /// prove the draft again under it, under `admission` and `io`, the
-    /// session's io lock taken under a share of the admission's lease.
+    /// Hold the lifecycle of `kept`, the draft a resolution kept of the text
+    /// it is about to let go (a reload's head, an overwrite's side it read
+    /// as text) and told of, and prove the draft again under it, under
+    /// `admission` and `io`, the session's io lock taken under a share of the
+    /// admission's lease. A side an overwrite keeps whole holds its draft's
+    /// lifecycle by [`Self::hold_whole_lifecycle`] instead.
     ///
     /// The lifecycle is only ever tried
     /// ([`Workspace::try_begin_draft_lifecycle`]), never waited for, since
@@ -10300,24 +10489,25 @@ impl DocSession {
     /// lifecycle of the draft holds it, the resolution lets its io lock, its
     /// lease and the rest of its admission go, waits for the next tick of a
     /// [`DRAFT_LIFECYCLE_PACE`] cadence counted from the instant it told of
-    /// the draft, is admitted to its path again through `env` with the
-    /// lifecycle's deadline, [`DRAFT_LIFECYCLE_WAIT`] after that instant, as
-    /// its cutoff, takes its io lock again under the new admission and tries
-    /// again with the same draft. The deadline reached with no lifecycle is
-    /// [`ChanError::BusyDraft`], checked before each admission. An admission
-    /// the gate refuses as busy is [`DocRefusal::PathBusy`] while the
-    /// deadline is still ahead when the refusal comes back (a closed gate
-    /// refuses at once), and is answered as the deadline is once it has come
-    /// (a gate held until the cutoff refuses there). A draft discarded
-    /// meanwhile is [`ChanError::StaleDraft`]; it and any other error of the
-    /// try or the admission are [`DocRefusal::Chan`].
+    /// the draft ([`LifecycleTries`]), is admitted to its path again through
+    /// `env` with the lifecycle's deadline, [`DRAFT_LIFECYCLE_WAIT`] after
+    /// that instant, as its cutoff, takes its io lock again under the new
+    /// admission and tries again with the same draft. The deadline reached
+    /// with no lifecycle is [`ChanError::BusyDraft`], checked before each
+    /// admission. An admission the gate refuses as busy is
+    /// [`DocRefusal::PathBusy`] while the deadline is still ahead when the
+    /// refusal comes back (a closed gate refuses at once), and is answered as
+    /// the deadline is once it has come (a gate held until the cutoff refuses
+    /// there). A draft discarded meanwhile is [`ChanError::StaleDraft`]; it
+    /// and any other error of the try or the admission are
+    /// [`DocRefusal::Chan`].
     ///
     /// Under the lifecycle the same draft is proved again, verify-only
     /// ([`Workspace::reprove_recovered_draft`]), on the blocking pool: a
-    /// proof that fails, or cannot be made, is [`DocRefusal::Unproven`]. The
-    /// answer is the held draft with the admission and the io lock the
-    /// resolution holds now. The draft and its warning stay whatever the
-    /// answer.
+    /// proof that fails, or cannot be made, is [`DocRefusal::Unproven`]
+    /// ([`Self::draft_reproved`]). The answer is the held draft with the
+    /// admission and the io lock the resolution holds now. The draft and its
+    /// warning stay whatever the answer.
     async fn hold_draft_lifecycle(
         &self,
         workspace: &Arc<Workspace>,
@@ -10331,14 +10521,12 @@ impl DocSession {
             payload,
             told,
         } = kept;
-        let deadline = told + DRAFT_LIFECYCLE_WAIT;
+        let mut tries = LifecycleTries::counted_from(told);
         let busy = || {
             DocRefusal::Chan(ChanError::BusyDraft {
                 name: saved.draft.clone(),
             })
         };
-        let mut pace = tokio::time::interval_at(told + DRAFT_LIFECYCLE_PACE, DRAFT_LIFECYCLE_PACE);
-        pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let lifecycle = loop {
             match workspace.try_begin_draft_lifecycle(&saved.draft, &saved.draft_id) {
                 Ok(Some(lifecycle)) => break lifecycle,
@@ -10351,22 +10539,12 @@ impl DocSession {
             // again.
             drop(io);
             drop(admission);
-            let ticked = tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(deadline) => false,
-                _ = pace.tick() => true,
-            };
-            if !ticked || tokio::time::Instant::now() >= deadline {
-                tracing::warn!(
-                    path = %self.path,
-                    draft = saved.draft,
-                    "a resolution's draft is held past its budget; the resolution is refused"
-                );
-                return Err(busy());
+            if !tries.next().await {
+                return Err(self.draft_held_past_budget(&saved.draft));
             }
-            admission = match (env.readmit)(deadline).await {
+            admission = match (env.readmit)(tries.deadline).await {
                 Ok(admission) => admission,
-                Err(Refused::Busy) if tokio::time::Instant::now() < deadline => {
+                Err(Refused::Busy) if tokio::time::Instant::now() < tries.deadline => {
                     return Err(DocRefusal::PathBusy)
                 }
                 Err(Refused::Busy) => return Err(busy()),
@@ -10374,27 +10552,125 @@ impl DocSession {
             };
             io = self.lock_io(admission.lease.share()).await;
         };
-        let (ws, name, id) = (
-            Arc::clone(workspace),
-            saved.draft.clone(),
-            saved.draft_id.clone(),
+        #[cfg(test)]
+        self.wait_once_lifecycle_held().await;
+        let proven =
+            reprove_on_pool(payload.proof(workspace, &saved, DraftPayload::recovered)).await;
+        self.draft_reproved(&saved.draft, proven)?;
+        #[cfg(test)]
+        self.wait_once_draft_reproved().await;
+        Ok((HeldDraft { saved, lifecycle }, admission, io))
+    }
+
+    /// Hold the lifecycle of `kept`, the draft a conflict's overwrite kept of
+    /// a side it keeps whole ([`Self::keep_whole`]) and told of, prove the
+    /// draft again under it and re-enter the overwrite's path. `admission`,
+    /// the admission of the lease the overwrite's stager re-entered with,
+    /// and `io`, its io lock taken under that lease, are let go at once:
+    /// from then until it re-enters, the overwrite holds of its path only
+    /// what `whole` holds, the path's claim with its fences raised and the
+    /// lane job it staged the side on, and, once had, the draft's lifecycle,
+    /// with no tree, key, lease share or io lock.
+    ///
+    /// The lifecycle is tried at once
+    /// ([`Workspace::try_begin_draft_lifecycle`]) and, while a pin or another
+    /// lifecycle of the draft holds it, again on each of the resolution's
+    /// tries ([`LifecycleTries`]), the fences and the lane job held across
+    /// them and nothing else. The deadline reached with no lifecycle is
+    /// [`ChanError::BusyDraft`]; a draft discarded meanwhile is
+    /// [`ChanError::StaleDraft`], and it and any other error of the try are
+    /// [`DocRefusal::Chan`]. With the lifecycle held, the draft is proved
+    /// again, verify-only ([`Workspace::reprove_recovered_draft`]), in one
+    /// blocking job that `whole` runs on the lane job's slot under the fences
+    /// alone, which ends the lane job: a proof that fails, or cannot be made,
+    /// is [`DocRefusal::Unproven`] at once ([`Self::draft_reproved`]), and a
+    /// lane job the lane ended is [`DocRefusal::PathBusy`]. Proven, the
+    /// overwrite re-enters its path through `whole`, the lifecycle and the
+    /// fences kept between its admissions, every one refused being
+    /// [`DocRefusal::PathBusy`]; it takes its io lock under the re-entered
+    /// lease and proves the draft once more, reading none of it, on the
+    /// blocking pool ([`DraftPayload::recovered_unread`]): the files its
+    /// stage made must still be the ones at its name, each unwritten since,
+    /// and their syncs must succeed, or the overwrite is
+    /// [`DocRefusal::Unproven`].
+    ///
+    /// The answer is the held draft with the admission the overwrite
+    /// re-entered with, which holds the claim until it drops, and the io
+    /// lock. Every refusal lets the lifecycle go, never retired, lowers the
+    /// fences and lets the lane job go; the draft and its warning stay
+    /// whatever the answer.
+    async fn hold_whole_lifecycle(
+        &self,
+        workspace: &Arc<Workspace>,
+        kept: KeptHead,
+        admission: ResolveAdmission,
+        io: IoGuard,
+        whole: RehashWhole,
+    ) -> Result<(HeldDraft, ResolveAdmission, IoGuard), DocRefusal> {
+        let KeptHead {
+            saved,
+            payload,
+            told,
+        } = kept;
+        // Its draft published and told of, the overwrite holds only the
+        // claim's fences and the lane job, in `whole`, while it tries the
+        // draft's lifecycle and proves the draft again.
+        drop(io);
+        drop(admission);
+        let mut tries = LifecycleTries::counted_from(told);
+        let lifecycle = loop {
+            match workspace.try_begin_draft_lifecycle(&saved.draft, &saved.draft_id) {
+                Ok(Some(lifecycle)) => break lifecycle,
+                Ok(None) => {}
+                Err(error) => return Err(DocRefusal::Chan(error)),
+            }
+            if !tries.next().await {
+                return Err(self.draft_held_past_budget(&saved.draft));
+            }
+        };
+        #[cfg(test)]
+        self.wait_once_lifecycle_held().await;
+        let job = payload
+            .clone()
+            .proof(workspace, &saved, DraftPayload::recovered);
+        let (proven, reenter) = whole(job).await?;
+        self.draft_reproved(&saved.draft, proven)?;
+        #[cfg(test)]
+        self.wait_once_draft_reproved().await;
+        let admission = reenter().await?;
+        let io = self.lock_io(admission.lease.share()).await;
+        let proven =
+            reprove_on_pool(payload.proof(workspace, &saved, DraftPayload::recovered_unread)).await;
+        self.draft_reproved(&saved.draft, proven)?;
+        Ok((HeldDraft { saved, lifecycle }, admission, io))
+    }
+
+    /// The refusal of a resolution whose draft `draft` a pin or another
+    /// lifecycle still held at the lifecycle's deadline, logged:
+    /// [`ChanError::BusyDraft`].
+    fn draft_held_past_budget(&self, draft: &str) -> DocRefusal {
+        tracing::warn!(
+            path = %self.path,
+            draft,
+            "a resolution's draft is held past its budget; the resolution is refused"
         );
-        let proven = tokio::task::spawn_blocking(move || {
-            ws.reprove_recovered_draft(&name, &id, payload.recovered())
+        DocRefusal::Chan(ChanError::BusyDraft {
+            name: draft.to_owned(),
         })
-        .await;
+    }
+
+    /// What `proven`, the proof again of the draft `draft` under its
+    /// lifecycle, makes of the resolution: nothing where it proved the
+    /// draft; a proof that failed, or could not be made, is
+    /// [`DocRefusal::Unproven`], logged.
+    fn draft_reproved(&self, draft: &str, proven: Reproved) -> Result<(), DocRefusal> {
         let error = match proven {
-            Ok(Ok(chan_workspace::RecoveredDraft::Proven { .. })) => {
-                return Ok((HeldDraft { saved, lifecycle }, admission, io));
-            }
-            Ok(Ok(chan_workspace::RecoveredDraft::Unproven { error, .. }) | Err(error)) => {
-                error.to_string()
-            }
-            Err(error) => format!("a resolution's draft task failed: {error}"),
+            Ok(chan_workspace::RecoveredDraft::Proven { .. }) => return Ok(()),
+            Ok(chan_workspace::RecoveredDraft::Unproven { error, .. }) | Err(error) => error,
         };
         tracing::warn!(
             path = %self.path,
-            draft = saved.draft,
+            draft,
             %error,
             "a resolution's draft is not proven again under its lifecycle; the resolution is \
              refused"
@@ -10864,8 +11140,13 @@ impl DocSession {
     /// again once admitted again, and published as the draft
     /// ([`ResolveEnv::keep_original`]) and told of at once; the head may
     /// move on before the write over it once that draft is proven. The
-    /// draft's lifecycle is then held and the draft proven again under it
-    /// ([`Self::hold_draft_lifecycle`]). A refusal of any of these is the
+    /// draft's lifecycle is then held and the draft proven again under it:
+    /// a text's under the admission and the io lock
+    /// ([`Self::hold_draft_lifecycle`]), and a side kept whole's under the
+    /// path's claim's fences alone, on the lane job the side was staged on,
+    /// the overwrite then re-entering its path and proving the draft once
+    /// more, reading none of it, under its io lock
+    /// ([`Self::hold_whole_lifecycle`]). A refusal of any of these is the
     /// answer, nothing recorded or written, and a draft told of stays with
     /// its warning. The lifecycle is held through the flush, the settle of an
     /// unpublished publication and the record step, and let go, never
@@ -10936,9 +11217,12 @@ impl DocSession {
     /// the session's path, whose lease its io lock is taken under and goes
     /// with the io lock into its flush. While a file it keeps whole streams
     /// it lets its io lock go and hands its admission to `env`'s stager,
-    /// which answers the admission it goes on under; it lets both go between
-    /// tries of its draft's lifecycle, admitted again through `env` each
-    /// time; and it holds the last it took until it returns.
+    /// which answers the admission it goes on under and what holds the rest
+    /// of the path; from that file's draft's publication until it re-enters
+    /// once it proved the draft again, it lets both go and holds the path's
+    /// claim's fences alone. Over a text it lets both go between tries of its
+    /// draft's lifecycle, admitted again through `env` each time. It holds
+    /// the last admission it took until it returns.
     pub(crate) async fn overwrite_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -11098,7 +11382,7 @@ impl DocSession {
                 (Some(held), admission, io, identity)
             }
             (None, Some(found)) => {
-                let whole = self
+                let kept_whole = self
                     .keep_whole(
                         workspace, env, editors, chosen, &base, found, identity, admission, io,
                     )
@@ -11109,15 +11393,16 @@ impl DocSession {
                     identity,
                     admission,
                     io,
-                } = match whole {
-                    Ok(whole) => whole,
+                    whole,
+                } = match kept_whole {
+                    Ok(kept_whole) => kept_whole,
                     Err(ended) => return ended,
                 };
                 side.judged = Some(JudgedSide::File(judgment));
                 #[cfg(test)]
                 self.wait_after_draft_told(kept.told).await;
                 let (held, admission, io) = self
-                    .hold_draft_lifecycle(workspace, env, kept, admission, io)
+                    .hold_whole_lifecycle(workspace, kept, admission, io, whole)
                     .await?;
                 // Its draft proven, the side is kept, and the head may move
                 // on before the capture.
@@ -11225,8 +11510,10 @@ impl DocSession {
     /// outside its registry's gate, telling of a draft it keeps to notices of
     /// its own, each admission a lease of a gate of its own ([`test_cover`]),
     /// and staging a side it keeps whole inline: its admission let go, the
-    /// job on the blocking pool, and admitted again once the job returns.
-    /// Every refusal is [`Resolution::Failed`].
+    /// job on the blocking pool, and admitted again once the job returns;
+    /// then, once the overwrite let that admission go to hold the draft's
+    /// lifecycle, the draft's proof again on the blocking pool, and admitted
+    /// again once the proof returns. Every refusal is [`Resolution::Failed`].
     #[cfg(test)]
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
@@ -11256,7 +11543,18 @@ impl DocSession {
                                 })?;
                             let side = staged.map_err(DocRefusal::Chan)?;
                             let admission = ResolveAdmission::new(test_cover(&path).await, ());
-                            Ok::<_, DocRefusal>((admission, side))
+                            let whole: RehashWhole = Box::new(move |job: ProofJob| {
+                                futures::FutureExt::boxed(async move {
+                                    let proven = reprove_on_pool(job).await;
+                                    let reenter: ReenterWhole = Box::new(move || {
+                                        futures::FutureExt::boxed(async move {
+                                            Ok(ResolveAdmission::new(test_cover(&path).await, ()))
+                                        })
+                                    });
+                                    Ok((proven, reenter))
+                                })
+                            });
+                            Ok::<_, DocRefusal>((admission, side, whole))
                         })
                     });
                 Some(staging)
@@ -11324,10 +11622,13 @@ impl DocSession {
     /// through that handle into a stage ([`Self::stage_job`]): the route's
     /// stager turns the admission into the path's claim alone, its lease let
     /// go and its fences raised, runs the job on its slot of the lane, and
-    /// re-enters the path to hand the stage back. A file past the ceiling as
-    /// it streams, any error of the stage but a file that moved while it was
-    /// copied, and a refusal of the stager (re-entries all refused, or a
-    /// lane job ended, is [`DocRefusal::PathBusy`]) is the refusal at once.
+    /// re-enters the path to hand the stage back with the admission of the
+    /// re-entered lease alone, the claim and the lane job held apart until
+    /// the overwrite re-enters once more ([`RehashWhole`]). A file past the
+    /// ceiling as it streams, any error of the stage but a file that moved
+    /// while it was copied, and a refusal of the stager (re-entries all
+    /// refused, or a lane job ended, is [`DocRefusal::PathBusy`]) is the
+    /// refusal at once.
     /// Admitted again, the overwrite takes its io lock again and, before the
     /// stage is published, checks again what it decided over
     /// ([`Self::whole_recheck`]) and, in a job that owns the io lock's guard,
@@ -11340,9 +11641,11 @@ impl DocSession {
     /// ([`ResolveEnv::keep_original`]).
     ///
     /// Answers the judgment, the draft told of and the file as the stage
-    /// handed it back, with the admission and the io lock held now; or the
+    /// handed it back, with the admission and the io lock held now and what
+    /// holds the path's claim and the lane job ([`RehashWhole`]); or the
     /// overwrite's answer, nothing recorded or written and no draft kept,
-    /// every stage left unpublished let go on the blocking pool.
+    /// every stage left unpublished let go on the blocking pool, the fences
+    /// lowered and the lane job let go.
     #[allow(clippy::too_many_arguments)]
     async fn keep_whole(
         self: &Arc<Self>,
@@ -11387,7 +11690,8 @@ impl DocSession {
         // The stager holds the admission while the file streams, and nothing
         // of the session.
         drop(io);
-        let (admission, StagedSide { side, stage }) = match stage_whole(admission, job).await {
+        let (admission, StagedSide { side, stage }, whole) = match stage_whole(admission, job).await
+        {
             Ok(staged) => staged,
             Err(refusal) => return refused(refusal),
         };
@@ -11445,6 +11749,7 @@ impl DocSession {
             identity,
             admission,
             io,
+            whole,
         })
     }
 
@@ -12049,14 +12354,17 @@ struct OverwriteLook {
 /// A side a conflict's overwrite keeps whole as a draft
 /// ([`DocSession::keep_whole`]): its judgment, taken from the look's own
 /// handle, the draft told of, and the file the look found as its stage
-/// handed it back, with the admission and the io lock the overwrite holds
-/// now.
+/// handed it back, with the admission of the re-entered lease and the io
+/// lock the overwrite holds now, and what holds the path's claim and the
+/// lane job until the overwrite re-enters its path once more
+/// ([`DocSession::hold_whole_lifecycle`]).
 struct KeptWhole {
     judgment: chan_workspace::FileJudgment,
     kept: KeptHead,
     identity: SideIdentity,
     admission: ResolveAdmission,
     io: IoGuard,
+    whole: RehashWhole,
 }
 
 /// What a conflict's overwrite's look found at its file's name, kept for the
