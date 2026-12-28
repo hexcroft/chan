@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. So is a value waiting behind a push on the wire of a degraded board: one picked before the write went out is dropped from the push that waited, however the board's claim changed since, and a pick made after it is offered once the board's socket is back. One picked after it that waits behind a push on the wire still goes when that push is acked. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload. The clean flush that ends the tab's unsaved mark after a write a session took and could not write ends that write's failure on the save line too, while a later write's failure, in the same words, stays. The socket a board keeps for its push's answer as it leaves for Source still reads the board's terminal answers while it speaks for the tab: a refusal of the board's id, or a first snapshot that does not echo the id and the path dialed, stops the board, and nothing typed in Source is written to that path. A first snapshot there that echoes both answers the socket, with nothing of it taken, so a move on its way heard after it is followed by the board's record with the same id. Only the socket's first snapshot is judged by the echo: a later one, which a resolution in any window sends to every socket of the file naming no id, stops nothing. A greeting there arms no bound on a snapshot, so the Source tab never shows a session again.
+// A board's claims once a write of its tab's text from Source lands. The person picks a background on the board where no push can leave with it (a socket down, an echo not yet in, a degraded session), goes to Source, where the text names another background, and saves it there. A write that lands, or that a live session takes and cannot write to the file while naming the version it holds the text at, covers every claim of the board's that changed before it went out: the board back on its canvas offers none of them, at once or long after, and the background it is handed is the one the text named. A claim changed after the write went out, of the same key or another, is still offered. So is a value waiting behind a push on the wire of a degraded board: one picked before the write went out is dropped from the push that waited, however the board's claim changed since, and a pick made after it is offered once the board's socket is back. One picked after it that waits behind a push on the wire still goes when that push is acked. A write refused as the conflict, or answered with no version, covers nothing, and a Reload that takes the disk's scene with no session gives every claim up. The text is also written once the board's record proves where its file is after a move. A Reload whose read fails installs nothing, and a write that lands after it still covers the claims. A stroke's push that a Reload taking the disk's scene gave up while it was on the wire is not offered again by the board's next session, and a push left in doubt by a lost socket is still judged by the next socket's first snapshot after such a Reload. The clean flush that ends the tab's unsaved mark after a write a session took and could not write ends that write's failure on the save line too, while a later write's failure, in the same words, stays. The socket a board keeps for its push's answer as it leaves for Source still reads the board's terminal answers while it speaks for the tab: a refusal of the board's id, or a first snapshot that does not echo the id and the path dialed, stops the board, and nothing typed in Source is written to that path. A first snapshot there that echoes both answers the socket, with nothing of it taken, so a move on its way heard after it is followed by the board's record with the same id. Only the socket's first snapshot is judged by the echo: a later one, which a resolution in any window sends to every socket of the file naming no id, stops nothing. A greeting there arms no bound on a snapshot, so the Source tab never shows a session again. A Save that waits on the board's flush as its canvas unbinds, its session kept or let go with the release's linger, keeps the line of a board that stopped meanwhile for its life, and writes nothing.
 //
 // Each write goes through the real files client, which hands it to fetch only while the save still admits it, and fetch is answered by hand. Run as a peer window, on fake time.
 
@@ -39,6 +39,7 @@ import {
 } from "./sceneSync.svelte";
 import {
   applyFsWritable,
+  BOARD_STOPPED_REASON,
   closeTab,
   conflictDialog,
   forceReloadFromDisk,
@@ -792,6 +793,54 @@ describe("the save line of a board stopped for its life while a push of its is i
     await vi.advanceTimersByTimeAsync(10_000);
 
     expect({ line: readTab(tab.id)?.saveError, unsaved: markedUnsaved(tab) }).toEqual({ line, unsaved: true });
+  });
+});
+
+describe("a Save that waits on a board's flush as the board's canvas unbinds", () => {
+  /// A live board, red picked on it and that push acked as changing the scene and not yet written; its socket lost and the next one dialed, opened and greeted; a Save of the tab sent, waiting on the board's flush; then, where `unbind`, the canvas unbound and, where `letGo`, the session let go with the release's linger: the files route, the Save and the next socket.
+  async function saveWaitingOnFlush(tab: FileTab, unbind: boolean, letGo: boolean) {
+    const route = filesRoute(WRITTEN);
+    const { session, canvas, sock } = liveBoard(tab);
+    pick(canvas, RED);
+    sock.frame({ type: "push-ok", changed: true, version: 2 });
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    const save = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    if (unbind) session.unbindCanvas(canvas);
+    if (letGo) releaseSceneSession(tab.id);
+    return { route, save, next };
+  }
+
+  test.each([
+    ["the canvas unbound and its session let go with the release's linger", true, true],
+    ["the canvas unbound and its session kept", true, false],
+    ["the canvas still bound (control)", false, false],
+  ] as const)("%s, then the next socket refused as unable to verify the board: the save line keeps the stop's line on the next turn and long after, the tab reads unsaved, and nothing is written", async (_case, unbind, letGo) => {
+    const tab = installBoard();
+    const { route, save, next } = await saveWaitingOnFlush(tab, unbind, letGo);
+    next.frame({ type: "error", reason: "move-unverified", message: "move-unverified" });
+    const line = readTab(tab.id)?.saveError;
+    expect(line, "fixture: the board stopped with the stop's line").toBe(BOARD_STOPPED_REASON);
+    await vi.advanceTimersByTimeAsync(0);
+    const onNextTurn = readTab(tab.id)?.saveError;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await save;
+
+    expect({ onNextTurn, later: readTab(tab.id)?.saveError, unsaved: markedUnsaved(tab), puts: route.puts })
+      .toEqual({ onNextTurn: line, later: line, unsaved: true, puts: [] });
+  });
+
+  test("the canvas unbound and its session kept, and the board's flush not answered within its bound: the save line says why nothing is written, not in the stop's words, and nothing is written (control)", async () => {
+    const tab = installBoard();
+    const { route, save } = await saveWaitingOnFlush(tab, true, false);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 1_000);
+    await save;
+    const line = readTab(tab.id)?.saveError ?? null;
+
+    expect({ line: line !== null, stopLine: line === BOARD_STOPPED_REASON, puts: route.puts }).toEqual({ line: true, stopLine: false, puts: [] });
   });
 });
 

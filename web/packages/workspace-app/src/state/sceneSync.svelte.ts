@@ -4575,7 +4575,11 @@ registerLiveSessionKind({
     // nothing on the tab: it writes no reason and mirrors no status, and
     // whatever released it owns the tab's next save.
     if (registry.get(t.id) !== session) return "refused";
-    if (session.refusesFallback()) return "refused";
+    // A hold the board's life took while the flush waited, as a stop for
+    // the life does, refuses the write and says why on the save line, so
+    // the unbound fallback, asked once the canvas unbound or the session
+    // was left to its release's linger, puts no line of its own in place.
+    if (session.refusesClassicWrite(saveHere) || session.refusesFallback()) return "refused";
     // While the session holds its pushes the buffer goes no other way. With
     // a resolution's request for the path out, a classic write of it would
     // carry what was held to the server ahead of the resolution, as the push
