@@ -23,7 +23,7 @@ pub(crate) mod doc;
 mod drafts;
 mod excluded_dirs;
 mod extensions;
-use crate::path_gate::files;
+pub(crate) mod files;
 mod fs_graph;
 mod graph;
 mod health;
