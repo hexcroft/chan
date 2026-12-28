@@ -1273,11 +1273,26 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         shutdown_rx.clone(),
     );
 
+    // One gate, shared by both editor registries and the routes.
+    let doc_sessions = Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
+        Arc::clone(&gate),
+    ));
+    let scene_sessions = Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
+        Arc::clone(&gate),
+    ));
+    let reopen_owed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let state = Arc::new(AppState {
         // The host's live registry handle, shared by every tenant: a terminal
         // has no workspace of its own, but `/api/config` still joins the
         // library's workspace list and transfer cap into the global view.
         library,
+        workspace: path_gate::TenantWorkspace::assemble(
+            workspace_cell.clone(),
+            Arc::clone(&gate),
+            Arc::clone(&doc_sessions),
+            Arc::clone(&scene_sessions),
+            Arc::clone(&reopen_owed),
+        ),
         workspace_root,
         unserve: unserve_scope,
         workspace_cell: workspace_cell.clone(),
@@ -1297,13 +1312,8 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         self_writes,
         last_activity: last_activity.clone(),
         terminal_sessions,
-        // One gate, shared by both editor registries and the routes.
-        doc_sessions: Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
-            Arc::clone(&gate),
-        )),
-        scene_sessions: Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
-            Arc::clone(&gate),
-        )),
+        doc_sessions,
+        scene_sessions,
         provisional_folders: Arc::default(),
         gate,
         shutdown_rx,
@@ -1324,7 +1334,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         standalone_files,
         tenant_stop: Arc::clone(&tenant_stop),
         editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
-        reopen_owed: std::sync::atomic::AtomicBool::new(false),
+        reopen_owed,
         #[cfg(test)]
         test_fixture: Default::default(),
     });

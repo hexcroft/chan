@@ -17251,12 +17251,16 @@ position = { row = 0, col = 1 }
     ) -> Arc<AppState> {
         let library =
             chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let base = crate::state::test_support::base_app_state(library, root.path().to_path_buf());
         let state = Arc::new(AppState {
+            workspace: base
+                .workspace
+                .test_with_cell(Arc::clone(&ctx.workspace_cell)),
             workspace_cell: Arc::clone(&ctx.workspace_cell),
             self_writes: Arc::new(crate::self_writes::SelfWrites::with_window(
                 std::time::Duration::from_secs(600),
             )),
-            ..crate::state::test_support::base_app_state(library, root.path().to_path_buf())
+            ..base
         });
         ctx.app_state
             .set(Arc::downgrade(&state))

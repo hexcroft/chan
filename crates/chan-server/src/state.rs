@@ -10,10 +10,14 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
 
-use chan_workspace::{Library, WatchEvent, WatchHandle, Workspace};
+use chan_workspace::{Library, WatchEvent, Workspace};
 use tokio::sync::{broadcast, watch};
 
 use crate::path_gate::indexer;
+pub(crate) use crate::path_gate::{
+    FencedPaths, MutationPaths, ProvisionalFolders, ProvisionalHold, WorkspaceCell,
+    WorkspaceCellLock,
+};
 use crate::self_writes::SelfWrites;
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::{EditorPrefs, ServerConfig};
@@ -232,7 +236,11 @@ pub struct AppState {
     /// that finds the cell empty meanwhile is told to retry
     /// ([`StateAccessError::Reopening`]) rather than that the workspace is
     /// missing.
-    pub(crate) reopen_owed: std::sync::atomic::AtomicBool,
+    pub(crate) reopen_owed: Arc<std::sync::atomic::AtomicBool>,
+    /// The tenant's workspace as the path gate's own code holds it: the same
+    /// cell, gate, registries and reopen flag as the fields above, behind
+    /// fields only [`crate::path_gate`] reads.
+    pub(crate) workspace: crate::path_gate::TenantWorkspace,
     /// A test state's own fixture resources. Last, so they outlive every
     /// other field of the state.
     #[cfg(test)]
@@ -267,172 +275,6 @@ pub struct StandaloneDrafts {
     pub wire_root: String,
 }
 
-/// Workspace + its notify watcher. Replaced wholesale by /api/storage/
-/// reset: drop the cell, run chan-workspace's reset_workspace, reopen, store
-/// a fresh cell. The watch_handle is `Option` only because reset
-/// must take it out before dropping the inner Workspace (the watcher
-/// holds a callback that references the same broadcast channel; we
-/// keep it tidy by dropping the handle first).
-pub struct WorkspaceCell {
-    pub workspace: Arc<Workspace>,
-    pub watch_handle: Option<WatchHandle>,
-    /// Background indexer for the live workspace. Replaced wholesale
-    /// on /api/storage/reset (the new workspace needs a fresh indexer
-    /// pinned to its `Arc<Workspace>`). Drop = abort = workers stop.
-    pub indexer: Arc<indexer::Indexer>,
-}
-
-/// The lock over a tenant's [`WorkspaceCell`]. Handlers, sockets and the
-/// session tasks look into it without waiting (`try_read`): a held cell
-/// answers busy. A storage reset, a metadata import and a hold on the
-/// editors take its write guard for their whole span and await their work
-/// with it held, and whatever waits for it waits in async code: no thread of
-/// the blocking pool waits for the cell, so a holder whose work needs that
-/// pool always finds a thread.
-pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
-
-/// What a mutation of a set of prefixes holds from its admission
-/// ([`AppState::admit_mutation`]): the keys of every path it may touch, the
-/// claim whose fences keep a new admission from adding a path under the
-/// prefixes, and the lease it hands to the session and history work it does
-/// on those paths. It holds them to its end, or until it turns into its
-/// fenced state ([`Self::into_fenced`]), which lets the keys and the lease
-/// go and keeps the claim. The claim goes first when it drops, then the
-/// keys and the tree.
-pub(crate) struct MutationPaths {
-    /// The paths whose keys the lease holds, sorted: the prefixes, the paths
-    /// held by their exact keys beside them, and every indexed history and
-    /// live document and drawing at or under the prefixes.
-    pub(crate) keys: Vec<String>,
-    _claim: crate::path_gate::doc_sessions::Claim,
-    pub(crate) lease: crate::path_gate::Lease,
-}
-
-/// A mutation's paths in their fenced state ([`MutationPaths::into_fenced`]):
-/// the claim and the sealed keys, with no lease.
-pub(crate) type FencedPaths = crate::path_gate::Fenced<crate::path_gate::doc_sessions::Claim>;
-
-/// The folders a streamed disk-path write must make, registered as
-/// provisional from before its stage job starts until the write has ended,
-/// its take-back of them included, and every folder a move's destination
-/// lacked, registered from before its seal's job is spawned until the move
-/// has ended (`routes::files::seal_move`): for each folder, how many live
-/// holds ([`ProvisionalHold`]) name it, and a count of the holds of a folder
-/// or more that were let go. While a hold names a folder, the write or the
-/// move that holds it may still remove that folder, if the write ends with
-/// its file not holding its body or the move renames nothing.
-///
-/// A caller that must not build on such a folder takes a mark
-/// ([`Self::mark`]) before its look at its folders, under its lease, and asks
-/// [`Self::settled_since`] after it, with the folders it found: true means no
-/// hold names any of them and none was let go between the two, so none of
-/// them was provisional at any time in between.
-///
-/// An entry is a folder's workspace-relative path exactly as
-/// [`chan_workspace::MissingFolders::missing`] holds it, which is the
-/// spelling the gate's keys and `session_path` use
-/// (`chan_workspace::fs_ops::rel_path_text`): `/` between components, no
-/// leading or trailing slash, no empty or `.` component. The root is never an
-/// entry. A caller of [`Self::settled_since`] spells its folders so.
-///
-/// The lock is a `std` one, held across no await and no file operation; a
-/// poisoned one is recovered, as the sessions' state locks are.
-#[derive(Default)]
-pub(crate) struct ProvisionalFolders(Mutex<(HashMap<String, usize>, u64)>);
-
-impl ProvisionalFolders {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (HashMap<String, usize>, u64)> {
-        // A poisoned lock is recovered: nothing done under the guard panics,
-        // so no change of the counts is left half made.
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    /// Register `folders` as provisional until the returned hold drops: each
-    /// is counted up once. A hold of no folder registers nothing, and its
-    /// drop counts no release.
-    pub(crate) fn hold(self: &Arc<Self>, folders: &[String]) -> ProvisionalHold {
-        if !folders.is_empty() {
-            let mut held = self.lock();
-            for folder in folders {
-                *held.0.entry(folder.clone()).or_default() += 1;
-            }
-        }
-        ProvisionalHold {
-            registry: Arc::clone(self),
-            folders: folders.to_vec(),
-        }
-    }
-
-    /// How many holds of a folder or more were let go so far: the mark a
-    /// caller takes before its look, for [`Self::settled_since`].
-    pub(crate) fn mark(&self) -> u64 {
-        self.lock().1
-    }
-
-    /// Whether no hold was let go since `mark` and none names any of
-    /// `folders`, spelled as entries are. An empty list answers by the mark
-    /// alone: true while no hold was let go since it.
-    pub(crate) fn settled_since(&self, mark: u64, folders: &[String]) -> bool {
-        let held = self.lock();
-        held.1 == mark && folders.iter().all(|folder| !held.0.contains_key(folder))
-    }
-}
-
-/// A streamed write's registration of the folders it makes, or a move's of
-/// the folders its destination lacked, as provisional
-/// ([`ProvisionalFolders::hold`]): its drop counts each folder down, removes
-/// an entry that reaches zero, and counts one release.
-pub(crate) struct ProvisionalHold {
-    registry: Arc<ProvisionalFolders>,
-    folders: Vec<String>,
-}
-
-impl Drop for ProvisionalHold {
-    fn drop(&mut self) {
-        if self.folders.is_empty() {
-            return;
-        }
-        let mut held = self.registry.lock();
-        for folder in &self.folders {
-            if let Some(count) = held.0.get_mut(folder) {
-                *count -= 1;
-                if *count == 0 {
-                    held.0.remove(folder);
-                }
-            }
-        }
-        held.1 += 1;
-    }
-}
-
-impl MutationPaths {
-    /// The mutation turned into its fenced state
-    /// ([`Mutation::into_fenced`](crate::path_gate::Mutation::into_fenced)):
-    /// the claim's fences stay raised and the sealed keys are kept, and the
-    /// keys and the tree go once the lease's last share drops, so a caller
-    /// turns once every job it gave a share to has returned. Its owner
-    /// re-enters, with the tree shared
-    /// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)) or, for a
-    /// checked change of names, exclusive
-    /// ([`Fenced::reenter_exclusive`](crate::path_gate::Fenced::reenter_exclusive)).
-    /// A workspace copy, a move, a folder's delete and the delete of a file
-    /// on another device are the mutations that turn; a move and a folder's
-    /// delete re-enter exclusive for their renames, and every other re-entry
-    /// is shared. Meanwhile only the claimed
-    /// prefixes are refused: an exact key beside them (a copy's
-    /// destination folder, the root's key for a copy into the root) is free to
-    /// any admission, so what it guards is looked at again under the
-    /// re-entered lease, and a mutation of no prefix keeps nothing refused.
-    pub(crate) fn into_fenced(self) -> FencedPaths {
-        crate::path_gate::Mutation {
-            claim: self._claim,
-            keys: self.keys,
-            lease: self.lease,
-        }
-        .into_fenced()
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum StateAccessError {
     #[error("workspace cell busy")]
@@ -459,11 +301,7 @@ impl AppState {
     /// the cell out a moment later, so callers don't need to hold
     /// the lock through their I/O.
     pub fn try_workspace(&self) -> Result<Arc<Workspace>, StateAccessError> {
-        let cell = self.try_workspace_cell()?;
-        let Some(cell) = cell.as_ref() else {
-            return Err(self.empty_cell());
-        };
-        Ok(cell.workspace.clone())
+        Ok(self.workspace.snapshot()?.0)
     }
 
     /// Snapshot the current workspace and the gate's generation together,
@@ -495,11 +333,7 @@ impl AppState {
     pub(crate) fn try_workspace_and_indexer(
         &self,
     ) -> Result<(Arc<Workspace>, Arc<indexer::Indexer>), StateAccessError> {
-        let cell = self.try_workspace_cell()?;
-        let Some(cell) = cell.as_ref() else {
-            return Err(self.empty_cell());
-        };
-        Ok((cell.workspace.clone(), cell.indexer.clone()))
+        self.workspace.snapshot()
     }
 
     /// What an empty cell is: a workspace being reopened while the tenant
@@ -512,71 +346,19 @@ impl AppState {
         }
     }
 
-    /// The sorted unique paths a mutation of `prefixes` must hold: the
-    /// prefixes themselves, the paths `exact` names beside them, and every
-    /// indexed history at or under the prefixes, as the document index names
-    /// them
-    /// ([`DocRegistry::indexed_paths`](crate::path_gate::doc_sessions::DocRegistry::indexed_paths)),
-    /// and every live document and drawing at or under them. An index whose
-    /// inventory is incomplete is the error.
-    fn mutation_inventory(
-        &self,
-        prefixes: &[String],
-        exact: &[String],
-    ) -> Result<Vec<String>, chan_workspace::ChanError> {
-        let mut paths = self.doc_sessions.indexed_paths(prefixes)?;
-        for prefix in prefixes {
-            paths.extend(self.doc_sessions.paths_at_or_under(prefix));
-            paths.extend(self.scene_sessions.paths_at_or_under(prefix));
-        }
-        paths.extend_from_slice(exact);
-        paths.sort_unstable();
-        paths.dedup();
-        Ok(paths)
-    }
-
     /// Whether every path of the tenant's inventory at or under `prefixes`
-    /// now ([`Self::mutation_inventory`], with no exact path) is one of
-    /// `sealed`, sorted: a subset, never an equality. A move sweeps its
-    /// destinations once it is admitted, retiring histories and evicting
-    /// sessions, so its inventory may have lost paths since its seal; what
-    /// this refuses is a path that came. It takes the history index's lock
-    /// and each registry's map lock, each a `std` lock held across no await
-    /// and no file operation, and its work grows with the index's rows
-    /// times the prefixes. An inventory that fails is the error.
+    /// now is one of `sealed`
+    /// ([`TenantWorkspace::inventory_stands`](crate::path_gate::TenantWorkspace::inventory_stands)).
     pub(crate) fn inventory_stands(
         &self,
         prefixes: &[String],
         sealed: &[String],
     ) -> Result<bool, chan_workspace::ChanError> {
-        let inventory = self.mutation_inventory(prefixes, &[])?;
-        Ok(inventory
-            .iter()
-            .all(|path| sealed.binary_search(path).is_ok()))
+        self.workspace.inventory_stands(prefixes, sealed)
     }
 
-    /// Admit `op` to a mutation of `prefixes`, the one entry of every route
-    /// that creates, deletes, moves or transfers paths: the gate's mutation
-    /// admission
-    /// ([`PathGate::admit_mutation`](crate::path_gate::PathGate::admit_mutation))
-    /// over this tenant's inventory ([`Self::mutation_inventory`]), the
-    /// prefixes claimed in the document index over the histories it names. A
-    /// standing claim lets go of everything and the gate tries again until
-    /// the admission's deadline, where it answers busy. An inventory that
-    /// changed under the keys is planned again once, and a second change
-    /// answers busy at once. An inventory that fails is the admission's
-    /// failure.
-    ///
-    /// `exact` names paths held by their exact keys alone beside the
-    /// prefixes, a create's folders, a copy's destination folder and the
-    /// folders a move's destination lacks: they join the inventory, so the
-    /// lease holds them in the gate's one order and each look again at the
-    /// inventory takes them, and they are neither claimed nor looked under,
-    /// so a create never fences the folder it creates in, a copy never fences
-    /// the folder it copies into, and the root's key
-    /// ([`ROOT_KEY`](crate::path_gate::ROOT_KEY)) never covers the tree.
-    /// `cutoff` ends the admission earlier than its own deadline, as the
-    /// gate's cutoff does.
+    /// Admit `op` to a mutation of `prefixes`
+    /// ([`TenantWorkspace::admit_mutation`](crate::path_gate::TenantWorkspace::admit_mutation)).
     pub(crate) async fn admit_mutation(
         &self,
         workspace: &Arc<Workspace>,
@@ -585,22 +367,9 @@ impl AppState {
         exact: &[String],
         cutoff: Option<tokio::time::Instant>,
     ) -> Result<MutationPaths, crate::path_gate::Refused<chan_workspace::ChanError>> {
-        let docs = &self.doc_sessions;
-        docs.ensure_inventory(workspace).await;
-        let inventory = || self.mutation_inventory(prefixes, exact);
-        let claim = |_: &[String]| {
-            let indexed = docs.indexed_paths(prefixes)?;
-            docs.try_claim(prefixes, &indexed)
-        };
-        let admitted = self
-            .gate
-            .admit_mutation(op, cutoff, inventory, claim)
-            .await?;
-        Ok(MutationPaths {
-            keys: admitted.keys,
-            _claim: admitted.claim,
-            lease: admitted.lease,
-        })
+        self.workspace
+            .admit_mutation(workspace, op, prefixes, exact, cutoff)
+            .await
     }
 }
 
@@ -764,11 +533,27 @@ pub(crate) mod test_support {
         // are loaded.
         let gate = crate::path_gate::PathGate::new();
         gate.enable();
+        let workspace_cell: Arc<super::WorkspaceCellLock> =
+            Arc::new(tokio::sync::RwLock::new(None));
+        let doc_sessions = Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
+            Arc::clone(&gate),
+        ));
+        let scene_sessions = Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
+            Arc::clone(&gate),
+        ));
+        let reopen_owed = Arc::new(AtomicBool::new(false));
         AppState {
             library,
             unserve: chan_library::UnserveScope::Unsupported,
             workspace_root: workspace_root.clone(),
-            workspace_cell: Arc::new(tokio::sync::RwLock::new(None)),
+            workspace: crate::path_gate::TenantWorkspace::assemble(
+                Arc::clone(&workspace_cell),
+                Arc::clone(&gate),
+                Arc::clone(&doc_sessions),
+                Arc::clone(&scene_sessions),
+                Arc::clone(&reopen_owed),
+            ),
+            workspace_cell,
             token: None,
             prefix: Arc::from(""),
             settings_disabled: false,
@@ -786,12 +571,8 @@ pub(crate) mod test_support {
                 control_socket: chan_library::terminal_sessions::ControlSocketEnv::None,
                 terminal,
             })),
-            doc_sessions: Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
-                Arc::clone(&gate),
-            )),
-            scene_sessions: Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
-                Arc::clone(&gate),
-            )),
+            doc_sessions,
+            scene_sessions,
             provisional_folders: Arc::default(),
             gate,
             shutdown_rx,
@@ -813,7 +594,7 @@ pub(crate) mod test_support {
             instance_id: "test-instance".to_string(),
             tenant_stop: Arc::default(),
             editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
-            reopen_owed: std::sync::atomic::AtomicBool::new(false),
+            reopen_owed,
             standalone_files: None,
             test_fixture: TestFixture {
                 _registry_dir: None,
@@ -838,12 +619,15 @@ pub(crate) mod test_support {
             Arc::new(chan_workspace::NoProgress),
             base.events_tx.clone(),
         ));
-        AppState {
-            workspace_cell: Arc::new(tokio::sync::RwLock::new(Some(super::WorkspaceCell {
+        let workspace_cell: Arc<super::WorkspaceCellLock> =
+            Arc::new(tokio::sync::RwLock::new(Some(super::WorkspaceCell {
                 workspace,
                 watch_handle: None,
                 indexer,
-            }))),
+            })));
+        AppState {
+            workspace: base.workspace.test_with_cell(Arc::clone(&workspace_cell)),
+            workspace_cell,
             ..base
         }
     }
