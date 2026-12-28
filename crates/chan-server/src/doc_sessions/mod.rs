@@ -2756,10 +2756,11 @@ pub(crate) struct RecordGate {
     pub(crate) release: tokio::sync::oneshot::Receiver<()>,
 }
 
-/// A test's hold on the next reload that keeps a draft of the head it lets
-/// go, right after it told of the draft and before it first tries the
-/// draft's lifecycle: the reload sends the instant its lifecycle's deadline
-/// is counted from, then waits for its release.
+/// A test's hold on the next resolution (a reload or an overwrite) that
+/// keeps a draft of the text it lets go, right after it told of the draft
+/// and before it first tries the draft's lifecycle: the resolution sends the
+/// instant its lifecycle's deadline is counted from, then waits for its
+/// release.
 #[cfg(test)]
 pub(crate) struct DraftToldGate {
     pub(crate) told: tokio::sync::oneshot::Sender<tokio::time::Instant>,
@@ -4069,11 +4070,12 @@ impl Issue<'_> {
 
 /// A conflict's overwrite that is on record and whose write of the file did
 /// not land, or is not known to have ([`DocSession::overwrite_conflict`]):
-/// the session holds the text, at this version of this history, and the
+/// the version and the history of the text it captured when its flush
+/// began, never a head a push moved the session on to since, and the
 /// conflict stands for the person to choose over again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unflushed {
-    /// The version the session holds the text at.
+    /// The version of the text the write captured.
     pub(crate) version: u64,
     /// The id of the history that version counts in.
     pub(crate) epoch: String,
@@ -4130,9 +4132,29 @@ pub(crate) enum DocRefusal {
     Chan(ChanError),
 }
 
-/// A document resolution's admission to its session's path, as its reload
-/// holds it: a share of the admission's lease, which the session's io lock
-/// is taken under, beside the admission itself, held whole and opaque.
+/// Why a conflict's overwrite took no side
+/// ([`DocSession::overwrite_conflict_under`]), beside the answers a
+/// [`Resolution`] gives: refused before anything of it was recorded, or on
+/// record with its write of the file not landed.
+#[derive(Debug)]
+pub(crate) enum NotOverwritten {
+    /// Refused before anything was recorded ([`DocRefusal`]).
+    Refused(DocRefusal),
+    /// On record, its write of the file not landed or not known to have
+    /// ([`Unflushed`]).
+    Unflushed(Unflushed),
+}
+
+impl From<DocRefusal> for NotOverwritten {
+    fn from(refusal: DocRefusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+/// A document resolution's admission to its session's path, as a reload or
+/// an overwrite holds it: a share of the admission's lease, which the
+/// session's io lock is taken under, beside the admission itself, held whole
+/// and opaque.
 /// Dropped with the io lock's guard, it lets the lease, its shares and the
 /// rest of the admission (a mutation's claim) go together.
 pub(crate) struct ResolveAdmission {
@@ -4163,20 +4185,20 @@ type Readmit = Box<
         + Sync,
 >;
 
-/// How often a reload tries again the lifecycle of the draft it kept,
+/// How often a resolution tries again the lifecycle of the draft it kept,
 /// counted from the instant it told of the draft
 /// ([`DocSession::hold_draft_lifecycle`]).
 const DRAFT_LIFECYCLE_PACE: Duration = Duration::from_millis(10);
 
-/// How long after a reload told of the draft it kept it may still try that
-/// draft's lifecycle ([`DocSession::hold_draft_lifecycle`]).
+/// How long after a resolution told of the draft it kept it may still try
+/// that draft's lifecycle ([`DocSession::hold_draft_lifecycle`]).
 const DRAFT_LIFECYCLE_WAIT: Duration = Duration::from_secs(1);
 
-/// A draft a reload kept of the head it lets go, and told of
-/// ([`ResolveEnv::keep_draft`]): the draft as the answer names it, beside
-/// what its proof again under its lifecycle takes, its primary file's name
-/// and the text kept, and the instant it was told of, which its lifecycle's
-/// deadline is counted from.
+/// A draft a resolution kept of the text it lets go (a reload's head, an
+/// overwrite's disk side), and told of ([`ResolveEnv::keep_draft`]): the
+/// draft as the answer names it, beside what its proof again under its
+/// lifecycle takes, its primary file's name and the text kept, and the
+/// instant it was told of, which its lifecycle's deadline is counted from.
 struct KeptHead {
     saved: SavedDraft,
     primary: String,
@@ -4184,8 +4206,9 @@ struct KeptHead {
     told: tokio::time::Instant,
 }
 
-/// A draft a reload kept, proven again under its lifecycle, which the reload
-/// holds through its commit ([`DocSession::hold_draft_lifecycle`]).
+/// A draft a resolution kept, proven again under its lifecycle, which the
+/// resolution holds through its durable choice, a reload's commit or an
+/// overwrite's flush ([`DocSession::hold_draft_lifecycle`]).
 struct HeldDraft {
     saved: SavedDraft,
     lifecycle: chan_workspace::DraftLifecycle,
@@ -4204,7 +4227,7 @@ impl HeldDraft {
 /// What a document's resolution reaches beyond its session: the notices of
 /// its registry ([`DocRegistry::resolve_env`]), where a draft it keeps is
 /// told of, and its admission to its path again, which its caller supplies,
-/// for a reload that lets its admission go to try its draft's lifecycle
+/// for a resolution that lets its admission go to try its draft's lifecycle
 /// again.
 pub(crate) struct ResolveEnv {
     notices: Arc<Mutex<Vec<KeptNotice>>>,
@@ -6403,7 +6426,7 @@ impl DocSession {
         }
     }
 
-    /// Hold this session's next reload that keeps a draft of the head it
+    /// Hold this session's next resolution that keeps a draft of the text it
     /// lets go, once it told of the draft and before it tries the draft's
     /// lifecycle.
     #[cfg(test)]
@@ -9986,15 +10009,15 @@ impl DocSession {
             .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
     }
 
-    /// Hold the lifecycle of `kept`, the draft a reload kept of the head it
-    /// is about to let go and told of, and prove the draft again under it,
-    /// under `admission` and `io`, the session's io lock taken under a share
-    /// of the admission's lease.
+    /// Hold the lifecycle of `kept`, the draft a resolution (a reload or an
+    /// overwrite) kept of the text it is about to let go and told of, and
+    /// prove the draft again under it, under `admission` and `io`, the
+    /// session's io lock taken under a share of the admission's lease.
     ///
     /// The lifecycle is only ever tried
     /// ([`Workspace::try_begin_draft_lifecycle`]), never waited for, since
-    /// the reload holds its io lock and its lease. While a pin or another
-    /// lifecycle of the draft holds it, the reload lets its io lock, its
+    /// the resolution holds its io lock and its lease. While a pin or another
+    /// lifecycle of the draft holds it, the resolution lets its io lock, its
     /// lease and the rest of its admission go, waits for the next tick of a
     /// [`DRAFT_LIFECYCLE_PACE`] cadence counted from the instant it told of
     /// the draft, is admitted to its path again through `env` with the
@@ -10013,7 +10036,8 @@ impl DocSession {
     /// ([`Workspace::reprove_recovered_draft`]), on the blocking pool: a
     /// proof that fails, or cannot be made, is [`DocRefusal::Unproven`]. The
     /// answer is the held draft with the admission and the io lock the
-    /// reload holds now. The draft and its warning stay whatever the answer.
+    /// resolution holds now. The draft and its warning stay whatever the
+    /// answer.
     async fn hold_draft_lifecycle(
         &self,
         workspace: &Arc<Workspace>,
@@ -10043,8 +10067,9 @@ impl DocSession {
                 Err(error) => return Err(DocRefusal::Chan(error)),
             }
             // A pin or another lifecycle holds the draft. No holder of a
-            // lease or an io lock waits for a lifecycle, so the reload lets
-            // both go, and its claim with them, before it waits to try again.
+            // lease or an io lock waits for a lifecycle, so the resolution
+            // lets both go, and its claim with them, before it waits to try
+            // again.
             drop(io);
             drop(admission);
             let ticked = tokio::select! {
@@ -10530,12 +10555,30 @@ impl DocSession {
     /// it finds. While `editors` is frozen,
     /// and once a close took the session, the session takes nothing, and so
     /// it does where it no longer holds what the person chose over (`chosen`,
-    /// [`Resolution::Stale`]): a version it has passed, another object, or,
-    /// where the request names the disk side it was shown, a file another
-    /// program wrote, removed or created since. The file is looked at
-    /// ([`overwrite_look`]) as a reconcile looks at it: absent only where its
-    /// open or its stat by name answers not found, so a file the look cannot
-    /// reach is never taken for a gone side.
+    /// [`Resolution::Stale`]): a version it has passed or another object. The
+    /// file is looked at ([`overwrite_look`]) as a reconcile looks at it:
+    /// absent only where its open or its stat by name answers not found, so a
+    /// file the look cannot reach is never taken for a gone side. A regular
+    /// file whose open or read fails is refused next
+    /// ([`DocRefusal::Unreadable`]), whatever the request names, with nothing
+    /// kept or written: no look read bytes anyone chose over. Then the
+    /// request is stale where it names the disk side it was shown and the
+    /// file is not that side: another program wrote, removed or created it
+    /// since.
+    ///
+    /// Once the request is checked and the side judged (below), the text of
+    /// a side the look read as text is kept as a draft, as the file holds it,
+    /// line ends and all, and equal to the session's text or not, since a
+    /// push may move the head past it before the write
+    /// ([`ResolveEnv::keep_draft`]), and told of at once. The draft's
+    /// lifecycle is then held and the draft proven again under it
+    /// ([`Self::hold_draft_lifecycle`]). A refusal of either is the answer,
+    /// nothing recorded or written, and a draft told of stays with its
+    /// warning. The lifecycle is held through the flush, the settle of an
+    /// unpublished publication and the record step, and let go, never
+    /// retired, when the overwrite answers; a `Resolved` answer names the
+    /// draft. A gone side and a side the look did not read as text keep no
+    /// draft.
     ///
     /// Nothing of the session changes and its pages are told nothing before
     /// the file is published: the capture is taken from the conflict it holds
@@ -10568,11 +10611,11 @@ impl DocSession {
     /// `Resolved`. Otherwise the conflict stays, protected over the side the
     /// look found, or with the guard standing where no look was had or the
     /// record of that conflict is not `Done`, and the request answers
-    /// [`Unflushed`], the version and the history the overwrite's capture
-    /// took ([`Self::begin_overwrite`]), never a head a push moved on since:
-    /// the overwrite is on record and its write of the file did not land. A
-    /// flush that failed before its guarded record was stored answers
-    /// `Failed`, as every refusal before the record does.
+    /// [`NotOverwritten::Unflushed`], the version and the history the
+    /// overwrite's capture took ([`Self::begin_overwrite`]), never a head a
+    /// push moved on since: the overwrite is on record and its write of the
+    /// file did not land. A flush that failed before its guarded record was
+    /// stored answers `Failed`, nothing recorded.
     ///
     /// An unprotected conflict's overwrite of a side the look did not read
     /// as text is published by the conflict's time alone. A write answered
@@ -10583,17 +10626,21 @@ impl DocSession {
     /// conflict: each answers `Failed`, as a flush that ends before its
     /// intent does.
     ///
-    /// The overwrite runs under `cover`, a lease that covers the session's
-    /// path, which goes with the io lock into its flush.
+    /// The overwrite runs under `admission`, the resolution's admission to
+    /// the session's path, whose lease its io lock is taken under and goes
+    /// with the io lock into its flush. It lets both go only between tries of
+    /// its draft's lifecycle, admitted again through `env`, and holds the
+    /// last it took until it returns.
     pub(crate) async fn overwrite_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
         editors: &Freezes,
         chosen: &ChosenOver,
-        cover: Lease,
-    ) -> Result<Resolution, Unflushed> {
-        let mut io = self.lock_io(cover).await;
+        env: &ResolveEnv,
+        admission: ResolveAdmission,
+    ) -> Result<DocResolved, NotOverwritten> {
+        let mut io = self.lock_io(admission.lease.share()).await;
         let mut settled = Settle::Gone;
         if self.lock_state().intent_outstanding
             && !editors.held()
@@ -10616,7 +10663,7 @@ impl DocSession {
         };
         if settled.stands() && landed.is_none() {
             self.note_flush_failure(UNSETTLED_WRITE_ERROR.to_string());
-            return Ok(Resolution::Failed);
+            return Ok(Resolution::Failed.into());
         }
         // Under the io lock, which every reconcile takes, so the conflict
         // takes no other disk side between the look and the write.
@@ -10632,11 +10679,11 @@ impl DocSession {
         let (side, judging) = {
             let st = self.lock_state();
             if editors.held() {
-                return Ok(Resolution::Frozen);
+                return Ok(Resolution::Frozen.into());
             }
             // A close took this session: it takes and writes nothing.
             if self.closed.load(Ordering::SeqCst) {
-                return Ok(Resolution::Closed);
+                return Ok(Resolution::Closed.into());
             }
             let held = match &st.session_state {
                 SessionState::Conflicted(conflict) => Some(conflict),
@@ -10644,7 +10691,7 @@ impl DocSession {
             };
             if let Some((version, fanned)) = landed {
                 if chosen.passed_by(version, Some(&st.image.id)) {
-                    return Ok(Resolution::Stale);
+                    return Ok(Resolution::Stale.into());
                 }
                 // A settlement that cleaned the record up and adopted
                 // nothing told no page of the publication: the flush says
@@ -10653,12 +10700,18 @@ impl DocSession {
                     let frame = flush_frame(&st);
                     st.fan(&frame);
                 }
-                return Ok(Resolution::Resolved);
+                return Ok(Resolution::Resolved.into());
             }
-            if chosen.passed_by(st.image.version, Some(&st.image.id))
-                || !chosen.finds(looked.as_ref().map(|looked| &looked.found), held)
-            {
-                return Ok(Resolution::Stale);
+            if chosen.passed_by(st.image.version, Some(&st.image.id)) {
+                return Ok(Resolution::Stale.into());
+            }
+            // No look read the bytes of a file it could not open or read, so
+            // no request chose over them, whatever its marker matches.
+            if looked.as_ref().is_some_and(|looked| looked.unreadable) {
+                return Err(DocRefusal::Unreadable.into());
+            }
+            if !chosen.finds(looked.as_ref().map(|looked| &looked.found), held) {
+                return Ok(Resolution::Stale.into());
             }
             match (held, looked) {
                 (Some(conflict), Some(looked)) => {
@@ -10676,18 +10729,40 @@ impl DocSession {
                     };
                     (side, judging)
                 }
-                _ => return Ok(Resolution::Failed),
+                _ => return Ok(Resolution::Failed.into()),
             }
         };
-        let side = match judging {
+        let mut side = match judging {
             None => side,
             Some((raw, disk_mtime_ns)) => {
                 match self.judged_side(workspace, side, raw, disk_mtime_ns).await {
                     Ok(side) => side,
-                    Err(refused) => return Ok(refused),
+                    Err(refused) => return Ok(refused.into()),
                 }
             }
         };
+        // The text of a side the look read as text is kept as a draft before
+        // anything is written over it, as the file holds it, equal to the
+        // session's text or not: a push may move the head past it before the
+        // write. A gone side holds no text, and a side the look did not read
+        // as text keeps none. A text side's publication is judged, which
+        // never reads the text it expects, so the text moves into the draft.
+        let (draft, _admission, io) = match side.expected_disk.take() {
+            None => (None, admission, io),
+            Some(text) => {
+                let kept = env
+                    .keep_draft(workspace, RecoveryKind::Document, &self.path, text)
+                    .await?;
+                #[cfg(test)]
+                self.wait_after_draft_told(kept.told).await;
+                let (held, admission, io) = self
+                    .hold_draft_lifecycle(workspace, env, kept, admission, io)
+                    .await?;
+                (Some(held), admission, io)
+            }
+        };
+        // The draft's lifecycle is held through the flush, its settle and
+        // the record step.
         let judged = side.judged.is_some();
         let (written, captured, io) =
             flush_with(self, workspace, self_writes, Some(side), io).await;
@@ -10722,18 +10797,23 @@ impl DocSession {
                 let frame = flush_frame(&st);
                 st.fan(&frame);
             }
-            return Ok(Resolution::Resolved);
+            return Ok(DocResolved {
+                resolution: Resolution::Resolved,
+                saved_draft: draft.map(HeldDraft::release),
+            });
         }
         // On record and not landed: the version and the history its capture
         // took, never a head a push moved on since.
         match (settled, captured) {
-            (Some(_), Some(captured)) => Err(captured),
-            _ => Ok(Resolution::Failed),
+            (Some(_), Some(captured)) => Err(NotOverwritten::Unflushed(captured)),
+            _ => Ok(Resolution::Failed.into()),
         }
     }
 
     /// [`Self::overwrite_conflict_under`] for a test that drives the session
-    /// outside its registry's gate.
+    /// outside its registry's gate, telling of a draft it keeps to notices of
+    /// its own, each admission a lease of a gate of its own ([`test_cover`]).
+    /// Every refusal is [`Resolution::Failed`].
     #[cfg(test)]
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
@@ -10742,9 +10822,20 @@ impl DocSession {
         editors: &Freezes,
         chosen: &ChosenOver,
     ) -> Result<Resolution, Unflushed> {
-        let cover = test_cover(&self.path).await;
-        self.overwrite_conflict_under(workspace, self_writes, editors, chosen, cover)
+        let path = self.path.clone();
+        let env = ResolveEnv::new(Arc::default(), move |_| {
+            let path = path.clone();
+            async move { Ok(ResolveAdmission::new(test_cover(&path).await, ())) }
+        });
+        let admission = ResolveAdmission::new(test_cover(&self.path).await, ());
+        match self
+            .overwrite_conflict_under(workspace, self_writes, editors, chosen, &env, admission)
             .await
+        {
+            Ok(resolved) => Ok(resolved.resolution),
+            Err(NotOverwritten::Refused(_)) => Ok(Resolution::Failed),
+            Err(NotOverwritten::Unflushed(unflushed)) => Err(unflushed),
+        }
     }
 
     /// Settle at once, under `io`, the guarded intent of a judged
@@ -11260,16 +11351,23 @@ struct OverwriteLook {
     /// file, for a file past the look's bound, never read, and for bytes a
     /// look refuses ([`look_gives`]).
     raw: Option<(u64, [u8; 32])>,
+    /// Whether the file is a regular file whose open or read failed
+    /// ([`DiskSide::Inaccessible`]), which `found` names by its marker all
+    /// the same: no request chose over bytes no look read, and the
+    /// overwrite is refused ([`DocRefusal::Unreadable`]).
+    unreadable: bool,
 }
 
 /// The disk side a conflict's overwrite writes over, as its look found it,
 /// for its capture ([`DocSession::begin_overwrite`]).
 struct OverwriteSide {
-    /// The file's text as the look read it, which the write expects at the
-    /// name beside the conflict's time; none for a gone side, which the
-    /// write creates, and for a side the look did not read as text (bytes
-    /// that are no text, a file it was refused, a file past its bound), which
-    /// it compares by its time alone.
+    /// The file's text as the look read it, line ends and all, which the
+    /// overwrite keeps as its draft: its publication is judged, and a
+    /// judged publication never reads it, so the overwrite takes it out
+    /// before the capture. None for a gone side, which the write creates,
+    /// and for a side the look did not read as text (bytes that are no text,
+    /// a file it was refused, a file past its bound), which an unprotected
+    /// conflict's write compares by its time alone.
     expected_disk: Option<String>,
     /// What the overwrite's intent is captured over.
     over: Over,
@@ -11293,7 +11391,8 @@ struct OverwriteSide {
 /// [`unreadable_disk_hash`]), the intent captured over nothing, since no
 /// later look can class those bytes, and None where the look had no stat. So
 /// a file past the bound is named by its marker over the look's stat and
-/// none of its bytes is read. Blocking.
+/// none of its bytes is read, and a regular file whose open or read failed
+/// is named by its marker and told apart as `unreadable`. Blocking.
 fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
     // A side that is not a text, by the marker of `stat` and `words`, with
     // the raw bytes of a file the look read whole where a look gives them.
@@ -11306,6 +11405,7 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
             },
             over: Over::Nothing,
             raw,
+            unreadable: false,
         })
     };
     let side = ws.classify_side(path);
@@ -11318,6 +11418,7 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
             },
             over: Over::Absent,
             raw: None,
+            unreadable: false,
         }),
         DiskSide::NoLook(_) => None,
         DiskSide::Within(read) => {
@@ -11335,12 +11436,18 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
                         sha256: looked.sha256(),
                     },
                     raw,
+                    unreadable: false,
                 }),
                 Err(words) => unread(looked.stat(), &words, raw),
             }
         }
         DiskSide::Refused { error, stat } => unread(stat.as_ref()?, error, None),
-        DiskSide::Inaccessible { error, stat } => unread(stat, error, None),
+        DiskSide::Inaccessible { error, stat } => {
+            unread(stat, error, None).map(|look| OverwriteLook {
+                unreadable: true,
+                ..look
+            })
+        }
         DiskSide::Past(past) => unread(past.stat(), &past_words(&side), None),
     }
 }
@@ -42362,7 +42469,8 @@ mod tests {
         /// once they have held as the reconcile's rule requires: the slot
         /// forgets the intent under the entry's guard, so the conflict's
         /// record carries none, and an overwrite of that conflict publishes
-        /// the head, over the file that still cannot be read.
+        /// the head, but over the file that still cannot be read, which no
+        /// look reads, it is refused and writes nothing.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_other_file_that_has_held_supersedes_the_intent_into_the_conflict() {
             use std::os::unix::fs::PermissionsExt;
@@ -42427,15 +42535,20 @@ mod tests {
                 ))
                 .await
                 .expect("only a protected conflict's overwrite is left unflushed");
-                // The overwrite wrote a new file at the name; a file left
-                // unreadable is given its mode back.
+                // An overwrite that wrote put a new file at the name; a file
+                // left unreadable is given its mode back.
                 let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
+                let (answer, written) = if unreadable {
+                    (Resolution::Failed, "hello")
+                } else {
+                    (Resolution::Resolved, "helloX")
+                };
                 assert_eq!(
                     (entered, resolved, file_of(&fx, name)),
                     (
                         (true, None, Some(("conflicted", false)), None),
-                        Resolution::Resolved,
-                        "helloX".to_string()
+                        answer,
+                        written.to_string()
                     ),
                     "{row}: ((conflicted, note, (record's lifecycle, its intent), intent in the \
                      store), the overwrite, the file)"
@@ -46668,6 +46781,133 @@ mod tests {
             );
         }
 
+        /// An unprotected conflict's overwrite of a text side that meets a
+        /// file swapped in at its publish point, with the same bytes and the
+        /// same time, while a push lands, is answered as recorded and not
+        /// landed with the version and the history its capture took, never
+        /// the head the push moved on to, and the conflict stays, protected
+        /// over the file swapped in. The draft it kept of the side stays: an
+        /// overwrite that names the version the push left reuses that draft,
+        /// its name and its lifetime id, and writes the head.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unflushed_overwrite_answers_its_captured_version() {
+            let name: &'static str = "captured.md";
+            let fx = Arc::new(fixture(&[(name, "hello")]));
+            let (handle, _frames, session) = pushed(&fx, name, false).await;
+            fx.external_write(name, "other");
+            session.test_force_conflict("other".to_string(), &fx.workspace.stat(name).unwrap());
+            assert_eq!(
+                holds(&session),
+                Holds {
+                    protected: false,
+                    ..protected_over("helloX", 1, content_hash("other"), time_of(&fx, name))
+                },
+                "fixture: the session in a conflict that is not protected, over the text side"
+            );
+            let at = fx.workspace.root().join(name);
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (go, go_rx) = std::sync::mpsc::channel::<()>();
+            // Whichever writer publishes runs the swap, once, at its publish
+            // point, once the test lets it go.
+            let swap: RunOnce = {
+                let (root, modified) = (
+                    fx.root.path().to_path_buf(),
+                    std::fs::metadata(fx.root.path().join(name))
+                        .unwrap()
+                        .modified()
+                        .unwrap(),
+                );
+                Arc::new(Mutex::new(Some(Box::new(move || {
+                    let _ = entered_tx.send(());
+                    let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                    let twin = root.join("twin.tmp");
+                    std::fs::write(&twin, "other").unwrap();
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&twin)
+                        .unwrap()
+                        .set_times(std::fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                    std::fs::rename(&twin, root.join(name)).unwrap();
+                }))))
+            };
+            let run = |swap: &RunOnce| {
+                let swap = Arc::clone(swap);
+                move || {
+                    let swap = swap.lock().unwrap().take();
+                    if let Some(swap) = swap {
+                        swap();
+                    }
+                }
+            };
+            let _judged_hook = chan_workspace::judged_publish_hooks::set(&at, run(&swap));
+            let _cas_hook =
+                chan_workspace::workspace::cas_write_hooks::before_publish(&at, run(&swap));
+            let (first, pushed_meanwhile) = tokio::join!(overwrite(&session, &fx), async {
+                assert!(
+                    reached(&entered).await,
+                    "the publication reached its publish point"
+                );
+                let pushed = append(&handle, &fx, 1, "Y").await;
+                go.send(()).unwrap();
+                pushed
+            });
+            let (left, twin_time) = (holds(&session), time_of(&fx, name));
+            let drafts = |fx: &Fixture| {
+                fx.workspace
+                    .list_drafts()
+                    .unwrap()
+                    .into_iter()
+                    .map(|draft| {
+                        let id = fx.workspace.draft_id(&draft.name).ok();
+                        (draft.name, id)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let kept = drafts(&fx);
+            let named = ChosenOver {
+                version: Some(2),
+                epoch: Some(session.epoch()),
+                disk_mtime_ns: None,
+                disk_side: None,
+            };
+            let retried = bounded(session.overwrite_conflict(
+                &fx.workspace,
+                &fx.self_writes,
+                fx.registry.freezes(),
+                &named,
+            ))
+            .await;
+            assert_eq!(
+                (
+                    first,
+                    pushed_meanwhile,
+                    left,
+                    retried,
+                    kept.iter()
+                        .map(|(name, id)| (name.as_str(), id.is_some()))
+                        .collect::<Vec<_>>(),
+                    drafts(&fx) == kept,
+                    file_of(&fx, name).map(|file| file.3)
+                ),
+                (
+                    Err(Unflushed {
+                        version: 1,
+                        epoch: session.epoch()
+                    }),
+                    "Ok(())".to_string(),
+                    protected_over("helloXY", 2, content_hash("other"), twin_time),
+                    Ok(Resolution::Resolved),
+                    vec![("recovered-captured.md", true)],
+                    true,
+                    Some("helloXY".to_string())
+                ),
+                "(the overwrite, a push meanwhile, the session, the overwrite naming the version \
+                 the push left, the drafts after the first (name, an id read), the drafts after \
+                 the second the same (name, id), the file)"
+            );
+        }
+
         /// A file written in place between the look the choice is checked
         /// against and the judgment, its length and its time as they were,
         /// is not the file the person chose over: the judgment pins it, but
@@ -46888,15 +47128,13 @@ mod tests {
         }
 
         /// A protected conflict over a regular file the overwrite's look
-        /// cannot read is overwritten by the file's time alone where the
-        /// judged look can read it (the file readable again by the
-        /// judgment), with the file judged and pinned: nobody chose over its
-        /// bytes. A file whose time moved after the look is not the side the
-        /// conflict holds, and the overwrite is stale. A file the judged
-        /// look cannot read either (a write-only file) fails the overwrite:
-        /// no time read by name stands in for the look. Neither refusal
-        /// records or writes anything. Bytes that are no text are read by
-        /// both looks, and are overwritten as the bytes the look read.
+        /// cannot open or read refuses the overwrite before the file is
+        /// judged, whatever the file is by the time a judgment would look
+        /// (readable again, its time moved after the look, or still
+        /// write-only): nobody can choose over bytes no look reads. The
+        /// refusal records and writes nothing, and the conflict stays. Bytes
+        /// that are no text are read by both looks, and are overwritten as
+        /// the bytes the look read.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_over_a_side_its_look_cannot_read_goes_by_the_files_time() {
             use std::os::unix::fs::PermissionsExt;
@@ -46972,11 +47210,10 @@ mod tests {
                     std::fs::read(&file).unwrap() == b"helloX",
                 );
                 let expected = match row {
-                    Row::WriteOnly => (Ok(Resolution::Failed), before.0, before.1, false),
-                    Row::ReadableAndTouched => (Ok(Resolution::Stale), before.0, before.1, false),
-                    Row::NotText | Row::ReadableByTheJudgment => {
-                        (Ok(Resolution::Resolved), clean("helloX", 1), None, true)
+                    Row::WriteOnly | Row::ReadableByTheJudgment | Row::ReadableAndTouched => {
+                        (Ok(Resolution::Failed), before.0, before.1, false)
                     }
+                    Row::NotText => (Ok(Resolution::Resolved), clean("helloX", 1), None, true),
                 };
                 assert_eq!(
                     after, expected,

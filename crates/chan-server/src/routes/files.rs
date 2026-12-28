@@ -17,8 +17,8 @@ use crate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
 use crate::doc_sessions::{
-    flush_session_under, flush_written_under, DocRefusal, DocResolved, DocSession, HttpWriteError,
-    Issue, ResolveAdmission, SavedDraft, Unflushed,
+    flush_session_under, flush_written_under, DocRefusal, DocSession, HttpWriteError, Issue,
+    NotOverwritten, ResolveAdmission, SavedDraft, Unflushed,
 };
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
@@ -1963,8 +1963,9 @@ where
 ///
 /// A document's overwrite that was recorded and whose write of the file did
 /// not land answers 503 `write_unflushed`, naming the version and the
-/// history the session holds the text at ([`overwrite_unflushed_response`]):
-/// the conflict stands, and the person chooses again. A resolution refused
+/// history of the text the overwrite captured when its flush began
+/// ([`overwrite_unflushed_response`]): the conflict stands, and the person
+/// chooses again. A resolution refused
 /// before anything of it was recorded answers 409.
 ///
 /// A document's resolution is admitted as a mutation of its path, which it
@@ -2037,10 +2038,9 @@ pub async fn api_resolve_session_conflict(
             let (action, chosen) = (body.action, chosen.clone());
             async move {
                 let session = &writer.session;
-                // The claim lives until the task ends: an overwrite keeps it
-                // here, past the lease the session takes, and a reload holds
-                // the admission whole until it returns, letting it go only
-                // between tries of its draft's lifecycle.
+                // The resolution holds the admission whole, its claim
+                // included, until it returns, letting it go only between
+                // tries of its draft's lifecycle.
                 let admitted = admit_mutation(
                     &state,
                     &workspace,
@@ -2066,6 +2066,36 @@ pub async fn api_resolve_session_conflict(
                     return Ok(Resolution::Stale.into());
                 }
                 let editors = state.doc_sessions.freezes();
+                // A resolution that let its admission go to try its draft's
+                // lifecycle again is admitted again as this one was, by the
+                // cutoff it names.
+                let env = state.doc_sessions.resolve_env({
+                    let (state, workspace, path) = (
+                        Arc::clone(&state),
+                        Arc::clone(&workspace),
+                        session.path.clone(),
+                    );
+                    move |cutoff| {
+                        let (state, workspace, path) =
+                            (Arc::clone(&state), Arc::clone(&workspace), path.clone());
+                        async move {
+                            state
+                                .admit_mutation(
+                                    &workspace,
+                                    crate::path_gate::Op::Resolve,
+                                    std::slice::from_ref(&path),
+                                    &[],
+                                    Some(cutoff),
+                                )
+                                .await
+                                .map(|admitted| {
+                                    ResolveAdmission::new(admitted.lease.share(), admitted)
+                                })
+                        }
+                    }
+                });
+                let lease = admitted.lease.share();
+                let admission = ResolveAdmission::new(lease, admitted);
                 match action {
                     // Reload deliberately works in EVERY session state, not
                     // just conflicts: it is the editor's "force reload from
@@ -2075,59 +2105,33 @@ pub async fn api_resolve_session_conflict(
                     // the reaper may close the session.
                     // Both run under the resolve's lease, which their io lock
                     // and their flush take a share of.
-                    ConflictResolutionAction::Reload => {
-                        // A reload that let its admission go to try its
-                        // draft's lifecycle again is admitted again as this
-                        // one was, by the cutoff it names.
-                        let env = state.doc_sessions.resolve_env({
-                            let (state, workspace, path) = (
-                                Arc::clone(&state),
-                                Arc::clone(&workspace),
-                                session.path.clone(),
-                            );
-                            move |cutoff| {
-                                let (state, workspace, path) =
-                                    (Arc::clone(&state), Arc::clone(&workspace), path.clone());
-                                async move {
-                                    state
-                                        .admit_mutation(
-                                            &workspace,
-                                            crate::path_gate::Op::Resolve,
-                                            std::slice::from_ref(&path),
-                                            &[],
-                                            Some(cutoff),
-                                        )
-                                        .await
-                                        .map(|admitted| {
-                                            ResolveAdmission::new(admitted.lease.share(), admitted)
-                                        })
-                                }
-                            }
-                        });
-                        let lease = admitted.lease.share();
-                        session
-                            .reload_from_disk_under(
-                                &workspace,
-                                &state.self_writes,
-                                editors,
-                                &chosen,
-                                &env,
-                                ResolveAdmission::new(lease, admitted),
-                            )
-                            .await
-                            .map_err(doc_refusal_response)
-                    }
+                    ConflictResolutionAction::Reload => session
+                        .reload_from_disk_under(
+                            &workspace,
+                            &state.self_writes,
+                            editors,
+                            &chosen,
+                            &env,
+                            admission,
+                        )
+                        .await
+                        .map_err(doc_refusal_response),
                     ConflictResolutionAction::Overwrite => session
                         .overwrite_conflict_under(
                             &workspace,
                             &state.self_writes,
                             editors,
                             &chosen,
-                            admitted.lease,
+                            &env,
+                            admission,
                         )
                         .await
-                        .map(DocResolved::from)
-                        .map_err(overwrite_unflushed_response),
+                        .map_err(|not| match not {
+                            NotOverwritten::Refused(refusal) => doc_refusal_response(refusal),
+                            NotOverwritten::Unflushed(unflushed) => {
+                                overwrite_unflushed_response(unflushed)
+                            }
+                        }),
                 }
             }
         });
@@ -6487,10 +6491,10 @@ struct WriteUnflushedBody {
 
 /// The answer to a document conflict's overwrite that is on record and whose
 /// write of the file did not land, or is not known to have: 503
-/// `write_unflushed` with the version and the history the session holds the
-/// text at, and no `Retry-After`: the conflict stands, over the side it held
-/// or over one the failed write's look found, and the person chooses over it
-/// again.
+/// `write_unflushed` with the version and the history of the text the
+/// overwrite captured when its flush began, and no `Retry-After`: the
+/// conflict stands, over the side it held or over one the failed write's
+/// look found, and the person chooses over it again.
 fn overwrite_unflushed_response(unflushed: Unflushed) -> Response {
     err_code(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -22949,7 +22953,8 @@ mod doc_divert_tests {
 
     /// A document conflict's overwrite that is on record and whose write of
     /// the file did not land answers 503 `write_unflushed`, with the version
-    /// and the history the session holds the text at and no `Retry-After`.
+    /// and the history of the text it captured when its flush began and no
+    /// `Retry-After`.
     /// One refused before its record was stored answers 409, as every
     /// refusal before the record does. Neither writes the file, and the
     /// session holds its text in conflict after both.
@@ -42631,6 +42636,331 @@ mod text_safety_tests {
              answer, its code, its Retry-After), (past 1 s, within 2 s) from the warning, (the \
              warnings, the draft they name, the drafts (name, draft.md), the session \
              (conflicted, text))); answered {elapsed:?} after the warning"
+        );
+    }
+
+    // ---- an overwrite's draft of the disk side it writes over ------------
+
+    /// An overwrite of `a.md` that names nothing the page was shown.
+    #[cfg(unix)]
+    async fn overwrite_unnamed(state: &Arc<AppState>) -> (StatusCode, Value) {
+        http(
+            state,
+            "POST",
+            "/api/session-conflicts/resolve",
+            &json!({ "path": "a.md", "action": "overwrite" }).to_string(),
+        )
+        .await
+    }
+
+    /// An overwrite keeps the file's text it writes over as a draft before
+    /// it writes, byte for byte, its line ends as the file holds them, tells
+    /// of the draft as one the resolution kept and names it in its answer.
+    /// The file then holds the session's text, and every page hears the
+    /// conflict end and the flush, the same for a named page and an unnamed
+    /// one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overwrite_drafts_the_exact_disk_bytes() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let ((unnamed, mut frames), (_named, mut items)) =
+            conflicted_pages(&state, "mine\n", "a\r\nb\r\n").await;
+        let shown = unnamed.session().http_read_view();
+        let response = resolve_over(
+            &state,
+            "a.md",
+            "overwrite",
+            shown.authority_version,
+            shown.epoch.as_deref(),
+        )
+        .await;
+        let status = response.status();
+        let body = body_json(response).await;
+        let saved = body.get("saved_draft").cloned().unwrap_or(Value::Null);
+        let draft_id = saved["draft_id"].as_str().unwrap_or_default().to_string();
+        let primary = workspace
+            .drafts_dir()
+            .join("recovered-a.md")
+            .join("draft.md");
+        let ended = vec!["conflict false".to_string(), "flush".to_string()];
+        assert_eq!(
+            (
+                status,
+                saved,
+                state.doc_sessions.recovery_notices(),
+                std::fs::read(primary).ok(),
+                std::fs::read(root.path().join("a.md")).ok(),
+                heard(drain_wire(&mut items)),
+                heard(drain(&mut frames)),
+            ),
+            (
+                StatusCode::OK,
+                json!({ "draft": "recovered-a.md", "draft_id": draft_id }),
+                vec![RecoveryNotice::Draft {
+                    path: "a.md".into(),
+                    draft: "recovered-a.md".into(),
+                    draft_id: draft_id.clone(),
+                    cause: DraftCause::Resolution,
+                }],
+                Some(b"a\r\nb\r\n".to_vec()),
+                Some(b"mine\n".to_vec()),
+                ended.clone(),
+                ended,
+            ),
+            "(the overwrite's answer, its saved_draft, the notices, the bytes of the draft's \
+             draft.md, the file's bytes, what the named page heard, what the unnamed page heard)"
+        );
+    }
+
+    /// An overwrite over a file shown gone keeps no draft, since a gone side
+    /// holds no text: it creates the file with the session's text, tells of
+    /// nothing and names no draft in its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overwrite_over_a_proved_absence_drafts_nothing() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, "peer typed", ""]]))],
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(root.path().join("a.md")).unwrap();
+        let removed = WatchEvent::file(WatchKind::Removed, "a.md", WorkspaceGeneration::default());
+        state
+            .doc_sessions
+            .reconcile_event(&workspace, removed)
+            .await;
+        page.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert!(
+            page.session().http_write_view().conflict_mtime_ns.is_some(),
+            "fixture: the document holds its removal as a conflict"
+        );
+        let head = page.session().authority_view().0;
+        let shown = page.session().http_read_view();
+        let response =
+            resolve_over(&state, "a.md", "overwrite", shown.authority_version, None).await;
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(
+            (
+                status,
+                body.get("saved_draft").is_some(),
+                state.doc_sessions.recovery_notices(),
+                drafts_of(&workspace),
+                std::fs::read_to_string(root.path().join("a.md")).ok(),
+            ),
+            (StatusCode::OK, false, Vec::new(), Vec::new(), Some(head)),
+            "(the overwrite's answer, a saved_draft in it, the notices, the drafts (name, \
+             draft.md), the file)"
+        );
+    }
+
+    /// An overwrite over a file it cannot open is refused, 409
+    /// `resolution_disk_unreadable`, before it keeps or writes anything: the
+    /// conflict, the head and the record stay, no draft is kept or told of,
+    /// and the file keeps its bytes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overwrite_refuses_an_unreadable_disk_side() {
+        use crate::doc_sessions::recovery::{self, RecoveryKind, Stored};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, "mine", ""]]))],
+        )
+        .await
+        .unwrap();
+        workspace.write_text("a.md", "theirs\n").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        page.session().test_force_conflict("theirs\n".into(), &stat);
+        let record = || match recovery::read(&workspace, RecoveryKind::Document, "a.md") {
+            Ok(Stored::Record(record)) => Some((
+                record.authority.content,
+                record.authority.version,
+                record.journal,
+            )),
+            Ok(Stored::Missing) => None,
+            Ok(_) | Err(_) => panic!("fixture: the store holds a record or none"),
+        };
+        let before = record();
+        let head = page.session().authority_view().0;
+        let at = root.path().join("a.md");
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&at).is_ok() {
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+            eprintln!("SKIPPED: this process reads a 0o000 file");
+            return;
+        }
+        let (status, body) = overwrite_unnamed(&state).await;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                (view.disk_conflicted, view.content),
+                (before.is_some(), record() == before),
+                drafts_of(&workspace),
+                state.doc_sessions.recovery_notices(),
+                std::fs::read(&at).ok(),
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!("resolution_disk_unreadable"),
+                (true, head),
+                (true, true),
+                Vec::new(),
+                Vec::new(),
+                Some(b"theirs\n".to_vec()),
+            ),
+            "(the overwrite's answer, its code, the session (conflicted, text), (a record \
+             before, the same record after), the drafts (name, draft.md), the notices, the \
+             file's bytes)"
+        );
+    }
+
+    /// An overwrite of `a.md` naming the version and history its session
+    /// holds, sent as a task of its own, and held once it told of the draft
+    /// it kept, before it tries the draft's lifecycle: the request, whether
+    /// the hold was reached within 10 s, and the hold's release.
+    async fn overwrite_held_at_draft(
+        state: &Arc<AppState>,
+    ) -> (
+        tokio::task::JoinHandle<axum::response::Response>,
+        bool,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let session = state
+            .doc_sessions
+            .get("a.md")
+            .expect("fixture: a.md has a live session");
+        let (told, at_hold) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        session.test_hold_after_draft_told(crate::doc_sessions::DraftToldGate {
+            told,
+            release: held,
+        });
+        let shown = session.http_read_view();
+        let request = tokio::spawn({
+            let state = Arc::clone(state);
+            async move {
+                resolve_over(
+                    &state,
+                    "a.md",
+                    "overwrite",
+                    shown.authority_version,
+                    shown.epoch.as_deref(),
+                )
+                .await
+            }
+        });
+        let reached = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), at_hold).await,
+            Ok(Ok(_))
+        );
+        (request, reached, release)
+    }
+
+    /// An overwrite holds the lifecycle of the draft it kept of the disk
+    /// side, and proves the draft again under it, before it writes: a draft
+    /// discarded once it was told of answers 409 `draft_stale`, and a proof
+    /// again whose first sync fails answers 409 `resolution_draft_unproven`,
+    /// the failing sync run once. Each writes nothing, keeps the conflict
+    /// and the session's text and names no draft; the failed proof keeps the
+    /// draft.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrites_draft_is_held_and_proved_again_before_it_writes() {
+        use chan_workspace::draft_hold;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for arm in ["discarded", "unproven"] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
+            let (request, reached, release) = overwrite_held_at_draft(&state).await;
+            let failed = Arc::new(AtomicUsize::new(0));
+            let discarded = if arm == "discarded" {
+                told_draft(&state).map(|(draft, _)| workspace.discard_draft(&draft).is_ok())
+            } else {
+                let failing = Arc::clone(&failed);
+                draft_hold::on_step(
+                    workspace.drafts_dir(),
+                    draft_hold::PRIMARY_SYNCING,
+                    move |_| {
+                        failing.fetch_add(1, Ordering::SeqCst);
+                        Err(std::io::Error::other("injected sync failure"))
+                    },
+                );
+                None
+            };
+            let _ = release.send(());
+            let (status, body, _) = retry_answer(request.await.unwrap()).await;
+            let view = page.session().http_read_view();
+            seen.push((
+                arm,
+                reached,
+                discarded,
+                status,
+                body.get("code").cloned(),
+                body.get("saved_draft").is_some(),
+                failed.load(Ordering::SeqCst),
+                std::fs::read_to_string(root.path().join("a.md")).ok(),
+                (view.disk_conflicted, view.content),
+                drafts_of(&workspace),
+            ));
+            let (discarded, code, failed, drafts) = if arm == "discarded" {
+                (Some(true), "draft_stale", 0, Vec::new())
+            } else {
+                (
+                    None,
+                    "resolution_draft_unproven",
+                    1,
+                    vec![("recovered-a.md".to_string(), Some("theirs\n".to_string()))],
+                )
+            };
+            expected.push((
+                arm,
+                true,
+                discarded,
+                StatusCode::CONFLICT,
+                Some(json!(code)),
+                false,
+                failed,
+                Some("theirs\n".to_string()),
+                (true, "mine\n".to_string()),
+                drafts,
+            ));
+        }
+        assert_eq!(
+            seen, expected,
+            "(the arm, the hold reached, the draft discarded at the hold, the overwrite's answer, \
+             its code, a saved_draft in it, the failed syncs, the file, the session (conflicted, \
+             text), the drafts (name, draft.md))"
         );
     }
 
