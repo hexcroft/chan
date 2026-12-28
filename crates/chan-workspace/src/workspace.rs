@@ -23435,11 +23435,27 @@ mod recovered_original_tests {
                 "{folder}: {side:?}"
             );
             let moved = root.path().join(format!("{folder}.moved"));
-            std::fs::rename(&dir, &moved).unwrap();
-            let other = root.path().join(format!("{folder}.other"));
-            std::fs::create_dir(&other).unwrap();
-            std::fs::write(other.join("side.md"), "another file\n").unwrap();
-            std::fs::rename(&other, &dir).unwrap();
+            #[cfg(unix)]
+            let opened = {
+                std::fs::rename(&dir, &moved).unwrap();
+                let other = root.path().join(format!("{folder}.other"));
+                std::fs::create_dir(&other).unwrap();
+                std::fs::write(other.join("side.md"), "another file\n").unwrap();
+                std::fs::rename(&other, &dir).unwrap();
+                moved.join("side.md")
+            };
+            // The look holds the side's folder open without delete sharing,
+            // so Windows refuses the folder's rename and the name keeps the
+            // file the look opened.
+            #[cfg(windows)]
+            let opened = {
+                let rename = std::fs::rename(&dir, &moved);
+                assert!(
+                    matches!(&rename, Err(refused) if refused.raw_os_error() == Some(32)),
+                    "{folder}: the rename of the folder the look holds: {rename:?}"
+                );
+                file
+            };
 
             let staged =
                 workspace.stage_recovered_original(&side, NOTE, workspace.transfer_max_bytes());
@@ -23450,7 +23466,7 @@ mod recovered_original_tests {
             };
             assert_eq!(
                 (staged.size(), staged.sha256()),
-                digest_of_file(&moved.join("side.md")),
+                digest_of_file(&opened),
                 "{folder}: the stage holds the file the look opened"
             );
             assert_ne!(staged.sha256(), sha256(b"another file\n"), "{folder}");
@@ -24381,32 +24397,57 @@ mod recovered_draft_reproof_tests {
         let leaves = [drafts::WORKSPACE_ID_FILE, "draft.md", "original.bin"];
         let before = marks(&workspace, "swapped", &leaves);
         let draft = workspace.drafts_dir().join("swapped");
-        let aside = store_root(&workspace).join("swapped.aside");
-        std::fs::rename(&draft, &aside).unwrap();
-        std::fs::create_dir(&draft).unwrap();
-        for leaf in leaves {
-            std::fs::copy(aside.join(leaf), draft.join(leaf)).unwrap();
-        }
         let copy = store_root(&workspace).join("swapped.copy");
-        let (at, own) = (draft.clone(), aside.clone());
-        let _hold =
+        #[cfg(unix)]
+        let _hold = {
+            let aside = store_root(&workspace).join("swapped.aside");
+            std::fs::rename(&draft, &aside).unwrap();
+            std::fs::create_dir(&draft).unwrap();
+            for leaf in leaves {
+                std::fs::copy(aside.join(leaf), draft.join(leaf)).unwrap();
+            }
+            let (at, own) = (draft.clone(), aside.clone());
             recovered_original_hooks::at(&workspace, "swapped", Step::Rehashed, move || {
                 std::fs::rename(&at, &copy).unwrap();
                 std::fs::rename(&own, &at).unwrap();
-            });
+            })
+        };
+        // The reproof holds the draft's folder open without delete sharing
+        // while it reads `original.bin`, so Windows refuses the folder's
+        // rename and the read is of the draft's own file.
+        #[cfg(windows)]
+        let (_hold, renamed) = {
+            let (renamed_tx, renamed) = mpsc::channel();
+            let hold =
+                recovered_original_hooks::at(&workspace, "swapped", Step::Rehashed, move || {
+                    let _ = renamed_tx.send(std::fs::rename(&draft, &copy));
+                });
+            (hold, renamed)
+        };
 
         let reproved = workspace.reprove_recovered_draft("swapped", &id, payload);
 
+        #[cfg(windows)]
+        {
+            let rename = renamed.try_recv();
+            assert!(
+                matches!(&rename, Ok(Err(refused)) if refused.raw_os_error() == Some(32)),
+                "the rename of the folder the reproof holds: {rename:?}"
+            );
+        }
         assert_eq!(
             marks(&workspace, "swapped", &leaves),
             before,
             "the name holds the draft's own directory and files again, unwritten"
         );
+        #[cfg(unix)]
         assert_unproven(
             &reproved,
             &id,
             "the read was of a copy in another directory",
         );
+        #[cfg(windows)]
+        assert_proven(&reproved, &id, "the draft's folder held while it was read");
     }
 
     /// An invalid name, an invalid or protected primary name, and a
