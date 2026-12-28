@@ -1224,6 +1224,11 @@ export class SceneSession {
   /// snapshot, and the bound on that wait (`onSnapshot`).
   private noFileSnapshot: Extract<ServerFrame, { type: "snapshot" }> | null = null;
   private noFileTimer: ReturnType<typeof setTimeout> | null = null;
+  /// The scene's frames that came on the socket after the snapshot kept
+  /// above, in their order, held while the wait lasts (`onFrame`): they are
+  /// taken after that snapshot once it is the socket's first, and go with it
+  /// where the wait ends otherwise.
+  private noFileDeferred: ServerFrame[] = [];
   private get haveSnapshot(): boolean {
     return this.ws !== null && this.snapshotSocket === this.ws;
   }
@@ -3214,11 +3219,12 @@ export class SceneSession {
   }
 
   /// End the wait for the `removed` of an authority whose snapshot names no
-  /// file time, with the snapshot kept for it.
+  /// file time, with the snapshot kept for it and the frames held behind it.
   private endNoFileWait(): void {
     if (this.noFileTimer !== null) clearTimeout(this.noFileTimer);
     this.noFileTimer = null;
     this.noFileSnapshot = null;
+    this.noFileDeferred = [];
   }
 
   private closeSocket(): void {
@@ -3267,6 +3273,17 @@ export class SceneSession {
         this.takeFollowVerdict(verdict);
         return;
       }
+    }
+    // A scene frame that follows a first snapshot kept for its file is of the
+    // scene that snapshot opens. Taken now, it would be laid under that
+    // snapshot once the wait's bound takes it, and the board and the tab
+    // would go back to the snapshot's scene, version and file time. It waits
+    // behind the snapshot in its order. A frame that ends the wait or the
+    // socket is read at once.
+    if (this.noFileSnapshot !== null &&
+        (f.type === "update" || f.type === "flush" || f.type === "conflict" || f.type === "cursor" || f.type === "cursor-gone")) {
+      this.noFileDeferred.push(f);
+      return;
     }
     switch (f.type) {
       case "moved":
@@ -3401,7 +3418,7 @@ export class SceneSession {
     }
   }
 
-  private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>): void {
+  private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>, deferred: readonly ServerFrame[] = []): void {
     // The server fans a later snapshot on a socket that had its own when a
     // conflict's resolution leaves the scene unchanged or overwrites the
     // disk. A push this window sent on that socket and the server has not
@@ -3446,7 +3463,21 @@ export class SceneSession {
       const socket = this.ws;
       this.noFileTimer = setTimeout(() => {
         this.noFileTimer = null;
-        if (this.ws === socket && this.noFileSnapshot === f) this.onSnapshot(f);
+        // The frames held behind the snapshot go with it: taken after it,
+        // or dropped with it where the socket went.
+        const deferred = this.noFileDeferred;
+        this.noFileDeferred = [];
+        if (this.ws === socket && this.noFileSnapshot === f) {
+          // The snapshot and the frames held behind it are taken as one
+          // frame is: the waits are read once the last of them is in.
+          this.settleCheckDepth += 1;
+          try {
+            this.onSnapshot(f, deferred);
+          } finally {
+            this.settleCheckDepth -= 1;
+          }
+          this.checkSettleWaiters();
+        }
         this.noFileSnapshot = null;
       }, SCENE_FLUSH_TIMEOUT_MS);
       return;
@@ -3537,6 +3568,15 @@ export class SceneSession {
     // Bound or not: a board bound later is replayed this appState too.
     if (this.wireAppState() === null) this.maskOverlay();
     this.promoteIfChannelUp();
+    // The frames held behind a snapshot kept for its file came after it on
+    // this socket, so they are taken over it in their order, and before the
+    // board offers what it holds, so that this window's offers go over the
+    // scene they made. A frame that let the socket go ends the rest.
+    const replayedOn = this.ws;
+    for (const frame of deferred) {
+      if (this.ws !== replayedOn) break;
+      this.onFrame(frame);
+    }
     // Locally-newer elements survive the canvas reconciliation and must
     // reach the authority (offline-edit and reattach cases). This runs
     // AFTER the promotion because `pushScene` refuses to send while the
@@ -3792,6 +3832,10 @@ export class SceneSession {
     }
     this.binding = null;
     this.cursors.clear();
+    // A session let go takes no frame of the scene, those held behind a
+    // snapshot kept for its file included: a socket kept for the push's
+    // answer reads that answer alone.
+    this.noFileDeferred = [];
     this.retireUnboundRefusal();
     registry.delete(this.tabId);
     registryRevision = ++registryMoves;

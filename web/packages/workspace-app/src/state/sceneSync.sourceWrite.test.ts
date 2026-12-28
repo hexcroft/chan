@@ -1497,6 +1497,93 @@ describe("a board's echoed first snapshot with no file time held for the removal
   });
 });
 
+describe("a board's scene frames that come behind an echoed first snapshot with no file time held for the removal", () => {
+  /// The tab's version and file time, as the layout holds it.
+  const tokens = (tab: FileTab) => [readTab(tab.id)?.authorityVersion, readTab(tab.id)?.savedMtimeNs];
+
+  /// What the tab and the board show: the tab's version and file time, how many snapshots and updates the board was handed, and the appState of each push sent on `lookup`.
+  const shown = (tab: FileTab, canvas: FakeCanvas, lookup: FakeSceneSocket) =>
+    ({ tokens: tokens(tab), snapshots: canvas.snapshots.length, updates: canvas.updates.length, pushed: pushedOn(lookup) });
+
+  /// A live board with a move on its way heard on its socket and its session's lookup of the old path greeted, that lookup's first snapshot echoed at version 2 with no file time and held for the removal; then, unless `fan` is "none", a disk conflict and a snapshot naming no id at the old path at version 2, with no file time ("untimed") or with one ("timed"), as an unchanged resolution in any window sends one to every socket of the file: the tab, the board, the lookup, and what they showed before the lookup's first snapshot (`shown`).
+  function heldOnLookup(fan: "none" | "untimed" | "timed") {
+    const tab = installBoard();
+    const { canvas, sock, client } = liveBoard(tab);
+    sock.frame(moved(A, B, client, intent(1), false));
+    const lookup = greetedFollowDial(nextDial(), A, client);
+    const before = shown(tab, canvas, lookup);
+    lookup.frame(echoedSnapshot(lookup, [], { appState: WHITE, mtime_ns: null, version: 2 }));
+    if (fan !== "none") {
+      lookup.frame({ type: "conflict", active: true, disk_mtime_ns: null });
+      lookup.frame(sceneSnapshot([], { path: A, appState: WHITE, mtime_ns: fan === "timed" ? "22000" : null, version: 2 }));
+    }
+    return { tab, canvas, lookup, before };
+  }
+
+  /// A peer's update on `sock` naming a new element and blue at version 3, then a clean flush naming a file time.
+  function peerUpdateThenFlush(sock: FakeSceneSocket): void {
+    sock.frame({ type: "update", version: 3, elements: [sceneElement("later")], appState: BLUE });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "123000" });
+  }
+
+  test.each([
+    [", then a disk conflict and a snapshot naming no id at that path with no file time,", "untimed"],
+    [",", "none"],
+  ] as const)("a move on its way heard on a live board's socket and its session's lookup echoed at the old path with no file time%s then a peer's update naming a new element and blue at a later version and a clean flush naming a file time: until the no-file bound the tab keeps its version and file time, the board is handed nothing and nothing is pushed, and past it the tab reads the update's version and the flush's file time and the board is last handed the new element with blue", async (_case, fan) => {
+    const { tab, canvas, lookup, before } = heldOnLookup(fan);
+    peerUpdateThenFlush(lookup);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS / 2);
+    const inWait = shown(tab, canvas, lookup);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 3);
+    const last = canvas.updates.at(-1);
+
+    expect({ inWait, after: tokens(tab), handed: { elements: last?.elements.map((el) => el.id), appState: last?.appState } })
+      .toEqual({ inWait: before, after: [3, "123000"], handed: { elements: ["later"], appState: BLUE } });
+  });
+
+  test("a move on its way heard on a live board's socket and its session's lookup echoed at the old path with no file time, then a peer's update naming a new element and blue at a later version, a clean flush naming a file time and the removal: the tab is marked missing with no version and no file time, and the board is never handed the new element", async () => {
+    const { tab, canvas, lookup } = heldOnLookup("none");
+    peerUpdateThenFlush(lookup);
+    lookup.frame({ type: "removed" });
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 3);
+    const handedLater = [...canvas.snapshots, ...canvas.updates].some((f) => f.elements.some((el) => el.id === "later"));
+
+    expect({ missing: readTab(tab.id)?.fileMissing != null, tokens: tokens(tab), handedLater }).toEqual({ missing: true, tokens: [null, null], handedLater: false });
+  });
+
+  test("a move on its way heard on a live board's socket and its session's lookup echoed at the old path with no file time, then a peer's update naming a new element and blue at a later version and a clean flush naming a file time, then the grid picked on the board: nothing is pushed until the no-file bound, and past it the lookup is offered blue with the grid", async () => {
+    const { canvas, lookup } = heldOnLookup("none");
+    peerUpdateThenFlush(lookup);
+    pick(canvas, GRID);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS / 2);
+    const inWait = pushedOn(lookup);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 3);
+
+    expect({ inWait, after: pushedOn(lookup) }).toEqual({ inWait: [], after: [{ ...BLUE, ...GRID }] });
+  });
+
+  test("a move on its way heard on a live board's socket and its session's lookup echoed at the old path with no file time, then a peer's update naming a new element and blue at a later version, a clean flush naming a file time, and a snapshot naming no id at that path with no file time at a later version still: past the no-file bound the tab reads that snapshot's version and no file time (control)", async () => {
+    const { tab, lookup } = heldOnLookup("none");
+    peerUpdateThenFlush(lookup);
+    lookup.frame(sceneSnapshot([], { path: A, appState: WHITE, mtime_ns: null, version: 4 }));
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 3);
+
+    expect(tokens(tab)).toEqual([4, null]);
+  });
+
+  test.each([
+    ["a disk conflict and a snapshot naming no id at that path with a file time, which the lookup takes at once, then", "timed", false],
+    ["a disk conflict and a snapshot naming no id at that path with no file time, then past the no-file bound", "untimed", true],
+  ] as const)("a move on its way heard on a live board's socket and its session's lookup echoed at the old path with no file time, then %s a peer's update naming a new element and blue at a later version and a clean flush naming a file time: the tab reads the update's version and the flush's file time (control)", async (_case, fan, waitOut) => {
+    const { tab, lookup } = heldOnLookup(fan);
+    if (waitOut) await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 3);
+    peerUpdateThenFlush(lookup);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 3);
+
+    expect(tokens(tab)).toEqual([3, "123000"]);
+  });
+});
+
 describe("a board's claims when a write of its text from Source lands nowhere", () => {
   test.each([
     ["refused as the conflict, its question left unanswered", conflict(false)],
