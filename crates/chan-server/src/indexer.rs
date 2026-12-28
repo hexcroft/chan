@@ -31,7 +31,9 @@ use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+#[path = "indexer/reports.rs"]
 pub(crate) mod reports;
+#[path = "indexer/spine.rs"]
 pub(crate) mod spine;
 
 const VCS_BURST_REBUILD_THRESHOLD: usize = 64;
@@ -2076,6 +2078,7 @@ fn publish_idle_status(workspace: &Workspace, shared: &IndexerShared) -> bool {
 }
 
 #[cfg(test)]
+#[path = "indexer/source_error_tests.rs"]
 mod source_error_tests;
 
 #[cfg(test)]

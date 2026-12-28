@@ -406,16 +406,16 @@ impl Freezes {
 /// carries the tenant's stop, whose kind decides how the flushers' closes
 /// end their sessions.
 pub(crate) struct RecordsFirst {
-    documents: std::sync::Arc<crate::doc_sessions::DocRegistry>,
-    drawings: std::sync::Arc<crate::scene_sessions::SceneRegistry>,
+    documents: std::sync::Arc<crate::path_gate::doc_sessions::DocRegistry>,
+    drawings: std::sync::Arc<crate::path_gate::scene_sessions::SceneRegistry>,
     taken: tokio::sync::OnceCell<[FreezeHold; 2]>,
     stop: std::sync::Arc<chan_library::TenantStop>,
 }
 
 impl RecordsFirst {
     pub(crate) fn new(
-        documents: std::sync::Arc<crate::doc_sessions::DocRegistry>,
-        drawings: std::sync::Arc<crate::scene_sessions::SceneRegistry>,
+        documents: std::sync::Arc<crate::path_gate::doc_sessions::DocRegistry>,
+        drawings: std::sync::Arc<crate::path_gate::scene_sessions::SceneRegistry>,
         stop: std::sync::Arc<chan_library::TenantStop>,
     ) -> Self {
         Self {
@@ -1192,8 +1192,8 @@ mod tests {
 
     #[tokio::test]
     async fn document_and_scene_http_metadata_transitions_match() {
-        let document = crate::doc_sessions::characterization_http_trace().await;
-        let scene = crate::scene_sessions::characterization_http_trace().await;
+        let document = crate::path_gate::doc_sessions::characterization_http_trace().await;
+        let scene = crate::path_gate::scene_sessions::characterization_http_trace().await;
 
         assert_eq!(document, scene);
         assert_eq!(

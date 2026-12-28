@@ -62,9 +62,9 @@ use chan_workspace::contacts::{
 };
 use chan_workspace::{ChanError, MissingFolders, Workspace};
 
-use crate::doc_sessions::{Destination, DocWriter};
 use crate::error::{err, err_from, err_state, path_busy_response};
 use crate::extract::{Multipart, Query};
+use crate::path_gate::doc_sessions::{Destination, DocWriter};
 use crate::path_gate::{Lease, Op, Refused, ADMISSION_WAIT, ROOT_KEY};
 use crate::routes::files::{
     create_folder_keys, document_writer, editors_closing, editors_frozen_response, look_at_folders,
@@ -826,7 +826,7 @@ impl Batch {
     }
 
     /// Prove `path` free for the note about to be created there, under
-    /// `lease` ([`crate::doc_sessions::DocRegistry::prepare_destination`]).
+    /// `lease` ([`crate::path_gate::doc_sessions::DocRegistry::prepare_destination`]).
     /// The proof evicts or retires what holds a free name, which nothing
     /// takes back, and reads the documents' close alone: a close of either
     /// registry's editors, or the tenant's stop, is looked at before it
@@ -847,7 +847,7 @@ impl Batch {
         {
             Ok(Destination::Ready) => Ok(()),
             Ok(Destination::Occupied) => Err(Unready::Refused(
-                crate::doc_sessions::DocRegistry::removal_unsettled().to_string(),
+                crate::path_gate::doc_sessions::DocRegistry::removal_unsettled().to_string(),
             )),
             Ok(Destination::Frozen) => Err(Unready::Refused(write_frozen().await)),
             Err(ChanError::PathAlreadyExists(_)) => Err(Unready::Taken),
@@ -882,7 +882,7 @@ impl Batch {
                 let _cover = cover;
                 #[cfg(test)]
                 {
-                    crate::collab_sessions::worked_on::note(&path);
+                    crate::path_gate::collab_sessions::worked_on::note(&path);
                     import_step::run_now(workspace.root(), plan.dir(), import_step::At::Publish);
                 }
                 if editors_closing(&state) {
@@ -1155,8 +1155,8 @@ mod tests {
     use tower::ServiceExt;
 
     use super::import_step::{self, At};
-    use crate::collab_sessions::FreezeHold;
-    use crate::doc_sessions::{DocAttachHandle, DocSession};
+    use crate::path_gate::collab_sessions::FreezeHold;
+    use crate::path_gate::doc_sessions::{DocAttachHandle, DocSession};
     use crate::self_writes::SelfWriteOrigin;
     use crate::state::{AppState, ProvisionalHold};
 
@@ -1519,9 +1519,16 @@ mod tests {
         let path = path.to_owned();
         workspace.write_text(&path, "same").unwrap();
         let stat = workspace.stat(&path).unwrap();
-        let id =
-            crate::doc_sessions::seed_cold_checkpoint(&workspace, &path, b"same", stat.mtime_ns, 7);
-        let read = move || crate::doc_sessions::cold_authority(&workspace, &path, "same", &stat);
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            &path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        let read = move || {
+            crate::path_gate::doc_sessions::cold_authority(&workspace, &path, "same", &stat)
+        };
         assert_eq!(read(), Some((id, 7)), "fixture: the history is stored");
         read
     }
@@ -1614,7 +1621,7 @@ mod tests {
     /// thread.
     #[test]
     fn the_import_writes_each_note_on_the_blocking_pool() {
-        use crate::collab_sessions::worked_on;
+        use crate::path_gate::collab_sessions::worked_on;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

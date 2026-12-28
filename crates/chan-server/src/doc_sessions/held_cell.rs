@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
-use crate::indexer::Indexer;
+use crate::path_gate::indexer::Indexer;
 use crate::state::WorkspaceCell;
 
 pub(crate) type Cell = Arc<crate::state::WorkspaceCellLock>;

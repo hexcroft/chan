@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_state};
 use crate::extract::Json;
-use crate::indexer::IndexStatus;
+use crate::path_gate::indexer::IndexStatus;
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -354,7 +354,13 @@ fn workspace_summary(workspace: &chan_workspace::Workspace) -> Summary {
 /// -D warnings).
 fn workspace_and_indexer(
     state: &AppState,
-) -> Result<(Arc<chan_workspace::Workspace>, Arc<crate::indexer::Indexer>), Box<Response>> {
+) -> Result<
+    (
+        Arc<chan_workspace::Workspace>,
+        Arc<crate::path_gate::indexer::Indexer>,
+    ),
+    Box<Response>,
+> {
     let workspace = state.try_workspace().map_err(|e| Box::new(err_state(&e)))?;
     let indexer = state.try_indexer().map_err(|e| Box::new(err_state(&e)))?;
     Ok((workspace, indexer))

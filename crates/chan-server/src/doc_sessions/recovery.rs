@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 use super::changes::utf16_len;
 use super::journal::{self, Intent, JudgedUpload, Judgement, RecordView, Replayed};
 use super::lineage;
-use crate::collab_sessions::{DraftCause, RecoveryNotice};
+use crate::path_gate::collab_sessions::{DraftCause, RecoveryNotice};
 
 const RECOVERY_FORMAT: u8 = 1;
 
@@ -842,7 +842,7 @@ fn unsettled_in<'a>(
                         continue
                     }
                     Ok(Stored::Record(record)) if kind == RecoveryKind::Scene => {
-                        crate::scene_sessions::usable_scene_record(&path, record).err()
+                        crate::path_gate::scene_sessions::usable_scene_record(&path, record).err()
                     }
                     Ok(Stored::Record(_)) => None,
                     Ok(Stored::Unusable(error)) => Some(error.to_string()),
@@ -2120,7 +2120,7 @@ fn draft_primary(kind: RecoveryKind, name: &str) -> String {
 /// that removal then answers, so a removal that half lands (its unlink took,
 /// its directory's sync failed) leaves no draft holding the text untold. A
 /// later load that proves the same draft tells of it again, which replaces
-/// the notice ([`crate::collab_sessions::keep_notices`]).
+/// the notice ([`crate::path_gate::collab_sessions::keep_notices`]).
 ///
 /// The pair then goes only while the draft is held against writes: the
 /// draft's lifecycle is begun ([`Workspace::begin_draft_lifecycle`]), which
@@ -3952,7 +3952,7 @@ mod tests {
     mod pair {
         use super::super::*;
         use super::{fixture, record};
-        use crate::doc_sessions::changes::{replace_diff, Effect, UpdateJson};
+        use crate::path_gate::doc_sessions::changes::{replace_diff, Effect, UpdateJson};
         use chan_workspace::sidecar_store::stages::{self, Stage};
         use std::path::Path;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4773,7 +4773,7 @@ mod tests {
 
         #[test]
         fn cold_retirement_sweeps_void_journals_and_markers_but_keeps_live_pairs() {
-            use crate::doc_sessions::{empty_record, load_pair, Loaded, Loader};
+            use crate::path_gate::doc_sessions::{empty_record, load_pair, Loaded, Loader};
 
             for record in [Some(named(Some(ID))), Some(empty_record("a.md")), None] {
                 let (_config, _root, workspace) = fixture();
@@ -5310,8 +5310,8 @@ mod tests {
 
         #[tokio::test]
         async fn clean_lineage_survives_state_reset_and_is_wiped_by_everything_and_forget() {
-            use crate::doc_sessions::changes::{replace_diff, UpdateJson};
-            use crate::doc_sessions::DocRegistry;
+            use crate::path_gate::doc_sessions::changes::{replace_diff, UpdateJson};
+            use crate::path_gate::doc_sessions::DocRegistry;
             use crate::self_writes::SelfWrites;
             use std::sync::Arc;
 

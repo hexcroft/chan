@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
 
-use crate::indexer::IndexerHealth;
+use crate::path_gate::indexer::IndexerHealth;
 use crate::state::AppState;
 
 /// Reported until a binary declares its build. Mirrors the build scripts'
@@ -97,7 +97,7 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::indexer::{IndexerHealth, IndexerHealthStatus};
+    use crate::path_gate::indexer::{IndexerHealth, IndexerHealthStatus};
 
     #[test]
     fn an_undeclared_build_reads_as_unknown_rather_than_empty() {

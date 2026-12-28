@@ -170,6 +170,17 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::path_locks::{PathGuard, PathLocks};
 
+#[path = "collab_sessions/mod.rs"]
+pub(crate) mod collab_sessions;
+#[path = "doc_sessions/mod.rs"]
+pub(crate) mod doc_sessions;
+#[path = "hosted_text.rs"]
+pub(crate) mod hosted_text;
+#[path = "indexer.rs"]
+pub(crate) mod indexer;
+#[path = "scene_sessions/mod.rs"]
+pub(crate) mod scene_sessions;
+
 /// How long one admission may wait, its contention retries included.
 pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
@@ -1646,7 +1657,7 @@ mod tests {
     /// admission with none does.
     #[tokio::test]
     async fn a_registry_entry_opens_an_operation_only_for_a_bare_test_body() {
-        let registry = Arc::new(crate::doc_sessions::DocRegistry::new());
+        let registry = Arc::new(crate::path_gate::doc_sessions::DocRegistry::new());
         assert!(
             registry.http_read("a.md", None, None).await.is_ok(),
             "a bare test body is an operation of its own"
@@ -2537,13 +2548,13 @@ mod tests {
     /// shared with the work that re-enters it.
     const _: fn() = || {
         fn send_and_sync<T: Send + Sync>() {}
-        send_and_sync::<Fenced<crate::doc_sessions::Claim>>();
+        send_and_sync::<Fenced<crate::path_gate::doc_sessions::Claim>>();
     };
 
     /// The re-entry of a fenced value of the tenant's claims may move between
     /// the runtime's threads while it waits. Checked by the compiler, never
     /// run.
-    const _: fn(&Fenced<crate::doc_sessions::Claim>) = |fenced| {
+    const _: fn(&Fenced<crate::path_gate::doc_sessions::Claim>) = |fenced| {
         fn send<T: Send>(_: T) {}
         send(fenced.reenter(Op::Move, None));
     };
@@ -2558,7 +2569,7 @@ mod tests {
     /// The exclusive re-entry of a fenced value of the tenant's claims may
     /// move between the runtime's threads while it waits for its next try.
     /// Checked by the compiler, never run.
-    const _: fn(&Fenced<crate::doc_sessions::Claim>) = |fenced| {
+    const _: fn(&Fenced<crate::path_gate::doc_sessions::Claim>) = |fenced| {
         fn send<T: Send>(_: T) {}
         send(fenced.reenter_exclusive(Op::Move, None));
     };

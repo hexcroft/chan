@@ -620,8 +620,10 @@ fn replay(frames: &[&[u8]], record: &RecordView<'_>, base: u64) -> Result<Head, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc_sessions::changes::{replace_diff, take_walk_counts, utf16_len, Section};
-    use crate::doc_sessions::{DOC_LOG_MAX_BYTES, DOC_LOG_MAX_UPDATES};
+    use crate::path_gate::doc_sessions::changes::{
+        replace_diff, take_walk_counts, utf16_len, Section,
+    };
+    use crate::path_gate::doc_sessions::{DOC_LOG_MAX_BYTES, DOC_LOG_MAX_UPDATES};
     use chan_workspace::journal_frames::{walk, MAGIC};
     use chan_workspace::TEXT_WRITE_LIMIT;
 

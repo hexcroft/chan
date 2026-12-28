@@ -21,7 +21,6 @@ mod auth;
 pub mod bulk_transfer;
 mod bus;
 mod client_connections;
-mod collab_sessions;
 mod config;
 mod config_watch;
 mod control_socket;
@@ -38,7 +37,6 @@ pub mod devserver_gateway;
 /// chan-server.
 pub mod devserver_handoff;
 mod disk_echo;
-mod doc_sessions;
 mod embed_seed;
 mod error;
 mod extensions;
@@ -50,8 +48,6 @@ pub mod handoff;
 mod handover_bus;
 #[cfg(all(test, unix))]
 mod host_release_test_support;
-mod hosted_text;
-mod indexer;
 #[cfg(unix)]
 mod local_socket;
 mod mcp_bridge;
@@ -65,7 +61,6 @@ mod round_trip_bus;
 #[cfg(test)]
 mod route_authority;
 mod routes;
-mod scene_sessions;
 mod self_writes;
 mod session_roster;
 mod signal;
@@ -145,10 +140,10 @@ pub use devserver::{
     WORKSPACE_MOUNT_TIMEOUT,
 };
 pub use devserver_gateway::{EnrolledIngress, EnrolledWireguard, PersistedGatewayEnrollment};
-pub use doc_sessions::recovery::settle_recovery_records;
 pub use error::{mount_timed_out, Error, WORKSPACE_OPEN_ELSEWHERE, WORKSPACE_STILL_RELEASING};
 pub use extensions::{ExtensionRuntime, EXTENSION_HANDSHAKE_MARKER};
 pub use mcp_bridge::run_stdio_proxy as run_mcp_stdio_proxy;
+pub use path_gate::doc_sessions::recovery::settle_recovery_records;
 pub use preferences::{
     BrowserSidePanes, EditorPrefs, EditorTheme, GraphColorMode, GraphColorPrefs, GraphPalette,
     HybridSurfaceThemes, LineSpacing, PaneWidths, ShortcutOverride, SurfaceThemeChoice,
@@ -948,7 +943,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         } else {
             broadcast_sink
         };
-        let indexer = Arc::new(indexer::Indexer::spawn(
+        let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
             workspace.clone(),
             index_events_tx.subscribe(),
             true,
@@ -1303,8 +1298,12 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         last_activity: last_activity.clone(),
         terminal_sessions,
         // One gate, shared by both editor registries and the routes.
-        doc_sessions: Arc::new(doc_sessions::DocRegistry::with_gate(Arc::clone(&gate))),
-        scene_sessions: Arc::new(scene_sessions::SceneRegistry::with_gate(Arc::clone(&gate))),
+        doc_sessions: Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
+            Arc::clone(&gate),
+        )),
+        scene_sessions: Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
+            Arc::clone(&gate),
+        )),
         provisional_folders: Arc::default(),
         gate,
         shutdown_rx,
@@ -1365,15 +1364,16 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // the hosted text adapter: no request of any tool was read before the
     // records above were loaded.
     if let Some(ready) = &mcp_ready {
-        let text: Arc<dyn chan_llm::mcp::HostedText> =
-            Arc::new(hosted_text::HostedAdapter::new(Arc::downgrade(&state)));
+        let text: Arc<dyn chan_llm::mcp::HostedText> = Arc::new(
+            crate::path_gate::hosted_text::HostedAdapter::new(Arc::downgrade(&state)),
+        );
         ready.send_replace(Some(text));
     }
     if matches!(tenant, TenantKind::Workspace { .. }) {
         let _ = control_state.set(Arc::downgrade(&state));
         // The shutdown's first step, shared by both flushers: the records
         // of both kinds before either kind's files.
-        let records_first = Arc::new(collab_sessions::RecordsFirst::new(
+        let records_first = Arc::new(crate::path_gate::collab_sessions::RecordsFirst::new(
             state.doc_sessions.clone(),
             state.scene_sessions.clone(),
             Arc::clone(&tenant_stop),
@@ -1384,14 +1384,14 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         // sessions as synthetic `$disk` updates. Workspace apps only: the
         // terminal-only app has no workspace, no doc route, nothing to
         // flush.
-        let doc_flusher = doc_sessions::spawn_flusher(
+        let doc_flusher = crate::path_gate::doc_sessions::spawn_flusher(
             state.doc_sessions.clone(),
             state.workspace_cell.clone(),
             state.self_writes.clone(),
             state.shutdown_rx.clone(),
             Some(Arc::clone(&records_first)),
         );
-        let doc_reconciler = doc_sessions::spawn_reconciler(
+        let doc_reconciler = crate::path_gate::doc_sessions::spawn_reconciler(
             state.doc_sessions.clone(),
             state.workspace_cell.clone(),
             state.index_events_tx.subscribe(),
@@ -1400,14 +1400,14 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         // Scene-session background tasks: the same flusher/reconciler shape
         // for the Excalidraw authority (element-level sessions instead of
         // update logs). Workspace apps only, like the doc tasks above.
-        let scene_flusher = scene_sessions::spawn_flusher(
+        let scene_flusher = crate::path_gate::scene_sessions::spawn_flusher(
             state.scene_sessions.clone(),
             state.workspace_cell.clone(),
             state.self_writes.clone(),
             state.shutdown_rx.clone(),
             Some(records_first),
         );
-        let scene_reconciler = scene_sessions::spawn_reconciler(
+        let scene_reconciler = crate::path_gate::scene_sessions::spawn_reconciler(
             state.scene_sessions.clone(),
             state.workspace_cell.clone(),
             state.index_events_tx.subscribe(),
@@ -2375,7 +2375,7 @@ const STANDALONE_LANE_RELEASE_BOUND: Duration = Duration::from_secs(2);
 ///
 /// It looks into the cell without waiting for it, and while a storage reset
 /// or a metadata import holds the cell it looks again every
-/// [`CELL_RETRY`](doc_sessions::CELL_RETRY): a wait for the cell would keep
+/// [`CELL_RETRY`](crate::path_gate::doc_sessions::CELL_RETRY): a wait for the cell would keep
 /// a runtime worker for as long as the hold lasts, and a look that gave up
 /// would miss the indexer the route plants when it lets the cell go.
 ///
@@ -2398,7 +2398,7 @@ async fn cancel_reindex_at_shutdown(
             }
             return;
         }
-        tokio::time::sleep(doc_sessions::CELL_RETRY).await;
+        tokio::time::sleep(crate::path_gate::doc_sessions::CELL_RETRY).await;
     }
 }
 
@@ -2758,7 +2758,7 @@ mod reindex_cancel_at_shutdown_tests {
     fn bound_cell() -> (
         [tempfile::TempDir; 2],
         Arc<crate::state::WorkspaceCellLock>,
-        Arc<indexer::Indexer>,
+        Arc<crate::path_gate::indexer::Indexer>,
     ) {
         let cfg = tempfile::tempdir().expect("config dir");
         let root = tempfile::tempdir().expect("workspace root");
@@ -2771,7 +2771,7 @@ mod reindex_cancel_at_shutdown_tests {
         // Keep the channel open for the indexer's lifetime; the test never
         // sends on it.
         std::mem::forget(index_tx);
-        let indexer = Arc::new(indexer::Indexer::spawn(
+        let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
             workspace.clone(),
             index_rx,
             false,
@@ -2853,7 +2853,7 @@ mod reindex_cancel_at_shutdown_tests {
     /// stop beside a hold is left to slow a control.
     #[tokio::test(flavor = "current_thread")]
     async fn the_stops_reindex_cancel_beside_a_held_cell_keeps_no_worker_and_cancels_once_let_go() {
-        use crate::doc_sessions::held_cell;
+        use crate::path_gate::doc_sessions::held_cell;
         let (_control_dirs, free_cell, _free_indexer) = bound_cell();
         let mut free = Vec::new();
         let mut beside = Vec::new();
@@ -2913,7 +2913,7 @@ mod reindex_cancel_at_shutdown_tests {
     /// ends this test red at the hang guard and not hung.
     #[tokio::test]
     async fn the_hosts_look_at_a_held_cell_answers_none_at_once_and_the_workspace_once_let_go() {
-        use crate::doc_sessions::held_cell;
+        use crate::path_gate::doc_sessions::held_cell;
         use chan_library::WorkspaceCellHandle;
         let (_dirs, cell, _indexer) = bound_cell();
         let handle = Arc::new(CellHandle {
@@ -2964,7 +2964,7 @@ mod reindex_cancel_at_shutdown_tests {
     /// is another one, since a cancel there reaches its indexer.
     #[tokio::test]
     async fn the_hosts_reindex_cancel_beside_a_held_cell_returns_at_once_and_cancels_once_let_go() {
-        use crate::doc_sessions::held_cell;
+        use crate::path_gate::doc_sessions::held_cell;
         use chan_library::WorkspaceCellHandle;
         let (_dirs, cell, indexer) = bound_cell();
         let (_control_dirs, free_cell, _free_indexer) = bound_cell();
@@ -3072,7 +3072,7 @@ mod reindex_cancel_at_shutdown_tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn the_hosts_calls_into_a_tenant_whose_cell_a_reset_holds_keep_no_worker() {
-        use crate::doc_sessions::held_cell;
+        use crate::path_gate::doc_sessions::held_cell;
         use tower::ServiceExt;
         let cfg = tempfile::tempdir().expect("config dir");
         let root = tempfile::tempdir().expect("workspace root");

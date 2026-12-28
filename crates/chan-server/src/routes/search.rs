@@ -23,8 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_from, err_state};
 use crate::extract::{Json, Query, Rejection};
-use crate::indexer::spine::{parent_dir, IndexingDirectoryState, IndexingStateNode, Mode, Scan};
-use crate::indexer::IndexStatus;
+use crate::path_gate::indexer::spine::{
+    parent_dir, IndexingDirectoryState, IndexingStateNode, Mode, Scan,
+};
+use crate::path_gate::indexer::IndexStatus;
 use crate::routes::blocking_response;
 use crate::state::AppState;
 use crate::stream_bridge::{BridgeSender, StreamBridge};
@@ -703,7 +705,7 @@ mod tests {
         current: Option<&str>,
         opened: &[&str],
     ) -> IndexingStateResponse {
-        let nodes = crate::indexer::spine::walk(
+        let nodes = crate::path_gate::indexer::spine::walk(
             Vec::new(),
             entries.iter().cloned(),
             &mut indexed.iter().map(|path| path.to_string()).collect(),
@@ -721,7 +723,7 @@ mod tests {
 
     #[test]
     fn indexing_state_keeps_coverage_when_no_file_identifies_the_activity() {
-        use crate::indexer::EmbedProgress;
+        use crate::path_gate::indexer::EmbedProgress;
         let entries = vec![
             tree_entry("notes", true),
             tree_entry("notes/current.md", false),
@@ -1224,7 +1226,7 @@ mod tests {
     #[test]
     fn indexing_directory_budget_does_not_count_files() {
         let files = (0..=fs_ops::LIST_TREE_LIMIT).map(|i| (format!("notes/{i}.rs"), false));
-        let rows = crate::indexer::spine::walk(
+        let rows = crate::path_gate::indexer::spine::walk(
             vec!["notes".into()],
             files.chain([
                 tree_entry("notes/deep", true),

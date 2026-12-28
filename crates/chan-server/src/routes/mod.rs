@@ -491,7 +491,7 @@ pub(super) async fn at_editor_socket_end(state: &crate::state::AppState) {
 #[cfg(test)]
 static TEST_EDITOR_SOCKET_END_HOLDS: std::sync::LazyLock<
     std::sync::Mutex<
-        std::collections::HashMap<std::path::PathBuf, crate::doc_sessions::RecordGate>,
+        std::collections::HashMap<std::path::PathBuf, crate::path_gate::doc_sessions::RecordGate>,
     >,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -500,7 +500,7 @@ static TEST_EDITOR_SOCKET_END_HOLDS: std::sync::LazyLock<
 #[cfg(test)]
 pub(crate) fn test_hold_editor_socket_end(
     root: &std::path::Path,
-    gate: crate::doc_sessions::RecordGate,
+    gate: crate::path_gate::doc_sessions::RecordGate,
 ) {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     TEST_EDITOR_SOCKET_END_HOLDS

@@ -18,11 +18,11 @@ use chan_workspace::{
 };
 
 use crate::bus::{make_progress_broadcast, make_watch_bridge};
-use crate::collab_sessions::FreezeHold;
-use crate::doc_sessions::recovery::{GoneFiles, Unsettled};
 use crate::error::{err, err_code, err_from};
 use crate::extract::Multipart;
-use crate::indexer::Indexer;
+use crate::path_gate::collab_sessions::FreezeHold;
+use crate::path_gate::doc_sessions::recovery::{GoneFiles, Unsettled};
+use crate::path_gate::indexer::Indexer;
 use crate::path_gate::{Busy, PathGate, RootFence};
 use crate::routes::run_blocking;
 use crate::state::{AppState, WorkspaceCell};
@@ -543,7 +543,7 @@ pub(crate) fn held_records_refusal(
         held_records_sentence(error, kept, forgetting),
         "unsaved_documents",
         HeldRecords {
-            paths: crate::doc_sessions::recovery::held_paths(records, unreadable),
+            paths: crate::path_gate::doc_sessions::recovery::held_paths(records, unreadable),
             store: store.to_string_lossy().into_owned(),
             records,
             unreadable,
@@ -1674,9 +1674,9 @@ async fn record_every_session(state: &AppState, workspace: &Arc<Workspace>) -> V
 
 /// What the record store holds that no file does, or cannot be read,
 /// documents and drawings
-/// ([`recovery::unsettled`](crate::doc_sessions::recovery::unsettled)).
+/// ([`recovery::unsettled`](crate::path_gate::doc_sessions::recovery::unsettled)).
 fn unsettled_records(workspace: &Workspace) -> Unsettled {
-    use crate::doc_sessions::recovery::{unsettled, RecoveryKind};
+    use crate::path_gate::doc_sessions::recovery::{unsettled, RecoveryKind};
     let mut found = unsettled(workspace, RecoveryKind::Document);
     found.extend(unsettled(workspace, RecoveryKind::Scene));
     found
@@ -2533,7 +2533,7 @@ mod tests {
                 },
                 0,
                 None,
-                vec![crate::doc_sessions::changes::UpdateJson {
+                vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                     client_id: "c1".into(),
                     changes: serde_json::from_value(serde_json::json!([5, [0, "Y"]])).unwrap(),
                 }],

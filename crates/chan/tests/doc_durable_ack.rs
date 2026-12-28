@@ -167,7 +167,7 @@ impl Sandbox {
             .env("TMPDIR", self.runtime.path())
             .env("CHAN_NO_DESKTOP_HANDOFF", "1")
             .env("CHAN_NO_DEVSERVER_HANDOFF", "1")
-            .env("RUST_LOG", "warn,chan_server::doc_sessions=info")
+            .env("RUST_LOG", "warn,chan_server::path_gate::doc_sessions=info")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd

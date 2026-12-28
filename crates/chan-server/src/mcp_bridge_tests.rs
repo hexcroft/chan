@@ -593,7 +593,12 @@ async fn tenant_start_loads_recoveries_beside_a_held_cell_before_a_close_can_hol
             library,
             workspace,
         } = opened(&[("a.md", "hello")]);
-        crate::doc_sessions::leave_dirty_record_in(&workspace, "a.md", json!([5, [0, "Y"]])).await;
+        crate::path_gate::doc_sessions::leave_dirty_record_in(
+            &workspace,
+            "a.md",
+            json!([5, [0, "Y"]]),
+        )
+        .await;
         let (at_start, start_release) = readiness::hold_recovery_start(root.path());
         let (mut at_load, load_release) = readiness::hold_recovery_load(root.path());
         let mut building = tokio::spawn(async move {
@@ -806,7 +811,7 @@ async fn hosted_inside_character_offsets_answer_as_standalone() {
         tenant.stop_tasks().await;
         let workspace = tenant.workspace();
         let stat = workspace.stat("dormant.md").unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "dormant.md",
             "\u{fc} dormant\n".as_bytes(),

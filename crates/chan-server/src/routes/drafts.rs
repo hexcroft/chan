@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::bulk_transfer::{
     BulkCancel, BulkOutcome, ClaimedBulkJob, ParkedBulkJob, Staged, Staging,
 };
-use crate::doc_sessions::Destination;
 use crate::error::{err, err_code, err_from, err_state, path_busy_response};
 use crate::extract::{Json, Query};
+use crate::path_gate::doc_sessions::Destination;
 use crate::path_gate::{Busy, ExclusiveLease, Lease, Op, Refused, ADMISSION_WAIT};
 use crate::routes::files::MutationWindowQuery;
 use crate::routes::files::{
@@ -1073,7 +1073,7 @@ async fn look_and_prepare(
         {
             Ok(Destination::Ready) => {}
             Ok(Destination::Occupied) => {
-                let error = crate::doc_sessions::DocRegistry::removal_unsettled();
+                let error = crate::path_gate::doc_sessions::DocRegistry::removal_unsettled();
                 return Err(preparation_refusal(workspace, plan, &paths.lease, error).await);
             }
             Ok(Destination::Frozen) => return Err(editors_frozen_response(PROMOTION)),
@@ -2618,13 +2618,13 @@ mod tests {
         let (checked_tx, checked_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         let (settled_tx, settled_rx) = std::sync::mpsc::sync_channel(1);
-        crate::indexer::test_hooks::on_after_metadata(&path, move || {
+        crate::path_gate::indexer::test_hooks::on_after_metadata(&path, move || {
             checked_tx.send(()).unwrap();
             release_rx
                 .recv_timeout(std::time::Duration::from_secs(20))
                 .expect("release the checked file before the test bound");
         });
-        crate::indexer::test_hooks::on_apply_settled(&path, move |result, status| {
+        crate::path_gate::indexer::test_hooks::on_apply_settled(&path, move |result, status| {
             settled_tx.send((result, status)).unwrap();
         });
 
@@ -2645,7 +2645,7 @@ mod tests {
         assert!(
             matches!(
                 indexer.snapshot(),
-                crate::indexer::IndexStatus::Reindexing { ref file }
+                crate::path_gate::indexer::IndexStatus::Reindexing { ref file }
                     if file == "vanishing.md"
             ),
             "indexer must be held inside this file's apply"
@@ -2674,7 +2674,10 @@ mod tests {
         }
 
         assert!(
-            matches!(&index_status, crate::indexer::IndexStatus::Idle { .. }),
+            matches!(
+                &index_status,
+                crate::path_gate::indexer::IndexStatus::Idle { .. }
+            ),
             "a vanished file must leave the indexer idle: {index_status:?}"
         );
         assert_eq!(
@@ -4138,9 +4141,17 @@ mod tests {
         let path = "saved.md";
         fx.workspace.write_text(path, "same").unwrap();
         let stat = fx.workspace.stat(path).unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(&fx.workspace, path, b"same", stat.mtime_ns, 7);
-        let stored =
-            || crate::doc_sessions::cold_authority(&fx.workspace, path, "same", &stat).is_some();
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &fx.workspace,
+            path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        let stored = || {
+            crate::path_gate::doc_sessions::cold_authority(&fx.workspace, path, "same", &stat)
+                .is_some()
+        };
         let page = fx
             .state
             .doc_sessions
@@ -4186,7 +4197,13 @@ mod tests {
         let path = "saved.md";
         fx.workspace.write_text(path, "same").unwrap();
         let stat = fx.workspace.stat(path).unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(&fx.workspace, path, b"same", stat.mtime_ns, 7);
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &fx.workspace,
+            path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
         let _page = fx
             .state
             .doc_sessions
@@ -4619,7 +4636,7 @@ mod tests {
     /// fence, no note, and the drawing's session still registered.
     #[tokio::test]
     async fn a_drawing_attached_under_a_staged_folder_refuses_its_publication() {
-        use crate::doc_sessions::recovery::{
+        use crate::path_gate::doc_sessions::recovery::{
             self, RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord, RecoveryState,
         };
         let fx = Promo::new();
@@ -4646,7 +4663,7 @@ mod tests {
         let (release_attach, released) = tokio::sync::oneshot::channel();
         fx.state
             .scene_sessions
-            .test_hold_next_read(crate::doc_sessions::RecordGate {
+            .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: released,
             });
@@ -4714,7 +4731,7 @@ mod tests {
     #[tokio::test]
     async fn a_history_swept_under_the_stem_refuses_nothing() {
         let fx = Promo::new();
-        crate::doc_sessions::seed_cold_checkpoint(
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &fx.workspace,
             "notes/saved/old.md",
             b"old\n",
@@ -5309,7 +5326,13 @@ mod tests {
     async fn a_refused_file_promotion_keeps_the_history_below_its_target() {
         let fx = Promo::new();
         let below = "notes/saved.md/old.md";
-        crate::doc_sessions::seed_cold_checkpoint(&fx.workspace, below, b"old\n", None, 3);
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &fx.workspace,
+            below,
+            b"old\n",
+            None,
+            3,
+        );
         fx.state.doc_sessions.ensure_inventory(&fx.workspace).await;
         let indexed = || {
             fx.state

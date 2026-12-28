@@ -13,20 +13,22 @@ use tokio::sync::mpsc;
 
 use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 
-use crate::collab_sessions::{
+use crate::error::{err, err_code, err_from, err_state};
+use crate::extract::{Json, Multipart, Path as AxumPath, Query};
+use crate::path_gate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
-use crate::doc_sessions::{
+use crate::path_gate::doc_sessions::{
     flush_session_under, flush_written_under, DocRefusal, DocSession, HttpWriteError, Issue,
     NotOverwritten, ProofJob, ReenterWhole, RehashWhole, ResolveAdmission, SavedDraft, StageJob,
     StageWhole, StagedSide, Unflushed,
 };
-use crate::error::{err, err_code, err_from, err_state};
-use crate::extract::{Json, Multipart, Path as AxumPath, Query};
-use crate::hosted_text::IssueTurn;
+use crate::path_gate::hosted_text::IssueTurn;
+use crate::path_gate::scene_sessions::scene::SceneError;
+use crate::path_gate::scene_sessions::{
+    flush_session_under as flush_scene_session_under, SceneSession,
+};
 use crate::routes::{run_blocking, BlockingTaskFailed};
-use crate::scene_sessions::scene::SceneError;
-use crate::scene_sessions::{flush_session_under as flush_scene_session_under, SceneSession};
 use crate::self_writes::{
     check_write_preconditions_based, AuthorClaims, LiveAuthority, PathLook, WritePreconditionError,
     WritePreconditions,
@@ -405,12 +407,12 @@ struct DiskText {
 fn read_disk_text(
     workspace: &chan_workspace::Workspace,
     path: &str,
-    held: Option<(crate::doc_sessions::PathHold, bool)>,
+    held: Option<(crate::path_gate::doc_sessions::PathHold, bool)>,
 ) -> chan_workspace::Result<DiskText> {
     let read = workspace.read_cold_text(path)?;
     let authority = match (&held, &read) {
         (Some((_, true)), chan_workspace::ColdTextRead::Buffered { content, stat }) => {
-            crate::doc_sessions::cold_authority(workspace, path, content, stat)
+            crate::path_gate::doc_sessions::cold_authority(workspace, path, content, stat)
         }
         _ => None,
     };
@@ -421,7 +423,7 @@ fn read_disk_text(
 fn read_file_sync(
     workspace: &chan_workspace::Workspace,
     path: &str,
-    held: Option<(crate::doc_sessions::PathHold, bool)>,
+    held: Option<(crate::path_gate::doc_sessions::PathHold, bool)>,
 ) -> chan_workspace::Result<ReadFileResult> {
     // An SVG can pass a text sniff but an image embed needs the bytes.
     if matches!(
@@ -1642,10 +1644,10 @@ pub async fn api_read_file(
     // Copy a live view atomically. A cold lookup carries the path's lease
     // and the pin only as far as the disk read, never into the response body.
     let held = match state.doc_sessions.http_read(&path, None, None).await {
-        Ok(crate::doc_sessions::DocRead::Live(view, _)) => {
+        Ok(crate::path_gate::doc_sessions::DocRead::Live(view, _)) => {
             return read_via_session(&workspace, view, &path, &query, None).await;
         }
-        Ok(crate::doc_sessions::DocRead::Cold { hold, may_label }) => (hold, may_label),
+        Ok(crate::path_gate::doc_sessions::DocRead::Cold { hold, may_label }) => (hold, may_label),
         Err(crate::path_gate::Busy) => return crate::error::path_busy_response(),
     };
     if let Some(session) = state.scene_sessions.get(&path).filter(|s| !s.is_removed()) {
@@ -1712,7 +1714,7 @@ async fn disk_read_response(
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     range_header: Option<String>,
-    held: Option<(crate::doc_sessions::PathHold, bool)>,
+    held: Option<(crate::path_gate::doc_sessions::PathHold, bool)>,
 ) -> Response {
     let read_workspace = workspace.clone();
     let path_for_read = path.clone();
@@ -2107,7 +2109,7 @@ pub async fn api_resolve_session_conflict(
                     return Ok(Resolution::Closed.into());
                 }
                 if session.is_removed()
-                    && crate::doc_sessions::file_is_back(&workspace, &session.path).await
+                    && crate::path_gate::doc_sessions::file_is_back(&workspace, &session.path).await
                 {
                     return Ok(Resolution::Stale.into());
                 }
@@ -3282,7 +3284,7 @@ pub(crate) enum DiskWrite {
     /// after which the folders it made were taken back. For a hosted write
     /// also a publication whose admission found a removed session at the
     /// path that it cannot evict yet
-    /// ([`DiskAdmission::Unsettled`](crate::doc_sessions::DiskAdmission::Unsettled)),
+    /// ([`DiskAdmission::Unsettled`](crate::path_gate::doc_sessions::DiskAdmission::Unsettled)),
     /// and a call whose deadline passed before its issue point, the commit
     /// job's included: one that gave the write's issue up while that job
     /// ran answers before the job ends, and the folders it made are taken
@@ -3353,7 +3355,7 @@ impl IntoResponse for LaneRefusal {
 /// them), and which the commit's job reads again as it begins, before it
 /// answers an equal body and at its issue point; the gate generation the
 /// call took its workspace in, which each of those admissions must be of
-/// ([`crate::doc_sessions::in_generation`]); the call's cancel flag, read
+/// ([`crate::path_gate::doc_sessions::in_generation`]); the call's cancel flag, read
 /// where a classic write takes its last look at its request, before the
 /// commit's handover, and wherever the commit's job reads the deadline; the
 /// turn by which the commit's job, before it answers an equal body or
@@ -4018,7 +4020,7 @@ pub(super) mod move_gap_hold {
 
     use tokio::sync::oneshot;
 
-    use crate::doc_sessions::RecordGate;
+    use crate::path_gate::doc_sessions::RecordGate;
 
     type Key = (PathBuf, String);
 
@@ -4074,7 +4076,7 @@ pub(super) mod move_exclusive_hold {
 
     use tokio::sync::oneshot;
 
-    use crate::doc_sessions::RecordGate;
+    use crate::path_gate::doc_sessions::RecordGate;
 
     type Key = (PathBuf, String);
 
@@ -4131,7 +4133,7 @@ pub(super) mod move_settle_hold {
 
     use tokio::sync::oneshot;
 
-    use crate::doc_sessions::RecordGate;
+    use crate::path_gate::doc_sessions::RecordGate;
 
     type Key = (PathBuf, String);
 
@@ -4301,7 +4303,7 @@ pub(super) mod delete_gap_hold {
 
     use tokio::sync::oneshot;
 
-    use crate::doc_sessions::RecordGate;
+    use crate::path_gate::doc_sessions::RecordGate;
 
     type Key = (PathBuf, String);
 
@@ -4359,7 +4361,7 @@ pub(super) mod move_rewrite_hold {
 
     use tokio::sync::oneshot;
 
-    use crate::doc_sessions::RecordGate;
+    use crate::path_gate::doc_sessions::RecordGate;
 
     type Key = (PathBuf, String);
 
@@ -4922,7 +4924,7 @@ const MOVE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
 /// the lane's slot, the look at the folders above the path, and the waits of
 /// the publication's admission (the inventory of the history index, the
 /// admission itself and the look at the path's history,
-/// [`DocRegistry::disk_writer`](crate::doc_sessions::DocRegistry::disk_writer))
+/// [`DocRegistry::disk_writer`](crate::path_gate::doc_sessions::DocRegistry::disk_writer))
 /// also end by the call's deadline, as busy, each leaving nothing done; the
 /// admission that opens the stage does too. Each admission of the stage and
 /// the publication must be of the call's generation. The cancel flag is read
@@ -4945,7 +4947,7 @@ const MOVE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
 /// ([`open_text`]); the body's feed and sync on the lane ([`feed_text`]);
 /// and the eviction of a removed session or the retirement of a gone history
 /// under the publication's admission
-/// ([`DocRegistry::disk_writer`](crate::doc_sessions::DocRegistry::disk_writer)).
+/// ([`DocRegistry::disk_writer`](crate::path_gate::doc_sessions::DocRegistry::disk_writer)).
 /// The take-back of the folders a write that published nothing made runs
 /// after its answer is decided, under admissions of their own, bounded by
 /// their own waits and of no generation: before the write returns, or, for
@@ -5280,7 +5282,9 @@ async fn open_text(
             .gate
             .admit(crate::path_gate::Op::Write, keys, stage.cutoff(cutoff))
             .await
-            .and_then(|lease| crate::doc_sessions::in_generation(lease, stage.generation()));
+            .and_then(|lease| {
+                crate::path_gate::doc_sessions::in_generation(lease, stage.generation())
+            });
         let Ok(lease) = admitted else {
             return Ok(Err(DiskWrite::Busy));
         };
@@ -5577,7 +5581,7 @@ fn open_text_stage(
 /// Publish a disk-path write's staged body. The publication is admitted to
 /// the path, pinned as a classic write's is, and to the folder it publishes
 /// into
-/// ([`DocRegistry::disk_writer`](crate::doc_sessions::DocRegistry::disk_writer)),
+/// ([`DocRegistry::disk_writer`](crate::path_gate::doc_sessions::DocRegistry::disk_writer)),
 /// up to [`DISK_WRITE_ADMISSIONS`] times, each a fresh admission with its
 /// own wait, the staged body kept between them, a hosted write's each by its
 /// call's deadline and in its generation. An admission that finds a session
@@ -5590,7 +5594,7 @@ fn open_text_stage(
 /// repair has still to settle or which is no longer removed, is closed, is
 /// marked by a move or is no longer registered, each a state the path
 /// leaves, ends a hosted write as busy and a classic write as that error
-/// ([`DocRegistry::removal_unsettled`](crate::doc_sessions::DocRegistry::removal_unsettled)).
+/// ([`DocRegistry::removal_unsettled`](crate::path_gate::doc_sessions::DocRegistry::removal_unsettled)).
 /// An entry its look found at the name of a history proved gone, where the
 /// publication would create only, is for a hosted write the create-only
 /// refusal, the write conflict, naming the time of a regular file there and
@@ -5642,7 +5646,7 @@ async fn publish_text(
     request: RequestGone,
     made: &mut Option<MadeFolders>,
 ) -> Result<DiskWrite, DiskWriteError> {
-    use crate::doc_sessions::DiskAdmission;
+    use crate::path_gate::doc_sessions::DiskAdmission;
     let (cutoff, generation) = (stage.cutoff(None), stage.generation());
     let TextStage {
         workspace,
@@ -5687,7 +5691,7 @@ async fn publish_text(
             }
             Ok(DiskAdmission::Unsettled) => {
                 remove_staged(staged).await;
-                let unsettled = crate::doc_sessions::DocRegistry::removal_unsettled();
+                let unsettled = crate::path_gate::doc_sessions::DocRegistry::removal_unsettled();
                 return Err(DiskWriteError::Stage(unsettled));
             }
             Ok(DiskAdmission::NameTaken { mtime_ns }) if hosted.is_some() => {
@@ -6384,8 +6388,8 @@ pub(crate) async fn document_writer(
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
     may_stage: bool,
-) -> Result<Option<crate::doc_sessions::DocWriter>, Response> {
-    use crate::doc_sessions::AttachError;
+) -> Result<Option<crate::path_gate::doc_sessions::DocWriter>, Response> {
+    use crate::path_gate::doc_sessions::AttachError;
 
     let load = crate::routes::run_to_end("document lookup", {
         let (docs, workspace, path) = (
@@ -7018,7 +7022,7 @@ async fn write_via_session(
         content,
         WriteLease::Admitted(held),
         None,
-        crate::doc_sessions::HTTP_CLIENT,
+        crate::path_gate::doc_sessions::HTTP_CLIENT,
         Issue::unbounded(),
     )
     .await
@@ -7103,11 +7107,11 @@ pub(crate) async fn write_session_under(
     mut preconditions: WritePreconditions,
     content: &str,
     lease: WriteLease,
-    accept: Option<&crate::doc_sessions::MergedCheck>,
+    accept: Option<&crate::path_gate::doc_sessions::MergedCheck>,
     author: &str,
     issue: Issue<'_>,
 ) -> SessionWrite {
-    use crate::doc_sessions::DocReplaceOutcome;
+    use crate::path_gate::doc_sessions::DocReplaceOutcome;
 
     if editors_closing(state) {
         return SessionWrite::Frozen;
@@ -7268,7 +7272,7 @@ pub(crate) enum HeldReplace {
     /// closed by the reaper once no page or writer holds it, it owes nothing
     /// and its grace has passed, which leaves its history, if any, at a name
     /// whose file is gone; or a create's
-    /// [`crate::doc_sessions::DocRegistry::prepare_destination`] evicts it
+    /// [`crate::path_gate::doc_sessions::DocRegistry::prepare_destination`] evicts it
     /// and retires its history where its file is gone. A history at a name
     /// whose file is gone is retired by that same `prepare_destination`, so
     /// a caller that found no file at the path creates the file through it
@@ -7325,7 +7329,7 @@ impl HeldReplace {
 /// session's flush and record step have ended. In that task the editors'
 /// freeze is looked at first ([`HeldReplace::Frozen`], whatever holds the
 /// path), then what holds the path
-/// ([`crate::doc_sessions::DocRegistry::held_writer`]), which asks the
+/// ([`crate::path_gate::doc_sessions::DocRegistry::held_writer`]), which asks the
 /// document registry alone: a path no document session and no history
 /// holds is [`HeldReplace::NoSession`], which the caller writes itself,
 /// under its own lease, with its own look at the freeze, and so is a path a
@@ -7367,7 +7371,7 @@ pub(crate) async fn replace_held(
 /// nothing and the session merges it three ways from the durable baseline,
 /// which can keep a page's edits beside the caller's; `accept` is then given
 /// the merged text, once, under the contract
-/// [`crate::doc_sessions::MergedCheck`] states, and its false is
+/// [`crate::path_gate::doc_sessions::MergedCheck`] states, and its false is
 /// [`HeldReplace::Session`] of [`SessionWrite::Refused`] with the stale
 /// outcome, nothing applied, whose [`HeldReplace::refusal`] is the classic
 /// write's 409 `write_conflict`. It is asked also where the merged text is
@@ -7385,7 +7389,7 @@ pub(crate) async fn replace_held_validated(
     held: &crate::path_gate::Lease,
     path: &str,
     text: &str,
-    accept: Box<crate::doc_sessions::MergedCheck>,
+    accept: Box<crate::path_gate::doc_sessions::MergedCheck>,
 ) -> HeldReplace {
     replace_held_checked(state, workspace, held, path, text, Some(accept)).await
 }
@@ -7399,7 +7403,7 @@ async fn replace_held_checked(
     held: &crate::path_gate::Lease,
     path: &str,
     text: &str,
-    accept: Option<Box<crate::doc_sessions::MergedCheck>>,
+    accept: Option<Box<crate::path_gate::doc_sessions::MergedCheck>>,
 ) -> HeldReplace {
     let Ok(cover) = held.covering(&state.gate, path) else {
         return HeldReplace::Uncovered;
@@ -7412,7 +7416,7 @@ async fn replace_held_checked(
             text.to_owned(),
         );
         async move {
-            use crate::doc_sessions::HeldWriter;
+            use crate::path_gate::doc_sessions::HeldWriter;
 
             if editors_closing(&state) {
                 return HeldReplace::Frozen;
@@ -7436,7 +7440,7 @@ async fn replace_held_checked(
                 &text,
                 WriteLease::Held(cover),
                 accept.as_deref(),
-                crate::doc_sessions::HTTP_CLIENT,
+                crate::path_gate::doc_sessions::HTTP_CLIENT,
                 Issue::unbounded(),
             )
             .await;
@@ -7454,7 +7458,7 @@ async fn replace_held_checked(
 /// Write `text` through `session`, the live document session at its path,
 /// as a move's link rewrite of that note ([`rewrite_note`]), under `held`,
 /// a lease the caller holds that covers the path: one update of `$links`
-/// ([`crate::doc_sessions::LINKS_CLIENT`]), claiming the head the rewrite
+/// ([`crate::path_gate::doc_sessions::LINKS_CLIENT`]), claiming the head the rewrite
 /// was computed from ([`AuthorClaims::Links`]: `epoch`, the id of the
 /// session object it read the text from, and `version`, the version it read
 /// there) and naming nothing else. It runs under a share of `held`, kept
@@ -7494,7 +7498,7 @@ async fn replace_held_at(
         text,
         WriteLease::Held(held.share()),
         None,
-        crate::doc_sessions::LINKS_CLIENT,
+        crate::path_gate::doc_sessions::LINKS_CLIENT,
         issue,
     )
     .await
@@ -7978,7 +7982,7 @@ async fn folders_above(
         let (workspace, path) = (Arc::clone(workspace), path.to_owned());
         move || {
             #[cfg(test)]
-            crate::doc_sessions::job_holds::FOLDERS.run(workspace.root(), &path);
+            crate::path_gate::doc_sessions::job_holds::FOLDERS.run(workspace.root(), &path);
             workspace.missing_folders(&path)
         }
     })
@@ -8130,7 +8134,7 @@ fn create_file_sync(
     #[cfg(test)]
     create_race_window::open();
     #[cfg(test)]
-    crate::collab_sessions::worked_on::note(&body.path);
+    crate::path_gate::collab_sessions::worked_on::note(&body.path);
     if body.is_dir {
         // The look above is an early refusal only: the leaf is made by an
         // exclusive mkdir, so an entry of any kind that takes the name after
@@ -8754,10 +8758,10 @@ struct WorkspaceUploadWriter {
     self_writes: Arc<crate::self_writes::SelfWrites>,
     export_job: Option<Arc<crate::window_bus::ExportJob>>,
     source_w: Option<String>,
-    documents: Arc<crate::doc_sessions::DocRegistry>,
+    documents: Arc<crate::path_gate::doc_sessions::DocRegistry>,
     /// The tenant's drawings: a replace of a path a live drawing holds goes
     /// through that drawing's session ([`DrawingUploadFinalizer`]).
-    drawings: Arc<crate::scene_sessions::SceneRegistry>,
+    drawings: Arc<crate::path_gate::scene_sessions::SceneRegistry>,
     /// The tenant the upload is served by, asked again where the upload
     /// would go through a document session ([`Tenancy`]); none for a writer
     /// with no tenant behind it.
@@ -9066,7 +9070,7 @@ enum ParkedCommit {
 /// with its staged body, the last two steps of [`stream_workspace_upload`].
 ///
 /// The path is admitted with the key of the folder it names, `folder`
-/// ([`DocRegistry::upload_writer`](crate::doc_sessions::DocRegistry::upload_writer)),
+/// ([`DocRegistry::upload_writer`](crate::path_gate::doc_sessions::DocRegistry::upload_writer)),
 /// up to [`DISK_WRITE_ADMISSIONS`] times, each a fresh admission with its
 /// own wait, the staged body kept parked between them; only a busy answer
 /// is asked again, and the last is 503 `path_busy`. Each wait is raced
@@ -9098,13 +9102,13 @@ enum ParkedCommit {
 /// off, publish nothing and claim nothing: the lane's 409.
 async fn commit_parked_upload(
     parked: crate::bulk_transfer::ParkedBulkJob<ParkedUpload>,
-    documents: Arc<crate::doc_sessions::DocRegistry>,
-    drawings: Arc<crate::scene_sessions::SceneRegistry>,
+    documents: Arc<crate::path_gate::doc_sessions::DocRegistry>,
+    drawings: Arc<crate::path_gate::scene_sessions::SceneRegistry>,
     commit: WorkspaceUploadCommit,
     folder: &str,
     tracking: UploadTracking<'_>,
 ) -> ParkedCommit {
-    use crate::doc_sessions::{UploadAdmitError, UploadWriter};
+    use crate::path_gate::doc_sessions::{UploadAdmitError, UploadWriter};
 
     let key = parked.staged().lock_key.clone();
     let mut attempts = 0;
@@ -9238,9 +9242,9 @@ async fn commit_parked_upload(
 /// the body to a lane worker that removes it and then releases the slot;
 /// the tracking last.
 struct DiskUploadCommit {
-    path_lock: crate::doc_sessions::DiskWriter,
+    path_lock: crate::path_gate::doc_sessions::DiskWriter,
     claimed: crate::bulk_transfer::ClaimedBulkJob<ParkedUpload>,
-    documents: Arc<crate::doc_sessions::DocRegistry>,
+    documents: Arc<crate::path_gate::doc_sessions::DocRegistry>,
     commit: WorkspaceUploadCommit,
     _tracking: (
         Option<UploadAdmission<UploadReservation>>,
@@ -9324,9 +9328,9 @@ impl DiskUploadCommit {
 /// awaited the path lock on the runtime, never on a lane or pool thread.
 fn commit_disk_upload(
     commit: &WorkspaceUploadCommit,
-    documents: &crate::doc_sessions::DocRegistry,
+    documents: &crate::path_gate::doc_sessions::DocRegistry,
     staged: StagedUpload,
-    path_lock: crate::doc_sessions::DiskWriter,
+    path_lock: crate::path_gate::doc_sessions::DiskWriter,
 ) -> (
     chan_workspace::Result<UploadFileResponse>,
     Option<StagedUpload>,
@@ -9365,8 +9369,11 @@ fn commit_disk_upload(
 /// to load, as a classic write is answered
 /// ([`document_writer`]); an error of the path with no session answers as
 /// every upload answers it.
-fn upload_admission_failure(rel: &str, error: crate::doc_sessions::UploadAdmitError) -> Response {
-    use crate::doc_sessions::{AttachError, UploadAdmitError};
+fn upload_admission_failure(
+    rel: &str,
+    error: crate::path_gate::doc_sessions::UploadAdmitError,
+) -> Response {
+    use crate::path_gate::doc_sessions::{AttachError, UploadAdmitError};
 
     match error {
         UploadAdmitError::Disk(error) => workspace_upload_refusal(rel, &error),
@@ -9399,7 +9406,7 @@ fn upload_incomplete() -> Response {
 const SESSION_UPLOAD_DISPATCHES: usize = 4;
 
 /// A claimed replace's lane job, and the home of its staged body whenever
-/// no session works on it ([`BodyHome`](crate::doc_sessions::BodyHome)).
+/// no session works on it ([`BodyHome`](crate::path_gate::doc_sessions::BodyHome)).
 /// The finalizer and every body taken out share it, so the job, and with it
 /// the lane slot, outlives every use of the body. When the last of them
 /// lets go, on an answer, an unwind or a dropped task alike, a body that
@@ -9411,7 +9418,7 @@ struct ClaimedUpload {
 }
 
 struct Resting {
-    body: Option<crate::doc_sessions::JudgedBody>,
+    body: Option<crate::path_gate::doc_sessions::JudgedBody>,
     rel: String,
     lock_key: String,
     /// Declared last: dropped once [`Drop`] has put the body back in it.
@@ -9439,7 +9446,7 @@ impl ClaimedUpload {
         };
         Some(Arc::new(Self {
             resting: std::sync::Mutex::new(Resting {
-                body: Some(crate::doc_sessions::JudgedBody { staged, judgment }),
+                body: Some(crate::path_gate::doc_sessions::JudgedBody { staged, judgment }),
                 rel,
                 lock_key,
                 claimed,
@@ -9461,22 +9468,24 @@ impl ClaimedUpload {
 
     /// Take the body out for a session to work on; none while one works on
     /// it, and once its publication consumed it.
-    fn body(self: &Arc<Self>) -> Option<crate::doc_sessions::UploadBody> {
+    fn body(self: &Arc<Self>) -> Option<crate::path_gate::doc_sessions::UploadBody> {
         let body = self.resting().body.take()?;
-        let home: Arc<dyn crate::doc_sessions::BodyHome> = Arc::clone(self) as _;
-        Some(crate::doc_sessions::UploadBody::new(body, home))
+        let home: Arc<dyn crate::path_gate::doc_sessions::BodyHome> = Arc::clone(self) as _;
+        Some(crate::path_gate::doc_sessions::UploadBody::new(body, home))
     }
 }
 
-impl crate::doc_sessions::BodyHome for ClaimedUpload {
-    fn rest(&self, body: crate::doc_sessions::JudgedBody) {
+impl crate::path_gate::doc_sessions::BodyHome for ClaimedUpload {
+    fn rest(&self, body: crate::path_gate::doc_sessions::JudgedBody) {
         self.resting().body = Some(body);
     }
 }
 
 impl Drop for Resting {
     fn drop(&mut self) {
-        if let Some(crate::doc_sessions::JudgedBody { staged, judgment }) = self.body.take() {
+        if let Some(crate::path_gate::doc_sessions::JudgedBody { staged, judgment }) =
+            self.body.take()
+        {
             self.claimed.put_back(ParkedUpload::new(StagedUpload {
                 staged,
                 rel: std::mem::take(&mut self.rel),
@@ -9490,10 +9499,10 @@ impl Drop for Resting {
 /// How a claimed replace ended, in its finalizer.
 enum SessionUploadEnd {
     /// As the session that judged it says.
-    Session(crate::doc_sessions::UploadEnd),
+    Session(crate::path_gate::doc_sessions::UploadEnd),
     /// The session it was handed to was closed, or turned removed, and the
     /// path, admitted again, has no session and no history to write through
-    /// ([`UploadWriter::Disk`](crate::doc_sessions::UploadWriter::Disk)):
+    /// ([`UploadWriter::Disk`](crate::path_gate::doc_sessions::UploadWriter::Disk)):
     /// nothing is published, since a claimed job publishes through a
     /// session or not at all.
     NoSession,
@@ -9516,8 +9525,8 @@ enum SessionUploadEnd {
 /// the path's lock; the tracking last.
 struct UploadFinalizer {
     claimed: Arc<ClaimedUpload>,
-    admitted: crate::doc_sessions::SessionUpload,
-    documents: Arc<crate::doc_sessions::DocRegistry>,
+    admitted: crate::path_gate::doc_sessions::SessionUpload,
+    documents: Arc<crate::path_gate::doc_sessions::DocRegistry>,
     commit: WorkspaceUploadCommit,
     _tracking: (
         Option<UploadAdmission<UploadReservation>>,
@@ -9553,7 +9562,7 @@ impl UploadFinalizer {
     /// The body never leaves its home but for a session's work on it
     /// ([`ClaimedUpload`]).
     async fn run(self) -> Response {
-        use crate::doc_sessions::{UploadEnd, UploadRefusal, UploadWriter};
+        use crate::path_gate::doc_sessions::{UploadEnd, UploadRefusal, UploadWriter};
 
         // Bound in the reverse of the order they are let go.
         let Self {
@@ -9714,11 +9723,11 @@ impl UploadFinalizer {
 /// body, resting in its home, to a lane worker that removes it and then
 /// releases the slot; the tracking last.
 struct DrawingUploadFinalizer {
-    path_lock: crate::doc_sessions::DiskWriter,
+    path_lock: crate::path_gate::doc_sessions::DiskWriter,
     claimed: Arc<ClaimedUpload>,
     session: Arc<SceneSession>,
-    drawings: Arc<crate::scene_sessions::SceneRegistry>,
-    documents: Arc<crate::doc_sessions::DocRegistry>,
+    drawings: Arc<crate::path_gate::scene_sessions::SceneRegistry>,
+    documents: Arc<crate::path_gate::doc_sessions::DocRegistry>,
     commit: WorkspaceUploadCommit,
     _tracking: (
         Option<UploadAdmission<UploadReservation>>,
@@ -9895,7 +9904,7 @@ impl DrawingUploadFinalizer {
 fn staged_drawing(
     workspace: &chan_workspace::Workspace,
     rel: &str,
-    body: &crate::doc_sessions::JudgedBody,
+    body: &crate::path_gate::doc_sessions::JudgedBody,
     budget: u64,
 ) -> chan_workspace::Result<(String, Option<FileStat>)> {
     let text = workspace.read_staged_text(&body.staged, budget)?;
@@ -10030,7 +10039,7 @@ impl WorkspaceUploadCommit {
     /// `write_conflict`. Nothing is loaded, recorded or published for it.
     fn tenancy_refusal(
         &self,
-        documents: &crate::doc_sessions::DocRegistry,
+        documents: &crate::path_gate::doc_sessions::DocRegistry,
         rel: &str,
     ) -> Option<Response> {
         let tenancy = if documents.freezes().held() {
@@ -10051,15 +10060,19 @@ impl WorkspaceUploadCommit {
     /// serve: what the tenancy says now, and where it has nothing to say
     /// any more (the close ended meanwhile), a close under way all the
     /// same, since that is what refused the upload.
-    fn unserved(&self, documents: &crate::doc_sessions::DocRegistry, rel: &str) -> Response {
+    fn unserved(
+        &self,
+        documents: &crate::path_gate::doc_sessions::DocRegistry,
+        rel: &str,
+    ) -> Response {
         self.tenancy_refusal(documents, rel)
             .unwrap_or_else(|| editors_frozen_response("upload"))
     }
 
     /// The gate an admission asks before it loads a stored history for this
-    /// upload ([`DocRegistry::upload_writer`](crate::doc_sessions::DocRegistry::upload_writer)),
+    /// upload ([`DocRegistry::upload_writer`](crate::path_gate::doc_sessions::DocRegistry::upload_writer)),
     /// which reads its registry's freeze itself.
-    fn serving(&self) -> crate::doc_sessions::UploadGate {
+    fn serving(&self) -> crate::path_gate::doc_sessions::UploadGate {
         let (tenant, workspace) = (self.tenant.clone(), Arc::clone(&self.workspace));
         Arc::new(move || matches!(Self::asked(tenant.as_ref(), &workspace), Tenancy::Serves))
     }
@@ -11225,7 +11238,8 @@ mod file_browser_listing_tests {
 mod write_tests {
     use super::*;
 
-    type MetaHolds = std::collections::HashMap<std::path::PathBuf, crate::doc_sessions::StoreGate>;
+    type MetaHolds =
+        std::collections::HashMap<std::path::PathBuf, crate::path_gate::doc_sessions::StoreGate>;
     static META_HOLDS: std::sync::LazyLock<std::sync::Mutex<MetaHolds>> =
         std::sync::LazyLock::new(Default::default);
 
@@ -11628,7 +11642,7 @@ mod write_tests {
                 _ => Some(mtime),
             };
             let recorded = if path == "digest.md" { "one\n" } else { text };
-            let epoch = crate::doc_sessions::seed_cold_checkpoint(
+            let epoch = crate::path_gate::doc_sessions::seed_cold_checkpoint(
                 &ws,
                 path,
                 recorded.as_bytes(),
@@ -11688,7 +11702,7 @@ mod write_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_stream_releases_the_guard_and_pin_before_meta_can_block() {
-        use crate::doc_sessions::changes::{replace_diff, UpdateJson};
+        use crate::path_gate::doc_sessions::changes::{replace_diff, UpdateJson};
 
         for (path, text) in [
             ("lf.md", "one\n".to_owned()),
@@ -11702,7 +11716,7 @@ mod write_tests {
             let (_cfg, root, state) = super::doc_divert_tests::divert_app();
             let ws = state.try_workspace().unwrap();
             std::fs::write(root.path().join(path), &text).unwrap();
-            let epoch = crate::doc_sessions::seed_cold_checkpoint(
+            let epoch = crate::path_gate::doc_sessions::seed_cold_checkpoint(
                 &ws,
                 path,
                 text.as_bytes(),
@@ -11730,7 +11744,7 @@ mod write_tests {
                     Ok(())
                 },
             );
-            let (held, gate) = crate::doc_sessions::HeldWrite::new();
+            let (held, gate) = crate::path_gate::doc_sessions::HeldWrite::new();
             META_HOLDS
                 .lock()
                 .unwrap()
@@ -11759,8 +11773,12 @@ mod write_tests {
                     .await
                     .unwrap();
                 assert!(
-                    crate::doc_sessions::flush_session(page.session(), &ws, &state.self_writes)
-                        .await
+                    crate::path_gate::doc_sessions::flush_session(
+                        page.session(),
+                        &ws,
+                        &state.self_writes
+                    )
+                    .await
                 );
                 assert_eq!(ws.read_text(path).unwrap(), "changed\n");
                 drop(page);
@@ -13360,7 +13378,7 @@ mod write_tests {
                 replace_path: None,
                 filename: "stalled.bin".into(),
             };
-            let documents: Arc<crate::doc_sessions::DocRegistry> = Default::default();
+            let documents: Arc<crate::path_gate::doc_sessions::DocRegistry> = Default::default();
             let response = tokio::time::timeout(
                 STALL_HANG_GUARD / 2,
                 crate::path_gate::top_level(stream_workspace_upload(
@@ -14221,7 +14239,7 @@ mod write_tests {
             // Inventory and retirement can each queue separate jobs before
             // publication. Observe the thread at publication itself.
             let path = "created-on-the-pool.md";
-            let worked = crate::collab_sessions::worked_on::watch(path);
+            let worked = crate::path_gate::collab_sessions::worked_on::watch(path);
             let response = crate::state::test_support::assert_uses_blocking_pool(
                 crate::path_gate::top_level(api_create_file(
                     State(state),
@@ -14249,7 +14267,7 @@ mod write_tests {
         one_blocking_thread_runtime().block_on(async {
             let (_cfg, root, state) = super::doc_divert_tests::divert_app();
             let path = "deleted-on-the-pool.md";
-            let worked = crate::collab_sessions::worked_on::watch(path);
+            let worked = crate::path_gate::collab_sessions::worked_on::watch(path);
             let doomed = root.path().join(path);
             std::fs::write(&doomed, "x").unwrap();
             let response = crate::state::test_support::assert_uses_blocking_pool(
@@ -14630,8 +14648,8 @@ pub async fn api_delete_file(
 ///    lease and the holds to the settle.
 /// 6. Where the file left its path (removed, or kept beside its name or in
 ///    the trash by a refused removal), the settle: the documents
-///    ([`crate::doc_sessions::DeleteHold::retire_removed`]), then the
-///    drawings ([`crate::scene_sessions::DeleteHold::retire_removed`]), each
+///    ([`crate::path_gate::doc_sessions::DeleteHold::retire_removed`]), then the
+///    drawings ([`crate::path_gate::scene_sessions::DeleteHold::retire_removed`]), each
 ///    settled whatever failed before it. Any other end lets every hold go
 ///    unsettled, each session as it was.
 ///
@@ -14719,7 +14737,7 @@ async fn delete_file(
     let keys: Vec<String> = paths
         .keys
         .iter()
-        .filter(|key| crate::collab_sessions::at_or_under(key, &path))
+        .filter(|key| crate::path_gate::collab_sessions::at_or_under(key, &path))
         .cloned()
         .collect();
     if let Err(refusal) =
@@ -15057,8 +15075,8 @@ async fn hold_for_delete(
     if_empty: bool,
 ) -> Result<
     (
-        crate::doc_sessions::DeleteHold,
-        crate::scene_sessions::DeleteHold,
+        crate::path_gate::doc_sessions::DeleteHold,
+        crate::path_gate::scene_sessions::DeleteHold,
     ),
     Response,
 > {
@@ -15104,7 +15122,7 @@ fn remove_for_delete(
         return DeleteOutcome::Frozen;
     }
     #[cfg(test)]
-    crate::collab_sessions::worked_on::note(path);
+    crate::path_gate::collab_sessions::worked_on::note(path);
     match removal {
         DeleteRemoval::Discard => {
             use chan_workspace::EmptyRemoval;
@@ -15328,8 +15346,8 @@ enum FolderPlanStop {
 /// Declared so that a value dropped whole
 /// takes the documents' flags back, then the drawings'.
 struct DeleteFlags {
-    documents: Vec<crate::doc_sessions::Leaving>,
-    drawings: Vec<crate::scene_sessions::Leaving>,
+    documents: Vec<crate::path_gate::doc_sessions::Leaving>,
+    drawings: Vec<crate::path_gate::scene_sessions::Leaving>,
 }
 
 impl DeleteFlags {
@@ -15519,9 +15537,9 @@ async fn delete_folder(
 /// flagged as a move flags the sessions it takes: a document under its record
 /// slot, by one deadline for the batch, one admission wait from the start of
 /// the flags, after any push that holds the slot
-/// ([`DocRegistry::prepare_for_move`](crate::doc_sessions::DocRegistry::prepare_for_move)),
+/// ([`DocRegistry::prepare_for_move`](crate::path_gate::doc_sessions::DocRegistry::prepare_for_move)),
 /// and a drawing under its state lock alone, with no wait
-/// ([`SceneRegistry::prepare_for_move`](crate::scene_sessions::SceneRegistry::prepare_for_move)).
+/// ([`SceneRegistry::prepare_for_move`](crate::path_gate::scene_sessions::SceneRegistry::prepare_for_move)).
 /// From its flag on a session refuses a push `moving`, and the flusher's
 /// tick, the reapers and a reconcile leave it as it is. The delete writes no
 /// session and marks none, so text a session holds that its file lacks stays
@@ -15564,7 +15582,7 @@ async fn flag_for_delete(
 /// ([`delete_folder`]), or of a staged delete ([`turn_staged_delete`]), once
 /// its sessions are flagged, under its lease `held`, over `keys`: the
 /// documents' hold
-/// ([`DocRegistry::hold_delete`](crate::doc_sessions::DocRegistry::hold_delete))
+/// ([`DocRegistry::hold_delete`](crate::path_gate::doc_sessions::DocRegistry::hold_delete))
 /// and its recovery check, false answering 500 `document recovery is
 /// unsettled`, as a file's delete answers it. The hold is let go right after
 /// that look, whatever it answered, every io lock and record slot with its
@@ -15692,7 +15710,7 @@ fn remove_folder(
     reservation: chan_workspace::RemovalReservation,
 ) -> (crate::path_gate::Lease, FolderRemoved) {
     #[cfg(test)]
-    crate::collab_sessions::worked_on::note(path);
+    crate::path_gate::collab_sessions::worked_on::note(path);
     let removed = match workspace.remove_planned(plan, reservation) {
         Ok(_) => FolderRemoved::Removed,
         Err(refused) => match kept_after_refusal(path, "folder", refused) {
@@ -15752,17 +15770,17 @@ fn kept_after_refusal(
 /// every flag still set, each session settled whatever failed before it. The
 /// documents first: their hold over `keys`, the keys at or under the folder or
 /// the file
-/// ([`DocRegistry::hold_delete`](crate::doc_sessions::DocRegistry::hold_delete)),
+/// ([`DocRegistry::hold_delete`](crate::path_gate::doc_sessions::DocRegistry::hold_delete)),
 /// settled as a file's delete settles them
-/// ([`crate::doc_sessions::DeleteHold::retire_removed`]): a document with
+/// ([`crate::path_gate::doc_sessions::DeleteHold::retire_removed`]): a document with
 /// text its file lacks enters the conflict over the removal, keeps its text
 /// and records it; a clean one is removed, its pages hear `removed` and its
 /// history is retired; one already removed stays so; each cold path's
 /// history is retired. Then the documents' flags go. Then the drawings'
 /// flags turn into the delete's hold of them
-/// ([`SceneRegistry::hold_flagged`](crate::scene_sessions::SceneRegistry::hold_flagged)),
+/// ([`SceneRegistry::hold_flagged`](crate::path_gate::scene_sessions::SceneRegistry::hold_flagged)),
 /// settled as a file's delete settles them
-/// ([`crate::scene_sessions::DeleteHold::retire_removed`]), each flag going
+/// ([`crate::path_gate::scene_sessions::DeleteHold::retire_removed`]), each flag going
 /// after its session's state. So no flag goes before its session's state
 /// says where its file went. Answers the first failure, the documents' ahead
 /// of the drawings'.
@@ -16179,7 +16197,7 @@ async fn turn_staged_delete(
     let keys: Vec<String> = paths
         .keys
         .iter()
-        .filter(|key| crate::collab_sessions::at_or_under(key, path))
+        .filter(|key| crate::path_gate::collab_sessions::at_or_under(key, path))
         .cloned()
         .collect();
     if let Err(refusal) =
@@ -16585,7 +16603,7 @@ fn publish_staged_removal(
     staged: chan_workspace::StagedRemoval,
 ) -> StagedPublished {
     #[cfg(test)]
-    crate::collab_sessions::worked_on::note(path);
+    crate::path_gate::collab_sessions::worked_on::note(path);
     match workspace.remove_staged(plan, staged) {
         Ok(issued) => StagedPublished::Issued(issued),
         Err(refused) => {
@@ -17040,7 +17058,7 @@ async fn admit_mutation(
 /// ([`prepare_destination`]), and stop at the first refusal, before any
 /// later path is looked at. A path a live session holds with text its file
 /// lacks
-/// ([`Destination::Occupied`](crate::doc_sessions::Destination::Occupied))
+/// ([`Destination::Occupied`](crate::path_gate::doc_sessions::Destination::Occupied))
 /// is noted and the next is prepared; once every path is prepared, any
 /// noted refuses the request, naming each in key order, nothing `done`
 /// (`moved` or `copied`, [`occupied_destinations_refusal`]), before anything
@@ -17057,7 +17075,7 @@ async fn prepare_destinations(
     for path in &paths.keys {
         if items
             .iter()
-            .any(|item| crate::collab_sessions::at_or_under(path, &item.to))
+            .any(|item| crate::path_gate::collab_sessions::at_or_under(path, &item.to))
             && prepare_destination(state, workspace, path, &paths.lease, what).await?
         {
             occupied.push(path.clone());
@@ -17073,16 +17091,16 @@ async fn prepare_destinations(
 /// Prepare `path`, at or under the destination of a create, a move or a
 /// copy, for what lands there, under `lease`, the mutation's: the document
 /// registry's preparation
-/// ([`DocRegistry::prepare_destination`](crate::doc_sessions::DocRegistry::prepare_destination)),
+/// ([`DocRegistry::prepare_destination`](crate::path_gate::doc_sessions::DocRegistry::prepare_destination)),
 /// and then, only where that found the path ready, the drawing registry's
-/// ([`SceneRegistry::prepare_destination`](crate::scene_sessions::SceneRegistry::prepare_destination)).
+/// ([`SceneRegistry::prepare_destination`](crate::path_gate::scene_sessions::SceneRegistry::prepare_destination)).
 /// Answers whether a live session of either kind holds the path with text
 /// its file lacks
-/// ([`Destination::Occupied`](crate::doc_sessions::Destination::Occupied)),
+/// ([`Destination::Occupied`](crate::path_gate::doc_sessions::Destination::Occupied)),
 /// which leaves that session as it was. A refusal is the route's answer: an
 /// error as the route answers it ([`err_from`]), a drawing another token
 /// holds 503 `path_busy`, and editors found frozen
-/// ([`Destination::Frozen`](crate::doc_sessions::Destination::Frozen)) the
+/// ([`Destination::Frozen`](crate::path_gate::doc_sessions::Destination::Frozen)) the
 /// route's own frozen answer, 503 with `Retry-After`, naming `what` it did
 /// not apply ([`editors_frozen_response`]).
 async fn prepare_destination(
@@ -17092,7 +17110,7 @@ async fn prepare_destination(
     lease: &crate::path_gate::Lease,
     what: &str,
 ) -> Result<bool, Response> {
-    use crate::doc_sessions::Destination;
+    use crate::path_gate::doc_sessions::Destination;
     match state
         .doc_sessions
         .prepare_destination(path, workspace, lease)
@@ -17131,7 +17149,7 @@ async fn write_sessions_a_copy_reads(
     let sources = paths.keys.iter().filter(|path| {
         items
             .iter()
-            .any(|item| crate::collab_sessions::at_or_under(path, &item.from))
+            .any(|item| crate::path_gate::collab_sessions::at_or_under(path, &item.from))
     });
     for path in sources {
         state
@@ -17148,8 +17166,8 @@ async fn write_sessions_a_copy_reads(
 
 use chan_workspace::workspace::RenameDestination;
 
-/// A move's token on a session ([`crate::doc_sessions::Leaving`],
-/// [`crate::scene_sessions::Leaving`]), and whether the move's write of the
+/// A move's token on a session ([`crate::path_gate::doc_sessions::Leaving`],
+/// [`crate::path_gate::scene_sessions::Leaving`]), and whether the move's write of the
 /// session turned the token's flag into its mark
 /// ([`write_sessions_a_move_takes`]).
 struct Taken<T> {
@@ -17185,10 +17203,10 @@ impl<T> Taken<T> {
 /// tree. A folder's token, a plan and a planned session object let go of
 /// nothing.
 struct MoveHold {
-    documents: Vec<Taken<crate::doc_sessions::Leaving>>,
-    drawings: Vec<Taken<crate::scene_sessions::Leaving>>,
-    documents_io: Vec<crate::doc_sessions::MoveIo>,
-    drawings_io: Vec<crate::scene_sessions::MoveIo>,
+    documents: Vec<Taken<crate::path_gate::doc_sessions::Leaving>>,
+    drawings: Vec<Taken<crate::path_gate::scene_sessions::Leaving>>,
+    documents_io: Vec<crate::path_gate::doc_sessions::MoveIo>,
+    drawings_io: Vec<crate::path_gate::scene_sessions::MoveIo>,
     folders: Vec<chan_workspace::OwnedFolder>,
     plans: Vec<chan_workspace::RenamePlan>,
     /// Every live document session at an indexable text path the registry
@@ -17252,8 +17270,8 @@ impl MoveHold {
 /// each taking its hold back; the provisional registration; the fenced value
 /// last, whose claim lowers the fences. The folders are left where they are.
 struct TurnedMove {
-    documents: Vec<Taken<crate::doc_sessions::Leaving>>,
-    drawings: Vec<Taken<crate::scene_sessions::Leaving>>,
+    documents: Vec<Taken<crate::path_gate::doc_sessions::Leaving>>,
+    drawings: Vec<Taken<crate::path_gate::scene_sessions::Leaving>>,
     folders: Vec<chan_workspace::OwnedFolder>,
     plans: Vec<chan_workspace::RenamePlan>,
     /// As [`MoveHold`]'s: every live document session at an indexable text
@@ -17269,8 +17287,8 @@ struct TurnedMove {
 /// its path gone stays removed and tells its pages so, and every other
 /// session is as it was before the move's flag.
 fn settle_tokens(
-    documents: Vec<Taken<crate::doc_sessions::Leaving>>,
-    drawings: Vec<Taken<crate::scene_sessions::Leaving>>,
+    documents: Vec<Taken<crate::path_gate::doc_sessions::Leaving>>,
+    drawings: Vec<Taken<crate::path_gate::scene_sessions::Leaving>>,
     gone: impl Fn(&str) -> bool,
 ) {
     for taken in documents {
@@ -17315,7 +17333,7 @@ async fn reenter_for_renames(
 /// this order: a close of the editors under way, answered as frozen
 /// ([`editors_frozen_response`]); each token whose write marked its session,
 /// the documents' then the drawings', which must still own that mark
-/// ([`crate::doc_sessions::Leaving::owns_mark`]); the lease, which must hold
+/// ([`crate::path_gate::doc_sessions::Leaving::owns_mark`]); the lease, which must hold
 /// the key of both ends of every item; and the tenant's inventory at or under
 /// both ends of every item, which must be a subset of the sealed keys
 /// ([`AppState::inventory_stands`]). A lost mark, an end not held and an
@@ -17865,10 +17883,10 @@ async fn replan_links(
 /// drawing: a document under its record slot by one deadline for the batch,
 /// the earlier of one admission wait from the start of the flags and
 /// `cutoff`, the move's ([`MOVE_CUTOFF`]), after any push that holds the slot
-/// ([`DocRegistry::prepare_for_move`](crate::doc_sessions::DocRegistry::prepare_for_move)),
+/// ([`DocRegistry::prepare_for_move`](crate::path_gate::doc_sessions::DocRegistry::prepare_for_move)),
 /// and a drawing under its state lock alone, which a canvas's push holds to
 /// its end, with no wait
-/// ([`SceneRegistry::prepare_for_move`](crate::scene_sessions::SceneRegistry::prepare_for_move)).
+/// ([`SceneRegistry::prepare_for_move`](crate::path_gate::scene_sessions::SceneRegistry::prepare_for_move)).
 /// A push read after its flag is refused `moving` and stays unsent in its
 /// page or canvas, which dials again and meets the session once the move
 /// settles it, and one committed before it is in the moved file. A slot not
@@ -17896,7 +17914,7 @@ async fn write_sessions_a_move_takes(
         .filter(|path| {
             items
                 .iter()
-                .any(|item| crate::collab_sessions::at_or_under(path, &item.from))
+                .any(|item| crate::path_gate::collab_sessions::at_or_under(path, &item.from))
         })
         .cloned()
         .collect();
@@ -17991,13 +18009,13 @@ async fn write_sessions_a_move_takes(
                 .await
                 .map_err(|error| err_from(&error))?
             {
-                crate::doc_sessions::MoveWrite::Marked(io) => {
+                crate::path_gate::doc_sessions::MoveWrite::Marked(io) => {
                     taken.marked = true;
                     hold.documents_io.push(io);
                 }
-                crate::doc_sessions::MoveWrite::Unwritten => held_back = true,
-                crate::doc_sessions::MoveWrite::Unproven => unproven.push(path.clone()),
-                crate::doc_sessions::MoveWrite::Nothing => {}
+                crate::path_gate::doc_sessions::MoveWrite::Unwritten => held_back = true,
+                crate::path_gate::doc_sessions::MoveWrite::Unproven => unproven.push(path.clone()),
+                crate::path_gate::doc_sessions::MoveWrite::Nothing => {}
             }
         }
         if let Some(taken) = drawings.next_if(|taken| taken.token.path() == path.as_str()) {
@@ -18012,12 +18030,12 @@ async fn write_sessions_a_move_takes(
                 .await
                 .map_err(|error| err_from(&error))?
             {
-                crate::scene_sessions::MoveWrite::Marked(io) => {
+                crate::path_gate::scene_sessions::MoveWrite::Marked(io) => {
                     taken.marked = true;
                     hold.drawings_io.push(io);
                 }
-                crate::scene_sessions::MoveWrite::Unwritten => held_back = true,
-                crate::scene_sessions::MoveWrite::Nothing => {}
+                crate::path_gate::scene_sessions::MoveWrite::Unwritten => held_back = true,
+                crate::path_gate::scene_sessions::MoveWrite::Nothing => {}
             }
         }
         if held_back {
@@ -18036,10 +18054,10 @@ async fn write_sessions_a_move_takes(
 /// The session objects a move's planning of its link rewrite captures
 /// ([`seal_move`], [`replan_links`]), each held weak by its path: every live
 /// document session the registry holds at an indexable text path
-/// ([`DocRegistry::live_sessions`](crate::doc_sessions::DocRegistry::live_sessions)),
+/// ([`DocRegistry::live_sessions`](crate::path_gate::doc_sessions::DocRegistry::live_sessions)),
 /// and the session the registry holds at each path of `marked` that is
 /// indexable text
-/// ([`DocRegistry::get`](crate::doc_sessions::DocRegistry::get)), the
+/// ([`DocRegistry::get`](crate::path_gate::doc_sessions::DocRegistry::get)), the
 /// sources whose sessions this move's write marked
 /// ([`write_sessions_a_move_takes`]). Planning takes as live each note one
 /// of them is at, and the note's visit compares the session it meets with
@@ -18053,7 +18071,7 @@ async fn write_sessions_a_move_takes(
 /// sessions, then each one's state lock with the map lock let go, then the
 /// map lock again for each marked path.
 fn planned_sessions(
-    sessions: &crate::doc_sessions::DocRegistry,
+    sessions: &crate::path_gate::doc_sessions::DocRegistry,
     marked: &[String],
 ) -> std::collections::HashMap<String, std::sync::Weak<DocSession>> {
     let mut planned: std::collections::HashMap<_, _> = sessions
@@ -18348,7 +18366,7 @@ struct MovedLinks {
 /// session objects planning captured, held weak by path, less those at a
 /// file a renamed item moved ([`finish_move`]); and the live documents the
 /// registry holds as the pass begins, read once, before any target is taken
-/// ([`DocRegistry::live_sessions`](crate::doc_sessions::DocRegistry::live_sessions)),
+/// ([`DocRegistry::live_sessions`](crate::path_gate::doc_sessions::DocRegistry::live_sessions)),
 /// each at an indexable text path neither names, one attached since
 /// planning, so a note whose only link to an old path is an edit its file
 /// lacks, or a link of its file the graph does not hold, is visited as well,
@@ -18365,7 +18383,7 @@ struct MovedLinks {
 /// planning judged at its path, held open, a moved file's across its rename)
 /// is first loaded from its stored history where one holds it with no live
 /// session
-/// ([`DocRegistry::http_writer`](crate::doc_sessions::DocRegistry::http_writer)),
+/// ([`DocRegistry::http_writer`](crate::path_gate::doc_sessions::DocRegistry::http_writer)),
 /// then visited only as the file that pin holds, and written through the live
 /// session the registry holds at its path at its visit where there is one,
 /// one so loaded among them, else on the disk where no history holds it,
@@ -18718,7 +18736,7 @@ enum NoteRewrite {
 /// seams `move_rewrite_hold`, then `move_rewrite_pin_drop`, which lets a
 /// pinned target's pin go, with nothing of the gate held. One admission of
 /// the note's exact key alone with the path's history pin
-/// ([`DocRegistry::admit_write`](crate::doc_sessions::DocRegistry::admit_write):
+/// ([`DocRegistry::admit_write`](crate::path_gate::doc_sessions::DocRegistry::admit_write):
 /// [`crate::path_gate::Op::Write`], no folder's key, no claim), made in
 /// `generation`, the move's, whose deadline is the earlier of one admission
 /// wait and `cutoff`, the move's ([`MOVE_CUTOFF`]), and whose pin a prefix
@@ -18731,7 +18749,7 @@ enum NoteRewrite {
 ///
 /// A note visited as pinned is first looked up for its write before anything
 /// of the gate is had for it
-/// ([`DocRegistry::http_writer`](crate::doc_sessions::DocRegistry::http_writer)):
+/// ([`DocRegistry::http_writer`](crate::path_gate::doc_sessions::DocRegistry::http_writer)):
 /// a live session at it, a removed one included, is pinned at once; a path
 /// with no stored history and no recovery mark is answered with nothing
 /// admitted; and a stored history with no live session is loaded detached, by
@@ -18758,12 +18776,12 @@ enum NoteRewrite {
 /// replace.
 ///
 /// A live note is then looked up under that admission
-/// ([`DocRegistry::held_writer`](crate::doc_sessions::DocRegistry::held_writer)),
+/// ([`DocRegistry::held_writer`](crate::path_gate::doc_sessions::DocRegistry::held_writer)),
 /// which admits nothing, waited for no longer than the cutoff, as every new
 /// wait of the visit is: both of the lookup's waits, for the history
 /// index's inventory and for its look at the path's history, leave nothing
 /// done when dropped, as a hosted call's lookup drops them
-/// ([`DocRegistry::http_writer`](crate::doc_sessions::DocRegistry::http_writer)),
+/// ([`DocRegistry::http_writer`](crate::path_gate::doc_sessions::DocRegistry::http_writer)),
 /// so the visit never holds the note's key past the cutoff while it waits.
 /// A lookup not answered by then is `Busy`, nothing written. A live session
 /// that is not removed is pinned, so the reaper leaves it while the visit
@@ -18836,7 +18854,7 @@ async fn rewrite_note(
     generation: u64,
     cutoff: tokio::time::Instant,
 ) -> Result<NoteRewrite, crate::routes::BlockingTaskFailed> {
-    use crate::doc_sessions::{AttachError, HeldWriter};
+    use crate::path_gate::doc_sessions::{AttachError, HeldWriter};
     use chan_workspace::{ChanError, RewriteStep};
     use std::ops::ControlFlow;
     // A pinned note a stored history holds with no live session is loaded
@@ -19131,7 +19149,7 @@ fn no_regular_file_at(
 /// moved file is visited at its new path by its pin; each token settled
 /// with whether its path is in `gone`; each path of `gone` retired under the
 /// lease
-/// ([`DocRegistry::retire_removed`](crate::doc_sessions::DocRegistry::retire_removed)),
+/// ([`DocRegistry::retire_removed`](crate::path_gate::doc_sessions::DocRegistry::retire_removed)),
 /// every path tried and the last error kept; where no rename answered true,
 /// the folders the move made taken back by one job of the blocking pool that
 /// holds a share of the lease ([`take_back_folders`]), awaited, a job that
@@ -19205,7 +19223,9 @@ async fn finish_move(
             fenced
                 .sealed_keys()
                 .iter()
-                .filter(move |path| crate::collab_sessions::at_or_under(path, plan.from_path()))
+                .filter(move |path| {
+                    crate::path_gate::collab_sessions::at_or_under(path, plan.from_path())
+                })
                 .cloned()
         })
         .collect();
@@ -19332,7 +19352,7 @@ fn unwritten_edits_refusal(paths: &[String]) -> Response {
 /// The `409 unwritten_edits` refusal of a create, a move or a copy whose
 /// destination `paths`, in key order, live sessions hold with edits their
 /// files lack
-/// ([`Destination::Occupied`](crate::doc_sessions::Destination::Occupied)):
+/// ([`Destination::Occupied`](crate::path_gate::doc_sessions::Destination::Occupied)):
 /// nothing was `done` (`created`, `moved` or `copied`). It has the status,
 /// the code and the `paths` of [`unwritten_edits_refusal`], so a page meets
 /// no new code, and words of its own, since the edits held are not the
@@ -20344,15 +20364,15 @@ impl TransferPlan {
 /// The first pair of a transfer's move `items`, in request order, whose
 /// sources overlap: the first item whose source is at or under an earlier
 /// item's source, or holds it (the same path, or one under the other on a
-/// component boundary, [`crate::collab_sessions::at_or_under`]), with that
+/// component boundary, [`crate::path_gate::collab_sessions::at_or_under`]), with that
 /// earlier one, the outer path first. Two such sources would move one entry
 /// twice, since a folder's plan holds the files under it when it is made.
 fn overlapping_sources(items: &[TransferItem]) -> Option<(&str, &str)> {
     items.iter().enumerate().find_map(|(index, item)| {
         items[..index].iter().find_map(|earlier| {
-            if crate::collab_sessions::at_or_under(&item.from, &earlier.from) {
+            if crate::path_gate::collab_sessions::at_or_under(&item.from, &earlier.from) {
                 Some((earlier.from.as_str(), item.from.as_str()))
-            } else if crate::collab_sessions::at_or_under(&earlier.from, &item.from) {
+            } else if crate::path_gate::collab_sessions::at_or_under(&earlier.from, &item.from) {
                 Some((item.from.as_str(), earlier.from.as_str()))
             } else {
                 None
@@ -20805,7 +20825,7 @@ mod doc_divert_tests {
         api_read_file, api_write_file as api_write_file_raw, download_path_sync,
         stream_binary_download, DownloadPayload, ReadFileQuery, WriteBody, WriteFileQuery,
     };
-    use crate::doc_sessions::changes::{replace_diff, UpdateJson};
+    use crate::path_gate::doc_sessions::changes::{replace_diff, UpdateJson};
     use crate::state::test_support::workspace_app_state;
     use crate::state::AppState;
 
@@ -20998,7 +21018,7 @@ mod doc_divert_tests {
             let (release, release_rx) = tokio::sync::oneshot::channel();
             state
                 .doc_sessions
-                .test_hold_next_build(crate::doc_sessions::RecordGate {
+                .test_hold_next_build(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
                 });
@@ -21141,9 +21161,9 @@ mod doc_divert_tests {
             .unwrap();
         let status = response.status();
         let body = body_json(response).await;
-        let record = crate::doc_sessions::recovery::read(
+        let record = crate::path_gate::doc_sessions::recovery::read(
             &workspace,
-            crate::doc_sessions::recovery::RecoveryKind::Document,
+            crate::path_gate::doc_sessions::recovery::RecoveryKind::Document,
             "a.md",
         );
         assert_eq!(
@@ -21152,7 +21172,10 @@ mod doc_divert_tests {
                 body["current_authority_epoch"].as_str().map(str::to_string),
                 workspace.read_text("a.md").unwrap(),
                 second.session().http_read_view().content,
-                matches!(record, Ok(crate::doc_sessions::recovery::Stored::Missing)),
+                matches!(
+                    record,
+                    Ok(crate::path_gate::doc_sessions::recovery::Stored::Missing)
+                ),
             ),
             (
                 StatusCode::CONFLICT,
@@ -23211,7 +23234,7 @@ mod doc_divert_tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let record: crate::doc_sessions::recovery::RecoveryRecord =
+        let record: crate::path_gate::doc_sessions::recovery::RecoveryRecord =
             serde_json::from_value(serde_json::json!({
                 "format": 1,
                 "kind": "document",
@@ -23236,7 +23259,7 @@ mod doc_divert_tests {
                 },
             }))
             .expect("a record");
-        let stored = crate::doc_sessions::recovery::store_reported(workspace, &record);
+        let stored = crate::path_gate::doc_sessions::recovery::store_reported(workspace, &record);
         assert!(
             matches!(stored, chan_workspace::sidecar_store::Outcome::Done(())),
             "{stored:?}"
@@ -23781,7 +23804,7 @@ mod doc_divert_tests {
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
-        let (crate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
+        let (crate::path_gate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
             .doc_sessions
             .test_write_for_move("a.md", &workspace, &state.self_writes)
             .await
@@ -24815,7 +24838,7 @@ mod doc_divert_tests {
                 let before = workspace.stat("a.md").unwrap().mtime_ns.unwrap();
                 let (entered, at_gate) = tokio::sync::oneshot::channel();
                 let (release, released) = tokio::sync::oneshot::channel();
-                session.test_hold_next_write(crate::doc_sessions::RecordGate {
+                session.test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                     entered,
                     release: released,
                 });
@@ -24926,7 +24949,7 @@ mod doc_divert_tests {
         let (entered, at_gate) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         page.session()
-            .test_hold_next_write(crate::doc_sessions::RecordGate {
+            .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -24961,7 +24984,7 @@ mod doc_divert_tests {
     async fn attached_note(
         state: &Arc<AppState>,
         text: &str,
-    ) -> (crate::doc_sessions::DocAttachHandle, Value) {
+    ) -> (crate::path_gate::doc_sessions::DocAttachHandle, Value) {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("n.md", text).unwrap();
         let mut handle = state
@@ -25388,8 +25411,8 @@ mod scene_divert_tests {
     async fn conflicted_note_and_board(
         state: &std::sync::Arc<crate::state::AppState>,
     ) -> (
-        crate::doc_sessions::DocAttachHandle,
-        crate::scene_sessions::SceneAttachHandle,
+        crate::path_gate::doc_sessions::DocAttachHandle,
+        crate::path_gate::scene_sessions::SceneAttachHandle,
     ) {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
@@ -25656,7 +25679,7 @@ mod scene_divert_tests {
         let version = session.http_write_view().authority_version;
         let (entered, at_commit) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
-        session.test_hold_next_push_commit(crate::doc_sessions::RecordGate {
+        session.test_hold_next_push_commit(crate::path_gate::doc_sessions::RecordGate {
             entered,
             release: released,
         });
@@ -25868,13 +25891,16 @@ mod scene_divert_tests {
             .session()
             .reload_conflict(
                 &workspace,
-                &crate::collab_sessions::Freezes::default(),
-                &crate::collab_sessions::ChosenOver::UNNAMED,
+                &crate::path_gate::collab_sessions::Freezes::default(),
+                &crate::path_gate::collab_sessions::ChosenOver::UNNAMED,
             )
             .await;
         assert_eq!(
             (reloaded, canvas.session().http_read_view().disk_conflicted),
-            (crate::collab_sessions::Resolution::Resolved, false),
+            (
+                crate::path_gate::collab_sessions::Resolution::Resolved,
+                false
+            ),
             "fixture: the conflict ended while the write waited"
         );
         drop(key);
@@ -26152,7 +26178,7 @@ mod scene_divert_tests {
 
     /// The ids of a drawing session's elements that are not deleted, from its
     /// file form.
-    fn scene_ids(canvas: &crate::scene_sessions::SceneAttachHandle) -> Vec<String> {
+    fn scene_ids(canvas: &crate::path_gate::scene_sessions::SceneAttachHandle) -> Vec<String> {
         let scene: Value =
             serde_json::from_str(&canvas.session().http_read_view().content).unwrap();
         let mut ids: Vec<String> = scene["elements"]
@@ -26470,8 +26496,8 @@ mod scene_divert_tests {
         state: &std::sync::Arc<crate::state::AppState>,
         root: &std::path::Path,
     ) -> (
-        crate::doc_sessions::DocAttachHandle,
-        crate::scene_sessions::SceneAttachHandle,
+        crate::path_gate::doc_sessions::DocAttachHandle,
+        crate::path_gate::scene_sessions::SceneAttachHandle,
     ) {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
@@ -27205,7 +27231,7 @@ mod scene_divert_tests {
             };
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            let gate = crate::doc_sessions::RecordGate {
+            let gate = crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             };
@@ -27857,7 +27883,7 @@ mod scene_divert_tests {
                     &workspace,
                     "n.md",
                     "win-3",
-                    Some(crate::doc_sessions::Resume {
+                    Some(crate::path_gate::doc_sessions::Resume {
                         version: doc.session().http_read_view().authority_version,
                         epoch: Some(&epoch),
                     }),
@@ -27984,7 +28010,7 @@ mod scene_divert_tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         doc.session()
-            .test_hold_next_write(crate::doc_sessions::RecordGate {
+            .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -28914,10 +28940,12 @@ mod text_safety_tests {
     use super::doc_divert_tests::{body_json, divert_app, http};
     use super::scene_divert_tests::resolve_over;
     use super::WriteFileQuery;
-    use crate::collab_sessions::{DraftCause, RecoveryNotice};
-    use crate::doc_sessions::changes::UpdateJson;
-    use crate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry, DocSession, HeldWrite};
     use crate::extract::Path as AxumPath;
+    use crate::path_gate::collab_sessions::{DraftCause, RecoveryNotice};
+    use crate::path_gate::doc_sessions::changes::UpdateJson;
+    use crate::path_gate::doc_sessions::{
+        flush_session, DocAttachHandle, DocRegistry, DocSession, HeldWrite,
+    };
     use crate::state::AppState;
 
     fn update(client: &str, changes: Value) -> UpdateJson {
@@ -29500,9 +29528,16 @@ mod text_safety_tests {
         let path = path.to_owned();
         workspace.write_text(&path, "same").unwrap();
         let stat = workspace.stat(&path).unwrap();
-        let id =
-            crate::doc_sessions::seed_cold_checkpoint(&workspace, &path, b"same", stat.mtime_ns, 7);
-        let read = move || crate::doc_sessions::cold_authority(&workspace, &path, "same", &stat);
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            &path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        let read = move || {
+            crate::path_gate::doc_sessions::cold_authority(&workspace, &path, "same", &stat)
+        };
         assert_eq!(read(), Some((id, 7)));
         read
     }
@@ -29517,7 +29552,7 @@ mod text_safety_tests {
     }
 
     async fn check_replacement(method: &str, reap: bool) {
-        use crate::doc_sessions::{OutItem, PushError, Resume};
+        use crate::path_gate::doc_sessions::{OutItem, PushError, Resume};
         use crate::routes::doc::WireUpdate;
 
         fn opening(handle: &mut DocAttachHandle) -> Value {
@@ -29553,7 +29588,8 @@ mod text_safety_tests {
         .unwrap();
         assert!(flush_session(old.session(), &workspace, &state.self_writes).await);
         let stat = workspace.stat(path).unwrap();
-        let history = || crate::doc_sessions::cold_authority(&workspace, path, "same!", &stat);
+        let history =
+            || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "same!", &stat);
         let old = if reap {
             drop(old);
             docs.test_reap_detached(path);
@@ -29677,7 +29713,7 @@ mod text_safety_tests {
         assert!(status.is_server_error(), "{body}");
         assert!(!workspace.try_exists("a.md").unwrap());
         assert_eq!(
-            crate::doc_sessions::cold_authority(&workspace, "a.md", "helloY", &stat),
+            crate::path_gate::doc_sessions::cold_authority(&workspace, "a.md", "helloY", &stat),
             Some((epoch.clone(), 1)),
             "the failed probe left the old selector on disk"
         );
@@ -31159,7 +31195,7 @@ mod text_safety_tests {
                 .doc_sessions
                 .attach(&workspace, "f/a.md", "w-again", None)
                 .await,
-            Err(crate::doc_sessions::AttachError::Busy)
+            Err(crate::path_gate::doc_sessions::AttachError::Busy)
         );
         let document = (document, start.elapsed() >= ADMISSION_WAIT);
         let start = std::time::Instant::now();
@@ -31168,7 +31204,7 @@ mod text_safety_tests {
                 .scene_sessions
                 .attach(&workspace, "f/b.excalidraw", "w-again")
                 .await,
-            Err(crate::scene_sessions::AttachError::Busy)
+            Err(crate::path_gate::scene_sessions::AttachError::Busy)
         );
         let drawing = (drawing, start.elapsed() >= ADMISSION_WAIT);
         held.release();
@@ -33225,9 +33261,16 @@ mod text_safety_tests {
         workspace.write_text(&path, "same").unwrap();
         backdate(workspace.root(), &path);
         let stat = workspace.stat(&path).unwrap();
-        let id =
-            crate::doc_sessions::seed_cold_checkpoint(&workspace, &path, b"same", stat.mtime_ns, 7);
-        let read = move || crate::doc_sessions::cold_authority(&workspace, &path, "same", &stat);
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            &path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        let read = move || {
+            crate::path_gate::doc_sessions::cold_authority(&workspace, &path, "same", &stat)
+        };
         assert_eq!(read(), Some((id, 7)));
         read
     }
@@ -34876,8 +34919,13 @@ mod text_safety_tests {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("n.md", "same").unwrap();
         let time = stamp_past_mtime(root.path(), "n.md");
-        let id =
-            crate::doc_sessions::seed_cold_checkpoint(&workspace, "n.md", b"same", Some(time), 7);
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "n.md",
+            b"same",
+            Some(time),
+            7,
+        );
         let uri = format!("/api/fs/n.md?expected_mtime_ns={time}");
         let (page, _frames, _) = attach_page(&state, "n.md", "reader").await;
         workspace.write_text("n.md", "swap").unwrap();
@@ -34919,8 +34967,12 @@ mod text_safety_tests {
             let (_cfg, _root, state) = divert_app();
             let workspace = state.try_workspace().unwrap();
             workspace.write_text("n.md", "base").unwrap();
-            crate::doc_sessions::leave_dirty_record_in(&workspace, "n.md", json!([[4, "mine"]]))
-                .await;
+            crate::path_gate::doc_sessions::leave_dirty_record_in(
+                &workspace,
+                "n.md",
+                json!([[4, "mine"]]),
+            )
+            .await;
             workspace.write_text("n.md", "theirs").unwrap();
             let route = "/api/session-conflicts/resolve";
             let mut choice = json!({"path":"./n.md","action":action,"authority_epoch":"wrong"});
@@ -34959,7 +35011,7 @@ mod text_safety_tests {
             let (entered, waiting) = tokio::sync::oneshot::channel();
             let (release, resume) = tokio::sync::oneshot::channel();
             page.session()
-                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                     entered,
                     release: resume,
                 });
@@ -35002,8 +35054,13 @@ mod text_safety_tests {
         workspace.write_text("n.md", "base").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         let (put, body) = put_judged_at_start(&state, root.path(), token).await;
-        let id =
-            crate::doc_sessions::seed_cold_checkpoint(&workspace, "n.md", b"base", Some(token), 7);
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "n.md",
+            b"base",
+            Some(token),
+            7,
+        );
         let (status, body) = finish_answered(put, body, "lost").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(workspace.read_text("n.md").unwrap(), "base");
@@ -35272,7 +35329,7 @@ mod text_safety_tests {
         state: &Arc<AppState>,
         path: &str,
     ) -> (
-        crate::scene_sessions::SceneAttachHandle,
+        crate::path_gate::scene_sessions::SceneAttachHandle,
         UnboundedReceiver<String>,
     ) {
         let workspace = state.try_workspace().unwrap();
@@ -35303,13 +35360,13 @@ mod text_safety_tests {
     /// that reaches it goes on at once: the gate, and the end that says
     /// whether one did.
     fn passing_record_gate() -> (
-        crate::doc_sessions::RecordGate,
+        crate::path_gate::doc_sessions::RecordGate,
         tokio::sync::oneshot::Receiver<()>,
     ) {
         let (entered, at_gate) = tokio::sync::oneshot::channel();
         let (_, release) = tokio::sync::oneshot::channel();
         (
-            crate::doc_sessions::RecordGate { entered, release },
+            crate::path_gate::doc_sessions::RecordGate { entered, release },
             at_gate,
         )
     }
@@ -35845,9 +35902,12 @@ mod text_safety_tests {
         let workspace = state.try_workspace().unwrap();
         let path = "notes/sub/a.md";
         workspace.write_text(path, "base").unwrap();
-        let record =
-            crate::doc_sessions::leave_dirty_record_in(&workspace, path, json!([[4, "mine"]]))
-                .await;
+        let record = crate::path_gate::doc_sessions::leave_dirty_record_in(
+            &workspace,
+            path,
+            json!([[4, "mine"]]),
+        )
+        .await;
         assert!(state.doc_sessions.get(path).is_none());
         for (method, uri, body) in [
             ("POST", "/api/move", r#"{"from":"notes","to":"saved"}"#),
@@ -36657,7 +36717,7 @@ mod text_safety_tests {
     /// and no recovery record, and another page of the file hears `removed`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_push_after_a_moves_write_is_refused_and_nothing_stays_at_the_old_path() {
-        use crate::doc_sessions::recovery::{self, RecoveryKind};
+        use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind};
         let mut answers = Vec::new();
         let mut expected = Vec::new();
         for window in ["before the rename", "after the rename"] {
@@ -36772,7 +36832,7 @@ mod text_safety_tests {
     /// record, which another canvas of the drawing hears.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_drawings_push_after_a_moves_write_is_refused_and_nothing_stays_at_the_old_path() {
-        use crate::doc_sessions::recovery::{self, RecoveryKind};
+        use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind};
         let mut answers = Vec::new();
         let mut expected = Vec::new();
         for window in ["before the rename", "after the rename"] {
@@ -37186,7 +37246,7 @@ mod text_safety_tests {
         let (entered, mut at_commit) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         page.session()
-            .test_hold_next_push_commit(crate::doc_sessions::RecordGate {
+            .test_hold_next_push_commit(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -37256,7 +37316,7 @@ mod text_safety_tests {
             let (pushing, release_push) = push_held_at_commit(page, &workspace, "X").await;
             let (entered, mut at_write) = tokio::sync::oneshot::channel();
             let (release_write, released) = tokio::sync::oneshot::channel();
-            session.test_hold_next_write(crate::doc_sessions::RecordGate {
+            session.test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -37365,7 +37425,7 @@ mod text_safety_tests {
             let session = Arc::clone(canvas.session());
             let (entered, at_write) = tokio::sync::oneshot::channel();
             let (release_write, released) = tokio::sync::oneshot::channel();
-            session.test_hold_next_write(crate::doc_sessions::RecordGate {
+            session.test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -38981,7 +39041,7 @@ mod text_safety_tests {
             let (entered, at_write) = tokio::sync::oneshot::channel();
             let (release, released) = tokio::sync::oneshot::channel();
             page.session()
-                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                     entered,
                     release: released,
                 });
@@ -40259,7 +40319,10 @@ mod text_safety_tests {
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         assert!(waiting, "the push overtook the empty check");
         assert!(
-            matches!(pushed, Err(crate::doc_sessions::PushError::Removed)),
+            matches!(
+                pushed,
+                Err(crate::path_gate::doc_sessions::PushError::Removed)
+            ),
             "{pushed:?}"
         );
         assert!(!root.path().join("e.md").exists());
@@ -40519,8 +40582,8 @@ mod text_safety_tests {
         for name in ["n.md", "b.excalidraw"] {
             std::fs::write(root.path().join(name), "").unwrap();
         }
-        crate::doc_sessions::reconcile_session(page.session(), &workspace).await;
-        crate::scene_sessions::reconcile_session(canvas.session(), &workspace).await;
+        crate::path_gate::doc_sessions::reconcile_session(page.session(), &workspace).await;
+        crate::path_gate::scene_sessions::reconcile_session(canvas.session(), &workspace).await;
 
         let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
         let (_, drawing) = http(&state, "GET", "/api/fs/b.excalidraw", "").await;
@@ -40549,7 +40612,7 @@ mod text_safety_tests {
     /// attach must validate the replacement independently of the old handle.
     #[tokio::test]
     async fn a_file_back_that_cannot_be_read_leaves_a_removed_session_removed() {
-        use crate::doc_sessions::recovery::{self, RecoveryKind};
+        use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind};
         let (_cfg, root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
         let board = json!({
@@ -40601,12 +40664,13 @@ mod text_safety_tests {
         }
         state.doc_sessions.reconcile_pending(&workspace).await;
         state.scene_sessions.reconcile_pending(&workspace).await;
-        let all_removed = |canvases: &[(crate::scene_sessions::SceneAttachHandle, _)]| {
-            page.session().is_removed()
-                && canvases
-                    .iter()
-                    .all(|(canvas, _)| canvas.session().is_removed())
-        };
+        let all_removed =
+            |canvases: &[(crate::path_gate::scene_sessions::SceneAttachHandle, _)]| {
+                page.session().is_removed()
+                    && canvases
+                        .iter()
+                        .all(|(canvas, _)| canvas.session().is_removed())
+            };
         assert!(all_removed(&canvases), "fixture: every removal is held");
 
         for (name, bytes, control) in paths {
@@ -40626,9 +40690,9 @@ mod text_safety_tests {
                 .set_times(std::fs::FileTimes::new().set_modified(modified))
                 .unwrap();
         }
-        crate::doc_sessions::reconcile_session(page.session(), &workspace).await;
+        crate::path_gate::doc_sessions::reconcile_session(page.session(), &workspace).await;
         for (canvas, _) in &canvases {
-            crate::scene_sessions::reconcile_session(canvas.session(), &workspace).await;
+            crate::path_gate::scene_sessions::reconcile_session(canvas.session(), &workspace).await;
         }
         let records = (
             recovery::list(&workspace, RecoveryKind::Document).unwrap(),
@@ -40665,7 +40729,7 @@ mod text_safety_tests {
             .await;
         assert!(matches!(
             second,
-            Err(crate::doc_sessions::AttachError::Workspace(_))
+            Err(crate::path_gate::doc_sessions::AttachError::Workspace(_))
         ));
         assert!(page.terminated());
         assert!(state.doc_sessions.get("n.md").is_none());
@@ -41530,7 +41594,7 @@ mod text_safety_tests {
         let (release, released) = tokio::sync::oneshot::channel();
         state
             .doc_sessions
-            .test_hold_next_build(crate::doc_sessions::RecordGate {
+            .test_hold_next_build(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -41937,8 +42001,10 @@ mod text_safety_tests {
     // ---- a reload's draft of the text it lets go -------------------------
 
     /// Every frame a named page's socket was sent since its last look.
-    fn drain_wire(items: &mut UnboundedReceiver<crate::doc_sessions::OutItem>) -> Vec<Value> {
-        use crate::doc_sessions::OutItem;
+    fn drain_wire(
+        items: &mut UnboundedReceiver<crate::path_gate::doc_sessions::OutItem>,
+    ) -> Vec<Value> {
+        use crate::path_gate::doc_sessions::OutItem;
         let mut out = Vec::new();
         while let Ok(item) = items.try_recv() {
             let (OutItem::Frame(frame) | OutItem::ErrorClose { frame, .. }) = item;
@@ -41962,7 +42028,7 @@ mod text_safety_tests {
 
     /// Leave `session` holding `mine` in conflict with its file's `theirs`.
     fn conflict_over(
-        session: &crate::doc_sessions::DocSession,
+        session: &crate::path_gate::doc_sessions::DocSession,
         workspace: &chan_workspace::Workspace,
         mine: &str,
         theirs: &str,
@@ -41984,7 +42050,7 @@ mod text_safety_tests {
         (DocAttachHandle, UnboundedReceiver<String>),
         (
             DocAttachHandle,
-            UnboundedReceiver<crate::doc_sessions::OutItem>,
+            UnboundedReceiver<crate::path_gate::doc_sessions::OutItem>,
         ),
     ) {
         let workspace = state.try_workspace().unwrap();
@@ -42385,7 +42451,7 @@ mod text_safety_tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_over_a_file_it_cannot_open_answers_resolution_disk_unreadable() {
-        use crate::doc_sessions::recovery::{self, RecoveryKind, Stored};
+        use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind, Stored};
         use std::os::unix::fs::PermissionsExt;
 
         let (_cfg, root, state) = divert_app();
@@ -42516,7 +42582,7 @@ mod text_safety_tests {
             .expect("fixture: a.md has a live session");
         let (told, at_hold) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();
-        session.test_hold_after_draft_told(crate::doc_sessions::DraftToldGate {
+        session.test_hold_after_draft_told(crate::path_gate::doc_sessions::DraftToldGate {
             told,
             release: held,
         });
@@ -42587,7 +42653,7 @@ mod text_safety_tests {
     fn left_after(
         state: &AppState,
         workspace: &chan_workspace::Workspace,
-        session: &crate::doc_sessions::DocSession,
+        session: &crate::path_gate::doc_sessions::DocSession,
     ) -> LeftAfter {
         let view = session.http_read_view();
         (
@@ -42738,7 +42804,7 @@ mod text_safety_tests {
     /// stay, and the failing sync ran once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_reproof_answers_resolution_draft_unproven() {
-        use crate::doc_sessions::recovery::{self, RecoveryKind, Stored};
+        use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind, Stored};
         use chan_workspace::draft_hold;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -43065,7 +43131,7 @@ mod text_safety_tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn overwrite_refuses_an_unreadable_disk_side() {
-        use crate::doc_sessions::recovery::{self, RecoveryKind, Stored};
+        use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind, Stored};
         use std::os::unix::fs::PermissionsExt;
 
         let (_cfg, root, state) = divert_app();
@@ -43136,14 +43202,14 @@ mod text_safety_tests {
 
     /// The name of the disk side a conflict holds of `path`'s file in
     /// `workspace` where that file is not a text, from one look at it: the
-    /// side's name ([`crate::collab_sessions::SessionConflict::disk_side`])
+    /// side's name ([`crate::path_gate::collab_sessions::SessionConflict::disk_side`])
     /// over the hash of the file's marker
-    /// ([`crate::collab_sessions::unreadable_disk_hash`]) and its time; none
+    /// ([`crate::path_gate::collab_sessions::unreadable_disk_hash`]) and its time; none
     /// for a text and for a look that had no stat.
     fn marker_side(workspace: &chan_workspace::Workspace, path: &str) -> Option<String> {
         let side = workspace.classify_side(path);
         let (stat, words) = (side.stat()?, side.words()?);
-        let hash = crate::collab_sessions::unreadable_disk_hash(stat, words);
+        let hash = crate::path_gate::collab_sessions::unreadable_disk_hash(stat, words);
         let time = stat
             .mtime_ns
             .map_or_else(|| "gone".to_string(), |ns| ns.to_string());
@@ -43185,7 +43251,7 @@ mod text_safety_tests {
                 .unwrap();
         }
         advance_mtime(&root, "a.md");
-        crate::doc_sessions::reconcile_session(page.session(), &workspace).await;
+        crate::path_gate::doc_sessions::reconcile_session(page.session(), &workspace).await;
         let view = page.session().http_read_view();
         assert_eq!(
             (
@@ -43690,7 +43756,8 @@ mod text_safety_tests {
             )
             .await
             .ok();
-            let io_free = crate::doc_sessions::io_free(page.session().test_io_lock()).await;
+            let io_free =
+                crate::path_gate::doc_sessions::io_free(page.session().test_io_lock()).await;
             let refused = a_md_refused_busy(&state, &workspace).await;
             let _ = release.send(());
             let answered =
@@ -43884,12 +43951,13 @@ mod text_safety_tests {
         let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
         let (entered, at_hold) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
-        page.session()
-            .test_hold_in_companion_stage(crate::doc_sessions::CompanionStageGate {
-                at: crate::doc_sessions::StagePoint::BeforeStream,
+        page.session().test_hold_in_companion_stage(
+            crate::path_gate::doc_sessions::CompanionStageGate {
+                at: crate::path_gate::doc_sessions::StagePoint::BeforeStream,
                 entered,
                 release: held,
-            });
+            },
+        );
         let request = overwrite_task(&state, "a.md", &page);
         let reached = matches!(
             tokio::time::timeout(std::time::Duration::from_secs(10), at_hold).await,
@@ -44032,7 +44100,7 @@ mod text_safety_tests {
             .expect("fixture: a.md has a live session");
         let (told, at_hold) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();
-        session.test_hold_after_draft_told(crate::doc_sessions::DraftToldGate {
+        session.test_hold_after_draft_told(crate::path_gate::doc_sessions::DraftToldGate {
             told,
             release: held,
         });
@@ -44064,7 +44132,7 @@ mod text_safety_tests {
     async fn overwrite_held_at(
         state: &Arc<AppState>,
         page: &DocAttachHandle,
-        hold: impl FnOnce(&DocSession, crate::doc_sessions::RecordGate),
+        hold: impl FnOnce(&DocSession, crate::path_gate::doc_sessions::RecordGate),
     ) -> (
         tokio::task::JoinHandle<axum::response::Response>,
         bool,
@@ -44074,7 +44142,7 @@ mod text_safety_tests {
         let (release, held) = tokio::sync::oneshot::channel();
         hold(
             page.session(),
-            crate::doc_sessions::RecordGate {
+            crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: held,
             },
@@ -44202,7 +44270,7 @@ mod text_safety_tests {
             tokio::time::timeout(five, page.push(Ok(workspace), version, None, updates)).await,
             Ok(Ok(_))
         ) && drain(frames).iter().any(|frame| frame["type"] == "push-ok");
-        let io_free = crate::doc_sessions::io_free(page.session().test_io_lock()).await;
+        let io_free = crate::path_gate::doc_sessions::io_free(page.session().test_io_lock()).await;
         let refused = a_md_refused_busy(state, workspace).await;
         let left = moved.is_none().then_some(moving);
         (
@@ -44372,7 +44440,7 @@ mod text_safety_tests {
     /// no other draft made, with no stage left, and neither file is written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reproof_never_creates_a_draft() {
-        use crate::doc_sessions::recovery::{self, RecoveryKind, Stored};
+        use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind, Stored};
         let removed = {
             let (_cfg, root, state) = divert_app();
             let workspace = state.try_workspace().unwrap();
@@ -44733,7 +44801,7 @@ mod text_safety_tests {
             .expect("fixture: a.md has a live session");
         let (told, at_hold) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();
-        session.test_hold_after_draft_told(crate::doc_sessions::DraftToldGate {
+        session.test_hold_after_draft_told(crate::path_gate::doc_sessions::DraftToldGate {
             told,
             release: held,
         });
@@ -44932,7 +45000,7 @@ mod text_safety_tests {
                     .unwrap();
                 let frames = canvas.take_frames();
                 canvas.push(vec![element("live", 1)], None, None).unwrap();
-                crate::scene_sessions::flush_session(
+                crate::path_gate::scene_sessions::flush_session(
                     canvas.session(),
                     &workspace,
                     &state.self_writes,
@@ -45092,7 +45160,7 @@ mod text_safety_tests {
             .doc_sessions
             .close_all("reset", Some(&workspace), &state.self_writes)
             .await;
-        let held = crate::doc_sessions::held_cell::hold(&state.workspace_cell);
+        let held = crate::path_gate::doc_sessions::held_cell::hold(&state.workspace_cell);
         tx.send(Ok(Bytes::from_static(b"zombie"))).unwrap();
         drop(tx);
         let status = put_answered(put).await;
@@ -45253,7 +45321,7 @@ mod text_safety_tests {
             let (release_attach, release_rx) = tokio::sync::oneshot::channel();
             state
                 .doc_sessions
-                .test_hold_next_build(crate::doc_sessions::RecordGate {
+                .test_hold_next_build(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
                 });
@@ -45618,7 +45686,7 @@ mod text_safety_tests {
                     workspace.write_text(path, &content).unwrap();
                     let (entered_tx, entered) = tokio::sync::oneshot::channel();
                     let (release, release_rx) = tokio::sync::oneshot::channel();
-                    let gate = crate::doc_sessions::RecordGate {
+                    let gate = crate::path_gate::doc_sessions::RecordGate {
                         entered: entered_tx,
                         release: release_rx,
                     };
@@ -45773,7 +45841,7 @@ mod text_safety_tests {
         let (_cfg, _root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
         workspace.write_text(path, BOARD).unwrap();
-        let worked = crate::collab_sessions::worked_on::watch(path);
+        let worked = crate::path_gate::collab_sessions::worked_on::watch(path);
         let mut canvas = state
             .scene_sessions
             .attach(&workspace, path, "w1")
@@ -45899,7 +45967,7 @@ mod text_safety_tests {
     /// writes over it, a choice the person never made.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_write_or_resolve_runs_its_session_change_to_its_end() {
-        use crate::doc_sessions::{io_free, settle, HeldWrite, RecordGate};
+        use crate::path_gate::doc_sessions::{io_free, settle, HeldWrite, RecordGate};
         let (_cfg, root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
         let advance = |path: &str| {
@@ -46047,7 +46115,7 @@ mod text_safety_tests {
     /// and an unnamed one alike, hear the conflict end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_resolve_still_finishes() {
-        use crate::doc_sessions::{io_free, settle, HeldWrite, RecordGate};
+        use crate::path_gate::doc_sessions::{io_free, settle, HeldWrite, RecordGate};
         let mut seen = Vec::new();
         let mut expected = Vec::new();
         for arm in [
@@ -46178,7 +46246,7 @@ mod text_safety_tests {
     /// would have told the truth.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_write_to_a_live_session_still_reaches_its_file() {
-        use crate::doc_sessions::RecordGate;
+        use crate::path_gate::doc_sessions::RecordGate;
         for drawing in [false, true] {
             let (_cfg, _root, state) = divert_app();
             let workspace = state.try_workspace().unwrap();
@@ -46830,7 +46898,7 @@ mod text_safety_tests {
     /// store, where one is there.
     #[cfg(unix)]
     fn recorded_text(workspace: &chan_workspace::Workspace) -> Option<String> {
-        use crate::doc_sessions::recovery::{read, RecoveryKind, Stored};
+        use crate::path_gate::doc_sessions::recovery::{read, RecoveryKind, Stored};
         match read(workspace, RecoveryKind::Document, "a.md") {
             Ok(Stored::Record(record)) => Some(record.authority.content),
             _ => None,
@@ -47009,7 +47077,7 @@ mod text_safety_tests {
         let session = Arc::clone(page.session());
         let (entered, at_gate) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
-        session.test_hold_next_record(crate::doc_sessions::RecordGate {
+        session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
             entered,
             release: released,
         });
@@ -49371,7 +49439,9 @@ mod text_safety_tests {
         /// end of the work.
         attempts: usize,
         /// The document lookup of each path looked up before the admission.
-        looked_up: Vec<Result<Option<crate::doc_sessions::DocWriter>, axum::response::Response>>,
+        looked_up: Vec<
+            Result<Option<crate::path_gate::doc_sessions::DocWriter>, axum::response::Response>,
+        >,
         /// The admission, held until the test drops it.
         paths: crate::state::MutationPaths,
     }
@@ -49420,7 +49490,7 @@ mod text_safety_tests {
     /// A held replacement's end, as a test compares it.
     fn held_end(answer: &super::HeldReplace) -> String {
         use super::{HeldReplace, SessionWrite};
-        use crate::collab_sessions::HttpReplaceOutcome as Outcome;
+        use crate::path_gate::collab_sessions::HttpReplaceOutcome as Outcome;
         match answer {
             HeldReplace::Session(SessionWrite::Written { version, epoch, .. }) => {
                 format!("written at {version} of {epoch}")
@@ -49588,7 +49658,7 @@ mod text_safety_tests {
             let workspace = state.try_workspace().unwrap();
             workspace.write_text("a.md", base).unwrap();
             let stat = workspace.stat("a.md").unwrap();
-            crate::doc_sessions::seed_cold_checkpoint(
+            crate::path_gate::doc_sessions::seed_cold_checkpoint(
                 &workspace,
                 "a.md",
                 base.as_bytes(),
@@ -49675,7 +49745,7 @@ mod text_safety_tests {
     fn recording_check(
         answer: bool,
     ) -> (
-        Box<crate::doc_sessions::MergedCheck>,
+        Box<crate::path_gate::doc_sessions::MergedCheck>,
         Arc<std::sync::Mutex<Vec<String>>>,
     ) {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -49704,7 +49774,7 @@ mod text_safety_tests {
         let base = "one\ntwo\nthree\n";
         workspace.write_text("a.md", base).unwrap();
         let stat = workspace.stat("a.md").unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "a.md",
             base.as_bytes(),
@@ -50270,7 +50340,7 @@ mod text_safety_tests {
     /// the lease is dropped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_held_replacements_run_under_one_admission() {
-        use crate::doc_sessions::RecordGate;
+        use crate::path_gate::doc_sessions::RecordGate;
         let bound = std::time::Duration::from_secs(10);
         let (_cfg, _root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
@@ -50437,7 +50507,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_replacement_keeps_its_lease_through_its_flush_and_asks_the_gate_nothing() {
         use super::workspace_upload_ordering_tests::until_yielding;
-        use crate::doc_sessions::RecordGate;
+        use crate::path_gate::doc_sessions::RecordGate;
         let bound = std::time::Duration::from_secs(10);
 
         let (_cfg, _root, state) = divert_app();
@@ -51668,7 +51738,10 @@ mod text_safety_tests {
             .attach(&workspace, "a.md", "w-again", None)
             .await;
         let attach = (
-            matches!(attach, Err(crate::doc_sessions::AttachError::Busy)),
+            matches!(
+                attach,
+                Err(crate::path_gate::doc_sessions::AttachError::Busy)
+            ),
             start.elapsed(),
         );
         let waiting = !moving.is_finished();
@@ -52189,7 +52262,7 @@ mod text_safety_tests {
             let (release_read, read_released) = tokio::sync::oneshot::channel();
             state
                 .scene_sessions
-                .test_hold_next_read(crate::doc_sessions::RecordGate {
+                .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                     entered,
                     release: read_released,
                 });
@@ -52236,7 +52309,7 @@ mod text_safety_tests {
             let (release_read, read_released) = tokio::sync::oneshot::channel();
             state
                 .scene_sessions
-                .test_hold_next_read(crate::doc_sessions::RecordGate {
+                .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                     entered,
                     release: read_released,
                 });
@@ -53459,7 +53532,7 @@ mod text_safety_tests {
         let (entered, at_write) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         page.session()
-            .test_hold_next_write(crate::doc_sessions::RecordGate {
+            .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -55391,7 +55464,7 @@ mod text_safety_tests {
     /// Hold the indexer of `state` once it has forgotten `forgotten` and
     /// before it indexes `indexed`, the test standing in for the watcher,
     /// which this app does not run. A hook is armed after the indexer's
-    /// apply of `forgotten` (`crate::indexer::test_hooks::on_after_apply`),
+    /// apply of `forgotten` (`crate::path_gate::indexer::test_hooks::on_after_apply`),
     /// the removal of `forgotten` is sent on the app's index channel, and,
     /// once the indexer says it is held at that hook, within ten seconds of
     /// the real clock, the creation of `indexed` is sent: the indexer's
@@ -55414,7 +55487,7 @@ mod text_safety_tests {
     ) -> (bool, tokio::sync::oneshot::Sender<()>) {
         let (arrived, mut at_hold) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();
-        crate::indexer::test_hooks::on_after_apply(
+        crate::path_gate::indexer::test_hooks::on_after_apply(
             &workspace.root().join(forgotten),
             (arrived, held),
         );
@@ -55651,7 +55724,7 @@ mod text_safety_tests {
         state.self_writes = Arc::new(crate::self_writes::SelfWrites::with_window(
             std::time::Duration::from_secs(600),
         ));
-        let indexer = Arc::new(crate::indexer::Indexer::spawn(
+        let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
             Arc::clone(&workspace),
             state.index_events_tx.subscribe(),
             false,
@@ -55749,7 +55822,10 @@ mod text_safety_tests {
         }
         let (arrived, mut at_hold) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();
-        crate::indexer::test_hooks::on_after_apply(&workspace.root().join("b.md"), (arrived, held));
+        crate::path_gate::indexer::test_hooks::on_after_apply(
+            &workspace.root().join("b.md"),
+            (arrived, held),
+        );
         let event =
             |kind: WatchKind, path: &str| WatchEvent::file(kind, path, workspace.generation());
         std::fs::remove_file(root.path().join("y.md")).unwrap();
@@ -56712,7 +56788,7 @@ mod text_safety_tests {
     /// Where an [`EditingPage`] hears its frames.
     enum PageFrames {
         Text(UnboundedReceiver<String>),
-        Wire(UnboundedReceiver<crate::doc_sessions::OutItem>),
+        Wire(UnboundedReceiver<crate::path_gate::doc_sessions::OutItem>),
     }
 
     impl EditingPage {
@@ -56755,7 +56831,7 @@ mod text_safety_tests {
 
         /// Every frame the page was sent since its last look.
         fn frames(&mut self) -> Vec<Value> {
-            use crate::doc_sessions::OutItem;
+            use crate::path_gate::doc_sessions::OutItem;
             let mut frames = Vec::new();
             loop {
                 let frame = match &mut self.frames {
@@ -56823,8 +56899,12 @@ mod text_safety_tests {
     }
 
     /// The change set that inserts `text` at `at` of a text `len` long.
-    fn insertion(at: u64, len: u64, text: &str) -> crate::doc_sessions::changes::ChangeSetJson {
-        use crate::doc_sessions::changes::{ChangeSetJson, Section};
+    fn insertion(
+        at: u64,
+        len: u64,
+        text: &str,
+    ) -> crate::path_gate::doc_sessions::changes::ChangeSetJson {
+        use crate::path_gate::doc_sessions::changes::{ChangeSetJson, Section};
         let mut sections = Vec::new();
         if at > 0 {
             sections.push(Section::Retain(at));
@@ -56843,8 +56923,8 @@ mod text_safety_tests {
     /// edit it has not pushed: a position inside or at the start of a
     /// replaced span, or at an insertion, goes before what was inserted
     /// there. ASCII text, so a byte is a UTF-16 unit.
-    fn mapped(at: u64, changes: &crate::doc_sessions::changes::ChangeSetJson) -> u64 {
-        use crate::doc_sessions::changes::Section;
+    fn mapped(at: u64, changes: &crate::path_gate::doc_sessions::changes::ChangeSetJson) -> u64 {
+        use crate::path_gate::doc_sessions::changes::Section;
         let (mut old, mut new) = (0, 0);
         for section in &changes.sections {
             match section {
@@ -56872,7 +56952,7 @@ mod text_safety_tests {
     /// The change set of the first update of `frame`, an `updates` frame;
     /// none where it holds no update or the update no change set, so a test
     /// whose frame never came reads that as one of its readings.
-    fn changes_of(frame: &Value) -> Option<crate::doc_sessions::changes::ChangeSetJson> {
+    fn changes_of(frame: &Value) -> Option<crate::path_gate::doc_sessions::changes::ChangeSetJson> {
         let changes = frame.get("updates")?.get(0)?.get("changes")?;
         serde_json::from_value(changes.clone()).ok()
     }
@@ -56954,7 +57034,7 @@ mod text_safety_tests {
         epoch: &str,
     ) -> Vec<Value> {
         let workspace = state.try_workspace().unwrap();
-        let resume = crate::doc_sessions::Resume {
+        let resume = crate::path_gate::doc_sessions::Resume {
             version,
             epoch: Some(epoch),
         };
@@ -57300,11 +57380,12 @@ mod text_safety_tests {
         ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
             let (entered, at) = oneshot::channel();
             let (release, released) = oneshot::channel();
-            page.session()
-                .test_hold_next_write_before_slot(crate::doc_sessions::RecordGate {
+            page.session().test_hold_next_write_before_slot(
+                crate::path_gate::doc_sessions::RecordGate {
                     entered,
                     release: released,
-                });
+                },
+            );
             (at, release)
         }
 
@@ -58452,7 +58533,7 @@ mod text_safety_tests {
         ) -> (Arc<AtomicBool>, mpsc::Sender<()>) {
             let reached = Arc::new(AtomicBool::new(false));
             let (release, parked) = mpsc::channel::<()>();
-            crate::doc_sessions::job_holds::HISTORY.set(workspace.root(), "c.md", {
+            crate::path_gate::doc_sessions::job_holds::HISTORY.set(workspace.root(), "c.md", {
                 let reached = Arc::clone(&reached);
                 move || {
                     reached.store(true, Ordering::SeqCst);
@@ -58551,7 +58632,7 @@ mod text_safety_tests {
         }
         holding(
             &workspace.paths().editor_sessions,
-            crate::doc_sessions::LINKS_CLIENT.as_bytes(),
+            crate::path_gate::doc_sessions::LINKS_CLIENT.as_bytes(),
         )
     }
 
@@ -58563,7 +58644,13 @@ mod text_safety_tests {
     fn store_history(workspace: &chan_workspace::Workspace, note: &str) {
         let bytes = std::fs::read(workspace.root().join(note)).unwrap();
         let stat = workspace.stat(note).unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(workspace, note, &bytes, stat.mtime_ns, 7);
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            workspace,
+            note,
+            &bytes,
+            stat.mtime_ns,
+            7,
+        );
     }
 
     /// A move's link rewrite writes each note by what holds it: a moved
@@ -58712,7 +58799,7 @@ mod text_safety_tests {
             store_history(&workspace, "d.md");
             let (_page, _frames, _) = attach_page(&state, "l.md", "w-page").await;
             let (reached, release, step) = parked();
-            crate::doc_sessions::job_holds::LOAD.set(workspace.root(), "d.md", step);
+            crate::path_gate::doc_sessions::job_holds::LOAD.set(workspace.root(), "d.md", step);
             let moved = move_answer(move_t(&state)).await;
             let reached = reached.load(Ordering::SeqCst);
             drop(release);
@@ -58722,7 +58809,7 @@ mod text_safety_tests {
                 reached,
                 moved,
                 ended,
-                crate::doc_sessions::attach_loads::begun(workspace.root(), "d.md"),
+                crate::path_gate::doc_sessions::attach_loads::begun(workspace.root(), "d.md"),
                 state.doc_sessions.get("d.md").is_none(),
                 read("d.md"),
                 read("e.md"),
@@ -60764,7 +60851,7 @@ mod workspace_upload_ordering_tests {
         let (release, release_rx) = tokio::sync::oneshot::channel();
         fx.state
             .doc_sessions
-            .test_hold_next_read(crate::doc_sessions::RecordGate {
+            .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -60834,7 +60921,13 @@ mod workspace_upload_ordering_tests {
         let ws = fx.state.try_workspace().unwrap();
         ws.write_text("a.md", "same").unwrap();
         let stat = ws.stat("a.md").unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(&ws, "a.md", b"same", stat.mtime_ns, 7);
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &ws,
+            "a.md",
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
         fx.state.doc_sessions.ensure_inventory(&ws).await;
         let (fault, count) = super::text_safety_tests::fail_in_store(
             &fx.state,
@@ -60859,7 +60952,9 @@ mod workspace_upload_ordering_tests {
         let (status, body) = upload.answer().await;
         assert!(status.is_success(), "{status} {body}");
         assert_eq!(ws.read_text("a.md").unwrap(), "same");
-        assert!(crate::doc_sessions::cold_authority(&ws, "a.md", "same", &stat).is_none());
+        assert!(
+            crate::path_gate::doc_sessions::cold_authority(&ws, "a.md", "same", &stat).is_none()
+        );
     }
 
     /// A history stored for the path while the upload's body streamed is
@@ -60874,7 +60969,7 @@ mod workspace_upload_ordering_tests {
         let mut upload = Upload::start(&fx.state, Target::Replace("./a.md"), HeaderMap::new());
         upload.send(b"lost");
         streaming(fx.root.path()).await;
-        let epoch = crate::doc_sessions::seed_cold_checkpoint(
+        let epoch = crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "a.md",
             b"same",
@@ -61025,7 +61120,7 @@ mod workspace_upload_ordering_tests {
         fx: &Fixture,
         rel: &str,
     ) -> (
-        crate::doc_sessions::DocAttachHandle,
+        crate::path_gate::doc_sessions::DocAttachHandle,
         tokio::sync::mpsc::UnboundedReceiver<String>,
     ) {
         let workspace = fx.state.try_workspace().unwrap();
@@ -61119,7 +61214,7 @@ mod workspace_upload_ordering_tests {
 
         workspace.write_text("stored.md", "same\n").unwrap();
         let stat = workspace.stat("stored.md").unwrap();
-        let epoch = crate::doc_sessions::seed_cold_checkpoint(
+        let epoch = crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "stored.md",
             b"same\n",
@@ -61464,11 +61559,11 @@ mod workspace_upload_ordering_tests {
         fx: &Fixture,
         rel: &str,
         text: &str,
-    ) -> (crate::doc_sessions::DocAttachHandle, String) {
+    ) -> (crate::path_gate::doc_sessions::DocAttachHandle, String) {
         let workspace = fx.state.try_workspace().unwrap();
         workspace.write_text(rel, text).unwrap();
         let stat = workspace.stat(rel).unwrap();
-        let epoch = crate::doc_sessions::seed_cold_checkpoint(
+        let epoch = crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             rel,
             text.as_bytes(),
@@ -61490,7 +61585,7 @@ mod workspace_upload_ordering_tests {
     async fn replace_held_on_its_session(
         fx: &Fixture,
         rel: &'static str,
-        session: &Arc<crate::doc_sessions::DocSession>,
+        session: &Arc<crate::path_gate::doc_sessions::DocSession>,
         body: &'static [u8],
         meanwhile: impl FnOnce(),
     ) -> Response {
@@ -61682,7 +61777,7 @@ mod workspace_upload_ordering_tests {
             let workspace = fx.state.try_workspace().unwrap();
             workspace.write_text("stored.md", "same\n").unwrap();
             let stat = workspace.stat("stored.md").unwrap();
-            crate::doc_sessions::seed_cold_checkpoint(
+            crate::path_gate::doc_sessions::seed_cold_checkpoint(
                 &workspace,
                 "stored.md",
                 b"same\n",
@@ -61791,7 +61886,7 @@ mod workspace_upload_ordering_tests {
         }
         /// One row: the state, the answer, and the gate's answer.
         async fn ask(
-            documents: &crate::doc_sessions::DocRegistry,
+            documents: &crate::path_gate::doc_sessions::DocRegistry,
             commit: &super::WorkspaceUploadCommit,
         ) -> (Option<(StatusCode, bool, &'static str)>, bool) {
             (
@@ -61879,7 +61974,13 @@ mod workspace_upload_ordering_tests {
         let workspace = fx.state.try_workspace().unwrap();
         workspace.write_text("a.md", "same\n").unwrap();
         let stat = workspace.stat("a.md").unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(&workspace, "a.md", b"same\n", stat.mtime_ns, 7);
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "a.md",
+            b"same\n",
+            stat.mtime_ns,
+            7,
+        );
         let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
         upload.send(b"mine");
         streaming(fx.root.path()).await;
@@ -61979,7 +62080,7 @@ mod workspace_upload_ordering_tests {
     /// a worker before its slot is released.
     #[tokio::test]
     async fn a_replace_whose_read_job_fails_answers_503_and_returns_its_slot() {
-        use crate::doc_sessions::upload_job_faults::{panic_next, UploadJob};
+        use crate::path_gate::doc_sessions::upload_job_faults::{panic_next, UploadJob};
 
         let fx = Fixture::new();
         std::fs::write(fx.path("a.md"), "hello\n").unwrap();
@@ -63650,7 +63751,7 @@ mod workspace_upload_ordering_tests {
     #[test]
     fn an_upload_whose_commit_a_stopping_runtime_refuses_answers_and_leaves_nothing() {
         use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
-        use crate::doc_sessions::UploadWriter;
+        use crate::path_gate::doc_sessions::UploadWriter;
         use crate::routes::tests::{driven_on_a_thread, holds_within, HOLD_BOUND};
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -63953,8 +64054,15 @@ mod workspace_upload_ordering_tests {
         let workspace = fx.state.try_workspace().unwrap();
         workspace.write_text("a.md", "same\n").unwrap();
         let stat = workspace.stat("a.md").unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(&workspace, "a.md", b"same\n", stat.mtime_ns, 7);
-        let loads = crate::doc_sessions::upload_turn_faults::close_each_load(&workspace, "a.md");
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "a.md",
+            b"same\n",
+            stat.mtime_ns,
+            7,
+        );
+        let loads =
+            crate::path_gate::doc_sessions::upload_turn_faults::close_each_load(&workspace, "a.md");
         let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
         upload.finish(b"mine\n");
         let response = response_yielding(upload).await;
@@ -64020,7 +64128,7 @@ mod workspace_upload_ordering_tests {
         fx: &Fixture,
         rel: &str,
     ) -> (
-        crate::scene_sessions::SceneAttachHandle,
+        crate::path_gate::scene_sessions::SceneAttachHandle,
         tokio::sync::mpsc::UnboundedReceiver<String>,
     ) {
         let workspace = fx.state.try_workspace().unwrap();
@@ -64062,14 +64170,14 @@ mod workspace_upload_ordering_tests {
     /// has taken what it writes: the receiver hears the write there, and the
     /// sender lets it go on.
     fn hold_next_flush(
-        session: &crate::scene_sessions::SceneSession,
+        session: &crate::path_gate::scene_sessions::SceneSession,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
         let (entered, at_gate) = tokio::sync::oneshot::channel();
         let (release, resume) = tokio::sync::oneshot::channel();
-        session.test_hold_next_write(crate::doc_sessions::RecordGate {
+        session.test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
             entered,
             release: resume,
         });
@@ -64139,7 +64247,10 @@ mod workspace_upload_ordering_tests {
                 (file == held.content, file == body),
                 heard_by,
                 (during, admissions),
-                matches!(pushed, Err(crate::scene_sessions::PushError::Replaced)),
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::scene_sessions::PushError::Replaced)
+                ),
             ),
             (
                 StatusCode::OK,
@@ -64180,7 +64291,7 @@ mod workspace_upload_ordering_tests {
         let (release, resume) = tokio::sync::oneshot::channel();
         fx.state
             .scene_sessions
-            .test_hold_next_read(crate::doc_sessions::RecordGate {
+            .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: resume,
             });
@@ -65095,8 +65206,12 @@ mod workspace_upload_ordering_tests {
                 workspace.stat(REL).unwrap().mtime_ns == durable.1,
             ),
         );
-        let written =
-            crate::scene_sessions::flush_session(&session, &workspace, &fx.state.self_writes).await;
+        let written = crate::path_gate::scene_sessions::flush_session(
+            &session,
+            &workspace,
+            &fx.state.self_writes,
+        )
+        .await;
         let landed = drawn(&std::fs::read_to_string(fx.path(REL)).unwrap());
         assert_eq!(
             (unflushed, (written, landed)),
@@ -65663,7 +65778,10 @@ mod workspace_copy_tests {
                 path,
                 read,
                 waited,
-                matches!(attach, Err(crate::doc_sessions::AttachError::Busy)),
+                matches!(
+                    attach,
+                    Err(crate::path_gate::doc_sessions::AttachError::Busy)
+                ),
             ));
         }
         held.release();

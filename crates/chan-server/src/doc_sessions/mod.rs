@@ -115,7 +115,7 @@ pub(crate) mod recovery;
 #[cfg(test)]
 mod schedules;
 
-use crate::collab_sessions::CloseEnd;
+use crate::path_gate::collab_sessions::CloseEnd;
 use chan_library::StopKind;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -130,17 +130,17 @@ use chan_workspace::{
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 
-use crate::collab_sessions::FlushWrite;
+use crate::disk_echo::{content_hash, DiskEchoRing};
+use crate::path_gate::collab_sessions::FlushWrite;
 #[cfg(test)]
-use crate::collab_sessions::MergeOutcome;
-use crate::collab_sessions::{
+use crate::path_gate::collab_sessions::MergeOutcome;
+use crate::path_gate::collab_sessions::{
     keep_notices, unreadable_disk_hash, ClosedSessions, DiskFound, DraftCause, DurableBaseline,
     FreezeHold, Freezes, HttpReadView, HttpWriteView, KeptNotice, RecoveryNotice, SessionConflict,
     SessionState, REMOVED_DISK_MARKER, UNREADABLE_DISK_MARKER,
 };
-pub(crate) use crate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
-use crate::disk_echo::{content_hash, DiskEchoRing};
-use crate::doc_sessions::recovery::{
+pub(crate) use crate::path_gate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
+use crate::path_gate::doc_sessions::recovery::{
     GoneFiles, KeptDraft, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind,
     RecoveryRecord, RecoveryState,
 };
@@ -160,7 +160,7 @@ use lineage::{Checkpoint, Image};
 /// session's path ([`DocSession::lock_io`]): wherever the guard goes, a task
 /// or a blocking job that owns the I/O, the path stays covered until it
 /// drops.
-type IoGuard = Covered<crate::collab_sessions::IoGuard>;
+type IoGuard = Covered<crate::path_gate::collab_sessions::IoGuard>;
 
 /// Update-log ring caps. Attached clients never need the log (their
 /// outboxes are lossless); it serves only `pull` requests and
@@ -5572,7 +5572,7 @@ impl DocSession {
         at: IntentAtLoad,
     ) -> Result<(Self, Settled), String> {
         #[cfg(test)]
-        crate::collab_sessions::worked_on::note(path);
+        crate::path_gate::collab_sessions::worked_on::note(path);
         let (mut session, settled) =
             Self::settle_recovery(path, disk, unreadable_disk, record, at)?;
         session
@@ -13191,7 +13191,7 @@ pub(crate) struct Ended {
 /// What a destination's preparation answers where it found nothing to
 /// refuse with an error: the document registry's
 /// ([`DocRegistry::prepare_destination`]) and the drawing registry's
-/// ([`SceneRegistry::prepare_destination`](crate::scene_sessions::SceneRegistry::prepare_destination)).
+/// ([`SceneRegistry::prepare_destination`](crate::path_gate::scene_sessions::SceneRegistry::prepare_destination)).
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Destination {
@@ -14912,7 +14912,7 @@ impl DocRegistry {
     /// at what each tells of: a notice whose draft or set-aside record is
     /// gone ends. Blocking.
     pub(crate) fn recovery_notices_on_disk(&self, workspace: &Workspace) -> Vec<RecoveryNotice> {
-        crate::collab_sessions::notices_still_there(
+        crate::path_gate::collab_sessions::notices_still_there(
             &self.notices,
             self.recovery_notices(),
             workspace,
@@ -16559,7 +16559,7 @@ impl DocRegistry {
     /// own step at a refill beside a stop), so this writes no record before
     /// it writes a file.
     ///
-    /// [`RecordsFirst`]: crate::collab_sessions::RecordsFirst
+    /// [`RecordsFirst`]: crate::path_gate::collab_sessions::RecordsFirst
     ///
     /// A session whose path is not admitted in time is not closed: it is
     /// left as it is, its attachments and its record as they were, and the
@@ -16848,7 +16848,7 @@ impl DocRegistry {
             .iter()
             .filter(|(path, session)| {
                 !session.closed.load(Ordering::Relaxed)
-                    && crate::collab_sessions::at_or_under(path, at)
+                    && crate::path_gate::collab_sessions::at_or_under(path, at)
             })
             .map(|(path, _)| path.clone())
             .collect()
@@ -19184,8 +19184,8 @@ fn synced_read(looked: &chan_workspace::LookedFile) -> Result<Checkpoint, String
 mod owed_proof {
     use chan_workspace::{ChanError, Look, LookedFile, Workspace};
 
-    use crate::collab_sessions::unreadable_disk_hash;
     use crate::disk_echo::content_hash;
+    use crate::path_gate::collab_sessions::unreadable_disk_hash;
 
     /// What lets [`super::DocSession::remove_owed_pair`] remove a pair that
     /// owes a look: the file is gone, or it holds a text on stable storage.
@@ -20337,7 +20337,7 @@ pub fn spawn_flusher(
     workspace_cell: Arc<WorkspaceCellLock>,
     self_writes: Arc<SelfWrites>,
     mut shutdown_rx: watch::Receiver<bool>,
-    records_first: Option<Arc<crate::collab_sessions::RecordsFirst>>,
+    records_first: Option<Arc<crate::path_gate::collab_sessions::RecordsFirst>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -20461,8 +20461,10 @@ pub fn spawn_reconciler(
 
 #[cfg(test)]
 pub(crate) async fn characterization_http_trace(
-) -> crate::collab_sessions::characterization::HttpTrace {
-    use crate::collab_sessions::characterization::{HttpOutcomeTrace, HttpTrace, HttpViewTrace};
+) -> crate::path_gate::collab_sessions::characterization::HttpTrace {
+    use crate::path_gate::collab_sessions::characterization::{
+        HttpOutcomeTrace, HttpTrace, HttpViewTrace,
+    };
 
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
@@ -20708,7 +20710,7 @@ pub(crate) const DRAWING_RECORD_HELD: Duration = Duration::from_millis(1500);
 #[cfg(test)]
 pub(crate) async fn wrote_a_document_before_a_drawings_record<T: Send + 'static>(
     document: &Arc<DocSession>,
-    drawing: &Arc<crate::scene_sessions::SceneSession>,
+    drawing: &Arc<crate::path_gate::scene_sessions::SceneSession>,
     frozen: impl Fn() -> bool,
     start: impl FnOnce() -> tokio::task::JoinHandle<T>,
 ) -> (bool, T) {
@@ -20938,7 +20940,7 @@ mod tests {
         leave_dirty_record_in(&fx.workspace, path, serde_json::json!([[0, "zero", ""], 8])).await;
         // The file moved on as well, so the build merges the two.
         fx.workspace.write_text(path, "one\ntwo\nthree\n").unwrap();
-        let built = crate::collab_sessions::worked_on::watch(path);
+        let built = crate::path_gate::collab_sessions::worked_on::watch(path);
         let (handle, _frames) = attach(&fx, path, "w1", None).await;
         assert_eq!(
             handle.session().authority_view().0,
@@ -24002,7 +24004,7 @@ mod tests {
             });
             for _ in 0..2 {
                 let docs = Arc::new(DocRegistry::new());
-                let scenes = crate::scene_sessions::SceneRegistry::new();
+                let scenes = crate::path_gate::scene_sessions::SceneRegistry::new();
                 docs.load_recoveries(ws).await;
                 scenes.load_recoveries(ws).await;
                 let page = docs
@@ -31268,7 +31270,7 @@ mod tests {
                     path: "a.md".to_string(),
                     draft: "recovered-a.md".to_string(),
                     draft_id: fx.workspace.draft_id("recovered-a.md").unwrap(),
-                    cause: crate::collab_sessions::DraftCause::Recovery,
+                    cause: crate::path_gate::collab_sessions::DraftCause::Recovery,
                 };
                 let conflict = RecoveryNotice::Conflict {
                     path: "a.md".to_string(),
@@ -48930,7 +48932,8 @@ mod tests {
             };
             let mark = |session: &DocSession, held: bool| {
                 let mut slot = session.record_slot.try_lock().expect("the slot is free");
-                let crate::doc_sessions::Holds::Recorded(recorded) = &mut slot.holds else {
+                let crate::path_gate::doc_sessions::Holds::Recorded(recorded) = &mut slot.holds
+                else {
                     panic!("fixture: the slot holds a record");
                 };
                 recorded.held = held;
@@ -58292,7 +58295,12 @@ mod tests {
         /// The capture runs in a process of its own, as tracing caches each
         /// callsite's interest process-wide.
         async fn rerun_capturing(name: &str) -> (Vec<String>, Vec<String>) {
-            let test = format!("doc_sessions::tests::push_answers::{name}");
+            // libtest names a test by its module path without the crate's
+            // name, and `--exact` must match that name in full.
+            let (_, module) = module_path!()
+                .split_once("::")
+                .expect("a module path names its crate first");
+            let test = format!("{module}::{name}");
             let output = tokio::time::timeout(
                 Duration::from_secs(60),
                 tokio::process::Command::new(std::env::current_exe().expect("test binary"))

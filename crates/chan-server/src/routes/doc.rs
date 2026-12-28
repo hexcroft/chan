@@ -44,12 +44,12 @@ use serde_json::value::RawValue;
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
-use crate::doc_sessions::changes::{ApplyError, ChangeSetJson};
-use crate::doc_sessions::{
-    AttachError, AttachRequest, DocAttachHandle, Ended, OutItem, PushError, RefusedPush, Resume,
-};
 use crate::error::{err, err_state};
 use crate::extract::{Json, Query};
+use crate::path_gate::doc_sessions::changes::{ApplyError, ChangeSetJson};
+use crate::path_gate::doc_sessions::{
+    AttachError, AttachRequest, DocAttachHandle, Ended, OutItem, PushError, RefusedPush, Resume,
+};
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
 use crate::state::{AppState, StateAccessError};
@@ -1415,8 +1415,8 @@ fn goodbye(frame: String, code: u16, reason: &'static str) -> [Message; 2] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::doc_sessions::changes::{apply_all, replace_diff, utf16_len, UpdateJson};
-    use crate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry};
+    use crate::path_gate::doc_sessions::changes::{apply_all, replace_diff, utf16_len, UpdateJson};
+    use crate::path_gate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry};
     use crate::self_writes::SelfWrites;
     use chan_workspace::{WatchEvent, WatchKind, Workspace};
     use serde_json::Value;
@@ -1657,7 +1657,7 @@ pub(crate) mod tests {
                 .attach(&workspace, "a.md", "win-0", None)
                 .await
                 .unwrap();
-            let (crate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
+            let (crate::path_gate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
                 .doc_sessions
                 .test_write_for_move("a.md", &workspace, &state.self_writes)
                 .await
@@ -4642,7 +4642,7 @@ pub(crate) mod tests {
     async fn remove_the_note(
         state: &Arc<AppState>,
         root: &std::path::Path,
-    ) -> Arc<crate::doc_sessions::DocSession> {
+    ) -> Arc<crate::path_gate::doc_sessions::DocSession> {
         let workspace = state.try_workspace().unwrap();
         let session = state.doc_sessions.get("a.md").expect("the session lives");
         std::fs::remove_file(root.join("a.md")).unwrap();
@@ -4708,7 +4708,7 @@ pub(crate) mod tests {
     async fn after_a_flush(
         state: &Arc<AppState>,
         root: &std::path::Path,
-        session: &Arc<crate::doc_sessions::DocSession>,
+        session: &Arc<crate::path_gate::doc_sessions::DocSession>,
     ) -> (bool, String, u64, Option<i64>, bool) {
         let workspace = state.try_workspace().unwrap();
         flush_session(session, &workspace, &SelfWrites::new()).await;
@@ -5470,7 +5470,7 @@ pub(crate) mod tests {
         /// Whether `session` comes to hold `count` attachments within ten
         /// seconds, for an exchange that tells nothing when it ends.
         async fn attachments_reach(
-            session: &crate::doc_sessions::DocSession,
+            session: &crate::path_gate::doc_sessions::DocSession,
             count: usize,
         ) -> bool {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -6376,7 +6376,7 @@ pub(crate) mod tests {
             let session = state.doc_sessions.get("a.md").unwrap();
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            session.test_hold_next_write(crate::doc_sessions::RecordGate {
+            session.test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -6839,7 +6839,7 @@ pub(crate) mod tests {
             let session = state.doc_sessions.get("a.md").unwrap();
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            session.test_hold_next_write(crate::doc_sessions::RecordGate {
+            session.test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });

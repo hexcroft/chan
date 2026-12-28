@@ -30,10 +30,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::extract::Query;
+use crate::path_gate::scene_sessions::scene::SceneError;
+use crate::path_gate::scene_sessions::{AttachError, PushError};
 use crate::routes::doc::names_another_root;
 use crate::routes::files::FileRoot;
-use crate::scene_sessions::scene::SceneError;
-use crate::scene_sessions::{AttachError, PushError};
 use crate::signal::now_unix_secs;
 use crate::state::AppState;
 
@@ -557,7 +557,7 @@ async fn error_close(socket: &mut WebSocket, message: &str, reason: &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_sessions::SceneRegistry;
+    use crate::path_gate::scene_sessions::SceneRegistry;
     use axum::http::StatusCode;
     use serde_json::json;
     use tempfile::TempDir;
@@ -1201,7 +1201,7 @@ mod tests {
             .attach(&workspace, "b.excalidraw", "win-0")
             .await
             .unwrap();
-        let (crate::scene_sessions::MoveWrite::Marked(io), Some(leaving)) = state
+        let (crate::path_gate::scene_sessions::MoveWrite::Marked(io), Some(leaving)) = state
             .scene_sessions
             .test_write_for_move("b.excalidraw", &workspace, &state.self_writes)
             .await
@@ -1919,7 +1919,7 @@ mod tests {
                 .await
                 .expect("send the push");
             let (answer, close) = answer_to_push(&mut board).await;
-            crate::scene_sessions::flush_session(
+            crate::path_gate::scene_sessions::flush_session(
                 &session,
                 &workspace,
                 &crate::self_writes::SelfWrites::new(),
@@ -2062,7 +2062,7 @@ mod tests {
                 .scene_sessions
                 .get("b.excalidraw")
                 .expect("the session lives");
-            crate::scene_sessions::flush_session(
+            crate::path_gate::scene_sessions::flush_session(
                 &session,
                 &workspace,
                 &crate::self_writes::SelfWrites::new(),

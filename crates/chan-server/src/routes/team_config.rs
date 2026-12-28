@@ -39,9 +39,9 @@ use super::files::{
     document_writer, editors_closing, editors_frozen_response, make_folders, replace_held,
     replace_held_validated, session_path, FileRoot, HeldReplace, MutationWindowQuery, SessionWrite,
 };
-use crate::doc_sessions::{Destination, DocWriter, MergedCheck};
 use crate::error::{err, err_from, err_state, path_busy_response};
 use crate::extract::{Json, Query};
+use crate::path_gate::doc_sessions::{Destination, DocWriter, MergedCheck};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -1143,7 +1143,7 @@ impl FileWrites<'_> {
     }
 
     /// Prove `rel`'s name free for a file about to be put there
-    /// ([`crate::doc_sessions::DocRegistry::prepare_destination`]), and
+    /// ([`crate::path_gate::doc_sessions::DocRegistry::prepare_destination`]), and
     /// answer what the proof said: `PathAlreadyExists` where a file has the
     /// name, with nothing else done. Under the proof a live session whose
     /// file is gone is turned removed and evicted, or conflicted where it
@@ -1178,9 +1178,9 @@ impl FileWrites<'_> {
             .await
         {
             Ok(Destination::Ready) => Ok(Ok(())),
-            Ok(Destination::Occupied) => {
-                Ok(Err(crate::doc_sessions::DocRegistry::removal_unsettled()))
-            }
+            Ok(Destination::Occupied) => Ok(Err(
+                crate::path_gate::doc_sessions::DocRegistry::removal_unsettled(),
+            )),
             Ok(Destination::Frozen) => Err(FileRefusal::answer(editors_frozen_response("write"))),
             Err(error) => Ok(Err(error)),
         }
@@ -1211,7 +1211,7 @@ impl FileWrites<'_> {
             move || {
                 let _cover = cover;
                 #[cfg(test)]
-                crate::collab_sessions::worked_on::note(&rel);
+                crate::path_gate::collab_sessions::worked_on::note(&rel);
                 #[cfg(test)]
                 write_step::run_now(workspace.root(), &rel, write_step::At::Publish);
                 if editors_closing(&state) {
@@ -3620,7 +3620,7 @@ sleep 3"
     async fn attach_page(
         state: &Arc<AppState>,
         path: &str,
-    ) -> (crate::doc_sessions::DocAttachHandle, Frames) {
+    ) -> (crate::path_gate::doc_sessions::DocAttachHandle, Frames) {
         let workspace = state.try_workspace().unwrap();
         let mut page = state
             .doc_sessions
@@ -3746,7 +3746,7 @@ sleep 3"
         write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
         let old = workspace.read_text("t/config.toml").unwrap();
         let stat = workspace.stat("t/config.toml").unwrap();
-        let history = crate::doc_sessions::seed_cold_checkpoint(
+        let history = crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "t/config.toml",
             old.as_bytes(),
@@ -3778,7 +3778,7 @@ sleep 3"
         write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
         let old = workspace.read_text("t/config.toml").unwrap();
         let stat = workspace.stat("t/config.toml").unwrap();
-        let history = crate::doc_sessions::seed_cold_checkpoint(
+        let history = crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "t/config.toml",
             old.as_bytes(),
@@ -3787,8 +3787,9 @@ sleep 3"
         );
         std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
         // Read from the store alone, so it reads the same with the file gone.
-        let stored =
-            || crate::doc_sessions::cold_authority(&workspace, "t/config.toml", &old, &stat);
+        let stored = || {
+            crate::path_gate::doc_sessions::cold_authority(&workspace, "t/config.toml", &old, &stat)
+        };
         assert_eq!(
             stored(),
             Some((history, 7)),
@@ -4242,7 +4243,7 @@ sleep 3"
     /// mkdir and the two files' writes each run off the runtime's thread.
     #[test]
     fn the_write_route_makes_and_writes_on_the_blocking_pool() {
-        use crate::collab_sessions::worked_on;
+        use crate::path_gate::collab_sessions::worked_on;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -4515,7 +4516,7 @@ sleep 3"
     async fn write_over_an_externally_removed_config(
         typed: bool,
     ) -> ((Refused, Held), Held, (Refused, Held), String) {
-        use crate::doc_sessions::changes::UpdateJson;
+        use crate::path_gate::doc_sessions::changes::UpdateJson;
         use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
 
         let (_cfg, root, state, workspace) = team_app();
@@ -4629,8 +4630,8 @@ sleep 3"
         root: &Path,
         path: &str,
     ) -> (
-        crate::doc_sessions::DocAttachHandle,
-        Arc<crate::doc_sessions::DocSession>,
+        crate::path_gate::doc_sessions::DocAttachHandle,
+        Arc<crate::path_gate::doc_sessions::DocSession>,
     ) {
         use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
 
@@ -4721,7 +4722,7 @@ sleep 3"
         state: &Arc<AppState>,
     ) -> (
         impl FnOnce() + Send + 'static,
-        std::sync::mpsc::Receiver<crate::collab_sessions::FreezeHold>,
+        std::sync::mpsc::Receiver<crate::path_gate::collab_sessions::FreezeHold>,
     ) {
         let (tx, began) = std::sync::mpsc::channel();
         let state = Arc::clone(state);
@@ -4734,7 +4735,7 @@ sleep 3"
         state: &Arc<AppState>,
     ) -> (
         impl FnOnce() + Send + 'static,
-        std::sync::mpsc::Receiver<crate::collab_sessions::FreezeHold>,
+        std::sync::mpsc::Receiver<crate::path_gate::collab_sessions::FreezeHold>,
     ) {
         let (tx, began) = std::sync::mpsc::channel();
         let state = Arc::clone(state);
@@ -4795,7 +4796,7 @@ sleep 3"
     fn registered(
         state: &Arc<AppState>,
         path: &str,
-        session: &Arc<crate::doc_sessions::DocSession>,
+        session: &Arc<crate::path_gate::doc_sessions::DocSession>,
     ) -> bool {
         state
             .doc_sessions
@@ -5210,7 +5211,7 @@ sleep 3"
         write_team_fixture(&workspace, "t", &sample_config(), None).unwrap();
         let old = workspace.read_text("t/bootstrap.md").unwrap();
         let stat = workspace.stat("t/bootstrap.md").unwrap();
-        let history = crate::doc_sessions::seed_cold_checkpoint(
+        let history = crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "t/bootstrap.md",
             old.as_bytes(),
@@ -5220,8 +5221,14 @@ sleep 3"
         std::fs::remove_file(root.path().join("t/bootstrap.md")).unwrap();
         // Read from the store alone, so it reads the same whatever the file
         // holds.
-        let stored =
-            || crate::doc_sessions::cold_authority(&workspace, "t/bootstrap.md", &old, &stat);
+        let stored = || {
+            crate::path_gate::doc_sessions::cold_authority(
+                &workspace,
+                "t/bootstrap.md",
+                &old,
+                &stat,
+            )
+        };
         assert_eq!(
             stored(),
             Some((history.clone(), 7)),
@@ -5448,7 +5455,7 @@ sleep 3"
 
     /// The closes of the editors a test's steps began, kept until a step or
     /// the test ends them.
-    type Closes = Arc<std::sync::Mutex<Vec<crate::collab_sessions::FreezeHold>>>;
+    type Closes = Arc<std::sync::Mutex<Vec<crate::path_gate::collab_sessions::FreezeHold>>>;
 
     /// How many closes `closes` holds, ending each.
     fn end_closes(closes: &Closes) -> usize {
@@ -5499,14 +5506,14 @@ sleep 3"
         path: &'static str,
         text: &str,
     ) -> (
-        crate::doc_sessions::DocAttachHandle,
+        crate::path_gate::doc_sessions::DocAttachHandle,
         Frames,
-        Arc<crate::doc_sessions::DocSession>,
+        Arc<crate::path_gate::doc_sessions::DocSession>,
         impl Fn() -> bool,
     ) {
         workspace.write_text(path, text).unwrap();
         let stat = workspace.stat(path).unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
             workspace,
             path,
             text.as_bytes(),
@@ -5517,8 +5524,9 @@ sleep 3"
         let session = Arc::clone(page.session());
         std::fs::remove_file(workspace.root().join(path)).unwrap();
         let (workspace, text) = (Arc::clone(workspace), text.to_owned());
-        let stored =
-            move || crate::doc_sessions::cold_authority(&workspace, path, &text, &stat).is_some();
+        let stored = move || {
+            crate::path_gate::doc_sessions::cold_authority(&workspace, path, &text, &stat).is_some()
+        };
         assert!(stored(), "fixture: the history is stored");
         assert!(!session.is_removed(), "fixture: the session is not removed");
         (page, frames, session, stored)
@@ -5649,7 +5657,7 @@ sleep 3"
         let old = toml_of(&sample_config());
         workspace.write_text("t/config.toml", &old).unwrap();
         let stat = workspace.stat("t/config.toml").unwrap();
-        let history = crate::doc_sessions::seed_cold_checkpoint(
+        let history = crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "t/config.toml",
             old.as_bytes(),
@@ -5657,8 +5665,9 @@ sleep 3"
             7,
         );
         std::fs::remove_file(root.path().join("t/config.toml")).unwrap();
-        let stored =
-            || crate::doc_sessions::cold_authority(&workspace, "t/config.toml", &old, &stat);
+        let stored = || {
+            crate::path_gate::doc_sessions::cold_authority(&workspace, "t/config.toml", &old, &stat)
+        };
         assert_eq!(
             stored(),
             Some((history.clone(), 7)),
@@ -6026,11 +6035,11 @@ sleep 3"
     /// One push of `changes` from the page, a change set over its version
     /// 0, which makes the history the session holds a stored one.
     async fn page_pushes(
-        page: &crate::doc_sessions::DocAttachHandle,
+        page: &crate::path_gate::doc_sessions::DocAttachHandle,
         workspace: &Arc<Workspace>,
         changes: Value,
     ) {
-        let update = crate::doc_sessions::changes::UpdateJson {
+        let update = crate::path_gate::doc_sessions::changes::UpdateJson {
             client_id: "c-page".into(),
             changes: serde_json::from_value(changes).unwrap(),
         };
@@ -6046,7 +6055,7 @@ sleep 3"
         state: &Arc<AppState>,
         workspace: &Arc<Workspace>,
         changes: impl FnOnce(&str) -> Value,
-    ) -> (crate::doc_sessions::DocAttachHandle, String) {
+    ) -> (crate::path_gate::doc_sessions::DocAttachHandle, String) {
         let old = toml_of(&sample_config());
         workspace.write_text("t/config.toml", &old).unwrap();
         let (page, _frames) = attach_page(state, "t/config.toml").await;
@@ -6071,7 +6080,7 @@ sleep 3"
     /// history the body names are the session's.
     fn stale_reading(
         answer: &Answer,
-        session: &crate::doc_sessions::DocSession,
+        session: &crate::path_gate::doc_sessions::DocSession,
     ) -> ((StatusCode, Option<String>, Value, Value), bool) {
         let (status, retry, error, code, _, _) = refusal_fields(answer);
         let names_the_session = answer.2["current_authority_version"]
@@ -6237,7 +6246,7 @@ sleep 3"
         let old = toml_of(&sample_config());
         workspace.write_text("t/config.toml", &old).unwrap();
         let stat = workspace.stat("t/config.toml").unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "t/config.toml",
             old.as_bytes(),

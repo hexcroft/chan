@@ -465,8 +465,13 @@ mod tests {
         let path = "notes/new.md";
         workspace.write_text(path, "old").unwrap();
         let stat = workspace.stat(path).unwrap();
-        let id =
-            crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"old", stat.mtime_ns, 7);
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            path,
+            b"old",
+            stat.mtime_ns,
+            7,
+        );
         state.doc_sessions.load_recoveries(&workspace).await;
         workspace.remove(path).unwrap();
         crate::routes::files::create_plan_hold::set(
@@ -484,7 +489,7 @@ mod tests {
         );
         assert!(!root.path().join("notes").exists());
         assert_eq!(
-            crate::doc_sessions::cold_authority(&workspace, path, "old", &stat),
+            crate::path_gate::doc_sessions::cold_authority(&workspace, path, "old", &stat),
             Some((id, 7)),
             "the missing parent must stop creation before history retirement"
         );
@@ -527,7 +532,7 @@ mod tests {
             Ok(&workspace),
             0,
             None,
-            vec![crate::doc_sessions::changes::UpdateJson {
+            vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                 client_id: "c".into(),
                 changes: serde_json::from_value(serde_json::json!([4, [0, "!"]])).unwrap(),
             }],
@@ -560,8 +565,15 @@ mod tests {
         let path = "notes/n.md";
         workspace.write_text(path, "").unwrap();
         let stat = workspace.stat(path).unwrap();
-        let id = crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"", stat.mtime_ns, 7);
-        let history = || crate::doc_sessions::cold_authority(&workspace, path, "", &stat);
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            path,
+            b"",
+            stat.mtime_ns,
+            7,
+        );
+        let history =
+            || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "", &stat);
         state.doc_sessions.load_recoveries(&workspace).await;
         workspace.remove(path).unwrap();
         let frozen = state.doc_sessions.freeze();

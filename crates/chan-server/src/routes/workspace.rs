@@ -9,8 +9,8 @@ use axum::Json;
 use serde::Serialize;
 
 use super::preferences::{preferences_view, PreferencesView};
-use crate::collab_sessions::{DraftCause, RecoveryNotice};
 use crate::error::{err, err_state};
+use crate::path_gate::collab_sessions::{DraftCause, RecoveryNotice};
 use crate::routes::files::{FileIdentity, FileRoot};
 use crate::routes::{blocking_response, run_blocking};
 use crate::state::AppState;
@@ -270,7 +270,7 @@ pub(crate) fn workspace_warnings(workspace: &chan_workspace::Workspace) -> Vec<W
 #[cfg(test)]
 mod tests {
     use super::{recovery_warnings, workspace_warnings, FileRoot};
-    use crate::collab_sessions::{DraftCause, RecoveryNotice};
+    use crate::path_gate::collab_sessions::{DraftCause, RecoveryNotice};
 
     /// The warnings a page reads from `GET /api/workspace` include what the
     /// open-time loads of both registries recovered as a conflict or a

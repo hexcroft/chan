@@ -17,10 +17,10 @@ use axum::response::{IntoResponse, Response};
 use chan_workspace::{ResetMode, ResetReport, Workspace};
 use serde::{Deserialize, Serialize};
 
-use crate::collab_sessions::RecoveryNotice;
-use crate::doc_sessions::recovery::Unsettled;
 use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
+use crate::path_gate::collab_sessions::RecoveryNotice;
+use crate::path_gate::doc_sessions::recovery::Unsettled;
 use crate::state::{AppState, WorkspaceCell};
 
 use super::metadata::{
@@ -414,7 +414,7 @@ async fn refused_at_wipe(
             records,
             unreadable,
             ..
-        } => crate::doc_sessions::recovery::held_paths(records, unreadable),
+        } => crate::path_gate::doc_sessions::recovery::held_paths(records, unreadable),
         _ => return ResetError::Core(error),
     };
     let drafts = kept_drafts(state, cell, &paths).await;
@@ -879,7 +879,7 @@ mod tests {
                             r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#,
                         )
                         .unwrap();
-                    let before = Arc::new(crate::scene_sessions::SceneRegistry::new());
+                    let before = Arc::new(crate::path_gate::scene_sessions::SceneRegistry::new());
                     let mut canvas = before.attach(&workspace, "b.excalidraw", "w0").await.unwrap();
                     let _frames = canvas.take_frames();
                     canvas
@@ -898,7 +898,7 @@ mod tests {
                     "b.excalidraw"
                 } else {
                     workspace.write_text("a.md", "base").unwrap();
-                    crate::doc_sessions::leave_dirty_record_in(
+                    crate::path_gate::doc_sessions::leave_dirty_record_in(
                         &workspace,
                         "a.md",
                         serde_json::json!([4, [0, " saved-in-record"]]),
@@ -912,7 +912,7 @@ mod tests {
                 );
                 let (entered_tx, entered) = tokio::sync::oneshot::channel();
                 let (release_read, release_rx) = tokio::sync::oneshot::channel();
-                let gate = crate::doc_sessions::RecordGate {
+                let gate = crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
                 };
@@ -1120,7 +1120,7 @@ mod tests {
                 Vec::new()
             )
             .await,
-            Err(crate::doc_sessions::PushError::Closed)
+            Err(crate::path_gate::doc_sessions::PushError::Closed)
         ));
         assert!(std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
             let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
@@ -1672,7 +1672,7 @@ mod tests {
                 let archive = {
                     let workspace = state.try_workspace().unwrap();
                     workspace.write_text("a.md", "base").unwrap();
-                    crate::doc_sessions::leave_dirty_record_in(
+                    crate::path_gate::doc_sessions::leave_dirty_record_in(
                         &workspace,
                         "a.md",
                         serde_json::json!([4, [0, " recovered"]]),
@@ -2612,7 +2612,7 @@ mod tests {
         let (entered, at_record) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         doc.session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -2701,7 +2701,7 @@ mod tests {
                 },
                 0,
                 None,
-                vec![crate::doc_sessions::changes::UpdateJson {
+                vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                     client_id: "c1".into(),
                     changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
                 }],
@@ -2835,7 +2835,7 @@ mod tests {
                 },
                 0,
                 None,
-                vec![crate::doc_sessions::changes::UpdateJson {
+                vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                     client_id: "c1".into(),
                     changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
                 }],
@@ -2883,7 +2883,7 @@ mod tests {
             .await
             .unwrap();
         let mut frames = doc.take_frames();
-        let update = |at: u64, text: &str| crate::doc_sessions::changes::UpdateJson {
+        let update = |at: u64, text: &str| crate::path_gate::doc_sessions::changes::UpdateJson {
             client_id: "c1".into(),
             changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
         };
@@ -2928,7 +2928,10 @@ mod tests {
             (
                 kept.as_deref(),
                 closed,
-                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded))
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::NotRecorded)
+                )
             ),
             (Some("oneY"), false, true),
             "(the kept text, closed, the next edit refused not-recorded by the read-only \
@@ -2968,7 +2971,7 @@ mod tests {
     /// The bytes of a dirty record of the document at `path`, holding text
     /// its file lacks.
     fn late_record(path: &str) -> Vec<u8> {
-        use crate::doc_sessions::recovery::{
+        use crate::path_gate::doc_sessions::recovery::{
             RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord, RecoveryState,
         };
         let record = RecoveryRecord::new(
@@ -3113,7 +3116,7 @@ mod tests {
     /// of `state` holds.
     async fn leave_dirty_record(state: &AppState, path: &str, changes: serde_json::Value) {
         let workspace = state.try_workspace().unwrap();
-        let before = Arc::new(crate::doc_sessions::DocRegistry::new());
+        let before = Arc::new(crate::path_gate::doc_sessions::DocRegistry::new());
         let mut page = before
             .attach(&workspace, path, "w-before", None)
             .await
@@ -3123,7 +3126,7 @@ mod tests {
             Ok(&workspace),
             0,
             None,
-            vec![crate::doc_sessions::changes::UpdateJson {
+            vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                 client_id: "c1".into(),
                 changes: serde_json::from_value(changes).unwrap(),
             }],
@@ -3177,7 +3180,7 @@ mod tests {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
-        drop(crate::doc_sessions::recovery::ArmedMark::arm(
+        drop(crate::path_gate::doc_sessions::recovery::ArmedMark::arm(
             &workspace, "a.md",
         ));
         drop(workspace);
@@ -3517,7 +3520,7 @@ mod tests {
     /// not written, as a process that ended before its flush leaves it.
     async fn leave_dirty_scene_record(state: &AppState, path: &str) {
         let workspace = state.try_workspace().unwrap();
-        let before = Arc::new(crate::scene_sessions::SceneRegistry::new());
+        let before = Arc::new(crate::path_gate::scene_sessions::SceneRegistry::new());
         let mut canvas = before.attach(&workspace, path, "w-before").await.unwrap();
         let _frames = canvas.take_frames();
         canvas
@@ -3598,7 +3601,8 @@ mod tests {
             } else {
                 state.doc_sessions.recovery_notices()
             };
-            let [crate::collab_sessions::RecoveryNotice::Draft { draft, .. }] = notices.as_slice()
+            let [crate::path_gate::collab_sessions::RecoveryNotice::Draft { draft, .. }] =
+                notices.as_slice()
             else {
                 panic!("{case}: one draft notice after the refusal: {notices:?}");
             };
@@ -3704,7 +3708,7 @@ mod tests {
     /// after such a reset, is not reopened.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_everything_reset_forgets_the_recovery_notices() {
-        use crate::collab_sessions::RecoveryNotice;
+        use crate::path_gate::collab_sessions::RecoveryNotice;
         let test = reset_test_state();
         let state = test.state.clone();
         state
@@ -3850,7 +3854,7 @@ mod tests {
             .unwrap();
         let _frames = doc.take_frames();
         drop(workspace);
-        let push = async |doc: &crate::doc_sessions::DocAttachHandle| {
+        let push = async |doc: &crate::path_gate::doc_sessions::DocAttachHandle| {
             let view = doc.session().http_read_view();
             let end = view.content.encode_utf16().count();
             doc.push(
@@ -3860,16 +3864,20 @@ mod tests {
                 },
                 view.authority_version,
                 None,
-                vec![crate::doc_sessions::changes::UpdateJson {
+                vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                     client_id: "c1".into(),
                     changes: serde_json::from_value(serde_json::json!([end, [0, "!"]])).unwrap(),
                 }],
             )
             .await
         };
-        let refused = |pushed: Result<u64, crate::doc_sessions::PushError>, when: &str| {
+        let refused = |pushed: Result<u64, crate::path_gate::doc_sessions::PushError>,
+                       when: &str| {
             assert!(
-                matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::Resetting)
+                ),
                 "a push {when} answered {pushed:?}"
             )
         };
@@ -3997,7 +4005,7 @@ mod tests {
         let frozen =
             || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
         let (out_of_order, (status, body)) =
-            crate::doc_sessions::wrote_a_document_before_a_drawings_record(
+            crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
                 doc.session(),
                 canvas.session(),
                 frozen,
@@ -4019,8 +4027,8 @@ mod tests {
     async fn dirty_note_and_board(
         state: &Arc<AppState>,
     ) -> (
-        crate::doc_sessions::DocAttachHandle,
-        crate::scene_sessions::SceneAttachHandle,
+        crate::path_gate::doc_sessions::DocAttachHandle,
+        crate::path_gate::scene_sessions::SceneAttachHandle,
     ) {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
@@ -4042,7 +4050,7 @@ mod tests {
             Ok(&workspace),
             0,
             None,
-            vec![crate::doc_sessions::changes::UpdateJson {
+            vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                 client_id: "c1".into(),
                 changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
             }],
@@ -4075,21 +4083,22 @@ mod tests {
         stop.send(true).expect("the tenant's state listens");
         let frozen =
             || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
-        let (out_of_order, ()) = crate::doc_sessions::wrote_a_document_before_a_drawings_record(
-            doc.session(),
-            canvas.session(),
-            frozen,
-            || {
-                let state = state.clone();
-                tokio::spawn(crate::path_gate::top_level(async move {
-                    let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
-                    let workspace = cell.take().expect("a filled cell").workspace;
-                    let aggression = workspace_search_aggression(&state).unwrap();
-                    install_workspace_cell(&state, &mut cell, workspace, aggression).await;
-                }))
-            },
-        )
-        .await;
+        let (out_of_order, ()) =
+            crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
+                doc.session(),
+                canvas.session(),
+                frozen,
+                || {
+                    let state = state.clone();
+                    tokio::spawn(crate::path_gate::top_level(async move {
+                        let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
+                        let workspace = cell.take().expect("a filled cell").workspace;
+                        let aggression = workspace_search_aggression(&state).unwrap();
+                        install_workspace_cell(&state, &mut cell, workspace, aggression).await;
+                    }))
+                },
+            )
+            .await;
         assert!(
             !out_of_order,
             "the refill at a stop wrote the document's file before the drawing's record"

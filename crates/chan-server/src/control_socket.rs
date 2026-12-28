@@ -5993,7 +5993,7 @@ async fn create_for_open(
     rel: String,
     window_id: &str,
 ) -> Result<OpenTarget, OpenError> {
-    use crate::doc_sessions::Destination;
+    use crate::path_gate::doc_sessions::Destination;
     use chan_workspace::ChanError;
 
     let (paths, folders) = match crate::routes::admit_create(state, &workspace, &rel).await {
@@ -6021,7 +6021,7 @@ async fn create_for_open(
         Ok(Destination::Occupied) => {
             return Err(OpenError::create(
                 &rel,
-                crate::doc_sessions::DocRegistry::removal_unsettled(),
+                crate::path_gate::doc_sessions::DocRegistry::removal_unsettled(),
             ));
         }
         Ok(Destination::Frozen) => return Err(OpenError::frozen()),
@@ -6774,8 +6774,15 @@ mod open_tests {
         let path = "n.md";
         workspace.write_text(path, "same").unwrap();
         let stat = workspace.stat(path).unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"same", stat.mtime_ns, 7);
-        let stored = || crate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        let stored =
+            || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
         let mut page = state
             .doc_sessions
             .attach(&workspace, path, "w-page", None)
@@ -8607,7 +8614,7 @@ mod tests {
         let _frames = doc.take_frames();
         drop(workspace);
         let edit = |at: u64, text: &str| {
-            vec![crate::doc_sessions::changes::UpdateJson {
+            vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                 client_id: "c1".into(),
                 changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
             }]
@@ -8663,7 +8670,10 @@ mod tests {
             (
                 shut,
                 held.as_deref(),
-                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded))
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::NotRecorded)
+                )
             ),
             (false, Some("hello unkept"), true),
             "(shutdown sent, the held text, the next edit refused not-recorded by the \
@@ -9135,7 +9145,7 @@ mod tests {
         let stored = lib.register_workspace(root.path()).unwrap().root_path;
         let (record, store) = {
             let workspace = lib.open_workspace(root.path()).unwrap();
-            let record = crate::doc_sessions::leave_dirty_record_in(
+            let record = crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
@@ -17189,7 +17199,7 @@ position = { row = 0, col = 1 }
         // Keep the channel open for the indexer's lifetime; the test never
         // sends on it.
         std::mem::forget(index_tx);
-        let indexer = Arc::new(crate::indexer::Indexer::spawn(
+        let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
             workspace.clone(),
             index_rx,
             false,
@@ -17391,7 +17401,7 @@ position = { row = 0, col = 1 }
     /// runtime's thread.
     #[test]
     fn handle_team_new_makes_and_writes_on_the_blocking_pool() {
-        use crate::collab_sessions::worked_on;
+        use crate::path_gate::collab_sessions::worked_on;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

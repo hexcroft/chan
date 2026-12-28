@@ -22,9 +22,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chan_workspace::{AtomicWriteKind, ChanError, Workspace};
 
-use crate::doc_sessions::Destination;
 use crate::error::{err, err_from, err_state};
 use crate::extract::{Multipart, Query};
+use crate::path_gate::doc_sessions::Destination;
 use crate::routes::files::{
     admit_create, draft_event, editors_closing, editors_frozen_response, make_folders,
     session_path, take_back_folders, FileIdentity, FileRoot, MutationWindowQuery,
@@ -258,7 +258,9 @@ pub async fn api_post_attachment(
             {
                 Ok(Destination::Ready) => {}
                 Ok(Destination::Occupied) => {
-                    return err_from(&crate::doc_sessions::DocRegistry::removal_unsettled());
+                    return err_from(
+                        &crate::path_gate::doc_sessions::DocRegistry::removal_unsettled(),
+                    );
                 }
                 Ok(Destination::Frozen) => return editors_frozen_response("attachment"),
                 Err(error) => {
@@ -535,7 +537,7 @@ mod tests {
             Ok(&workspace),
             0,
             None,
-            vec![crate::doc_sessions::changes::UpdateJson {
+            vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                 client_id: "c".into(),
                 changes: serde_json::from_value(serde_json::json!([4, [0, "!"]])).unwrap(),
             }],
@@ -568,9 +570,15 @@ mod tests {
         let path = "note.md";
         workspace.write_text(path, "same").unwrap();
         let stat = workspace.stat(path).unwrap();
-        let id =
-            crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"same", stat.mtime_ns, 7);
-        let history = || crate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        let history =
+            || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
         state.doc_sessions.load_recoveries(&workspace).await;
         workspace.remove(path).unwrap();
         let frozen = state.scene_sessions.freeze();
@@ -608,8 +616,15 @@ mod tests {
         let path = "note.md";
         workspace.write_text(path, "same").unwrap();
         let stat = workspace.stat(path).unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"same", stat.mtime_ns, 7);
-        let stored = || crate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        let stored =
+            || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
         let mut page = state
             .doc_sessions
             .attach(&workspace, path, "w", None)
@@ -725,7 +740,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         state.library.register_workspace(root.path()).unwrap();
         let workspace = state.library.open_workspace(root.path()).unwrap();
-        let indexer = Arc::new(crate::indexer::Indexer::spawn(
+        let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
             workspace.clone(),
             state.index_events_tx.subscribe(),
             false,

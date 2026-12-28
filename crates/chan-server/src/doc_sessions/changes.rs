@@ -1061,7 +1061,7 @@ mod tests {
     use super::*;
     // What the session logs for a whole-text replacement, built from the
     // diffs here; the mapping fixture is recorded through it.
-    use crate::doc_sessions::{synthetic_changes, DISK_CLIENT};
+    use crate::path_gate::doc_sessions::{synthetic_changes, DISK_CLIENT};
 
     fn parse(json: &str) -> ChangeSetJson {
         serde_json::from_str(json).expect("valid change set json")

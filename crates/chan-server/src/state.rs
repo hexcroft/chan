@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use chan_workspace::{Library, WatchEvent, WatchHandle, Workspace};
 use tokio::sync::{broadcast, watch};
 
-use crate::indexer;
+use crate::path_gate::indexer;
 use crate::self_writes::SelfWrites;
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::{EditorPrefs, ServerConfig};
@@ -95,12 +95,12 @@ pub struct AppState {
     /// the sessions and the disk in step. Survives `/api/storage/
     /// reset` structurally (the registry object persists) but reset
     /// closes every session via `close_all` before the cell swap.
-    pub doc_sessions: Arc<crate::doc_sessions::DocRegistry>,
+    pub doc_sessions: Arc<crate::path_gate::doc_sessions::DocRegistry>,
     /// Live Excalidraw scene sessions. The scene WebSocket route
     /// attaches canvases here; the scene flusher and reconciler tasks
     /// keep the sessions and the disk in step. Same reset semantics as
     /// `doc_sessions`.
-    pub scene_sessions: Arc<crate::scene_sessions::SceneRegistry>,
+    pub scene_sessions: Arc<crate::path_gate::scene_sessions::SceneRegistry>,
     /// The folders streamed disk-path writes must make and those a move's
     /// destination lacked, provisional until the write or the move has
     /// ended, its take-back of them included ([`ProvisionalFolders`]): what
@@ -304,13 +304,13 @@ pub(crate) struct MutationPaths {
     /// held by their exact keys beside them, and every indexed history and
     /// live document and drawing at or under the prefixes.
     pub(crate) keys: Vec<String>,
-    _claim: crate::doc_sessions::Claim,
+    _claim: crate::path_gate::doc_sessions::Claim,
     pub(crate) lease: crate::path_gate::Lease,
 }
 
 /// A mutation's paths in their fenced state ([`MutationPaths::into_fenced`]):
 /// the claim and the sealed keys, with no lease.
-pub(crate) type FencedPaths = crate::path_gate::Fenced<crate::doc_sessions::Claim>;
+pub(crate) type FencedPaths = crate::path_gate::Fenced<crate::path_gate::doc_sessions::Claim>;
 
 /// The folders a streamed disk-path write must make, registered as
 /// provisional from before its stage job starts until the write has ended,
@@ -516,7 +516,7 @@ impl AppState {
     /// prefixes themselves, the paths `exact` names beside them, and every
     /// indexed history at or under the prefixes, as the document index names
     /// them
-    /// ([`DocRegistry::indexed_paths`](crate::doc_sessions::DocRegistry::indexed_paths)),
+    /// ([`DocRegistry::indexed_paths`](crate::path_gate::doc_sessions::DocRegistry::indexed_paths)),
     /// and every live document and drawing at or under them. An index whose
     /// inventory is incomplete is the error.
     fn mutation_inventory(
@@ -786,12 +786,12 @@ pub(crate) mod test_support {
                 control_socket: chan_library::terminal_sessions::ControlSocketEnv::None,
                 terminal,
             })),
-            doc_sessions: Arc::new(crate::doc_sessions::DocRegistry::with_gate(Arc::clone(
-                &gate,
-            ))),
-            scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::with_gate(Arc::clone(
-                &gate,
-            ))),
+            doc_sessions: Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
+                Arc::clone(&gate),
+            )),
+            scene_sessions: Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
+                Arc::clone(&gate),
+            )),
             provisional_folders: Arc::default(),
             gate,
             shutdown_rx,
@@ -830,7 +830,7 @@ pub(crate) mod test_support {
         workspace: Arc<chan_workspace::Workspace>,
     ) -> AppState {
         let base = base_app_state(library, workspace_root);
-        let indexer = Arc::new(crate::indexer::Indexer::spawn(
+        let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
             workspace.clone(),
             base.index_events_tx.subscribe(),
             false,

@@ -2022,7 +2022,7 @@ pub(super) mod index {
             Selector, Tail, UpdateJson,
         };
         use super::*;
-        use crate::doc_sessions::changes::Section;
+        use crate::path_gate::doc_sessions::changes::Section;
         use chan_workspace::sidecar_store::stages::{self, Stage};
         use chan_workspace::{AtomicWriteKind, Library};
         use tempfile::TempDir;

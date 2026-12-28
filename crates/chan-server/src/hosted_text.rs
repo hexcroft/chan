@@ -63,9 +63,13 @@ use chan_llm::{HostedBase, HostedCheckpoint, LlmError};
 use chan_workspace::{ChanError, ColdTextRead, Published, Workspace, WorkspacePath};
 use tokio::time::Instant;
 
-use crate::doc_sessions::{
+use crate::path_gate::doc_sessions::{
     classify_cold, in_generation, AttachError, ColdAuthority, DocRead, DocSession,
     HttpReplaceOutcome, Issue, PathHold, MCP_CLIENT,
+};
+use crate::path_gate::scene_sessions::scene::{Scene, SceneError};
+use crate::path_gate::scene_sessions::{
+    flush_session_under as flush_scene_session_under, SceneSession,
 };
 use crate::path_gate::{self, Op};
 use crate::routes::{
@@ -73,8 +77,6 @@ use crate::routes::{
     DiskWriteError, FolderLookFailed, HostedIssue, SessionWrite, WriteLease,
     SESSION_WRITE_DISPATCHES,
 };
-use crate::scene_sessions::scene::{Scene, SceneError};
-use crate::scene_sessions::{flush_session_under as flush_scene_session_under, SceneSession};
 use crate::self_writes::{AuthorClaims, WritePreconditions};
 use crate::state::{AppState, StateAccessError};
 
@@ -302,7 +304,7 @@ impl Call {
     /// The write's dispatch, as `PUT` dispatches one: to the live document
     /// session that holds the path, pinned or loaded detached from a stored
     /// history by the call's deadline in its generation
-    /// ([`crate::doc_sessions::DocRegistry::http_writer`]), and written
+    /// ([`crate::path_gate::doc_sessions::DocRegistry::http_writer`]), and written
     /// through under one admission of the path ([`Self::session_write`]);
     /// else to the live drawing that holds the path, not removed
     /// ([`Self::drawing_write`]); else, where no session takes the path
@@ -1261,13 +1263,13 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::{holds, HostedAdapter, HOSTED_ISSUE_WAIT, UNSETTLED};
-    use crate::doc_sessions::changes::{ChangeSetJson, Section, UpdateJson};
-    use crate::doc_sessions::{
+    use crate::path_gate::doc_sessions::changes::{ChangeSetJson, Section, UpdateJson};
+    use crate::path_gate::doc_sessions::{
         seed_cold_checkpoint, DocAttachHandle, DocSession, OutItem, RecordGate, Resume, MCP_CLIENT,
     };
+    use crate::path_gate::scene_sessions::{SceneAttachHandle, SceneSession};
     use crate::routes::doc::WireUpdate;
     use crate::routes::SESSION_WRITE_DISPATCHES;
-    use crate::scene_sessions::{SceneAttachHandle, SceneSession};
     use crate::state::AppState;
 
     /// How long a test waits for a step it expects.
@@ -1851,7 +1853,7 @@ mod tests {
         let clean = docs.attach(&fx.workspace, "b.md", "w", None).await.unwrap();
         clean.session().apply_replace("local", "clean\n").unwrap();
         assert!(
-            crate::doc_sessions::flush_session(
+            crate::path_gate::doc_sessions::flush_session(
                 clean.session(),
                 &fx.workspace,
                 &fx.state.self_writes
@@ -1964,7 +1966,7 @@ mod tests {
         let unsettled = |answer: &Result<HostedPage, HostedTextError>| matches!(answer, Err(HostedTextError::Other(LlmError::Core(words))) if words == UNSETTLED);
 
         fx.put("marked.md", "text\n");
-        drop(crate::doc_sessions::recovery::ArmedMark::arm(
+        drop(crate::path_gate::doc_sessions::recovery::ArmedMark::arm(
             &fx.workspace,
             "marked.md",
         ));
@@ -2269,9 +2271,12 @@ mod tests {
         expected.insert(unnamed_to as usize, 'U');
         let (loaded, copy_resumed) = fx.loaded_copy("a.md", Some((3, &epoch))).await;
         let head = session.http_read_view().content;
-        let flushed_now =
-            crate::doc_sessions::flush_session(&session, &fx.workspace, &fx.state.self_writes)
-                .await;
+        let flushed_now = crate::path_gate::doc_sessions::flush_session(
+            &session,
+            &fx.workspace,
+            &fx.state.self_writes,
+        )
+        .await;
         let heard: Vec<Value> = [
             &named_heard,
             &unnamed_heard,
@@ -2423,9 +2428,12 @@ mod tests {
         page.push(&fx, 0, 3, 8, "!").await;
         page.frames();
         let dirty = fx.base("a.md").await;
-        let flushed_now =
-            crate::doc_sessions::flush_session(&session, &fx.workspace, &fx.state.self_writes)
-                .await;
+        let flushed_now = crate::path_gate::doc_sessions::flush_session(
+            &session,
+            &fx.workspace,
+            &fx.state.self_writes,
+        )
+        .await;
         page.frames();
         let flushed = fx.base("a.md").await;
         assert_eq!(
@@ -2868,7 +2876,7 @@ mod tests {
                     let session = Arc::clone(page.handle.session());
                     if persisted {
                         page.push(fx, 0, 5, 6, "!").await;
-                        let flushed_now = crate::doc_sessions::flush_session(
+                        let flushed_now = crate::path_gate::doc_sessions::flush_session(
                             &session,
                             &fx.workspace,
                             &fx.state.self_writes,
@@ -3630,7 +3638,7 @@ mod tests {
     /// answered, is busy at once, nothing written and the write not judged
     /// again.
     async fn a_gone_history_meets_its_admission(fx: &Fixture) {
-        use crate::doc_sessions::job_holds;
+        use crate::path_gate::doc_sessions::job_holds;
         let docs = &fx.state.doc_sessions;
         let root = fx.workspace.root();
 
@@ -3828,7 +3836,7 @@ mod tests {
                 answer(&written),
                 file(),
                 holds::cold_reads(root.path(), "a.md"),
-                crate::doc_sessions::job_holds::inventories(workspace.root()),
+                crate::path_gate::doc_sessions::job_holds::inventories(workspace.root()),
             ),
             (true, closed(), closed(), kept, 0, 0),
         )
@@ -3852,7 +3860,7 @@ mod tests {
                 answer(&written),
                 file_of(&fx, "a.md"),
                 fx.cold_reads("a.md"),
-                crate::doc_sessions::job_holds::inventories(fx.workspace.root()),
+                crate::path_gate::doc_sessions::job_holds::inventories(fx.workspace.root()),
                 fx.state.gate.test_attempts(),
             ),
             (busy(), busy(), kept, 0, 0, 0),
@@ -3878,7 +3886,7 @@ mod tests {
                 answer(&written),
                 file_of(&fx, "a.md"),
                 fx.cold_reads("a.md"),
-                crate::doc_sessions::job_holds::inventories(fx.workspace.root()),
+                crate::path_gate::doc_sessions::job_holds::inventories(fx.workspace.root()),
                 fx.store() == store,
                 temporaries(fx.root.path()),
                 fx.state.gate.test_users("a.md"),
@@ -3904,7 +3912,7 @@ mod tests {
                 read_answer(read),
                 answer(&written),
                 file_of(&fx, "f"),
-                crate::doc_sessions::job_holds::inventories(fx.workspace.root()),
+                crate::path_gate::doc_sessions::job_holds::inventories(fx.workspace.root()),
             ),
             (busy(), busy(), kept, 0),
         )
@@ -4936,7 +4944,7 @@ mod tests {
     /// still held, joins it and ends with it, so the registry begins one
     /// inventory in all; and a write after it lands.
     async fn an_inventory_held_past_the_deadline() -> Arm {
-        use crate::doc_sessions::job_holds;
+        use crate::path_gate::doc_sessions::job_holds;
         let fx = Arc::new(fixture());
         fx.put("v.md", "one\n");
         let root = fx.workspace.root().to_path_buf();
@@ -4975,7 +4983,7 @@ mod tests {
     /// cutoff the admission was given: busy by the cutoff, nothing admitted.
     /// Let go, that one inventory ends and nothing holds the path.
     async fn a_disk_paths_inventory_held_past_the_cutoff() -> Arm {
-        use crate::doc_sessions::{job_holds, DiskAdmission};
+        use crate::path_gate::doc_sessions::{job_holds, DiskAdmission};
         use crate::path_gate::{self, Refused};
         let fx = Arc::new(fixture());
         fx.put("d.md", "cold\n");
@@ -5032,7 +5040,7 @@ mod tests {
     /// the deadline; once the look is let go and the write ended, nothing
     /// is loaded or written, and no write temporary is left.
     async fn a_history_look_held_past_the_deadline(disk: bool) -> Arm {
-        use crate::doc_sessions::{attach_loads, job_holds};
+        use crate::path_gate::doc_sessions::{attach_loads, job_holds};
         let fx = Arc::new(fixture());
         let (label, rel) = if disk {
             ("a disk path's history look", "c.md")
@@ -5073,7 +5081,7 @@ mod tests {
     /// the write's deadline, past it: busy by the deadline; let go, the job
     /// loads nothing, no session is at the path, and the file is as it was.
     async fn a_detached_load_held_past_the_deadline() -> Arm {
-        use crate::doc_sessions::{attach_loads, job_holds};
+        use crate::path_gate::doc_sessions::{attach_loads, job_holds};
         let fx = Arc::new(fixture());
         fx.put("l.md", "same\n");
         let stat = fx.workspace.stat("l.md").unwrap();
@@ -5109,7 +5117,7 @@ mod tests {
     /// in its work past it (`merge`), busy by the deadline. Let go, nothing
     /// is applied, recorded or flushed, and the page hears nothing.
     async fn a_merge_held_past_the_deadline(at_the_lock: bool) -> Arm {
-        use crate::doc_sessions::StoreGate;
+        use crate::path_gate::doc_sessions::StoreGate;
         let label = if at_the_lock {
             "a merge's io lock"
         } else {
@@ -5227,7 +5235,7 @@ mod tests {
     /// no job began to hold it through a merge whose text nobody reads.
     /// Nothing is applied, recorded or written, and the page hears nothing.
     async fn a_merge_begun_past_the_deadline() -> Arm {
-        use crate::doc_sessions::StoreGate;
+        use crate::path_gate::doc_sessions::StoreGate;
         let fx = Arc::new(fixture());
         fx.put("b.md", "one\n");
         let mut page = Page::attach(&fx, "b.md", None).await;
@@ -5385,7 +5393,7 @@ mod tests {
     /// deadline: busy by the deadline; let go, the file is as it was and no
     /// write temporary is left.
     async fn a_folder_look_held_past_the_deadline() -> Arm {
-        use crate::doc_sessions::job_holds;
+        use crate::path_gate::doc_sessions::job_holds;
         let fx = Arc::new(fixture());
         fx.put("f.md", "cold\n");
         let (step, mut reached, release) = held_step();
@@ -5513,7 +5521,12 @@ mod tests {
         let users = let_go(&fx, "slot.md").await;
         let merges = session.test_merges_run();
         let standing = session.test_maybe_published_intent();
-        crate::doc_sessions::flush_session(&session, &fx.workspace, &fx.state.self_writes).await;
+        crate::path_gate::doc_sessions::flush_session(
+            &session,
+            &fx.workspace,
+            &fx.state.self_writes,
+        )
+        .await;
         assert_eq!(
             (
                 waited,
@@ -5578,7 +5591,7 @@ mod tests {
         })
         .await;
         let users = let_go(&fx, "held.md").await;
-        let io_free = crate::doc_sessions::io_free(session.test_io_lock()).await;
+        let io_free = crate::path_gate::doc_sessions::io_free(session.test_io_lock()).await;
         assert_eq!(
             (
                 held,
@@ -5674,7 +5687,7 @@ mod tests {
     /// path go.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn a_merge_job_let_go_past_the_deadline_runs_no_merge() {
-        use crate::doc_sessions::StoreGate;
+        use crate::path_gate::doc_sessions::StoreGate;
         let fx = Arc::new(fixture());
         fx.put("merge.md", "one\n");
         let mut page = Page::attach(&fx, "merge.md", None).await;
@@ -5695,7 +5708,7 @@ mod tests {
         let _ = release.send(());
         let job_ended = tokio::task::block_in_place(|| job_ended.recv_timeout(BOUND).is_ok());
         let users = let_go(&fx, "merge.md").await;
-        let io_free = crate::doc_sessions::io_free(session.test_io_lock()).await;
+        let io_free = crate::path_gate::doc_sessions::io_free(session.test_io_lock()).await;
         assert_eq!(
             (
                 answered,
@@ -5917,7 +5930,7 @@ mod tests {
     /// not taken as an equal body.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hosted_disk_write_admitted_create_only_is_refused_by_its_bytes_put_back() {
-        use crate::doc_sessions::job_holds;
+        use crate::path_gate::doc_sessions::job_holds;
         let fx = fixture();
         fx.put("gone.md", "old\n");
         let path = fx.root.path().join("gone.md");

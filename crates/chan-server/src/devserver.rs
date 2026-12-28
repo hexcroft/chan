@@ -6304,7 +6304,7 @@ mod tests {
                 Ok(&workspace),
                 0,
                 None,
-                vec![crate::doc_sessions::changes::UpdateJson {
+                vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                     client_id: "c1".into(),
                     changes: serde_json::from_value(serde_json::json!([5, [0, "Y"]])).unwrap(),
                 }],
@@ -6357,8 +6357,8 @@ mod tests {
         (host, state_rx.await.expect("built app state"))
     }
 
-    fn doc_edit(at: u64, text: &str) -> Vec<crate::doc_sessions::changes::UpdateJson> {
-        vec![crate::doc_sessions::changes::UpdateJson {
+    fn doc_edit(at: u64, text: &str) -> Vec<crate::path_gate::doc_sessions::changes::UpdateJson> {
+        vec![crate::path_gate::doc_sessions::changes::UpdateJson {
             client_id: "c1".into(),
             changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
         }]
@@ -6395,7 +6395,7 @@ mod tests {
             let (release, release_rx) = tokio::sync::oneshot::channel();
             attachment
                 .session()
-                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
                 });
@@ -6492,7 +6492,7 @@ mod tests {
             let (release, release_rx) = tokio::sync::oneshot::channel();
             attachment
                 .session()
-                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
                 });
@@ -6636,7 +6636,10 @@ mod tests {
                 held.as_deref(),
                 mounted,
                 closed,
-                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded)),
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::NotRecorded)
+                ),
                 after.as_deref()
             ),
             (
@@ -6757,7 +6760,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel();
         attachment
             .session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -6792,7 +6795,10 @@ mod tests {
              holds {on_disk:?}, the record {recorded:?}"
         );
         assert!(
-            matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
+            matches!(
+                pushed,
+                Err(crate::path_gate::doc_sessions::PushError::Resetting)
+            ),
             "the push during the removal answered {pushed:?}"
         );
         assert_eq!(
@@ -6829,10 +6835,11 @@ mod tests {
     /// write the tenant's reconciler makes of the session after its close,
     /// a late reconcile of the close's own file write, as a push to a
     /// closed session. Either way nothing is taken.
-    fn refused_by_a_close(pushed: &Result<u64, crate::doc_sessions::PushError>) -> bool {
+    fn refused_by_a_close(pushed: &Result<u64, crate::path_gate::doc_sessions::PushError>) -> bool {
         matches!(
             pushed,
-            Err(crate::doc_sessions::PushError::Resetting | crate::doc_sessions::PushError::Closed)
+            Err(crate::path_gate::doc_sessions::PushError::Resetting
+                | crate::path_gate::doc_sessions::PushError::Closed)
         )
     }
 
@@ -6841,9 +6848,9 @@ mod tests {
     /// push is given what `state` answers for its workspace at that moment.
     async fn push_at_end(
         state: &crate::state::AppState,
-        attachment: &crate::doc_sessions::DocAttachHandle,
+        attachment: &crate::path_gate::doc_sessions::DocAttachHandle,
         text: &str,
-    ) -> Result<u64, crate::doc_sessions::PushError> {
+    ) -> Result<u64, crate::path_gate::doc_sessions::PushError> {
         let view = attachment.session().http_read_view();
         let end = view.content.encode_utf16().count() as u64;
         attachment
@@ -6887,18 +6894,19 @@ mod tests {
             tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
         };
         let mut pushes = Vec::new();
-        let removed = crate::doc_sessions::at_each_record_write(&session, removing, |write| {
-            // The first is the removal's own hold writing the record.
-            if write == 1 {
-                drop(earlier.take());
-            } else {
-                pushes.push(
-                    futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
-                        .expect("a push answers in one poll"),
-                );
-            }
-        })
-        .await;
+        let removed =
+            crate::path_gate::doc_sessions::at_each_record_write(&session, removing, |write| {
+                // The first is the removal's own hold writing the record.
+                if write == 1 {
+                    drop(earlier.take());
+                } else {
+                    pushes.push(
+                        futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                            .expect("a push answers in one poll"),
+                    );
+                }
+            })
+            .await;
         assert!(
             !pushes.is_empty(),
             "fixture: no record write after the first"
@@ -6940,13 +6948,14 @@ mod tests {
             tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
         };
         let mut pushes = Vec::new();
-        let removed = crate::doc_sessions::at_each_record_write(&session, removing, |_| {
-            pushes.push(
-                futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
-                    .expect("a push answers in one poll"),
-            );
-        })
-        .await;
+        let removed =
+            crate::path_gate::doc_sessions::at_each_record_write(&session, removing, |_| {
+                pushes.push(
+                    futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                        .expect("a push answers in one poll"),
+                );
+            })
+            .await;
         assert!(pushes.len() >= 2, "fixture: the removal wrote {pushes:?}");
         assert!(
             pushes.iter().all(refused_by_a_close),
@@ -7033,7 +7042,7 @@ mod tests {
         let (release_record, record_released) = tokio::sync::oneshot::channel();
         let gated = Arc::clone(attachment.session());
         crate::routes::on_test_cell_fill(&state.workspace_root, move || {
-            gated.test_hold_next_record(crate::doc_sessions::RecordGate {
+            gated.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: record_released,
             });
@@ -7072,7 +7081,10 @@ mod tests {
             "fixture: the reset was refused"
         );
         assert!(
-            matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
+            matches!(
+                pushed,
+                Err(crate::path_gate::doc_sessions::PushError::Resetting)
+            ),
             "a push after the reset ended, inside the removal's hold, answered {pushed:?}; \
              removal {removed:?}"
         );
@@ -7108,13 +7120,14 @@ mod tests {
             tokio::spawn(async move { host.close_workspace_for_root(&root, false).await })
         };
         let mut pushes = Vec::new();
-        let closed = crate::doc_sessions::at_each_record_write(&session, closing, |_| {
-            pushes.push(
-                futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
-                    .expect("a push answers in one poll"),
-            );
-        })
-        .await;
+        let closed =
+            crate::path_gate::doc_sessions::at_each_record_write(&session, closing, |_| {
+                pushes.push(
+                    futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                        .expect("a push answers in one poll"),
+                );
+            })
+            .await;
         assert!(pushes.len() >= 2, "fixture: the close wrote {pushes:?}");
         assert!(
             pushes.iter().all(refused_by_a_close),
@@ -7181,10 +7194,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!writing.is_finished(), "fixture: the write ended early");
         let session = Arc::clone(attachment.session());
-        let gate = |session: &crate::doc_sessions::DocSession| {
+        let gate = |session: &crate::path_gate::doc_sessions::DocSession| {
             let (entered, at_record) = tokio::sync::oneshot::channel();
             let (release, released) = tokio::sync::oneshot::channel();
-            session.test_hold_next_record(crate::doc_sessions::RecordGate {
+            session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -7324,7 +7337,10 @@ mod tests {
                 held.as_deref(),
                 mounted,
                 heard,
-                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded)),
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::NotRecorded)
+                ),
                 after.as_deref()
             ),
             (
@@ -7438,7 +7454,7 @@ mod tests {
         records: PathBuf,
         host: Arc<WorkspaceHost>,
         _state: Arc<crate::state::AppState>,
-        attachment: crate::doc_sessions::DocAttachHandle,
+        attachment: crate::path_gate::doc_sessions::DocAttachHandle,
         frames: tokio::sync::mpsc::UnboundedReceiver<String>,
         privileged: bool,
     }
@@ -7573,7 +7589,7 @@ mod tests {
         let frozen =
             || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
         let (out_of_order, removed) =
-            crate::doc_sessions::wrote_a_document_before_a_drawings_record(
+            crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
                 attachment.session(),
                 canvas.session(),
                 frozen,
@@ -7635,16 +7651,17 @@ mod tests {
         drop(workspace);
         let frozen =
             || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
-        let (out_of_order, down) = crate::doc_sessions::wrote_a_document_before_a_drawings_record(
-            attachment.session(),
-            canvas.session(),
-            frozen,
-            || {
-                let host = Arc::clone(&host);
-                tokio::spawn(async move { host.shutdown_all().await })
-            },
-        )
-        .await;
+        let (out_of_order, down) =
+            crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
+                attachment.session(),
+                canvas.session(),
+                frozen,
+                || {
+                    let host = Arc::clone(&host);
+                    tokio::spawn(async move { host.shutdown_all().await })
+                },
+            )
+            .await;
         assert!(
             !out_of_order,
             "the shutdown wrote the document's file before the drawing's record; {down:?}"
@@ -7701,7 +7718,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel();
         attachment
             .session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -7756,7 +7773,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel();
         attachment
             .session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -7920,7 +7937,7 @@ mod tests {
         let (entered, at_record) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         held.session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -8062,7 +8079,10 @@ mod tests {
         .await;
         let pushed = pushed.lock().unwrap().take();
         assert!(
-            matches!(pushed, Some(Err(crate::doc_sessions::PushError::Resetting))),
+            matches!(
+                pushed,
+                Some(Err(crate::path_gate::doc_sessions::PushError::Resetting))
+            ),
             "a push at the removal's detach answered {pushed:?}; removal {removed:?}"
         );
         assert_eq!(removed.ok(), Some(WorkspaceLifecycleOutcome::Completed));
@@ -8595,7 +8615,7 @@ mod tests {
             let (address, server) = serve_host(&host).await;
             let mut socket = dial_editor(address, &state, "/graced", kind, path).await;
             push_unwritten(&mut socket, &state, kind).await;
-            let hold = crate::doc_sessions::held_cell::hold(&state.workspace_cell);
+            let hold = crate::path_gate::doc_sessions::held_cell::hold(&state.workspace_cell);
             let down = {
                 let host = Arc::clone(&host);
                 tokio::spawn(async move { host.shutdown_all().await })
@@ -8642,7 +8662,7 @@ mod tests {
             push_unwritten(&mut socket, &state, kind).await;
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            let gate = crate::doc_sessions::RecordGate {
+            let gate = crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             };
@@ -8719,7 +8739,7 @@ mod tests {
             // own record write is held.
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            let gate = crate::doc_sessions::RecordGate {
+            let gate = crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             };
@@ -8801,7 +8821,7 @@ mod tests {
             .doc_sessions
             .get("note.md")
             .expect("session")
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release,
             });
@@ -8865,7 +8885,7 @@ mod tests {
             let session = Arc::clone(handle.session());
             let (flushed_tx, flushed) = tokio::sync::oneshot::channel();
             let (flusher_release, flusher_release_rx) = tokio::sync::oneshot::channel();
-            session.test_hold_next_record(crate::doc_sessions::RecordGate {
+            session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered: flushed_tx,
                 release: flusher_release_rx,
             });
@@ -8877,7 +8897,7 @@ mod tests {
             // the next one is the first close's hold's.
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            session.test_hold_next_record(crate::doc_sessions::RecordGate {
+            session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -9066,7 +9086,7 @@ mod tests {
         let (release, release_rx) = tokio::sync::oneshot::channel();
         crate::routes::test_hold_editor_socket_end(
             &state.workspace_root,
-            crate::doc_sessions::RecordGate {
+            crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             },
@@ -9168,7 +9188,7 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         seed_note_and_board(root.path());
         let (host, state) = mounted_with_state(config.path(), root.path(), "/beside").await;
-        let hold = crate::doc_sessions::held_cell::hold(&state.workspace_cell);
+        let hold = crate::path_gate::doc_sessions::held_cell::hold(&state.workspace_cell);
         let off = within("the turn-off", host.close_workspace("/beside", false)).await;
         let thawed = tokio::time::timeout(Duration::from_secs(10), async {
             while state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held() {
@@ -9225,7 +9245,7 @@ mod tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         held.session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -24582,7 +24602,7 @@ mod tests {
                     |sink| sink.write_chunk(b"{not a record"),
                 )
                 .unwrap();
-            let record = crate::doc_sessions::leave_dirty_record_in(
+            let record = crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
@@ -24618,7 +24638,7 @@ mod tests {
 
         {
             let workspace = state.host.library().open_workspace(root.path()).unwrap();
-            let registry = Arc::new(crate::doc_sessions::DocRegistry::new());
+            let registry = Arc::new(crate::path_gate::doc_sessions::DocRegistry::new());
             let loader = {
                 let (registry, workspace) = (Arc::clone(&registry), Arc::clone(&workspace));
                 tokio::spawn(async move { registry.load_recoveries(&workspace).await })
@@ -24659,7 +24679,7 @@ mod tests {
         // that could not look at its file leaves.
         let (record, lock) = {
             let workspace = state.host.live_workspace(root.path()).expect("mounted");
-            let record = crate::doc_sessions::leave_dirty_record_in(
+            let record = crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
@@ -24795,7 +24815,7 @@ mod tests {
         let stored = library.register_workspace(&root).unwrap().root_path;
         let store = {
             let workspace = library.open_workspace(&root).unwrap();
-            crate::doc_sessions::leave_dirty_record_in(
+            crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
@@ -24896,7 +24916,7 @@ mod tests {
     /// forget, which sweeps them before its guard looks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn records_an_older_release_left_settled_do_not_refuse_a_forget() {
-        use crate::doc_sessions::recovery::{
+        use crate::path_gate::doc_sessions::recovery::{
             RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord, RecoveryState,
         };
         let _env = chan_home_env_read();

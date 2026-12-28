@@ -3,7 +3,7 @@
 //! External agents connect through `chan __mcp-proxy`, which pipes stdio
 //! through the bridge endpoint. A session reads no request until the tenant
 //! has loaded the recovery records a previous process left and sent its
-//! hosted text adapter ([`crate::hosted_text`]), so no tool touches the
+//! hosted text adapter ([`crate::path_gate::hosted_text`]), so no tool touches the
 //! workspace while a path whose text its file lacks could still read as
 //! free. `read_file` and `write_file` answer through that adapter, never
 //! through the workspace resolver: it takes the cell without waiting for it,
@@ -676,7 +676,7 @@ mod tests {
     /// answers every call closed: a test that reads no text through the
     /// adapter still serves its sessions through one.
     fn gone_tenant() -> Arc<dyn HostedText> {
-        Arc::new(crate::hosted_text::HostedAdapter::new(
+        Arc::new(crate::path_gate::hosted_text::HostedAdapter::new(
             std::sync::Weak::new(),
         ))
     }
@@ -766,7 +766,7 @@ mod tests {
             let resolver_cell = state.workspace_cell.clone();
             let probe = Arc::new(std::sync::Mutex::new(None));
             let resolver_probe = probe.clone();
-            let adapter = Arc::new(crate::hosted_text::HostedAdapter::new(Arc::downgrade(&state)));
+            let adapter = Arc::new(crate::path_gate::hosted_text::HostedAdapter::new(Arc::downgrade(&state)));
             let bridge = start(pick_socket_path(), move || {
                 if let Some(entered) = resolver_probe.lock().unwrap().take() {
                     let entered: tokio::sync::oneshot::Sender<()> = entered;
@@ -1027,7 +1027,7 @@ mod tests {
     /// pins it in every turn.
     #[tokio::test]
     async fn mcp_idle_initialized_session_does_not_pin_the_workspace_cell() {
-        use crate::doc_sessions::held_cell;
+        use crate::path_gate::doc_sessions::held_cell;
         tokio::time::timeout(HANG_GUARD, async {
             let config = private_tempdir().unwrap();
             let root = private_tempdir().unwrap();
@@ -1104,7 +1104,7 @@ mod tests {
     /// client, timed in turn with it.
     #[tokio::test]
     async fn mcp_unmount_releases_a_silent_clients_workspace() {
-        use crate::doc_sessions::held_cell;
+        use crate::path_gate::doc_sessions::held_cell;
         let config = private_tempdir().unwrap();
         let root = private_tempdir().unwrap();
         let library = chan_workspace::Library::open_at(config.path().join("config.toml")).unwrap();
