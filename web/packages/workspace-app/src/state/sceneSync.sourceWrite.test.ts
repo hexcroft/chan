@@ -668,6 +668,39 @@ describe("a degraded board's claims once a write of its text is answered while i
 
     expect({ offered: pushedOn(next), redPushes: redPushes() }).toEqual({ offered: [{ ...BLUE, ...GRID }], redPushes: 0 });
   });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held; the authority's snapshot healing the session and green picked, which waits behind the stroke's push, then the tab turned read only and writable again and the grid picked; the write taken by a session that cannot write the file, naming the version it holds, as the authority's update names blue, then the stroke's push challenged and acked: the push that waited sends green and the grid over blue, and no push carries red (control)", async () => {
+    const route = filesRoute(UNFLUSHED, true);
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    pick(canvas, RED);
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+      .toEqual({ pushed: [undefined], queued: true });
+    session.degrade();
+    pick(canvas, BLUE);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: BLUE_TEXT }]);
+    sock.frame(sceneSnapshot([], { path: A, appState: WHITE, version: 6 }));
+    pick(canvas, GREEN);
+    applyFsWritable(tab.id, false);
+    session.tabTurnedReadOnly();
+    expect(session.closeReading().appStateClaim, "fixture: the read-only turn ends the session's claim").toBe(false);
+    applyFsWritable(tab.id, true);
+    pick(canvas, GRID);
+    sock.frame({ type: "update", version: 7, elements: [], appState: BLUE });
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    expect(readTab(tab.id)!.saved, "fixture: the write is taken").toBe(BLUE_TEXT);
+    sock.frame({ type: "retry-push", replace: "7" });
+    sock.frame({ type: "push-ok", changed: true, version: 8 });
+
+    expect({ pushed: pushedOn(sock), redPushes: redPushes() }).toEqual({ pushed: [undefined, undefined, { ...BLUE, ...GREEN, ...GRID }], redPushes: 0 });
+  });
 });
 
 describe("a degraded board's admitted classic write answered after the board stopped", () => {
