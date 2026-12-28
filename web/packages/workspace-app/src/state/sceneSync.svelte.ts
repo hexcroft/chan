@@ -1231,6 +1231,11 @@ export class SceneSession {
   /// taken after that snapshot once it is the socket's first, and go with it
   /// where the wait ends otherwise.
   private noFileDeferred: ServerFrame[] = [];
+  /// True from the promotion of the snapshot those frames are held behind
+  /// until the last of them is taken over it (`onSnapshot`): a Save waiting
+  /// on the board's flush has the board offer nothing in between
+  /// (`checkFlushWaiters`), only once over the last.
+  private replayingHeldFrames = false;
   private get haveSnapshot(): boolean {
     return this.ws !== null && this.snapshotSocket === this.ws;
   }
@@ -3578,15 +3583,25 @@ export class SceneSession {
     }
     // Bound or not: a board bound later is replayed this appState too.
     if (this.wireAppState() === null) this.maskOverlay();
-    this.promoteIfChannelUp();
     // The frames held behind a snapshot kept for its file came after it on
-    // this socket, so they are taken over it in their order, and before the
-    // board offers what it holds, so that this window's offers go over the
-    // scene they made. A frame that let the socket go ends the rest.
-    const replayedOn = this.ws;
-    for (const frame of deferred) {
-      if (this.ws !== replayedOn) break;
-      this.onFrame(frame);
+    // this socket, so they are taken over it in their order, and the board
+    // offers what it holds once the last is in (below), so that this
+    // window's offers go over the scene they made. With a Save waiting, the
+    // promotion and each frame would have the board offer over the scene as
+    // it stands then (`checkFlushWaiters`), and with that appState on the
+    // wire the later frames' appState would stay off the board: from the
+    // promotion to the last frame it offers nothing. A frame that let the
+    // socket go ends the rest.
+    if (deferred.length > 0) this.replayingHeldFrames = true;
+    try {
+      this.promoteIfChannelUp();
+      const replayedOn = this.ws;
+      for (const frame of deferred) {
+        if (this.ws !== replayedOn) break;
+        this.onFrame(frame);
+      }
+    } finally {
+      this.replayingHeldFrames = false;
     }
     // Locally-newer elements survive the canvas reconciliation and must
     // reach the authority (offline-edit and reattach cases). This runs
@@ -3766,6 +3781,9 @@ export class SceneSession {
     }
     if (this.status !== "attached") return;
     if (!this.allLocalConfirmed() || this.serverDirty) {
+      // Frames held behind a snapshot kept for its file are taken as one:
+      // the board offers once the last is in (`onSnapshot`), not over each.
+      if (this.replayingHeldFrames) return;
       this.binding?.flushPendingLocal();
       this.offerAppStateClaim();
       return;

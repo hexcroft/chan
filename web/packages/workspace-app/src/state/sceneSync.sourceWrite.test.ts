@@ -1688,6 +1688,31 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect(tokens(tab)).toEqual([3, "123000"]);
   });
+
+  test("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, then the grid picked on the board, a Cmd+S that waits on the board's flush, and a peer's blue and then green at later versions: nothing is pushed until the no-file bound, and past it one push goes out, carrying green with the grid, and the board is last handed green with the grid", async () => {
+    const tab = installBoard();
+    const { canvas, sock } = liveBoard(tab);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 2 }));
+    const hands = handsFrom(canvas);
+    await vi.advanceTimersByTimeAsync(1_000);
+    pick(canvas, GRID);
+    let saved = false;
+    void saveTabByPerson(readTab(tab.id)!).then(() => { saved = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    next.frame({ type: "update", version: 3, elements: [], appState: BLUE });
+    next.frame({ type: "update", version: 4, elements: [], appState: GREEN });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const inWait = pushedOn(next);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS - 2_000 + 100);
+    expect(saved, "fixture: the Cmd+S still waits on the board's flush past the no-file bound").toBe(false);
+
+    expect({ inWait, pastBound: pushedOn(next), shown: hands().at(-1)?.appState })
+      .toEqual({ inWait: [], pastBound: [{ ...GREEN, ...GRID }], shown: { ...GREEN, ...GRID } });
+  });
 });
 
 describe("a board's claims when a write of its text from Source lands nowhere", () => {
