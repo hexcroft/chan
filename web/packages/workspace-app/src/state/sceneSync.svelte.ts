@@ -1228,8 +1228,9 @@ export class SceneSession {
   private noFileTimer: ReturnType<typeof setTimeout> | null = null;
   /// The scene's frames that came on the socket after the snapshot kept
   /// above, in their order, held while the wait lasts (`onFrame`): they are
-  /// taken after that snapshot once it is the socket's first, and go with it
-  /// where the wait ends otherwise.
+  /// taken after that snapshot once it is the socket's first. Where it never
+  /// is, what they say of the file still stands (`takeHeldFramesWord`), but
+  /// where a later snapshot on the socket ends the wait with them unread.
   private noFileDeferred: ServerFrame[] = [];
   /// True from the promotion of the snapshot those frames are held behind
   /// until the last of them is taken over it (`onSnapshot`): a Save waiting
@@ -1244,11 +1245,12 @@ export class SceneSession {
   /// scene, so `flush()` can resolve immediately when there is nothing
   /// unflushed.
   private serverDirty = false;
-  /// Whether what the authority has not written holds a change the board was
-  /// handed rather than made: another writer's update, or a snapshot that
-  /// holds changes. The board reports a handed change at the render it
-  /// schedules for a later task, and only then mirrors it into the buffer, so
-  /// a board that leaves in between leaves a buffer without it, and a save
+  /// Whether what the authority has not written holds a change the board did
+  /// not make: another writer's update, or a snapshot that holds changes. The
+  /// board reports a handed change at the render it schedules for a later
+  /// task, and only then mirrors it into the buffer, so a board that leaves
+  /// in between leaves a buffer without it, as it does an update held for a
+  /// snapshot the session never took (`takeHeldFramesWord`), and a save
   /// naming the flush's file time would write over it (`destroy`). A clean
   /// flush or snapshot ends it.
   private handedUnwritten = false;
@@ -2587,12 +2589,12 @@ export class SceneSession {
   /// ack hands each key it still carries that the claim has lost back to the
   /// claim, unless the tab is read only, the claim ended as the session
   /// stopped retrying with no follow (`stopRetrying`), or a Reload gave that
-  /// push up (`releaseUnaccepted`). A queued
-  /// push left with no key of this window's sends no appState, as at
-  /// `endAppStateClaim`: the authority's own sent back would put it over a
-  /// peer's change still on its way. The board is then handed what the
-  /// retirement left (`reconcileRetiredOverlay`), judged by `ackVersion`
-  /// where an ack on a socket an earlier session kept retired the claim.
+  /// push up (`releaseUnaccepted`). A queued push left with no key of this
+  /// window's sends no appState, as at `endAppStateClaim`: the authority's
+  /// own sent back would put it over a peer's change still on its way. The
+  /// board is then handed what the retirement left
+  /// (`reconcileRetiredOverlay`), judged by `ackVersion` where an ack on a
+  /// socket an earlier session kept retired the claim.
   private retireAppStateClaimTo(left: WireAppState | null, bound: (key: string) => number, ackVersion?: number): void {
     const was = this.appStateClaim;
     this.appStateClaim = left;
@@ -3457,8 +3459,9 @@ export class SceneSession {
       case "closed":
         // Registry-initiated teardown (storage reset, shutdown): stop
         // for good, classic behaviors resume. No session of the server's is
-        // left to write what this one took (`settleMarkAtEnd`), which reads
-        // the frames held on this socket first (`takeHeldFramesWord`).
+        // left to write what this one took (`settleMarkAtEnd`). The frames
+        // held on this socket are read before the stop reads whether the
+        // authority holds anything unwritten (`takeHeldFramesWord`).
         this.takeHeldFramesWord();
         this.closedByServer = true;
         this.stopRetrying();
@@ -3516,8 +3519,8 @@ export class SceneSession {
       const socket = this.ws;
       this.noFileTimer = setTimeout(() => {
         this.noFileTimer = null;
-        // The frames held behind the snapshot go with it: taken after it,
-        // or dropped with it where the socket went.
+        // The frames held behind the snapshot are taken after it. Where the
+        // socket went they were read as it went (`takeHeldFramesWord`).
         const deferred = this.noFileDeferred;
         this.noFileDeferred = [];
         if (this.ws === socket && this.noFileSnapshot === f) {
