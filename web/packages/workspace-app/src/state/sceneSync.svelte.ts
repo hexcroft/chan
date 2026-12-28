@@ -1061,9 +1061,9 @@ type QueuedPush = {
   /// again, as the change of each key its ack confirms: a key the session's
   /// claim holds at the value the push carries, with a revision on the
   /// record, takes that revision, a later one where it was picked again at
-  /// that value, and every other key keeps the one it joined at: one picked
-  /// again at another value before the push went out, or one the claim lost
-  /// meanwhile (its tab turned read only and back).
+  /// that value, and every other key keeps the one it joined at, when it has
+  /// one: one picked again at another value before the push went out, or one
+  /// the claim lost meanwhile (its tab turned read only and back).
   claimRevs?: ReadonlyMap<string, number>;
   files: WireFiles | null;
   /// For a push queued behind the one on the wire, what the session's shadow
@@ -2445,9 +2445,10 @@ export class SceneSession {
     // the record is that later pick's, and one the claim lost meanwhile (its
     // tab turned read only and back), which has none there. A write of the
     // tab's text sent after the key joined still covers the value the push
-    // carries: the write's answer drops it from the push, and a release
-    // before that answer hands it back at that revision, which the answer
-    // still retires.
+    // carries: the write's answer drops it from the push. A release before
+    // that answer hands it back at that revision where the session's claim
+    // has lost the key, and the answer still retires it; a claim that still
+    // holds the key keeps its newer value.
     const carried = new Map<string, number>();
     for (const [key, value] of Object.entries(q.claim ?? {})) {
       const rev = this.record.claimRevs.appState.get(key);
@@ -2576,8 +2577,12 @@ export class SceneSession {
   /// where the claim is left whole too: a key picked again since keeps its
   /// later pick in the claim, to be offered, while the older value it
   /// replaced still waits in the push. Only a queued push's keys go out
-  /// again; of the one on the wire only its identity is read. A queued push
-  /// left with no key of this window's sends no appState, as at
+  /// again. Of the one on the wire, its ack reads its identity and its keys,
+  /// which then show at the authority's values, and a release before that
+  /// ack hands each key it still carries that the claim has lost back to the
+  /// claim, unless the tab is read only, the session stopped retrying with no
+  /// follow, or a Reload gave that push up (`releaseUnaccepted`). A queued
+  /// push left with no key of this window's sends no appState, as at
   /// `endAppStateClaim`: the authority's own sent back would put it over a
   /// peer's change still on its way. The board is then handed what the
   /// retirement left (`reconcileRetiredOverlay`), judged by `ackVersion`
