@@ -2517,9 +2517,11 @@ export class SceneSession {
   /// retires from this session's claim, with its revision. A key picked
   /// again since stays, to be offered. A push still queued goes without each
   /// key it carries at or below the acked revision of that key: the acked
-  /// pick, or an older one it replaced.
-  retireAckedClaim(revs: ReadonlyMap<string, number>): void {
-    this.retireAppStateClaimTo(appStateLeftPastAck(this.record, this.appStateClaim, revs), (key) => revs.get(key) ?? -Infinity);
+  /// pick, or an older one it replaced. The ack names the version the
+  /// authority took that push at (`version`), which judges the appState
+  /// the board is handed for what retired (`reconcileRetiredOverlay`).
+  retireAckedClaim(revs: ReadonlyMap<string, number>, version: number): void {
+    this.retireAppStateClaimTo(appStateLeftPastAck(this.record, this.appStateClaim, revs), (key) => revs.get(key) ?? -Infinity, version);
   }
 
   /// Make `left`, what a retirement leaves of this window's appState claim,
@@ -2540,8 +2542,10 @@ export class SceneSession {
   /// again; of the one on the wire only its identity is read. A queued push
   /// left with no key of this window's sends no appState, as at
   /// `endAppStateClaim`: the authority's own sent back would put it over a
-  /// peer's change still on its way.
-  private retireAppStateClaimTo(left: WireAppState | null, bound: (key: string) => number): void {
+  /// peer's change still on its way. The board is then handed what the
+  /// retirement left (`reconcileRetiredOverlay`), judged by `ackVersion`
+  /// where an ack on a socket an earlier session kept retired the claim.
+  private retireAppStateClaimTo(left: WireAppState | null, bound: (key: string) => number, ackVersion?: number): void {
     const was = this.appStateClaim;
     this.appStateClaim = left;
     const queuedClaim = this.queued?.claim ?? null;
@@ -2550,7 +2554,7 @@ export class SceneSession {
     if (this.unacked !== null && this.unacked.claim !== left) this.unacked.claim = claimLeftInPush(this.unacked, bound);
     if (this.queued !== null && this.queued.claim !== left) this.queued.claim = claimLeftInPush(this.queued, bound);
     if (this.queued !== null && queuedClaim !== null && this.queued.claim === null) this.queued.appState = null;
-    this.reconcileRetiredOverlay({ ...queuedClaim, ...was });
+    this.reconcileRetiredOverlay({ ...queuedClaim, ...was }, ackVersion);
   }
 
   /// A retirement left `before`, the keys the claim and the queued push laid
@@ -2563,7 +2567,16 @@ export class SceneSession {
   /// the version the write's answer named; otherwise the frame of that
   /// version is still on its way and hands the scene's appState itself, and
   /// handing the older one now would show a value the authority has left.
-  private reconcileRetiredOverlay(before: WireAppState): void {
+  ///
+  /// A retirement at the ack of a push an earlier session of the life kept
+  /// on its socket is judged by the version that ack names (`ackVersion`)
+  /// instead: while this session holds the tab, the tab's version is the
+  /// one this session's own frames left, which that ack does not move. A
+  /// frame older than the ack predates the acked push, and handing its
+  /// appState would show a value that push replaced until this session's
+  /// socket brings the update for it, which hands the scene's appState
+  /// itself.
+  private reconcileRetiredOverlay(before: WireAppState, ackVersion: number | undefined): void {
     const after: WireAppState = { ...this.queued?.claim, ...this.appStateClaim };
     let masked = false;
     for (const [key, value] of Object.entries(before)) {
@@ -2572,7 +2585,8 @@ export class SceneSession {
     }
     if (!masked || !this.canvasAdopted || !this.haveSnapshot) return;
     const current = this.tab.authorityVersion == null || this.shadowAppStateVersion == null || this.shadowAppStateVersion >= this.tab.authorityVersion;
-    if (!current) return;
+    const currentAtAck = ackVersion !== undefined && this.shadowAppStateVersion !== null && this.shadowAppStateVersion >= ackVersion;
+    if (ackVersion === undefined ? !current : !currentAtAck) return;
     // The board takes it in place of its own (`noteOffer`).
     this.offeredAppState = null;
     this.binding?.applyUpdate({ elements: [], appState: this.sceneAppState() });
@@ -3884,7 +3898,7 @@ export class SceneSession {
         // The authority holds the appState the push sent, as at a live ack.
         if (wait.claimRevs !== null) retireAckedAppState(this.record, wait.claimRevs);
         const taker = registry.get(this.tabId);
-        if (wait.claimRevs !== null && taker?.isOfRecord(this.record) === true) taker.retireAckedClaim(wait.claimRevs);
+        if (wait.claimRevs !== null && taker?.isOfRecord(this.record) === true) taker.retireAckedClaim(wait.claimRevs, f.version);
         if (f.changed === true && !wait.forgotten && this.speaksForTab()) this.ownPushUnflushed = true;
         const tab = liveFileTabById(this.tabId);
         if (tab !== null && !wait.heardOther && this.speaksForTab() && tab.authorityVersion === wait.version) {

@@ -1085,6 +1085,57 @@ describe("a board's background pick acked after the board left for Source", () =
     expect({ pushed: pushedOn(back), redPushes: redPushes() }).toEqual({ pushed: [{ ...GREEN, ...BLUE }], redPushes: 1 });
   });
 
+  /// Red picked with its push out as the board leaves for Source, the board back on its canvas, and a Reload from disk through the new session sent and held out, so that session offers nothing; then the new session's first snapshot echoed with the authority's white from before red's push landed. The board, the socket kept for Source, the new session's socket, the count of updates the board was handed until then, and a call that fails the Reload.
+  async function backWithOfferHeld(tab: FileTab): Promise<{ canvas: FakeCanvas; sock: FakeSceneSocket; back: FakeSceneSocket; updates: number; failReload(): Promise<void> }> {
+    let fail: () => void = () => {};
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((_, reject) => {
+      fail = () => reject(new ApiError(500, "disk on fire"));
+    }));
+    const sock = pickedWhileOut(tab, RED);
+    toSource(tab);
+    const { canvas, sock: back } = boardBack(tab);
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirmState.open, "fixture: Reload from disk asks first").toBe(true);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolve.mock.calls.length, "fixture: the Reload's resolution is out").toBe(1);
+    snapshotOn(back, WHITE);
+    expect(canvas.snapshots.at(-1)?.appState, "fixture: the snapshot hands the board red over white").toEqual(RED);
+    expect(pushedOn(back), "fixture: the new session offers nothing while the Reload is out").toEqual([]);
+    const failReload = async () => {
+      fail();
+      await reloading.catch(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { canvas, sock, back, updates: canvas.updates.length, failReload };
+  }
+
+  /// The update the new session's socket brings for red's push, at the version its ack names.
+  const redUpdate = { type: "update", version: 2, elements: [], appState: { ...WHITE, ...RED } };
+
+  test("a pick whose push is out as the board leaves for Source, the board back on its canvas with a Reload from disk out, so that the new session offers nothing, and its first snapshot naming the authority's white from before that push landed; the kept socket's ack and flush come before the new socket's update for that push: from the snapshot on the board is handed red, and never white (regression control)", async () => {
+    const tab = installBoard();
+    const { canvas, sock, back, updates, failReload } = await backWithOfferHeld(tab);
+    ackedAndFlushed(sock);
+    back.frame(redUpdate);
+    const handed = canvas.updates.slice(updates).map((u) => u.appState);
+    await failReload();
+
+    expect(handed).toEqual([RED]);
+  });
+
+  test("a pick whose push is out as the board leaves for Source, the board back on its canvas with a Reload from disk out, so that the new session offers nothing, and its first snapshot naming the authority's white from before that push landed; the new socket's update for that push comes before the kept socket's ack and flush: the board is last handed red (control)", async () => {
+    const tab = installBoard();
+    const { canvas, sock, back, failReload } = await backWithOfferHeld(tab);
+    back.frame(redUpdate);
+    ackedAndFlushed(sock);
+    const handed = canvas.updates.at(-1)?.appState;
+    await failReload();
+
+    expect(handed).toEqual(RED);
+  });
+
   test("a pick whose push is out as the board leaves for Source, the board back on its canvas offering it again and the grid picked to wait behind that offer; a Reload from disk through the session still out as the session degrades and another key is picked; the kept socket's ack and flush, then the offer's ack, which holds the push that waited for the Reload's answer, and a peer's newer background: once the Reload fails, the push that waited carries the peer's background with the grid and nothing of the acked pick", async () => {
     let failReload: () => void = () => {};
     const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((_, reject) => {
