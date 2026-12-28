@@ -18,7 +18,7 @@ use crate::collab_sessions::{
 };
 use crate::doc_sessions::{
     flush_session_under, flush_written_under, DocRefusal, DocResolved, DocSession, HttpWriteError,
-    Issue, SavedDraft, Unflushed,
+    Issue, ResolveAdmission, SavedDraft, Unflushed,
 };
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
@@ -2037,8 +2037,10 @@ pub async fn api_resolve_session_conflict(
             let (action, chosen) = (body.action, chosen.clone());
             async move {
                 let session = &writer.session;
-                // The claim lives until the task ends, past the lease the
-                // session takes.
+                // The claim lives until the task ends: an overwrite keeps it
+                // here, past the lease the session takes, and a reload holds
+                // the admission whole until it returns, letting it go only
+                // between tries of its draft's lifecycle.
                 let admitted = admit_mutation(
                     &state,
                     &workspace,
@@ -2073,17 +2075,48 @@ pub async fn api_resolve_session_conflict(
                     // the reaper may close the session.
                     // Both run under the resolve's lease, which their io lock
                     // and their flush take a share of.
-                    ConflictResolutionAction::Reload => session
-                        .reload_from_disk_under(
-                            &workspace,
-                            &state.self_writes,
-                            editors,
-                            &chosen,
-                            &state.doc_sessions.resolve_env(),
-                            admitted.lease,
-                        )
-                        .await
-                        .map_err(doc_refusal_response),
+                    ConflictResolutionAction::Reload => {
+                        // A reload that let its admission go to try its
+                        // draft's lifecycle again is admitted again as this
+                        // one was, by the cutoff it names.
+                        let env = state.doc_sessions.resolve_env({
+                            let (state, workspace, path) = (
+                                Arc::clone(&state),
+                                Arc::clone(&workspace),
+                                session.path.clone(),
+                            );
+                            move |cutoff| {
+                                let (state, workspace, path) =
+                                    (Arc::clone(&state), Arc::clone(&workspace), path.clone());
+                                async move {
+                                    state
+                                        .admit_mutation(
+                                            &workspace,
+                                            crate::path_gate::Op::Resolve,
+                                            std::slice::from_ref(&path),
+                                            &[],
+                                            Some(cutoff),
+                                        )
+                                        .await
+                                        .map(|admitted| {
+                                            ResolveAdmission::new(admitted.lease.share(), admitted)
+                                        })
+                                }
+                            }
+                        });
+                        let lease = admitted.lease.share();
+                        session
+                            .reload_from_disk_under(
+                                &workspace,
+                                &state.self_writes,
+                                editors,
+                                &chosen,
+                                &env,
+                                ResolveAdmission::new(lease, admitted),
+                            )
+                            .await
+                            .map_err(doc_refusal_response)
+                    }
                     ConflictResolutionAction::Overwrite => session
                         .overwrite_conflict_under(
                             &workspace,
@@ -6220,8 +6253,11 @@ fn stale_resolution_response(kind: &str) -> Response {
 /// open or read, `resolution_draft_unproven` for a draft of the text it would
 /// let go that is not known to be durable, and
 /// `resolution_draft_names_exhausted` where every name that draft may take
-/// is held; any other error of the draft's keep as that error answers. The
-/// conflict and the session's text stay, and the person chooses again.
+/// is held; 503 `path_busy` where the path gate refused the resolution's
+/// admission again before its draft's lifecycle was held; any other error of
+/// the draft's keep or lifecycle as that error answers (503 `draft_busy`,
+/// 409 `draft_stale`). The conflict and the session's text stay, and the
+/// person chooses again.
 fn doc_refusal_response(refusal: DocRefusal) -> Response {
     let (error, code) = match refusal {
         DocRefusal::Unreadable => (
@@ -6238,6 +6274,7 @@ fn doc_refusal_response(refusal: DocRefusal) -> Response {
              nothing was resolved",
             "resolution_draft_names_exhausted",
         ),
+        DocRefusal::PathBusy => return crate::error::path_busy_response(),
         DocRefusal::Chan(error) => return err_from(&error),
     };
     err_code(
@@ -42135,6 +42172,441 @@ mod text_safety_tests {
             ),
             "(the reload's answer, its code, the failed syncs, the notices, the session \
              (conflicted, text), the drafts (name, draft.md))"
+        );
+    }
+
+    // ---- a reload's hold on its draft's lifecycle ------------------------
+
+    /// A reload of `a.md` naming the version and history its session holds,
+    /// sent as a task of its own and held once it told of the draft it kept,
+    /// before it tries the draft's lifecycle: the request, the instant the
+    /// lifecycle's deadline is counted from, which the hold reports, and the
+    /// hold's release.
+    async fn reload_held_at_draft(
+        state: &Arc<AppState>,
+    ) -> (
+        tokio::task::JoinHandle<axum::response::Response>,
+        tokio::time::Instant,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let session = state
+            .doc_sessions
+            .get("a.md")
+            .expect("fixture: a.md has a live session");
+        let (told, at_hold) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        session.test_hold_after_draft_told(crate::doc_sessions::DraftToldGate {
+            told,
+            release: held,
+        });
+        let shown = session.http_read_view();
+        let request = tokio::spawn({
+            let state = Arc::clone(state);
+            async move {
+                resolve_over(
+                    &state,
+                    "a.md",
+                    "reload",
+                    shown.authority_version,
+                    shown.epoch.as_deref(),
+                )
+                .await
+            }
+        });
+        let told = tokio::time::timeout(std::time::Duration::from_secs(10), at_hold)
+            .await
+            .expect("the reload told of its draft within 10 s")
+            .expect("the reload reported the instant it told of its draft");
+        (request, told, release)
+    }
+
+    /// The draft a resolution's warning tells of, by its name and its
+    /// lifetime id.
+    fn told_draft(state: &AppState) -> Option<(String, String)> {
+        state
+            .doc_sessions
+            .recovery_notices()
+            .into_iter()
+            .find_map(|notice| match notice {
+                RecoveryNotice::Draft {
+                    draft,
+                    draft_id,
+                    cause: DraftCause::Resolution,
+                    ..
+                } => Some((draft, draft_id)),
+                _ => None,
+            })
+    }
+
+    /// A response's status, its JSON body and its `Retry-After`.
+    async fn retry_answer(
+        response: axum::response::Response,
+    ) -> (StatusCode, Value, Option<String>) {
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        (status, body_json(response).await, retry)
+    }
+
+    /// What a refused reload leaves of the draft it told of and of the
+    /// conflict: the count of the warnings, the draft the resolution's
+    /// warning names, the drafts (name, `draft.md`), and the session
+    /// (conflicted, text).
+    type LeftAfter = (
+        usize,
+        Option<String>,
+        Vec<(String, Option<String>)>,
+        (bool, String),
+    );
+
+    /// [`LeftAfter`] of a reload of `session`.
+    fn left_after(
+        state: &AppState,
+        workspace: &chan_workspace::Workspace,
+        session: &crate::doc_sessions::DocSession,
+    ) -> LeftAfter {
+        let view = session.http_read_view();
+        (
+            state.doc_sessions.recovery_notices().len(),
+            told_draft(state).map(|(draft, _)| draft),
+            drafts_of(workspace),
+            (view.disk_conflicted, view.content),
+        )
+    }
+
+    /// A reload whose draft another holder keeps pinned tries the draft's
+    /// lifecycle again on its pace, and once 1 s has passed since it told of
+    /// the draft, and before 2 s, it is answered 503 `draft_busy` with
+    /// `Retry-After: 1`: the warning, the draft and the conflict stay. A pin
+    /// let go 0.3 s after the warning lets the reload take its side, naming
+    /// the draft. The draft's keep is held 0.5 s before the warning, so a
+    /// budget counted from before the warning ends before 1 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_contention_answers_draft_busy_within_the_budget() {
+        use chan_workspace::draft_hold;
+        use std::time::Duration;
+
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        let mut measured = Vec::new();
+        for (arm, unpinned) in [
+            ("pinned past the budget", Duration::from_secs(2)),
+            ("unpinned within it", Duration::from_millis(300)),
+        ] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
+            draft_hold::on_step(workspace.drafts_dir(), draft_hold::ROOT_SYNCING, |_| {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok(())
+            });
+            let (request, told, release) = reload_held_at_draft(&state).await;
+            let at_hold = told_draft(&state);
+            let pin = at_hold
+                .as_ref()
+                .map(|(draft, draft_id)| workspace.pin_draft(draft, draft_id));
+            let pinned = pin.as_ref().map(Result::is_ok);
+            release.send(()).unwrap();
+            let ((response, elapsed), ()) = tokio::join!(
+                async {
+                    let response = request.await.unwrap();
+                    (response, told.elapsed())
+                },
+                async move {
+                    tokio::time::sleep_until(told + unpinned).await;
+                    drop(pin);
+                },
+            );
+            measured.push((arm, elapsed));
+            let (status, body, retry) = retry_answer(response).await;
+            let busy = arm == "pinned past the budget";
+            seen.push((
+                arm,
+                (at_hold.map(|(draft, _)| draft), pinned),
+                (status, body.get("code").cloned(), retry),
+                busy.then_some((
+                    elapsed > Duration::from_secs(1),
+                    elapsed < Duration::from_secs(2),
+                )),
+                body["saved_draft"]["draft"].as_str().map(str::to_owned),
+                left_after(&state, &workspace, page.session()),
+            ));
+            let kept = vec![("recovered-a.md".to_string(), Some("mine\n".to_string()))];
+            expected.push(if busy {
+                (
+                    arm,
+                    (Some("recovered-a.md".to_string()), Some(true)),
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some(json!("draft_busy")),
+                        Some("1".to_string()),
+                    ),
+                    Some((true, true)),
+                    None,
+                    (
+                        1,
+                        Some("recovered-a.md".to_string()),
+                        kept,
+                        (true, "mine\n".to_string()),
+                    ),
+                )
+            } else {
+                (
+                    arm,
+                    (Some("recovered-a.md".to_string()), Some(true)),
+                    (StatusCode::OK, None, None),
+                    None,
+                    Some("recovered-a.md".to_string()),
+                    (
+                        1,
+                        Some("recovered-a.md".to_string()),
+                        kept,
+                        (false, "theirs\n".to_string()),
+                    ),
+                )
+            });
+        }
+        eprintln!("answered after the warning: {measured:?}");
+        assert_eq!(
+            seen, expected,
+            "(the arm, (the draft the warning names at the hold, the pin taken there), (the \
+             answer, its code, its Retry-After), (past 1 s, within 2 s) from the warning, the \
+             saved_draft named, (the warnings, the draft they name, the drafts (name, draft.md), \
+             the session (conflicted, text))); answered after the warning: {measured:?}"
+        );
+    }
+
+    /// A reload whose draft is discarded after it told of the draft and
+    /// before it tries the draft's lifecycle is answered 409 `draft_stale`
+    /// and takes nothing: the conflict and the head stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_discarded_draft_answers_draft_stale() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
+        let (request, _told, release) = reload_held_at_draft(&state).await;
+        let discarded =
+            told_draft(&state).map(|(draft, _)| workspace.discard_draft(&draft).is_ok());
+        release.send(()).unwrap();
+        let (status, body, _) = retry_answer(request.await.unwrap()).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                discarded,
+                status,
+                body.get("code").cloned(),
+                (view.disk_conflicted, view.content),
+            ),
+            (
+                Some(true),
+                StatusCode::CONFLICT,
+                Some(json!("draft_stale")),
+                (true, "mine\n".to_string()),
+            ),
+            "(the draft discarded at the hold, the reload's answer, its code, the session \
+             (conflicted, text))"
+        );
+    }
+
+    /// A reload whose draft is not proven again under its lifecycle, the
+    /// first sync of that proof failing, is answered 409
+    /// `resolution_draft_unproven`: the conflict, the record and the draft
+    /// stay, and the failing sync ran once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_reproof_answers_resolution_draft_unproven() {
+        use crate::doc_sessions::recovery::{self, RecoveryKind, Stored};
+        use chan_workspace::draft_hold;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, "mine", ""]]))],
+        )
+        .await
+        .unwrap();
+        workspace.write_text("a.md", "theirs\n").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        page.session().test_force_conflict("theirs\n".into(), &stat);
+        let record = || match recovery::read(&workspace, RecoveryKind::Document, "a.md") {
+            Ok(Stored::Record(record)) => Some((
+                record.authority.content,
+                record.authority.version,
+                record.journal,
+            )),
+            Ok(Stored::Missing) => None,
+            Ok(_) | Err(_) => panic!("fixture: the store holds a record or none"),
+        };
+        let before = record();
+        let head = page.session().authority_view().0;
+        let (request, _told, release) = reload_held_at_draft(&state).await;
+        let failed = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&failed);
+        draft_hold::on_step(
+            workspace.drafts_dir(),
+            draft_hold::PRIMARY_SYNCING,
+            move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("injected sync failure"))
+            },
+        );
+        release.send(()).unwrap();
+        let (status, body, _) = retry_answer(request.await.unwrap()).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                body.get("code").cloned(),
+                failed.load(Ordering::SeqCst),
+                (view.disk_conflicted, view.content),
+                (before.is_some(), record() == before),
+                drafts_of(&workspace),
+                told_draft(&state).map(|(draft, _)| draft),
+            ),
+            (
+                StatusCode::CONFLICT,
+                Some(json!("resolution_draft_unproven")),
+                1,
+                (true, head.clone()),
+                (true, true),
+                vec![("recovered-a.md".to_string(), Some(head))],
+                Some("recovered-a.md".to_string()),
+            ),
+            "(the reload's answer, its code, the failed syncs, the session (conflicted, text), \
+             (a record before, the same record after), the drafts (name, draft.md), the draft \
+             the warning names)"
+        );
+    }
+
+    /// A reload whose draft another holder pins lets its admission go to try
+    /// again, and where the gate then refuses it, closed, it is answered 503
+    /// `path_busy` with `Retry-After: 1` at once, well inside the draft's
+    /// budget: the warning, the draft and the conflict stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lifecycle_retry_the_gate_refuses_answers_path_busy() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
+        let (request, told, release) = reload_held_at_draft(&state).await;
+        let pin =
+            told_draft(&state).map(|(draft, draft_id)| workspace.pin_draft(&draft, &draft_id));
+        let pinned = pin.as_ref().map(Result::is_ok);
+        state.gate.test_close();
+        release.send(()).unwrap();
+        let response = request.await.unwrap();
+        let elapsed = told.elapsed();
+        drop(pin);
+        let (status, body, retry) = retry_answer(response).await;
+        assert_eq!(
+            (
+                pinned,
+                (status, body.get("code").cloned(), retry),
+                elapsed < std::time::Duration::from_millis(500),
+                left_after(&state, &workspace, page.session()),
+            ),
+            (
+                Some(true),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(json!("path_busy")),
+                    Some("1".to_string()),
+                ),
+                true,
+                (
+                    1,
+                    Some("recovered-a.md".to_string()),
+                    vec![("recovered-a.md".to_string(), Some("mine\n".to_string()))],
+                    (true, "mine\n".to_string()),
+                ),
+            ),
+            "(the pin taken at the hold, (the answer, its code, its Retry-After), within 0.5 s \
+             of the warning, (the warnings, the draft they name, the drafts (name, draft.md), the \
+             session (conflicted, text))); answered {elapsed:?} after the warning"
+        );
+    }
+
+    /// A reload whose draft another holder pins lets its admission go to try
+    /// again, and where another mutation holds the path until past the
+    /// draft's budget, its admission waits only until that budget's end and
+    /// it is answered as the budget's end is, 503 `draft_busy` with
+    /// `Retry-After: 1`, past 1 s and before 2 s from the warning, never
+    /// `path_busy`: the warning, the draft and the conflict stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lifecycle_retry_the_gate_holds_past_its_deadline_answers_draft_busy() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
+        let (request, told, release) = reload_held_at_draft(&state).await;
+        let pin =
+            told_draft(&state).map(|(draft, draft_id)| workspace.pin_draft(&draft, &draft_id));
+        let pinned = pin.as_ref().map(Result::is_ok);
+        let admitting = tokio::spawn(crate::path_gate::top_level({
+            let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
+            async move {
+                state
+                    .admit_mutation(
+                        &workspace,
+                        crate::path_gate::Op::Write,
+                        &["a.md".to_string()],
+                        &[],
+                        None,
+                    )
+                    .await
+                    .ok()
+            }
+        }));
+        release.send(()).unwrap();
+        let other = admitting.await.unwrap();
+        let admitted = other.is_some();
+        let response = request.await.unwrap();
+        let elapsed = told.elapsed();
+        drop(other);
+        drop(pin);
+        let (status, body, retry) = retry_answer(response).await;
+        assert_eq!(
+            (
+                pinned,
+                admitted,
+                (status, body.get("code").cloned(), retry),
+                (
+                    elapsed > std::time::Duration::from_secs(1),
+                    elapsed < std::time::Duration::from_secs(2),
+                ),
+                left_after(&state, &workspace, page.session()),
+            ),
+            (
+                Some(true),
+                true,
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(json!("draft_busy")),
+                    Some("1".to_string()),
+                ),
+                (true, true),
+                (
+                    1,
+                    Some("recovered-a.md".to_string()),
+                    vec![("recovered-a.md".to_string(), Some("mine\n".to_string()))],
+                    (true, "mine\n".to_string()),
+                ),
+            ),
+            "(the pin taken at the hold, the other mutation admitted once the reload let go, (the \
+             answer, its code, its Retry-After), (past 1 s, within 2 s) from the warning, (the \
+             warnings, the draft they name, the drafts (name, draft.md), the session \
+             (conflicted, text))); answered {elapsed:?} after the warning"
         );
     }
 

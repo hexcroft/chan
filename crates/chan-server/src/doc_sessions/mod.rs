@@ -676,6 +676,8 @@ pub struct DocSession {
     #[cfg(test)]
     resolve_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
+    draft_told_gate: Mutex<Option<DraftToldGate>>,
+    #[cfg(test)]
     file_write_gate: Mutex<Option<StoreGate>>,
     #[cfg(test)]
     push_hooks: PushHooks,
@@ -2752,6 +2754,16 @@ pub(crate) struct RecordGate {
     pub(crate) release: tokio::sync::oneshot::Receiver<()>,
 }
 
+/// A test's hold on the next reload that keeps a draft of the head it lets
+/// go, right after it told of the draft and before it first tries the
+/// draft's lifecycle: the reload sends the instant its lifecycle's deadline
+/// is counted from, then waits for its release.
+#[cfg(test)]
+pub(crate) struct DraftToldGate {
+    pub(crate) told: tokio::sync::oneshot::Sender<tokio::time::Instant>,
+    pub(crate) release: tokio::sync::oneshot::Receiver<()>,
+}
+
 /// A test's hold on the IO of the next record write or removal, inside the
 /// blocking job that does it: the job says it is there, waits for its
 /// release (within a bound, so a test that never releases it still ends),
@@ -4025,44 +4037,145 @@ pub(crate) enum DocRefusal {
     /// is held by another draft, and none was kept.
     NamesExhausted,
     /// That draft is not known to be durable: a sync failed, or its name
-    /// changed meanwhile. It is told of nowhere.
+    /// changed meanwhile, at its keep, where it is told of nowhere, or at its
+    /// proof again under its lifecycle, or that proof could not be made.
     Unproven,
-    /// Any other error of that draft's keep.
+    /// The path gate refused the resolution's admission again, which it let
+    /// go to try that draft's lifecycle again, while the lifecycle's deadline
+    /// was still ahead: the path is held, or the gate closed.
+    PathBusy,
+    /// Any other error of that draft's keep or of its lifecycle: a lifecycle
+    /// still held at its deadline is [`ChanError::BusyDraft`], and a draft
+    /// discarded meanwhile [`ChanError::StaleDraft`].
     Chan(ChanError),
+}
+
+/// A document resolution's admission to its session's path, as its reload
+/// holds it: a share of the admission's lease, which the session's io lock
+/// is taken under, beside the admission itself, held whole and opaque.
+/// Dropped with the io lock's guard, it lets the lease, its shares and the
+/// rest of the admission (a mutation's claim) go together.
+pub(crate) struct ResolveAdmission {
+    lease: Lease,
+    _whole: Box<dyn Send>,
+}
+
+impl ResolveAdmission {
+    /// `whole`, an admission to a document's path, held until this drops,
+    /// with `lease`, a share of the lease it holds.
+    pub(crate) fn new(lease: Lease, whole: impl Send + 'static) -> Self {
+        Self {
+            lease,
+            _whole: Box::new(whole),
+        }
+    }
+}
+
+/// How a document's resolution is admitted to its path again, once it let
+/// its admission go, by the cutoff it is given: the new admission, or the
+/// gate's refusal ([`ResolveEnv`]).
+type Readmit = Box<
+    dyn Fn(
+            tokio::time::Instant,
+        )
+            -> futures::future::BoxFuture<'static, Result<ResolveAdmission, Refused<ChanError>>>
+        + Send
+        + Sync,
+>;
+
+/// How often a reload tries again the lifecycle of the draft it kept,
+/// counted from the instant it told of the draft
+/// ([`DocSession::hold_draft_lifecycle`]).
+const DRAFT_LIFECYCLE_PACE: Duration = Duration::from_millis(10);
+
+/// How long after a reload told of the draft it kept it may still try that
+/// draft's lifecycle ([`DocSession::hold_draft_lifecycle`]).
+const DRAFT_LIFECYCLE_WAIT: Duration = Duration::from_secs(1);
+
+/// A draft a reload kept of the head it lets go, and told of
+/// ([`ResolveEnv::keep_draft`]): the draft as the answer names it, beside
+/// what its proof again under its lifecycle takes, its primary file's name
+/// and the text kept, and the instant it was told of, which its lifecycle's
+/// deadline is counted from.
+struct KeptHead {
+    saved: SavedDraft,
+    primary: String,
+    text: String,
+    told: tokio::time::Instant,
+}
+
+/// A draft a reload kept, proven again under its lifecycle, which the reload
+/// holds through its commit ([`DocSession::hold_draft_lifecycle`]).
+struct HeldDraft {
+    saved: SavedDraft,
+    lifecycle: chan_workspace::DraftLifecycle,
+}
+
+impl HeldDraft {
+    /// Let the draft's lifecycle go, never retired, so the draft stays and
+    /// takes pins again, and answer the draft.
+    fn release(self) -> SavedDraft {
+        let Self { saved, lifecycle } = self;
+        drop(lifecycle);
+        saved
+    }
 }
 
 /// What a document's resolution reaches beyond its session: the notices of
 /// its registry ([`DocRegistry::resolve_env`]), where a draft it keeps is
-/// told of.
+/// told of, and its admission to its path again, which its caller supplies,
+/// for a reload that lets its admission go to try its draft's lifecycle
+/// again.
 pub(crate) struct ResolveEnv {
     notices: Arc<Mutex<Vec<KeptNotice>>>,
+    readmit: Readmit,
 }
 
 impl ResolveEnv {
+    /// An env that tells of a draft to `notices` and admits a resolution to
+    /// its path again through `readmit`, by the cutoff it is given.
+    fn new<A>(
+        notices: Arc<Mutex<Vec<KeptNotice>>>,
+        readmit: impl Fn(tokio::time::Instant) -> A + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: std::future::Future<Output = Result<ResolveAdmission, Refused<ChanError>>>
+            + Send
+            + 'static,
+    {
+        Self {
+            notices,
+            readmit: Box::new(move |cutoff| futures::FutureExt::boxed(readmit(cutoff))),
+        }
+    }
+
     /// Keep `head`, a text of `path` that a session of `kind` holds and a
     /// resolution is about to let go, as a draft proven durable
     /// ([`recovery::keep_draft_proven`]), on the blocking pool, and tell the
-    /// notices of it at once, as a draft a resolution kept. A draft not
-    /// proven, every name taken and any other error tell of nothing and are
-    /// the refusal.
+    /// notices of it at once, as a draft a resolution kept: the draft, with
+    /// the text it holds, handed back from the blocking job, and the instant
+    /// it was told of. A draft not proven, every name taken and any other
+    /// error tell of nothing and are the refusal.
     async fn keep_draft(
         &self,
         workspace: &Arc<Workspace>,
         kind: RecoveryKind,
         path: &str,
         head: String,
-    ) -> Result<SavedDraft, DocRefusal> {
+    ) -> Result<KeptHead, DocRefusal> {
         let (ws, at) = (Arc::clone(workspace), path.to_string());
-        let kept =
-            tokio::task::spawn_blocking(move || recovery::keep_draft_proven(&ws, kind, &at, &head))
-                .await
-                .map_err(|error| {
-                    DocRefusal::Chan(ChanError::Io(format!(
-                        "a resolution's draft task failed: {error}"
-                    )))
-                })?;
+        let (kept, head) = tokio::task::spawn_blocking(move || {
+            let kept = recovery::keep_draft_proven(&ws, kind, &at, &head);
+            (kept, head)
+        })
+        .await
+        .map_err(|error| {
+            DocRefusal::Chan(ChanError::Io(format!(
+                "a resolution's draft task failed: {error}"
+            )))
+        })?;
         match kept {
-            KeptDraft::Proven { name, id, .. } => {
+            KeptDraft::Proven { name, primary, id } => {
                 let notice = RecoveryNotice::Draft {
                     path: path.to_string(),
                     draft: name.clone(),
@@ -4070,9 +4183,14 @@ impl ResolveEnv {
                     cause: DraftCause::Resolution,
                 };
                 tell(&self.notices, vec![KeptNotice::of(notice)]);
-                Ok(SavedDraft {
-                    draft: name,
-                    draft_id: id,
+                Ok(KeptHead {
+                    saved: SavedDraft {
+                        draft: name,
+                        draft_id: id,
+                    },
+                    primary,
+                    text: head,
+                    told: tokio::time::Instant::now(),
                 })
             }
             KeptDraft::Unproven { name, id, error } => {
@@ -4939,6 +5057,8 @@ impl DocSession {
             #[cfg(test)]
             resolve_gate: Mutex::new(None),
             #[cfg(test)]
+            draft_told_gate: Mutex::new(None),
+            #[cfg(test)]
             file_write_gate: Mutex::new(None),
             #[cfg(test)]
             push_hooks: PushHooks::default(),
@@ -5419,6 +5539,8 @@ impl DocSession {
             store_gate: Mutex::new(None),
             #[cfg(test)]
             resolve_gate: Mutex::new(None),
+            #[cfg(test)]
+            draft_told_gate: Mutex::new(None),
             #[cfg(test)]
             file_write_gate: Mutex::new(None),
             #[cfg(test)]
@@ -6170,6 +6292,30 @@ impl DocSession {
             .take();
         if let Some(gate) = gate {
             let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    /// Hold this session's next reload that keeps a draft of the head it
+    /// lets go, once it told of the draft and before it tries the draft's
+    /// lifecycle.
+    #[cfg(test)]
+    pub(crate) fn test_hold_after_draft_told(&self, gate: DraftToldGate) {
+        *self
+            .draft_told_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_after_draft_told(&self, told: tokio::time::Instant) {
+        let gate = self
+            .draft_told_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.told.send(told);
             let _ = gate.release.await;
         }
     }
@@ -9511,7 +9657,11 @@ impl DocSession {
     /// refusals, so a choice the session has passed keeps nothing; the keep
     /// runs off it. A draft not proven, every draft name taken, and any other
     /// error of the keep refuse the reload ([`DocRefusal`]), with nothing
-    /// taken.
+    /// taken. Before it lets the head go the reload holds the draft's
+    /// lifecycle, tried on a pace for a budget counted from the warning, with
+    /// its io lock and its admission let go between tries, and proves the
+    /// draft again under it ([`Self::hold_draft_lifecycle`]); it holds the
+    /// lifecycle through its commit and then lets it go, never retired.
     ///
     /// The reload takes the disk only while the session holds what the
     /// person chose over (`chosen`), judged under the state lock where the
@@ -9543,8 +9693,10 @@ impl DocSession {
     /// other refusals (frozen editors, a close, a stale choice) are checked:
     /// a frozen reload is told so, and may be sent again.
     ///
-    /// The reload runs under `cover`, a lease that covers the session's path,
-    /// which its io lock is taken under.
+    /// The reload runs under `admission`, the resolution's admission to the
+    /// session's path, whose lease its io lock is taken under. It lets both
+    /// go only between tries of its draft's lifecycle, admitted again through
+    /// `env`, and holds the last it took until it returns.
     pub(crate) async fn reload_from_disk_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -9552,28 +9704,17 @@ impl DocSession {
         editors: &Freezes,
         chosen: &ChosenOver,
         env: &ResolveEnv,
-        cover: Lease,
+        admission: ResolveAdmission,
     ) -> Result<DocResolved, DocRefusal> {
-        let io = self.lock_io(cover).await;
-        let (answer, _io) = self
-            .reload_locked(workspace, self_writes, editors, chosen, env, io)
-            .await;
-        #[cfg(test)]
-        if matches!(
-            answer,
-            Ok(DocResolved {
-                resolution: Resolution::Resolved,
-                ..
-            })
-        ) {
-            self.wait_at_resolve_gate().await;
-        }
-        answer
+        let io = self.lock_io(admission.lease.share()).await;
+        self.reload_locked(workspace, self_writes, editors, chosen, env, admission, io)
+            .await
     }
 
     /// [`Self::reload_from_disk_under`] for a test that drives the session
     /// outside its registry's gate, telling of a draft it keeps to notices of
-    /// its own. Every refusal is [`Resolution::Failed`].
+    /// its own, each admission a lease of a gate of its own ([`test_cover`]).
+    /// Every refusal is [`Resolution::Failed`].
     #[cfg(test)]
     pub(crate) async fn reload_from_disk(
         self: &Arc<Self>,
@@ -9582,12 +9723,14 @@ impl DocSession {
         editors: &Freezes,
         chosen: &ChosenOver,
     ) -> Resolution {
-        let cover = test_cover(&self.path).await;
-        let env = ResolveEnv {
-            notices: Arc::default(),
-        };
+        let path = self.path.clone();
+        let env = ResolveEnv::new(Arc::default(), move |_| {
+            let path = path.clone();
+            async move { Ok(ResolveAdmission::new(test_cover(&path).await, ())) }
+        });
+        let admission = ResolveAdmission::new(test_cover(&self.path).await, ());
         match self
-            .reload_from_disk_under(workspace, self_writes, editors, chosen, &env, cover)
+            .reload_from_disk_under(workspace, self_writes, editors, chosen, &env, admission)
             .await
         {
             Ok(resolved) => resolved.resolution,
@@ -9621,8 +9764,13 @@ impl DocSession {
     /// holds text its file lacks, dirty or conflicted, and the head differs
     /// from `disk_text`, the file's text with its line ends folded, or the
     /// file is gone (`None`). The keep runs off the state lock
-    /// ([`ResolveEnv::keep_draft`]). `Err` is the reload's answer: a refusal,
-    /// or the keep's.
+    /// ([`ResolveEnv::keep_draft`]); then the draft's lifecycle is held and
+    /// the draft proven again under it ([`Self::hold_draft_lifecycle`]),
+    /// under `admission` and `io`, which may be let go and taken again
+    /// meanwhile. The answer is the held draft, if one was kept, with the
+    /// admission and the io lock the reload holds now. `Err` is the reload's
+    /// answer: a refusal, or the keep's or the lifecycle's.
+    #[allow(clippy::too_many_arguments)]
     async fn reload_draft(
         &self,
         workspace: &Arc<Workspace>,
@@ -9630,7 +9778,10 @@ impl DocSession {
         chosen: &ChosenOver,
         env: &ResolveEnv,
         disk_text: Option<&str>,
-    ) -> Result<Option<SavedDraft>, Result<DocResolved, DocRefusal>> {
+        admission: ResolveAdmission,
+        io: IoGuard,
+    ) -> Result<(Option<HeldDraft>, ResolveAdmission, IoGuard), Result<DocResolved, DocRefusal>>
+    {
         let head = {
             let st = self.lock_state();
             if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
@@ -9640,16 +9791,142 @@ impl DocSession {
                 .then(|| st.text.clone())
         };
         let Some(head) = head else {
-            return Ok(None);
+            return Ok((None, admission, io));
         };
-        env.keep_draft(workspace, RecoveryKind::Document, &self.path, head)
+        let kept = env
+            .keep_draft(workspace, RecoveryKind::Document, &self.path, head)
             .await
-            .map(Some)
-            .map_err(Err)
+            .map_err(Err)?;
+        #[cfg(test)]
+        self.wait_after_draft_told(kept.told).await;
+        let (held, admission, io) = self
+            .hold_draft_lifecycle(workspace, env, kept, admission, io)
+            .await
+            .map_err(Err)?;
+        Ok((Some(held), admission, io))
     }
 
-    /// [`Self::reload_from_disk`] with the caller's `io_lock` guard `io`,
-    /// answered back.
+    /// Hold the lifecycle of `kept`, the draft a reload kept of the head it
+    /// is about to let go and told of, and prove the draft again under it,
+    /// under `admission` and `io`, the session's io lock taken under a share
+    /// of the admission's lease.
+    ///
+    /// The lifecycle is only ever tried
+    /// ([`Workspace::try_begin_draft_lifecycle`]), never waited for, since
+    /// the reload holds its io lock and its lease. While a pin or another
+    /// lifecycle of the draft holds it, the reload lets its io lock, its
+    /// lease and the rest of its admission go, waits for the next tick of a
+    /// [`DRAFT_LIFECYCLE_PACE`] cadence counted from the instant it told of
+    /// the draft, is admitted to its path again through `env` with the
+    /// lifecycle's deadline, [`DRAFT_LIFECYCLE_WAIT`] after that instant, as
+    /// its cutoff, takes its io lock again under the new admission and tries
+    /// again with the same draft. The deadline reached with no lifecycle is
+    /// [`ChanError::BusyDraft`], checked before each admission. An admission
+    /// the gate refuses as busy is [`DocRefusal::PathBusy`] while the
+    /// deadline is still ahead when the refusal comes back (a closed gate
+    /// refuses at once), and is answered as the deadline is once it has come
+    /// (a gate held until the cutoff refuses there). A draft discarded
+    /// meanwhile is [`ChanError::StaleDraft`]; it and any other error of the
+    /// try or the admission are [`DocRefusal::Chan`].
+    ///
+    /// Under the lifecycle the same draft is proved again, verify-only
+    /// ([`Workspace::reprove_recovered_draft`]), on the blocking pool: a
+    /// proof that fails, or cannot be made, is [`DocRefusal::Unproven`]. The
+    /// answer is the held draft with the admission and the io lock the
+    /// reload holds now. The draft and its warning stay whatever the answer.
+    async fn hold_draft_lifecycle(
+        &self,
+        workspace: &Arc<Workspace>,
+        env: &ResolveEnv,
+        kept: KeptHead,
+        mut admission: ResolveAdmission,
+        mut io: IoGuard,
+    ) -> Result<(HeldDraft, ResolveAdmission, IoGuard), DocRefusal> {
+        let KeptHead {
+            saved,
+            primary,
+            text,
+            told,
+        } = kept;
+        let deadline = told + DRAFT_LIFECYCLE_WAIT;
+        let busy = || {
+            DocRefusal::Chan(ChanError::BusyDraft {
+                name: saved.draft.clone(),
+            })
+        };
+        let mut pace = tokio::time::interval_at(told + DRAFT_LIFECYCLE_PACE, DRAFT_LIFECYCLE_PACE);
+        pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let lifecycle = loop {
+            match workspace.try_begin_draft_lifecycle(&saved.draft, &saved.draft_id) {
+                Ok(Some(lifecycle)) => break lifecycle,
+                Ok(None) => {}
+                Err(error) => return Err(DocRefusal::Chan(error)),
+            }
+            // A pin or another lifecycle holds the draft. No holder of a
+            // lease or an io lock waits for a lifecycle, so the reload lets
+            // both go, and its claim with them, before it waits to try again.
+            drop(io);
+            drop(admission);
+            let ticked = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => false,
+                _ = pace.tick() => true,
+            };
+            if !ticked || tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    path = %self.path,
+                    draft = saved.draft,
+                    "a resolution's draft is held past its budget; the resolution is refused"
+                );
+                return Err(busy());
+            }
+            admission = match (env.readmit)(deadline).await {
+                Ok(admission) => admission,
+                Err(Refused::Busy) if tokio::time::Instant::now() < deadline => {
+                    return Err(DocRefusal::PathBusy)
+                }
+                Err(Refused::Busy) => return Err(busy()),
+                Err(Refused::Failed(error)) => return Err(DocRefusal::Chan(error)),
+            };
+            io = self.lock_io(admission.lease.share()).await;
+        };
+        let (ws, name, id) = (
+            Arc::clone(workspace),
+            saved.draft.clone(),
+            saved.draft_id.clone(),
+        );
+        let proven = tokio::task::spawn_blocking(move || {
+            let payload = chan_workspace::RecoveredPayload::Text {
+                primary_leaf: &primary,
+                content: &text,
+            };
+            ws.reprove_recovered_draft(&name, &id, payload)
+        })
+        .await;
+        let error = match proven {
+            Ok(Ok(chan_workspace::RecoveredDraft::Proven { .. })) => {
+                return Ok((HeldDraft { saved, lifecycle }, admission, io));
+            }
+            Ok(Ok(chan_workspace::RecoveredDraft::Unproven { error, .. }) | Err(error)) => {
+                error.to_string()
+            }
+            Err(error) => format!("a resolution's draft task failed: {error}"),
+        };
+        tracing::warn!(
+            path = %self.path,
+            draft = saved.draft,
+            %error,
+            "a resolution's draft is not proven again under its lifecycle; the resolution is \
+             refused"
+        );
+        Err(DocRefusal::Unproven)
+    }
+
+    /// [`Self::reload_from_disk_under`] with the caller's `io_lock` guard
+    /// `io`, taken under a share of `admission`'s lease: both are held until
+    /// the reload returns, but between tries of its draft's lifecycle
+    /// ([`Self::reload_draft`]).
+    #[allow(clippy::too_many_arguments)]
     async fn reload_locked(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -9657,11 +9934,12 @@ impl DocSession {
         editors: &Freezes,
         chosen: &ChosenOver,
         env: &ResolveEnv,
+        admission: ResolveAdmission,
         mut io: IoGuard,
-    ) -> (Result<DocResolved, DocRefusal>, IoGuard) {
+    ) -> Result<DocResolved, DocRefusal> {
         let refused = self.reload_refusal(&self.lock_state(), editors, chosen);
         if let Some(refused) = refused {
-            return (Ok(refused.into()), io);
+            return Ok(refused.into());
         }
         // The slot is waited for here only where the state says it holds an
         // intent: a reload with none takes the slot after its read and its
@@ -9678,7 +9956,7 @@ impl DocSession {
                         path = %self.path,
                         "a reload met a flush's intent it could not settle; the reload is refused"
                     );
-                    return (Ok(Resolution::Failed.into()), io);
+                    return Ok(Resolution::Failed.into());
                 }
             }
         } else {
@@ -9697,27 +9975,34 @@ impl DocSession {
         })
         .await;
         let Ok((read, superseding)) = read else {
-            return (Ok(Resolution::Failed.into()), io);
+            return Ok(Resolution::Failed.into());
         };
         let (disk_text, disk_stat, looked) = match read {
             DiskRead::Text { text, stat, looked } => (text, stat, Some(looked)),
             DiskRead::Absent => {
                 // A gone file holds none of the head the reload lets go.
-                let saved_draft = match self
-                    .reload_draft(workspace, editors, chosen, env, None)
+                let (draft, _admission, _io) = match self
+                    .reload_draft(workspace, editors, chosen, env, None, admission, io)
                     .await
                 {
-                    Ok(saved_draft) => saved_draft,
-                    Err(answer) => return (answer, io),
+                    Ok(held) => held,
+                    Err(answer) => return answer,
                 };
+                // The draft's lifecycle is held through the commit.
                 let gone = self
                     .reload_gone(workspace, editors, chosen, superseding.as_ref())
                     .await;
                 let resolved = DocResolved {
                     resolution: gone,
-                    saved_draft: saved_draft.filter(|_| gone == Resolution::Resolved),
+                    saved_draft: draft
+                        .map(HeldDraft::release)
+                        .filter(|_| gone == Resolution::Resolved),
                 };
-                return (Ok(resolved), io);
+                #[cfg(test)]
+                if gone == Resolution::Resolved {
+                    self.wait_at_resolve_gate().await;
+                }
+                return Ok(resolved);
             }
             // No session holds a text past the look's bound, so the reload
             // takes none, and reads none of it, as it takes no text it does
@@ -9727,21 +10012,21 @@ impl DocSession {
                     path = %self.path,
                     "a reload's file is past the look's bound; the reload is refused"
                 );
-                return (Ok(Resolution::Failed.into()), io);
+                return Ok(Resolution::Failed.into());
             }
             DiskRead::Inaccessible(_) => {
                 tracing::warn!(
                     path = %self.path,
                     "a reload's file cannot be opened or read; the reload is refused"
                 );
-                return (Err(DocRefusal::Unreadable), io);
+                return Err(DocRefusal::Unreadable);
             }
-            DiskRead::NoLook | DiskRead::Failed(_) => return (Ok(Resolution::Failed.into()), io),
+            DiskRead::NoLook | DiskRead::Failed(_) => return Ok(Resolution::Failed.into()),
         };
         let disk_verbatim = !disk_text.contains('\r');
         let disk_text = normalize_lf(disk_text);
         if let Some(refused) = self.reload_refusal(&self.lock_state(), editors, chosen) {
-            return (Ok(refused.into()), io);
+            return Ok(refused.into());
         }
         // The disk text is what the session would hold, under the write
         // budget the file's size leaves: one it does not admit is not taken.
@@ -9763,16 +10048,24 @@ impl DocSession {
                     path = %self.path,
                     "a reload's disk text is not admitted; the reload is refused"
                 );
-                return (Ok(Resolution::Failed.into()), io);
+                return Ok(Resolution::Failed.into());
             }
-            Err(_) => return (Ok(Resolution::Failed.into()), io),
+            Err(_) => return Ok(Resolution::Failed.into()),
         };
-        let saved_draft = match self
-            .reload_draft(workspace, editors, chosen, env, Some(&disk_text))
+        let (draft, _admission, mut io) = match self
+            .reload_draft(
+                workspace,
+                editors,
+                chosen,
+                env,
+                Some(&disk_text),
+                admission,
+                io,
+            )
             .await
         {
-            Ok(saved_draft) => saved_draft,
-            Err(answer) => return (answer, io),
+            Ok(held) => held,
+            Err(answer) => return answer,
         };
         // The update is diffed off the state lock and committed while the
         // authority is still the text it was diffed against; otherwise it is
@@ -9786,12 +10079,12 @@ impl DocSession {
             let next = {
                 let st = self.lock_state();
                 if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
-                    return (Ok(refused.into()), io);
+                    return Ok(refused.into());
                 }
                 // The name may have been recreated after the route checked
                 // it. Only a fresh session may adopt that file.
                 if matches!(st.session_state, SessionState::Removed) {
-                    return (Ok(Resolution::Stale.into()), io);
+                    return Ok(Resolution::Stale.into());
                 }
                 let changes = if disk_text == st.text {
                     Some(None)
@@ -9843,12 +10136,12 @@ impl DocSession {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(path = %self.path, %error, "the reload lacks a proved checkpoint");
-                return (Ok(Resolution::Failed.into()), io);
+                return Ok(Resolution::Failed.into());
             }
         };
         let checkpoint = candidate.image.checkpoint.clone();
         let Some(mut held) = self.repair_for_change(held, workspace).await else {
-            return (Ok(Resolution::Failed.into()), io);
+            return Ok(Resolution::Failed.into());
         };
         let dirty = self.lock_state().session_state.is_dirty();
         if changes.is_some()
@@ -9866,7 +10159,7 @@ impl DocSession {
             }
             if let StepEnd::NotDone(error) | StepEnd::Unknown(error) = end {
                 tracing::warn!(path = %self.path, %error, "the reload awaits a proved selector");
-                return (Ok(Resolution::Failed.into()), io);
+                return Ok(Resolution::Failed.into());
             }
             held = back;
         }
@@ -9876,7 +10169,7 @@ impl DocSession {
             // since the decision; a text that moved all the same was not the
             // one chosen over, and the reload does not discard it.
             if st.image.version != version {
-                return (Ok(Resolution::Stale.into()), io);
+                return Ok(Resolution::Stale.into());
             }
             self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, changes);
             st.image.checkpoint = checkpoint;
@@ -9888,11 +10181,14 @@ impl DocSession {
             }
         }
         self.finish_held(held, workspace).await;
+        // The draft's lifecycle was held through the commit.
         let resolved = DocResolved {
             resolution: Resolution::Resolved,
-            saved_draft,
+            saved_draft: draft.map(HeldDraft::release),
         };
-        (Ok(resolved), io)
+        #[cfg(test)]
+        self.wait_at_resolve_gate().await;
+        Ok(resolved)
     }
 
     /// A reload over a file that is gone: the session turns removed, with no
@@ -13157,11 +13453,18 @@ impl DocRegistry {
 
     /// What a document's resolution reaches beyond its session
     /// ([`ResolveEnv`]): this registry's notices, where a draft it keeps is
-    /// told of.
-    pub(crate) fn resolve_env(&self) -> ResolveEnv {
-        ResolveEnv {
-            notices: Arc::clone(&self.notices),
-        }
+    /// told of, and `readmit`, its caller's admission of the resolution to
+    /// its path again by the cutoff it is given.
+    pub(crate) fn resolve_env<A>(
+        &self,
+        readmit: impl Fn(tokio::time::Instant) -> A + Send + Sync + 'static,
+    ) -> ResolveEnv
+    where
+        A: std::future::Future<Output = Result<ResolveAdmission, Refused<ChanError>>>
+            + Send
+            + 'static,
+    {
+        ResolveEnv::new(Arc::clone(&self.notices), readmit)
     }
 
     /// [`Self::recovery_notices`], after a look on the disk of `workspace`
