@@ -3262,13 +3262,23 @@ export class SceneSession {
   private takeHeldFramesWord(): void {
     const held = this.noFileDeferred;
     this.noFileDeferred = [];
+    // A save names the tab's file time and version, and the authority takes
+    // one that names both of its own whatever the buffer lacks. An update
+    // here was never handed to the board, so the buffer lacks its change:
+    // once one is read, a flush after it names no file time, and once a
+    // flush has named one, an update after it names no version. A save is
+    // then met as a conflict, and the person is asked.
+    let unhanded = false;
+    let timed = false;
     for (const f of held) {
       if (f.type === "flush") {
-        this.onFlush(f);
+        this.onFlush(f, unhanded);
+        timed ||= !unhanded && f.error === undefined && f.mtime_ns !== undefined;
       } else if (f.type === "update") {
-        this.tab.authorityVersion = f.version;
+        if (!timed) this.tab.authorityVersion = f.version;
         this.serverDirty = true;
         this.handedUnwritten = true;
+        unhanded = true;
       }
     }
   }
@@ -3704,7 +3714,12 @@ export class SceneSession {
     this.checkFlushWaiters();
   }
 
-  private onFlush(f: Extract<ServerFrame, { type: "flush" }>): void {
+  /// `overUnhanded`: the flush came after an update the board was never
+  /// handed (`takeHeldFramesWord`), so the file it names holds a change the
+  /// buffer lacks. It says whether the authority holds anything unwritten,
+  /// and its error, but gives no file time and ends neither that change's
+  /// hold on the buffer (`handedUnwritten`) nor the tab's unsaved mark.
+  private onFlush(f: Extract<ServerFrame, { type: "flush" }>, overUnhanded = false): void {
     if (f.error !== undefined) {
       // Repeated flush failure server-side, or a close of the session over a
       // scene its file does not hold (`closed` follows); a session that stays
@@ -3736,15 +3751,15 @@ export class SceneSession {
     this.flushError = null;
     this.serverDirty = f.dirty;
     if (!f.dirty) {
-      this.handedUnwritten = false;
+      if (!overUnhanded) this.handedUnwritten = false;
       this.endOwnPushUnflushed();
     }
-    if (f.mtime_ns !== undefined) {
+    if (f.mtime_ns !== undefined && !overUnhanded) {
       this.stampMtime(f.mtime_ns);
       noteSavedStat(this.path, f.mtime_ns, f.size);
     }
-    if (!this.serverDirty && !this.pushOutcomeUnresolved && this.allLocalConfirmed() &&
-        this.tab.content === this.tab.saved) {
+    if (!this.serverDirty && !this.handedUnwritten && !this.pushOutcomeUnresolved &&
+        this.allLocalConfirmed() && this.tab.content === this.tab.saved) {
       clearUnresolvedLiveSave(this.tab);
     }
     this.checkFlushWaiters();

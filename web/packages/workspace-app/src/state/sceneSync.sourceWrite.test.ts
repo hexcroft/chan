@@ -51,6 +51,7 @@ import {
   reloadTabFromDisk,
   reopenClosedTab,
   saveTabByPerson,
+  setTabContent,
   setTabContentByPerson,
   UNRESOLVED_LIVE_PUSH_REASON,
   type FileTab,
@@ -1716,8 +1717,8 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
       .toEqual({ inWait: [], pastBound: [{ ...GREEN, ...GRID }], shown: { ...GREEN, ...GRID } });
   });
 
-  /// A live board with red picked and that push acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then, where `peerUpdate`, a peer's update naming a new element and green at version 4 on that socket, and, where `flushed`, a clean flush naming a file time there, or a dirty one naming another where it is "dirty"; then the board leaves for Source, blue is typed there and a Cmd+S is sent: the files route, the tab, the next socket, the file time the tab had before the loss, the tab's version as the board left, and on the Cmd+S's turn whether the socket stayed, the writes and the file times they name, whether the person is asked and the save line.
-  async function sourceSaveAcrossHold(flushed: boolean | "dirty", peerUpdate = false) {
+  /// A live board with red picked and that push acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then, where `peerUpdate`, a peer's update naming a new element and green at version 4 on that socket, and, where `flushed`, a clean flush naming a file time there; then the board leaves for Source, blue is typed there and a Cmd+S is sent: the files route, the tab, the next socket, the file time the tab had before the loss, the tab's version as the board left, and on the Cmd+S's turn whether the socket stayed, the writes and the file times they name, whether the person is asked and the save line.
+  async function sourceSaveAcrossHold(flushed: boolean, peerUpdate = false) {
     const route = filesRoute(WRITTEN);
     const tab = installBoard();
     const { canvas, sock } = liveBoard(tab);
@@ -1730,8 +1731,7 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
     next.hello();
     next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
     if (peerUpdate) next.frame({ type: "update", version: 4, elements: [sceneElement("peer")], appState: GREEN });
-    if (flushed === "dirty") next.frame({ type: "flush", dirty: true, mtime_ns: "124000" });
-    else if (flushed) next.frame({ type: "flush", dirty: false, mtime_ns: "123000" });
+    if (flushed) next.frame({ type: "flush", dirty: false, mtime_ns: "123000" });
     toSource(tab);
     const kept = !next.closedByClient;
     const versionAtRelease = readTab(tab.id)?.authorityVersion;
@@ -1788,17 +1788,102 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
     });
   });
 
-  test("a live board's pick acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a peer's update naming a new element at a later version and a dirty flush naming a file time on that socket, and the board left for Source: no socket is kept, the first Cmd+S of the text typed there writes it at once naming the dirty flush's file time, with no save line and no question, and no later Cmd+S names the file time of a clean flush that comes on that socket afterwards", async () => {
-    const { route, tab, next, versionAtRelease, atSave } = await sourceSaveAcrossHold("dirty", true);
-    next.frame({ type: "flush", dirty: false, mtime_ns: "456000" });
-    await vi.advanceTimersByTimeAsync(10_000);
+  /// The board mirrors each scene it is handed into its tab's text at its next render, 200 ms on, as the real canvas does: the text's elements with the handed ones laid over them, or in place of them for a snapshot, and the handed appState.
+  function mirrorsHands(tab: FileTab, session: SceneSession, canvas: FakeCanvas): void {
+    const mirror = (elements: WireElement[], appState: WireAppState | undefined, replace: boolean) => setTimeout(() => {
+      const scene = JSON.parse(readTab(tab.id)!.content) as { elements: WireElement[]; appState: WireAppState };
+      const byId = new Map((replace ? [] : scene.elements).map((el) => [el.id, el]));
+      for (const el of elements) byId.set(el.id, el);
+      setTabContent(readTab(tab.id)!, JSON.stringify({ ...scene, elements: [...byId.values()], appState: appState ?? scene.appState }));
+      session.bufferMirrored();
+    }, 200);
+    const applySnapshot = canvas.applySnapshot.bind(canvas);
+    canvas.applySnapshot = (elements, appState, files) => {
+      applySnapshot(elements, appState, files);
+      mirror(elements, appState, true);
+    };
+    const applyUpdate = canvas.applyUpdate.bind(canvas);
+    canvas.applyUpdate = (f) => {
+      applyUpdate(f);
+      mirror(f.elements, f.appState, false);
+    };
+  }
+
+  /// What the authority holds: whether its session is live, its version and file time, and whether its scene and its file hold the peer's element.
+  type Authority = { live: boolean; version: number; mtimeNs: string | null; scene: boolean; file: boolean };
+
+  /// Whether a drawing's text holds the peer's element.
+  const holdsPeer = (text: string) => (JSON.parse(text) as { elements: WireElement[] }).elements.some((el) => el.id === "peer");
+
+  /// The files route as `authority` judges a write: a live session takes one that names its version and its file time, the disk one that names the file's time, and any other is refused as the conflict. Each write: whether it landed, whether its text holds the peer's element, and whether it landed without that element over an authority that holds it. A write that lands is what the authority holds from then on.
+  function authorityRoute(authority: Authority): { landed: boolean; peer: boolean; over: boolean }[] {
+    const writes: { landed: boolean; peer: boolean; over: boolean }[] = [];
+    setFetchImpl(async (input, init) => {
+      if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+      const query = new URL(input, "http://page.test").searchParams;
+      const peer = holdsPeer(String(init.body));
+      const landed = authority.mtimeNs !== null && query.get("expected_mtime_ns") === authority.mtimeNs &&
+        (!authority.live || query.get("authority_version") === String(authority.version));
+      writes.push({ landed, peer, over: landed && !peer && (authority.live ? authority.scene : authority.file) });
+      if (landed) Object.assign(authority, { mtimeNs: "2000000000", version: authority.version + (authority.live ? 1 : 0), scene: peer, file: peer });
+      const answer = landed
+        ? { status: 200, body: { mtime: 2, mtime_ns: "2000000000", ...(authority.live ? { authority_version: authority.version } : {}) } }
+        : conflict(false);
+      return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } });
+    });
+    return writes;
+  }
+
+  /// A live board whose text mirrors what it is handed (`mirrorsHands`), with red picked and that push acked as changing the scene and not yet written where `picked`, its socket lost and the next one's echoed first snapshot with no file time held for the removal at version 3; then on that socket, 800 ms apart as the server's flush debounce spaces them, each of `held`: "update", a peer's update naming a new element at version 4; "flush", a clean flush naming a file time; "dirty", a dirty flush naming another. The files route judges writes as that authority does (`authorityRoute`): the tab, the next socket, the authority and its writes.
+  async function peerChangeHeld(held: ("update" | "flush" | "dirty")[], picked = false) {
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    mirrorsHands(tab, session, canvas);
+    const authority: Authority = { live: true, version: 0, mtimeNs: null, scene: false, file: false };
+    const writes = authorityRoute(authority);
+    if (picked) {
+      pick(canvas, RED);
+      sock.frame({ type: "push-ok", changed: true, version: 2 });
+    }
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
+    authority.version = 3;
+    for (const frame of held) {
+      if (frame === "update") {
+        next.frame({ type: "update", version: 4, elements: [sceneElement("peer")], appState: GREEN });
+        Object.assign(authority, { version: 4, scene: true });
+      } else {
+        const mtimeNs = frame === "flush" ? "123000" : "124000";
+        next.frame({ type: "flush", dirty: frame === "dirty", mtime_ns: mtimeNs });
+        Object.assign(authority, { mtimeNs, file: authority.scene });
+      }
+      await vi.advanceTimersByTimeAsync(800);
+    }
+    return { tab, next, authority, writes };
+  }
+
+  /// The person types blue in Source over the tab's text, keeping its elements.
+  function typeBlueOver(tab: FileTab): void {
+    const scene = JSON.parse(readTab(tab.id)!.content) as Record<string, unknown>;
+    expect(setTabContentByPerson(readTab(tab.id)!, JSON.stringify({ ...scene, appState: BLUE }))).toBe("applied");
+  }
+
+  /// What the writes of the tab's text came to: how many put it without the peer's element over an authority that holds it, and whether the person was asked about the tab as the conflict or a write holding that element landed.
+  const peerOutcome = (tab: FileTab, writes: { landed: boolean; peer: boolean; over: boolean }[]) => ({
+    over: writes.filter((w) => w.over).length,
+    settled: (conflictDialog.open && conflictDialog.tabId === tab.id) || writes.some((w) => w.landed && w.peer),
+  });
+
+  test("a live board whose text mirrors what it is handed, its pick acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a peer's update naming a new element at a later version and, as the server's flush debounce runs, a dirty flush naming a file time on that socket, and the board left for Source: the first Cmd+S of the text typed there over the tab's text is asked as the conflict or writes the new element, and no write puts that text without it over the session that holds it", async () => {
+    const { tab, writes } = await peerChangeHeld(["update", "dirty"], true);
+    toSource(tab);
+    typeBlueOver(tab);
     await cmdS(tab);
 
-    expect({ versionAtRelease, atSave, tokens: route.tokens }).toEqual({
-      versionAtRelease: 4,
-      atSave: { kept: false, puts: [{ path: A, text: BLUE_TEXT }], tokens: ["124000"], asked: false, line: null },
-      tokens: ["124000", "2000000000"],
-    });
+    expect(peerOutcome(tab, writes)).toEqual({ over: 0, settled: true });
   });
 
   /// A live board, with red picked and that push acked as changing the scene and not yet written where `picked`, its socket lost and the next one's echoed first snapshot with no file time held for the removal at version 3, then `held` on that socket: the files route, the tab, the next socket and the file time the tab had before the loss.
@@ -1894,6 +1979,34 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect({ pastBound, pushed: next.frames("push").map((f) => (f.elements as WireElement[]).map((el) => el.id)) })
       .toEqual({ pastBound: 0, pushed: [["stroke"], ["later"]] });
+  });
+
+  test("a live board whose text mirrors what it is handed, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a peer's update naming a new element at a later version and, as the server's flush debounce runs, a clean flush naming a file time on that socket, and the board left for Source: the first Cmd+S of the text typed there over the tab's text is asked as the conflict or writes the new element, and no write puts that text without it over the session that holds it", async () => {
+    const { tab, writes } = await peerChangeHeld(["update", "flush"]);
+    toSource(tab);
+    typeBlueOver(tab);
+    await cmdS(tab);
+
+    expect(peerOutcome(tab, writes)).toEqual({ over: 0, settled: true });
+  });
+
+  test("a live board whose text mirrors what it is handed, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a peer's update naming a new element at a later version and, as the server's flush debounce runs, a clean flush naming a file time on that socket, and the server closes the session: the first Cmd+S of the text typed over the tab's text is asked as the conflict or writes the new element, and no write puts that text without it over the file that holds it", async () => {
+    const { tab, next, authority, writes } = await peerChangeHeld(["update", "flush"]);
+    next.frame({ type: "closed" });
+    authority.live = false;
+    typeBlueOver(tab);
+    await cmdS(tab);
+
+    expect(peerOutcome(tab, writes)).toEqual({ over: 0, settled: true });
+  });
+
+  test("a live board whose text mirrors what it is handed, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a clean flush naming a file time and, as the server's flush debounce runs, a peer's update naming a new element at a later version on that socket, and the board left for Source: the first Cmd+S of the text typed there over the tab's text is asked as the conflict or writes the new element, and no write puts that text without it over the session that holds it", async () => {
+    const { tab, writes } = await peerChangeHeld(["flush", "update"]);
+    toSource(tab);
+    typeBlueOver(tab);
+    await cmdS(tab);
+
+    expect(peerOutcome(tab, writes)).toEqual({ over: 0, settled: true });
   });
 });
 
