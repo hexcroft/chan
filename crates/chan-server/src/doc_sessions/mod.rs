@@ -10546,35 +10546,42 @@ impl DocSession {
     /// baseline is adopted ([`Self::finish_flush`]), its pages told that, then
     /// the flush, and the request answers `Resolved` and tells them nothing
     /// more: no page is sent a snapshot, whose text would replace a named
-    /// replica's base without settling the edits it has not sent. A
-    /// write answered `No` withdraws its intent and leaves the conflict as it
-    /// was, a `WriteConflict` not tried again (its reconcile takes the changed
-    /// file in as the conflict's side, and the person chooses again), and one
-    /// answered `Unknown` keeps its intent, maybe published, and the conflict:
-    /// each answers `Failed`, as a flush that ends before its intent does.
-    /// After the flush, still under the io lock, the record step of what the
-    /// pair owes runs, as the flusher's tick runs it.
+    /// replica's base without settling the edits it has not sent. After
+    /// the flush, still under the io lock, the record step of what the pair
+    /// owes runs, as the flusher's tick runs it.
     ///
-    /// The overwrite of a protected conflict is a judged publication. Once
-    /// the request is checked against the look as above, the file the look
-    /// found is judged anew and held against that look and the conflict's
-    /// time ([`Self::judged_side`]), a side that is neither that file nor a
-    /// proved absence refusing the request. The flush then records the
-    /// conflicted record with a guarded intent, which takes the conflict's
-    /// mark's place there, before it publishes over the judged file, or
-    /// creates the file at a name proved empty. A publication that does not
-    /// answer success, `No` or `Unknown`, withdraws nothing: one look
-    /// settles its intent at once, under the same hold of the io lock
-    /// ([`Self::settle_unpublished`], [`settle_guarded`]). Where that look
-    /// finds the file holding the published bytes the overwrite landed, and
-    /// the request answers `Resolved`. Otherwise the conflict stays,
-    /// protected over the side the look found, or with the guard standing
-    /// where no look was had or the record of that conflict is not `Done`,
-    /// and the request answers [`Unflushed`], the version and the history
-    /// the session holds the text at: the overwrite is on record and its
-    /// write of the file did not land. A flush that failed before its
-    /// guarded record was stored answers `Failed`, as every refusal before
-    /// the record does.
+    /// The overwrite of a side the look read as text, and of a gone side, is
+    /// a judged publication, whatever the conflict's protection, and so is a
+    /// protected conflict's overwrite of any side. Once the request is
+    /// checked against the look as above, the file the look found is judged
+    /// anew, strictly, so its change time is held too, and held against that
+    /// look and the conflict's time ([`Self::judged_side`]), a side that is
+    /// neither that file nor a proved absence refusing the request. The
+    /// flush then records the conflicted record with a guarded intent, which
+    /// takes the place of the conflict's mark where it holds one, before it
+    /// publishes over the judged file, or creates the file at a name proved
+    /// empty. A publication that does not answer success, `No` or `Unknown`,
+    /// withdraws nothing: one look settles its intent at once, under the
+    /// same hold of the io lock ([`Self::settle_unpublished`],
+    /// [`settle_guarded`]). Where that look finds the file holding the
+    /// published bytes the overwrite landed, and the request answers
+    /// `Resolved`. Otherwise the conflict stays, protected over the side the
+    /// look found, or with the guard standing where no look was had or the
+    /// record of that conflict is not `Done`, and the request answers
+    /// [`Unflushed`], the version and the history the overwrite's capture
+    /// took ([`Self::begin_overwrite`]), never a head a push moved on since:
+    /// the overwrite is on record and its write of the file did not land. A
+    /// flush that failed before its guarded record was stored answers
+    /// `Failed`, as every refusal before the record does.
+    ///
+    /// An unprotected conflict's overwrite of a side the look did not read
+    /// as text is published by the conflict's time alone. A write answered
+    /// `No` withdraws its intent and leaves the conflict as it was, a
+    /// `WriteConflict` not tried again (its reconcile takes the changed file
+    /// in as the conflict's side, and the person chooses again), and one
+    /// answered `Unknown` keeps its intent, maybe published, and the
+    /// conflict: each answers `Failed`, as a flush that ends before its
+    /// intent does.
     ///
     /// The overwrite runs under `cover`, a lease that covers the session's
     /// path, which goes with the io lock into its flush.
@@ -10655,9 +10662,13 @@ impl DocSession {
             }
             match (held, looked) {
                 (Some(conflict), Some(looked)) => {
-                    let judging = st
-                        .protected()
-                        .then_some((looked.raw, conflict.disk_mtime_ns));
+                    // A side the look read as text, and a gone side, is
+                    // published judged whatever the conflict's protection;
+                    // any other side is judged where the conflict is
+                    // protected.
+                    let judged =
+                        matches!(looked.over, Over::Kept { .. } | Over::Absent) || st.protected();
+                    let judging = judged.then_some((looked.raw, conflict.disk_mtime_ns));
                     let side = OverwriteSide {
                         expected_disk: looked.found.text,
                         over: looked.over,
@@ -10678,7 +10689,8 @@ impl DocSession {
             }
         };
         let judged = side.judged.is_some();
-        let (written, io) = flush_with(self, workspace, self_writes, Some(side), io).await;
+        let (written, captured, io) =
+            flush_with(self, workspace, self_writes, Some(side), io).await;
         let (settled, io) = if judged && !written {
             self.settle_unpublished(workspace, self_writes, io).await
         } else {
@@ -10712,15 +10724,11 @@ impl DocSession {
             }
             return Ok(Resolution::Resolved);
         }
-        match settled {
-            None => Ok(Resolution::Failed),
-            Some(_) => {
-                let st = self.lock_state();
-                Err(Unflushed {
-                    version: st.image.version,
-                    epoch: st.image.id.clone(),
-                })
-            }
+        // On record and not landed: the version and the history its capture
+        // took, never a head a push moved on since.
+        match (settled, captured) {
+            (Some(_), Some(captured)) => Err(captured),
+            _ => Ok(Resolution::Failed),
         }
     }
 
@@ -10766,16 +10774,20 @@ impl DocSession {
         (Some(settled), io)
     }
 
-    /// The side a protected conflict's overwrite publishes over, judged, or
-    /// the refusal of the request. `side` is what the overwrite's look found,
+    /// The side a judged overwrite publishes over, judged, or the refusal of
+    /// the request: the overwrite of a side its look read as text and of a
+    /// gone side, whatever the conflict's protection, and a protected
+    /// conflict's of any side. `side` is what the overwrite's look found,
     /// `raw` the length and SHA-256 of the regular file that look read, and
     /// `disk_mtime_ns` the time of the side the conflict holds, each already
     /// held against the request ([`ChosenOver::finds`]).
     ///
     /// - A name the look found empty, under a conflict over a gone file, is
     ///   created and replaces nothing.
-    /// - Anything else at the name is judged anew ([`Workspace::judge_file`])
-    ///   and looked at through that judgment ([`Workspace::judged_look`]).
+    /// - Anything else at the name is judged anew ([`Workspace::judge_file`]),
+    ///   strictly ([`chan_workspace::FileJudgment::strict`]), so the judged
+    ///   look and the publication also ask the change time it read, and
+    ///   looked at through that judgment ([`Workspace::judged_look`]).
     ///   Where the overwrite's look read the file, the judgment is taken only
     ///   where it pins those bytes at the conflict's time. Where that look
     ///   could not read it, nobody chose over its bytes and the side is the
@@ -10792,7 +10804,7 @@ impl DocSession {
     ///   through the judgment. Such a conflict is resolved once the file can
     ///   be read.
     ///
-    /// A refusal changes nothing: the conflict stays protected.
+    /// A refusal changes nothing: the conflict stays as it was.
     async fn judged_side(
         &self,
         workspace: &Arc<Workspace>,
@@ -10810,7 +10822,7 @@ impl DocSession {
         let judged = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             classed_hooks::run(&ws.root().join(&path));
-            let judgment = ws.judge_file(&path)?;
+            let judgment = ws.judge_file(&path)?.strict();
             let look = ws.judged_look(&path, &judgment)?;
             Ok::<_, ChanError>((judgment, look))
         })
@@ -10881,22 +10893,29 @@ impl DocSession {
     /// capture the text and the version as they are under the lock, to be
     /// written over `side` at the time the conflict names (none for a gone
     /// side, which the write creates), the session left in its conflict.
-    /// Returns None where the session holds no conflict. Clears `flush_now`,
-    /// as [`Self::begin_flush`] does.
-    fn begin_overwrite(&self, side: OverwriteSide) -> Option<FlushJob> {
+    /// Answers the job with the version and the history the capture took,
+    /// read under that same lock, which an overwrite on record whose write
+    /// did not land names ([`Unflushed`]). Returns None where the session
+    /// holds no conflict. Clears `flush_now`, as [`Self::begin_flush`] does.
+    fn begin_overwrite(&self, side: OverwriteSide) -> Option<(FlushJob, Unflushed)> {
         let mut st = self.lock_state();
         st.flush_now = false;
         let disk_mtime_ns = st.session_state.conflict_disk_mtime_ns()?;
         st.flush_epoch_version = st.image.version;
-        Some(FlushJob {
+        let captured = Unflushed {
+            version: st.image.version,
+            epoch: st.image.id.clone(),
+        };
+        let job = FlushJob {
             text: Arc::from(st.text.as_str()),
             expected_mtime_ns: disk_mtime_ns,
             expected_disk: side.expected_disk,
-            epoch: st.image.version,
+            epoch: captured.version,
             over: side.over,
             overwrite: true,
             judged: side.judged,
-        })
+        };
+        Some((job, captured))
     }
 
     /// Second half of a successful flush, under the record slot `slot` and
@@ -11209,12 +11228,12 @@ struct FlushJob {
     /// Whether the flush is a conflict's overwrite, which writes over the
     /// bytes the overwrite's look found.
     overwrite: bool,
-    /// For the overwrite of a protected conflict, what its judged
-    /// publication replaces; none for every other flush.
+    /// For a conflict's judged overwrite ([`DocSession::judged_side`]), what
+    /// its judged publication replaces; none for every other flush.
     judged: Option<JudgedSide>,
 }
 
-/// What the overwrite of a protected conflict publishes over: a judged
+/// What a conflict's judged overwrite publishes over: a judged
 /// publication, whose intent is guarded and written before it
 /// ([`journal::JudgedUpload::Pending`]).
 enum JudgedSide {
@@ -11254,8 +11273,9 @@ struct OverwriteSide {
     expected_disk: Option<String>,
     /// What the overwrite's intent is captured over.
     over: Over,
-    /// What a protected conflict's overwrite publishes over, judged
-    /// ([`DocSession::judged_side`]); none for an ordinary conflict's.
+    /// What a judged overwrite publishes over, judged
+    /// ([`DocSession::judged_side`]); none for an unprotected conflict's
+    /// overwrite of a side the look did not read as text.
     judged: Option<JudgedSide>,
 }
 
@@ -16472,7 +16492,8 @@ async fn flush_session_locked(
     self_writes: &SelfWrites,
     io: IoGuard,
 ) -> (bool, IoGuard) {
-    flush_with(session, workspace, self_writes, None, io).await
+    let (written, _, io) = flush_with(session, workspace, self_writes, None, io).await;
+    (written, io)
 }
 
 /// [`flush_session_locked`], whose first capture is a conflict's overwrite of
@@ -16482,24 +16503,33 @@ async fn flush_session_locked(
 /// `WriteConflict` it meets is reconciled and not tried again, the reconcile
 /// taking the changed file in as the conflict's side for the person to choose
 /// over again. An overwrite whose session holds no conflict at its capture
-/// writes nothing and answers false.
+/// writes nothing and answers false. Answers, beside whether the file holds
+/// the text, the version and the history an overwrite's capture took; none
+/// for a plain flush and for an overwrite that captured nothing.
 async fn flush_with(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
     mut overwrite: Option<OverwriteSide>,
     mut io: IoGuard,
-) -> (bool, IoGuard) {
+) -> (bool, Option<Unflushed>, IoGuard) {
+    let mut captured = None;
     for attempt in 0..2u32 {
         let settled;
         (settled, io) = settle_first(session, workspace, self_writes, io).await;
         if settled.stands() {
             // A published intent whose settlement is owed leaves the file
             // holding the text; any other leaves it not known.
-            return (!session.holds_unwritten_text(), io);
+            return (!session.holds_unwritten_text(), captured, io);
         }
         let (job, overwrites) = match overwrite.take() {
-            Some(side) => (session.begin_overwrite(side), true),
+            Some(side) => {
+                let job = session.begin_overwrite(side).map(|(job, at)| {
+                    captured = Some(at);
+                    job
+                });
+                (job, true)
+            }
             None => (session.begin_flush(), false),
         };
         let Some(job) = job else {
@@ -16513,7 +16543,7 @@ async fn flush_with(
                 // write that did not happen: say so like any other.
                 session.note_flush_failure(CONFLICT_FLUSH_ERROR.to_string());
             }
-            return (!conflicted && !overwrites, io);
+            return (!conflicted && !overwrites, captured, io);
         };
         #[cfg(test)]
         session.wait_at_write_gate().await;
@@ -16527,11 +16557,11 @@ async fn flush_with(
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 session.note_flush_failure(e.to_string());
-                return (false, io);
+                return (false, captured, io);
             }
             Err(join) => {
                 session.note_flush_failure(join.to_string());
-                return (false, io);
+                return (false, captured, io);
             }
         }
         let self_write = self_writes.reserve_after_preflight(&session.path);
@@ -16551,25 +16581,25 @@ async fn flush_with(
             }
             Ok((FlushEnd::Outrun, back)) => {
                 self_writes.cancel(self_write);
-                return (false, back);
+                return (false, captured, back);
             }
             Err(join) => {
                 // The task panicked, or a stopping runtime cancelled it: its
                 // guard went with it, and the file may hold the text, so the
                 // reservation stays.
                 session.note_flush_failure(join.to_string());
-                return (false, session.lock_io(cover).await);
+                return (false, captured, session.lock_io(cover).await);
             }
         };
         match flushed {
-            FlushWrite::Written => return (true, io),
+            FlushWrite::Written => return (true, captured, io),
             // A write that may have put its text at the name keeps its
             // reservation.
             FlushWrite::Failed { committed } => {
                 if !committed {
                     self_writes.cancel(self_write);
                 }
-                return (false, io);
+                return (false, captured, io);
             }
             FlushWrite::Conflict { current_mtime_ns } => {
                 self_writes.cancel(self_write);
@@ -16595,14 +16625,14 @@ async fn flush_with(
                 let force_read = current_mtime_ns == expected_mtime_ns;
                 io = reconcile_session_locked(session, workspace, force_read, io).await;
                 if overwrites || session.lock_state().session_state.has_observation() {
-                    return (false, io);
+                    return (false, captured, io);
                 }
             }
         }
     }
     // Unreachable: attempt 1 exits through an arm above (a second
     // consecutive WriteConflict takes the failure arm).
-    (false, io)
+    (false, captured, io)
 }
 
 /// How a flush's task ([`flush_task`]) ended.
@@ -24658,12 +24688,16 @@ mod tests {
     }
 
     /// An overwrite whose write meets a file changed again since the
-    /// conflict was captured resolves nothing and leaves the session in the
-    /// conflict it held, its record saying so, rather than leaving it dirty
-    /// over the newer file; its pages, never told the conflict ended, hear no
-    /// `conflict` frame. The newer write lands after the overwrite's look
-    /// found the file its conflict holds, and before its write: one that
-    /// lands before the look is refused by the look.
+    /// conflict was captured resolves nothing and leaves the session in a
+    /// conflict, its record saying so, rather than leaving it dirty over the
+    /// newer file: its judged publication writes nothing over that file, and
+    /// the one look that settles it finds the newer file, which the conflict
+    /// then holds, protected. The request is answered as on record and not
+    /// landed, at the version its capture took. Its pages, never told the
+    /// conflict ended, hear a `conflict` frame only to name the newer side.
+    /// The newer write lands after the overwrite's look found the file its
+    /// conflict holds, and before its write: one that lands before the look
+    /// is refused by the look.
     #[tokio::test]
     async fn an_overwrite_that_meets_a_newer_disk_write_keeps_the_session_conflicted() {
         let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
@@ -24686,7 +24720,6 @@ mod tests {
                         &ChosenOver::UNNAMED,
                     )
                     .await
-                    .expect("only a protected conflict's overwrite is left unflushed")
             })
         };
         tokio::time::timeout(Duration::from_secs(10), entered)
@@ -24713,9 +24746,12 @@ mod tests {
                 fx.workspace.read_text("a.md").unwrap(),
             ),
             (
-                Resolution::Failed,
+                Err(Unflushed {
+                    version: 1,
+                    epoch: handle.session().epoch()
+                }),
                 true,
-                None,
+                Some(true),
                 "conflicted alpha local\nbeta\n".to_string(),
                 "alpha disk again\nbeta\n".to_string(),
             ),
@@ -24726,7 +24762,9 @@ mod tests {
 
     /// An edit pushed while an overwrite's write is under way, which then
     /// fails, is in the conflict the session holds again: the conflict and
-    /// the record name the session's version, so the record loads.
+    /// the record name the session's version, so the record loads. The
+    /// overwrite, on record and not landed, is answered with the version its
+    /// capture took, before the edit.
     #[tokio::test]
     async fn an_edit_during_a_failed_overwrite_leaves_a_conflict_its_record_can_load() {
         let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
@@ -24749,18 +24787,17 @@ mod tests {
                         &ChosenOver::UNNAMED,
                     )
                     .await
-                    .expect("only a protected conflict's overwrite is left unflushed")
             })
         };
         tokio::time::timeout(Duration::from_secs(10), entered)
             .await
             .expect("the overwrite's write was held")
             .expect("gate");
-        let version = handle.session().lock_state().image.version;
+        let captured = handle.session().lock_state().image.version;
         handle
             .push(
                 Ok(&fx.workspace),
-                version,
+                captured,
                 None,
                 vec![update("c1", json!([17, [0, "pushed", ""]]))],
             )
@@ -24805,7 +24842,14 @@ mod tests {
         });
         assert_eq!(
             (resolution, conflict_version, loads),
-            (Resolution::Failed, Some(version), true),
+            (
+                Err(Unflushed {
+                    version: captured,
+                    epoch: handle.session().epoch()
+                }),
+                Some(version),
+                true
+            ),
             "(resolution, the conflict's version, the record loads) after an edit during a \
              failed overwrite"
         );
@@ -46435,8 +46479,8 @@ mod tests {
         /// to append one to (a push landed while the publication was
         /// held); one look settles it, and the conflict stays protected over
         /// the file that is there. The request is answered as recorded and
-        /// not landed, with the version and the history the session holds
-        /// the text at.
+        /// not landed, with the version and the history its capture took,
+        /// never the head the push moved on since.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_never_writes_a_file_swapped_in_for_the_one_it_judged() {
             let name: &'static str = "swapped.md";
@@ -46522,7 +46566,7 @@ mod tests {
                 ),
                 (
                     Err(Unflushed {
-                        version: 2,
+                        version: 1,
                         epoch: session.epoch()
                     }),
                     (
@@ -46540,6 +46584,87 @@ mod tests {
                  journal's frames after it), the session, the record, (another file at the \
                  name, its time and its bytes as the judged file's), the frames appended to the \
                  journal, a cancel frame in the journal)"
+            );
+        }
+
+        /// A text side rewritten in place between the judgment and the
+        /// publication, through a handle open on it, to other bytes of the
+        /// same length with its modification time put back, is the same
+        /// file at the same length and time, but its change time moved, so
+        /// it is not the file the overwrite judged. An unprotected conflict's
+        /// overwrite of a side its look read as text is judged so, strictly,
+        /// and writes nothing over it: its intent is not withdrawn and no
+        /// `cancel` frame is written, one look settles it, and the conflict
+        /// stays, protected, over the rewritten file. The request is answered
+        /// as recorded and not landed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_never_writes_a_text_side_rewritten_in_place_with_its_time() {
+            let name: &'static str = "rewritten.md";
+            let fx = Arc::new(fixture(&[(name, "hello")]));
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            fx.external_write(name, "other");
+            session.test_force_conflict("other".to_string(), &fx.workspace.stat(name).unwrap());
+            assert_eq!(
+                holds(&session),
+                Holds {
+                    protected: false,
+                    ..protected_over("helloX", 1, content_hash("other"), time_of(&fx, name))
+                },
+                "fixture: the session in a conflict that is not protected, over the text side"
+            );
+            let judged = file_of(&fx, name).expect("the judged file");
+            let at = fx.workspace.root().join(name);
+            // Whichever writer publishes runs the rewrite, once, at its
+            // publish point.
+            let rewrite: RunOnce = {
+                let file = fx.root.path().join(name);
+                let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+                Arc::new(Mutex::new(Some(Box::new(move || {
+                    let mut open = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+                    std::io::Write::write_all(&mut open, b"OTHER").unwrap();
+                    open.set_times(std::fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                }))))
+            };
+            let run = |rewrite: &RunOnce| {
+                let rewrite = Arc::clone(rewrite);
+                move || {
+                    let rewrite = rewrite.lock().unwrap().take();
+                    if let Some(rewrite) = rewrite {
+                        rewrite();
+                    }
+                }
+            };
+            let _judged_hook = chan_workspace::judged_publish_hooks::set(&at, run(&rewrite));
+            let _cas_hook =
+                chan_workspace::workspace::cas_write_hooks::before_publish(&at, run(&rewrite));
+            let resolved = overwrite(&session, &fx).await;
+            let rewritten = file_of(&fx, name).expect("the file rewritten in place");
+            assert_eq!(
+                (
+                    resolved,
+                    (
+                        rewritten.0 == judged.0,
+                        rewritten.1,
+                        rewritten.2,
+                        rewritten.3.as_str()
+                    ),
+                    holds(&session),
+                    on_record(&fx, name),
+                    journal_kinds(&fx, name).contains(&"cancel".to_string())
+                ),
+                (
+                    Err(Unflushed {
+                        version: 1,
+                        epoch: session.epoch()
+                    }),
+                    (true, judged.1, judged.2, "OTHER"),
+                    protected_over("helloX", 1, content_hash("OTHER"), time_of(&fx, name)),
+                    held_record("helloX", 1),
+                    false
+                ),
+                "(the overwrite, (the judged file at the name, its time as it was, its bytes), \
+                 the session, the record, a cancel frame in the journal)"
             );
         }
 
@@ -48321,7 +48446,7 @@ mod tests {
         };
         use super::intent_settle::AfterRename;
         use super::judged_guard::with_a_pending_guard;
-        use super::pair_load::{fail_stage, StageHold};
+        use super::pair_load::{at_every_look, fail_stage, StageHold};
         use super::*;
         use chan_workspace::sidecar_store::stages::Stage;
 
@@ -48426,6 +48551,36 @@ mod tests {
             })
         }
 
+        /// `session`'s overwrite of its conflict, naming nothing the page was
+        /// shown, on a task of the test's runtime, answered whole: a judged
+        /// publication on record whose write did not land is its error.
+        fn overwriting_whole(
+            session: &Arc<DocSession>,
+            fx: &Arc<Fixture>,
+        ) -> tokio::task::JoinHandle<Result<Resolution, Unflushed>> {
+            choosing_whole(session, fx, ChosenOver::UNNAMED)
+        }
+
+        /// `session`'s overwrite of its conflict, naming what `chosen`
+        /// names, on a task of the test's runtime, answered whole.
+        fn choosing_whole(
+            session: &Arc<DocSession>,
+            fx: &Arc<Fixture>,
+            chosen: ChosenOver,
+        ) -> tokio::task::JoinHandle<Result<Resolution, Unflushed>> {
+            let (session, fx) = (Arc::clone(session), Arc::clone(fx));
+            tokio::spawn(async move {
+                session
+                    .overwrite_conflict(
+                        &fx.workspace,
+                        &fx.self_writes,
+                        fx.registry.freezes(),
+                        &chosen,
+                    )
+                    .await
+            })
+        }
+
         /// What a page of `session` names when it chooses over the conflict
         /// it was shown: the session's version and object, and the conflict's
         /// disk side by its time and its name.
@@ -48485,6 +48640,46 @@ mod tests {
                 }
             })
             .await
+        }
+
+        /// While it lives, every look at a file that comes after the first
+        /// publication call of that file has no stable look
+        /// ([`unstable_after_publication`]).
+        struct Unstable {
+            _published: chan_workspace::fs_ops::durability_hooks::ObserverGuard,
+            _looking: Arc<Mutex<Vec<chan_workspace::look_hooks::HookGuard>>>,
+        }
+
+        /// Leave every look at `name` in `fx` that comes after the first
+        /// publication call of its file without a stable look, while the
+        /// answer lives: the file's time moves between the look's two stats.
+        /// A look before that call, an overwrite's own look and its judged
+        /// look among them, is left as it is. So the one look that settles a
+        /// judged publication at once has none, and its guard stands.
+        fn unstable_after_publication(fx: &Fixture, name: &'static str) -> Unstable {
+            use chan_workspace::fs_ops::durability_hooks::{self, Op};
+            let folder = durability_hooks::node(fx.root.path()).unwrap();
+            let published = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&published);
+            let observing = durability_hooks::observe(move |op| {
+                if matches!(op, Op::Publish { dir, leaf } if *dir == folder && leaf == name) {
+                    seen.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+            let file = fx.root.path().join(name);
+            let (_, looking) = at_every_look(fx, name, move |_| {
+                if !published.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                open.set_times(std::fs::FileTimes::new().set_modified(later))
+            });
+            Unstable {
+                _published: observing,
+                _looking: looking,
+            }
         }
 
         /// `session`'s lifecycle in a word.
@@ -48556,7 +48751,7 @@ mod tests {
 
         /// While an overwrite's file write is held, its intent durable, the
         /// session stays in its conflict: a rebase and a push's record step
-        /// each write a conflicted record that carries the intent, the push
+        /// each write a conflicted record that carries the guarded intent, the push
         /// moving the conflict's version on. Once the file is published the
         /// conflict ends, and with the head past the written version the
         /// session is dirty over the published text, which its settlement
@@ -48593,7 +48788,7 @@ mod tests {
                 fx.workspace.read_text(name).unwrap(),
                 on_record(&fx, name),
             );
-            let intent = Some(journal::Intent::of(2, HEAD));
+            let intent = Some(journal::Intent::pending(2, HEAD));
             assert_eq!(
                 (
                     held,
@@ -48627,12 +48822,13 @@ mod tests {
         }
 
         /// An overwrite tells its pages nothing before its file is published:
-        /// no frame reaches them while its write is held. A write answered
-        /// `No` leaves the session in its conflict over the side it held,
-        /// sends no `conflict` frame, only the failure, and leaves no intent
-        /// in the store. A published one ends the conflict: the `conflict`
-        /// frame that says so comes before the `flush` frame, and nothing
-        /// follows them.
+        /// no frame reaches them while its write is held. A judged write
+        /// answered `No` leaves the session in its conflict over the side it
+        /// held, protected, sends no `conflict` frame, only the failure, and
+        /// leaves the protected conflict's mark in the store in place of its
+        /// intent; the request is answered as on record and not landed. A
+        /// published one ends the conflict: the `conflict` frame that says so
+        /// comes before the `flush` frame, and nothing follows them.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_tells_its_pages_nothing_before_its_file_is_published() {
             for fails in [true, false] {
@@ -48646,7 +48842,7 @@ mod tests {
                 let side = conflict_side(&session);
                 let at = if fails { At::TempSync } else { At::Publish };
                 let seam = WriterSeam::new(&fx, name, at, true);
-                let overwrite = overwriting(&session, &fx);
+                let overwrite = overwriting_whole(&session, &fx);
                 assert!(
                     reached(&seam.entered).await,
                     "{name}: fixture: the overwrite's write reached its seam"
@@ -48666,17 +48862,26 @@ mod tests {
                     (
                         vec!["flush error"],
                         (
-                            Resolution::Failed,
+                            Err(Unflushed {
+                                version: 2,
+                                epoch: session.epoch(),
+                            }),
                             "conflicted",
                             true,
                             DISK.to_string(),
-                            None,
+                            Some(journal::Intent::held(2, HEAD)),
                         ),
                     )
                 } else {
                     (
                         vec!["conflict off", "flush"],
-                        (Resolution::Resolved, "clean", false, HEAD.to_string(), None),
+                        (
+                            Ok(Resolution::Resolved),
+                            "clean",
+                            false,
+                            HEAD.to_string(),
+                            None,
+                        ),
                     )
                 };
                 assert_eq!(
@@ -48693,8 +48898,9 @@ mod tests {
             }
         }
 
-        /// A kill before an overwrite's file is published, with its intent
-        /// not yet written and with it durable, loads the conflict as it was:
+        /// A kill before an overwrite's file is published, with its guarded
+        /// intent not yet written and with it durable, loads the conflict as
+        /// it was:
         /// the acknowledged text in conflict over the side the person chose
         /// against, which the load merges nothing of, though that side and
         /// the text would merge.
@@ -48739,7 +48945,7 @@ mod tests {
                     (resolution, stored, file, loaded(&copy, name).await),
                     (
                         Resolution::Resolved,
-                        written.then(|| journal::Intent::of(2, HEAD)),
+                        written.then(|| journal::Intent::pending(2, HEAD)),
                         DISK.to_string(),
                         (HEAD.to_string(), Some(content_hash(DISK)), 0)
                     ),
@@ -48878,11 +49084,14 @@ mod tests {
         }
 
         /// An overwrite whose write meets a file changed since its look is not
-        /// tried again: the writer's `WriteConflict` withdraws the intent and
-        /// the reconcile takes the file in as the conflict's side, for the
-        /// person to choose over again. A file touched with the same bytes is
-        /// taken in at once, its pages told the side's new time; one rewritten
-        /// with other bytes once it has held. Neither is written over.
+        /// tried again: its judged publication is refused and withdraws
+        /// nothing, and the one look that settles its intent takes the file
+        /// in as the conflict's side, protected, for the person to choose
+        /// over again, and the request is answered as on record and not
+        /// landed. A file touched with the same bytes and one rewritten with
+        /// other bytes are each taken in at once, its pages told of the
+        /// failure and then of the side, and a reconcile after it leaves that
+        /// side as it is. Neither is written over.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_that_meets_a_changed_file_is_not_tried_again() {
             for touched in [true, false] {
@@ -48899,7 +49108,7 @@ mod tests {
                     entered: entered_tx,
                     release: release_rx,
                 });
-                let overwrite = overwriting(&session, &fx);
+                let overwrite = overwriting_whole(&session, &fx);
                 bounded(entered)
                     .await
                     .expect("fixture: the overwrite took its capture and holds");
@@ -48920,10 +49129,7 @@ mod tests {
                     intent_in_store(&fx, name),
                     fx.workspace.read_text(name).unwrap(),
                 );
-                if !touched {
-                    backdate_conflict_observation(&session);
-                    reconcile_session(&session, &fx.workspace).await;
-                }
+                reconcile_session(&session, &fx.workspace).await;
                 let held = (
                     conflict_hash(&session) == Some(content_hash(theirs)),
                     conflict_time(&session) == Some(time),
@@ -48933,22 +49139,21 @@ mod tests {
                     (at_once, held),
                     (
                         (
-                            Resolution::Failed,
+                            Err(Unflushed {
+                                version: 2,
+                                epoch: session.epoch()
+                            }),
                             "conflicted",
-                            touched,
-                            if touched {
-                                vec!["conflict on".to_string()]
-                            } else {
-                                Vec::new()
-                            },
-                            None,
+                            true,
+                            vec!["flush error".to_string(), "conflict on".to_string()],
+                            Some(journal::Intent::held(2, HEAD)),
                             theirs.to_string()
                         ),
                         (true, true, theirs.to_string())
                     ),
                     "{name}: ((the answer, the session, the side at the file's time, frames, the \
-                     intent in the store, the file), once the file has held (the side is its \
-                     bytes, at its time, the file))"
+                     intent in the store, the file), after a reconcile (the side is its bytes, at \
+                     its time, the file))"
                 );
             }
         }
@@ -49005,10 +49210,12 @@ mod tests {
         }
 
         /// An overwrite of a conflict whose rebase was not done appends no
-        /// frame to the dirty pair the store holds: its intent arrives in a
-        /// conflicted record, by a rebase. A copy taken after the intent, and
-        /// one after a `No` and its withdrawal, each load the conflict as it
-        /// is, its text not merged with the side the person chose against.
+        /// frame to the dirty pair the store holds: its guarded intent
+        /// arrives in a conflicted record, by a rebase. A copy taken after the
+        /// intent, and one after a `No`, which withdraws nothing and whose one
+        /// look leaves the protected conflict's record, each load the conflict
+        /// as it is, its text not merged with the side the person chose
+        /// against; the request is answered as on record and not landed.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_over_a_conflict_not_recorded_brings_its_intent_in_a_conflicted_record(
         ) {
@@ -49016,7 +49223,7 @@ mod tests {
             let fx = Arc::new(fixture(&[(name, BASE)]));
             let (_handle, session) = conflict_not_recorded(&fx, name).await;
             let seam = WriterSeam::new(&fx, name, At::TempSync, true);
-            let overwrite = overwriting(&session, &fx);
+            let overwrite = overwriting_whole(&session, &fx);
             assert!(
                 reached(&seam.entered).await,
                 "fixture: the overwrite's write reached its seam"
@@ -49028,7 +49235,7 @@ mod tests {
             );
             seam.release(true);
             let resolution = bounded(overwrite).await.unwrap();
-            let withdrawn = (on_record(&fx, name), crashed_copy(&fx));
+            let settled = (on_record(&fx, name), crashed_copy(&fx));
             let conflict = (UNMERGED.to_string(), Some(content_hash(DISK)), 0);
             assert_eq!(
                 (
@@ -49037,20 +49244,23 @@ mod tests {
                     loaded(&with_intent.2, name).await,
                     resolution,
                     state_word(&session),
-                    withdrawn.0,
-                    loaded(&withdrawn.1, name).await,
+                    settled.0,
+                    loaded(&settled.1, name).await,
                 ),
                 (
-                    ("conflicted", 2, Some(journal::Intent::of(2, UNMERGED))),
+                    ("conflicted", 2, Some(journal::Intent::pending(2, UNMERGED))),
                     false,
                     conflict.clone(),
-                    Resolution::Failed,
+                    Err(Unflushed {
+                        version: 2,
+                        epoch: session.epoch()
+                    }),
                     "conflicted",
-                    ("conflicted", 2, None),
+                    ("conflicted", 2, Some(journal::Intent::held(2, UNMERGED))),
                     conflict,
                 ),
                 "(with the intent: the record, an intent frame in the journal, the copy's load; \
-                 the answer, the session; withdrawn: the record, the copy's load)"
+                 the answer, the session; settled: the record, the copy's load)"
             );
         }
 
@@ -49085,11 +49295,15 @@ mod tests {
             );
         }
 
-        /// A write answered `No` while its slot is unsettled appends no
-        /// `cancel`: the withdrawal is the slot's repair, whose record carries
-        /// no intent and holds the conflict. The slot is left unsettled by a
-        /// push whose batch the store may hold, and by a rebase whose caller
-        /// was dropped with its step in flight.
+        /// A judged write answered `No` while its slot is unsettled appends
+        /// no `cancel`: its intent is not withdrawn, and the one look that
+        /// settles it repairs the slot with the protected conflict's record,
+        /// which carries the conflict's mark in the intent's place and holds
+        /// the conflict; the request is answered as on record and not landed.
+        /// The slot is left unsettled by a push whose batch the store may
+        /// hold (the journal the guarded record leaves it to create refused,
+        /// the record that carries the batch failed after its rename), and by
+        /// a rebase whose caller was dropped with its step in flight.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_no_over_an_unsettled_slot_appends_no_cancel_and_its_repair_holds_the_conflict() {
             for by_push in [true, false] {
@@ -49101,20 +49315,27 @@ mod tests {
                 let fx = Arc::new(fixture(&[(name, BASE)]));
                 let (handle, _frames, session) = conflicted(&fx, name).await;
                 let seam = WriterSeam::new(&fx, name, At::TempSync, true);
-                let overwrite = overwriting(&session, &fx);
+                let overwrite = overwriting_whole(&session, &fx);
                 assert!(
                     reached(&seam.entered).await,
                     "{name}: fixture: the overwrite's write reached its seam"
                 );
                 if by_push {
-                    let (failing, failed) =
-                        fail_stage(&fx, Stage::AppendSync, store_name(name, "journal"));
+                    let (creating, created) =
+                        fail_stage(&fx, Stage::Create, store_name(name, "journal"));
+                    let (publishing, published) =
+                        fail_stage(&fx, Stage::PublishEnd, store_name(name, "json"));
                     let pushed = push(&handle, &fx, 2, json!([17, [0, "!"]])).await;
-                    drop(failing);
+                    drop((creating, publishing));
                     assert_eq!(
-                        (pushed != "acknowledged", failed.load(Ordering::SeqCst)),
-                        (true, 1),
-                        "{name}: fixture: (the push not acknowledged, its batch's sync failed)"
+                        (
+                            pushed != "acknowledged",
+                            created.load(Ordering::SeqCst),
+                            published.load(Ordering::SeqCst)
+                        ),
+                        (true, 1, 1),
+                        "{name}: fixture: (the push not acknowledged, its journal's creation \
+                         failed, its record's publication failed after its rename)"
                     );
                 } else {
                     let hold = StageHold::new(
@@ -49143,6 +49364,7 @@ mod tests {
                 assert!(unsettled, "{name}: fixture: the slot is unsettled");
                 seam.release(true);
                 let resolution = bounded(overwrite).await.unwrap();
+                let held = Some(journal::Intent::held(2, HEAD));
                 assert_eq!(
                     (
                         resolution,
@@ -49153,12 +49375,15 @@ mod tests {
                         on_record(&fx, name),
                     ),
                     (
-                        Resolution::Failed,
+                        Err(Unflushed {
+                            version: 2,
+                            epoch: session.epoch()
+                        }),
                         false,
-                        None,
+                        held.clone(),
                         None,
                         "conflicted",
-                        ("conflicted", 2, None)
+                        ("conflicted", 2, held)
                     ),
                     "{name}: (the answer, a cancel appended, the intent in the store, the note, \
                      the session, the record)"
@@ -49291,13 +49516,15 @@ mod tests {
 
         /// An overwrite of a removal on a file system that cannot create the
         /// file in one step (the copy arm forced on its folder) makes no file:
-        /// the writer refuses the creation, the intent is withdrawn, the
-        /// request answers `Failed` with the conflict over the removal held,
-        /// and its pages are told that the file system cannot create the file
-        /// in one step. Copies taken after the intent, after the refusal and
-        /// after the withdrawal each load, at an attach, the conflict over
-        /// the removal with the acknowledged text and, at an open, that text as
-        /// a draft; none shows a file at the name.
+        /// the writer refuses the creation, the guarded intent is not
+        /// withdrawn, and the one look that settles it finds the name still
+        /// empty, so the conflict over the removal is held, protected, and
+        /// the request is answered as on record and not landed; its pages
+        /// are told that the file system cannot create the file in one step.
+        /// Copies taken after the intent, after the refusal and after the
+        /// settle each load, at an attach, the conflict over the removal with
+        /// the acknowledged text and, at an open, that text as a draft; none
+        /// shows a file at the name.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_of_a_removal_that_cannot_be_created_whole_keeps_its_conflict() {
             use chan_workspace::copy_arm_faults::{self, Interference};
@@ -49313,7 +49540,7 @@ mod tests {
                 let mut copies = Vec::new();
                 let resolution = if held {
                     let seam = WriterSeam::new(&fx, name, At::TempSync, true);
-                    let overwrite = overwriting(&session, &fx);
+                    let overwrite = overwriting_whole(&session, &fx);
                     assert!(
                         reached(&seam.entered).await,
                         "{name}: fixture: the overwrite's write reached its seam"
@@ -49325,7 +49552,7 @@ mod tests {
                     let mut writes = 0;
                     let resolution = at_each_record_write(
                         &session,
-                        || overwriting(&session, &fx),
+                        || overwriting_whole(&session, &fx),
                         |write| {
                             writes = write;
                             if write == 2 {
@@ -49339,10 +49566,11 @@ mod tests {
                     )
                     .await;
                     assert_eq!(
-                        writes, 2,
-                        "{name}: fixture: the intent's write and the withdrawal's"
+                        writes, 3,
+                        "{name}: fixture: the intent's write, the protected conflict's and the \
+                         record step the overwrite takes after its settle"
                     );
-                    copies.push(("after the withdrawal", crashed_copy(&fx), crashed_copy(&fx)));
+                    copies.push(("after the settle", crashed_copy(&fx), crashed_copy(&fx)));
                     resolution
                 };
                 let frames = drain(&mut frames);
@@ -49357,11 +49585,14 @@ mod tests {
                         flush_error(&frames),
                     ),
                     (
-                        Resolution::Failed,
+                        Err(Unflushed {
+                            version: 1,
+                            epoch: session.epoch()
+                        }),
                         "conflicted",
                         Some(content_hash(REMOVED_DISK_MARKER)),
                         false,
-                        None,
+                        Some(journal::Intent::held(1, MINE)),
                         vec!["flush error".to_string()],
                         Some(NO_WHOLE_CREATION_ERROR.to_string()),
                     ),
@@ -49478,22 +49709,24 @@ mod tests {
             }
         }
 
-        /// An overwrite whose write is answered `Unknown` at its publication
-        /// call keeps its intent, maybe published, and its conflict, and
-        /// answers `Failed`. A second request meanwhile settles that intent
-        /// first: its look finds the side the intent was captured over, so it
-        /// publishes the intent's bytes again, which ends the conflict, its
-        /// pages told that and then the flush, and the request, naming
-        /// nothing else, answers `Resolved`, tells them nothing more and
-        /// writes no second intent.
+        /// An overwrite whose judged write is answered `Unknown` at its
+        /// publication call withdraws nothing: one look settles its guarded
+        /// intent at once, finds the side the intent was captured over, and
+        /// leaves the conflict protected over it, the store holding the
+        /// conflict's mark in the intent's place and the slot no intent; the
+        /// request is answered as on record and not landed. A second request
+        /// then finds no intent standing and publishes, which ends the
+        /// conflict, its pages told that and then the flush, and the request,
+        /// naming nothing else, answers `Resolved`, tells them nothing more
+        /// and leaves no journal frame, an intent's or any other.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_second_overwrite_over_an_unknown_answer_writes_no_second_intent() {
             let name = "unknown-then-again.md";
             let fx = Arc::new(fixture(&[(name, BASE)]));
             let (_handle, mut frames, session) = conflicted(&fx, name).await;
             let seam = WriterSeam::new(&fx, name, At::Publish, false);
-            let first = bounded(overwriting(&session, &fx)).await.unwrap();
-            let intent = Some(journal::Intent::of(2, HEAD));
+            let first = bounded(overwriting_whole(&session, &fx)).await.unwrap();
+            let held = Some(journal::Intent::held(2, HEAD));
             let after_first = (
                 first,
                 note(&session),
@@ -49517,10 +49750,13 @@ mod tests {
                 ),
                 (
                     (
-                        Resolution::Failed,
-                        Some(IntentNote::MaybePublished),
+                        Err(Unflushed {
+                            version: 2,
+                            epoch: session.epoch()
+                        }),
+                        None,
                         "conflicted",
-                        intent
+                        held
                     ),
                     Resolution::Resolved,
                     2,
@@ -49565,18 +49801,27 @@ mod tests {
         /// settlement was not done settles it first: with the conflict ended,
         /// the choice the request names has landed, and it answers
         /// `Resolved`, its pages told the flush the session holds, which the
-        /// settlement, the record's cleanup alone, did not tell them.
+        /// settlement, the record's cleanup alone, did not tell them. The
+        /// record steps fail from the first overwrite's publication point
+        /// on, its guarded intent on record.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_over_its_own_published_intent_answers_resolved() {
             let name = "published-then-asked-again.md";
             let fx = Arc::new(fixture(&[(name, BASE)]));
             let (_handle, mut frames, session) = conflicted(&fx, name).await;
+            let seam = WriterSeam::new(&fx, name, At::Publish, true);
+            let overwrite = overwriting(&session, &fx);
+            assert!(
+                reached(&seam.entered).await,
+                "fixture: the overwrite's write reached its seam, its intent on record"
+            );
             let (failing, failed) = failing_every(
                 &fx,
                 &[Stage::Unlink, Stage::PublishStart],
                 store_name(name, "json"),
             );
-            let first = bounded(overwriting(&session, &fx)).await.unwrap();
+            seam.release(false);
+            let first = bounded(overwrite).await.unwrap();
             drop(failing);
             let owed = (
                 first,
@@ -49785,21 +50030,26 @@ mod tests {
         /// them, after an overwrite that names what its page was shown (the
         /// version and the object it captures, 2) whose file was published
         /// and whose settlement was not done, every removal and rebase of the
-        /// record failed from before the overwrite on: the conflict ended, the
-        /// session clean over the published [`HEAD`], the intent noted
-        /// published and the conflict's record still in the store; the page's
-        /// frames drained.
+        /// record failed from the overwrite's publication point on, its
+        /// guarded intent on record: the conflict ended, the session clean
+        /// over the published [`HEAD`], the intent noted published and the
+        /// conflict's record still in the store; the page's frames drained.
         async fn landed(fx: &Arc<Fixture>, name: &'static str) -> Landed {
             let (handle, mut frames, session) = conflicted(fx, name).await;
             let as_shown = shown(&session);
+            let seam = WriterSeam::new(fx, name, At::Publish, true);
+            let overwrite = choosing(&session, fx, as_shown.clone());
+            assert!(
+                reached(&seam.entered).await,
+                "{name}: fixture: the overwrite's write reached its seam, its intent on record"
+            );
             let (failing, failed) = failing_every(
                 fx,
                 &[Stage::Unlink, Stage::PublishStart],
                 store_name(name, "json"),
             );
-            let first = bounded(choosing(&session, fx, as_shown.clone()))
-                .await
-                .unwrap();
+            seam.release(false);
+            let first = bounded(overwrite).await.unwrap();
             assert_eq!(
                 (
                     first,
@@ -49931,16 +50181,13 @@ mod tests {
         /// session stays clean, the intent noted published and the session due
         /// for the flusher's tick. A copy of the workspace and the store taken
         /// then holds what a copy taken after the first request's answer holds,
-        /// the conflict's record with the intent and the published file, and
-        /// each loads the same: the file is the intent's target, so the load
-        /// keeps the pair and its conflict, the acknowledged text in conflict
-        /// over the side the person chose against, its slot holding the
-        /// overwrite's intent as maybe published, and a page that attaches is
-        /// sent that conflict in its snapshot. A reconcile before the first
-        /// pass changes nothing, also once the file has held: the file holds
-        /// the intent's bytes. The first pass publishes them again, which ends
-        /// the conflict: the page is told so and then the flush, the session
-        /// is clean and the store keeps no record and no intent.
+        /// the conflict's record with the guarded intent and the published
+        /// file, and each loads the same: the file is the intent's target, so
+        /// the load takes the publication as landed from its one look, with
+        /// no write, the session clean at the intent's version, a page that
+        /// attaches sent that clean session in its snapshot, and the store
+        /// keeping no record and no intent. Reconciles and the first pass
+        /// change nothing more and tell the page nothing.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_request_over_a_landed_overwrite_whose_settlement_fails_again_answers_resolved() {
             let name = "landed-and-owed-again.md";
@@ -49954,7 +50201,6 @@ mod tests {
                 failed,
             } = landed(&fx, name).await;
             let after_first = crashed_copy(&fx);
-            let side = as_shown.disk_side.clone().unwrap_or_default();
             let fired = failed.load(Ordering::SeqCst);
             let answer = bounded(choosing(&session, &fx, as_shown)).await.unwrap();
             let failed_again = failed.load(Ordering::SeqCst) > fired;
@@ -49977,26 +50223,21 @@ mod tests {
             }
             let copy = (
                 format!("conflicted {HEAD}"),
-                Some(journal::Intent::of(2, HEAD)),
+                Some(journal::Intent::pending(2, HEAD)),
                 HEAD.to_string(),
                 (
-                    vec![format!("snapshot {HEAD:?} v2 dirty conflicted side {side}")],
-                    Some(content_hash(DISK)),
+                    vec![format!("snapshot {HEAD:?} v2 side none")],
+                    None,
                     0,
-                    Some((true, IntentNote::MaybePublished)),
-                    format!("conflicted {HEAD}"),
+                    None,
+                    "missing".to_string(),
                 ),
                 (
-                    (
-                        "conflicted",
-                        Some(IntentNote::MaybePublished),
-                        Vec::new(),
-                        format!("conflicted {HEAD}"),
-                    ),
+                    ("clean", None, Vec::new(), "missing".to_string()),
                     (
                         "clean",
                         None,
-                        vec!["conflict off".to_string(), "flush".to_string()],
+                        Vec::new(),
                         None,
                         "missing".to_string(),
                         HEAD.to_string(),
@@ -50097,15 +50338,17 @@ mod tests {
         /// An overwrite of a removal whose look confirmed the absence creates
         /// its file only where none is: a file another program puts at the
         /// name while the write is held is kept as that program left it, the
-        /// creation refused, and the request answers `Failed` with the
-        /// conflict held and no intent in the store.
+        /// creation refused, its guarded intent not withdrawn, and the one
+        /// look that settles it takes that file in as the conflict's side,
+        /// protected; the request is answered as on record and not landed,
+        /// the store holding the conflict's mark in the intent's place.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_of_a_removal_keeps_a_file_that_appears_before_its_publication() {
             let name = "appears-under-a-creation.md";
             let fx = Arc::new(fixture(&[(name, BASE)]));
             let (_handle, _frames, session) = gone(&fx, name).await;
             let seam = WriterSeam::new(&fx, name, At::TempSync, true);
-            let overwrite = overwriting(&session, &fx);
+            let overwrite = overwriting_whole(&session, &fx);
             assert!(
                 reached(&seam.entered).await,
                 "fixture: the overwrite's write reached its seam"
@@ -50121,7 +50364,15 @@ mod tests {
                     state_word(&session),
                     intent_in_store(&fx, name),
                 ),
-                (Resolution::Failed, theirs.to_string(), "conflicted", None),
+                (
+                    Err(Unflushed {
+                        version: 1,
+                        epoch: session.epoch()
+                    }),
+                    theirs.to_string(),
+                    "conflicted",
+                    Some(journal::Intent::held(1, MINE))
+                ),
                 "(the answer, the file, the session, the intent in the store)"
             );
         }
@@ -50358,26 +50609,31 @@ mod tests {
             }
         }
 
-        /// An overwrite answered `Unknown` after its rename leaves its intent
-        /// maybe published and its conflict held, and a push meanwhile moves
-        /// the conflict's version on. A reconcile that finds the intent's
-        /// bytes changes nothing, also once they have held; the pass
-        /// publishes them again, which ends the conflict as a first attempt's
+        /// An overwrite answered `Unknown` after its rename, whose looks have
+        /// no stable look, leaves its guarded intent maybe published and its
+        /// conflict held, and is answered as on record and not landed; a push
+        /// meanwhile moves the conflict's version on. A reconcile with no
+        /// stable look at the intent's bytes changes nothing, also once they
+        /// have held; the pass, whose look is had, finds them and takes them
+        /// as published, which ends the conflict as a first attempt's
         /// publication does: the session unwritten over the published text,
         /// since its head moved, its page told the conflict ended and then
         /// the flush, and the settlement's record names no conflict, so a copy
         /// taken then loads the head unwritten over that text, with no merge.
+        /// Nothing is published again.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrites_intent_published_again_ends_its_conflict() {
             let name = "published-again.md";
             let fx = Arc::new(fixture(&[(name, BASE)]));
             let (handle, mut frames, session) = conflicted(&fx, name).await;
+            let unstable = unstable_after_publication(&fx, name);
             let seam = AfterRename::new(&fx, name);
-            let first = bounded(overwriting(&session, &fx)).await.unwrap();
+            let first = bounded(overwriting_whole(&session, &fx)).await.unwrap();
             let pushed = push(&handle, &fx, 2, json!([17, [0, "!"]])).await;
             reconcile_session(&session, &fx.workspace).await;
             aged(&session);
             reconcile_session(&session, &fx.workspace).await;
+            drop(unstable);
             let before = (
                 first,
                 pushed,
@@ -50404,17 +50660,20 @@ mod tests {
                 ),
                 (
                     (
-                        Resolution::Failed,
+                        Err(Unflushed {
+                            version: 2,
+                            epoch: session.epoch()
+                        }),
                         "acknowledged".to_string(),
                         "conflicted",
                         Some(IntentNote::MaybePublished),
-                        Some(journal::Intent::of(2, HEAD)),
+                        Some(journal::Intent::pending(2, HEAD)),
                         (1, true)
                     ),
                     vec!["conflict off".to_string(), "flush".to_string()],
                     "dirty",
                     None,
-                    2,
+                    1,
                     HEAD.to_string(),
                     format!("dirty {HEAD}!"),
                     None,
@@ -50427,8 +50686,10 @@ mod tests {
             );
         }
 
-        /// The pending overwrite captured version 2. Even if another edit
-        /// advances the conflict to 3, the second request republishes 2.
+        /// The pending overwrite captured version 2, its guard standing
+        /// where its one look at once had no stable look. Even if another
+        /// edit advances the conflict to 3, the second request, whose look
+        /// finds the bytes it published, takes version 2 as landed.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_landed_overwrite_is_judged_by_its_version_after_a_push() {
             let mut answers = Vec::new();
@@ -50436,9 +50697,17 @@ mod tests {
                 let name = "advanced.md";
                 let fx = Arc::new(fixture(&[(name, BASE)]));
                 let (handle, mut frames, session) = conflicted(&fx, name).await;
+                let unstable = unstable_after_publication(&fx, name);
                 let seam = AfterRename::new(&fx, name);
-                let first = bounded(overwriting(&session, &fx)).await.unwrap();
-                assert_eq!(first, Resolution::Failed);
+                let first = bounded(overwriting_whole(&session, &fx)).await.unwrap();
+                drop(unstable);
+                assert_eq!(
+                    first,
+                    Err(Unflushed {
+                        version: 2,
+                        epoch: session.epoch()
+                    })
+                );
                 assert_eq!(seam.seen(), (1, true));
                 assert_eq!(
                     push(&handle, &fx, 2, json!([17, [0, "!"]])).await,
@@ -50449,7 +50718,7 @@ mod tests {
                 assert_eq!(note(&session), Some(IntentNote::MaybePublished));
                 assert_eq!(
                     intent_in_store(&fx, name),
-                    Some(journal::Intent::of(2, HEAD))
+                    Some(journal::Intent::pending(2, HEAD))
                 );
                 chosen.version = Some(version);
                 drain(&mut frames);
@@ -50458,58 +50727,61 @@ mod tests {
                 let answer = bounded(choosing(&session, &fx, chosen)).await.unwrap();
                 assert!(failed.load(Ordering::SeqCst) > 0);
                 assert_eq!(note(&session), Some(IntentNote::Published));
-                assert_eq!(seam.seen().0, 2);
+                assert_eq!(seam.seen().0, 1);
                 answers.push((version, answer, told(drain(&mut frames))));
             }
-            // The republication that landed told the pages the conflict's end
-            // and the flush; neither answer tells them more.
-            let republished = vec!["conflict off".to_string(), "flush".to_string()];
+            // The adoption that landed told the pages the conflict's end and
+            // the flush; neither answer tells them more.
+            let adopted = vec!["conflict off".to_string(), "flush".to_string()];
             assert_eq!(
                 answers,
                 [
-                    (3, Resolution::Stale, republished.clone()),
-                    (2, Resolution::Resolved, republished),
+                    (3, Resolution::Stale, adopted.clone()),
+                    (2, Resolution::Resolved, adopted),
                 ],
                 "(version named, answer, frames)"
             );
         }
 
         /// A second request over an overwrite answered `Unknown` after its
-        /// rename settles that intent first, in the request: its look finds
-        /// the intent's bytes and publishes them again, which lands and ends
-        /// the conflict, its pages told that and then the flush. The request
-        /// is judged by what it names against what landed: `Resolved` where it
+        /// rename, whose one look at once had no stable look, settles that
+        /// guarded intent first, in the request: its look finds the intent's
+        /// bytes and takes them as published, which lands and ends the
+        /// conflict, its pages told that and then the flush. The request is
+        /// judged by what it names against what landed: `Resolved` where it
         /// names that, `Stale` where it names another version, and neither
-        /// tells the pages more or writes a second intent. Where the
-        /// republication is refused again the request fails
-        /// as a write not settled, the intent standing, the conflict held and
-        /// no second intent written.
+        /// tells the pages more or writes a second intent. Where its settle
+        /// again has no stable look the request fails as a write not settled,
+        /// the guard standing, the conflict held and no second intent written.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_request_over_an_unknown_overwrite_is_judged_by_what_its_settle_publishes() {
             let mut seen = Vec::new();
             for (row, name) in [
                 ("what landed", "settled-what-landed.md"),
                 ("another version", "settled-another-version.md"),
-                ("refused again", "settled-refused-again.md"),
+                ("no look again", "settled-refused-again.md"),
             ] {
                 let fx = Arc::new(fixture(&[(name, BASE)]));
                 let (_handle, mut frames, session) = conflicted(&fx, name).await;
                 let as_shown = shown(&session);
+                let unstable = unstable_after_publication(&fx, name);
                 let seam = AfterRename::new(&fx, name);
-                let first = bounded(choosing(&session, &fx, as_shown.clone()))
+                let first = bounded(choosing_whole(&session, &fx, as_shown.clone()))
                     .await
                     .unwrap();
                 assert_eq!(
                     (first, note(&session), state_word(&session)),
                     (
-                        Resolution::Failed,
+                        Err(Unflushed {
+                            version: 2,
+                            epoch: session.epoch()
+                        }),
                         Some(IntentNote::MaybePublished),
                         "conflicted"
                     ),
                     "{row}: fixture: (the first answer, note, the session)"
                 );
-                let _refused = (row == "refused again")
-                    .then(|| WriterSeam::new(&fx, name, At::TempSync, false));
+                let _unstable = (row == "no look again").then_some(unstable);
                 drain(&mut frames);
                 let chosen = if row == "another version" {
                     ChosenOver {
@@ -50533,12 +50805,12 @@ mod tests {
                     flush_error(&frames),
                 ));
             }
-            let intent = Some(journal::Intent::of(2, HEAD));
+            let intent = Some(journal::Intent::pending(2, HEAD));
             let landed = |row, answer, told: &[&str]| {
                 (
                     row,
                     answer,
-                    2,
+                    1,
                     "clean",
                     None,
                     None,
@@ -50561,14 +50833,14 @@ mod tests {
                         &["conflict off", "flush"]
                     ),
                     (
-                        "refused again",
+                        "no look again",
                         Resolution::Failed,
                         1,
                         "conflicted",
                         Some(IntentNote::MaybePublished),
                         intent,
-                        vec!["journal".to_string(), "intent".to_string()],
-                        vec!["flush error".to_string(), "flush error".to_string()],
+                        Vec::<String>::new(),
+                        vec!["flush error".to_string()],
                         Some(UNSETTLED_WRITE_ERROR.to_string()),
                     ),
                 ],
@@ -50631,8 +50903,8 @@ mod tests {
         /// failure that answer told. A request over an overwrite that landed
         /// before it sends one `flush` of the session's state where the
         /// settlement that landed it sent nothing, the record's cleanup its
-        /// only work, and nothing more where that settlement published the
-        /// intent again and sent the conflict's end and the `flush`. A
+        /// only work, and nothing more where that settlement adopted the
+        /// intent's bytes and sent the conflict's end and the `flush`. A
         /// request refused for naming another version than the one that
         /// landed sends nothing of its own.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -50683,30 +50955,48 @@ mod tests {
                 };
                 let (_named, mut named) = named_page(&fx, name).await;
                 // What landed before the request: an overwrite whose
-                // settlement's record steps fail, or whose writer does not
+                // settlement's record steps fail from its publication point
+                // on, its guarded intent on record, or whose writer does not
                 // know after its rename, which a judged overwrite's writer
-                // answers too.
+                // answers too, and whose one look at once had no stable look
+                // at its bytes, so its guard stands.
                 let cleanup = matches!(row, Row::OverCleanup | Row::RefusedOverCleanup);
                 let adoption = matches!(row, Row::OverAdoption | Row::RefusedOverAdoption);
-                let failing = cleanup.then(|| {
-                    failing_every(
-                        &fx,
-                        &[Stage::Unlink, Stage::PublishStart],
-                        store_name(name, "json"),
-                    )
-                });
+                let held = cleanup.then(|| WriterSeam::new(&fx, name, At::Publish, true));
+                let mut failing = None;
                 let _seam =
                     (adoption || row == Row::JudgedLanded).then(|| AfterRename::new(&fx, name));
                 let chosen = if cleanup || adoption {
                     let as_shown = shown(&session);
-                    let first = bounded(choosing(&session, &fx, as_shown.clone()))
-                        .await
-                        .unwrap();
+                    let unstable = adoption.then(|| unstable_after_publication(&fx, name));
+                    let overwrite = choosing_whole(&session, &fx, as_shown.clone());
+                    if let Some(seam) = &held {
+                        assert!(
+                            reached(&seam.entered).await,
+                            "{row:?}: fixture: the overwrite's write reached its seam, its \
+                             intent on record"
+                        );
+                        failing = Some(failing_every(
+                            &fx,
+                            &[Stage::Unlink, Stage::PublishStart],
+                            store_name(name, "json"),
+                        ));
+                        seam.release(false);
+                    }
+                    let first = bounded(overwrite).await.unwrap();
+                    drop(unstable);
                     let landed = if cleanup {
-                        (Resolution::Resolved, Some(IntentNote::Published), "clean")
+                        (
+                            Ok(Resolution::Resolved),
+                            Some(IntentNote::Published),
+                            "clean",
+                        )
                     } else {
                         (
-                            Resolution::Failed,
+                            Err(Unflushed {
+                                version: 2,
+                                epoch: session.epoch(),
+                            }),
                             Some(IntentNote::MaybePublished),
                             "conflicted",
                         )
@@ -50791,18 +51081,20 @@ mod tests {
         }
 
         /// An overwrite answered `Unknown` at its publication call leaves at
-        /// the name the side it was captured over. Touched, those bytes at a
-        /// new time, a reconcile finds that disk side: the conflict takes the
-        /// file's time and its page is told, and the session's token stays
-        /// the baseline's. The pass then publishes the intent's bytes over
-        /// that side, under the look's time and bytes, and the conflict ends.
+        /// the name the side it was captured over, which the one look that
+        /// settles its guarded intent at once finds: the conflict stays,
+        /// protected over that side, and the request is answered as on record
+        /// and not landed. Touched, those bytes at a new time, a reconcile
+        /// finds that disk side: the conflict takes the file's time and its
+        /// page is told, and the session's token stays the baseline's. The
+        /// pass then writes nothing over it, and the conflict stays.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_touched_side_under_an_overwrites_intent_moves_the_conflicts_time() {
             let name = "touched-side.md";
             let fx = Arc::new(fixture(&[(name, BASE)]));
             let (_handle, mut frames, session) = conflicted(&fx, name).await;
             let seam = WriterSeam::new(&fx, name, At::Publish, false);
-            let first = bounded(overwriting(&session, &fx)).await.unwrap();
+            let first = bounded(overwriting_whole(&session, &fx)).await.unwrap();
             let token = session.lock_state().flushed_mtime_ns;
             drain(&mut frames);
             fx.advance_mtime(name);
@@ -50826,18 +51118,16 @@ mod tests {
                     told(drain(&mut frames)),
                 ),
                 (
-                    Resolution::Failed,
-                    (
-                        true,
-                        true,
-                        vec!["conflict on".to_string()],
-                        Some(IntentNote::MaybePublished)
-                    ),
-                    2,
-                    "clean",
+                    Err(Unflushed {
+                        version: 2,
+                        epoch: session.epoch()
+                    }),
+                    (true, true, vec!["conflict on".to_string()], None),
+                    1,
+                    "conflicted",
                     None,
-                    HEAD.to_string(),
-                    vec!["conflict off".to_string(), "flush".to_string()],
+                    DISK.to_string(),
+                    Vec::<String>::new(),
                 ),
                 "(the first answer, after the touch (the conflict at the file's time, the \
                  token kept, frames, note), publications after the pass, the session, note, \
@@ -50845,19 +51135,36 @@ mod tests {
             );
         }
 
-        /// An unreadable entry with a new time needs corroboration before
-        /// it can supersede the intent of an unresolved overwrite.
+        /// An overwrite whose writer does not know after its rename, and
+        /// whose one look at once had no stable look, leaves its guard
+        /// standing over the bytes it published, unresolved. An unreadable
+        /// entry put at the name then supersedes nothing: the reload's settle
+        /// takes it for a file the publication did not leave, the conflict
+        /// stays, protected over it, with the overwrite's text on record
+        /// under the conflict's mark, and the reload over it is refused.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reload_over_a_directory_keeps_a_pending_overwrite() {
             let name = "pending.md";
             let fx = Arc::new(fixture(&[(name, BASE)]));
             let (_handle, _frames, session) = conflicted(&fx, name).await;
+            let unstable = unstable_after_publication(&fx, name);
             let seam = AfterRename::new(&fx, name);
             assert_eq!(
-                bounded(overwriting(&session, &fx)).await.unwrap(),
-                Resolution::Failed
+                bounded(overwriting_whole(&session, &fx)).await.unwrap(),
+                Err(Unflushed {
+                    version: 2,
+                    epoch: session.epoch()
+                })
             );
-            assert_eq!(seam.seen(), (1, true));
+            drop(unstable);
+            assert_eq!(
+                (seam.seen(), note(&session), intent_in_store(&fx, name)),
+                (
+                    (1, true),
+                    Some(IntentNote::MaybePublished),
+                    Some(journal::Intent::pending(2, HEAD))
+                )
+            );
             let at = fx.root.path().join(name);
             std::fs::remove_file(&at).unwrap();
             std::fs::create_dir(&at).unwrap();
@@ -50865,21 +51172,24 @@ mod tests {
                 super::census::reload(&session, &fx).await,
                 Resolution::Failed
             );
-            assert_eq!(note(&session), Some(IntentNote::MaybePublished));
+            assert_eq!(note(&session), None);
             assert_eq!(state_word(&session), "conflicted");
             assert_eq!(
                 intent_in_store(&fx, name),
-                Some(journal::Intent::of(2, HEAD))
+                Some(journal::Intent::held(2, HEAD))
             );
         }
 
-        /// A reload asked while an overwrite's intent may have been published,
-        /// naming what its page was shown: over the side the conflict holds,
-        /// the file still that side, it makes no writer call, takes the file
-        /// and ends the conflict, the intent forgotten with its commit, and
+        /// A reload asked while an overwrite's guarded intent may have been
+        /// published (its writer did not know, and its one look at once had
+        /// no stable look, so its guard stands), naming what its page was
+        /// shown: over the side the conflict holds, the file still that side,
+        /// its settle makes no writer call and leaves the conflict protected
+        /// over that side, and it takes the file and ends the conflict, and
         /// three passes after it publish nothing; over the intent's own bytes
-        /// it completes that publication, which ends the conflict, and then
-        /// takes that file. Neither leaves a record or an intent in the store.
+        /// its settle adopts that publication, which ends the conflict, and
+        /// it then takes that file. Neither leaves a record or an intent in
+        /// the store.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reload_over_an_overwrites_intent_takes_the_file_it_finds() {
             let mut seen = Vec::new();
@@ -50891,6 +51201,9 @@ mod tests {
                 let (_handle, _frames, session) = conflicted(&fx, name).await;
                 let chosen = shown(&session);
                 let side = row == "the side";
+                // Before the seams, so it sees a publication call a seam
+                // fails.
+                let unstable = unstable_after_publication(&fx, name);
                 let at_the_call = side.then(|| WriterSeam::new(&fx, name, At::Publish, false));
                 let after_rename = (!side).then(|| AfterRename::new(&fx, name));
                 let publishes = || match (&at_the_call, &after_rename) {
@@ -50898,7 +51211,12 @@ mod tests {
                     (_, Some(seam)) => seam.seen().0,
                     _ => 0,
                 };
-                let first = bounded(overwriting(&session, &fx)).await.unwrap();
+                let first = bounded(overwriting_whole(&session, &fx))
+                    .await
+                    .unwrap()
+                    .map_err(|unflushed| (unflushed.version, unflushed.epoch == session.epoch()));
+                let standing = note(&session);
+                drop(unstable);
                 let reloaded = bounded(session.reload_from_disk(
                     &fx.workspace,
                     &fx.self_writes,
@@ -50912,7 +51230,7 @@ mod tests {
                 }
                 seen.push((
                     row,
-                    first,
+                    (first, standing),
                     reloaded,
                     at_reload,
                     publishes(),
@@ -50927,7 +51245,7 @@ mod tests {
             let took = |row, publications, text: &str| {
                 (
                     row,
-                    Resolution::Failed,
+                    (Err((2, true)), Some(IntentNote::MaybePublished)),
                     Resolution::Resolved,
                     publications,
                     publications,
@@ -50943,11 +51261,11 @@ mod tests {
                 seen,
                 vec![
                     took("the side", 1, DISK),
-                    took("the intent's bytes", 2, HEAD)
+                    took("the intent's bytes", 1, HEAD)
                 ],
-                "(the file at the reload, the overwrite's answer, the reload's, publications \
-                 at the reload and after three passes, the session, its text, note, intent in \
-                 the store, record, file)"
+                "(the file at the reload, (the overwrite's answer, its guard's note), the \
+                 reload's, publications at the reload and after three passes, the session, its \
+                 text, note, intent in the store, record, file)"
             );
         }
 
@@ -51204,21 +51522,26 @@ mod tests {
             }
         }
 
-        /// An overwrite answered `Unknown`, its request answered `Failed`,
-        /// settled by what the pass finds at the name where it is not the
-        /// intent's bytes:
-        /// - another program's text at the time of the side the intent was
-        ///   captured over: no writer call and the text kept, and once it has
-        ///   held it is the conflict's side, with no intent in the store;
-        /// - that side with other line ends: the conflict's own side, which the
-        ///   intent's capture does not prove, so the intent is superseded at
-        ///   once, with no writer call and the conflict held, and a new
-        ///   request writes its own intent and publishes;
-        /// - a side the session cannot read as text, still there: the
-        ///   conflict's own side, which an intent captured over nothing does
-        ///   not prove, so it goes as the side with other line ends does;
-        /// - the gone side, still gone: the pass creates the file, which ends
-        ///   the conflict.
+        /// An overwrite answered `Unknown` at its publication call, where it
+        /// is not the intent's bytes that the name comes to hold:
+        /// - a judged one, of a side read as text or of a gone side: the one
+        ///   look that settles its guarded intent at once finds the side it
+        ///   was captured over, so the conflict stays, protected over it, and
+        ///   the request is answered as on record and not landed; the pass
+        ///   then makes no writer call, and the store holds the conflict's
+        ///   mark. Another program's text put at the time of that side is
+        ///   kept, and the conflict, whose side's time it did not move, stays
+        ///   over that side; that side with other line ends is taken in by
+        ///   the reconcile as the conflict's side, and a new request writes
+        ///   its own intent and publishes; the gone side, still gone, stays
+        ///   the conflict's, and no file is created;
+        /// - an unprotected conflict's over a side the session cannot read as
+        ///   text, published by its time alone, its request answered
+        ///   `Failed`: still there, that side is the conflict's own, which an
+        ///   intent captured over nothing does not prove, so the pass
+        ///   supersedes the intent at once, with no writer call and the
+        ///   conflict held, and a new request writes its own intent and
+        ///   publishes.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrites_intent_is_settled_by_the_side_the_pass_finds() {
             let mut seen = Vec::new();
@@ -51241,7 +51564,10 @@ mod tests {
                     _ => conflicted(&fx, name).await,
                 };
                 let seam = WriterSeam::new(&fx, name, At::Publish, false);
-                let first = bounded(overwriting(&session, &fx)).await.unwrap();
+                let first = bounded(overwriting_whole(&session, &fx))
+                    .await
+                    .unwrap()
+                    .map_err(|unflushed| (unflushed.version, unflushed.epoch == session.epoch()));
                 let path = fx.root.path().join(name);
                 match row {
                     "another text at the side's time" => {
@@ -51287,19 +51613,19 @@ mod tests {
                 vec![
                     (
                         "another text at the side's time",
-                        Resolution::Failed,
-                        (0, "conflicted", Some(IntentNote::MaybePublished), true),
+                        Err((2, true)),
+                        (0, "conflicted", None, true),
                         None,
                         0,
                         "conflicted",
-                        Some(content_hash("X\n")),
-                        false,
+                        Some(content_hash(DISK)),
+                        true,
                         "X\n".to_string(),
                     ),
                     (
                         "the side with other line ends",
-                        Resolution::Failed,
-                        (0, "conflicted", None, false),
+                        Err((2, true)),
+                        (0, "conflicted", None, true),
                         Some(Resolution::Resolved),
                         1,
                         "clean",
@@ -51309,7 +51635,7 @@ mod tests {
                     ),
                     (
                         "the side that cannot be read",
-                        Resolution::Failed,
+                        Ok(Resolution::Failed),
                         (0, "conflicted", None, false),
                         Some(Resolution::Resolved),
                         1,
@@ -51320,14 +51646,14 @@ mod tests {
                     ),
                     (
                         "the gone side",
-                        Resolution::Failed,
-                        (1, "clean", None, false),
+                        Err((1, true)),
+                        (0, "conflicted", None, true),
                         None,
-                        1,
-                        "clean",
-                        None,
-                        false,
-                        MINE.to_string(),
+                        0,
+                        "conflicted",
+                        Some(content_hash(REMOVED_DISK_MARKER)),
+                        true,
+                        String::new(),
                     ),
                 ],
                 "(what the pass finds, the request's answer, after the pass (publications since \
@@ -51339,12 +51665,14 @@ mod tests {
 
         /// A kill after an overwrite's publication and before its settlement,
         /// with the head still at the written version, after a push during
-        /// the held publication, or after that push's rebase. Each copy loads
-        /// the conflict over the retained side and the intent maybe published.
-        /// Its first pass publishes the intent's bytes again and ends the
-        /// conflict. An unchanged head is clean with no pair. A pushed head
-        /// stays unwritten over the published text with or without a rebase.
-        /// No intent remains in the store and no merge occurs.
+        /// the held publication, or after that push's rebase. Each copy,
+        /// loaded with no stable look at its file, loads the conflict over the
+        /// retained side and the guarded intent maybe published. Its first
+        /// pass, whose look is had, finds the intent's bytes and takes them as
+        /// published, which ends the conflict. An unchanged head is clean with
+        /// no pair. A pushed head stays unwritten over the published text with
+        /// or without a rebase. No intent remains in the store and no merge
+        /// occurs.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_kill_after_an_overwrites_publication_loads_its_conflict_and_the_pass_ends_it() {
             let mut seen = Vec::new();
@@ -51376,6 +51704,11 @@ mod tests {
                         .unwrap();
                 }
                 let copy = crashed_copy(&fx);
+                assert_eq!(
+                    intent_in_store(&copy, name),
+                    Some(journal::Intent::pending(2, HEAD)),
+                    "row {row}: the copy's intent, guarded"
+                );
                 assert!(
                     held.release_and_end(),
                     "row {row}: fixture: the publication ends"
@@ -51386,7 +51719,16 @@ mod tests {
                     "row {row}: fixture: the live answer"
                 );
                 let merges = load_merges::watch(name);
+                let unlooked = {
+                    let file = copy.root.path().join(name);
+                    at_every_look(&copy, name, move |_| {
+                        let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                        let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                        open.set_times(std::fs::FileTimes::new().set_modified(later))
+                    })
+                };
                 let (copy_handle, _doc) = served(&copy, name).await;
+                drop(unlooked);
                 let loaded = Arc::clone(copy_handle.session());
                 let text = |session: &DocSession| session.lock_state().text.clone();
                 let at_load = (
@@ -51452,12 +51794,13 @@ mod tests {
         }
 
         /// An overwrite whose capture is fewer bytes than the conflict's side,
-        /// answered `Unknown` after its rename: a copy taken then loads the
-        /// conflict over its intent's target, the limit those bytes leave
-        /// standing as its sticky cap from the load, so a push past it is
-        /// `doc-too-large`; the copy's first pass publishes the intent's bytes
-        /// again, which ends the conflict and the cap, the budget then the
-        /// limit those bytes leave.
+        /// answered `Unknown` after its rename, with no stable look at once,
+        /// so its guard stands: a copy taken then, loaded with no stable look
+        /// at its file, loads the conflict over its intent's target, the
+        /// limit those bytes leave standing as its sticky cap from the load,
+        /// so a push past it is `doc-too-large`; the copy's first pass, whose
+        /// look is had, takes the intent's bytes as published, which ends the
+        /// conflict and the cap, the budget then the limit those bytes leave.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_loads_cap_over_an_overwrites_target_ends_with_its_republication() {
             const BIG: usize = TEXT_WRITE_LIMIT as usize + 64 * 1024;
@@ -51480,12 +51823,28 @@ mod tests {
             session
                 .merge_disk_now(&fx.workspace, theirs, &stat, true, true)
                 .await;
+            let unstable = unstable_after_publication(&fx, name);
             let _seam = AfterRename::new(&fx, name);
-            let first = bounded(overwriting(&session, &fx)).await.unwrap();
+            let first = bounded(overwriting_whole(&session, &fx)).await.unwrap();
+            drop(unstable);
             let copy = crashed_copy(&fx);
+            assert_eq!(
+                intent_in_store(&copy, name),
+                Some(journal::Intent::pending(1, &"a".repeat(SMALL))),
+                "the copy's intent, guarded"
+            );
             copy.registry
                 .test_set_push_deadline(Duration::from_secs(60));
+            let unlooked = {
+                let file = copy.root.path().join(name);
+                at_every_look(&copy, name, move |_| {
+                    let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                    let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                    open.set_times(std::fs::FileTimes::new().set_modified(later))
+                })
+            };
             let (loaded, _loaded_frames) = bounded(attach(&copy, name, "w2", None)).await;
+            drop(unlooked);
             let caps = |session: &DocSession| {
                 let st = session.lock_state();
                 (st.write_budget.caps(), st.write_budget.budget())
@@ -51521,7 +51880,10 @@ mod tests {
                     caps(loaded.session()),
                 ),
                 (
-                    Resolution::Failed,
+                    Err(Unflushed {
+                        version: 1,
+                        epoch: session.epoch()
+                    }),
                     (
                         "conflicted",
                         Some(IntentNote::MaybePublished),
@@ -51538,18 +51900,32 @@ mod tests {
             );
         }
 
+        /// An overwrite answered `Unknown` at its publication call, whose one
+        /// look at once finds the side it was captured over, leaves the
+        /// conflict protected over that side. A push into it gives the pair a
+        /// journal, and a reload over the retained side, naming what the page
+        /// was then shown, takes the file: a copy taken at its removal of the
+        /// record loads the conflict, the pushed text over that side.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reload_over_the_retained_side_recovers_the_conflict_until_record_removal() {
             let name = "reload-conflict-copy.md";
             let fx = Arc::new(fixture(&[(name, BASE)]));
-            let (_handle, _frames, session) = conflicted(&fx, name).await;
-            let chosen = shown(&session);
+            let (handle, _frames, session) = conflicted(&fx, name).await;
             let seam = WriterSeam::new(&fx, name, At::Publish, false);
             assert_eq!(
-                bounded(overwriting(&session, &fx)).await.unwrap(),
-                Resolution::Failed
+                bounded(overwriting_whole(&session, &fx)).await.unwrap(),
+                Err(Unflushed {
+                    version: 2,
+                    epoch: session.epoch()
+                })
             );
-            assert_eq!(note(&session), Some(IntentNote::MaybePublished));
+            assert_eq!(note(&session), None);
+            assert_eq!(
+                push(&handle, &fx, 2, json!([17, [0, "!"]])).await,
+                "acknowledged",
+                "fixture: a push into the protected conflict"
+            );
+            let chosen = shown(&session);
             let before = copy_before_reload_removes_record(&fx, &session, chosen, DISK).await;
             assert_eq!(
                 (seam.fired(), seam.publishes()),
@@ -51558,7 +51934,7 @@ mod tests {
             );
             assert_eq!(
                 bounded(loaded(&before, name)).await,
-                (HEAD.to_string(), Some(content_hash(DISK)), 0),
+                (format!("{HEAD}!"), Some(content_hash(DISK)), 0),
                 "(unwritten text, the conflict's disk side, merges)"
             );
         }

@@ -26874,18 +26874,25 @@ mod scene_divert_tests {
         );
     }
 
-    /// An Overwrite's write compares the file's bytes as well as its time.
-    /// Another program writes the file between the overwrite's look at it
-    /// and its write, and puts the file's time back as it was: the write
-    /// takes nothing, so the overwrite fails with 409 and the file keeps the
-    /// other program's bytes, the session its text, in conflict. Documents
-    /// and drawings alike.
+    /// An Overwrite's write takes nothing over a change after its look that
+    /// kept the file's time. Another program writes the file between the
+    /// overwrite's look at it and its write, and puts the file's time back
+    /// as it was. A drawing's write compares the file's bytes as well as its
+    /// time and takes nothing, so its overwrite fails with 409. A document's
+    /// is a judged publication, which the change refuses: its overwrite is
+    /// on record and its write did not land, 503 `write_unflushed` naming
+    /// the version and the history it captured. Either way the file keeps
+    /// the other program's bytes, the session its text, in conflict.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_overwrites_write_takes_nothing_over_a_change_after_its_look_that_kept_the_time() {
         let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
         let (_cfg, root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
         let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let captured = {
+            let view = doc.session().http_read_view();
+            (view.authority_version, view.epoch)
+        };
         let mut outcomes = Vec::new();
         for (path, theirs) in [
             ("n.md", "later\n".to_string()),
@@ -26949,8 +26956,15 @@ mod scene_divert_tests {
                 vec![
                     (
                         "n.md",
-                        StatusCode::CONFLICT,
-                        json!({"error": "document session conflict could not be resolved"}),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({
+                            "error": "the overwrite was recorded but its write of the file did \
+                                not land; the conflict stands, and the choice must be made \
+                                again over the file as it is",
+                            "code": "write_unflushed",
+                            "authority_version": captured.0,
+                            "authority_epoch": captured.1,
+                        }),
                         true,
                         true,
                     ),
@@ -27644,13 +27658,15 @@ mod scene_divert_tests {
         );
     }
 
-    /// A document's Overwrite whose write fails leaves its conflict as it
-    /// was, over the side a read names by its time and its name. Another
-    /// program writes the file between the overwrite's look and its write
-    /// and puts the file's time back: the write takes nothing, the overwrite
-    /// answers 409, and the page, never told the conflict ended, hears no
-    /// `conflict` frame; a read names the side it held, as it named it before
-    /// the overwrite.
+    /// A document's Overwrite whose judged write is refused leaves its
+    /// conflict over the side the file now holds, protected, which its page
+    /// hears of and a read names. Another program writes the file between
+    /// the overwrite's look and its write and puts the file's time back: the
+    /// write takes nothing, the overwrite answers 503 `write_unflushed`, and
+    /// the one look that settles it takes the file in as the conflict's side,
+    /// so the page, never told the conflict ended, hears one `conflict` frame
+    /// naming that side, at the time it was shown and by another name, and a
+    /// read names it too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_documents_overwrite_that_fails_names_the_side_its_conflict_holds_again() {
         let (_cfg, root, state) = divert_app();
@@ -27695,21 +27711,27 @@ mod scene_divert_tests {
             .into_iter()
             .filter(|frame| frame["type"] == "conflict")
             .collect();
+        let now = read_names_disk_side(&state, "n.md").await;
         assert_eq!(
             (
                 answer.status(),
                 conflict_frames,
-                read_names_disk_side(&state, "n.md").await,
+                (now.0 == shown.0, now.1 != shown.1),
                 shown.1.as_ref().is_some_and(Value::is_string),
             ),
             (
-                StatusCode::CONFLICT,
-                Vec::<Value>::new(),
-                shown.clone(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                vec![json!({
+                    "type": "conflict",
+                    "active": true,
+                    "disk_mtime_ns": now.0,
+                    "disk_side": now.1,
+                })],
+                (true, true),
                 true,
             ),
             "(the overwrite's answer, the conflict frames the page heard, what a read names \
-             now, whether the read named a side before)"
+             now (the time it was shown, another side), whether the read named a side before)"
         );
     }
 
@@ -40602,7 +40624,9 @@ mod text_safety_tests {
     /// session keeps its text, unwritten, to meet that file as a change on
     /// disk. The flusher's write of a session that holds no file time, and
     /// Overwrite of a conflict over the file's removal, whose write names no
-    /// file time either.
+    /// file time either: its creation is a judged publication over the
+    /// absence, on record before it is tried, so the refused creation is
+    /// answered 503 `write_unflushed`, the session's text kept.
     #[tokio::test]
     async fn a_session_write_naming_no_file_time_never_replaces_a_file_put_there_before_its_rename()
     {
@@ -40665,7 +40689,7 @@ mod text_safety_tests {
             (
                 (false, "theirs\n".to_string(), "helloY".to_string()),
                 (
-                    StatusCode::CONFLICT,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     "theirs\n".to_string(),
                     "helloY".to_string()
                 ),
