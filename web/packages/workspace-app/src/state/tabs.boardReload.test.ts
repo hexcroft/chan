@@ -1440,16 +1440,15 @@ describe("a live board closed with its session left to the release's linger and 
     const pushes = sceneSockets.flatMap((s) => s.frames("push")).length;
     expect(setTabContentByPerson(readTab(tab.id)!, TYPED)).toBe("applied");
     await cmdS(reopened);
-    // A socket dialed from here is greeted with its first snapshot, which is when a session offers what it claims.
-    const dialed = sceneSockets.slice(dials);
-    for (const sock of dialed) {
+    // A socket the save dialed is greeted with its first snapshot, which is when a session offers what it claims.
+    for (const sock of sceneSockets.slice(dials)) {
       sock.open();
       sock.hello();
       sock.frame(echoedSnapshot(sock, [], { appState: WHITE }));
     }
     vi.advanceTimersByTime(300);
 
-    expect({ writes: puts.slice(1), dialed: dialed.length, pushed: sceneSockets.flatMap((s) => s.frames("push")).slice(pushes).map((f) => f.appState ?? null) }).toEqual({ writes: [A], dialed: 0, pushed: [] });
+    expect({ writes: puts.slice(1), dialed: sceneSockets.length - dials, pushed: sceneSockets.flatMap((s) => s.frames("push")).slice(pushes).map((f) => f.appState ?? null) }).toEqual({ writes: [A], dialed: 0, pushed: [] });
   });
 
   test("a live board with a stroke's push acked as changing the scene and not yet written, all its pane's tabs closed at once, its canvas left to the release's linger, then reopened inside the linger with no canvas taking a session: the reopened tab does not read as holding a change its file lacks, at once or past the linger", async () => {
