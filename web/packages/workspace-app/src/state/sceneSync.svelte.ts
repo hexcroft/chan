@@ -2585,8 +2585,9 @@ export class SceneSession {
   /// again. Of the one on the wire, its ack reads its identity and its keys,
   /// which then show at the authority's values, and a release before that
   /// ack hands each key it still carries that the claim has lost back to the
-  /// claim, unless the tab is read only, the session stopped retrying with no
-  /// follow, or a Reload gave that push up (`releaseUnaccepted`). A queued
+  /// claim, unless the tab is read only, the claim ended as the session
+  /// stopped retrying with no follow (`stopRetrying`), or a Reload gave that
+  /// push up (`releaseUnaccepted`). A queued
   /// push left with no key of this window's sends no appState, as at
   /// `endAppStateClaim`: the authority's own sent back would put it over a
   /// peer's change still on its way. The board is then handed what the
