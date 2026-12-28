@@ -530,6 +530,43 @@ describe("a board stopped for its life when a chosen Reload installs inside its 
     }).toEqual({ kept: true, retakes: 0, dials: 0, missing: true, unsaved: true, reloadLine: true, reads: [] });
   });
 
+  test("a conflicted board stopped as unable to verify the board and still on its canvas, then Reload from disk resolved through the resolve route with the disk's text, its host taking a session again only when told to: it is told to, and the session its canvas takes then dials with an id of its own", async () => {
+    routeFor("resolve");
+    const tab = installBoard();
+    const { session, canvas, client } = stoppedBoard(tab, true);
+    const before = sessionRetakes(tab.id);
+    const dials = sceneSockets.length;
+    await reloadFromDisk(tab);
+    const retook = sessionRetakes(tab.id) !== before;
+    if (retook) {
+      session.unbindCanvas(canvas);
+      releaseSceneSession(tab.id);
+      bindFakeCanvas(acquireSceneSession(readTab(tab.id)!)!);
+    }
+    vi.advanceTimersByTime(5_000);
+
+    expect({ retook, dials: sceneSockets.length - dials, ownId: lastSceneSocket().query().get("client") !== client })
+      .toEqual({ retook: true, dials: 1, ownId: true });
+  });
+
+  test("a conflicted board live on its canvas, then Reload from disk resolved through the resolve route with the disk's text: its host is not told to take a session again, and the canvas keeps its session and dials nothing (control)", async () => {
+    routeFor("resolve");
+    const tab = installBoard();
+    const session = acquireSceneSession(tab)!;
+    bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted: true }));
+    const before = sessionRetakes(tab.id);
+    const dials = sceneSockets.length;
+    await reloadFromDisk(tab);
+    vi.advanceTimersByTime(5_000);
+
+    expect({ retakes: sessionRetakes(tab.id) - before, kept: sceneSessionFor(tab.id) === session, dials: sceneSockets.length - dials, content: readTab(tab.id)?.content })
+      .toEqual({ retakes: 0, kept: true, dials: 0, content: ON_DISK });
+  });
+
   /// Every write of the tab's text handed to fetch, answered as written: its path, its text and the file time it names.
   function writesThrough(): { path: string; text: unknown; token: string | null }[] {
     const writes: { path: string; text: unknown; token: string | null }[] = [];

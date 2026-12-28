@@ -9194,10 +9194,15 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
     live.unresolvedLivePush = false;
     // A Reload's answer replaces the buffer as a load's install does: the
     // live kinds end what they held for the buffer that went, a board stopped
-    // for the tab's life included, which edits live again from here.
+    // for the tab's life included, which edits live again from here. Its
+    // halted session goes, and the tab's host is told to take a session
+    // again at once (`sessionRetakes`): unlike a load, which moves
+    // `loading`, the answer moves nothing the host's eligibility reads.
     if (took === "disk") {
+      const wasStopped = boardStopStands(live);
       noteBufferEnded(live.id);
       noteBufferReplaced(live);
+      if (wasStopped) noteSessionRetake(live.id);
     }
     endUnsavedMark(live, "chosen");
     // An answer that names the file's time gives the tab a token. One that
@@ -10105,10 +10110,12 @@ export function releaseDocSessionForTab(tabId: string, immediate = false, leavin
 }
 
 /// How many times a resolution let go of each tab's live session for the tab
-/// to take a file no session holds, by tab id. A load does the same through
-/// `loading`, which a mounted tab's host reads to let go of its session and
-/// to take another once the load ends. Such a resolution changes nothing the
-/// host's eligibility reads, so the host reads this count beside it.
+/// to take a file no session holds, or a Reload's answer ended a board's
+/// stop, letting go of any session the stop halted, by tab id. A load does
+/// the same through `loading`, which a mounted tab's host reads to let go of
+/// its session and to take another once the load ends. Such a resolution
+/// changes nothing the host's eligibility reads, so the host reads this
+/// count beside it.
 const sessionRetakeCounts = $state<Record<string, number>>({});
 
 /// The count above for `tabId`. Read in an effect, it re-runs the effect at
