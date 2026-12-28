@@ -2148,6 +2148,31 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect(peerOutcome(tab, writes)).toEqual({ over: 0, settled: true });
   });
+
+  test("a live board's socket lost and a Cmd+S that waits on the board's flush while it reconnects, the next socket's echoed first snapshot with no file time held for the removal and a flush on that socket that says the server could not write the scene, then the Save's wait ending before the no-file bound and its write of the text landing as the server closes that socket: once it is closed the tab names the write's file time and reads saved, with no save line", async () => {
+    const route = filesRoute(WRITTEN, true);
+    const tab = installBoard();
+    const { sock } = liveBoard(tab);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(1_000);
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
+    next.frame(HELD_FLUSH_ERROR);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS - 1_000 + 100);
+    expect(route.puts.length, "fixture: the Save's write is out").toBe(1);
+    // The server's close of the socket is under way: it is closing, and its close is not heard yet.
+    next.readyState = WebSocket.CLOSING;
+    route.release();
+    await saving;
+    next.closeFromServer(1006);
+
+    expect({ ...tabWord(tab), saved: readTab(tab.id)?.content === readTab(tab.id)?.saved })
+      .toEqual({ token: "2000000000", version: null, line: null, unsaved: false, saved: true });
+  });
 });
 
 describe("a board's claims when a write of its text from Source lands nowhere", () => {

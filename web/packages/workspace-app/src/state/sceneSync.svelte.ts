@@ -1787,12 +1787,21 @@ export class SceneSession {
   /// as the socket goes (`takeHeldFramesWord`), they would put their file
   /// time, version, mark or line over the write's. So a write that lands
   /// while they are held, a resolution's answer to a session that is not
-  /// degraded included, drops them unread and dials again, and the board
-  /// takes what they changed from the next snapshot.
+  /// degraded included, drops the frames unread, and the board takes what
+  /// they changed from the next snapshot: the session lets the held
+  /// snapshot go and dials again for it, or, on a socket the server is
+  /// closing, the close dials.
   healAfterFallbackSave(): void {
     if (this.retryStopped || this.closedByUs) return;
     if (this.status !== "degraded" && this.noFileSnapshot === null) return;
-    if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return;
+    // A socket that is not open is not dialed over. One the server is
+    // closing still holds the frames, and its close would read them over the
+    // write's word (`onSocketClosed`): they go now, and the next socket's
+    // snapshot hands the board what they changed.
+    if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) {
+      this.noFileDeferred = [];
+      return;
+    }
     this.endNoFileWait();
     if (this.status === "degraded") this.setStatus("reconnecting");
     this.dial();
