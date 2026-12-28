@@ -90,7 +90,7 @@ CHAN_SERVER_WINDOWS_TESTS := \
 	mcp_bridge::hosted_tests::tenant_bridge_waits_for_the_recovery_load \
 	mcp_bridge::hosted_tests::hosted_bridge_reads_the_live_head \
 	mcp_bridge::hosted_tests::hosted_inside_character_offsets_answer_as_standalone \
-	routes::files::text_safety_tests::a_moved_source_keeps_its_identity_across_its_rename
+	path_gate::http::files::text_safety_tests::a_moved_source_keeps_its_identity_across_its_rename
 
 # The chan-workspace tests that drive native rename races, file identity
 # and the judged replace, a promotion's rollback, model cache publication

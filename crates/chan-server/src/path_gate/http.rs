@@ -17,6 +17,7 @@
 //! what runs.
 
 mod admin;
+pub(crate) mod files;
 mod row;
 
 use std::collections::BTreeSet;

@@ -4013,7 +4013,7 @@ pub(super) mod delete_settle_length {
 /// the test dropped lets it go, while a first end the test dropped leaves it
 /// waiting.
 #[cfg(test)]
-pub(super) mod move_gap_hold {
+pub(crate) mod move_gap_hold {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
@@ -4069,7 +4069,7 @@ pub(super) mod move_gap_hold {
 /// release end the test dropped lets it go, while a first end the test
 /// dropped leaves it waiting.
 #[cfg(test)]
-pub(super) mod move_exclusive_hold {
+pub(crate) mod move_exclusive_hold {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
@@ -5135,7 +5135,7 @@ impl TextStage {
 /// before its commit takes it, its temporary is removed on the blocking
 /// pool, or, where a stopping runtime refuses that, by the thread that
 /// dropped it, once the refused spawn has returned.
-type StagedText = super::DropOnPool<Box<StagedBody>>;
+type StagedText = crate::routes::DropOnPool<Box<StagedBody>>;
 
 /// A disk-path write's stage, opened under its first lease and not yet fed,
 /// with what its feed goes on from: the early judgment of the file at the
@@ -5150,7 +5150,7 @@ struct OpenText {
 /// let go before a lane worker takes it, its temporary is removed on the
 /// blocking pool, or, where a stopping runtime refuses that, by the thread
 /// that let it go, once the refused spawn has returned.
-type HeldStage = super::DropOnPool<Box<OpenText>>;
+type HeldStage = crate::routes::DropOnPool<Box<OpenText>>;
 
 /// How a disk-path write's opening job tells its route that the stage is
 /// open, or why it ended before.
@@ -5368,7 +5368,7 @@ fn open_text_job(
                 early,
                 measured,
             };
-            Opening::Open(super::DropOnPool::new(Box::new(open)), made)
+            Opening::Open(crate::routes::DropOnPool::new(Box::new(open)), made)
         }
         Err(ended) => ended,
     };
@@ -5520,7 +5520,7 @@ fn feed_text_stage(
     workspace.sync_staged_replace(&mut staged)?;
     #[cfg(test)]
     let measured = measured.map(judged_reads::Measured::carry);
-    Ok(super::DropOnPool::new(Box::new(StagedBody {
+    Ok(crate::routes::DropOnPool::new(Box::new(StagedBody {
         staged,
         body_digest,
         measured,
@@ -5606,7 +5606,7 @@ fn open_text_stage(
 /// request gone or a flag set by then ends the write
 /// ([`DiskWrite::Abandoned`]), its admission let go and no further one asked
 /// for. Under the admission the commit, which owns it and is handed the
-/// staged body bare ([`DropOnPool::into_pool_job`](super::DropOnPool::into_pool_job)),
+/// staged body bare ([`DropOnPool::into_pool_job`](crate::routes::DropOnPool::into_pool_job)),
 /// judges the write whole and publishes it, whatever its request does from
 /// then on. A hosted write the admission found the path's history gone for,
 /// and no file at the name, is judged create-only, as one whose call found
@@ -5919,7 +5919,7 @@ async fn publish_text(
                         let ended = committed.await;
                         #[cfg(test)]
                         commit_answers::note(workspace.root(), &end_path, ended.as_ref().ok());
-                        if let Err(super::PoolJobFailed { held, .. }) = ended {
+                        if let Err(crate::routes::PoolJobFailed { held, .. }) = ended {
                             drop(held);
                         }
                         if let Some(made) = made {
@@ -5943,7 +5943,7 @@ async fn publish_text(
         // let go with the job: the body is let go here, before the write
         // ends, so a folder the write made is taken back only once the
         // temporary is gone. A commit that panicked let it go in its unwind.
-        Err(super::PoolJobFailed { failed, held }) => {
+        Err(crate::routes::PoolJobFailed { failed, held }) => {
             drop(held);
             Err(DiskWriteError::Task(failed.error.to_string()))
         }
@@ -5962,7 +5962,7 @@ fn folder_key(path: &str) -> &str {
 /// write made is taken back only after that, since the temporary would
 /// keep the folder that holds it. A removal the pool does not run gives the
 /// body back, and it is let go here.
-async fn remove_staged<T: Send + 'static>(staged: super::DropOnPool<T>) {
+async fn remove_staged<T: Send + 'static>(staged: crate::routes::DropOnPool<T>) {
     let removed = staged
         .into_pool_job("remove a write's staged body", drop)
         .await;
@@ -6665,7 +6665,7 @@ async fn write_draft_file(
         }
         let stat = written?;
         #[cfg(test)]
-        super::announce_hold::after_store(source_w.as_deref());
+        crate::routes::announce_hold::after_store(source_w.as_deref());
         let _ = events_tx.send(draft_event("modified", source, None, source_w.as_deref()));
         Ok::<_, chan_workspace::ChanError>(stat)
     });
@@ -8789,7 +8789,7 @@ struct StagedUpload {
 /// Dropping the staged body asks the workspace's filesystem: a lane worker
 /// drops it in place, and a runtime thread, where a lane that has shut down
 /// leaves it, hands it to the blocking pool.
-type ParkedUpload = super::DropOnPool<StagedUpload>;
+type ParkedUpload = crate::routes::DropOnPool<StagedUpload>;
 
 /// Where a workspace upload lands, spelled before anything is looked at
 /// ([`workspace_upload_names`]).
@@ -8944,7 +8944,7 @@ async fn stream_workspace_upload(
         return crate::error::path_busy_response();
     };
     let opened = match open_upload(&workspace, &names, lease).await {
-        Ok(opened) => super::DropOnPool::new(opened),
+        Ok(opened) => crate::routes::DropOnPool::new(opened),
         Err(error) => return err_from(&error),
     };
 
@@ -9255,7 +9255,7 @@ struct DiskUploadCommit {
 impl DiskUploadCommit {
     /// Commit the claimed upload on the blocking pool
     /// ([`commit_disk_upload`]), which is handed the staged body out of
-    /// its holder ([`DropOnPool::into_pool_job`](super::DropOnPool::into_pool_job)),
+    /// its holder ([`DropOnPool::into_pool_job`](crate::routes::DropOnPool::into_pool_job)),
     /// and answer it: 200 with its path and the file's size, or the
     /// upload's refusal ([`workspace_upload_refusal`]). The path's lock is
     /// let go once the commit has returned, and then the claimed job, with
@@ -9292,7 +9292,7 @@ impl DiskUploadCommit {
                     Err(error) => workspace_upload_refusal(&rel, &error),
                 }
             }
-            Err(super::PoolJobFailed { failed, held }) => {
+            Err(crate::routes::PoolJobFailed { failed, held }) => {
                 if let Some(held) = held {
                     claimed.put_back(held);
                 }
@@ -10289,7 +10289,7 @@ fn workspace_upload_refusal(rel: &str, error: &chan_workspace::ChanError) -> Res
 /// lost and an upload whose folder moved wrote nothing at the path, but a
 /// create that copied into a destination it made, and lost it to another
 /// writer before the copy was proved, did write there.
-pub(super) fn upload_write_conflict(rel: &str, current_mtime_ns: Option<i64>) -> Response {
+pub(crate) fn upload_write_conflict(rel: &str, current_mtime_ns: Option<i64>) -> Response {
     err_code(
         StatusCode::CONFLICT,
         format!(
@@ -11909,7 +11909,7 @@ mod write_tests {
     #[test]
     fn multipart_upload_handlers_never_collect_file_fields() {
         let workspace_route = include_str!("files.rs");
-        let terminal_route = include_str!("transfer.rs");
+        let terminal_route = include_str!("../../routes/transfer.rs");
         let collecting_pattern = concat!("let bytes = match field.", "bytes().await");
         let collecting_text_pattern = concat!("field.", "text().await");
         assert!(
@@ -11927,7 +11927,7 @@ mod write_tests {
     #[test]
     fn route_table_delegates_streaming_limits_to_semantic_sinks() {
         // The tenants' routes are registered in the path gate's host module.
-        let route_table = include_str!("../path_gate/host.rs");
+        let route_table = include_str!("../host.rs");
         // Four semantic sinks own the streaming limit, so this enumeration keeps the global count tied to reviewed routes.
         let semantic_sink_mounts = [
             (
@@ -11978,7 +11978,7 @@ mod write_tests {
         // exact quoted mount literals in the file that registers the tenants'
         // routes, which it first shows to be that file by the mounts the
         // alias stood for.
-        let route_table = include_str!("../path_gate/host.rs");
+        let route_table = include_str!("../host.rs");
         for mount in [
             r#""/api/fs""#,
             r#""/api/fs/upload""#,
@@ -15405,7 +15405,7 @@ struct TurnedDelete {
 ///    lease go at once, takes the way back and is the answer.
 /// 5. Still with no await: the watcher's note of the folder for `window`,
 ///    under the exclusive lease, then the removal's job ([`remove_folder`]),
-///    handed that lease through a holder ([`DropOnPool`](super::DropOnPool)),
+///    handed that lease through a holder ([`DropOnPool`](crate::routes::DropOnPool)),
 ///    which owns it until its downgrade. The wait for that job is the only
 ///    await this task makes while the exclusive lease lives. A job the pool
 ///    never ran gives the lease back, which is let go here at once, never by
@@ -15488,7 +15488,7 @@ async fn delete_folder(
         reservation,
         plan,
     } = turned;
-    let removing = super::DropOnPool::new(exclusive)
+    let removing = crate::routes::DropOnPool::new(exclusive)
         .into_pool_job("delete a folder", {
             let (workspace, path) = (Arc::clone(workspace), path.to_owned());
             move |exclusive| remove_folder(&workspace, &path, exclusive, &plan, reservation)
@@ -15496,7 +15496,7 @@ async fn delete_folder(
         .await;
     let (lease, removed) = match removing {
         Ok(removed) => removed,
-        Err(super::PoolJobFailed { failed, held }) => {
+        Err(crate::routes::PoolJobFailed { failed, held }) => {
             if let Some(held) = held {
                 drop(held.into_inner());
             }
@@ -15820,7 +15820,7 @@ async fn settle_deleted_folder(
 /// gone ([`delete_folder`]), and of a staged delete that issued its removal,
 /// once its cleanup has ended ([`delete_staged`]): one job of the blocking
 /// pool that owns the delete's fenced value
-/// ([`DropOnPool`](super::DropOnPool)) forgets the path ([`forget_deleted`])
+/// ([`DropOnPool`](crate::routes::DropOnPool)) forgets the path ([`forget_deleted`])
 /// with the tree and every key free,
 /// waiting for the graph's and the index's locks no longer than
 /// [`DELETE_FORGET_WAIT`], and drops the fenced value once that has
@@ -15833,7 +15833,7 @@ async fn forget_under_claim(
     path: &str,
     fenced: crate::state::FencedPaths,
 ) {
-    let forgotten = super::DropOnPool::new(fenced)
+    let forgotten = crate::routes::DropOnPool::new(fenced)
         .into_pool_job("forget a deleted folder", {
             let (workspace, path) = (Arc::clone(workspace), path.to_owned());
             move |fenced| {
@@ -15842,7 +15842,7 @@ async fn forget_under_claim(
             }
         })
         .await;
-    if let Err(super::PoolJobFailed {
+    if let Err(crate::routes::PoolJobFailed {
         held: Some(held), ..
     }) = forgotten
     {
@@ -15919,7 +15919,7 @@ struct StagedDelete<R> {
 ///    inventory ([`verify_turned_delete`]), a refusal letting the lease go
 ///    at once and taking the way back; the watcher's note of `path` for
 ///    `window`; then the publication's job ([`publish_staged_removal`]),
-///    handed the lease through a holder ([`DropOnPool`](super::DropOnPool))
+///    handed the lease through a holder ([`DropOnPool`](crate::routes::DropOnPool))
 ///    and the stage taken out of the parked job, which stays parked with
 ///    its slot. The job turns the lease shared once the removal has
 ///    answered, whatever it answered, a folder's exclusive one by its
@@ -16034,7 +16034,7 @@ async fn delete_staged(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
         .expect("a staged delete's job holds its stage from its staging to its publication");
-    let publishing = super::DropOnPool::new(lease)
+    let publishing = crate::routes::DropOnPool::new(lease)
         .into_pool_job("publish a staged delete", {
             let (workspace, path) = (Arc::clone(workspace), path.to_owned());
             move |lease: PublishLease| {
@@ -16045,7 +16045,7 @@ async fn delete_staged(
         .await;
     let (lease, published) = match publishing {
         Ok(published) => published,
-        Err(super::PoolJobFailed { failed, held }) => {
+        Err(crate::routes::PoolJobFailed { failed, held }) => {
             if let Some(held) = held {
                 drop(held.into_inner());
             }
@@ -16332,7 +16332,7 @@ async fn plan_staged_removal(
         chan_workspace::Result<chan_workspace::RemovalPlan>,
         Option<std::time::SystemTime>,
     ),
-    super::BlockingTaskFailed,
+    crate::routes::BlockingTaskFailed,
 > {
     run_blocking("delete plan", {
         let workspace = Arc::clone(workspace);
@@ -16775,14 +16775,14 @@ enum StagedCleanup {
     /// its trash entry unlisted, until the workspace is opened again.
     Stopped(String),
     /// A batch's or the release's job did not return.
-    Failed(super::BlockingTaskFailed),
+    Failed(crate::routes::BlockingTaskFailed),
 }
 
 impl StagedCleanup {
     /// A cleanup whose job did not return: a lease the pool gave back in its
     /// holder, never having run the job, is let go here at once.
-    fn failed(failed: super::PoolJobFailed<crate::path_gate::Lease>) -> Self {
-        let super::PoolJobFailed { failed, held } = failed;
+    fn failed(failed: crate::routes::PoolJobFailed<crate::path_gate::Lease>) -> Self {
+        let crate::routes::PoolJobFailed { failed, held } = failed;
         if let Some(held) = held {
             drop(held.into_inner());
         }
@@ -16825,7 +16825,7 @@ async fn clean_up_staged_delete(
                 "the path gate was busy at the three admissions of a batch".into(),
             );
         };
-        let batch = super::DropOnPool::new(lease)
+        let batch = crate::routes::DropOnPool::new(lease)
             .into_pool_job("remove a staged delete's batch", {
                 let workspace = Arc::clone(workspace);
                 move |lease| {
@@ -16861,7 +16861,7 @@ async fn clean_up_staged_delete(
             "the path gate was busy at the three admissions of the release".into(),
         );
     };
-    let released = super::DropOnPool::new(lease)
+    let released = crate::routes::DropOnPool::new(lease)
         .into_pool_job("release a staged delete", {
             let workspace = Arc::clone(workspace);
             move |lease| {
@@ -17604,7 +17604,7 @@ struct MoveRenamed {
 /// under the exclusive lease, each next to its rename. A test build's
 /// exclusive seam, once per item (`move_exclusive_hold`), the one await made
 /// under that lease. Then the rename job ([`rename_plans`]), handed the lease
-/// through a holder ([`DropOnPool`](super::DropOnPool)), the reservation, the
+/// through a holder ([`DropOnPool`](crate::routes::DropOnPool)), the reservation, the
 /// preview and the cutoff, `renamed` told of each plan it renamed. A job the
 /// pool never ran gives the lease back, which is let go here at once, never
 /// by its holder's own drop, and the reservation and the preview go with the
@@ -17666,7 +17666,7 @@ async fn rename_sealed_move(
         move_exclusive_hold::run(workspace.root(), &item.from).await;
     }
     let plans = std::mem::take(&mut turned.plans);
-    let renaming = super::DropOnPool::new(exclusive).into_pool_job(label, {
+    let renaming = crate::routes::DropOnPool::new(exclusive).into_pool_job(label, {
         let workspace = Arc::clone(workspace);
         move |exclusive| {
             rename_plans(
@@ -17688,7 +17688,7 @@ async fn rename_sealed_move(
             plans,
             renames,
         }),
-        Err(super::PoolJobFailed { failed, held }) => {
+        Err(crate::routes::PoolJobFailed { failed, held }) => {
             let never_ran = match held {
                 Some(held) => {
                     drop(held.into_inner());
@@ -17718,7 +17718,7 @@ async fn rename_sealed_move(
 /// ([`MOVE_CUTOFF`]), and one admission wait from the rollback's start, so a
 /// move its cutoff refused still has one try to take them back and one with
 /// time left keeps up to three; and one job of the blocking pool, handed
-/// that lease through a holder ([`DropOnPool`](super::DropOnPool)), takes
+/// that lease through a holder ([`DropOnPool`](crate::routes::DropOnPool)), takes
 /// them back ([`take_back_folders`]). A last admission busy leaves them, and
 /// so does a take-back job that does not return, each logged at warn: one
 /// the pool never ran gives its lease back, which is let go here at once,
@@ -17757,7 +17757,7 @@ async fn roll_back_move(
         }
         match reentered {
             Some(lease) => {
-                let taken_back = super::DropOnPool::new(lease)
+                let taken_back = crate::routes::DropOnPool::new(lease)
                     .into_pool_job("take back a move's folders", {
                         let workspace = Arc::clone(workspace);
                         move |lease| {
@@ -17767,7 +17767,7 @@ async fn roll_back_move(
                         }
                     })
                     .await;
-                if let Err(super::PoolJobFailed { held, .. }) = taken_back {
+                if let Err(crate::routes::PoolJobFailed { held, .. }) = taken_back {
                     if let Some(held) = held {
                         drop(held.into_inner());
                     }
@@ -19918,7 +19918,7 @@ async fn copy_workspace_batch(
 struct PreparedCopy {
     plan: TransferPlan,
     sources: Vec<chan_workspace::CopySource>,
-    folder: super::DropOnPool<chan_workspace::CopyFolder>,
+    folder: crate::routes::DropOnPool<chan_workspace::CopyFolder>,
     fenced: crate::state::FencedPaths,
 }
 
@@ -19962,7 +19962,7 @@ async fn open_copy_folder(
     workspace: &Arc<chan_workspace::Workspace>,
     dir: &str,
     lease: &crate::path_gate::Lease,
-) -> Result<super::DropOnPool<chan_workspace::CopyFolder>, Response> {
+) -> Result<crate::routes::DropOnPool<chan_workspace::CopyFolder>, Response> {
     let opened = run_blocking("open a copy's folder", {
         let (workspace, dir, cover) = (Arc::clone(workspace), dir.to_owned(), lease.share());
         move || {
@@ -19973,7 +19973,7 @@ async fn open_copy_folder(
     })
     .await;
     match opened {
-        Ok(Ok(folder)) => Ok(super::DropOnPool::new(folder)),
+        Ok(Ok(folder)) => Ok(crate::routes::DropOnPool::new(folder)),
         Ok(Err(error)) => Err(err_from(&error)),
         Err(failed) => Err(failed.into_response()),
     }
@@ -20033,7 +20033,7 @@ struct ParkedCopies {
 /// the workspace's filesystem: a lane worker drops them in place, and a
 /// runtime thread, where a lane that has shut down leaves them, hands them
 /// to the blocking pool.
-type ParkedCopy = super::DropOnPool<ParkedCopies>;
+type ParkedCopy = crate::routes::DropOnPool<ParkedCopies>;
 
 /// A copy's staging, its job resumed on a lane worker with nothing of the
 /// path gate held but the copy's fences, and no session or registry lock
@@ -20110,7 +20110,7 @@ impl CopyPublication {
     /// Publish the claimed copy on the blocking pool
     /// ([`publish_staged_copies`]) and answer it. The parked value is taken
     /// out of the claimed job and reaches one job through its holder
-    /// ([`DropOnPool::into_pool_job`](super::DropOnPool::into_pool_job)),
+    /// ([`DropOnPool::into_pool_job`](crate::routes::DropOnPool::into_pool_job)),
     /// which owns the lease beside it ([`HeldCopies`]). Once a job that ran
     /// has ended, the claimed job is let go, holding nothing staged, and a
     /// lane worker releases its slot; then the tracking. A job that did not
@@ -20144,7 +20144,7 @@ impl CopyPublication {
             .await;
         let response = match published {
             Ok(response) => response,
-            Err(super::PoolJobFailed { failed, held }) => {
+            Err(crate::routes::PoolJobFailed { failed, held }) => {
                 if let Some(held) = held {
                     claimed.put_back(held);
                 }
@@ -20395,7 +20395,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_precondition_refusals_have_code_and_fields() {
-        super::super::refusal_tests::assert_refusal(
+        crate::routes::refusal_tests::assert_refusal(
             write_precondition_response(
                 StatusCode::CONFLICT,
                 Some(1_234_567_890),
@@ -20417,7 +20417,7 @@ mod tests {
         )
         .await;
         // A document session's refusal names its object beside its version.
-        super::super::refusal_tests::assert_refusal(
+        crate::routes::refusal_tests::assert_refusal(
             write_precondition_response(
                 StatusCode::CONFLICT,
                 Some(1_234_567_890),
@@ -20439,7 +20439,7 @@ mod tests {
             }),
         )
         .await;
-        super::super::refusal_tests::assert_refusal(
+        crate::routes::refusal_tests::assert_refusal(
             write_precondition_response(StatusCode::PRECONDITION_REQUIRED, None, None, false),
             StatusCode::PRECONDITION_REQUIRED,
             serde_json::json!({
@@ -38223,8 +38223,7 @@ mod text_safety_tests {
             let (_made, _) = asked_to_make(&workspace, "new", {
                 let (state, frozen) = (Arc::clone(&state), Arc::clone(&frozen));
                 move || {
-                    *frozen.lock().unwrap() =
-                        Some(crate::routes::metadata::EditorFreeze::new(&state));
+                    *frozen.lock().unwrap() = Some(crate::routes::EditorFreeze::new(&state));
                 }
             });
             let answer = answered(&state, "POST", uri, body).await;
@@ -38287,7 +38286,7 @@ mod text_safety_tests {
             state.gate.test_attempts() > before
         })
         .await;
-        let freeze = crate::routes::metadata::EditorFreeze::new(&state);
+        let freeze = crate::routes::EditorFreeze::new(&state);
         drop(other);
         let answer = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
@@ -45042,7 +45041,7 @@ mod text_safety_tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             // A turn-off's hold: the editors frozen, the session closed, the
             // workspace's cell let go.
-            let frozen = crate::routes::metadata::EditorFreeze::new(&state);
+            let frozen = crate::routes::EditorFreeze::new(&state);
             drop(page);
             state
                 .doc_sessions
@@ -45935,7 +45934,7 @@ mod text_safety_tests {
                         Lands::Stop => stop.send(true).unwrap(),
                         Lands::BothFrozen => {
                             *frozen.lock().unwrap() =
-                                Some(Box::new(crate::routes::metadata::EditorFreeze::new(&state)));
+                                Some(Box::new(crate::routes::EditorFreeze::new(&state)));
                         }
                         Lands::DrawingsFrozen => {
                             *frozen.lock().unwrap() = Some(Box::new(state.scene_sessions.freeze()));
@@ -46644,8 +46643,7 @@ mod text_safety_tests {
                 workspace.root(),
                 "a.md",
                 Box::new(move || {
-                    *frozen.lock().unwrap() =
-                        Some(crate::routes::metadata::EditorFreeze::new(&state));
+                    *frozen.lock().unwrap() = Some(crate::routes::EditorFreeze::new(&state));
                 }),
             );
         }
@@ -50437,7 +50435,7 @@ mod text_safety_tests {
         workspace.write_text("c.md", "sea\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
         let before = page.session().http_read_view();
-        let frozen = crate::routes::metadata::EditorFreeze::new(&state);
+        let frozen = crate::routes::EditorFreeze::new(&state);
         let batch = under_admission(
             &state,
             &[],
@@ -53313,7 +53311,7 @@ mod text_safety_tests {
         let file = std::fs::read_to_string(root.path().join("a.md")).ok();
         let after = (state.self_writes.origin("a.md"), held_by_gate(&state));
         let frozen = {
-            let _freeze = crate::routes::metadata::EditorFreeze::new(&state);
+            let _freeze = crate::routes::EditorFreeze::new(&state);
             let (status, answer) = http(
                 &state,
                 "POST",
@@ -59651,7 +59649,7 @@ mod text_safety_tests {
         });
         at_rewrite_of("second.md", at).await;
         let before = state.gate.test_attempts();
-        let freeze = crate::routes::metadata::EditorFreeze::new(&state);
+        let freeze = crate::routes::EditorFreeze::new(&state);
         release.send(()).unwrap();
         let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
@@ -59716,7 +59714,7 @@ mod text_safety_tests {
         });
         at_rewrite_of("index.md", at).await;
         let before = state.gate.test_attempts();
-        let freeze = crate::routes::metadata::EditorFreeze::new(&state);
+        let freeze = crate::routes::EditorFreeze::new(&state);
         release.send(()).unwrap();
         let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
@@ -59787,7 +59785,7 @@ mod text_safety_tests {
             let moving = move_t(&state);
             let held = held_before_moved(&mut at, &moving).await;
             let before = state.gate.test_attempts();
-            let freeze = held.then(|| crate::routes::metadata::EditorFreeze::new(&state));
+            let freeze = held.then(|| crate::routes::EditorFreeze::new(&state));
             let _ = release.send(());
             let moved = move_answer(moving).await;
             let reading = (
@@ -59820,7 +59818,7 @@ mod text_safety_tests {
                 None
             };
             let before = state.gate.test_attempts();
-            let freeze = held.then(|| crate::routes::metadata::EditorFreeze::new(&state));
+            let freeze = held.then(|| crate::routes::EditorFreeze::new(&state));
             let _ = release.send(());
             let moved = move_answer(moving).await;
             let reading = (
@@ -61716,7 +61714,7 @@ mod workspace_upload_ordering_tests {
         let session = Arc::clone(handle.session());
         let mut frozen = None;
         let response = replace_held_on_its_session(&fx, "a.md", &session, b"mine\n", || {
-            frozen = Some(crate::routes::metadata::EditorFreeze::new(&fx.state));
+            frozen = Some(crate::routes::EditorFreeze::new(&fx.state));
         })
         .await;
         let retry = response.headers().contains_key(header::RETRY_AFTER);
@@ -61798,7 +61796,7 @@ mod workspace_upload_ordering_tests {
                 stop.send(true).unwrap();
                 None
             } else {
-                Some(crate::routes::metadata::EditorFreeze::new(&fx.state))
+                Some(crate::routes::EditorFreeze::new(&fx.state))
             };
             let mut answers = Vec::new();
             for rel in ["stored.md", "live.md"] {

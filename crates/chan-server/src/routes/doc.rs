@@ -5138,7 +5138,7 @@ pub(crate) mod tests {
     #[test]
     fn recovery_persistence_stays_off_ack_path_and_never_rejects_mutation() {
         let scene = include_str!("scene.rs");
-        let files = include_str!("files.rs");
+        let files = include_str!("../path_gate/http/files.rs");
         let ack_path_write = ["persist", "recovery"].join("_");
         assert!(!scene.contains("\"recovery-write\""));
         assert!(!scene.contains(&ack_path_write));

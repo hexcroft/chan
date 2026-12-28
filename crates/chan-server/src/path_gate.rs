@@ -189,7 +189,7 @@ pub(crate) mod scene_sessions;
 #[cfg(test)]
 pub(crate) mod witness;
 
-pub(crate) use http::{endpoint, Row};
+pub(crate) use http::{endpoint, files, Row};
 
 /// How long one admission may wait, its contention retries included.
 pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(1);

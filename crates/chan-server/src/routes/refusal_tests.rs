@@ -19,7 +19,7 @@ const BAD_PATH: &str = "the request path does not match what this route accepts"
 const NO_BOUNDARY: &str = "the multipart request has no valid boundary";
 const MISASSEMBLED: &str = "this route cannot read its request";
 
-pub(super) async fn assert_refusal(response: Response, status: StatusCode, expected: Value) {
+pub(crate) async fn assert_refusal(response: Response, status: StatusCode, expected: Value) {
     assert_eq!(response.status(), status);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE),

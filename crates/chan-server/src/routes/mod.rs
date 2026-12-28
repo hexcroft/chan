@@ -8,7 +8,7 @@
 //! `library::installed_launcher_router`, and `devserver::build_devserver_app`.
 
 #[cfg(test)]
-mod announce_hold;
+pub(crate) mod announce_hold;
 #[cfg(test)]
 mod announce_tests;
 mod attachments;
@@ -23,7 +23,7 @@ pub(crate) mod doc;
 mod drafts;
 mod excluded_dirs;
 mod extensions;
-mod files;
+use crate::path_gate::files;
 mod fs_graph;
 mod graph;
 mod health;
@@ -39,7 +39,7 @@ mod open;
 mod preferences;
 mod preflight;
 #[cfg(test)]
-mod refusal_tests;
+pub(crate) mod refusal_tests;
 mod report;
 mod reports_toggle;
 // pub(crate) so the server-side scene-session authority (registry,
@@ -74,7 +74,7 @@ mod window;
 // control socket's library rows.
 pub(crate) mod windows;
 mod workspace;
-mod ws;
+pub(crate) mod ws;
 #[cfg(test)]
 mod ws_close_tests;
 
@@ -98,8 +98,8 @@ where
 /// cancelled it before it ran. It answers as a JSON 500 carrying the
 /// route's label.
 pub(crate) struct BlockingTaskFailed {
-    label: &'static str,
-    error: JoinError,
+    pub(crate) label: &'static str,
+    pub(crate) error: JoinError,
 }
 
 impl BlockingTaskFailed {
@@ -350,6 +350,8 @@ pub use mentions::api_get_mentions;
 pub(crate) use metadata::install_test_session_close_gate;
 #[cfg(all(test, unix))]
 pub(crate) use metadata::on_test_cell_fill;
+#[cfg(test)]
+pub(crate) use metadata::EditorFreeze;
 pub use metadata::{
     answers_unsaved_text, removal_refusal_sentence, unsaved_text_words, unwritten_text_sentence,
 };
@@ -521,7 +523,7 @@ pub(crate) fn test_set_editor_socket_grace(root: &std::path::Path, grace: std::t
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::future::Future;
     use std::sync::Arc;
@@ -605,7 +607,7 @@ mod tests {
     }
 
     /// True when `text` is how a cancelled task's `JoinError` displays.
-    pub(super) fn is_cancelled_task(text: &str) -> bool {
+    pub(crate) fn is_cancelled_task(text: &str) -> bool {
         text.strip_prefix("task ")
             .and_then(|rest| rest.strip_suffix(" was cancelled"))
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
@@ -628,7 +630,7 @@ mod tests {
     }
 
     /// State for a served workspace: a workspace cell with its indexer.
-    pub(super) fn served_state() -> (TempDir, TempDir, Arc<AppState>) {
+    pub(crate) fn served_state() -> (TempDir, TempDir, Arc<AppState>) {
         let cfg = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
@@ -732,10 +734,10 @@ mod tests {
 
     /// Bounds a wait for a step a test holds, or for an answer: a green run
     /// ends it at once, and one that deadlocks never does.
-    pub(super) const HOLD_BOUND: Duration = Duration::from_secs(30);
+    pub(crate) const HOLD_BOUND: Duration = Duration::from_secs(30);
 
     /// Bounds a blocking spawn that must return.
-    pub(super) const BLOCKING_SPAWN_BOUND: Duration = Duration::from_secs(5);
+    pub(crate) const BLOCKING_SPAWN_BOUND: Duration = Duration::from_secs(5);
 
     /// Drive `future` to its end with `handle` on a thread of its own, as a
     /// worker of that runtime polls a task when the runtime's shutdown
@@ -743,7 +745,7 @@ mod tests {
     /// not drop it, and it is polled for as long as it touches no timer and
     /// no IO of that runtime. The thread sends what the future answered; a
     /// test joins it only once it has.
-    pub(super) fn driven_on_a_thread<F>(
+    pub(crate) fn driven_on_a_thread<F>(
         handle: &tokio::runtime::Handle,
         future: F,
     ) -> (
@@ -765,7 +767,7 @@ mod tests {
     /// Whether a blocking spawn on `handle`, from a thread of its own,
     /// returns within [`BLOCKING_SPAWN_BOUND`]. A spawn that waits leaves
     /// its thread behind, unjoined.
-    pub(super) fn a_blocking_spawn_returns(handle: &tokio::runtime::Handle) -> bool {
+    pub(crate) fn a_blocking_spawn_returns(handle: &tokio::runtime::Handle) -> bool {
         let (spawned, spawning) = std::sync::mpsc::channel();
         let other = {
             let handle = handle.clone();
@@ -783,7 +785,7 @@ mod tests {
 
     /// Whether `ready` holds within `bound`, looked at by a thread that
     /// drives no runtime, which yields between looks.
-    pub(super) fn holds_within(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    pub(crate) fn holds_within(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
         let start = std::time::Instant::now();
         loop {
             if ready() {
