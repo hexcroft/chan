@@ -1157,6 +1157,10 @@ export class SceneSession {
   /// The frames past the hello the current socket has brought: a move
   /// answered at Done is word of the move only as the first.
   private answersOnSocket = 0;
+  /// Whether a snapshot on the current socket echoed the board's id at the
+  /// path it dialed (`takesBoardEcho`), one held for the no-file rule's wait
+  /// included, which leaves the socket with no snapshot taken.
+  private echoedOnSocket = false;
   private closedByUs = false;
   private retryStopped = false;
   /// Whether the session stopped for its life's stop (`haltStopped`), as
@@ -2825,10 +2829,18 @@ export class SceneSession {
   /// no server admitted: the life runs as a legacy board from here on. Any
   /// other snapshot stops the board (`stopOnRecord`). Answers whether the
   /// snapshot may be taken.
+  ///
+  /// A first snapshot held for the no-file rule's wait leaves the socket with
+  /// none taken, so the next one on it is judged here too. Once the socket
+  /// echoed the id, one that names no id at the path dialed is the snapshot
+  /// a resolution in any window fans to every socket of the file, and it is
+  /// taken; another id or another path is judged as a first.
   private takesBoardEcho(f: Extract<ServerFrame, { type: "snapshot" }>): boolean {
     const optIn = this.optIn!;
+    if (this.echoedOnSocket && f.client === undefined && f.path === optIn.path) return true;
     if (f.client === optIn.client && f.path === optIn.path) {
       this.record.admitted = true;
+      this.echoedOnSocket = true;
       return true;
     }
     if (f.client === undefined && f.path === optIn.path && !this.record.admitted && !this.holdsWork()) {
@@ -3005,6 +3017,7 @@ export class SceneSession {
     this.closeSocket();
     this.sawFrameOnSocket = false;
     this.answersOnSocket = 0;
+    this.echoedOnSocket = false;
     const optIn = this.boardDial();
     // A board that follows a move dials its current phase.
     const path = this.record.follow?.target ?? this.path;
@@ -4019,6 +4032,10 @@ class RecordFollow {
   private sawFrame = false;
   /// The frames past the hello the current socket has brought.
   private answers = 0;
+  /// Whether a snapshot on the current socket echoed the board's id at the
+  /// path it dialed, one held for the no-file rule's wait included
+  /// (`onSnapshot`).
+  private echoedOnSocket = false;
   private backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   /// Holds the first-frame timer, then the post-hello snapshot timer, or the
@@ -4085,6 +4102,7 @@ class RecordFollow {
     this.attempts += 1;
     this.sawFrame = false;
     this.answers = 0;
+    this.echoedOnSocket = false;
     const path = record.follow!.target;
     let ws: WebSocket;
     try {
@@ -4260,12 +4278,20 @@ class RecordFollow {
   /// nothing until the no-file rule's bound has passed with no `removed`: a
   /// file whose time no token carries. Then one at the path the tab is at
   /// proves the file there, and one at a destination proves the move.
+  ///
+  /// During that wait the next snapshot on the socket is read here too. Once
+  /// the socket echoed the id, one that names no id at the path dialed is
+  /// the snapshot a resolution in any window fans to every socket of the
+  /// file, and it is read in the held snapshot's place; another id or
+  /// another path is judged as a first.
   private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>): void {
     const record = this.record;
-    if ((f.client !== record.client || f.path !== this.dialedPath) && !this.takesLegacy(f)) {
+    const fanned = this.echoedOnSocket && f.client === undefined && f.path === this.dialedPath;
+    if (!fanned && (f.client !== record.client || f.path !== this.dialedPath) && !this.takesLegacy(f)) {
       stopRecord(record);
       return;
     }
+    if (f.client === record.client && f.path === this.dialedPath) this.echoedOnSocket = true;
     // The echo is the server's binding of the id, as a session's first
     // snapshot's is (`takesBoardEcho`), whether the scene holds a file or
     // not: a session the life takes during the no-file wait resumes the id,

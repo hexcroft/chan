@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A drawing's board that a move this page asks for captures as its request goes out acts on the move's answer through that capture alone: the session that held the board, or none, and the board's client id. A board that opts in to move frames takes the legacy rekey, keeping its id, from an item that moved with no intent recorded, and the session its host takes at the destination resumes that id there; any other word that the item may have moved (a durable intent, an older server's answer with no items, an answer the page cannot stand on, no answer at all) has the board look its file up at the path it is at, with its id and resume=1, on its session or, with none, on its tab life's own socket, and never retargets it. A board stopped for its life while the move is out takes nothing from the answer. A board opened, reopened or reloaded after the send, and one at the destination, are untouched, and a legacy board takes today's rekey with no opt-in. A board in Source whose move gets no answer finds its file gone through its record's own lookup, keeping the typed text and writing nothing. A record's lookup whose first snapshot echoes the board's id admits the life at once, a scene that holds no file included, so a session taken while that scene waits on the no-file rule resumes the id. A key a session of the life keeps claimed after it stopped retrying is the life's work, so the record's lookup snapshot that echoes nothing stops the board rather than running it legacy. Once the record runs the life legacy, its dials opt in to nothing and a move frame on its socket is no word of a move.
+// A drawing's board that a move this page asks for captures as its request goes out acts on the move's answer through that capture alone: the session that held the board, or none, and the board's client id. A board that opts in to move frames takes the legacy rekey, keeping its id, from an item that moved with no intent recorded, and the session its host takes at the destination resumes that id there; any other word that the item may have moved (a durable intent, an older server's answer with no items, an answer the page cannot stand on, no answer at all) has the board look its file up at the path it is at, with its id and resume=1, on its session or, with none, on its tab life's own socket, and never retargets it. A board stopped for its life while the move is out takes nothing from the answer. A board opened, reopened or reloaded after the send, and one at the destination, are untouched, and a legacy board takes today's rekey with no opt-in. A board in Source whose move gets no answer finds its file gone through its record's own lookup, keeping the typed text and writing nothing. A record's lookup whose first snapshot echoes the board's id admits the life at once, a scene that holds no file included, so a session taken while that scene waits on the no-file rule resumes the id. A key a session of the life keeps claimed after it stopped retrying is the life's work, so the record's lookup snapshot that echoes nothing stops the board rather than running it legacy. Once the record runs the life legacy, its dials opt in to nothing and a move frame on its socket is no word of a move. While the record's echoed lookup snapshot with no file time waits on the no-file rule, a later snapshot on that lookup that names no id at the old path, which a resolution in any window sends to every socket of the file, stands in its place and stops nothing; a lookup dialed after that one was lost is judged by its own first snapshot.
 //
 // Through the real tab, store and scene modules, the move's request answered by hand, the scene sockets fakes, on fake time.
 
@@ -1306,6 +1306,45 @@ describe("an opted-in board whose move is answered before its first snapshot", (
       unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
       line: readTab(tab.id)?.saveError != null,
     }).toEqual({ dial: followDial(A, client), handed: false, unsaved: true, line: true });
+  });
+
+  test.each([
+    ["then a snapshot naming no id at the old path with a file time on that lookup, as a resolution in any window sends one to every socket of the file: the board does not stop, so the tab shows no save line and does not read unsaved, and back on its canvas its session dials the old path with the same id and resume=1", "fanned"],
+    ["and nothing more on that lookup: past the no-file bound the board does not stop, so the tab shows no save line and does not read unsaved, and back on its canvas its session dials the old path with the same id and resume=1 (control)", "none"],
+    ["then a snapshot that echoes its id at the old path with a file time on that lookup: the board does not stop, so the tab shows no save line and does not read unsaved, and back on its canvas its session dials the old path with the same id and resume=1 (control)", "echoed"],
+  ] as const)("in Source, its move answered by a server that names no items and its record's lookup echoed at the old path with no file time, %s", async (_case, how) => {
+    const tab = installBoard();
+    const { client } = greetedBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("older");
+    const lookup = recordLookup(client);
+    lookup.frame(echoedSnapshot(lookup, [], { mtime_ns: null }));
+    if (how !== "none") lookup.frame(sceneSnapshot([], { path: A, mtime_ns: "1234", ...(how === "echoed" ? { client } : {}) }));
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 2_500);
+    const atLookup = { line: readTab(tab.id)?.saveError ?? null, unsaved: readTab(tab.id)?.unresolvedLiveSave === true };
+    readTab(tab.id)!.mode = "canvas";
+    sceneBoardBack(readTab(tab.id)!);
+    const dials = sceneSockets.length;
+    hostAcquires(tab);
+
+    expect({ atLookup, dialed: sceneSockets.slice(dials).map(dialOf) }).toEqual({ atLookup: { line: null, unsaved: false }, dialed: [followDial(A, client)] });
+  });
+
+  test("in Source, its move answered by a server that names no items and its record's lookup echoed at the old path with no file time, then that lookup lost: the record's next lookup dials the old path with the same id and resume=1, and its first snapshot naming no id at that path stops the board, so the tab reads unsaved with its line (control)", async () => {
+    const tab = installBoard();
+    const { client } = greetedBoard(tab);
+    toSource(tab);
+    const move = await sendMove();
+    await move.answer("older");
+    const lookup = recordLookup(client);
+    lookup.frame(echoedSnapshot(lookup, [], { mtime_ns: null }));
+    lookup.closeFromServer(1006);
+    const next = recordLookup(client);
+    next.frame(sceneSnapshot([], { path: A, mtime_ns: "1234" }));
+    await settle();
+
+    expect({ unsaved: readTab(tab.id)?.unresolvedLiveSave === true, line: readTab(tab.id)?.saveError != null }).toEqual({ unsaved: true, line: true });
   });
 
   test.each([
