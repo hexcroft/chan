@@ -51,6 +51,7 @@ import {
   reopenClosedTab,
   saveTabByPerson,
   setTabContentByPerson,
+  UNRESOLVED_LIVE_PUSH_REASON,
   type FileTab,
 } from "./tabs.svelte";
 
@@ -1712,6 +1713,49 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect({ inWait, pastBound: pushedOn(next), shown: hands().at(-1)?.appState })
       .toEqual({ inWait: [], pastBound: [{ ...GREEN, ...GRID }], shown: { ...GREEN, ...GRID } });
+  });
+
+  /// A live board with red picked and that push acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then, where `flushed`, a clean flush naming a file time on that socket; then the board leaves for Source, blue is typed there and a Cmd+S is sent: the files route, the tab, the next socket, the file time the tab had before the loss, and on the Cmd+S's turn whether the socket stayed, the writes and the file times they name, whether the person is asked and the save line.
+  async function sourceSaveAcrossHold(flushed: boolean) {
+    const route = filesRoute(WRITTEN);
+    const tab = installBoard();
+    const { canvas, sock } = liveBoard(tab);
+    const tokenAtLoss = readTab(tab.id)?.savedMtimeNs;
+    pick(canvas, RED);
+    sock.frame({ type: "push-ok", changed: true, version: 2 });
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
+    if (flushed) next.frame({ type: "flush", dirty: false, mtime_ns: "123000" });
+    toSource(tab);
+    const kept = !next.closedByClient;
+    typeBlue(tab);
+    void saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    const atSave = { kept, puts: [...route.puts], tokens: [...route.tokens], asked: confirmState.open, line: readTab(tab.id)?.saveError ?? null };
+    return { route, tab, next, tokenAtLoss, atSave };
+  }
+
+  test("a live board's pick acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then a clean flush naming a file time on that socket, and the board left for Source: no socket is kept, and the first Cmd+S of the text typed there writes it at once naming the flush's file time, with no save line and no question", async () => {
+    const { atSave } = await sourceSaveAcrossHold(true);
+
+    expect(atSave).toEqual({ kept: false, puts: [{ path: A, text: BLUE_TEXT }], tokens: ["123000"], asked: false, line: null });
+  });
+
+  test("a live board's pick acked as changing the scene and not yet written, its socket lost and the next one's echoed first snapshot with no file time held for the removal, with no flush on that socket, and the board left for Source: the socket stays for the pick's flush, so the first Cmd+S of the text typed there writes nothing and says the live push is not confirmed; once the socket's wait ends with no flush it is closed and the tab reads unsaved, and the next Cmd+S writes the text naming the file time the tab had before the loss (control)", async () => {
+    const { route, tab, next, tokenAtLoss, atSave } = await sourceSaveAcrossHold(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const afterWait = { open: !next.closedByClient, unsaved: markedUnsaved(tab), puts: route.puts.length };
+    await cmdS(tab);
+
+    expect({ atSave, afterWait, puts: route.puts, tokens: route.tokens }).toEqual({
+      atSave: { kept: true, puts: [], tokens: [], asked: false, line: UNRESOLVED_LIVE_PUSH_REASON },
+      afterWait: { open: false, unsaved: true, puts: 0 },
+      puts: [{ path: A, text: BLUE_TEXT }],
+      tokens: [tokenAtLoss],
+    });
   });
 });
 

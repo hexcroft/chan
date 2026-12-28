@@ -3818,6 +3818,14 @@ export class SceneSession {
     // reopened under its id, which lets it go as it leaves for Source, is
     // another life, and the push says nothing of that tab's save, close or
     // base.
+    //
+    // A flush held behind a first snapshot kept for its file came on this
+    // socket before the release, and a session let go takes nothing of that
+    // snapshot or of the frames behind it (below). What the flush says of
+    // the file stands all the same, as when such a flush was read at once:
+    // the file's time a save from Source names, and whether the authority
+    // holds anything unwritten, which decides whether the socket stays.
+    for (const f of this.noFileDeferred) if (f.type === "flush") this.onFlush(f);
     const flushOfOwnPush = this.serverDirty && this.boardAdopted && !this.handedUnwritten;
     const awaitAnswer = untilAnswered && this.record.follow === null && (this.pushInFlight || flushOfOwnPush) &&
       this.liveTab !== null && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
