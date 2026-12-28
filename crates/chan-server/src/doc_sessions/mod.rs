@@ -11305,6 +11305,11 @@ impl DocSession {
             // No look read the bytes of a file it could not open or read, so
             // no request chose over them, whatever its marker matches.
             if looked.as_ref().is_some_and(|looked| looked.unreadable) {
+                drop(st);
+                tracing::warn!(
+                    path = %self.path,
+                    "an overwrite's file cannot be opened or read; the overwrite is refused"
+                );
                 return Err(DocRefusal::Unreadable.into());
             }
             if !chosen.finds(looked.as_ref().map(|looked| &looked.found), held) {
@@ -11459,10 +11464,9 @@ impl DocSession {
         }
         // The draft's lifecycle is held through the flush, its settle and
         // the record step.
-        let judged = side.judged.is_some();
         let (written, captured, io) =
             flush_with_held(self, workspace, self_writes, side, self_write, held, io).await;
-        let (settled, io) = if judged && !written {
+        let (settled, io) = if !written {
             self.settle_unpublished(workspace, self_writes, io).await
         } else {
             (None, io)
@@ -17851,12 +17855,13 @@ async fn flush_session_locked(
 /// from the capture through the intent and let go for the write. No intent
 /// is settled first, since the overwrite settled its own before its decision
 /// and its recheck refuses any in the slot, and nothing is tried a second
-/// time: an unjudged publication's `WriteConflict` is reconciled, the
-/// reconcile taking the changed file in as the conflict's side for the person
-/// to choose over again. Answers, as [`flush_session_locked`] does, whether
-/// the file holds the text, with the version and the history the capture
-/// took; none where the session held no conflict to capture, which writes
-/// nothing.
+/// time: every overwrite is judged, so its intent is guarded, a
+/// `WriteConflict` is a failure like any other ([`publish`]), and the intent
+/// of a publication that did not land is settled by its caller's one look
+/// ([`DocSession::settle_unpublished`]). Answers, as [`flush_session_locked`]
+/// does, whether the file holds the text, with the version and the history
+/// the capture took; none where the session held no conflict to capture,
+/// which writes nothing.
 async fn flush_with_held(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
@@ -17870,7 +17875,6 @@ async fn flush_with_held(
         self_writes.cancel(self_write);
         return (false, None, io);
     };
-    let expected_mtime_ns = job.expected_mtime_ns;
     let cover = io.cover();
     let task = tokio::spawn(flush_task_held(
         Arc::clone(session),
@@ -17896,21 +17900,11 @@ async fn flush_with_held(
     match flushed {
         FlushWrite::Written => (true, Some(captured), io),
         // A write that may have put its text at the name keeps its
-        // reservation.
-        FlushWrite::Failed { committed } => {
-            if !committed {
-                self_writes.cancel(self_write);
-            }
-            (false, Some(captured), io)
-        }
-        // The compare-and-swap of an unjudged publication met a file changed
-        // since the conflict's time: the reconcile takes it in, its read
-        // forced where the time still matches, since the echo guard would
-        // take a matching time for the session's own write.
-        FlushWrite::Conflict { current_mtime_ns } => {
+        // reservation. A judged publication answers a `WriteConflict` as a
+        // failure that put nothing there, never as a conflict to reconcile.
+        FlushWrite::Failed { committed: true } => (false, Some(captured), io),
+        FlushWrite::Failed { committed: false } | FlushWrite::Conflict { .. } => {
             self_writes.cancel(self_write);
-            let force_read = current_mtime_ns == expected_mtime_ns;
-            let io = reconcile_session_locked(session, workspace, force_read, io).await;
             (false, Some(captured), io)
         }
     }
@@ -35795,10 +35789,11 @@ mod tests {
 
         /// Pause the next proof of a draft in `fx`'s store at the sync of its
         /// primary file ([`chan_workspace::draft_hold::PRIMARY_SYNCING`]), as a
-        /// reload proves its draft again under the draft's lifecycle: the
-        /// receiver hears the sync is there, and the sync waits until the
-        /// sender is used or dropped, so a test that panics lets it go.
-        fn pause_at_draft_sync(
+        /// resolution (a reload or an overwrite) proves its draft again under
+        /// the draft's lifecycle: the receiver hears the sync is there, and the
+        /// sync waits until the sender is used or dropped, so a test that
+        /// panics lets it go.
+        pub(super) fn pause_at_draft_sync(
             fx: &Fixture,
         ) -> (
             tokio::sync::oneshot::Receiver<()>,
@@ -48514,7 +48509,7 @@ mod tests {
         /// that are no text are judged from the first look's handle and kept
         /// whole as a draft, and are overwritten as the file that look read.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn an_overwrite_over_a_side_its_look_cannot_read_goes_by_the_files_time() {
+        async fn an_overwrite_over_a_side_its_look_cannot_read_is_refused() {
             use std::os::unix::fs::PermissionsExt;
             #[derive(Clone, Copy, Debug, PartialEq)]
             enum Row {
@@ -50059,6 +50054,7 @@ mod tests {
     /// A conflict's overwrite keeps the conflict until its file is published.
     #[cfg(unix)]
     mod overwrite_keeps {
+        use super::census::pause_at_draft_sync;
         use super::flush_intent::{
             bounded, intent_in_store, journal_kinds, note, reached, store_name, At, WriterSeam,
         };
@@ -53701,31 +53697,6 @@ mod tests {
             );
         }
 
-        /// Pause the next proof of a draft in `fx`'s store at the sync of its
-        /// primary file ([`chan_workspace::draft_hold::PRIMARY_SYNCING`]), as a
-        /// resolution proves its draft again under the draft's lifecycle: the
-        /// receiver hears the sync is there, and the sync waits until the
-        /// sender is used or dropped, so a test that panics lets it go.
-        fn paused_at_draft_sync(
-            fx: &Fixture,
-        ) -> (
-            tokio::sync::oneshot::Receiver<()>,
-            std::sync::mpsc::Sender<()>,
-        ) {
-            let (entered, at_sync) = tokio::sync::oneshot::channel();
-            let (release, released) = std::sync::mpsc::channel::<()>();
-            chan_workspace::draft_hold::on_step(
-                fx.workspace.drafts_dir(),
-                chan_workspace::draft_hold::PRIMARY_SYNCING,
-                move |_| {
-                    let _ = entered.send(());
-                    let _ = released.recv();
-                    Ok(())
-                },
-            );
-            (at_sync, release)
-        }
-
         /// Whether `told` hears, within ten seconds, that what it waits for
         /// was reached.
         async fn heard_within(told: tokio::sync::oneshot::Receiver<()>) -> bool {
@@ -53812,7 +53783,7 @@ mod tests {
             let fx = Arc::new(fixture(&[(name, BASE)]));
             let (handle, _frames, session) = conflicted(&fx, name).await;
             let chosen = named(&session);
-            let (at_sync, release) = paused_at_draft_sync(&fx);
+            let (at_sync, release) = pause_at_draft_sync(&fx);
             let first = choosing_whole(&session, &fx, chosen);
             let paused = heard_within(at_sync).await;
             let pushed = push(&handle, &fx, 2, json!([17, [0, "!"]])).await;
@@ -53991,7 +53962,7 @@ mod tests {
                 } else {
                     ChosenOver::UNNAMED
                 };
-                let (at_sync, release) = paused_at_draft_sync(&fx);
+                let (at_sync, release) = pause_at_draft_sync(&fx);
                 let overwrite = choosing_whole(&session, &fx, chosen);
                 let paused = heard_within(at_sync).await;
                 let pushed = push(&handle, &fx, 3, json!([16, [0, "three", ""]])).await;
@@ -54065,7 +54036,7 @@ mod tests {
                 let (reached, answered, put, failures) = match arm {
                     "text side replaced" => {
                         let (_handle, _frames, session) = conflicted(&fx, name).await;
-                        let (at_sync, release) = paused_at_draft_sync(&fx);
+                        let (at_sync, release) = pause_at_draft_sync(&fx);
                         let overwrite = overwriting_whole(&session, &fx);
                         let reached = heard_within(at_sync).await;
                         let looked = std::fs::metadata(&at).unwrap().modified().unwrap();
