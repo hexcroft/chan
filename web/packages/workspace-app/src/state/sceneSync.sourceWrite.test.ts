@@ -1865,6 +1865,13 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect(tabWord(tab)).toEqual({ token: tokenAtLoss, version: 4, line: DOC_SAVE_SENTENCES.stoppedUnwritten, unsaved: true });
   });
+
+  test("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, then a peer's update naming a new element at a later version on that socket, and the server closes the session: the tab names the update's version, reads unsaved and its save line says the server did not confirm writing the scene", () => {
+    const { tab, next, tokenAtLoss } = framesHeldOnNextSocket([{ type: "update", version: 4, elements: [sceneElement("peer")], appState: GREEN }], false);
+    next.frame({ type: "closed" });
+
+    expect(tabWord(tab)).toEqual({ token: tokenAtLoss, version: 4, line: DOC_SAVE_SENTENCES.stoppedUnwritten, unsaved: true });
+  });
 });
 
 describe("a board's claims when a write of its text from Source lands nowhere", () => {
