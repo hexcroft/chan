@@ -237,7 +237,8 @@ async fn restart(copy: &Fixture, epoch: &str, head: u64, base: u64, disk: u64, c
             Settle::Published {
                 version: V,
                 overwrite: false,
-                owed: false
+                owed: false,
+                fanned: true
             }
         );
         let st = session.lock_state();

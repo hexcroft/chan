@@ -8704,6 +8704,8 @@ impl DocSession {
             version,
             overwrite: standing.overwrite,
             owed: held.is_none_or(|held| held.slot.intent.is_some()),
+            // `finish_flush` above told every page.
+            fanned: true,
         }
     }
 
@@ -9783,7 +9785,8 @@ impl DocSession {
     /// The rest of a reload, under the state lock: log `changes`, which turn
     /// the authority into the disk text (None when it already is that text),
     /// re-root the baseline at the disk text, leave the session clean and
-    /// tell every attachment.
+    /// tell every attachment: the change where there is one, the conflict's
+    /// end where the session held one, then a `flush`.
     fn commit_reload_locked(
         &self,
         st: &mut DocState,
@@ -9794,7 +9797,6 @@ impl DocSession {
     ) {
         let disk_hash = content_hash(&disk_text);
         let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
-        let changed = changes.is_some();
         if let Some(changes) = changes {
             self.replace_locked(st, DISK_CLIENT, disk_text.clone(), changes);
         }
@@ -9817,31 +9819,13 @@ impl DocSession {
             let frame = ended_conflict_frame(disk_stat.mtime_ns);
             st.fan(&frame);
         }
-        if changed {
-            // The $disk update already carried the content; the flush
-            // frame lands the clean state and the adopted CAS token.
-            let frame = flush_frame(st);
-            st.fan(&frame);
-        } else {
-            self.notify_unchanged(st, Some(flush_frame(st)));
-        }
-    }
-
-    /// A named replica may have unsent edits. An unsolicited snapshot would
-    /// replace its base without settling them. Overwrite already sent the
-    /// flush at publication, whereas an equal-text reload owes it here.
-    fn notify_unchanged(&self, st: &DocState, named_flush: Option<String>) {
-        let mut snapshot = None;
-        for sink in st.attaches.values() {
-            if sink.client.is_some() {
-                if let Some(frame) = &named_flush {
-                    sink.outbox.send(frame.clone());
-                }
-            } else {
-                let frame = snapshot.get_or_insert_with(|| snapshot_frame(self, st));
-                sink.outbox.send(frame.clone());
-            }
-        }
+        // Every page hears the same frames, and none a snapshot: a named
+        // replica may have unsent edits, whose base a snapshot would replace
+        // without settling them. The $disk update, where the text changed,
+        // already carried the content; the flush frame lands the clean state
+        // and the adopted CAS token.
+        let frame = flush_frame(st);
+        st.fan(&frame);
     }
 
     /// Resolve a conflict in favor of the live authority: write the session's
@@ -9857,11 +9841,15 @@ impl DocSession {
     /// it names against that intent's version and this session's object,
     /// [`Resolution::Stale`] where it names another and else
     /// [`Resolution::Resolved`], noting no flush error and writing no second
-    /// intent. Any other intent that still stands, published or not known,
-    /// fails the request as a flush error, with no second intent written;
-    /// one gone with no publication (withdrawn, or superseded by what a
-    /// reconcile found) leaves the request to go on over the conflict it
-    /// finds. While `editors` is frozen,
+    /// intent. A `Resolved` answer tells every page one `flush` of the state
+    /// the session holds where that settlement told them nothing, the
+    /// record's cleanup its only work, and nothing more where it told them
+    /// the conflict's end and the flush (`fanned`); a `Stale` one tells them
+    /// nothing of its own. Any other intent that still stands, published or
+    /// not known, fails the request as a flush error, with no second intent
+    /// written; one gone with no publication (withdrawn, or superseded by
+    /// what a reconcile found) leaves the request to go on over the conflict
+    /// it finds. While `editors` is frozen,
     /// and once a close took the session, the session takes nothing, and so
     /// it does where it no longer holds what the person chose over (`chosen`,
     /// [`Resolution::Stale`]): a version it has passed, another object, or,
@@ -9878,8 +9866,9 @@ impl DocSession {
     /// version on and every record written meanwhile is a conflicted record
     /// that carries the intent. A publication ends the conflict where the
     /// baseline is adopted ([`Self::finish_flush`]), its pages told that, then
-    /// the flush, then a snapshot for unnamed pages. The request answers
-    /// `Resolved`. A
+    /// the flush, and the request answers `Resolved` and tells them nothing
+    /// more: no page is sent a snapshot, whose text would replace a named
+    /// replica's base without settling the edits it has not sent. A
     /// write answered `No` withdraws its intent and leaves the conflict as it
     /// was, a `WriteConflict` not tried again (its reconcile takes the changed
     /// file in as the conflict's side, and the person chooses again), and one
@@ -9930,13 +9919,14 @@ impl DocSession {
         // An overwrite whose file the settle found published, earlier or by
         // its own publication, where no conflict is held after it: the
         // version it captured is what landed, which the request is judged
-        // against.
+        // against, with whether that settle told the pages of it.
         let landed = match settled {
             Settle::Published {
                 version,
                 overwrite: true,
+                fanned,
                 ..
-            } if self.conflict_baseline().is_none() => Some(version),
+            } if self.conflict_baseline().is_none() => Some((version, fanned)),
             _ => None,
         };
         if settled.stands() && landed.is_none() {
@@ -9967,11 +9957,17 @@ impl DocSession {
                 SessionState::Conflicted(conflict) => Some(conflict),
                 _ => None,
             };
-            if let Some(version) = landed {
+            if let Some((version, fanned)) = landed {
                 if chosen.passed_by(version, Some(&st.image.id)) {
                     return Ok(Resolution::Stale);
                 }
-                self.notify_unchanged(&st, None);
+                // A settlement that cleaned the record up and adopted
+                // nothing told no page of the publication: the flush says
+                // the state the session holds.
+                if !fanned {
+                    let frame = flush_frame(&st);
+                    st.fan(&frame);
+                }
                 return Ok(Resolution::Resolved);
             }
             if chosen.passed_by(st.image.version, Some(&st.image.id))
@@ -10015,16 +10011,27 @@ impl DocSession {
         self.persist_pending_recovery_under(workspace, io.cover())
             .await;
         // A judged overwrite on record whose one look found its bytes at the
-        // name landed after all: the conflict ended where they were adopted.
-        let landed = matches!(
-            settled,
+        // name landed after all: the conflict ended where they were adopted,
+        // with whether that settle told the pages of it.
+        let landed = match settled {
             Some(Settle::Published {
                 overwrite: true,
+                fanned,
                 ..
-            })
-        ) && self.conflict_baseline().is_none();
-        if written || landed {
-            self.notify_unchanged(&self.lock_state(), None);
+            }) if self.conflict_baseline().is_none() => Some(fanned),
+            _ => None,
+        };
+        // A write that landed told every page the conflict's end and the
+        // flush at its publication ([`Self::finish_flush`]), and so did a
+        // settle that adopted the bytes; one that found them published
+        // already and only cleaned the record up told none, and the flush
+        // says the state the session holds.
+        if written || landed.is_some() {
+            if landed == Some(false) {
+                let st = self.lock_state();
+                let frame = flush_frame(&st);
+                st.fan(&frame);
+            }
             return Ok(Resolution::Resolved);
         }
         match settled {
@@ -15918,13 +15925,21 @@ enum Settle {
     Gone,
     /// The intent's file is published, by an earlier attempt whose
     /// settlement was owed or by a publication of this settle: the version
-    /// it was, whether it was a conflict's overwrite, and whether its
+    /// it was, whether it was a conflict's overwrite, whether its
     /// settlement is still owed, the slot still holding it, so that the
-    /// flush takes no capture.
+    /// flush takes no capture, and whether this settle told every page of
+    /// the publication (`fanned`).
     Published {
         version: u64,
         overwrite: bool,
         owed: bool,
+        /// Whether this settle's publication or adoption of the bytes ran
+        /// [`DocSession::finish_flush`], which tells every page the
+        /// conflict's end where it ended one, then the flush. A settle that
+        /// found the intent published by an earlier attempt runs only the
+        /// record's cleanup and tells no page anything, so a request that
+        /// answers by what landed owes its pages that flush.
+        fanned: bool,
     },
     /// The intent stands, and whether its bytes reached the file is not
     /// known: the flush takes no capture.
@@ -16384,11 +16399,14 @@ async fn settle_held(
                 .step_and_clean(held, workspace, Recording::Always)
                 .await;
             let owed = held.is_none_or(|held| held.slot.intent.is_some());
+            // The attempt that published it told the pages then; this
+            // settle cleans the record up and tells them nothing.
             (
                 Settle::Published {
                     version,
                     overwrite,
                     owed,
+                    fanned: false,
                 },
                 io,
             )
@@ -16443,7 +16461,11 @@ async fn standing_intent(session: &Arc<DocSession>) -> Option<Standing> {
 }
 
 /// What `session`'s slot holds of an intent once a settle has acted: none,
-/// a published one whose settlement is owed, or one not known published.
+/// a published one whose settlement is owed, or one not known published. No
+/// settle that answers this published it: a publication of its own answers
+/// for itself ([`republish`]), and none of the steps that end here (a look,
+/// a reconcile, a publication that did not land) runs
+/// [`DocSession::finish_flush`], so a published one told no page of it.
 async fn intent_left(session: &DocSession) -> Settle {
     match session.record_slot.lock().await.intent.as_deref() {
         None => Settle::Gone,
@@ -16456,6 +16478,7 @@ async fn intent_left(session: &DocSession) -> Settle {
             version: intent.version,
             overwrite: *overwrite,
             owed: true,
+            fanned: false,
         },
         Some(_) => Settle::Unknown,
     }
@@ -16810,11 +16833,14 @@ async fn republish(
     match written {
         FlushWrite::Written => {
             let owed = intent_left(session).await != Settle::Gone;
+            // The publication's success ran `finish_flush`, which told every
+            // page.
             return (
                 Settle::Published {
                     version,
                     overwrite,
                     owed,
+                    fanned: true,
                 },
                 io,
             );
@@ -20548,9 +20574,10 @@ mod tests {
             assert_eq!(frames[1]["type"], "flush", "overwrite={overwrite}");
             assert_eq!(frames[1]["dirty"], false);
             let old = drain(&mut legacy);
-            assert_eq!(old.len(), if overwrite { 3 } else { 2 });
-            assert_eq!(old.last().unwrap()["type"], "snapshot");
-            assert_eq!(old.last().unwrap()["doc"], local);
+            assert_eq!(
+                old, frames,
+                "overwrite={overwrite}: the unnamed page hears what the named page hears"
+            );
 
             replica.pull(0, Some("other"));
             let pulled = drain(&mut named);
@@ -20593,12 +20620,11 @@ mod tests {
         );
         assert_eq!(fx.workspace.read_text("a.md").unwrap(), local);
         let frames = drain(&mut rx);
-        assert_eq!(frames.len(), 3);
+        assert_eq!(frames.len(), 2, "{frames:?}");
         assert_eq!(frames[0]["type"], "conflict");
         assert_eq!(frames[0]["active"], false);
         assert_eq!(frames[1]["type"], "flush");
-        assert_eq!(frames[2]["type"], "snapshot");
-        assert_eq!(frames[2]["doc"], local);
+        assert_eq!(frames[1]["dirty"], false);
     }
 
     #[tokio::test]
@@ -22444,7 +22470,8 @@ mod tests {
             Resolution::Resolved
         );
         collect(&mut rxa);
-        // An unchanged reload answers with a snapshot.
+        // An unchanged reload keeps the object: its pages hear a `flush`,
+        // which names none.
         assert_eq!(
             ha.session()
                 .reload_from_disk(
@@ -41729,7 +41756,8 @@ mod tests {
                         Settle::Published {
                             version: 1,
                             overwrite: false,
-                            owed: false
+                            owed: false,
+                            fanned: true
                         },
                         2,
                         None,
@@ -42866,7 +42894,7 @@ mod tests {
         /// of it outstanding, and the file found holding `disk` (gone for
         /// none) by the pass that settles it. With the page's handle and its
         /// frames, drained.
-        async fn protected(
+        pub(super) async fn protected(
             fx: &Fixture,
             name: &str,
             disk: Option<&str>,
@@ -47361,8 +47389,8 @@ mod tests {
         /// `No` leaves the session in its conflict over the side it held,
         /// sends no `conflict` frame, only the failure, and leaves no intent
         /// in the store. A published one ends the conflict: the `conflict`
-        /// frame that says so comes before the `flush` frame, then the
-        /// snapshot.
+        /// frame that says so comes before the `flush` frame, and nothing
+        /// follows them.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_tells_its_pages_nothing_before_its_file_is_published() {
             for fails in [true, false] {
@@ -47405,7 +47433,7 @@ mod tests {
                     )
                 } else {
                     (
-                        vec!["conflict off", "flush", "snapshot"],
+                        vec!["conflict off", "flush"],
                         (Resolution::Resolved, "clean", false, HEAD.to_string(), None),
                     )
                 };
@@ -48212,9 +48240,10 @@ mod tests {
         /// call keeps its intent, maybe published, and its conflict, and
         /// answers `Failed`. A second request meanwhile settles that intent
         /// first: its look finds the side the intent was captured over, so it
-        /// publishes the intent's bytes again, which ends the conflict, and
-        /// the request, naming nothing else, answers `Resolved` with a
-        /// snapshot and writes no second intent.
+        /// publishes the intent's bytes again, which ends the conflict, its
+        /// pages told that and then the flush, and the request, naming
+        /// nothing else, answers `Resolved`, tells them nothing more and
+        /// writes no second intent.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_second_overwrite_over_an_unknown_answer_writes_no_second_intent() {
             let name = "unknown-then-again.md";
@@ -48257,11 +48286,7 @@ mod tests {
                     None,
                     "clean",
                     None,
-                    vec![
-                        "conflict off".to_string(),
-                        "flush".to_string(),
-                        "snapshot".to_string()
-                    ],
+                    vec!["conflict off".to_string(), "flush".to_string()],
                     None,
                 ),
                 "((the first answer, note, session, intent in the store), the second answer, \
@@ -48297,7 +48322,8 @@ mod tests {
         /// A request over an overwrite whose file was published and whose
         /// settlement was not done settles it first: with the conflict ended,
         /// the choice the request names has landed, and it answers
-        /// `Resolved`.
+        /// `Resolved`, its pages told the flush the session holds, which the
+        /// settlement, the record's cleanup alone, did not tell them.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_overwrite_over_its_own_published_intent_answers_resolved() {
             let name = "published-then-asked-again.md";
@@ -48339,7 +48365,7 @@ mod tests {
                     Resolution::Resolved,
                     None,
                     "missing".to_string(),
-                    vec!["snapshot".to_string()],
+                    vec!["flush".to_string()],
                     HEAD.to_string(),
                 ),
                 "((the first answer, its settlement's removal failed, note, session, record), \
@@ -48587,7 +48613,8 @@ mod tests {
         /// settlement was owed is judged against what landed: its settle
         /// lands the settlement, and it answers `Stale` where it names another
         /// version than the one that overwrite captured, or another session
-        /// object, and `Resolved` with a snapshot where it names what landed.
+        /// object, telling its pages nothing, and `Resolved` with a flush
+        /// where it names what landed.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_request_over_a_landed_overwrite_answers_by_what_it_names() {
             let mut answers = Vec::new();
@@ -48648,7 +48675,7 @@ mod tests {
                         Resolution::Resolved,
                         None,
                         "missing".to_string(),
-                        vec!["snapshot".to_string()]
+                        vec!["flush".to_string()]
                     ),
                 ],
                 "(what the second request names, its answer, the note, the record, frames)"
@@ -48658,7 +48685,7 @@ mod tests {
         /// A request over an overwrite whose file was published, whose
         /// settlement fails again at the request's settle, answers by what
         /// landed: naming that overwrite's version and this session's object
-        /// it answers `Resolved` with a snapshot and notes no flush error. The
+        /// it answers `Resolved` with a flush and notes no flush error. The
         /// session stays clean, the intent noted published and the session due
         /// for the flusher's tick. A copy of the workspace and the store taken
         /// then holds what a copy taken after the first request's answer holds,
@@ -48749,7 +48776,7 @@ mod tests {
                 (
                     Resolution::Resolved,
                     true,
-                    vec!["snapshot".to_string()],
+                    vec!["flush".to_string()],
                     None,
                     (None, true),
                     Some(IntentNote::Published),
@@ -49190,26 +49217,29 @@ mod tests {
                 assert!(failed.load(Ordering::SeqCst) > 0);
                 assert_eq!(note(&session), Some(IntentNote::Published));
                 assert_eq!(seam.seen().0, 2);
-                let snapshots = drain(&mut frames)
-                    .iter()
-                    .filter(|frame| frame["type"] == "snapshot")
-                    .count();
-                answers.push((version, answer, snapshots));
+                answers.push((version, answer, told(drain(&mut frames))));
             }
+            // The republication that landed told the pages the conflict's end
+            // and the flush; neither answer tells them more.
+            let republished = vec!["conflict off".to_string(), "flush".to_string()];
             assert_eq!(
                 answers,
-                [(3, Resolution::Stale, 0), (2, Resolution::Resolved, 1)],
-                "(version named, answer, snapshots)"
+                [
+                    (3, Resolution::Stale, republished.clone()),
+                    (2, Resolution::Resolved, republished),
+                ],
+                "(version named, answer, frames)"
             );
         }
 
         /// A second request over an overwrite answered `Unknown` after its
         /// rename settles that intent first, in the request: its look finds
         /// the intent's bytes and publishes them again, which lands and ends
-        /// the conflict. The request is judged by what it names against what
-        /// landed: `Resolved` with a snapshot where it names that, `Stale`
-        /// where it names another version, and neither writes a second
-        /// intent. Where the republication is refused again the request fails
+        /// the conflict, its pages told that and then the flush. The request
+        /// is judged by what it names against what landed: `Resolved` where it
+        /// names that, `Stale` where it names another version, and neither
+        /// tells the pages more or writes a second intent. Where the
+        /// republication is refused again the request fails
         /// as a write not settled, the intent standing, the conflict held and
         /// no second intent written.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -49281,7 +49311,7 @@ mod tests {
                     landed(
                         "what landed",
                         Resolution::Resolved,
-                        &["conflict off", "flush", "snapshot"]
+                        &["conflict off", "flush"]
                     ),
                     landed(
                         "another version",
@@ -49302,6 +49332,219 @@ mod tests {
                 ],
                 "(what the second request names, its answer, publications, the session, \
                  note, intent in the store, journal frames, frames, the failure told last)"
+            );
+        }
+
+        /// A named page's attach to `name`'s session in `fx`, as a replica
+        /// attaches with no position: the handle and its frames, the attach's
+        /// own drained.
+        async fn named_page(
+            fx: &Fixture,
+            name: &str,
+        ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+            let mut handle = bounded(path_gate::top_level(fx.registry.attach_request(
+                &fx.workspace,
+                name,
+                "w-named",
+                AttachRequest {
+                    client: Some("replica"),
+                    resume: None,
+                    base: None,
+                    snapshot: false,
+                    wire: false,
+                    admit_by: None,
+                },
+                &fx.self_writes,
+            )))
+            .await
+            .expect("fixture: the named page's attach");
+            let mut frames = handle.take_frames();
+            drain(&mut frames);
+            (handle, frames)
+        }
+
+        /// Every frame of `frames` in words, in order: `conflict on` or
+        /// `conflict off`, `flush` or `flush error`, and any other by its
+        /// type.
+        fn every_frame(frames: Vec<Value>) -> Vec<String> {
+            frames
+                .iter()
+                .map(|frame| match frame["type"].as_str() {
+                    Some("conflict") if frame["active"] == true => "conflict on".to_string(),
+                    Some("conflict") => "conflict off".to_string(),
+                    Some("flush") if frame["error"].is_string() => "flush error".to_string(),
+                    kind => kind.unwrap_or("untyped").to_string(),
+                })
+                .collect()
+        }
+
+        /// No resolution sends a page a snapshot: a named page and an unnamed
+        /// one hear the same frames, in order, at the end of each. A reload
+        /// that changes the text sends its `updates`, the conflict's end and
+        /// a `flush`; one that changes nothing sends the conflict's end where
+        /// the session held one, then a `flush`, over a clean session too. An
+        /// overwrite sends the conflict's end and the `flush` at its
+        /// publication and nothing more, and so does a judged one whose
+        /// writer did not know, at the look that found its bytes, after the
+        /// failure that answer told. A request over an overwrite that landed
+        /// before it sends one `flush` of the session's state where the
+        /// settlement that landed it sent nothing, the record's cleanup its
+        /// only work, and nothing more where that settlement published the
+        /// intent again and sent the conflict's end and the `flush`. A
+        /// request refused for naming another version than the one that
+        /// landed sends nothing of its own.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn resolutions_send_no_snapshot_to_any_peer() {
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Row {
+                ChangedReload,
+                EqualReload,
+                CleanReload,
+                Overwrite,
+                JudgedLanded,
+                OverCleanup,
+                OverAdoption,
+                RefusedOverCleanup,
+                RefusedOverAdoption,
+            }
+            let rows = [
+                Row::ChangedReload,
+                Row::EqualReload,
+                Row::CleanReload,
+                Row::Overwrite,
+                Row::JudgedLanded,
+                Row::OverCleanup,
+                Row::OverAdoption,
+                Row::RefusedOverCleanup,
+                Row::RefusedOverAdoption,
+            ];
+            let mut seen = Vec::new();
+            for (n, row) in rows.into_iter().enumerate() {
+                let name: &'static str = Box::leak(format!("told-{n}.md").into_boxed_str());
+                let text = if row == Row::JudgedLanded {
+                    "hello"
+                } else {
+                    BASE
+                };
+                let fx = Arc::new(fixture(&[(name, text)]));
+                let (_handle, mut unnamed, session) = match row {
+                    Row::CleanReload => {
+                        let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+                        drain(&mut frames);
+                        let session = Arc::clone(handle.session());
+                        (handle, frames, session)
+                    }
+                    Row::JudgedLanded => {
+                        super::judged_guard::protected(&fx, name, Some("other")).await
+                    }
+                    _ => conflicted(&fx, name).await,
+                };
+                let (_named, mut named) = named_page(&fx, name).await;
+                // What landed before the request: an overwrite whose
+                // settlement's record steps fail, or whose writer does not
+                // know after its rename, which a judged overwrite's writer
+                // answers too.
+                let cleanup = matches!(row, Row::OverCleanup | Row::RefusedOverCleanup);
+                let adoption = matches!(row, Row::OverAdoption | Row::RefusedOverAdoption);
+                let failing = cleanup.then(|| {
+                    failing_every(
+                        &fx,
+                        &[Stage::Unlink, Stage::PublishStart],
+                        store_name(name, "json"),
+                    )
+                });
+                let _seam =
+                    (adoption || row == Row::JudgedLanded).then(|| AfterRename::new(&fx, name));
+                let chosen = if cleanup || adoption {
+                    let as_shown = shown(&session);
+                    let first = bounded(choosing(&session, &fx, as_shown.clone()))
+                        .await
+                        .unwrap();
+                    let landed = if cleanup {
+                        (Resolution::Resolved, Some(IntentNote::Published), "clean")
+                    } else {
+                        (
+                            Resolution::Failed,
+                            Some(IntentNote::MaybePublished),
+                            "conflicted",
+                        )
+                    };
+                    assert_eq!(
+                        (first, note(&session), state_word(&session)),
+                        landed,
+                        "{row:?}: fixture: (the first overwrite's answer, the note, the session)"
+                    );
+                    if matches!(row, Row::RefusedOverCleanup | Row::RefusedOverAdoption) {
+                        ChosenOver {
+                            version: Some(1),
+                            ..as_shown
+                        }
+                    } else {
+                        as_shown
+                    }
+                } else {
+                    ChosenOver::UNNAMED
+                };
+                drop(failing);
+                if row == Row::EqualReload {
+                    fx.external_write(name, HEAD);
+                }
+                drain(&mut unnamed);
+                drain(&mut named);
+                let answer = match row {
+                    Row::ChangedReload | Row::EqualReload | Row::CleanReload => {
+                        Ok(bounded(session.reload_from_disk(
+                            &fx.workspace,
+                            &fx.self_writes,
+                            fx.registry.freezes(),
+                            &chosen,
+                        ))
+                        .await)
+                    }
+                    Row::Overwrite | Row::JudgedLanded => {
+                        bounded(session.overwrite_conflict(
+                            &fx.workspace,
+                            &fx.self_writes,
+                            fx.registry.freezes(),
+                            &chosen,
+                        ))
+                        .await
+                    }
+                    _ => Ok(bounded(choosing(&session, &fx, chosen)).await.unwrap()),
+                };
+                seen.push((
+                    row,
+                    answer,
+                    every_frame(drain(&mut named)),
+                    every_frame(drain(&mut unnamed)),
+                ));
+            }
+            let expected: Vec<_> = rows
+                .into_iter()
+                .map(|row| {
+                    let (answer, heard): (Resolution, &[&str]) = match row {
+                        Row::ChangedReload => {
+                            (Resolution::Resolved, &["updates", "conflict off", "flush"])
+                        }
+                        Row::EqualReload | Row::Overwrite | Row::OverAdoption => {
+                            (Resolution::Resolved, &["conflict off", "flush"])
+                        }
+                        Row::CleanReload | Row::OverCleanup => (Resolution::Resolved, &["flush"]),
+                        Row::JudgedLanded => (
+                            Resolution::Resolved,
+                            &["flush error", "conflict off", "flush"],
+                        ),
+                        Row::RefusedOverCleanup => (Resolution::Stale, &[]),
+                        Row::RefusedOverAdoption => (Resolution::Stale, &["conflict off", "flush"]),
+                    };
+                    let heard: Vec<String> = heard.iter().map(|word| word.to_string()).collect();
+                    (row, Ok(answer), heard.clone(), heard)
+                })
+                .collect();
+            assert_eq!(
+                seen, expected,
+                "(the resolution, its answer, the frames the named page heard, those the \
+                 unnamed page heard)"
             );
         }
 
