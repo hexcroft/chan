@@ -1157,6 +1157,9 @@ export class SceneSession {
   private answersOnSocket = 0;
   private closedByUs = false;
   private retryStopped = false;
+  /// Whether the session stopped for its life's stop (`haltStopped`), as
+  /// against a stop of its own (`stopRetrying`).
+  private halted = false;
   private backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
   private reconnectAttempts = 0;
   private droppedAt = 0;
@@ -2074,18 +2077,12 @@ export class SceneSession {
     }
   }
 
-  /// End a pending lingered release now, as its linger's end would. A
-  /// session with no release pending, its canvas still bound, stays.
-  endLinger(): void {
-    if (this.releaseTimer !== null) this.destroy();
-  }
-
-  /// The person chose the file's text over a stop of this session's life,
-  /// its canvas still bound (`bufferEnded`). The stop closed the socket a
-  /// push of this session's was left in doubt on, so no answer can come, and
-  /// the text chosen decides it: the file holds the push, or the person gave
-  /// it up. Its outcome is known from here, and neither a close nor this
-  /// session's release holds the tab's save for it.
+  /// The person chose the file's text over a stop of this session's life
+  /// (`bufferEnded`), which lets the session go at once next. The stop
+  /// closed the socket a push of this session's was left in doubt on, so no
+  /// answer can come, and the text chosen decides it: the file holds the
+  /// push, or the person gave it up. Its outcome is known from here, and
+  /// neither a close nor this session's release holds the tab's save for it.
   settleStoppedPush(): void {
     this.clearPushInFlight("settled");
   }
@@ -2442,6 +2439,16 @@ export class SceneSession {
   /// Whether this session was made for the tab life `record` is of.
   isOfRecord(record: BoardRecord): boolean {
     return this.record === record;
+  }
+
+  /// Whether this session stopped for its life's stop and that stop has
+  /// ended since: a chosen Reload installed the file's text, and the life's
+  /// next dial mints an id of its own, which this session, halted, never
+  /// dials. A session that stopped on its own (`stopRetrying`: the server
+  /// closed it or refused it for good) and one whose life's stop still
+  /// stands (a pane move, a failed Reload) have not.
+  outlivedStop(): boolean {
+    return this.halted && !this.record.stopped;
   }
 
   /// A write of the tab's text landed, or a session took it and could not
@@ -2833,6 +2840,7 @@ export class SceneSession {
   /// tab reads unsaved with its line, its text there to download.
   private haltStopped(): void {
     this.retryStopped = true;
+    this.halted = true;
     this.clearReconnectTimer();
     this.clearAttachTimer();
     this.releaseUnaccepted();
@@ -4424,9 +4432,10 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
   // it, holds that closed life's record, its stop and its id included.
   // Where this life takes a session, that one is let go at once below,
   // writing nothing into this life's tab (`SceneSession.liveTab`), and this
-  // life dials a session of its own.
+  // life dials a session of its own. Nor is one halted by a stop of this
+  // life that a chosen Reload has ended: it would never dial again.
   const lifeRecord = boardRecords.get(tab.tabLifetimeId);
-  if (existing?.path === tab.path && lifeRecord !== undefined && existing.isOfRecord(lifeRecord)) {
+  if (existing?.path === tab.path && lifeRecord !== undefined && existing.isOfRecord(lifeRecord) && !existing.outlivedStop()) {
     existing.retain();
     return existing;
   }
@@ -4627,22 +4636,20 @@ registerLiveSessionKind({
   bufferEnded(tabId: string) {
     const life = liveFileTabById(tabId)?.tabLifetimeId;
     const record = life === undefined ? undefined : boardRecords.get(life);
-    // A session of the stopped life let go with the linger ends first, so a
-    // remount at once takes a fresh session, as one past the linger does,
-    // and what its end hands on of a push of its own goes with the buffer.
-    // So does the hold that end puts on the tab's save for a push it left in
-    // doubt, which the install lifted before this hook ran: the stop closed
-    // the push's socket, so no answer can come, and the text the person
-    // chose holds nothing of the push. A session still on its canvas is not
-    // ended here: it settles the push itself, or its release later, at a
-    // switch to Source or a close, would hold the save for it again.
+    // A session of the stopped life, on its canvas or let go with the
+    // linger, is halted and never dials again: it goes at once, so the
+    // canvas, now or at a remount, takes a fresh session that dials with
+    // the id the life mints next. What its end hands on of a push of its own
+    // goes with the buffer. It settles the push it left in doubt first, so
+    // its end puts no hold on the tab's save for it: the stop closed the
+    // push's socket, so no answer can come, and the text the person chose
+    // holds nothing of the push.
     if (record?.stopped === true) {
       const session = registry.get(tabId);
-      if (session?.isOfRecord(record) === true) session.endLinger();
-      const bound = registry.get(tabId);
-      if (bound?.isOfRecord(record) === true) bound.settleStoppedPush();
-      const tab = liveFileTabById(tabId);
-      if (tab !== null) liftReleaseHold(tab);
+      if (session?.isOfRecord(record) === true) {
+        session.settleStoppedPush();
+        session.release({ immediate: true });
+      }
     }
     forgetReleasedPush(tabId);
     endAbsentHold(tabId);

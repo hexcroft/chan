@@ -51,6 +51,7 @@ import {
   saveTabByPerson,
   scheduleAutosave,
   scheduleMissingFileCheck,
+  sessionRetakes,
   setTabContentByPerson,
   splitPane,
   UNRESOLVED_LIVE_PUSH_REASON,
@@ -456,15 +457,77 @@ describe("a board stopped for its life when a chosen Reload installs inside its 
   test.each([
     ["resolved through the resolve route with the disk's text", "resolve", []],
     ["read by a load", "load", [A]],
-  ] as const)("a board stopped as unable to verify the board and still on its canvas, then Reload from disk %s: the canvas keeps its session and nothing is dialed (control)", async (_case, route, reads) => {
+  ] as const)("a board stopped as unable to verify the board and still on its canvas, then Reload from disk %s: its stopped session goes at once, and the session its canvas takes then dials with an id of its own", async (_case, route, reads) => {
     const files = routeFor(route);
     const tab = installBoard();
-    const { session } = stoppedBoard(tab, route === "resolve");
+    const { session, client } = stoppedBoard(tab, route === "resolve");
     const dials = sceneSockets.length;
     await reloadFromDisk(tab);
+    const kept = sceneSessionFor(tab.id) === session;
+    bindFakeCanvas(acquireSceneSession(readTab(tab.id)!)!);
+    vi.advanceTimersByTime(5_000);
 
-    expect({ kept: sceneSessionFor(tab.id) === session, dials: sceneSockets.length - dials, content: readTab(tab.id)?.content, reads: files.paths })
-      .toEqual({ kept: true, dials: 0, content: ON_DISK, reads });
+    expect({ kept, dials: sceneSockets.length - dials, ownId: lastSceneSocket().query().get("client") !== client, content: readTab(tab.id)?.content, reads: files.paths })
+      .toEqual({ kept: false, dials: 1, ownId: true, content: ON_DISK, reads });
+  });
+
+  /// A board stopped as unable to verify it and still on its canvas, then Reload from disk by `route`, then the canvas let go with the linger and remounted `ms` later: whether the remount took another session, the sockets dialed from the Reload on, whether the last dialed with an id other than the stopped one, the tab's text, and the reads of the file.
+  async function remountAfterReloadOnCanvas(route: Route, ms: number) {
+    const reads = routeFor(route);
+    const tab = installBoard();
+    const { session, canvas, client } = stoppedBoard(tab, route === "resolve");
+    const dials = sceneSockets.length;
+    await reloadFromDisk(tab);
+    session.unbindCanvas(canvas);
+    releaseSceneSession(tab.id);
+    vi.advanceTimersByTime(ms);
+    const live = acquireSceneSession(readTab(tab.id)!)!;
+    bindFakeCanvas(live);
+    vi.advanceTimersByTime(5_000);
+    return {
+      another: live !== session,
+      dials: sceneSockets.length - dials,
+      ownId: lastSceneSocket().query().get("client") !== client,
+      content: readTab(tab.id)?.content,
+      reads: reads.paths,
+    };
+  }
+
+  test.each([
+    ["resolved through the resolve route with the disk's text", "resolve", []],
+    ["read by a load", "load", [A]],
+  ] as const)("a board stopped as unable to verify the board and still on its canvas, then Reload from disk %s, then its canvas let go with the linger: a remount at once takes a fresh session that dials with an id of its own", async (_case, route, reads) => {
+    expect(await remountAfterReloadOnCanvas(route, 0)).toEqual({ another: true, dials: 1, ownId: true, content: ON_DISK, reads });
+  });
+
+  test.each([
+    ["resolved through the resolve route with the disk's text", "resolve", []],
+    ["read by a load", "load", [A]],
+  ] as const)("a board stopped as unable to verify the board and still on its canvas, then Reload from disk %s, then its canvas let go with the linger: a remount past the linger takes a fresh session that dials with an id of its own (control)", async (_case, route, reads) => {
+    expect(await remountAfterReloadOnCanvas(route, 300)).toEqual({ another: true, dials: 1, ownId: true, content: ON_DISK, reads });
+  });
+
+  test("a conflicted board stopped as unable to verify the board and still on its canvas, then Reload from disk whose resolve answer meets no file: the canvas keeps its stopped session, its host is not asked to take another and nothing is dialed, and the tab is missing its file and reads unsaved with the line the Reload left in place of the stop's (control)", async () => {
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ ...TOOK_DISK, mtime: null, mtime_ns: null, removed: true } as FileResponse);
+    const reads = fileReads();
+    const tab = installBoard();
+    const { session } = stoppedBoard(tab, true);
+    const stopLine = readTab(tab.id)?.saveError ?? null;
+    const retakes = sessionRetakes(tab.id);
+    const dials = sceneSockets.length;
+    await reloadFromDisk(tab);
+    vi.advanceTimersByTime(5_000);
+    const line = readTab(tab.id)?.saveError ?? null;
+
+    expect({
+      kept: sceneSessionFor(tab.id) === session,
+      retakes: sessionRetakes(tab.id) - retakes,
+      dials: sceneSockets.length - dials,
+      missing: readTab(tab.id)?.fileMissing != null,
+      unsaved: readTab(tab.id)?.unresolvedLiveSave === true,
+      reloadLine: line !== null && line !== stopLine,
+      reads: reads.paths,
+    }).toEqual({ kept: true, retakes: 0, dials: 0, missing: true, unsaved: true, reloadLine: true, reads: [] });
   });
 
   /// Every write of the tab's text handed to fetch, answered as written: its path, its text and the file time it names.
