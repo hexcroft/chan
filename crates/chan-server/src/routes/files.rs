@@ -43359,6 +43359,129 @@ mod text_safety_tests {
         );
     }
 
+    /// Every file in `workspace`'s drafts, by its path under the drafts
+    /// folder, with its bytes where it can be read, sorted.
+    fn files_in_drafts(workspace: &chan_workspace::Workspace) -> Vec<(String, Option<Vec<u8>>)> {
+        let entries = |dir: &std::path::Path| -> Vec<std::fs::DirEntry> {
+            std::fs::read_dir(dir).map_or_else(|_| Vec::new(), |dir| dir.flatten().collect())
+        };
+        let mut files = Vec::new();
+        for draft in entries(workspace.drafts_dir()) {
+            let name = draft.file_name().to_string_lossy().into_owned();
+            for file in entries(&draft.path()) {
+                files.push((
+                    format!("{name}/{}", file.file_name().to_string_lossy()),
+                    std::fs::read(file.path()).ok(),
+                ));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// An overwrite over a side it keeps whole publishes it at the path's
+    /// draft name or the first of its numbered names, `-2` to `-65`, that no
+    /// other draft holds, each draft there before left as it was; where
+    /// every one is held it keeps nothing and is refused, 409
+    /// `resolution_draft_names_exhausted`: no new draft, no stage left,
+    /// nothing told of, and the conflict, the head and the file stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_side_kept_whole_takes_the_first_free_draft_name_up_to_sixty_five() {
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for taken in [1, 65] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace
+                .create_draft("recovered-a.md", "draft.md", "taken\n")
+                .unwrap();
+            for n in 2..=taken {
+                workspace
+                    .create_draft(&format!("recovered-a.md-{n}"), "draft.md", "taken\n")
+                    .unwrap();
+            }
+            let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
+            let side = len_and_sha(&root.path().join("a.md")).expect("fixture: the side");
+            let before = files_in_drafts(&workspace);
+            let shown = page.session().http_read_view();
+            let response = resolve_over(
+                &state,
+                "a.md",
+                "overwrite",
+                shown.authority_version,
+                shown.epoch.as_deref(),
+            )
+            .await;
+            let status = response.status();
+            let body = body_json(response).await;
+            let saved = body.get("saved_draft").cloned().unwrap_or(Value::Null);
+            let draft_id = saved["draft_id"].as_str().unwrap_or_default().to_string();
+            let next = workspace.drafts_dir().join("recovered-a.md-2");
+            // The files of a draft the overwrite made, where it made one.
+            let made = (taken == 1).then_some("recovered-a.md-2/");
+            let earlier: Vec<_> = files_in_drafts(&workspace)
+                .into_iter()
+                .filter(|(file, _)| made.is_none_or(|made| !file.starts_with(made)))
+                .collect();
+            let view = page.session().http_read_view();
+            seen.push((
+                taken,
+                status,
+                body["code"].clone(),
+                saved,
+                state.doc_sessions.recovery_notices(),
+                len_and_sha(&next.join("original.bin")),
+                workspace.list_drafts().unwrap().len(),
+                earlier == before,
+                original_staged(&workspace),
+                (view.disk_conflicted, view.content),
+                std::fs::read(root.path().join("a.md")).ok(),
+            ));
+            expected.push(if taken == 1 {
+                (
+                    taken,
+                    StatusCode::OK,
+                    Value::Null,
+                    json!({ "draft": "recovered-a.md-2", "draft_id": draft_id }),
+                    vec![RecoveryNotice::Draft {
+                        path: "a.md".into(),
+                        draft: "recovered-a.md-2".into(),
+                        draft_id: draft_id.clone(),
+                        cause: DraftCause::Resolution,
+                    }],
+                    Some(side),
+                    2,
+                    true,
+                    false,
+                    (false, "mine\n".to_string()),
+                    Some(b"mine\n".to_vec()),
+                )
+            } else {
+                (
+                    taken,
+                    StatusCode::CONFLICT,
+                    json!("resolution_draft_names_exhausted"),
+                    Value::Null,
+                    Vec::new(),
+                    None,
+                    65,
+                    true,
+                    false,
+                    (true, "mine\n".to_string()),
+                    Some(theirs.to_vec()),
+                )
+            });
+        }
+        assert_eq!(
+            seen, expected,
+            "(the names taken before, the overwrite's answer, its code, its saved_draft, the \
+             notices, the length and SHA-256 of recovered-a.md-2/original.bin, the drafts, \
+             every file the drafts held before as it was, a stage left, the session \
+             (conflicted, text), the file's bytes)"
+        );
+    }
+
     /// A side kept whole as a draft is published only by the filesystem's
     /// native no-replace rename of its stage: where there is none the
     /// overwrite is refused 501 with nothing made at the draft's name, its
@@ -45914,36 +46037,51 @@ mod text_safety_tests {
     /// A resolution whose request is dropped still runs to its end, in a task
     /// of its own: a reload dropped while it waits for the record slot, its
     /// draft of the head kept, takes the file as one that answered does; an
-    /// overwrite dropped there, its draft of the disk side kept, and one
-    /// dropped while its write of the file is held each write the session's
-    /// text over the file as one that answered does. Each leaves its draft
-    /// and the warning of it, and its pages hear the conflict end.
+    /// overwrite dropped there, its draft of the disk side kept, one dropped
+    /// at its write's gate, before it writes, and one dropped while its
+    /// write of the file is held each write the session's text over the
+    /// file as one that answered does. Each has ended the conflict by the
+    /// time it lets the session go, before any flush of the session's own,
+    /// leaves its draft and the warning of it, lets the draft's lifecycle go
+    /// unretired, so a pin on the draft is taken, and its pages, a named one
+    /// and an unnamed one alike, hear the conflict end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_resolve_still_finishes() {
-        use crate::doc_sessions::{io_free, settle, HeldWrite};
+        use crate::doc_sessions::{io_free, settle, HeldWrite, RecordGate};
         let mut seen = Vec::new();
         let mut expected = Vec::new();
         for arm in [
             "reload at the slot",
             "overwrite at the slot",
+            "overwrite at its write's gate",
             "overwrite in its write",
         ] {
             let (_cfg, root, state) = divert_app();
             let workspace = state.try_workspace().unwrap();
             let reload = arm == "reload at the slot";
             let theirs = if reload { "theirs\n" } else { "a\r\nb\r\n" };
-            let ((page, mut frames), _named) = conflicted_pages(&state, "mine\n", theirs).await;
+            let ((page, mut frames), (_named, mut items)) =
+                conflicted_pages(&state, "mine\n", theirs).await;
             let session = Arc::clone(page.session());
             let shown = session.http_read_view();
             let (version, epoch) = (shown.authority_version, shown.epoch);
-            let in_write = arm == "overwrite in its write";
-            let slot = if in_write {
-                None
-            } else {
+            let at_slot = arm.ends_with("at the slot");
+            let slot = if at_slot {
                 Some(session.test_hold_slot().await)
+            } else {
+                None
             };
-            let parked = (!in_write).then(|| session.test_on_next_slot_wait());
-            let held = in_write.then(|| {
+            let parked = at_slot.then(|| session.test_on_next_slot_wait());
+            let gated = (arm == "overwrite at its write's gate").then(|| {
+                let (entered, at_gate) = tokio::sync::oneshot::channel();
+                let (release, held) = tokio::sync::oneshot::channel();
+                session.test_hold_next_write(RecordGate {
+                    entered,
+                    release: held,
+                });
+                (at_gate, release)
+            });
+            let held = (arm == "overwrite in its write").then(|| {
                 let (held, gate) = HeldWrite::new();
                 session.test_hold_in_next_write(gate);
                 held
@@ -45953,19 +46091,31 @@ mod text_safety_tests {
                 let action = if reload { "reload" } else { "overwrite" };
                 async move { resolve_over(&state, "a.md", action, version, epoch.as_deref()).await }
             });
-            let reached = match (parked, &held) {
-                (Some(parked), _) => matches!(
-                    tokio::time::timeout(std::time::Duration::from_secs(10), parked).await,
-                    Ok(Ok(()))
+            let ten = std::time::Duration::from_secs(10);
+            let (reached, release) = match (parked, gated, &held) {
+                (Some(parked), _, _) => (
+                    matches!(tokio::time::timeout(ten, parked).await, Ok(Ok(()))),
+                    None,
                 ),
-                (None, Some(held)) => held.entered(),
-                (None, None) => false,
+                (None, Some((at_gate, release)), _) => (
+                    matches!(tokio::time::timeout(ten, at_gate).await, Ok(Ok(()))),
+                    Some(release),
+                ),
+                (None, None, Some(held)) => (held.entered(), None),
+                (None, None, None) => (false, None),
             };
             request.abort();
             let _ = request.await;
             drop(slot);
+            if let Some(release) = release {
+                let _ = release.send(());
+            }
             let ended = held.as_ref().is_none_or(HeldWrite::release_and_end);
             let free = io_free(session.test_io_lock()).await;
+            let let_go = {
+                let view = session.http_read_view();
+                (view.content, view.disk_conflicted)
+            };
             settle(&session, &workspace, &state.self_writes).await;
             let view = session.http_read_view();
             seen.push((
@@ -45973,6 +46123,7 @@ mod text_safety_tests {
                 reached,
                 ended,
                 free,
+                let_go,
                 (
                     view.content,
                     view.authority_version.checked_sub(version),
@@ -45981,6 +46132,8 @@ mod text_safety_tests {
                 std::fs::read(root.path().join("a.md")).ok(),
                 drafts_of(&workspace),
                 told_draft(&state).map(|(draft, _)| draft),
+                told_draft_pinned(&state, &workspace),
+                heard(drain_wire(&mut items)),
                 heard(drain(&mut frames)),
             ));
             let (text, moved, kept, told) = if reload {
@@ -45993,23 +46146,29 @@ mod text_safety_tests {
             } else {
                 ("mine\n", 0, theirs, vec!["conflict false", "flush"])
             };
+            let told: Vec<String> = told.into_iter().map(String::from).collect();
             expected.push((
                 arm,
                 true,
                 true,
                 true,
+                (text.to_string(), false),
                 (text.to_string(), Some(moved), false),
                 Some(text.as_bytes().to_vec()),
                 vec![("recovered-a.md".to_string(), Some(kept.to_string()))],
                 Some("recovered-a.md".to_string()),
-                told.into_iter().map(String::from).collect::<Vec<_>>(),
+                Some(true),
+                told.clone(),
+                told,
             ));
         }
         assert_eq!(
             seen, expected,
             "(the arm, its hold reached, its write's job ended, the session let go, the session \
-             (text, versions moved on, conflicted), the file's bytes, the drafts (name, \
-             draft.md), the draft the warning names, what the unnamed page heard)"
+             (text, conflicted) as it was let go, the session (text, versions moved on, \
+             conflicted) after the flusher's ticks, the file's bytes, the drafts (name, \
+             draft.md), the draft the warning names, a pin on that draft taken, what the named \
+             page heard, what the unnamed page heard)"
         );
     }
 
