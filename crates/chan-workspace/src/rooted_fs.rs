@@ -2226,6 +2226,23 @@ impl RootedFs {
                 stat: Some(stat),
             };
         }
+        // Taken at the first stat, before the first byte is read, as a side's
+        // look takes it.
+        let id = match crate::file_identity::file_of_open(&file, &first) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                return Look::CannotBeRead {
+                    error: ChanError::Io(format!("{rel} is not a regular file")),
+                    stat: Some(stat),
+                }
+            }
+            Err(error) => {
+                return Look::CannotBeRead {
+                    error: map_cap_err(error, &rel_path),
+                    stat: Some(stat),
+                }
+            }
+        };
         // Every text a document session can hold is within the record
         // limit, whatever the transfer ceiling is.
         let bound = crate::workspace::RECOVERY_RECORD_LIMIT;
@@ -2281,13 +2298,6 @@ impl RootedFs {
                 stat: Some(stat),
             };
         }
-        #[cfg(unix)]
-        let Some(id) = crate::file_identity::FileId::from_metadata(&first) else {
-            return Look::CannotBeRead {
-                error: ChanError::Io(format!("{rel} is not a regular file")),
-                stat: Some(stat),
-            };
-        };
         let sha256 = {
             use sha2::{Digest, Sha256};
             Sha256::digest(&bytes).into()
@@ -2300,7 +2310,6 @@ impl RootedFs {
             file,
             folder,
             leaf: leaf.to_os_string(),
-            #[cfg(unix)]
             id,
             #[cfg(unix)]
             root: dir,
@@ -2470,7 +2479,6 @@ impl RootedFs {
                 file,
                 folder,
                 leaf: leaf.to_os_string(),
-                #[cfg(unix)]
                 id,
                 #[cfg(unix)]
                 root: dir,
@@ -6092,12 +6100,7 @@ impl ReadSide {
     /// change time. Nothing or anything else at the name is false; a look
     /// that fails otherwise is the error.
     pub fn still_named(&self) -> Result<bool> {
-        still_named_at(
-            &self.looked.folder,
-            &self.looked.leaf,
-            self.id,
-            &self.looked.rel,
-        )
+        self.looked.still_named()
     }
 
     /// The path the look was asked for.
@@ -6261,7 +6264,8 @@ pub(crate) enum Judged {
 /// A regular file a look read whole through one handle, between two stats of
 /// that handle that agree in length, modification time and change time. It
 /// keeps that handle and the handle of the file's folder, for
-/// [`sync_as_read`](Self::sync_as_read).
+/// [`sync_as_read`](Self::sync_as_read), and the identity it took, for
+/// [`still_named`](Self::still_named).
 pub struct LookedFile {
     rel: String,
     bytes: Vec<u8>,
@@ -6270,9 +6274,8 @@ pub struct LookedFile {
     file: cap_std::fs::File,
     folder: cap_std::fs::Dir,
     leaf: std::ffi::OsString,
-    /// The file's identity at the first stat: inode, length, modification
-    /// and change time.
-    #[cfg(unix)]
+    /// The file's identity at the first stat: inode (on Windows the NTFS
+    /// file id), length, modification and change time.
     id: crate::file_identity::FileId,
     /// The root handle the look resolved its path through.
     #[cfg(unix)]
@@ -6380,6 +6383,18 @@ impl LookedFile {
             let _ = (&self.file, &self.folder, &self.leaf, self.top);
             Ok(())
         }
+    }
+
+    /// Whether the name, in the folder the look opened, still holds the
+    /// file read, unwritten: one look at the name that reads no byte, whose
+    /// identity must be the one the look took at its first stat, in node,
+    /// length, modification time and change time, on every platform (on
+    /// Windows the NTFS file id and change time). Nothing or anything else
+    /// at the name is false; a look that fails otherwise is the error.
+    /// Unlike [`sync_as_read`](Self::sync_as_read) it syncs nothing and
+    /// resolves no path from the root.
+    pub fn still_named(&self) -> Result<bool> {
+        still_named_at(&self.folder, &self.leaf, self.id, &self.rel)
     }
 
     /// Whether the look's path, resolved again from the workspace's root as

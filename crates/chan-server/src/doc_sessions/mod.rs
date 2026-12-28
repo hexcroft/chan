@@ -676,6 +676,8 @@ pub struct DocSession {
     #[cfg(test)]
     resolve_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
+    reload_look_gate: Mutex<Option<RecordGate>>,
+    #[cfg(test)]
     draft_told_gate: Mutex<Option<DraftToldGate>>,
     #[cfg(test)]
     file_write_gate: Mutex<Option<StoreGate>>,
@@ -3114,6 +3116,95 @@ fn file_proved(st: &DocState) -> bool {
     st.image.checkpoint.is_some() && st.flushed_mtime_ns.is_some()
 }
 
+/// What a document's reload decided over, read under the state lock with its
+/// decision ([`DocSession::reload_decision`]): the lineage generation, the
+/// session object and its head, the class of its state and whether it holds
+/// unwritten text, and the id and disk side of the conflict it holds, never
+/// the conflict's authority version, which a push moves; with the intent the
+/// reload carries, settled over the file it reads (`superseding`). The
+/// reload commits only while none of them moved ([`ReloadBase::holds`]) and
+/// its slot holds no other intent ([`ReloadBase::carried_alone`]).
+struct ReloadBase {
+    generation: u64,
+    id: String,
+    version: u64,
+    state: std::mem::Discriminant<SessionState>,
+    dirty: bool,
+    conflict: Option<(String, u64, Option<i64>)>,
+    superseding: Option<journal::Intent>,
+}
+
+impl ReloadBase {
+    fn of(st: &DocState, superseding: Option<journal::Intent>) -> Self {
+        Self {
+            generation: st.generation,
+            id: st.image.id.clone(),
+            version: st.image.version,
+            state: std::mem::discriminant(&st.session_state),
+            dirty: st.session_state.is_dirty(),
+            conflict: Self::conflict_of(&st.session_state).map(
+                |(id, disk_version, disk_mtime_ns)| (id.to_owned(), disk_version, disk_mtime_ns),
+            ),
+            superseding,
+        }
+    }
+
+    /// The id and the disk side, by its hash and its time, of the conflict
+    /// `state` holds, if it holds one.
+    fn conflict_of(state: &SessionState) -> Option<(&str, u64, Option<i64>)> {
+        match state {
+            SessionState::Conflicted(conflict) => Some((
+                conflict.id.as_str(),
+                conflict.disk_version,
+                conflict.disk_mtime_ns,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether nothing the reload decided over moved in `st`.
+    fn holds(&self, st: &DocState) -> bool {
+        st.generation == self.generation
+            && st.image.id == self.id
+            && st.image.version == self.version
+            && std::mem::discriminant(&st.session_state) == self.state
+            && st.session_state.is_dirty() == self.dirty
+            && Self::conflict_of(&st.session_state)
+                == self
+                    .conflict
+                    .as_ref()
+                    .map(|(id, disk_version, disk_mtime_ns)| {
+                        (id.as_str(), *disk_version, *disk_mtime_ns)
+                    })
+    }
+
+    /// Whether `slot` holds no intent but the one the reload carries, as
+    /// [`RecordSlot::supersede`] would forget it: an intent a flush held
+    /// outstanding since the reload settled its own, or any intent where it
+    /// carries none, is one the reload decided nothing about.
+    fn carried_alone(&self, slot: &RecordSlot) -> bool {
+        slot.intent.as_ref().is_none_or(|held| {
+            self.superseding.as_ref().is_some_and(|carried| {
+                held.intent == *carried
+                    && held.note == IntentNote::MaybePublished
+                    && !held.intent.is_pending()
+            })
+        })
+    }
+}
+
+/// What a document's reload decided, once, under one state lock
+/// ([`DocSession::reload_decision`]).
+struct ReloadDecision {
+    /// What it decided over.
+    base: ReloadBase,
+    /// The head's text, where the reload diffs it or keeps it: where it
+    /// differs from the file's text, or the reload keeps it.
+    head: Option<String>,
+    /// Whether the reload keeps the head as a draft before it lets it go.
+    keep: bool,
+}
+
 /// What the later judgments of a whole-text write hold it against beside the
 /// conditions it names ([`DocSession::replace_document`]).
 enum WriteProof {
@@ -3307,17 +3398,6 @@ impl FoldKey {
             dirty: st.session_state.is_dirty(),
         }
     }
-}
-
-/// What a reload's pass over its session decided.
-enum Reload {
-    /// Commit, with the slot held, the change set that turns the text at
-    /// this version into the disk's (none where it already is that text).
-    Commit(Option<ChangeSetJson>, u64, SlotHeld),
-    /// Take the slot and decide again.
-    Slot,
-    /// Diff the text at this version off every lock, the slot let go.
-    Diff(u64, String),
 }
 
 /// What a disk fold's pass over its session decided.
@@ -5057,6 +5137,8 @@ impl DocSession {
             #[cfg(test)]
             resolve_gate: Mutex::new(None),
             #[cfg(test)]
+            reload_look_gate: Mutex::new(None),
+            #[cfg(test)]
             draft_told_gate: Mutex::new(None),
             #[cfg(test)]
             file_write_gate: Mutex::new(None),
@@ -5539,6 +5621,8 @@ impl DocSession {
             store_gate: Mutex::new(None),
             #[cfg(test)]
             resolve_gate: Mutex::new(None),
+            #[cfg(test)]
+            reload_look_gate: Mutex::new(None),
             #[cfg(test)]
             draft_told_gate: Mutex::new(None),
             #[cfg(test)]
@@ -6287,6 +6371,29 @@ impl DocSession {
     async fn wait_at_resolve_gate(&self) {
         let gate = self
             .resolve_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    /// Hold this session's next reload over a file it read as text in its
+    /// sync of the look it read the file through, before the sync.
+    #[cfg(test)]
+    pub(crate) fn test_hold_in_reload_look_sync(&self, gate: RecordGate) {
+        *self
+            .reload_look_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    async fn wait_in_reload_look_sync(&self) {
+        let gate = self
+            .reload_look_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
@@ -8478,22 +8585,24 @@ impl DocSession {
     }
 
     /// [`Self::diff_off_lock`] for a reload, whose caller holds `io_lock`:
-    /// its job owns the guard `io` while it runs and answers it back.
+    /// its job owns the guard `io` while it runs and answers it back, with
+    /// the change set that turns `head` into `disk` and both texts, which
+    /// the reload keeps and commits. None when the job failed.
     async fn diff_off_lock_held(
         &self,
-        version: u64,
-        authority: String,
-        new: String,
+        head: String,
+        disk: String,
         io: IoGuard,
-    ) -> (Option<Prepared>, IoGuard) {
-        let (changes, io) = self
+    ) -> (Option<(ChangeSetJson, String, String)>, IoGuard) {
+        let (diffed, io) = self
             .off_lock_held(io, move || {
-                synthetic_changes(&authority, &new, DISK_CLIENT, DiffBudget::OffLock)
+                let changes = synthetic_changes(&head, &disk, DISK_CLIENT, DiffBudget::OffLock);
+                (changes, head, disk)
             })
             .await;
         #[cfg(test)]
         self.run_off_lock_probe();
-        (changes.map(|changes| Prepared { version, changes }), io)
+        (diffed, io)
     }
 
     /// Plan a disk fold on a blocking thread from the session as `key`,
@@ -9665,13 +9774,25 @@ impl DocSession {
     ///
     /// The reload takes the disk only while the session holds what the
     /// person chose over (`chosen`), judged under the state lock where the
-    /// reload commits: an edit that reached the session after the choice
-    /// (another window's push, or one a page sent after giving up on its
-    /// request) makes it [`Resolution::Stale`], with nothing discarded.
+    /// reload decides and again where it commits: an edit that reached the
+    /// session after the choice (another window's push, or one a page sent
+    /// after giving up on its request) makes it [`Resolution::Stale`], with
+    /// nothing discarded.
     ///
-    /// A reload rechecks the chosen version under the slot, syncs the
-    /// same file it read and publishes the resulting history. A failed
-    /// or uncertain selection leaves the old authority in memory.
+    /// A reload decides once, under one state lock, and captures what it
+    /// decides over ([`ReloadBase`]). Before it takes the slot it syncs the
+    /// look it read the file through, diffs the file's text against the head
+    /// it decided over once, off the state lock, and keeps its draft. With
+    /// the slot held it looks at the file's name once more, reading no byte
+    /// ([`chan_workspace::LookedFile::still_named`]), or at a gone file's
+    /// name by its metadata, and checks its decision again
+    /// ([`Self::reload_recheck`]): another file at the name, a head that
+    /// moved (a push included, whether or not `chosen` names a version), a
+    /// conflict that took another side, a move's hold or an intent it does
+    /// not carry makes it [`Resolution::Stale`], with nothing taken and its
+    /// draft and notice kept, and a look that fails makes it
+    /// [`Resolution::Failed`]. Then it publishes the resulting history. A
+    /// failed or uncertain selection leaves the old authority in memory.
     ///
     /// A reload asked while a flush's intent is outstanding settles it first,
     /// under the same hold of `io_lock` and before it reads the file
@@ -9758,52 +9879,111 @@ impl DocSession {
             .then_some(Resolution::Stale)
     }
 
-    /// The draft a reload keeps of the head it is about to let go, decided
-    /// under the state lock with the reload's refusals
-    /// ([`Self::reload_refusal`]): the head is kept only where the session
-    /// holds text its file lacks, dirty or conflicted, and the head differs
-    /// from `disk_text`, the file's text with its line ends folded, or the
-    /// file is gone (`None`). The keep runs off the state lock
-    /// ([`ResolveEnv::keep_draft`]); then the draft's lifecycle is held and
-    /// the draft proven again under it ([`Self::hold_draft_lifecycle`]),
-    /// under `admission` and `io`, which may be let go and taken again
-    /// meanwhile. The answer is the held draft, if one was kept, with the
-    /// admission and the io lock the reload holds now. `Err` is the reload's
-    /// answer: a refusal, or the keep's or the lifecycle's.
-    #[allow(clippy::too_many_arguments)]
+    /// What a reload decides, once, under one state lock, before it syncs,
+    /// diffs or keeps anything: its refusals ([`Self::reload_refusal`]); then
+    /// a removed session, which is [`Resolution::Stale`], since the name may
+    /// have been recreated after the route checked it and only a fresh
+    /// session may adopt that file; then what it decides over
+    /// ([`ReloadBase`]), with `superseding`, the intent it carries, and
+    /// whether it keeps the head as a draft: only where the session holds
+    /// text its file lacks, dirty or conflicted, and the head differs from
+    /// `disk_text`, the file's text with its line ends folded, or the file
+    /// is gone (`None`). The head's text is taken where the reload keeps it
+    /// or diffs it, and is the text it drafts and diffs.
+    fn reload_decision(
+        &self,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+        disk_text: Option<&str>,
+        superseding: Option<journal::Intent>,
+    ) -> Result<ReloadDecision, Resolution> {
+        let st = self.lock_state();
+        if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
+            return Err(refused);
+        }
+        if matches!(st.session_state, SessionState::Removed) {
+            return Err(Resolution::Stale);
+        }
+        let keep = st.session_state.is_dirty() && disk_text.is_none_or(|disk| st.text != disk);
+        let differs = disk_text.is_some_and(|disk| st.text != disk);
+        Ok(ReloadDecision {
+            base: ReloadBase::of(&st, superseding),
+            head: (keep || differs).then(|| st.text.clone()),
+            keep,
+        })
+    }
+
+    /// Keep `head`, the head a reload decided to keep before it lets it go
+    /// ([`Self::reload_decision`]), where there is one: the keep runs off
+    /// the state lock ([`ResolveEnv::keep_draft`]); then the draft's
+    /// lifecycle is held and the draft proven again under it
+    /// ([`Self::hold_draft_lifecycle`]), under `admission` and `io`, which
+    /// may be let go and taken again meanwhile. The answer is the held
+    /// draft, if one was kept, with the admission and the io lock the
+    /// reload holds now; the refusal is the keep's or the lifecycle's.
     async fn reload_draft(
         &self,
         workspace: &Arc<Workspace>,
-        editors: &Freezes,
-        chosen: &ChosenOver,
         env: &ResolveEnv,
-        disk_text: Option<&str>,
+        head: Option<String>,
         admission: ResolveAdmission,
         io: IoGuard,
-    ) -> Result<(Option<HeldDraft>, ResolveAdmission, IoGuard), Result<DocResolved, DocRefusal>>
-    {
-        let head = {
-            let st = self.lock_state();
-            if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
-                return Err(Ok(refused.into()));
-            }
-            (st.session_state.is_dirty() && disk_text.is_none_or(|disk| st.text != disk))
-                .then(|| st.text.clone())
-        };
+    ) -> Result<(Option<HeldDraft>, ResolveAdmission, IoGuard), DocRefusal> {
         let Some(head) = head else {
             return Ok((None, admission, io));
         };
         let kept = env
             .keep_draft(workspace, RecoveryKind::Document, &self.path, head)
-            .await
-            .map_err(Err)?;
+            .await?;
         #[cfg(test)]
         self.wait_after_draft_told(kept.told).await;
         let (held, admission, io) = self
             .hold_draft_lifecycle(workspace, env, kept, admission, io)
-            .await
-            .map_err(Err)?;
+            .await?;
         Ok((Some(held), admission, io))
+    }
+
+    /// What refuses a reload's commit under its slot, `slot`, once its look
+    /// at the file's name held, before any record step: its refusals
+    /// ([`Self::reload_refusal`]), answered as they are; and anything that
+    /// makes the session other than the one it decided over, which is
+    /// [`Resolution::Stale`]: a removed session, a move's hold, an intent in
+    /// the slot that is not the one the reload carries, or anything of
+    /// `base` that moved ([`ReloadBase::holds`]), a push committed since
+    /// included.
+    fn reload_recheck(
+        &self,
+        slot: &RecordSlot,
+        base: &ReloadBase,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+    ) -> Option<Resolution> {
+        let st = self.lock_state();
+        if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
+            return Some(refused);
+        }
+        let moved = matches!(st.session_state, SessionState::Removed)
+            || st.held_by_move()
+            || !base.carried_alone(slot)
+            || !base.holds(&st);
+        moved.then_some(Resolution::Stale)
+    }
+
+    /// The sync of the look a reload read its file through, as [`sync_read`]
+    /// makes it, before the reload drafts anything or takes the slot, under
+    /// the io lock the reload holds and no other: the proof its checkpoint
+    /// rests on, with the look back for the look at the name the reload
+    /// takes once it holds the slot. A sync or a check that fails, or a job
+    /// that failed, is the error.
+    async fn sync_reload_look(
+        &self,
+        looked: Box<chan_workspace::LookedFile>,
+    ) -> Result<(Checkpoint, Box<chan_workspace::LookedFile>), String> {
+        #[cfg(test)]
+        self.wait_in_reload_look_sync().await;
+        tokio::task::spawn_blocking(move || synced_read(&looked).map(|proof| (proof, looked)))
+            .await
+            .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
     }
 
     /// Hold the lifecycle of `kept`, the draft a reload kept of the head it
@@ -9978,20 +10158,43 @@ impl DocSession {
             return Ok(Resolution::Failed.into());
         };
         let (disk_text, disk_stat, looked) = match read {
-            DiskRead::Text { text, stat, looked } => (text, stat, Some(looked)),
+            DiskRead::Text { text, stat, looked } => (text, stat, looked),
             DiskRead::Absent => {
                 // A gone file holds none of the head the reload lets go.
-                let (draft, _admission, _io) = match self
-                    .reload_draft(workspace, editors, chosen, env, None, admission, io)
-                    .await
-                {
-                    Ok(held) => held,
-                    Err(answer) => return answer,
-                };
-                // The draft's lifecycle is held through the commit.
-                let gone = self
-                    .reload_gone(workspace, editors, chosen, superseding.as_ref())
+                let ReloadDecision { base, head, keep } =
+                    match self.reload_decision(editors, chosen, None, superseding) {
+                        Ok(decided) => decided,
+                        Err(refused) => return Ok(refused.into()),
+                    };
+                let (draft, _admission, io) = self
+                    .reload_draft(workspace, env, head.filter(|_| keep), admission, io)
+                    .await?;
+                // The draft's lifecycle is held through the commit. With the
+                // slot held the name is looked at once more, by its metadata
+                // alone, in a job that owns the io lock's guard: another
+                // program may have put an entry there since the first look.
+                let held = self.hold_slot().await;
+                let (ws, path) = (Arc::clone(workspace), self.path.clone());
+                let (found, _io) = self
+                    .off_lock_held(io, move || ws.classify_workspace_path(&path))
                     .await;
+                let gone = match found {
+                    Some(Ok(WorkspacePath::Missing)) => {
+                        self.reload_gone(held, workspace, editors, chosen, &base)
+                            .await
+                    }
+                    Some(Ok(_)) => Resolution::Stale,
+                    Some(Err(error)) => {
+                        tracing::warn!(
+                            path = %self.path,
+                            %error,
+                            "a reload cannot look at its gone file's name again; the reload is \
+                             refused"
+                        );
+                        Resolution::Failed
+                    }
+                    None => Resolution::Failed,
+                };
                 let resolved = DocResolved {
                     resolution: gone,
                     saved_draft: draft
@@ -10052,87 +10255,67 @@ impl DocSession {
             }
             Err(_) => return Ok(Resolution::Failed.into()),
         };
-        let (draft, _admission, mut io) = match self
-            .reload_draft(
-                workspace,
-                editors,
-                chosen,
-                env,
-                Some(&disk_text),
-                admission,
-                io,
-            )
-            .await
-        {
-            Ok(held) => held,
-            Err(answer) => return answer,
-        };
-        // The update is diffed off the state lock and committed while the
-        // authority is still the text it was diffed against; otherwise it is
-        // diffed again, and after `OFF_LOCK_ATTEMPTS` lost races under the
-        // lock within the budget the lock allows. A diff is never made with
-        // the slot held: it lets the slot go first.
-        let mut prepared: Option<Prepared> = None;
-        let mut attempts = 0;
-        let mut held: Option<SlotHeld> = None;
-        let (changes, version, held) = loop {
-            let next = {
-                let st = self.lock_state();
-                if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
-                    return Ok(refused.into());
-                }
-                // The name may have been recreated after the route checked
-                // it. Only a fresh session may adopt that file.
-                if matches!(st.session_state, SessionState::Removed) {
-                    return Ok(Resolution::Stale.into());
-                }
-                let changes = if disk_text == st.text {
-                    Some(None)
-                } else {
-                    match prepared.take() {
-                        Some(prepared) if prepared.version == st.image.version => {
-                            Some(Some(prepared.changes))
-                        }
-                        _ if attempts == OFF_LOCK_ATTEMPTS => Some(Some(synthetic_changes(
-                            &st.text,
-                            &disk_text,
-                            DISK_CLIENT,
-                            DiffBudget::UnderLock,
-                        ))),
-                        _ => None,
-                    }
-                };
-                match changes {
-                    Some(changes) => match held.take() {
-                        Some(held) => Reload::Commit(changes, st.image.version, held),
-                        None => {
-                            prepared = changes.map(|changes| Prepared {
-                                version: st.image.version,
-                                changes,
-                            });
-                            Reload::Slot
-                        }
-                    },
-                    None => Reload::Diff(st.image.version, st.text.clone()),
-                }
+        let ReloadDecision { base, head, keep } =
+            match self.reload_decision(editors, chosen, Some(&disk_text), superseding) {
+                Ok(decided) => decided,
+                Err(refused) => return Ok(refused.into()),
             };
-            match next {
-                Reload::Commit(changes, version, held) => break (changes, version, held),
-                Reload::Slot => held = Some(self.hold_slot().await),
-                Reload::Diff(version, authority) => {
-                    held = None;
-                    let (next, back) = self
-                        .diff_off_lock_held(version, authority, disk_text.clone(), io)
-                        .await;
-                    (prepared, io) = (next, back);
-                    attempts += 1;
-                }
+        // The look is synced before anything is drafted and before the slot:
+        // its sync checks that the name still holds the file read, which a
+        // write while a draft is synced would fail where the look at the name
+        // under the slot answers it, and a sync under the slot would hold
+        // every push back for as long as it took.
+        let (proof, looked) = match self.sync_reload_look(looked).await {
+            Ok(synced) => synced,
+            Err(error) => {
+                tracing::warn!(path = %self.path, %error, "the reload lacks a proved checkpoint");
+                return Ok(Resolution::Failed.into());
             }
         };
-        let candidate = match sync_read(looked).await.and_then(|proof| {
-            self.lock_state()
-                .disk_history(&disk_text, changes.as_ref(), proof, true)
-        }) {
+        // One diff, off the state lock and before the slot, against the head
+        // decided over; none where the file holds that head. A head that
+        // moves after it is no longer the one decided over, and the reload
+        // takes nothing then.
+        let (changes, head, disk_text) = match head {
+            None => (None, None, disk_text),
+            Some(head) => {
+                let (diffed, back) = self.diff_off_lock_held(head, disk_text, io).await;
+                io = back;
+                let Some((changes, head, disk_text)) = diffed else {
+                    return Ok(Resolution::Failed.into());
+                };
+                (Some(changes), Some(head), disk_text)
+            }
+        };
+        let (draft, _admission, io) = self
+            .reload_draft(workspace, env, head.filter(|_| keep), admission, io)
+            .await?;
+        let held = self.hold_slot().await;
+        // One look at the name with the slot held, reading no byte: the look
+        // synced is as old as the diff, the draft and the wait for the slot,
+        // and another program can put another file at the name meanwhile.
+        // Its job owns the io lock's guard.
+        let (named, _io) = self.off_lock_held(io, move || looked.still_named()).await;
+        match named {
+            Some(Ok(true)) => {}
+            Some(Ok(false)) => return Ok(Resolution::Stale.into()),
+            Some(Err(error)) => {
+                tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "a reload cannot look at its file's name again; the reload is refused"
+                );
+                return Ok(Resolution::Failed.into());
+            }
+            None => return Ok(Resolution::Failed.into()),
+        }
+        if let Some(refused) = self.reload_recheck(&held.slot, &base, editors, chosen) {
+            return Ok(refused.into());
+        }
+        let history = self
+            .lock_state()
+            .disk_history(&disk_text, changes.as_ref(), proof, true);
+        let candidate = match history {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(path = %self.path, %error, "the reload lacks a proved checkpoint");
@@ -10145,7 +10328,7 @@ impl DocSession {
         };
         let dirty = self.lock_state().session_state.is_dirty();
         if changes.is_some()
-            || version != 0
+            || base.version != 0
             || dirty
             || !held.slot.found_absent()
             || self.histories.persisted(&self.path)
@@ -10166,9 +10349,9 @@ impl DocSession {
         {
             let mut st = self.lock_state();
             // Every change of the text takes `io_lock` or the slot, both held
-            // since the decision; a text that moved all the same was not the
-            // one chosen over, and the reload does not discard it.
-            if st.image.version != version {
+            // since the recheck; a text that moved all the same was not the
+            // one decided over, and the reload does not discard it.
+            if st.image.version != base.version {
                 return Ok(Resolution::Stale.into());
             }
             self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, changes);
@@ -10176,7 +10359,7 @@ impl DocSession {
             st.recovery_pending = false;
             // An intent whose file held what it was captured over goes with
             // the reload's commit, under the guard that took its step.
-            if let Some(superseded) = &superseding {
+            if let Some(superseded) = &base.superseding {
                 held.slot.supersede(superseded);
             }
         }
@@ -10191,33 +10374,28 @@ impl DocSession {
         Ok(resolved)
     }
 
-    /// A reload over a file that is gone: the session turns removed, with no
-    /// conflict and no record. The invalidation needs no read of the file.
-    /// Decided before the slot and again under it, then the invalidation,
-    /// then the commit, as [`Self::reload_from_disk`] says. A maybe-published
-    /// intent captured over absence (`superseding`) goes with the commit.
-    /// Every page hears the conflict end where the session held one, then a
-    /// `flush` with no error where the session held a flush error, which ends
-    /// the one the pages were told, then `removed`.
+    /// A reload over a file that is gone, under `held`, the slot, once a look
+    /// at the name with it held found nothing there: the session turns
+    /// removed, with no conflict and no record. The invalidation needs no
+    /// read of the file. Decided once, over `base`
+    /// ([`Self::reload_decision`]), and checked again here
+    /// ([`Self::reload_recheck`]), then the invalidation, then the commit at
+    /// the version decided over, as [`Self::reload_from_disk_under`] says. A
+    /// maybe-published intent captured over absence (`base`'s) goes with the
+    /// commit. Every page hears the conflict end where the session held one,
+    /// then a `flush` with no error where the session held a flush error,
+    /// which ends the one the pages were told, then `removed`.
     async fn reload_gone(
         self: &Arc<Self>,
+        held: SlotHeld,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
         chosen: &ChosenOver,
-        superseding: Option<&journal::Intent>,
+        base: &ReloadBase,
     ) -> Resolution {
-        if let Some(refused) = self.reload_refusal(&self.lock_state(), editors, chosen) {
+        if let Some(refused) = self.reload_recheck(&held.slot, base, editors, chosen) {
             return refused;
         }
-        let held = self.hold_slot().await;
-        let version = {
-            let st = self.lock_state();
-            if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
-                drop(st);
-                return refused;
-            }
-            st.image.version
-        };
         // Unwritten text let go arms the mark, as over a file.
         let Some(mut held) = self.repair_for_change(held, workspace).await else {
             return Resolution::Failed;
@@ -10250,7 +10428,7 @@ impl DocSession {
         }
         {
             let mut st = self.lock_state();
-            if st.image.version != version {
+            if st.image.version != base.version {
                 return Resolution::Stale;
             }
             let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
@@ -10274,7 +10452,7 @@ impl DocSession {
             }
             st.fan(&serialize(&ServerFrame::Removed));
             st.recovery_pending = false;
-            if let Some(superseded) = superseding {
+            if let Some(superseded) = &base.superseding {
                 held.slot.supersede(superseded);
             }
         }
@@ -17624,13 +17802,17 @@ async fn sync_read(looked: Option<Box<chan_workspace::LookedFile>>) -> Result<Ch
     let Some(looked) = looked else {
         return Err("the file's text was not read through a look".to_string());
     };
-    tokio::task::spawn_blocking(move || {
-        let proof = Checkpoint::new(None, looked.stat().mtime_ns, looked.bytes());
-        looked.sync_as_read().map_err(|error| error.to_string())?;
-        Ok(proof)
-    })
-    .await
-    .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
+    tokio::task::spawn_blocking(move || synced_read(&looked))
+        .await
+        .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
+}
+
+/// [`sync_read`]'s work on the calling thread: the proof of what `looked`
+/// read, once what it read is synced as read. Blocking.
+fn synced_read(looked: &chan_workspace::LookedFile) -> Result<Checkpoint, String> {
+    let proof = Checkpoint::new(None, looked.stat().mtime_ns, looked.bytes());
+    looked.sync_as_read().map_err(|error| error.to_string())?;
+    Ok(proof)
 }
 
 /// The look at a session's file that the removal of a pair a load left
@@ -20272,10 +20454,11 @@ mod tests {
         );
     }
 
-    /// A reload whose authority moves while it diffs diffs again, so the
-    /// update it logs turns the text the session then holds into the disk's.
+    /// A reload whose authority moves while it diffs takes nothing: it
+    /// diffs once, against the head it decided over, which the session no
+    /// longer holds, so the peer's update is the only frame its pages hear.
     #[tokio::test]
-    async fn a_reload_diffs_again_when_the_authority_moves_while_it_diffs() {
+    async fn a_reload_whose_authority_moves_while_it_diffs_is_stale() {
         let fx = fixture(&[("a.md", "a\nb\nc\n")]);
         let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rx);
@@ -20296,18 +20479,13 @@ mod tests {
                     &ChosenOver::UNNAMED
                 )
                 .await,
-            Resolution::Resolved
+            Resolution::Stale
         );
-        assert_eq!(ha.session().authority_view().0, "a\nB\nc\n");
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(ha.session().authority_view().0, "a\nb\nc\nd\n");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
         let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["updates"][0]["clientID"], "peer");
-        assert_eq!(frames[1]["version"], 1);
-        assert_eq!(frames[1]["updates"][0]["clientID"], "$disk");
-        assert_eq!(
-            frames[1]["updates"][0]["changes"],
-            json!([2, [2, "B", ""], 2, [2]])
-        );
     }
 
     #[tokio::test]
@@ -34188,22 +34366,104 @@ mod tests {
             })
         }
 
-        /// [`reload`] in a task of its own.
+        /// A reload of `session` over `chosen`, what its page was shown, in a
+        /// task of its own.
         fn reload_in_task(
             session: &Arc<DocSession>,
             fx: &Fixture,
+            chosen: ChosenOver,
         ) -> tokio::task::JoinHandle<Resolution> {
             let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
             tokio::spawn(async move {
                 session
-                    .reload_from_disk(
-                        &workspace,
-                        &SelfWrites::new(),
-                        &Freezes::default(),
-                        &ChosenOver::UNNAMED,
-                    )
+                    .reload_from_disk(&workspace, &SelfWrites::new(), &Freezes::default(), &chosen)
                     .await
             })
+        }
+
+        /// A choice that names `session`'s head as it is now: its version and
+        /// the id of the history that counts it.
+        fn named_at(session: &DocSession) -> ChosenOver {
+            let st = session.lock_state();
+            ChosenOver {
+                version: Some(st.image.version),
+                epoch: Some(st.image.id.clone()),
+                disk_mtime_ns: None,
+                disk_side: None,
+            }
+        }
+
+        /// Whether a pause a test armed reports, within [`BOUND`], that it was
+        /// reached.
+        async fn paused_within(paused: tokio::sync::oneshot::Receiver<()>) -> bool {
+            matches!(tokio::time::timeout(BOUND, paused).await, Ok(Ok(())))
+        }
+
+        /// Pause the next proof of a draft in `fx`'s store at the sync of its
+        /// primary file ([`chan_workspace::draft_hold::PRIMARY_SYNCING`]), as a
+        /// reload proves its draft again under the draft's lifecycle: the
+        /// receiver hears the sync is there, and the sync waits until the
+        /// sender is used or dropped, so a test that panics lets it go.
+        fn pause_at_draft_sync(
+            fx: &Fixture,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered, at_sync) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            chan_workspace::draft_hold::on_step(
+                fx.workspace.drafts_dir(),
+                chan_workspace::draft_hold::PRIMARY_SYNCING,
+                move |_| {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                    Ok(())
+                },
+            );
+            (at_sync, release)
+        }
+
+        /// Hold `session`'s next reload in its sync of the look it read its
+        /// file through ([`DocSession::test_hold_in_reload_look_sync`]): the
+        /// receiver that hears it is there and the sender that lets it go.
+        fn hold_in_look_sync(
+            session: &DocSession,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered, in_sync) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            session.test_hold_in_reload_look_sync(RecordGate {
+                entered,
+                release: released,
+            });
+            (in_sync, release)
+        }
+
+        /// The text of the draft a resolution of `a.md` kept in `fx`'s
+        /// workspace, if it kept one.
+        fn draft_of(fx: &Fixture) -> Option<String> {
+            std::fs::read_to_string(fx.workspace.drafts_dir().join("recovered-a.md/draft.md")).ok()
+        }
+
+        /// Whether `frames` hold an `updates` frame with an update of the
+        /// disk's (`$disk`).
+        fn heard_disk(frames: &[Value]) -> bool {
+            frames.iter().any(|frame| {
+                frame["type"] == "updates"
+                    && frame["updates"].as_array().is_some_and(|updates| {
+                        updates
+                            .iter()
+                            .any(|update| update["clientID"] == DISK_CLIENT)
+                    })
+            })
+        }
+
+        /// Whether `frames` hold a `removed` frame.
+        fn heard_removed(frames: &[Value]) -> bool {
+            frames.iter().any(|frame| frame["type"] == "removed")
         }
 
         /// Await `task` for up to ten seconds.
@@ -34385,7 +34645,7 @@ mod tests {
             let fx = fixture(&[("a.md", "hello")]);
             let (_handle, session) = over_a_pair(&fx, "a.md").await;
             let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
-            let reloading = reload_in_task(&session, &fx);
+            let reloading = reload_in_task(&session, &fx, ChosenOver::UNNAMED);
             let while_held = (hold.entered(), state_of(&session));
             hold.release();
             let resolution = ended(reloading).await;
@@ -34666,7 +34926,7 @@ mod tests {
             let (_handle, session) = over_a_pair(&fx, "a.md").await;
             std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
             let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
-            let reloading = reload_in_task(&session, &fx);
+            let reloading = reload_in_task(&session, &fx, ChosenOver::UNNAMED);
             let while_held = (hold.entered(), state_of(&session));
             hold.release();
             let resolution = ended(reloading).await;
@@ -35546,8 +35806,9 @@ mod tests {
         }
 
         /// A reload does not commit while a push holds the slot with its
-        /// step in flight; once the push has committed, the reload decides
-        /// again and takes the file's text, the push's pair invalidated.
+        /// step in flight; once the push has committed, the head the reload
+        /// decided over has moved, so it takes nothing: the session holds the
+        /// push, unwritten, and the record the push's pair.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reload_waits_for_a_push_in_flight() {
             let fx = fixture(&[("a.md", "hello")]);
@@ -35561,7 +35822,7 @@ mod tests {
                 .expect("gate");
             fx.external_write("a.md", "hello disk");
             let parked = session.test_on_next_slot_wait();
-            let reloading = reload_in_task(&session, &fx);
+            let reloading = reload_in_task(&session, &fx, ChosenOver::UNNAMED);
             let while_held = (parked_within(parked).await, state_of(&session));
             let _ = release.send(());
             let (_handle, pushed) = ended(pushing).await;
@@ -35577,18 +35838,470 @@ mod tests {
                     resolution,
                     state_of(&session),
                     within,
-                    pair_on_disk(&fx, "a.md").0
+                    pair_on_disk(&fx, "a.md").0.is_some()
                 ),
                 (
                     (true, ("hello".to_string(), "clean")),
                     "Ok(())".to_string(),
-                    Resolution::Resolved,
-                    ("hello disk".to_string(), "clean"),
+                    Resolution::Stale,
+                    ("helloX".to_string(), "dirty"),
                     true,
-                    None
+                    true
                 ),
                 "(while the push is held (parked on the slot, the session), the push, the \
-                 reload, the session after both, the text within its budget, the record)"
+                 reload, the session after both, the text within its budget, a record)"
+            );
+        }
+
+        /// A reload decides once, over the head it captured, and takes the
+        /// slot only once its look is synced, its draft kept and proved again
+        /// under the draft's lifecycle, so a push lands meanwhile within its
+        /// budget; the head the reload decided over has then moved, and the
+        /// reload takes nothing, its draft kept, whether or not it named the
+        /// head. So does a file another program wrote while the reload kept
+        /// its draft, met under the slot by one look at the name. An
+        /// overwrite whose file write is held lets a push land as well: it
+        /// writes the head it captured and leaves the push unwritten for the
+        /// next flush.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_during_draft_sync_keeps_its_budget_and_stales_the_reload() {
+            /// A conflicted session of `a.md` over the file `theirs`, its head
+            /// `mine` at the version answered.
+            async fn conflicted(
+                fx: &Fixture,
+            ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>, u64) {
+                let (handle, mut frames) = attached(fx, "a.md").await;
+                super::force_overlap_conflict(fx, &handle, "mine\n", "theirs\n").await;
+                let head = handle.session().lock_state().image.version;
+                drain(&mut frames);
+                (handle, frames, head)
+            }
+
+            /// A reload of a conflicted session paused at its draft's proof,
+            /// naming the head or nothing, with a push of `X` answered while
+            /// it is paused.
+            async fn pushed_during_draft_sync(
+                named: bool,
+            ) -> (
+                bool,
+                String,
+                Resolution,
+                Option<String>,
+                (String, &'static str),
+                Option<u64>,
+                bool,
+            ) {
+                let fx = fixture(&[("a.md", "base\n")]);
+                let (handle, mut frames, head) = conflicted(&fx).await;
+                let session = Arc::clone(handle.session());
+                let chosen = if named {
+                    named_at(&session)
+                } else {
+                    ChosenOver::UNNAMED
+                };
+                let (at_sync, release) = pause_at_draft_sync(&fx);
+                let reloading = reload_in_task(&session, &fx, chosen);
+                let paused = paused_within(at_sync).await;
+                let (_handle, pushed) = ended(push_in_task(handle, &fx, head, "X")).await;
+                drop(release);
+                let resolution = ended(reloading).await;
+                let version = session.lock_state().image.version;
+                (
+                    paused,
+                    pushed,
+                    resolution,
+                    draft_of(&fx),
+                    state_of(&session),
+                    version.checked_sub(head),
+                    heard_disk(&drain(&mut frames)),
+                )
+            }
+
+            /// An overwrite of a conflicted session whose file write is held,
+            /// with a push of `X` answered while it is held; then one flush.
+            async fn pushed_during_overwrite_write() -> (
+                bool,
+                String,
+                bool,
+                Result<Resolution, Unflushed>,
+                String,
+                ((String, &'static str), Option<u64>),
+                String,
+            ) {
+                let fx = fixture(&[("a.md", "base\n")]);
+                let (handle, _frames, head) = conflicted(&fx).await;
+                let session = Arc::clone(handle.session());
+                let (held, gate) = HeldWrite::new();
+                session.test_hold_in_next_write(gate);
+                let overwriting = {
+                    let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
+                    tokio::spawn(async move {
+                        session
+                            .overwrite_conflict(
+                                &workspace,
+                                &SelfWrites::new(),
+                                &Freezes::default(),
+                                &ChosenOver::UNNAMED,
+                            )
+                            .await
+                    })
+                };
+                let entered = held.entered();
+                let (_handle, pushed) = ended(push_in_task(handle, &fx, head, "X")).await;
+                let landed = held.release_and_end();
+                let overwritten = ended(overwriting).await;
+                let file = fx.workspace.read_text("a.md").unwrap();
+                let version = session.lock_state().image.version;
+                let after = (state_of(&session), version.checked_sub(head));
+                bounded(flush_session(&session, &fx.workspace, &fx.self_writes)).await;
+                (
+                    entered,
+                    pushed,
+                    landed,
+                    overwritten,
+                    file,
+                    after,
+                    fx.workspace.read_text("a.md").unwrap(),
+                )
+            }
+
+            /// A clean session's reload over a file another program wrote,
+            /// paused in the sync of its look, with a push of `X` answered
+            /// while it is paused.
+            async fn pushed_during_look_sync() -> (
+                bool,
+                String,
+                Resolution,
+                (String, &'static str),
+                bool,
+                bool,
+                bool,
+            ) {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, mut frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(handle.session());
+                fx.external_write("a.md", "hello disk");
+                drain(&mut frames);
+                let (in_sync, release) = hold_in_look_sync(&session);
+                let reloading = reload_in_task(&session, &fx, ChosenOver::UNNAMED);
+                let paused = paused_within(in_sync).await;
+                let (_handle, pushed) = ended(push_in_task(handle, &fx, 0, "X")).await;
+                let pushed_pair = pair_on_disk(&fx, "a.md");
+                let _ = release.send(());
+                let resolution = ended(reloading).await;
+                let after = pair_on_disk(&fx, "a.md");
+                (
+                    paused,
+                    pushed,
+                    resolution,
+                    state_of(&session),
+                    after == pushed_pair,
+                    after.0.is_some(),
+                    heard_disk(&drain(&mut frames)),
+                )
+            }
+
+            /// A reload of a conflicted session paused at its draft's proof,
+            /// naming nothing, while another program writes its file.
+            #[cfg(unix)]
+            async fn rewritten_during_draft_sync() -> (
+                bool,
+                Resolution,
+                Option<String>,
+                (String, &'static str),
+                Option<u64>,
+                bool,
+            ) {
+                let fx = fixture(&[("a.md", "base\n")]);
+                let (handle, mut frames, head) = conflicted(&fx).await;
+                let session = Arc::clone(handle.session());
+                let (at_sync, release) = pause_at_draft_sync(&fx);
+                let reloading = reload_in_task(&session, &fx, ChosenOver::UNNAMED);
+                let paused = paused_within(at_sync).await;
+                fx.external_write("a.md", "rewritten\n");
+                drop(release);
+                let resolution = ended(reloading).await;
+                let version = session.lock_state().image.version;
+                (
+                    paused,
+                    resolution,
+                    draft_of(&fx),
+                    state_of(&session),
+                    version.checked_sub(head),
+                    heard_disk(&drain(&mut frames)),
+                )
+            }
+
+            let unnamed = pushed_during_draft_sync(false).await;
+            let overwrite = pushed_during_overwrite_write().await;
+            let look = pushed_during_look_sync().await;
+            let named = pushed_during_draft_sync(true).await;
+            #[cfg(unix)]
+            let rewritten = Some(rewritten_during_draft_sync().await);
+            #[cfg(not(unix))]
+            let rewritten = None;
+            let stale_over_the_push = || {
+                (
+                    true,
+                    "Ok(())".to_string(),
+                    Resolution::Stale,
+                    Some("mine\n".to_string()),
+                    ("mine\nX".to_string(), "conflicted"),
+                    Some(1),
+                    false,
+                )
+            };
+            assert_eq!(
+                (unnamed, overwrite, look, named, rewritten),
+                (
+                    stale_over_the_push(),
+                    (
+                        true,
+                        "Ok(())".to_string(),
+                        true,
+                        Ok(Resolution::Resolved),
+                        "mine\n".to_string(),
+                        (("mine\nX".to_string(), "dirty"), Some(1)),
+                        "mine\nX".to_string(),
+                    ),
+                    (
+                        true,
+                        "Ok(())".to_string(),
+                        Resolution::Stale,
+                        ("helloX".to_string(), "dirty"),
+                        true,
+                        true,
+                        false,
+                    ),
+                    stale_over_the_push(),
+                    cfg!(unix).then(|| {
+                        (
+                            true,
+                            Resolution::Stale,
+                            Some("mine\n".to_string()),
+                            ("mine\n".to_string(), "conflicted"),
+                            Some(0),
+                            false,
+                        )
+                    }),
+                ),
+                "((naming nothing, paused at its draft's proof: paused, the push, the reload, \
+                 the draft, the session, its versions past the head, a $disk update), (an \
+                 overwrite, its write held: held, the push, the write's job ended, the overwrite, \
+                 the file, (the session, its versions past the head), the file after a flush), \
+                 (a clean session's reload paused in its look's sync: paused, the push, the \
+                 reload, the session, the record as the push left it, a record, a $disk update), \
+                 (as the first, naming the head), (Unix: as the first, the file written while \
+                 paused, no push: paused, the reload, the draft, the session, its versions past \
+                 the head, a $disk update)))"
+            );
+        }
+
+        /// A reload that waited for the slot behind a push held at its commit
+        /// takes nothing once the push has committed, whether or not it named
+        /// the head: over a dirty head equal to its file, which keeps no draft,
+        /// and over a clean session whose file is gone. The session holds the
+        /// push, the record its pair, and the pages hear no update of the
+        /// disk's and no removal.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_refuses_any_head_drift_under_the_slot() {
+            /// A reload over a file that holds the head (`gone` false) or none
+            /// (`gone` true), naming the head or nothing, parked on the slot
+            /// behind a push of `Y` held at its commit.
+            async fn reloaded_behind_a_push(
+                gone: bool,
+                named: bool,
+            ) -> (
+                bool,
+                String,
+                Resolution,
+                (String, &'static str),
+                bool,
+                bool,
+                bool,
+                bool,
+                bool,
+            ) {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, mut frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(handle.session());
+                let handle = if gone {
+                    std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+                    handle
+                } else {
+                    let (handle, pushed) = ended(push_in_task(handle, &fx, 0, "X")).await;
+                    assert_eq!(pushed, "Ok(())", "fixture: the first push");
+                    fx.external_write("a.md", "helloX");
+                    handle
+                };
+                let head = session.lock_state().image.version;
+                drain(&mut frames);
+                let (at_gate, release) = hold_next_push(&session);
+                let pushing = push_in_task(handle, &fx, head, "Y");
+                let held = paused_within(at_gate).await;
+                let while_held = pair_on_disk(&fx, "a.md");
+                let chosen = if named {
+                    named_at(&session)
+                } else {
+                    ChosenOver::UNNAMED
+                };
+                let parked = session.test_on_next_slot_wait();
+                let reloading = reload_in_task(&session, &fx, chosen);
+                let parked = parked_within(parked).await;
+                let _ = release.send(());
+                let (_handle, pushed) = ended(pushing).await;
+                let resolution = ended(reloading).await;
+                let frames = drain(&mut frames);
+                let after = pair_on_disk(&fx, "a.md");
+                (
+                    held && parked,
+                    pushed,
+                    resolution,
+                    state_of(&session),
+                    after == while_held,
+                    after != (None, false),
+                    fx.workspace.list_drafts().unwrap().is_empty(),
+                    heard_disk(&frames),
+                    heard_removed(&frames),
+                )
+            }
+
+            let arms = (
+                reloaded_behind_a_push(false, false).await,
+                reloaded_behind_a_push(false, true).await,
+                reloaded_behind_a_push(true, false).await,
+                reloaded_behind_a_push(true, true).await,
+            );
+            let stale = |text: &str| {
+                (
+                    true,
+                    "Ok(())".to_string(),
+                    Resolution::Stale,
+                    (text.to_string(), "dirty"),
+                    true,
+                    true,
+                    true,
+                    false,
+                    false,
+                )
+            };
+            assert_eq!(
+                arms,
+                (
+                    stale("helloXY"),
+                    stale("helloXY"),
+                    stale("helloY"),
+                    stale("helloY"),
+                ),
+                "((over a dirty head equal to its file, naming nothing), (the same, naming the \
+                 head), (over a gone file, naming nothing), (the same, naming the head)), each: \
+                 (the push held at its commit and the reload parked on the slot, the push, the \
+                 reload, the session, the record as it was while the push was held, a record, \
+                 no draft, a $disk update, a removal)"
+            );
+        }
+
+        /// A reload over a gone file looks at the name once more under the
+        /// slot: a file put back at the name while the reload proved its draft
+        /// again makes it stale, the session not removed, its record kept and
+        /// its draft kept.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_a_gone_file_refuses_a_file_back_at_its_slot() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, mut frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            let (_handle, pushed) = ended(push_in_task(handle, &fx, 0, "X")).await;
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            let before = pair_on_disk(&fx, "a.md");
+            drain(&mut frames);
+            let (at_sync, release) = pause_at_draft_sync(&fx);
+            let reloading = reload_in_task(&session, &fx, ChosenOver::UNNAMED);
+            let paused = paused_within(at_sync).await;
+            std::fs::write(fx.root.path().join("a.md"), "back").unwrap();
+            drop(release);
+            let resolution = ended(reloading).await;
+            let after = pair_on_disk(&fx, "a.md");
+            assert_eq!(
+                (
+                    pushed,
+                    paused,
+                    resolution,
+                    draft_of(&fx),
+                    state_of(&session),
+                    after == before,
+                    after.0.is_some(),
+                    heard_removed(&drain(&mut frames)),
+                ),
+                (
+                    "Ok(())".to_string(),
+                    true,
+                    Resolution::Stale,
+                    Some("helloX".to_string()),
+                    ("helloX".to_string(), "dirty"),
+                    true,
+                    true,
+                    false,
+                ),
+                "(the push, paused at the draft's proof, the reload, the draft, the session, the \
+                 record as before the reload, a record, a removal)"
+            );
+        }
+
+        /// A reload takes nothing where the conflict it decided over took
+        /// another side before its slot, its file and head unmoved: the
+        /// session keeps the conflict over that side and its head, and the
+        /// reload its draft.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_refuses_a_conflict_that_took_another_side_before_its_slot() {
+            let fx = fixture(&[("a.md", "base\n")]);
+            let (handle, mut frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            super::force_overlap_conflict(&fx, &handle, "mine\n", "theirs\n").await;
+            let head = session.lock_state().image.version;
+            drain(&mut frames);
+            let (in_sync, release) = hold_in_look_sync(&session);
+            let reloading = reload_in_task(&session, &fx, ChosenOver::UNNAMED);
+            let paused = paused_within(in_sync).await;
+            let stat = fx.workspace.stat("a.md").unwrap();
+            session.test_force_conflict("another\n".to_string(), &stat);
+            let unmoved = (
+                fx.workspace.read_text("a.md").unwrap(),
+                session.lock_state().image.version,
+            );
+            let _ = release.send(());
+            let resolution = ended(reloading).await;
+            let (version, side) = {
+                let st = session.lock_state();
+                let side = match &st.session_state {
+                    SessionState::Conflicted(conflict) => Some(conflict.disk_version),
+                    _ => None,
+                };
+                (st.image.version, side)
+            };
+            assert_eq!(
+                (
+                    paused,
+                    unmoved,
+                    resolution,
+                    state_of(&session),
+                    version,
+                    side,
+                    draft_of(&fx),
+                    heard_disk(&drain(&mut frames)),
+                ),
+                (
+                    true,
+                    ("theirs\n".to_string(), head),
+                    Resolution::Stale,
+                    ("mine\n".to_string(), "conflicted"),
+                    head,
+                    Some(content_hash("another\n")),
+                    Some("mine\n".to_string()),
+                    false,
+                ),
+                "(paused in its look's sync, (the file, the version) once the conflict took \
+                 another side, the reload, the session, its version, the conflict's side, the \
+                 draft, a $disk update)"
             );
         }
 
@@ -36503,7 +37216,7 @@ mod tests {
             let fx = fixture(&[("a.md", "hello")]);
             let (_handle, session) = over_a_pair(&fx, "a.md").await;
             let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
-            let reloading = reload_in_task(&session, &fx);
+            let reloading = reload_in_task(&session, &fx, ChosenOver::UNNAMED);
             assert!(hold.entered(), "fixture: the invalidation is held");
             reloading.abort();
             assert!(
