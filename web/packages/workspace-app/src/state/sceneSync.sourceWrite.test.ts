@@ -2082,6 +2082,72 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect(lineAndMark(tab)).toEqual({ line: "the server could not write it (disk full)", unsaved: true });
   });
+
+  /// A live board whose text mirrors what it is handed (`mirrorsHands`), the files route judging writes as its authority does (`authorityRoute`), and its socket lost and the next one dialed and greeted: the tab, the board, the next socket, the authority and its writes.
+  function mirroredBoardReconnecting() {
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    mirrorsHands(tab, session, canvas);
+    const authority: Authority = { live: true, version: 0, mtimeNs: null, scene: false, file: false };
+    const writes = authorityRoute(authority);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    return { tab, canvas, next, authority, writes };
+  }
+
+  /// A Cmd+S of a text typed on the board, which waits on the board's flush.
+  function saveTypedOnBoard(tab: FileTab): void {
+    readTab(tab.id)!.content = BLUE_TEXT;
+    void saveTabByPerson(readTab(tab.id)!);
+  }
+
+  /// The authority acks each push on `sock` it has not acked yet, as changing its scene at its next version.
+  function acksPushes(sock: FakeSceneSocket, authority: Authority, acked: { pushes: number }): void {
+    for (; acked.pushes < sock.frames("push").length; acked.pushes += 1) {
+      authority.version += 1;
+      sock.frame({ type: "push-ok", changed: true, version: authority.version });
+    }
+  }
+
+  test("a live board whose text mirrors what it is handed, its socket lost and a Cmd+S that waits on the board's flush while it reconnects, the next socket's echoed first snapshot with no file time held for the removal and a flush on that socket that says the server could not write the scene, then before either wait ends a dirty snapshot naming no id at that path with a file time and a peer's new element, as a resolution in any window sends one: no write puts the tab's text without that element over the session that holds it, and the person is asked as the conflict or a write holding it lands", async () => {
+    const { tab, next, authority, writes } = mirroredBoardReconnecting();
+    saveTypedOnBoard(tab);
+    await vi.advanceTimersByTimeAsync(1_000);
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
+    authority.version = 3;
+    await vi.advanceTimersByTimeAsync(800);
+    next.frame(HELD_FLUSH_ERROR);
+    await vi.advanceTimersByTimeAsync(800);
+    Object.assign(authority, { version: 4, mtimeNs: "125000", scene: true });
+    next.frame(sceneSnapshot([sceneElement("peer")], { path: A, appState: WHITE, version: 4, mtime_ns: "125000", dirty: true }));
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 2);
+
+    expect(peerOutcome(tab, writes)).toEqual({ over: 0, settled: true });
+  });
+
+  test("a live board whose text mirrors what it is handed, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then the grid picked on the board, a Cmd+S that waits on the board's flush and, as the server's flush debounce runs, a dirty flush naming a file time, a peer's update naming a new element at a later version and a flush that says the server could not write the scene on that socket: once the no-file bound takes them and the board's push is acked, no write puts the tab's text without that element over the session that holds it, and the person is asked as the conflict or a write holding it lands", async () => {
+    const { tab, canvas, next, authority, writes } = mirroredBoardReconnecting();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 3 }));
+    authority.version = 3;
+    pick(canvas, GRID);
+    await vi.advanceTimersByTimeAsync(500);
+    saveTypedOnBoard(tab);
+    await vi.advanceTimersByTimeAsync(300);
+    authority.mtimeNs = "124000";
+    next.frame({ type: "flush", dirty: true, mtime_ns: "124000" });
+    await vi.advanceTimersByTimeAsync(800);
+    Object.assign(authority, { version: 4, scene: true });
+    next.frame({ type: "update", version: 4, elements: [sceneElement("peer")], appState: GREEN });
+    await vi.advanceTimersByTimeAsync(800);
+    next.frame(HELD_FLUSH_ERROR);
+    await vi.advanceTimersByTimeAsync(1_700);
+    acksPushes(next, authority, { pushes: 0 });
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS * 2);
+
+    expect(peerOutcome(tab, writes)).toEqual({ over: 0, settled: true });
+  });
 });
 
 describe("a board's claims when a write of its text from Source lands nowhere", () => {

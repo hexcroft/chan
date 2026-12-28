@@ -1238,7 +1238,8 @@ export class SceneSession {
   /// True from the promotion of the snapshot those frames are held behind
   /// until the last of them is taken over it (`onSnapshot`): a Save waiting
   /// on the board's flush has the board offer nothing in between
-  /// (`checkFlushWaiters`), only once over the last.
+  /// (`checkFlushWaiters`), only once over the last, and a flush error among
+  /// them fails no Save (`onFlush`).
   private replayingHeldFrames = false;
   private get haveSnapshot(): boolean {
     return this.ws !== null && this.snapshotSocket === this.ws;
@@ -3276,7 +3277,11 @@ export class SceneSession {
   /// naming both that authority's file time and the version of a change the
   /// buffer lacks (below). Conflict and cursor frames are dropped. The list
   /// is emptied.
-  private takeHeldFramesWord(): void {
+  ///
+  /// `leavesSave`: a later snapshot that the board is handed follows the
+  /// read in the same task, so a flush error among the frames fails no Save
+  /// waiting on the board's flush (`onFlush`).
+  private takeHeldFramesWord(leavesSave = false): void {
     const held = this.noFileDeferred;
     this.noFileDeferred = [];
     // A save names the tab's file time and version, and the authority takes
@@ -3289,7 +3294,7 @@ export class SceneSession {
     let timed = false;
     for (const f of held) {
       if (f.type === "flush") {
-        this.onFlush(f, unhanded);
+        this.onFlush(f, unhanded, leavesSave);
         timed ||= !unhanded && f.error === undefined && f.mtime_ns !== undefined;
       } else if (f.type === "update") {
         if (!timed) this.tab.authorityVersion = f.version;
@@ -3571,8 +3576,12 @@ export class SceneSession {
     // A snapshot that ends the wait for one kept for its file takes its
     // place: the frames held behind that one are never taken over it, so
     // what they say of the file is read first (`takeHeldFramesWord`), and
-    // this snapshot's file time, version and dirtiness go over theirs.
-    this.takeHeldFramesWord();
+    // this snapshot's file time, version and dirtiness go over theirs. The
+    // board is handed this snapshot below, in this task, so a Save waiting
+    // on its flush is not failed by the read: it would name this snapshot's
+    // file time and version over a buffer the board has not mirrored the
+    // snapshot into yet.
+    this.takeHeldFramesWord(true);
     this.endNoFileWait();
     if (!later && this.record.follow !== null && !this.settleFollow(f)) return;
     this.shadowElements = new Map();
@@ -3744,7 +3753,16 @@ export class SceneSession {
   /// buffer lacks. It says whether the authority holds anything unwritten,
   /// and its error, but gives no file time and ends neither that change's
   /// hold on the buffer (`handedUnwritten`) nor the tab's unsaved mark.
-  private onFlush(f: Extract<ServerFrame, { type: "flush" }>, overUnhanded = false): void {
+  ///
+  /// `leavesSave`: the flush is read in a task that hands the board a change
+  /// after it (`takeHeldFramesWord`), as frames replayed over the snapshot
+  /// they were held behind are (`replayingHeldFrames`). The board mirrors a
+  /// change into the buffer only at a render it schedules for a later task,
+  /// and a Save failed here would write that buffer at once, naming the file
+  /// time and version of the change it lacks. So an error sets its line and
+  /// mark and leaves a Save waiting on the board's flush to a later frame,
+  /// to the snapshot's own reading of the waits, or to the Save's bound.
+  private onFlush(f: Extract<ServerFrame, { type: "flush" }>, overUnhanded = false, leavesSave = false): void {
     if (f.error !== undefined) {
       // Repeated flush failure server-side, or a close of the session over a
       // scene its file does not hold (`closed` follows); a session that stays
@@ -3764,6 +3782,7 @@ export class SceneSession {
       if (f.dirty) this.serverDirty = true;
       if (this.boardAdopted) withholdLiveSave(this.tab, this.flushError);
       else this.tab.saveError = this.flushError;
+      if (leavesSave || this.replayingHeldFrames) return;
       for (const w of this.flushWaiters.splice(0)) {
         clearTimeout(w.timer);
         w.resolve(false);
