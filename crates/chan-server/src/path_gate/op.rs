@@ -22,6 +22,7 @@ use super::http::{Nonce, RowKey, Spent};
 #[cfg(test)]
 use super::witness::Step;
 use super::{PathGate, TenantWorkspace, WorkspaceCell};
+use crate::extract::Multipart;
 use crate::route_authority::{self, Arm, ArmEffect, Branch, OpId, RouteEffect, TenantTable};
 use crate::routes::files::{CreateBody, MoveBody, MutationWindowQuery, TransferBody};
 use crate::routes::preflight::DecisionBody;
@@ -142,6 +143,21 @@ impl TypedOp for ResolveConflict {
 impl sealed::Http for ResolveConflict {}
 
 impl HttpOp for ResolveConflict {}
+
+/// Import a contact CSV as one note per contact, on the request's query and
+/// its multipart body, which the operation reads.
+pub(crate) struct ImportContacts(());
+
+impl sealed::Sealed for ImportContacts {}
+
+impl TypedOp for ImportContacts {
+    const ID: OpId = OpId::ImportContacts;
+    type Input = (MutationWindowQuery, Multipart);
+}
+
+impl sealed::Http for ImportContacts {}
+
+impl HttpOp for ImportContacts {}
 
 /// Turn the workspace's code report on or off. Two rows run it and neither
 /// binds a value: the row an admit was minted for says which.

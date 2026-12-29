@@ -41,8 +41,9 @@ use axum::response::Response;
 
 use super::super::op::{
     Admit, ClearScreensaverPin, CreatePath, DeletePath, DiagramCreate, DraftCreate, DraftDiscard,
-    HttpOp, MovePaths, PreflightDecision, PromoteDraft, RequestRebuild, ResolveConflict,
-    SetExcludedDirs, SetReports, SetScreensaver, SetScreensaverPin, TransferPaths, TypedOp,
+    HttpOp, ImportContacts, MovePaths, PreflightDecision, PromoteDraft, RequestRebuild,
+    ResolveConflict, SetExcludedDirs, SetReports, SetScreensaver, SetScreensaverPin, TransferPaths,
+    TypedOp,
 };
 #[cfg(feature = "embeddings")]
 use super::super::op::{DownloadSemanticModel, SetSemantic, SetSemanticModel};
@@ -461,6 +462,27 @@ impl Endpoint for PostSessionConflictsResolve {}
 
 impl SingleOp for PostSessionConflictsResolve {
     type Op = ResolveConflict;
+}
+
+/// `POST /api/contacts/import` on a workspace tenant.
+pub(crate) struct PostContactsImport(());
+
+impl sealed::Bound for PostContactsImport {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/contacts/import",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<ImportContacts as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostContactsImport {}
+
+impl SingleOp for PostContactsImport {
+    type Op = ImportContacts;
 }
 
 /// `POST /api/index/reports/enable` on a workspace tenant.
@@ -1270,6 +1292,7 @@ mod tests {
             claim::<PostMove>("PostMove"),
             claim::<PostFsTransfer>("PostFsTransfer"),
             claim::<PostSessionConflictsResolve>("PostSessionConflictsResolve"),
+            claim::<PostContactsImport>("PostContactsImport"),
             resolving::<GetTerminalFsPath>("GetTerminalFsPath"),
             resolving::<GetFsPath>("GetFsPath"),
             resolving::<PutFsPath>("PutFsPath"),

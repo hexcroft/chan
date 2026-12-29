@@ -53,9 +53,9 @@ use crate::state::AppState;
 pub(crate) mod endpoint {
     pub(crate) use super::row::{
         DeleteFsPath, DeleteScreensaverPin, DeleteSession, GetFsPath, GetTerminalFsPath,
-        PatchScreensaverState, PostDiagramsNew, PostDraftsDiscard, PostDraftsNew,
-        PostDraftsPromote, PostFs, PostFsTransfer, PostFsUpload, PostIndexRebuild, PostMove,
-        PostPreflightDecision, PostReportsDisable, PostReportsEnable, PostScreensaverPin,
+        PatchScreensaverState, PostContactsImport, PostDiagramsNew, PostDraftsDiscard,
+        PostDraftsNew, PostDraftsPromote, PostFs, PostFsTransfer, PostFsUpload, PostIndexRebuild,
+        PostMove, PostPreflightDecision, PostReportsDisable, PostReportsEnable, PostScreensaverPin,
         PostSessionConflictsResolve, PostTerminalFsUpload, PutExcludedDirs, PutFsPath, PutSession,
     };
     #[cfg(feature = "embeddings")]

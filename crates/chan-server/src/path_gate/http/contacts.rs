@@ -5,7 +5,7 @@
 //! The import plans with `Workspace::plan_contacts_import` and writes
 //! each note with `Workspace::apply_contact`, or through the document
 //! session that holds its path, in chunks under the tenant's path gate
-//! (see `api_post_contacts_import`). The frontend wizard sends:
+//! (see `op_import_contacts`). The frontend wizard sends:
 //!
 //!   file       multipart   the CSV bytes
 //!   dest_dir   text        workspace-relative directory (created if absent;
@@ -40,7 +40,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -51,12 +50,12 @@ use chan_workspace::contacts::{
 use chan_workspace::{ChanError, MissingFolders, Workspace};
 
 use crate::error::{err, err_from, err_state, path_busy_response};
-use crate::extract::{Multipart, Query};
 use crate::path_gate::doc_sessions::{Destination, DocWriter};
-use crate::path_gate::{Lease, Op, Refused, ADMISSION_WAIT, ROOT_KEY};
+use crate::path_gate::op::{Admit, ImportContacts};
+use crate::path_gate::{Lease, Op, Refused, TenantWorkspace, ADMISSION_WAIT, ROOT_KEY};
 use crate::routes::files::{
     create_folder_keys, document_writer, editors_closing, editors_frozen_response, look_at_folders,
-    make_folders, replace_held, HeldReplace, MutationWindowQuery, SessionWrite,
+    make_folders, replace_held, HeldReplace, SessionWrite,
 };
 use crate::routes::{run_blocking, run_to_end};
 use crate::state::{AppState, MutationPaths};
@@ -81,180 +80,201 @@ const UNFLUSHED: &str = "the document's session applied the text; disk publicati
 const WORKSPACE_IDENTITY_ONLY: &str =
     "draft and filesystem identities cannot be used through this workspace mutation";
 
-/// Import a contact CSV as one note per contact.
-///
-/// The import writes workspace notes only: a draft or filesystem identity
-/// in the query is refused, 400, before the body is read. `?w=` names the
-/// requesting window, which the self-write note of each note the import
-/// puts on the disk names. Once the body is whole the import runs to its
-/// end as a task of its own ([`import_contacts`]): a request dropped
-/// meanwhile drops only its wait, and every chunk still runs. A task that
-/// did not return answers 500.
-pub async fn api_post_contacts_import(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<MutationWindowQuery>,
-    mut multipart: Multipart,
-) -> Response {
-    if query.refuses_workspace_identity() {
-        return err(StatusCode::BAD_REQUEST, WORKSPACE_IDENTITY_ONLY.into());
-    }
-    let mut csv_bytes: Option<Vec<u8>> = None;
-    let mut dest_dir: Option<String> = None;
-    let mut provider: Option<String> = None;
-    let mut overwrite = false;
-    // Track parts the route doesn't consume so the caller (CLI, UI)
-    // can flag them. Silently dropping unknown fields hides client
-    // bugs (typos like `dest-dir` for `dest_dir`, future schema drift
-    // a stale chan binary doesn't recognize). We don't fail the
-    // request: the import still succeeds with what we did parse.
-    let mut warnings: Vec<String> = Vec::new();
+impl TenantWorkspace {
+    /// Import a contact CSV as one note per contact, on the query and the
+    /// multipart body the admit binds: the form is read here.
+    ///
+    /// An admit that is not this tenant's own for this operation is refused,
+    /// 500, with nothing read or written. The import writes workspace notes
+    /// only: a draft or filesystem identity in the query is refused, 400,
+    /// before the body is read. `?w=` names the requesting window, which the
+    /// self-write note of each note the import puts on the disk names. Once
+    /// the body is whole the import runs to its end as a task of its own
+    /// ([`import_contacts`]): a request dropped meanwhile drops only its
+    /// wait, and every chunk still runs. A task that did not return answers
+    /// 500.
+    pub(crate) async fn op_import_contacts(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<ImportContacts>,
+    ) -> Response {
+        let (query, mut multipart) = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The import below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        if query.refuses_workspace_identity() {
+            return err(StatusCode::BAD_REQUEST, WORKSPACE_IDENTITY_ONLY.into());
+        }
+        let mut csv_bytes: Option<Vec<u8>> = None;
+        let mut dest_dir: Option<String> = None;
+        let mut provider: Option<String> = None;
+        let mut overwrite = false;
+        // Track parts the route doesn't consume so the caller (CLI, UI)
+        // can flag them. Silently dropping unknown fields hides client
+        // bugs (typos like `dest-dir` for `dest_dir`, future schema drift
+        // a stale chan binary doesn't recognize). We don't fail the
+        // request: the import still succeeds with what we did parse.
+        let mut warnings: Vec<String> = Vec::new();
 
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) => {
-                let name = field.name().unwrap_or("").to_owned();
-                match name.as_str() {
-                    "file" => {
-                        if csv_bytes.is_some() {
-                            warnings
-                                .push("multiple `file` parts in request; using the first".into());
-                            // Drain the duplicate so the next loop
-                            // iteration sees the next field.
-                            let _ = field.bytes().await;
-                            continue;
+        loop {
+            match multipart.next_field().await {
+                Ok(Some(field)) => {
+                    let name = field.name().unwrap_or("").to_owned();
+                    match name.as_str() {
+                        "file" => {
+                            if csv_bytes.is_some() {
+                                warnings.push(
+                                    "multiple `file` parts in request; using the first".into(),
+                                );
+                                // Drain the duplicate so the next loop
+                                // iteration sees the next field.
+                                let _ = field.bytes().await;
+                                continue;
+                            }
+                            match field.bytes().await {
+                                Ok(b) => csv_bytes = Some(b.to_vec()),
+                                Err(e) => {
+                                    return err(
+                                        StatusCode::BAD_REQUEST,
+                                        format!("multipart read: {e}"),
+                                    );
+                                }
+                            }
                         }
-                        match field.bytes().await {
-                            Ok(b) => csv_bytes = Some(b.to_vec()),
+                        "dest_dir" => match field.text().await {
+                            Ok(s) => dest_dir = Some(s),
                             Err(e) => {
                                 return err(
                                     StatusCode::BAD_REQUEST,
                                     format!("multipart read: {e}"),
                                 );
                             }
+                        },
+                        "provider" => match field.text().await {
+                            Ok(s) => provider = Some(s),
+                            Err(e) => {
+                                return err(
+                                    StatusCode::BAD_REQUEST,
+                                    format!("multipart read: {e}"),
+                                );
+                            }
+                        },
+                        "overwrite" => match field.text().await {
+                            Ok(s) => {
+                                // Tolerant parse: anything that isn't a
+                                // recognized truthy string is false. The
+                                // wizard sends "true"/"false"; curl users
+                                // sending "1" / "yes" should also work.
+                                let s = s.trim().to_ascii_lowercase();
+                                overwrite = matches!(s.as_str(), "true" | "1" | "yes" | "on");
+                            }
+                            Err(e) => {
+                                return err(
+                                    StatusCode::BAD_REQUEST,
+                                    format!("multipart read: {e}"),
+                                );
+                            }
+                        },
+                        other => {
+                            // Unknown / unexpected part. Drain its body
+                            // to keep the multipart parser advancing,
+                            // record it, and move on.
+                            let label = if other.is_empty() {
+                                "<unnamed part>".to_string()
+                            } else {
+                                other.to_string()
+                            };
+                            let _ = field.bytes().await;
+                            warnings.push(format!("ignoring unknown multipart field `{label}`"));
                         }
-                    }
-                    "dest_dir" => match field.text().await {
-                        Ok(s) => dest_dir = Some(s),
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    "provider" => match field.text().await {
-                        Ok(s) => provider = Some(s),
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    "overwrite" => match field.text().await {
-                        Ok(s) => {
-                            // Tolerant parse: anything that isn't a
-                            // recognized truthy string is false. The
-                            // wizard sends "true"/"false"; curl users
-                            // sending "1" / "yes" should also work.
-                            let s = s.trim().to_ascii_lowercase();
-                            overwrite = matches!(s.as_str(), "true" | "1" | "yes" | "on");
-                        }
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    other => {
-                        // Unknown / unexpected part. Drain its body
-                        // to keep the multipart parser advancing,
-                        // record it, and move on.
-                        let label = if other.is_empty() {
-                            "<unnamed part>".to_string()
-                        } else {
-                            other.to_string()
-                        };
-                        let _ = field.bytes().await;
-                        warnings.push(format!("ignoring unknown multipart field `{label}`"));
                     }
                 }
+                Ok(None) => break,
+                Err(e) => return err(StatusCode::BAD_REQUEST, format!("multipart parse: {e}")),
             }
-            Ok(None) => break,
-            Err(e) => return err(StatusCode::BAD_REQUEST, format!("multipart parse: {e}")),
         }
-    }
 
-    let Some(bytes) = csv_bytes else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "missing `file` part in multipart body".into(),
-        );
-    };
-    let Some(dest_dir) = dest_dir else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "missing `dest_dir` part in multipart body".into(),
-        );
-    };
-
-    let provider_str = provider.unwrap_or_else(|| "google".into());
-    let prov = match ProviderKind::parse(&provider_str) {
-        Some(p) => p,
-        None => {
+        let Some(bytes) = csv_bytes else {
             return err(
                 StatusCode::BAD_REQUEST,
-                format!("unknown provider: {provider_str}"),
+                "missing `file` part in multipart body".into(),
+            );
+        };
+        let Some(dest_dir) = dest_dir else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "missing `dest_dir` part in multipart body".into(),
+            );
+        };
+
+        let provider_str = provider.unwrap_or_else(|| "google".into());
+        let prov = match ProviderKind::parse(&provider_str) {
+            Some(p) => p,
+            None => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown provider: {provider_str}"),
+                );
+            }
+        };
+        if prov != ProviderKind::Google {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "only provider=google is supported today".into(),
             );
         }
-    };
-    if prov != ProviderKind::Google {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "only provider=google is supported today".into(),
+
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(error) => return err_state(&error),
+        };
+        let window = query.window().map(str::to_owned);
+        let import = import_contacts(
+            Arc::clone(&state),
+            workspace,
+            bytes,
+            dest_dir,
+            overwrite,
+            window,
         );
-    }
+        let outcomes = match run_to_end(IMPORT, import).await {
+            Ok(Ok(outcomes)) => outcomes,
+            Ok(Err(refused)) => return *refused,
+            Err(unreturned) => return unreturned.into_response(),
+        };
 
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let window = query.window().map(str::to_owned);
-    let import = import_contacts(
-        Arc::clone(&state),
-        workspace,
-        bytes,
-        dest_dir,
-        overwrite,
-        window,
-    );
-    let outcomes = match run_to_end(IMPORT, import).await {
-        Ok(Ok(outcomes)) => outcomes,
-        Ok(Err(refused)) => return *refused,
-        Err(unreturned) => return unreturned.into_response(),
-    };
-
-    let mut wrote = Vec::new();
-    let mut overwrote = Vec::new();
-    let mut skipped = Vec::new();
-    let mut failed = Vec::new();
-    for o in outcomes {
-        match o {
-            ImportOutcome::Wrote { path } => wrote.push(path),
-            ImportOutcome::Overwrote { path } => overwrote.push(path),
-            ImportOutcome::Skipped { path, reason } => {
-                skipped.push(serde_json::json!({ "path": path, "reason": reason }));
-            }
-            ImportOutcome::Failed { name, reason } => {
-                failed.push(serde_json::json!({ "name": name, "reason": reason }));
+        let mut wrote = Vec::new();
+        let mut overwrote = Vec::new();
+        let mut skipped = Vec::new();
+        let mut failed = Vec::new();
+        for o in outcomes {
+            match o {
+                ImportOutcome::Wrote { path } => wrote.push(path),
+                ImportOutcome::Overwrote { path } => overwrote.push(path),
+                ImportOutcome::Skipped { path, reason } => {
+                    skipped.push(serde_json::json!({ "path": path, "reason": reason }));
+                }
+                ImportOutcome::Failed { name, reason } => {
+                    failed.push(serde_json::json!({ "name": name, "reason": reason }));
+                }
             }
         }
-    }
 
-    Json(serde_json::json!({
-        "wrote": wrote,
-        "overwrote": overwrote,
-        "skipped": skipped,
-        "failed": failed,
-        // `warnings` is always present (never omitted) so the
-        // frontend / CLI can render it without a presence check. It
-        // stays empty when nothing unexpected showed up in the
-        // request.
-        "warnings": warnings,
-    }))
-    .into_response()
+        Json(serde_json::json!({
+            "wrote": wrote,
+            "overwrote": overwrote,
+            "skipped": skipped,
+            "failed": failed,
+            // `warnings` is always present (never omitted) so the
+            // frontend / CLI can render it without a presence check. It
+            // stays empty when nothing unexpected showed up in the
+            // request.
+            "warnings": warnings,
+        }))
+        .into_response()
+    }
 }
 
 /// The import of `csv` into `dest_dir`, on a task of the runtime: every look
@@ -1079,15 +1099,22 @@ mod tests {
     use std::time::Duration;
 
     use axum::body::Body;
+    use axum::extract::FromRequest;
     use axum::http::{header, Request, StatusCode};
     use axum::response::Response;
     use chan_workspace::Workspace;
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
+    use super::super::test_support::{issued, minted_admit};
     use super::import_step::{self, At};
+    use crate::extract::Multipart;
     use crate::path_gate::collab_sessions::FreezeHold;
     use crate::path_gate::doc_sessions::{DocAttachHandle, DocSession};
+    use crate::path_gate::endpoint::PostContactsImport;
+    use crate::path_gate::witness::AdmissionRecord;
+    use crate::path_gate::{top_level, Op};
+    use crate::routes::files::MutationWindowQuery;
     use crate::self_writes::SelfWriteOrigin;
     use crate::state::{AppState, ProvisionalHold};
 
@@ -3230,6 +3257,230 @@ mod tests {
             ),
             "(the answer, note 65's file holds the note, a live session at its path holds it \
              too)"
+        );
+    }
+
+    // ---- the typed operation ---------------------------------------------------
+
+    /// The content type of the multipart bodies [`form`] builds.
+    fn form_type() -> String {
+        format!("multipart/form-data; boundary={BOUNDARY}")
+    }
+
+    /// POST `/api/contacts/import` with `query` (`""` or `?w=..`) and `body`
+    /// sent as `content_type`, through the tenant's router: the response as
+    /// it comes, with what the row's mint issued the request.
+    async fn import_response(
+        state: &Arc<AppState>,
+        query: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Response {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/contacts/import{query}"))
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        crate::router(Arc::clone(state))
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    /// One admission the gate granted: `op` over `keys`, in `generation`.
+    fn admission(op: Op, keys: Vec<String>, generation: u64) -> AdmissionRecord {
+        AdmissionRecord {
+            op,
+            keys,
+            generation,
+        }
+    }
+
+    /// The import's input as its row's handler binds it: a query that names
+    /// no window, and `body` as the route's multipart extractor takes it.
+    async fn import_input(body: Vec<u8>) -> (MutationWindowQuery, Multipart) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/contacts/import")
+            .header(header::CONTENT_TYPE, form_type())
+            .body(Body::from(body))
+            .unwrap();
+        let multipart = Multipart::from_request(request, &()).await.unwrap();
+        (MutationWindowQuery::default(), multipart)
+    }
+
+    /// An import of two chunks that replaces a note with a stored history in
+    /// each admits, in this order: the first chunk's lookup of its note, a
+    /// write of that note's path alone, which loads its history; the first
+    /// chunk, a create over the folder's key and its 64 notes; the second
+    /// chunk's lookup of its note, alike; and the second chunk, a create
+    /// over the folder's key and its one note. A note whose name holds no
+    /// history is looked up with nothing admitted. Every note lands, the two
+    /// with a history through their sessions, each is listed as a contact,
+    /// a note written on the disk is noted for the window the query names,
+    /// and the row held a ticket.
+    #[tokio::test]
+    async fn an_import_looks_up_each_replaced_note_then_admits_its_chunk() {
+        let (_cfg, _root, state, workspace) = app();
+        let _first = cold_history(&workspace, &note("Contacts", 1));
+        let _last = cold_history(&workspace, &note("Contacts", 65));
+        let generation = state.gate.test_generation();
+        let body = form(&[
+            ("file", csv(&names(1..=65)).as_slice()),
+            ("dest_dir", &b"Contacts"[..]),
+            ("overwrite", &b"true"[..]),
+        ]);
+        let response = import_response(&state, "?w=w1", &form_type(), body).await;
+        let ticket = issued(&response).ticket;
+        let answer = answer_of(response).await;
+        let landed: Vec<bool> = (1..=65)
+            .map(|n| {
+                workspace
+                    .read_text(&note("Contacts", n))
+                    .is_ok_and(|text| is_body(&text, n))
+            })
+            .collect();
+        let mut contacts: Vec<String> = workspace
+            .contacts_filtered(None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|contact| contact.rel_path)
+            .collect();
+        contacts.sort();
+        let chunk = |numbers: RangeInclusive<usize>| {
+            let mut keys = vec!["Contacts".to_owned()];
+            keys.extend(notes("Contacts", numbers));
+            admission(Op::Create, keys, generation)
+        };
+        assert_eq!(
+            (
+                answer,
+                ticket,
+                landed,
+                contacts,
+                state.self_writes.origin(&note("Contacts", 2)),
+                state.gate.test_witness().admissions(),
+            ),
+            (
+                listed(
+                    notes("Contacts", 2..=64),
+                    notes("Contacts", [1, 65]),
+                    vec![],
+                    vec![]
+                ),
+                true,
+                vec![true; 65],
+                notes("Contacts", 1..=65),
+                SelfWriteOrigin::Window("w1".to_string()),
+                vec![
+                    admission(Op::Write, notes("Contacts", [1]), generation),
+                    chunk(1..=64),
+                    admission(Op::Write, notes("Contacts", [65]), generation),
+                    chunk(65..=65),
+                ],
+            ),
+            "(the answer, the row held a ticket, each note's file holds its note, the contacts \
+             listed, note 2's self-write note, the admissions in order)"
+        );
+    }
+
+    /// Two tenants in one generation: an import's admit one minted, handed
+    /// to the other's operation, is refused as an invariant broken, with no
+    /// folder made, no note written and nothing admitted on either tenant.
+    /// The tenant's own admit, minted the same way, imports the contact.
+    #[tokio::test]
+    async fn an_import_refuses_an_admit_another_tenant_minted() {
+        const IMPORT_PATH: &str = "/api/contacts/import";
+        let (_cfg, root, ours, _workspace) = app();
+        let (_their_cfg, their_root, theirs, _their_workspace) = app();
+        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        let body = || {
+            form(&[
+                ("file", csv(&names(1..=1)).as_slice()),
+                ("dest_dir", &b"Contacts"[..]),
+            ])
+        };
+        let foreign =
+            minted_admit::<PostContactsImport>(&theirs, IMPORT_PATH, import_input(body()).await)
+                .await;
+        let refused = top_level(ours.workspace.op_import_contacts(&ours, foreign)).await;
+        let refused = (
+            answer_of(refused).await,
+            entries(root.path()),
+            entries(their_root.path()),
+            ours.gate.test_witness().admissions(),
+            theirs.gate.test_witness().admissions(),
+        );
+        let own =
+            minted_admit::<PostContactsImport>(&ours, IMPORT_PATH, import_input(body()).await)
+                .await;
+        let imported = top_level(ours.workspace.op_import_contacts(&ours, own)).await;
+        assert_eq!(
+            (refused, answer_of(imported).await),
+            (
+                (
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        None,
+                        json!({ "error": "operation identity mismatch" })
+                    ),
+                    Some(vec![]),
+                    Some(vec![]),
+                    vec![],
+                    vec![],
+                ),
+                wrote(notes("Contacts", [1])),
+            ),
+            "((the foreign admit's answer, what each workspace holds, what each gate admitted), \
+             the own admit's answer)"
+        );
+    }
+
+    /// An import whose multipart body cannot be read admits nothing and
+    /// makes nothing, though its row was issued a ticket: a content type
+    /// with no boundary is refused by the route's extractor, before the
+    /// operation, and a body that never carries its boundary by the
+    /// operation's read of the form, 400 in that read's words.
+    #[tokio::test]
+    async fn a_broken_multipart_import_admits_nothing() {
+        let (_cfg, root, state, _workspace) = app();
+        let mut readings: Vec<(&str, bool, Answer)> = Vec::new();
+        for (leg, content_type) in [
+            ("no boundary", "multipart/form-data".to_owned()),
+            ("a body without its boundary", form_type()),
+        ] {
+            let body = b"not a form".to_vec();
+            let response = import_response(&state, "", &content_type, body).await;
+            readings.push((leg, issued(&response).ticket, answer_of(response).await));
+        }
+        let refused =
+            |error: &str| -> Answer { (StatusCode::BAD_REQUEST, None, json!({ "error": error })) };
+        assert_eq!(
+            (
+                readings,
+                entries(root.path()),
+                state.gate.test_witness().admissions()
+            ),
+            (
+                vec![
+                    (
+                        "no boundary",
+                        true,
+                        refused("the multipart request has no valid boundary")
+                    ),
+                    (
+                        "a body without its boundary",
+                        true,
+                        refused("multipart parse: Error parsing `multipart/form-data` request")
+                    ),
+                ],
+                Some(vec![]),
+                vec![],
+            ),
+            "(per request: whether its row held a ticket, its answer), what the workspace holds, \
+             what the gate admitted"
         );
     }
 }

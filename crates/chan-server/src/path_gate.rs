@@ -192,9 +192,7 @@ pub(crate) mod scene_sessions;
 pub(crate) mod witness;
 
 pub(crate) use http::GateTicket;
-pub(crate) use http::{
-    attachments, contacts, endpoint, files, sessions, team_config, terminal_files, Row,
-};
+pub(crate) use http::{attachments, endpoint, files, sessions, team_config, terminal_files, Row};
 
 /// How long one admission may wait, its contention retries included.
 pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(1);

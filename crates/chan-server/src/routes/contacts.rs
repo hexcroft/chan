@@ -13,7 +13,7 @@
 //! picker inserts is what re-resolves to the same Contact node on
 //! the next graph pass, so the round-trip stays consistent.
 //!
-//! The import's handler lives in [`crate::path_gate::contacts`], which describes its request and its answer; this module re-exports it under the name the routes use.
+//! The import's handler is here: it binds the request's query and multipart body to its row's admit for the tenant's operation, [`TenantWorkspace::op_import_contacts`](crate::path_gate::TenantWorkspace::op_import_contacts), whose module describes the request and its answer.
 
 use std::sync::Arc;
 
@@ -23,11 +23,26 @@ use axum::Json;
 use serde::Deserialize;
 
 use crate::error::{err_from, err_state};
-use crate::extract::Query;
+use crate::extract::{Multipart, Query};
+use crate::path_gate::{endpoint, Row};
 use crate::routes::blocking_response;
+use crate::routes::files::MutationWindowQuery;
 use crate::state::AppState;
 
-pub use crate::path_gate::contacts::api_post_contacts_import;
+/// `POST /api/contacts/import`: the request's query and multipart body,
+/// bound to the row's admit, for
+/// [`TenantWorkspace::op_import_contacts`](crate::path_gate::TenantWorkspace::op_import_contacts).
+pub async fn api_post_contacts_import(
+    row: Row<endpoint::PostContactsImport>,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MutationWindowQuery>,
+    multipart: Multipart,
+) -> Response {
+    state
+        .workspace
+        .op_import_contacts(&state, row.admit((query, multipart)))
+        .await
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ContactsListQuery {
