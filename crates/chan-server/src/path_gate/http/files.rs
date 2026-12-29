@@ -811,13 +811,13 @@ impl TenantWorkspace {
         // string. Anything else (images, attachments) comes back as
         // raw bytes with a sniffed Content-Type so `<img src=...>`
         // pointing at /api/fs/<path> resolves correctly.
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(e) => return err_state(&e),
         };
         // Copy a live view atomically. A cold lookup carries the path's lease
         // and the pin only as far as the disk read, never into the response body.
-        let held = match state.doc_sessions.http_read(&path, None, None).await {
+        let held = match self.docs.http_read(&path, None, None).await {
             Ok(crate::path_gate::doc_sessions::DocRead::Live(view, _)) => {
                 return read_via_session(&workspace, view, &path, &query, None).await;
             }
@@ -826,7 +826,7 @@ impl TenantWorkspace {
             }
             Err(crate::path_gate::Busy) => return crate::error::path_busy_response(),
         };
-        if let Some(session) = state.scene_sessions.get(&path).filter(|s| !s.is_removed()) {
+        if let Some(session) = self.scenes.get(&path).filter(|s| !s.is_removed()) {
             let view = session.http_read_view();
             drop(held);
             return read_via_session(&workspace, view, &path, &query, None).await;
@@ -1014,7 +1014,11 @@ async fn pin_draft_file(
     id: Option<&str>,
 ) -> Result<(Arc<chan_workspace::Workspace>, DraftPin), Response> {
     let (name, id) = draft_of_file(path, id).map_err(|refused| *refused)?;
-    let workspace = state.try_workspace().map_err(|error| err_state(&error))?;
+    let workspace = state
+        .workspace
+        .snapshot()
+        .map(|(workspace, _)| workspace)
+        .map_err(|error| err_state(&error))?;
     let pin = pin_draft_in(&workspace, name, id).await?;
     Ok((workspace, pin))
 }
@@ -1248,7 +1252,7 @@ impl TenantWorkspace {
     /// shown another). A field the body leaves out is not compared.
     ///
     /// A document's resolution is admitted as a mutation of its path, which it
-    /// claims ([`AppState::admit_mutation`]). Before it lets a text go it keeps
+    /// claims ([`TenantWorkspace::admit_mutation`]). Before it lets a text go it keeps
     /// that text as a draft and tells of it as a `recovered_draft` warning: a
     /// reload keeps the head it lets go, where that head holds text the file
     /// lacks, and an overwrite keeps the file's text it writes over, byte for
@@ -1344,7 +1348,7 @@ impl TenantWorkspace {
                 "session conflicts are resolved for workspace files only".into(),
             );
         }
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(e) => return err_state(&e),
         };
@@ -1395,7 +1399,8 @@ impl TenantWorkspace {
                         return Ok(Resolution::Frozen.into());
                     }
                     if !state
-                        .doc_sessions
+                        .workspace
+                        .docs
                         .get(&session.path)
                         .is_some_and(|live| Arc::ptr_eq(session, &live))
                     {
@@ -1407,7 +1412,7 @@ impl TenantWorkspace {
                     {
                         return Ok(Resolution::Stale.into());
                     }
-                    let editors = state.doc_sessions.freezes();
+                    let editors = state.workspace.docs.freezes();
                     // A resolution that let its admission go to try its draft's
                     // lifecycle again is admitted again as this one was, by the
                     // cutoff it names.
@@ -1422,6 +1427,7 @@ impl TenantWorkspace {
                                 (Arc::clone(&state), Arc::clone(&workspace), path.clone());
                             async move {
                                 state
+                                    .workspace
                                     .admit_mutation(
                                         &workspace,
                                         crate::path_gate::Op::Resolve,
@@ -1454,7 +1460,7 @@ impl TenantWorkspace {
                             Some(staging)
                         }
                     };
-                    let env = state.doc_sessions.resolve_env(readmit, stager);
+                    let env = state.workspace.docs.resolve_env(readmit, stager);
                     let lease = admitted.lease.share();
                     let admission = ResolveAdmission::new(lease, admitted);
                     match action {
@@ -1568,7 +1574,7 @@ impl TenantWorkspace {
             .await;
         }
 
-        if let Some(session) = state.scene_sessions.get(&path) {
+        if let Some(session) = self.scenes.get(&path) {
             let resolving = crate::routes::run_to_end("resolution", {
                 let (state, workspace, session) = (
                     Arc::clone(&state),
@@ -1579,6 +1585,7 @@ impl TenantWorkspace {
                 async move {
                     // Admitted to the path for its io lock and its flush.
                     let Ok(lease) = state
+                        .workspace
                         .gate
                         .admit(
                             crate::path_gate::Op::Resolve,
@@ -1589,7 +1596,7 @@ impl TenantWorkspace {
                     else {
                         return None;
                     };
-                    let editors = state.scene_sessions.freezes();
+                    let editors = state.workspace.scenes.freezes();
                     Some(match action {
                         ConflictResolutionAction::Reload => {
                             session
@@ -4169,6 +4176,7 @@ async fn open_text(
         let mut keys = create_folder_keys(&folders);
         keys.push(stage.path.clone());
         let admitted = state
+            .workspace
             .gate
             .admit(crate::path_gate::Op::Write, keys, stage.cutoff(cutoff))
             .await
@@ -4178,7 +4186,7 @@ async fn open_text(
         let Ok(lease) = admitted else {
             return Ok(Err(DiskWrite::Busy));
         };
-        let hold = state.provisional_folders.hold(&folders.missing);
+        let hold = state.workspace.provisional.hold(&folders.missing);
         let (opened_tx, opened) = tokio::sync::oneshot::channel();
         let job = tokio::task::spawn_blocking({
             let (stage, folders, cover) = (stage.clone(), folders.clone(), lease.share());
@@ -4551,7 +4559,8 @@ async fn publish_text(
             biased;
             () = request.clone().wait() => None,
             admitted = state
-                .doc_sessions
+                .workspace
+                .docs
                 .disk_writer(&workspace, &path, folder_key(&path), cutoff, generation) => {
                 Some(admitted)
             }
@@ -4885,6 +4894,7 @@ async fn take_back_written_folders(
         let mut admitted = None;
         for _ in 0..DISK_WRITE_ADMISSIONS {
             if let Ok(lease) = state
+                .workspace
                 .gate
                 .admit(
                     crate::path_gate::Op::Write,
@@ -4946,12 +4956,14 @@ fn disk_write_response(
             // The session that now holds the path names itself, so the
             // retry can name its version.
             let view = state
-                .doc_sessions
+                .workspace
+                .docs
                 .get(path)
                 .map(|session| session.http_write_view())
                 .or_else(|| {
                     state
-                        .scene_sessions
+                        .workspace
+                        .scenes
                         .get(path)
                         .map(|session| session.http_write_view())
                 });
@@ -5012,11 +5024,13 @@ type CarriedReads = ();
 /// classic writes (one in the removed state does not).
 fn session_took(state: &AppState, path: &str) -> bool {
     state
-        .doc_sessions
+        .workspace
+        .docs
         .get(path)
         .is_some_and(|session| session.diverts_http_write())
         || state
-            .scene_sessions
+            .workspace
+            .scenes
             .get(path)
             .is_some_and(|session| session.diverts_http_write())
 }
@@ -5174,7 +5188,7 @@ impl TenantWorkspace {
             Ok(path) => path,
             Err(error) => return err_from(&error),
         };
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(e) => return err_state(&e),
         };
@@ -5276,7 +5290,7 @@ impl TenantWorkspace {
             // token, the body becomes the scene authority through the replace
             // semantics, and the reply awaits a forced flush. The removed-state
             // fall-through matches the doc divert above.
-            if let Some(session) = state.scene_sessions.get(&path) {
+            if let Some(session) = self.scenes.get(&path) {
                 if session.diverts_http_write() {
                     let view = match unconflicted_view(&state, &path, || session.http_write_view())
                         .await
@@ -5396,7 +5410,7 @@ pub(crate) async fn document_writer(
 
     let load = crate::routes::run_to_end("document lookup", {
         let (docs, workspace, path) = (
-            Arc::clone(&state.doc_sessions),
+            Arc::clone(&state.workspace.docs),
             Arc::clone(workspace),
             path.to_owned(),
         );
@@ -5447,6 +5461,7 @@ async fn unconflicted_view(
         return Ok(view);
     }
     let Ok(lease) = state
+        .workspace
         .gate
         .admit(crate::path_gate::Op::Write, vec![path.to_owned()], None)
         .await
@@ -5480,7 +5495,9 @@ fn judged_again(state: &AppState) -> Result<Arc<chan_workspace::Workspace>, Box<
         return Err(Box::new(editors_frozen_response("write")));
     }
     state
-        .try_workspace()
+        .workspace
+        .snapshot()
+        .map(|(workspace, _)| workspace)
         .map_err(|error| Box::new(err_state(&error)))
 }
 
@@ -5489,8 +5506,8 @@ fn judged_again(state: &AppState) -> Result<Arc<chan_workspace::Workspace>, Box<
 /// import) or the tenant is stopping. No classic write lands then.
 pub(crate) fn editors_closing(state: &AppState) -> bool {
     *state.shutdown_rx.borrow()
-        || state.doc_sessions.freezes().held()
-        || state.scene_sessions.freezes().held()
+        || state.workspace.docs.freezes().held()
+        || state.workspace.scenes.freezes().held()
 }
 
 /// The text of a classic write's body for a session's divert: read whole
@@ -6106,6 +6123,7 @@ async fn write_via_session(
     content: &str,
 ) -> Option<Response> {
     let Ok(held) = state
+        .workspace
         .gate
         .admit(
             crate::path_gate::Op::Write,
@@ -6219,7 +6237,8 @@ pub(crate) async fn write_session_under(
         return SessionWrite::Frozen;
     }
     if !state
-        .doc_sessions
+        .workspace
+        .docs
         .get(&session.path)
         .is_some_and(|live| Arc::ptr_eq(session, &live))
     {
@@ -6273,8 +6292,8 @@ pub(crate) async fn write_session_under(
             author,
             content,
             preconditions,
-            state.doc_sessions.freezes(),
-            state.doc_sessions.write_deadline_length(),
+            state.workspace.docs.freezes(),
+            state.workspace.docs.write_deadline_length(),
             cover,
             accept,
             issue,
@@ -6320,6 +6339,7 @@ pub(crate) async fn write_session_under(
     let cover = match path_lock {
         Some(held) => Some(held),
         None => state
+            .workspace
             .gate
             .admit(
                 crate::path_gate::Op::Flush,
@@ -6507,7 +6527,7 @@ async fn replace_held_checked(
     text: &str,
     accept: Option<Box<crate::path_gate::doc_sessions::MergedCheck>>,
 ) -> HeldReplace {
-    let Ok(cover) = held.covering(&state.gate, path) else {
+    let Ok(cover) = held.covering(&state.workspace.gate, path) else {
         return HeldReplace::Uncovered;
     };
     let replaced = crate::routes::run_to_end("held replacement", {
@@ -6524,7 +6544,8 @@ async fn replace_held_checked(
                 return HeldReplace::Frozen;
             }
             let writer = match state
-                .doc_sessions
+                .workspace
+                .docs
                 .held_writer(&workspace, &path, &cover)
                 .await
             {
@@ -6688,6 +6709,7 @@ async fn write_via_scene_session(
     content: String,
 ) -> (Option<Response>, String) {
     let Ok(lease) = state
+        .workspace
         .gate
         .admit(
             crate::path_gate::Op::Write,
@@ -6699,7 +6721,8 @@ async fn write_via_scene_session(
         return (Some(crate::error::path_busy_response()), content);
     };
     if !state
-        .scene_sessions
+        .workspace
+        .scenes
         .get(&session.path)
         .is_some_and(|live| Arc::ptr_eq(session, &live))
     {
@@ -6708,8 +6731,11 @@ async fn write_via_scene_session(
     let replaced = run_blocking("scene write", {
         let (state, session) = (Arc::clone(state), Arc::clone(session));
         move || {
-            let outcome =
-                session.apply_http_replace(&content, preconditions, state.scene_sessions.freezes());
+            let outcome = session.apply_http_replace(
+                &content,
+                preconditions,
+                state.workspace.scenes.freezes(),
+            );
             (outcome, content)
         }
     })
@@ -6810,7 +6836,7 @@ impl TenantWorkspace {
         if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
             return workspace_post_tag_refusal();
         }
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(e) => return err_state(&e),
         };
@@ -6886,7 +6912,7 @@ pub(crate) async fn api_create_file(
 /// Admit a create of `path` with the folders it needs held, and hand back
 /// its lease with those folders. A look at the folders above `path`
 /// ([`chan_workspace::Workspace::missing_folders`]), off the runtime and
-/// with nothing held, plans the admission ([`AppState::admit_mutation`]):
+/// with nothing held, plans the admission ([`TenantWorkspace::admit_mutation`]):
 /// the claim on `path` alone, and beside it, as exact keys, the folder it
 /// creates in and each missing folder ([`create_folder_keys`]), so two
 /// creates in one folder take turns on its key and never refuse each
@@ -7619,7 +7645,7 @@ impl TenantWorkspace {
             &state.bulk_transfer.stall_signal(),
             control.as_deref(),
             async |destination, field| {
-                let workspace = match state.try_workspace() {
+                let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
                     Ok(workspace) => workspace,
                     Err(e) => return err_state(&e),
                 };
@@ -7633,10 +7659,10 @@ impl TenantWorkspace {
                         self_writes: Arc::clone(&state.self_writes),
                         export_job,
                         source_w,
-                        documents: Arc::clone(&state.doc_sessions),
-                        drawings: Arc::clone(&state.scene_sessions),
+                        documents: Arc::clone(&self.docs),
+                        drawings: Arc::clone(&self.scenes),
                         tenant: Some(Arc::downgrade(state)),
-                        gate: Arc::clone(&state.gate),
+                        gate: Arc::clone(&self.gate),
                         op: crate::path_gate::Op::Upload,
                         held: None,
                     },
@@ -9313,7 +9339,7 @@ impl WorkspaceUploadCommit {
         if editors_closing(&state) {
             return Tenancy::Closing;
         }
-        match state.try_workspace() {
+        match state.workspace.snapshot().map(|(workspace, _)| workspace) {
             Ok(current) if Arc::ptr_eq(&current, workspace) => Tenancy::Serves,
             Ok(_) => Tenancy::Stale,
             Err(error) => Tenancy::Unavailable(error),
@@ -13925,7 +13951,7 @@ impl TenantWorkspace {
         // A delete moves a regular file, or a folder with everything under it,
         // to the workspace's trash, where it can be restored, and refuses links
         // and other special files.
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(e) => return err_state(&e),
         };
@@ -14367,20 +14393,26 @@ async fn prepare_for_delete(
     if editors_closing(state) {
         return Err(editors_frozen_response("delete"));
     }
-    if let Err(error) = state.doc_sessions.check_cold_sources(workspace, keys).await {
+    if let Err(error) = state
+        .workspace
+        .docs
+        .check_cold_sources(workspace, keys)
+        .await
+    {
         return Err(err_from(&error));
     }
     // A page that emptied its session just before closing may still be
     // waiting on the flusher. Finish that write before taking the slots.
     if if_empty {
-        if let Some(session) = state
-            .doc_sessions
-            .get(path)
-            .filter(|session| !session.is_removed() && session.http_read_view().content.is_empty())
+        if let Some(session) =
+            state.workspace.docs.get(path).filter(|session| {
+                !session.is_removed() && session.http_read_view().content.is_empty()
+            })
         {
             // Under the delete's own lease, which covers the path.
             let cover = state
-                .doc_sessions
+                .workspace
+                .docs
                 .covering(held, path)
                 .map_err(|error| err_from(&error))?;
             flush_session_under(&session, workspace, &state.self_writes, cover).await;
@@ -14410,11 +14442,12 @@ async fn hold_for_delete(
     Response,
 > {
     let documents = state
-        .doc_sessions
+        .workspace
+        .docs
         .hold_delete(keys, held)
         .await
         .map_err(|error| err_from(&error))?;
-    let drawings = match state.scene_sessions.hold_delete(keys, held).await {
+    let drawings = match state.workspace.scenes.hold_delete(keys, held).await {
         Ok(drawings) => drawings,
         Err(crate::path_gate::Refused::Busy) => return Err(crate::error::path_busy_response()),
         Err(crate::path_gate::Refused::Failed(error)) => return Err(err_from(&error)),
@@ -14887,7 +14920,7 @@ async fn flag_for_delete(
     };
     let by = tokio::time::Instant::now() + crate::path_gate::ADMISSION_WAIT;
     for key in keys {
-        match state.doc_sessions.prepare_for_move(key, by, held).await {
+        match state.workspace.docs.prepare_for_move(key, by, held).await {
             Ok(Some(leaving)) => flags.documents.push(leaving),
             Ok(None) => {}
             Err(crate::path_gate::Refused::Busy) => {
@@ -14895,7 +14928,7 @@ async fn flag_for_delete(
             }
             Err(crate::path_gate::Refused::Failed(error)) => return Err(err_from(&error)),
         }
-        match state.scene_sessions.prepare_for_move(key, held) {
+        match state.workspace.scenes.prepare_for_move(key, held) {
             Ok(Some(leaving)) => flags.drawings.push(leaving),
             Ok(None) => {}
             Err(crate::path_gate::Refused::Busy) => {
@@ -14922,7 +14955,8 @@ async fn ready_for_delete(
     held: &crate::path_gate::Lease,
 ) -> Result<(), Response> {
     let documents = state
-        .doc_sessions
+        .workspace
+        .docs
         .hold_delete(keys, held)
         .await
         .map_err(|error| err_from(&error))?;
@@ -14965,7 +14999,7 @@ async fn take_back_turned_delete(workspace: &Arc<chan_workspace::Workspace>, tur
 /// the editors under way, answered as frozen ([`editors_frozen_response`]);
 /// the tenant's
 /// inventory at or under `path` and its hidden name `hidden`, which must be a
-/// subset of the sealed keys of `fenced` ([`AppState::inventory_stands`]), so
+/// subset of the sealed keys of `fenced` ([`TenantWorkspace::inventory_stands`]), so
 /// a session that came to live there after the admission refuses the delete
 /// as a delete's 409 `path_changed` ([`delete_in_place_response`]), and an
 /// inventory that fails is its error ([`err_from`]). The identities of the
@@ -14991,7 +15025,10 @@ fn verify_turned_delete(
         return Err(Box::new(editors_frozen_response("delete")));
     }
     let prefixes = [path.to_owned(), hidden.to_owned()];
-    match state.inventory_stands(&prefixes, fenced.sealed_keys()) {
+    match state
+        .workspace
+        .inventory_stands(&prefixes, fenced.sealed_keys())
+    {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(delete_in_place_response(
             path,
@@ -15124,13 +15161,13 @@ async fn settle_deleted_folder(
         documents,
         drawings,
     } = flags;
-    let settled = match state.doc_sessions.hold_delete(keys, lease).await {
+    let settled = match state.workspace.docs.hold_delete(keys, lease).await {
         Ok(hold) => hold.retire_removed(workspace).await,
         Err(error) => Err(error),
     };
     // Only once every document is settled.
     drop(documents);
-    let drawn = match state.scene_sessions.hold_flagged(drawings, lease).await {
+    let drawn = match state.workspace.scenes.hold_flagged(drawings, lease).await {
         Ok(hold) => hold.retire_removed(workspace).await,
         Err(error) => Err(error),
     };
@@ -16320,13 +16357,15 @@ fn delete_displaced_response(
 
 fn session_holds_text(state: &AppState, path: &str) -> bool {
     state
-        .doc_sessions
+        .workspace
+        .docs
         .get(path)
         .filter(|session| !session.is_removed())
         .map(|session| !session.http_read_view().content.is_empty())
         .or_else(|| {
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .get(path)
                 .filter(|session| !session.is_removed())
                 .map(|session| !session.http_read_view().content.is_empty())
@@ -16362,7 +16401,7 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
 
 /// Admit `op` to a mutation of `prefixes`, with `exact` held beside them by
 /// their keys alone, by `cutoff` if it comes first, through the tenant's
-/// one entry ([`AppState::admit_mutation`]), answering its refusal: 503
+/// one entry ([`TenantWorkspace::admit_mutation`]), answering its refusal: 503
 /// `path_busy` where the gate did not admit it in time, the workspace's
 /// error where its inventory failed.
 async fn admit_mutation(
@@ -16374,6 +16413,7 @@ async fn admit_mutation(
     cutoff: Option<tokio::time::Instant>,
 ) -> Result<MutationPaths, Response> {
     state
+        .workspace
         .admit_mutation(workspace, op, prefixes, exact, cutoff)
         .await
         .map_err(|refused| match refused {
@@ -16441,7 +16481,8 @@ async fn prepare_destination(
 ) -> Result<bool, Response> {
     use crate::path_gate::doc_sessions::Destination;
     match state
-        .doc_sessions
+        .workspace
+        .docs
         .prepare_destination(path, workspace, lease)
         .await
     {
@@ -16451,7 +16492,8 @@ async fn prepare_destination(
         Err(error) => return Err(err_from(&error)),
     }
     match state
-        .scene_sessions
+        .workspace
+        .scenes
         .prepare_destination(path, workspace, lease)
         .await
     {
@@ -16482,11 +16524,13 @@ async fn write_sessions_a_copy_reads(
     });
     for path in sources {
         state
-            .doc_sessions
+            .workspace
+            .docs
             .flush_path(path, workspace, &state.self_writes, &paths.lease)
             .await?;
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .flush_path(path, workspace, &state.self_writes, &paths.lease)
             .await?;
     }
@@ -16665,7 +16709,7 @@ async fn reenter_for_renames(
 /// ([`crate::path_gate::doc_sessions::Leaving::owns_mark`]); the lease, which must hold
 /// the key of both ends of every item; and the tenant's inventory at or under
 /// both ends of every item, which must be a subset of the sealed keys
-/// ([`AppState::inventory_stands`]). A lost mark, an end not held and an
+/// ([`TenantWorkspace::inventory_stands`]). A lost mark, an end not held and an
 /// inventory that does not stand answer 409 `path_changed` naming the first
 /// item's two ends and saying nothing was moved
 /// ([`crate::error::path_changed_response`]); a lost mark and an end not
@@ -16713,7 +16757,10 @@ fn verify_turned(
         tracing::error!(%end, "a move's exclusive lease does not hold an end of its items");
         return Err(changed());
     }
-    match state.inventory_stands(&ends, turned.fenced.sealed_keys()) {
+    match state
+        .workspace
+        .inventory_stands(&ends, turned.fenced.sealed_keys())
+    {
         Ok(true) => Ok(()),
         Ok(false) => Err(changed()),
         Err(error) => Err(Box::new(err_from(&error))),
@@ -17165,7 +17212,7 @@ async fn replan_links(
         .map(|taken| taken.token.path().to_owned())
         .collect();
     let replanned = run_blocking("replan a move's links", {
-        let (workspace, sessions) = (Arc::clone(workspace), Arc::clone(&state.doc_sessions));
+        let (workspace, sessions) = (Arc::clone(workspace), Arc::clone(&state.workspace.docs));
         // The job holds a share of the lease, so the sealed keys stay held
         // until its planning ends.
         let cover = lease.share();
@@ -17248,7 +17295,8 @@ async fn write_sessions_a_move_takes(
         .cloned()
         .collect();
     state
-        .doc_sessions
+        .workspace
+        .docs
         .check_cold_sources(workspace, &paths)
         .await
         .map_err(|error| err_from(&error))?;
@@ -17269,7 +17317,8 @@ async fn write_sessions_a_move_takes(
     let by = (tokio::time::Instant::now() + crate::path_gate::ADMISSION_WAIT).min(cutoff);
     for path in &paths {
         match state
-            .doc_sessions
+            .workspace
+            .docs
             .prepare_for_move(path, by, &hold.paths.lease)
             .await
         {
@@ -17281,7 +17330,8 @@ async fn write_sessions_a_move_takes(
             Err(crate::path_gate::Refused::Failed(error)) => return Err(err_from(&error)),
         }
         match state
-            .scene_sessions
+            .workspace
+            .scenes
             .prepare_for_move(path, &hold.paths.lease)
         {
             Ok(Some(leaving)) => hold.drawings.push(Taken::new(leaving)),
@@ -17299,12 +17349,14 @@ async fn write_sessions_a_move_takes(
     for path in &paths {
         let lease = &hold.paths.lease;
         let doc_unwritten = state
-            .doc_sessions
+            .workspace
+            .docs
             .flush_path(path, workspace, &state.self_writes, lease)
             .await
             .map_err(|error| err_from(&error))?;
         let scene_unwritten = state
-            .scene_sessions
+            .workspace
+            .scenes
             .flush_path(path, workspace, &state.self_writes, lease)
             .await
             .map_err(|error| err_from(&error))?;
@@ -17328,7 +17380,8 @@ async fn write_sessions_a_move_takes(
         let mut held_back = false;
         if let Some(taken) = documents.next_if(|taken| taken.token.path() == path.as_str()) {
             match state
-                .doc_sessions
+                .workspace
+                .docs
                 .write_for_move(
                     &taken.token,
                     workspace,
@@ -17349,7 +17402,8 @@ async fn write_sessions_a_move_takes(
         }
         if let Some(taken) = drawings.next_if(|taken| taken.token.path() == path.as_str()) {
             match state
-                .scene_sessions
+                .workspace
+                .scenes
                 .write_for_move(
                     &taken.token,
                     workspace,
@@ -17467,7 +17521,7 @@ fn planned_sessions(
 /// A job the pool does not run, or that panics, is answered as a failed
 /// task. Each way the caller drops the hold with that answer, every flag and
 /// mark with it. Before the job is spawned, `missing` is registered as
-/// provisional (`AppState::provisional_folders`), spelled as it spells them,
+/// provisional (`TenantWorkspace::provisional`), spelled as it spells them,
 /// and the registration goes into `hold`, which lets it go only once the
 /// move has ended; a move that lacks no folder registers none.
 async fn seal_move(
@@ -17483,7 +17537,7 @@ async fn seal_move(
         .iter()
         .map(|item| (item.from.clone(), item.to.clone()))
         .collect();
-    hold.provisional = Some(state.provisional_folders.hold(&missing));
+    hold.provisional = Some(state.workspace.provisional.hold(&missing));
     // The sources whose sessions the move's write marked, for planning to
     // capture though each is held as removed.
     let marked: Vec<String> = hold
@@ -17493,7 +17547,7 @@ async fn seal_move(
         .map(|taken| taken.token.path().to_owned())
         .collect();
     let sealed = run_blocking("seal a move", {
-        let (workspace, sessions) = (Arc::clone(workspace), Arc::clone(&state.doc_sessions));
+        let (workspace, sessions) = (Arc::clone(workspace), Arc::clone(&state.workspace.docs));
         // The job holds a share of the lease, so the folders it makes, and
         // takes back where it stops, stay held until it ends, and so does
         // every key its planning of the link rewrite reads under.
@@ -17782,7 +17836,7 @@ async fn rewrite_moved_links(
     let MoveRewrite { plan, targets } = rewrite;
     // The live documents the registry holds as the pass begins, read once
     // for the whole pass and let go before its first visit.
-    let attached = state.doc_sessions.live_sessions();
+    let attached = state.workspace.docs.live_sessions();
     // The indexable text paths that read holds a live document at, paths
     // alone, so nothing here keeps a session alive past the read.
     let held: std::collections::HashSet<String> = attached
@@ -18193,7 +18247,8 @@ async fn rewrite_note(
     // is kept until the visit ends.
     let _loaded = if matches!(expected, Expected::Pinned(_)) {
         let loaded = state
-            .doc_sessions
+            .workspace
+            .docs
             .http_writer(&workspace, &path, true, Some(cutoff), Some(generation))
             .await;
         match loaded {
@@ -18224,7 +18279,8 @@ async fn rewrite_note(
         }
     }
     let Ok(hold) = state
-        .doc_sessions
+        .workspace
+        .docs
         .admit_write(&path, Some(cutoff), Some(generation))
         .await
     else {
@@ -18232,7 +18288,8 @@ async fn rewrite_note(
     };
     if let Expected::Live(captured) = &expected {
         let lookup = state
-            .doc_sessions
+            .workspace
+            .docs
             .held_writer(&workspace, &path, hold.lease());
         // Dropped at the cutoff, the lookup leaves nothing done. Only the
         // session object met at the note, by planning or by the pass, is
@@ -18271,7 +18328,8 @@ async fn rewrite_note(
     // disk is written in the job that read the cutoff as it began. Dropped
     // at the cutoff, the lookup leaves nothing done.
     let lookup = state
-        .doc_sessions
+        .workspace
+        .docs
         .held_writer(&workspace, &path, hold.lease());
     let writer = match tokio::time::timeout_at(cutoff, lookup).await {
         Err(_) => return Ok(NoteRewrite::Busy),
@@ -18575,7 +18633,8 @@ async fn finish_move(
     let mut settled = Ok(());
     for path in &gone {
         if let Err(error) = state
-            .doc_sessions
+            .workspace
+            .docs
             .retire_removed(path, workspace, &lease)
             .await
         {
@@ -18747,7 +18806,7 @@ impl TenantWorkspace {
         // synchronously, which on a big folder's move can take a few hundred ms,
         // and keeping them off the runtime's workers keeps them from blocking
         // other requests meanwhile.
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(e) => return err_state(&e),
         };
@@ -18903,7 +18962,7 @@ impl TenantWorkspace {
         if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
             return workspace_post_tag_refusal();
         }
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(e) => return err_state(&e),
         };

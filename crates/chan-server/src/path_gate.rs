@@ -1501,10 +1501,11 @@ impl MutationPaths {
 
 /// One tenant's workspace as the path gate's own code holds it: the cell
 /// that carries the live workspace and its indexer, the tenant's gate, both
-/// editor registries and the flag an owed reopen raises, and beside them the
-/// tenant's root and the library's registry handle. Clones share every
-/// part. The fields are private to this module tree, so code outside it
-/// reaches the workspace only through what this type offers.
+/// editor registries, the registry of provisional folders and the flag an
+/// owed reopen raises, and beside them the tenant's root and the library's
+/// registry handle. Clones share every part. The fields are private to this
+/// module tree, so code outside it reaches the workspace only through what
+/// this type offers.
 #[derive(Clone)]
 pub(crate) struct TenantWorkspace {
     cell: Arc<WorkspaceCellLock>,
@@ -1520,25 +1521,52 @@ pub(crate) struct TenantWorkspace {
     gate: Arc<PathGate>,
     docs: Arc<doc_sessions::DocRegistry>,
     scenes: Arc<scene_sessions::SceneRegistry>,
+    /// The folders the tenant's streamed writes and moves must make, each
+    /// held as provisional while the write or the move that holds it may
+    /// still remove it ([`ProvisionalFolders`]). It is the registry the
+    /// tenant's state holds, so a mark taken through either sees every hold
+    /// taken through the other.
+    provisional: Arc<ProvisionalFolders>,
     /// Set while the tenant owes its cell a workspace, which tells an empty
     /// cell that is being filled again from one that is missing.
     reopen_owed: Arc<AtomicBool>,
 }
 
+/// The parts a tenant's workspace is assembled from
+/// ([`TenantWorkspace::assemble`]), each the one its state holds.
+pub(crate) struct TenantParts {
+    /// The cell that carries the live workspace and its indexer.
+    pub(crate) cell: Arc<WorkspaceCellLock>,
+    /// The root the state serves.
+    pub(crate) root: PathBuf,
+    /// The registry handle the state holds.
+    pub(crate) library: Library,
+    /// The tenant's gate.
+    pub(crate) gate: Arc<PathGate>,
+    /// The document registry built over `gate`.
+    pub(crate) docs: Arc<doc_sessions::DocRegistry>,
+    /// The drawing registry built over `gate`.
+    pub(crate) scenes: Arc<scene_sessions::SceneRegistry>,
+    /// The registry of provisional folders the state's routes hold and mark.
+    pub(crate) provisional: Arc<ProvisionalFolders>,
+    /// The flag the tenant's reopen asks set and clear.
+    pub(crate) reopen_owed: Arc<AtomicBool>,
+}
+
 impl TenantWorkspace {
-    /// The tenant's workspace over the parts its state shares with it:
-    /// `root` is the root the state serves, `library` is the registry handle
-    /// the state holds, the registries are the ones built over `gate`, and
-    /// `reopen_owed` is the flag the tenant's reopen asks set and clear.
-    pub(crate) fn assemble(
-        cell: Arc<WorkspaceCellLock>,
-        root: PathBuf,
-        library: Library,
-        gate: Arc<PathGate>,
-        docs: Arc<doc_sessions::DocRegistry>,
-        scenes: Arc<scene_sessions::SceneRegistry>,
-        reopen_owed: Arc<AtomicBool>,
-    ) -> Self {
+    /// The tenant's workspace over the parts its state shares with it
+    /// ([`TenantParts`]).
+    pub(crate) fn assemble(parts: TenantParts) -> Self {
+        let TenantParts {
+            cell,
+            root,
+            library,
+            gate,
+            docs,
+            scenes,
+            provisional,
+            reopen_owed,
+        } = parts;
         Self {
             cell,
             root,
@@ -1546,6 +1574,7 @@ impl TenantWorkspace {
             gate,
             docs,
             scenes,
+            provisional,
             reopen_owed,
         }
     }
@@ -1677,6 +1706,35 @@ impl TenantWorkspace {
             cell,
             ..self.clone()
         }
+    }
+
+    /// This tenant over `docs` in place of its own document registry, every
+    /// other part shared: what a test state takes when it swaps its
+    /// registry for one its fixture built, so the routes that read the
+    /// registry through the state and those that read it through the tenant
+    /// meet that one.
+    pub(crate) fn test_with_docs(&self, docs: Arc<doc_sessions::DocRegistry>) -> Self {
+        Self {
+            docs,
+            ..self.clone()
+        }
+    }
+
+    /// Whether each part this tenant holds is the very one `state` holds
+    /// beside it: the cell, the gate, the document and the drawing
+    /// registries, the registry of provisional folders and the owed reopen's
+    /// flag, in that order. A route that reads a part through the state and
+    /// one that reads it through the tenant then meet one registry, which the
+    /// types alone do not ensure.
+    pub(crate) fn test_shares(&self, state: &crate::state::AppState) -> [bool; 6] {
+        [
+            Arc::ptr_eq(&self.cell, &state.workspace_cell),
+            Arc::ptr_eq(&self.gate, &state.gate),
+            Arc::ptr_eq(&self.docs, &state.doc_sessions),
+            Arc::ptr_eq(&self.scenes, &state.scene_sessions),
+            Arc::ptr_eq(&self.provisional, &state.provisional_folders),
+            Arc::ptr_eq(&self.reopen_owed, &state.reopen_owed),
+        ]
     }
 }
 

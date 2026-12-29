@@ -545,18 +545,22 @@ pub(crate) mod test_support {
             Arc::clone(&gate),
         ));
         let reopen_owed = Arc::new(AtomicBool::new(false));
+        // One registry for the state's field and the tenant, as a built
+        // tenant holds.
+        let provisional_folders = Arc::new(super::ProvisionalFolders::default());
         AppState {
             unserve: chan_library::UnserveScope::Unsupported,
             workspace_root: workspace_root.clone(),
-            workspace: crate::path_gate::TenantWorkspace::assemble(
-                Arc::clone(&workspace_cell),
-                workspace_root.clone(),
-                library.clone(),
-                Arc::clone(&gate),
-                Arc::clone(&doc_sessions),
-                Arc::clone(&scene_sessions),
-                Arc::clone(&reopen_owed),
-            ),
+            workspace: crate::path_gate::TenantWorkspace::assemble(crate::path_gate::TenantParts {
+                cell: Arc::clone(&workspace_cell),
+                root: workspace_root.clone(),
+                library: library.clone(),
+                gate: Arc::clone(&gate),
+                docs: Arc::clone(&doc_sessions),
+                scenes: Arc::clone(&scene_sessions),
+                provisional: Arc::clone(&provisional_folders),
+                reopen_owed: Arc::clone(&reopen_owed),
+            }),
             library,
             workspace_cell,
             token: None,
@@ -578,7 +582,7 @@ pub(crate) mod test_support {
             })),
             doc_sessions,
             scene_sessions,
-            provisional_folders: Arc::default(),
+            provisional_folders,
             gate,
             shutdown_rx,
             scope_registry: Arc::new(crate::bus::ScopeRegistry::new()),

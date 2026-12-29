@@ -1230,16 +1230,20 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         Arc::clone(&gate),
     ));
     let reopen_owed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // One registry for the state's field and the tenant: a mark taken
+    // through either sees every hold taken through the other.
+    let provisional_folders = Arc::new(path_gate::ProvisionalFolders::default());
     let state = Arc::new(AppState {
-        workspace: path_gate::TenantWorkspace::assemble(
-            workspace_cell.clone(),
-            workspace_root.clone(),
-            library.clone(),
-            Arc::clone(&gate),
-            Arc::clone(&doc_sessions),
-            Arc::clone(&scene_sessions),
-            Arc::clone(&reopen_owed),
-        ),
+        workspace: path_gate::TenantWorkspace::assemble(path_gate::TenantParts {
+            cell: workspace_cell.clone(),
+            root: workspace_root.clone(),
+            library: library.clone(),
+            gate: Arc::clone(&gate),
+            docs: Arc::clone(&doc_sessions),
+            scenes: Arc::clone(&scene_sessions),
+            provisional: Arc::clone(&provisional_folders),
+            reopen_owed: Arc::clone(&reopen_owed),
+        }),
         // The host's live registry handle, shared by every tenant: a terminal
         // has no workspace of its own, but `/api/config` still joins the
         // library's workspace list and transfer cap into the global view.
@@ -1265,7 +1269,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         terminal_sessions,
         doc_sessions,
         scene_sessions,
-        provisional_folders: Arc::default(),
+        provisional_folders,
         gate,
         shutdown_rx,
         scope_registry,
@@ -2761,6 +2765,71 @@ mod tenant_builder_tests {
         })
         .await
         .expect("control round trip timed out")
+    }
+
+    /// The test fixture's state and its tenant hold one cell, one gate, one
+    /// registry of each editor, one registry of provisional folders and one
+    /// reopen flag.
+    #[tokio::test]
+    async fn a_test_state_shares_every_part_with_its_tenant() {
+        let config = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open_at(config.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        let state = crate::state::test_support::workspace_app_state(
+            library,
+            root.path().to_path_buf(),
+            workspace,
+        );
+        assert_eq!(
+            state.workspace.test_shares(&state),
+            [true; 6],
+            "cell, gate, documents, drawings, provisional folders, reopen flag"
+        );
+    }
+
+    /// A tenant as the builder makes it holds the very parts its state
+    /// holds, as the test fixture's does.
+    #[tokio::test]
+    async fn a_built_tenant_shares_every_part_with_its_state() {
+        let home = tempfile::tempdir().unwrap();
+        let library = Library::open_at(home.path().join("library.toml")).unwrap();
+        let config = ServeConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            no_token: true,
+            prefix: "/tenant-shares".into(),
+            idle_timeout: None,
+            open_browser: false,
+            search_aggression: None,
+            settings_disabled: false,
+            verbose: false,
+        };
+        let mut artifacts = build_tenant_app(
+            TenantBuild {
+                library,
+                tenant: TenantKind::Terminal {
+                    session_dir: None,
+                    drafts_store_root: None,
+                    cwd: Some(home.path().to_path_buf()),
+                    token_file: None,
+                },
+                desktop: DesktopBridge::default(),
+                unserve: chan_library::UnserveMode::Unsupported,
+                control_identity: None,
+                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
+                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+            },
+            &config,
+        )
+        .await
+        .expect("build terminal app");
+        let shares = artifacts.state.workspace.test_shares(&artifacts.state);
+        artifacts.tasks.shutdown().await;
+        assert_eq!(
+            shares, [true; 6],
+            "cell, gate, documents, drawings, provisional folders, reopen flag"
+        );
     }
 
     #[tokio::test]

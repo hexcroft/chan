@@ -390,19 +390,20 @@ impl TenantWorkspace {
             watch_handle: None,
             indexer: Arc::new(Indexer::test_inert()),
         };
-        Self::assemble(
-            Arc::new(tokio::sync::RwLock::new(Some(cell))),
+        Self::assemble(super::TenantParts {
+            cell: Arc::new(tokio::sync::RwLock::new(Some(cell))),
             root,
             library,
-            Arc::clone(&gate),
-            Arc::new(super::doc_sessions::DocRegistry::with_gate(Arc::clone(
+            gate: Arc::clone(&gate),
+            docs: Arc::new(super::doc_sessions::DocRegistry::with_gate(Arc::clone(
                 &gate,
             ))),
-            Arc::new(super::scene_sessions::SceneRegistry::with_gate(Arc::clone(
+            scenes: Arc::new(super::scene_sessions::SceneRegistry::with_gate(Arc::clone(
                 &gate,
             ))),
-            Arc::default(),
-        )
+            provisional: Arc::default(),
+            reopen_owed: Arc::default(),
+        })
     }
 }
 
