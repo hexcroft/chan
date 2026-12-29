@@ -3832,3 +3832,206 @@ fn an_open_goes_only_past_a_decision_that_embeds_its_very_bytes() {
     );
     assert_eq!(finished_log.entries(), [], "nothing is read or removed");
 }
+
+/// A checked removal removes the file it compared and no other. It never
+/// unlinks at a name it read as holding nothing: a record put at the name
+/// once that read is made, before the directory is synced for the absence,
+/// stays with its bytes, and the removal is not done over it, where the
+/// name's directory is there and where it is made along with the record. An
+/// entry that is no regular file is refused and left. And the removal's
+/// end is checked: where another directory has the name of the record's
+/// own by the time the record is unlinked, the removal is not done, and a
+/// file of the record's bytes in the new directory stays. That last arm
+/// shows the end check alone. Nothing here shows that the unlink is made
+/// in the directory the comparison was made in: no stage lies between the
+/// comparison and the removal's own look at the name.
+#[test]
+fn a_checked_removal_removes_only_the_file_it_compared() {
+    let open = open_rel(OPEN_FILE_ID);
+    // The record arrives just before the directory `synced` is synced for
+    // the name's absence: `moves`, or the store's root, the empty path,
+    // where `moves` is not there.
+    let arrives = |synced: &'static str| {
+        let fixture = fixture(&[]);
+        let root = fixture.records.root().to_path_buf();
+        if synced == "moves" {
+            std::fs::create_dir(root.join("moves")).unwrap();
+        }
+        let _arriving = move_hooks::observe({
+            let (root, open) = (root.clone(), open.clone());
+            move |reached| {
+                let sync = reached.point == Point::Store(Stage::UnlinkDirSync);
+                if reached.scope == root && reached.item == synced && sync {
+                    std::fs::create_dir_all(root.join("moves"))?;
+                    std::fs::write(root.join(&open), OPEN_FILE)?;
+                }
+                Ok(())
+            }
+        });
+        let log = logged(&fixture);
+        let outcome = fixture.records.remove_checked(&open, OPEN_FILE.as_bytes());
+        (outcome, kept(&log, &REMOVAL), fixture)
+    };
+    let beside = arrives("moves");
+    let alone = arrives("");
+    assert_eq!(
+        (answer(&beside.0), answer(&alone.0)),
+        ("not done", "not done"),
+        "(its directory there, its directory made with it): {:?}, {:?}",
+        beside.0,
+        alone.0
+    );
+    for (synced, (outcome, reached, fixture)) in [("moves", beside), ("", alone)] {
+        assert!(
+            matches!(outcome, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+            "synced {synced:?}: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &open).as_deref(),
+            Some(OPEN_FILE.as_bytes()),
+            "synced {synced:?}: the record that arrived stays"
+        );
+        let expected = [
+            stage(Stage::DropReread, &open),
+            stage(Stage::UnlinkDirSync, synced),
+        ];
+        assert_eq!(reached, expected, "synced {synced:?}: nothing is unlinked");
+    }
+
+    let fixture = fixture(&[]);
+    let at_the_name = fixture.records.root().join(&open);
+    std::fs::create_dir_all(&at_the_name).unwrap();
+    let outcome = fixture.records.remove_checked(&open, OPEN_FILE.as_bytes());
+    assert!(
+        matches!(
+            outcome,
+            Outcome::NotDone(ChanError::WriteConflict {
+                current_mtime_ns: None
+            })
+        ),
+        "a directory at the name: {outcome:?}"
+    );
+    assert!(at_the_name.is_dir(), "the directory stays");
+
+    // As the removal reaches its unlink, having looked at the name in the
+    // directory it holds, another program puts a directory in the place of
+    // the record's own, holding a file of the record's bytes at its name.
+    // What answers is the removal's end check: a removal that walked to the
+    // directory again before its unlink would answer the same here.
+    #[cfg(unix)]
+    {
+        let fixture = self::fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let _replacing = move_hooks::observe({
+            let (root, open) = (fixture.records.root().to_path_buf(), open.clone());
+            move |reached| {
+                let unlink = reached.point == Point::Store(Stage::Unlink);
+                if reached.scope == root && reached.item == open && unlink {
+                    std::fs::rename(root.join("moves"), root.join("aside"))?;
+                    std::fs::create_dir(root.join("moves"))?;
+                    std::fs::write(root.join(&open), OPEN_FILE)?;
+                }
+                Ok(())
+            }
+        });
+        let outcome = fixture.records.remove_checked(&open, OPEN_FILE.as_bytes());
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "the record's directory is not at its name: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &open).as_deref(),
+            Some(OPEN_FILE.as_bytes()),
+            "the file that was not compared stays"
+        );
+        assert_eq!(
+            names(&fixture, "aside"),
+            [""; 0],
+            "the record compared is the one unlinked"
+        );
+    }
+}
+
+/// One call at a time changes the records of a move. A step started from an
+/// envelope while another step from that same envelope stands between its
+/// check of the envelope's bytes and its rename is refused with nothing
+/// staged. The step in flight is done, and its envelope is what the name
+/// holds. The refused step, tried again from the envelope it still holds,
+/// meets other bytes at the name.
+#[test]
+fn a_step_started_while_another_of_its_move_is_in_flight_is_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let held = held_rel(OPEN_EXT4_ID);
+    let steps = steps();
+    let (start, advanced) = (&steps[0].from, &steps[0].to);
+    let phase = |path: &str| {
+        let at = start.paths().iter().find(|held| held.path == path);
+        at.map(|held| held.phase)
+    };
+    assert_eq!(
+        (phase(PENDING_PATH), phase(RETIRING_PATH)),
+        (Some(HeldPhase::Pending), Some(HeldPhase::Retiring)),
+        "either step may start from the one envelope"
+    );
+    let conflict = |outcome: &Outcome<HeldMove>| {
+        matches!(
+            outcome,
+            Outcome::NotDone(ChanError::WriteConflict {
+                current_mtime_ns: None
+            })
+        )
+    };
+
+    let fixture = fixture(&[(&held, &start.bytes)]);
+    let store = Arc::new(MoveStore::open(Arc::clone(&fixture.records)));
+    let second = Arc::new(Mutex::new(None));
+    let _stepping = move_hooks::observe({
+        let (root, held) = (fixture.records.root().to_path_buf(), held.clone());
+        let (store, start, second) = (Arc::clone(&store), start.clone(), Arc::clone(&second));
+        let once = AtomicBool::new(true);
+        move |reached| {
+            let rename = reached.point == Point::Store(Stage::SwapRename);
+            let ours = reached.scope == root && reached.item == held && rename;
+            if ours && once.swap(false, Ordering::SeqCst) {
+                let outcome = store.release_path(&start, RETIRING_PATH);
+                *second.lock().unwrap() = Some(outcome);
+            }
+            Ok(())
+        }
+    });
+    let log = logged(&fixture);
+    let first = (steps[0].take)(&store, start);
+    let second = second.lock().unwrap().take();
+    assert_eq!(
+        (second.as_ref().map(answer), answer(&first)),
+        (Some("not done"), "done"),
+        "(the step started at the other's rename, the step in flight)"
+    );
+    assert!(second.as_ref().is_some_and(conflict), "{second:?}");
+    assert_eq!(&assert_done(first), advanced);
+    assert_eq!(
+        bytes_at(&fixture, &held).as_ref(),
+        Some(&advanced.bytes),
+        "the name holds the envelope of the step in flight"
+    );
+    let expected = [
+        stage(Stage::SwapTempSync, &held),
+        (Point::Durable(Transition::HeldAdvanced), held.clone()),
+    ];
+    assert_eq!(
+        kept(&log, &[Stage::SwapTempSync]),
+        expected,
+        "the refused step staged nothing"
+    );
+    assert_eq!(
+        names(&fixture, "moves-held"),
+        [format!("{OPEN_EXT4_ID}.json")]
+    );
+
+    let again = store.release_path(start, RETIRING_PATH);
+    assert!(
+        conflict(&again),
+        "from the envelope it still holds: {again:?}"
+    );
+    assert_eq!(bytes_at(&fixture, &held).as_ref(), Some(&advanced.bytes));
+}

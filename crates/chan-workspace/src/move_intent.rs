@@ -1503,12 +1503,43 @@ struct StoreState {
     /// of its own proved. A name leaves before a removal or a replacement
     /// of its record is tried.
     proved: HashMap<String, [u8; 32]>,
+    /// The moves, by intent id, whose records a call of this value is
+    /// changing now ([`Claim`]).
+    writing: HashSet<String>,
+}
+
+/// One call's hold on the records of one move, `moves/<intent id>.json` and
+/// `moves-held/<intent id>.json`, in its [`MoveStore`]: while the value
+/// lives no other call of that store changes or removes either. It is taken
+/// by try and never waited for ([`MoveStore::claim`]), and it is memory
+/// alone: dropping it takes the move's id out of the store's set and
+/// touches no file.
+struct Claim<'s> {
+    store: &'s MoveStore,
+    intent_id: String,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.store.state().writing.remove(&self.intent_id);
+    }
 }
 
 /// The records of a workspace's moves, in its editor store
 /// ([`Workspace::editor_sessions`](crate::Workspace::editor_sessions)):
 /// `moves/` and `moves-held/` there. One value serves a workspace for as
 /// long as it is open ([`Workspace::move_store`](crate::Workspace::move_store)).
+///
+/// One call at a time changes the records of one move. Every call that
+/// writes, replaces or removes a record first takes the move for itself,
+/// and keeps it until it answers: its reads of the move's two names, its
+/// write or removal and its barriers are all made while no other call of
+/// this value touches those names. A call for a move that another call
+/// has is refused at once (`ChanError::WriteConflict`), with nothing read
+/// or written; it never waits. That is what makes a record's replacement
+/// and removal safe, since each reads the name and then renames over it
+/// or unlinks it in two calls. Every other process is kept from the store
+/// by the workspace's writer lock.
 ///
 /// What `Done` means for a write, a removal or a proof of this store. On
 /// Unix the change is on stable storage: a record written was synced in a
@@ -1666,13 +1697,18 @@ impl MoveStore {
     /// Unix ([`MoveStore`] says what `Done` means elsewhere). `NotDone`:
     /// nothing was written. `Unknown`: the envelope may be at its name with
     /// nothing saying it would survive a crash, so nothing may be decided
-    /// from it; the same call again settles it.
+    /// from it; the same call again settles it. A call made while another
+    /// call has the move is `NotDone` with nothing read ([`MoveStore`]).
     pub fn hold(
         &self,
         open: &MoveIntent,
         paths: &[HeldPath],
         debts: &[PrivateDebt],
     ) -> Outcome<HeldMove> {
+        let claim = match self.claim(open.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
         let name = record_name(open.intent_id());
         match self
             .records
@@ -1696,7 +1732,7 @@ impl MoveStore {
             }
         };
         let rel = format!("{MOVES_HELD}/{name}");
-        match self.settle(&rel, None, &held.bytes) {
+        match self.settle(&claim, &rel, None, &held.bytes) {
             Outcome::Done(()) => {}
             Outcome::NotDone(error) => return Outcome::NotDone(error),
             Outcome::Unknown(error) => return Outcome::Unknown(error),
@@ -1732,11 +1768,14 @@ impl MoveStore {
     /// refused (`ChanError::WriteConflict`) and left. A name that holds
     /// `open`'s bytes is unlinked, and `moves/` is synced (on Unix), also
     /// where the name was already absent. `moves-held/` is not synced.
+    /// Nothing is unlinked at a name read as absent: a file that takes it
+    /// after that read is left, and refuses the call.
     ///
     /// `Done`: the name holds nothing, durably on Unix ([`MoveStore`] says
     /// what `Done` means elsewhere). `NotDone`: nothing was removed.
     /// `Unknown`: the unlink was issued and it, or the sync, failed; the
-    /// same call again settles it.
+    /// same call again settles it. A call made while another call has the
+    /// move is `NotDone` with nothing read ([`MoveStore`]).
     pub fn remove_open(&self, open: &MoveIntent) -> Outcome<()> {
         if open.is_done() {
             return Outcome::NotDone(ChanError::Io(format!(
@@ -1744,6 +1783,10 @@ impl MoveStore {
                 open.intent_id()
             )));
         }
+        let claim = match self.claim(open.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
         let name = record_name(open.intent_id());
         let held = format!("{MOVES_HELD}/{name}");
         match self.records.read_strict(&held, RECOVERY_RECORD_LIMIT) {
@@ -1769,7 +1812,7 @@ impl MoveStore {
             Err(error) => return Outcome::NotDone(error),
         }
         let rel = format!("{MOVES}/{name}");
-        match self.drop_record(&rel, &open.bytes) {
+        match self.drop_record(&claim, &rel, &open.bytes) {
             Outcome::Done(()) => settled(
                 move_point!(
                     self.records.root(),
@@ -1797,13 +1840,16 @@ impl MoveStore {
     /// strictly: anything there but exactly `held`'s bytes is refused
     /// (`ChanError::WriteConflict`) and left. Those bytes are unlinked, and
     /// `moves-held/` is synced (on Unix), also where the name was already
-    /// absent.
+    /// absent. Nothing is unlinked at a name read as absent: a file that
+    /// takes it after that read is left, and refuses the call.
     ///
     /// `Done`: neither name holds anything, durably on Unix ([`MoveStore`]
     /// says what `Done` means elsewhere). `NotDone`: nothing was removed.
     /// `Unknown`: a sync, the second look, or the unlink once issued,
     /// failed, or the directories above the open record's name changed
-    /// while its absence was synced; the same call again settles it.
+    /// while its absence was synced; the same call again settles it. A call
+    /// made while another call has the move is `NotDone` with nothing read
+    /// ([`MoveStore`]).
     pub fn remove_held(&self, held: &HeldMove) -> Outcome<()> {
         let released = |path: &HeldPath| path.phase == HeldPhase::Released;
         if !held.paths.iter().all(released) || !held.debts.is_empty() {
@@ -1812,6 +1858,10 @@ impl MoveStore {
                 held.intent_id()
             )));
         }
+        let claim = match self.claim(held.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
         let name = record_name(held.intent_id());
         let open = format!("{MOVES}/{name}");
         match self.records.read_strict(&open, RECOVERY_RECORD_LIMIT) {
@@ -1828,7 +1878,7 @@ impl MoveStore {
             other => return other,
         }
         let rel = format!("{MOVES_HELD}/{name}");
-        match self.drop_record(&rel, &held.bytes) {
+        match self.drop_record(&claim, &rel, &held.bytes) {
             Outcome::Done(()) => settled(
                 move_point!(
                     self.records.root(),
@@ -1851,7 +1901,9 @@ impl MoveStore {
     /// A record is removed only while its name holds exactly the bytes this
     /// call read: the name is read again and unlinked, and `moves/` is
     /// synced (on Unix) after each one. Every record that is due is tried,
-    /// whatever another one answered.
+    /// whatever another one answered. A record whose move another call has
+    /// is refused as one of other bytes is, with nothing read
+    /// ([`MoveStore`]).
     ///
     /// `Done`: every record that was due is gone, durably on Unix
     /// ([`MoveStore`] says what `Done` means elsewhere). `NotDone`:
@@ -1873,7 +1925,14 @@ impl MoveStore {
                 continue;
             }
             let rel = format!("{MOVES}/{}", record_name(done.intent_id()));
-            let removed = match self.drop_record(&rel, &done.bytes) {
+            let claim = match self.claim(done.intent_id()) {
+                Ok(claim) => claim,
+                Err(busy) => {
+                    refused.get_or_insert(busy);
+                    continue;
+                }
+            };
+            let removed = match self.drop_record(&claim, &rel, &done.bytes) {
                 Outcome::Done(()) => settled(
                     move_point!(
                         self.records.root(),
@@ -1932,7 +1991,8 @@ impl MoveStore {
     /// `NotDone`: nothing was replaced. `Unknown`: the name may hold either
     /// envelope, with nothing saying the new one would survive a crash, so
     /// nothing may be decided from it; the same call again, with the same
-    /// `held`, settles it.
+    /// `held`, settles it. A call made while another call has the move is
+    /// `NotDone` with nothing read ([`MoveStore`]).
     pub fn advance_held(
         &self,
         held: &HeldMove,
@@ -1949,7 +2009,11 @@ impl MoveStore {
         };
         retiring.phase = HeldPhase::Retiring;
         retiring.draft = draft;
-        let (rel, next) = match self.replace_held(held, &paths, &held.debts) {
+        let claim = match self.claim(held.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
+        let (rel, next) = match self.replace_held(&claim, held, &paths, &held.debts) {
             Outcome::Done(replaced) => replaced,
             Outcome::NotDone(error) => return Outcome::NotDone(error),
             Outcome::Unknown(error) => return Outcome::Unknown(error),
@@ -1986,7 +2050,11 @@ impl MoveStore {
             )));
         };
         released.phase = HeldPhase::Released;
-        let (rel, next) = match self.replace_held(held, &paths, &held.debts) {
+        let claim = match self.claim(held.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
+        let (rel, next) = match self.replace_held(&claim, held, &paths, &held.debts) {
             Outcome::Done(replaced) => replaced,
             Outcome::NotDone(error) => return Outcome::NotDone(error),
             Outcome::Unknown(error) => return Outcome::Unknown(error),
@@ -2021,7 +2089,11 @@ impl MoveStore {
             )));
         };
         debts.remove(owed);
-        let (rel, next) = match self.replace_held(held, &held.paths, &debts) {
+        let claim = match self.claim(held.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
+        let (rel, next) = match self.replace_held(&claim, held, &held.paths, &debts) {
             Outcome::Done(replaced) => replaced,
             Outcome::NotDone(error) => return Outcome::NotDone(error),
             Outcome::Unknown(error) => return Outcome::Unknown(error),
@@ -2037,9 +2109,11 @@ impl MoveStore {
     /// Bring the name of the held envelope `held` to hold the envelope of
     /// the same open record with `paths` and `debts`, in the place of
     /// `held`'s own bytes ([`settle`](Self::settle)), and answer the
-    /// envelope's store-relative name with the new envelope.
+    /// envelope's store-relative name with the new envelope. `claim` is the
+    /// caller's hold on the move.
     fn replace_held(
         &self,
+        claim: &Claim<'_>,
         held: &HeldMove,
         paths: &[HeldPath],
         debts: &[PrivateDebt],
@@ -2054,7 +2128,7 @@ impl MoveStore {
             }
         };
         let rel = format!("{MOVES_HELD}/{}", record_name(held.intent_id()));
-        match self.settle(&rel, Some(&held.bytes), &next.bytes) {
+        match self.settle(claim, &rel, Some(&held.bytes), &next.bytes) {
             Outcome::Done(()) => Outcome::Done((rel, next)),
             Outcome::NotDone(error) => Outcome::NotDone(error),
             Outcome::Unknown(error) => Outcome::Unknown(error),
@@ -2097,7 +2171,17 @@ impl MoveStore {
     /// the file that was proved may no longer be the one at the name. A
     /// name that holds nothing is then refused as one that holds other
     /// bytes is.
-    fn settle(&self, rel: &str, prior: Option<&[u8]>, next: &[u8]) -> Outcome<()> {
+    ///
+    /// `_claim` is the caller's hold on the move whose record `rel` names:
+    /// a write is reached only by a call that has one, so that the read
+    /// made here and the write that follows it meet no other call's.
+    fn settle(
+        &self,
+        _claim: &Claim<'_>,
+        rel: &str,
+        prior: Option<&[u8]>,
+        next: &[u8],
+    ) -> Outcome<()> {
         match self.records.read_strict(rel, RECOVERY_RECORD_LIMIT) {
             Ok(StrictRead::Bytes(found)) if found == next => self.prove(rel, next),
             Ok(StrictRead::Absent) if prior.is_none() => {
@@ -2127,10 +2211,28 @@ impl MoveStore {
     /// name is forgotten first, whatever the removal then answers, so
     /// nothing remembered outlives an attempt to remove its file: a record
     /// found at the name afterwards, of the same bytes even, is proved by a
-    /// barrier of its own.
-    fn drop_record(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+    /// barrier of its own. `_claim` is the caller's hold on the move whose
+    /// record `rel` names: a removal is reached only by a call that has
+    /// one.
+    fn drop_record(&self, _claim: &Claim<'_>, rel: &str, bytes: &[u8]) -> Outcome<()> {
         self.forget(rel);
         self.records.remove_checked(rel, bytes)
+    }
+
+    /// Take the records of the move `intent_id` for one call, until the
+    /// value answered is dropped: `Err` (`ChanError::WriteConflict`) where
+    /// another call has them, at once and with no wait. The store's mutex
+    /// is held for the one insertion.
+    fn claim(&self, intent_id: &str) -> std::result::Result<Claim<'_>, ChanError> {
+        if !self.state().writing.insert(intent_id.to_string()) {
+            return Err(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            });
+        }
+        Ok(Claim {
+            store: self,
+            intent_id: intent_id.to_string(),
+        })
     }
 
     /// The memory, whole whatever a thread that panicked left: every change

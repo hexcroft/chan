@@ -2207,39 +2207,87 @@ impl SidecarStore {
     }
 
     /// Remove the record `rel` names, only while its name holds exactly
-    /// `bytes` or nothing, and make its absence durable.
+    /// `bytes`, and make its absence durable; a name that holds nothing is
+    /// not touched, and its absence is made durable.
     ///
-    /// The name is first read strictly, through one handle that follows no
-    /// link and is closed before anything is removed
-    /// ([`read_strict`](Self::read_strict)). A name that holds nothing, and
-    /// one that held exactly `bytes`, then go through
-    /// [`remove_reported`](Self::remove_reported), whose answer is this
-    /// call's: the unlink, and the sync of the name's directory (on Unix),
-    /// which is made for an absent name too. The read and the unlink are
-    /// two calls, so a file put at the name between them is removed unseen.
+    /// The walk that follows no link reaches the name's directory once,
+    /// and everything else is done in that directory. The name is opened
+    /// there without following a link, as a regular file, and read through
+    /// that one handle, which is closed before anything is removed. A name
+    /// that holds exactly `bytes` is unlinked and its directory synced (on
+    /// Unix), as [`remove_reported`](Self::remove_reported) does both, and
+    /// the path, walked again, must still name that directory. A name that
+    /// holds nothing, or whose directory is absent, is never unlinked: its
+    /// absence is proved ([`prove_absent`](Self::prove_absent)), so a file
+    /// that takes the name after the read is left and refuses the call.
     ///
-    /// `NotDone`, beside the removal's own: the name holds anything but
-    /// exactly `bytes` (`ChanError::WriteConflict`), or could not be read;
-    /// nothing was removed and nothing synced.
+    /// The read and the unlink are two calls, and nothing here keeps
+    /// another writer from the name between them. A caller makes one such
+    /// call at a time for a record, as the store of a workspace's moves
+    /// does for the records of one move, and every other process is kept
+    /// from the store by the workspace's writer lock.
+    ///
+    /// `Done`: the name holds nothing, the unlink or the absence synced.
+    /// `NotDone`: nothing was removed; the name holds anything but exactly
+    /// `bytes` in a regular file (`ChanError::WriteConflict`), an entry
+    /// took a name read as absent (`ChanError::PathAlreadyExists`), or the
+    /// name could not be read. `Unknown`: as
+    /// [`remove_reported`](Self::remove_reported) and
+    /// [`prove_absent`](Self::prove_absent) answer it.
     pub(crate) fn remove_checked(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+        let failed = |error: io::Error| {
+            ChanError::io_with_context(error, format!("reading sidecar record {rel} to remove it"))
+        };
+        let conflict = || {
+            Outcome::NotDone(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            })
+        };
         if let Err(error) = reach!(self.root(), rel, DropReread) {
-            return Outcome::NotDone(ChanError::io_with_context(
-                error,
-                format!("reading sidecar record {rel} to remove it"),
-            ));
+            return Outcome::NotDone(failed(error));
         }
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        match self.read_strict(rel, size) {
-            Ok(StrictRead::Absent) => {}
-            Ok(StrictRead::Bytes(held)) if held == bytes => {}
-            Ok(_) => {
-                return Outcome::NotDone(ChanError::WriteConflict {
-                    current_mtime_ns: None,
-                })
-            }
+        let path = match fs_ops::validate_rel(rel) {
+            Ok(path) => path,
             Err(error) => return Outcome::NotDone(error),
+        };
+        let (dirs, leaf) = match split_leaf(&path) {
+            Ok(split) => split,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let (parent, dir_rel) = match self.walk_existing(&dirs) {
+            Ok(Reach::Whole { dir, rel }) => (dir, rel),
+            Ok(Reach::Short { .. }) => return self.prove_absent(rel),
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let mut file = match open_regular(&parent, leaf, rel) {
+            Ok(Some(file)) => file,
+            Ok(None) => return self.prove_absent(rel),
+            // An entry that is no regular file is not the record.
+            Err(ChanError::SpecialFile { .. }) => return conflict(),
+            Err(error) => return Outcome::NotDone(error),
+        };
+        // One byte past the bytes expected tells a longer file apart
+        // without reading more of it.
+        let bound = u64::try_from(bytes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut read = Vec::new();
+        if let Err(error) = io::Read::read_to_end(&mut io::Read::take(&mut file, bound), &mut read)
+        {
+            return Outcome::NotDone(failed(error));
         }
-        self.remove_reported(rel)
+        // Closed before the unlink, which a file still open at the name
+        // can refuse.
+        drop(file);
+        if read != bytes {
+            return conflict();
+        }
+        match self.remove_in(&parent, &dir_rel, rel, leaf) {
+            Outcome::Done(()) if !self.still_named(&dirs, &parent) => {
+                Outcome::Unknown(moved_away(rel))
+            }
+            removed => removed,
+        }
     }
 
     /// Make it durable that the name `rel` holds nothing, removing nothing:
@@ -2333,8 +2381,11 @@ impl SidecarStore {
     /// a directory sync is no call and nothing above is opened); and the
     /// path, walked again without following a link, must still name that
     /// directory, and the name, read strictly, must hold exactly `next`.
-    /// The read of `prior` and the rename are two calls, so a file put at
-    /// the name between them is replaced unseen.
+    /// The read of `prior` and the rename are two calls, and nothing here
+    /// keeps another writer from the name between them. A caller makes one
+    /// such call at a time for a record, as the store of a workspace's
+    /// moves does for the records of one move, and every other process is
+    /// kept from the store by the workspace's writer lock.
     ///
     /// `Done`: every step succeeded. `NotDone`: the failure came before the
     /// rename, so the name holds what it held, and the temporary is
