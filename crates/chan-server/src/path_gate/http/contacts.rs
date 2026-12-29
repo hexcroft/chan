@@ -1,17 +1,6 @@
-//! Contact routes:
+//! Contact import route:
 //!
 //!   POST /api/contacts/import : multipart import of a contact CSV.
-//!   GET  /api/contacts        : list (and filter) contact notes.
-//!
-//! The list route powers the editor `@` picker: caller passes an
-//! optional `?q=` substring; we case-insensitive-match against
-//! display title, basename, and the joined email column inside
-//! SQLite (so a typed `alice` finds `alice@example.com` even when
-//! the contact's display name has nothing to do with the address),
-//! cap at `?limit=` (default 10), and return workspace-relative paths,
-//! display labels, and the contact's email list. The wiki-link the
-//! picker inserts is what re-resolves to the same Contact node on
-//! the next graph pass, so the round-trip stays consistent.
 //!
 //! The import plans with `Workspace::plan_contacts_import` and writes
 //! each note with `Workspace::apply_contact`, or through the document
@@ -55,7 +44,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
 
 use chan_workspace::contacts::{
     google::parse_google_csv, ContactsPlan, ImportOpts, ImportOutcome, PlannedContact, ProviderKind,
@@ -70,65 +58,8 @@ use crate::routes::files::{
     create_folder_keys, document_writer, editors_closing, editors_frozen_response, look_at_folders,
     make_folders, replace_held, HeldReplace, MutationWindowQuery, SessionWrite,
 };
-use crate::routes::{blocking_response, run_blocking, run_to_end};
+use crate::routes::{run_blocking, run_to_end};
 use crate::state::{AppState, MutationPaths};
-
-#[derive(Debug, Deserialize)]
-pub struct ContactsListQuery {
-    /// Case-insensitive substring filter on display title + basename.
-    /// Empty / absent returns the full alphabetical list, capped by
-    /// `limit`.
-    #[serde(default)]
-    pub q: Option<String>,
-    /// Result cap. The picker is fine with 10 by default; bump for
-    /// power-user / debug callers.
-    #[serde(default = "default_limit")]
-    pub limit: usize,
-}
-
-fn default_limit() -> usize {
-    10
-}
-
-pub async fn api_get_contacts(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<ContactsListQuery>,
-) -> Response {
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(error) => return err_state(&error),
-    };
-    let needle = q.q;
-    blocking_response("contacts list", move || {
-        let needle = needle.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let rows = match view.contacts_filtered(needle, q.limit) {
-            Ok(v) => v,
-            Err(e) => return err_from(&e),
-        };
-        let out: Vec<serde_json::Value> = rows
-            .into_iter()
-            .map(|c| {
-                // Picker rows show the title primarily; basename is the
-                // fallback when the imported file has no `# H1` (rare,
-                // but possible if the user edited the markdown). Emails
-                // ride along so the picker can render the first one as a
-                // secondary line and so the caller can confirm an
-                // email-substring match. Aliases ride along so the picker
-                // can show `@@<alias>` shortcuts and so the editor's
-                // `@@` trigger can pick the alias to insert.
-                let label = c.title.unwrap_or(c.basename);
-                serde_json::json!({
-                    "path": c.rel_path,
-                    "label": label,
-                    "emails": c.emails,
-                    "aliases": c.aliases,
-                })
-            })
-            .collect();
-        Json(out).into_response()
-    })
-    .await
-}
 
 /// What the import's task and its jobs are named where one does not
 /// return, and what its frozen answer says was not applied.

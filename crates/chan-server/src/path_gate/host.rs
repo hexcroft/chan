@@ -207,10 +207,9 @@ fn workspace_routes(
                 "/api/session-conflicts/resolve",
                 api_resolve_session_conflict,
             ))
-            // Path-based chan-team.toml read/write for the Team Work
-            // dialog's New/Load flow.
-            // Deliberately outside the workspace sandbox (user path,
-            // default /tmp); see routes/team_config.rs module docs.
+            // The Team Work dialog's New/Load flow: a team's config under a
+            // workspace-relative directory, read and written inside the
+            // workspace; see routes/team_config.rs module docs.
             .merge(asm.post("/api/team-config/read", api_team_config_read))
             .merge(asm.post("/api/team-config/write", api_team_config_write))
             // cs terminal survey reply: completes the parked survey

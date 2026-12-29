@@ -11,16 +11,16 @@
 pub(crate) mod announce_hold;
 #[cfg(test)]
 mod announce_tests;
-use crate::path_gate::attachments;
+mod attachments;
 #[cfg(all(test, unix))]
 mod backslash_name_tests;
 mod build_info;
-use crate::path_gate::contacts;
+mod contacts;
 // pub(crate) so the server-side doc-session authority (registry, flusher,
 // reconciler) fans the exact ServerFrame shapes the `/api/doc/ws` route
 // serves; the frame enums in `doc` are the wire contract's single source.
 pub(crate) mod doc;
-use crate::path_gate::drafts;
+pub(crate) mod drafts;
 mod excluded_dirs;
 mod extensions;
 pub(crate) mod files;
@@ -61,7 +61,7 @@ mod survey;
 // pub(crate) so the `cs terminal team` control-socket handler
 // (`crate::control_socket`, a sibling of `routes`) can reuse the team
 // config write/read + bootstrap generation instead of duplicating it.
-pub(crate) use crate::path_gate::team_config;
+pub(crate) mod team_config;
 mod terminal;
 // pub(crate) so the terminal router (`crate::lib`) mounts the standalone
 // transfer handlers.
