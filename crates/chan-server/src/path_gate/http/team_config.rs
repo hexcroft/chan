@@ -35,13 +35,13 @@ use chan_workspace::{
 };
 use serde::Deserialize;
 
-use super::files::{
-    document_writer, editors_closing, editors_frozen_response, make_folders, replace_held,
-    replace_held_validated, session_path, FileRoot, HeldReplace, MutationWindowQuery, SessionWrite,
-};
 use crate::error::{err, err_from, err_state, path_busy_response};
 use crate::extract::{Json, Query};
 use crate::path_gate::doc_sessions::{Destination, DocWriter, MergedCheck};
+use crate::routes::files::{
+    document_writer, editors_closing, editors_frozen_response, make_folders, replace_held,
+    replace_held_validated, session_path, FileRoot, HeldReplace, MutationWindowQuery, SessionWrite,
+};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -1913,7 +1913,7 @@ pub(crate) fn identity_prompt(
 /// Wrap `s` for a POSIX shell single-quoted context, escaping embedded
 /// single quotes the standard `'\''` way so a handle/dir/command with odd
 /// characters cannot break out of the quoting in the generated script.
-pub(super) fn sh_squote(s: &str) -> String {
+pub(crate) fn sh_squote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {

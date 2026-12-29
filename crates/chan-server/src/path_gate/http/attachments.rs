@@ -202,7 +202,7 @@ pub async fn api_post_attachment(
                         let identity = FileIdentity::draft(rel, pin.id().to_string());
                         // Drafts have no watcher, so the worker announces the write.
                         #[cfg(test)]
-                        super::announce_hold::after_store(source_w.as_deref());
+                        crate::routes::announce_hold::after_store(source_w.as_deref());
                         let event =
                             draft_event("modified", identity.clone(), None, source_w.as_deref());
                         let _ = events_tx.send(event);

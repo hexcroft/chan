@@ -17,8 +17,12 @@
 //! what runs.
 
 mod admin;
+pub(crate) mod attachments;
+pub(crate) mod contacts;
+pub(crate) mod drafts;
 pub(crate) mod files;
 mod row;
+pub(crate) mod team_config;
 pub(crate) mod terminal_files;
 #[cfg(test)]
 mod test_support;

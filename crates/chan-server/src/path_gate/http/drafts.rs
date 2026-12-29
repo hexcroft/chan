@@ -300,7 +300,7 @@ pub async fn api_create_draft(
         let (name, id) = create_draft_sync(&workspace, seed)?;
         let primary = FileIdentity::draft(format!("{name}/draft.md"), id);
         #[cfg(test)]
-        super::announce_hold::after_store(source_w.as_deref());
+        crate::routes::announce_hold::after_store(source_w.as_deref());
         let event = draft_event("created", primary.clone(), None, source_w.as_deref());
         let _ = events_tx.send(event);
         Ok::<_, chan_workspace::ChanError>((name, primary))
@@ -341,7 +341,7 @@ pub async fn api_create_diagram(
         let (name, path, id) = create_diagram_sync(&workspace)?;
         let primary = FileIdentity::draft(path, id);
         #[cfg(test)]
-        super::announce_hold::after_store(source_w.as_deref());
+        crate::routes::announce_hold::after_store(source_w.as_deref());
         let event = draft_event("created", primary.clone(), None, source_w.as_deref());
         let _ = events_tx.send(event);
         Ok::<_, chan_workspace::ChanError>((name, primary))
@@ -445,7 +445,7 @@ pub async fn api_discard_draft(
     let result = run_blocking("discard draft", move || {
         discard_draft_sync(&workspace, &payload.source)?;
         #[cfg(test)]
-        super::announce_hold::after_store(source_w.as_deref());
+        crate::routes::announce_hold::after_store(source_w.as_deref());
         let event = draft_event("discarded", payload.source, None, source_w.as_deref());
         let _ = events_tx.send(event);
         Ok::<_, chan_workspace::ChanError>(())
@@ -1705,7 +1705,7 @@ impl PublishJob {
     fn announce(self, report: DraftPromoteReport) -> Response {
         let primary = FileIdentity::workspace(report.primary_path.clone());
         #[cfg(test)]
-        super::announce_hold::after_store(self.source_w.as_deref());
+        crate::routes::announce_hold::after_store(self.source_w.as_deref());
         let event = draft_event(
             "promoted",
             self.source,
