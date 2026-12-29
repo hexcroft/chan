@@ -4,11 +4,13 @@
 //! The socket's context holds a [`ControlAdapter`] and nothing else of the
 //! tenant. A command that needs the workspace reaches it as a
 //! [`WorkspaceCommand`], from the point where it first needs it, through
-//! [`dispatch_workspace`]. For a command that reads the workspace, and for
-//! the open of a path, the dispatch looks at the tenant's cell once and
-//! without waiting: the command runs on that view, and the open in the
-//! workspace it pins. A window close's delete of a layout its window left
-//! behind is handed no view: its operation reads the cell itself. What the
+//! [`dispatch_workspace`]. For a command that reads the workspace, for the
+//! open of a path and for the write of a team, the dispatch looks at the
+//! tenant's cell once and without waiting: a reading command runs on that
+//! view, the open in the workspace it pins, and a team's write takes from
+//! it the root's spelling and the generation of its admit. A window close's
+//! delete of a layout its window left behind is handed no view: its
+//! operation reads the cell itself, as the team write's does. What the
 //! socket may do with the scope the tenant is served in, it does through
 //! the adapter's projections: the process's identity, the close of what
 //! the process serves and the host's windows and tunnels.
@@ -32,14 +34,17 @@
 //! # A command that writes
 //!
 //! The local body of an open runs on an admit of the open's typed
-//! operation, whichever source asked for it, and a window close deletes a
-//! layout its window left behind through the session delete's. The
-//! socket's dispatch mints each admit once a command has reached its body,
-//! from a [`Dispatched`], which only [`ControlAdapter`] builds: an open's
-//! in the generation the dispatch read with the workspace, and a delete's
-//! in the generation the gate is in when the close comes to it. An open
-//! that is forwarded never reaches the body and holds no admit, and
-//! neither does a close that removed a window.
+//! operation, whichever source asked for it, a window close deletes a
+//! layout its window left behind through the session delete's, and
+//! `cs terminal team new` writes its team through the team write's, the
+//! operation the write route runs. The socket's dispatch mints each admit
+//! once a command has reached its body, from a [`Dispatched`], which only
+//! [`ControlAdapter`] builds: an open's and a team write's in the
+//! generation the dispatch read with the workspace, and a delete's in the
+//! generation the gate is in when the close comes to it. An open that is
+//! forwarded never reaches the body and holds no admit, and neither does a
+//! close that removed a window, nor a team command answered ahead of its
+//! write, by one of its checks or with a script.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -51,7 +56,9 @@ use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
 use super::http::Nonce;
-use super::op::{Admit, Admitted, ControlCommand, OpRefused, OpenPath, SessionDelete};
+use super::op::{
+    Admit, Admitted, ControlCommand, OpRefused, OpenPath, SessionDelete, WriteTeamConfig,
+};
 use super::read::WorkspaceReadView;
 use super::sessions::StaleLayout;
 #[cfg(test)]
@@ -59,9 +66,11 @@ use super::witness::DispatchRecord;
 use super::{PathGate, TenantWorkspace};
 use crate::control_socket::{
     describe_outside_open, parent_rel, queue_open, read_command, require_connected_window,
-    send_window_command_if_live, ControlDeps, OpenTarget, ReadCommand, WindowCommand,
+    send_window_command_if_live, team_new, ControlDeps, OpenTarget, ReadCommand, TeamSpawnPlan,
+    WindowCommand,
 };
 use crate::routes::sessions::SessionQuery;
+use crate::routes::team_config::TeamWrite;
 use crate::session_presence::SessionRegistry;
 use crate::state::{AppState, StateAccessError};
 
@@ -275,6 +284,15 @@ pub(crate) enum WorkspaceCommand {
     /// remove: `key` names the layout in the workspace's session store, and
     /// `id` the window as the command named it, which the answer repeats.
     StaleLayout { id: String, key: String },
+    /// `cs terminal team new` of a config that is parsed and judged, from
+    /// its write on: `write` is the checked write and `window` the window
+    /// that asked for it, the two the write's admit binds, and `spawn` is
+    /// how the team comes up once it is written.
+    TeamNew {
+        write: TeamWrite,
+        window: Option<String>,
+        spawn: Box<TeamSpawnPlan>,
+    },
 }
 
 /// Run `command` on the workspace of `adapter`'s tenant: the one entry of
@@ -291,6 +309,15 @@ pub(crate) enum WorkspaceCommand {
 /// close came to the delete and not when the close arrived, and its
 /// operation judges the gate and reads the cell itself
 /// ([`TenantWorkspace::op_session_delete_for_control`]).
+///
+/// A team's write is given a view for what it reads ahead of its
+/// operation: the root's spelling, which the team's identity pokes print,
+/// and the generation its admit is minted in. A cell with no view to give
+/// is its answer too. The view is let go before the body runs
+/// ([`team_new`]): the body waits on a window's reply and on the team's
+/// terminals, and its operation reads the cell itself
+/// ([`TenantWorkspace::op_write_team_config`]), so the team is written in
+/// the workspace the cell holds then.
 pub(crate) async fn dispatch_workspace(
     adapter: &ControlAdapter,
     deps: ControlDeps<'_>,
@@ -322,6 +349,27 @@ pub(crate) async fn dispatch_workspace(
             let admit =
                 Admit::<SessionDelete>::from_dispatch(dispatched, SessionQuery::for_window(key));
             stale_layout_answer(&id, tenant.op_session_delete_for_control(admit).await)
+        }
+        WorkspaceCommand::TeamNew {
+            write,
+            window,
+            spawn,
+        } => {
+            let view = match adapter.tenant.read_view() {
+                Ok(view) => view,
+                Err(error) => return cell_refusal(error),
+            };
+            let (_, generation) = view.pinned_in();
+            let root = view.root_display();
+            // The body waits on a window's reply and on the team's
+            // terminals, and its write reads the cell itself: the view pins
+            // the workspace across neither.
+            drop(view);
+            let admit = Admit::<WriteTeamConfig>::from_dispatch(
+                adapter.dispatched(ControlCommand::TeamNew, generation),
+                (write, window),
+            );
+            team_new(admit, root, *spawn, deps).await
         }
     }
 }
@@ -1296,8 +1344,9 @@ mod tests {
     /// A command that needs the workspace beside an empty cell says which
     /// empty cell it met: one the tenant owes a workspace is being
     /// reopened, in the sentence the HTTP handlers answer, and one it owes
-    /// none is missing. The eight reading commands and the open of a path
-    /// answer alike.
+    /// none is missing. The eight reading commands, the open of a path and
+    /// the write of a team answer alike, and a command the cell refuses is
+    /// minted no admit.
     #[tokio::test]
     async fn a_command_beside_an_empty_cell_says_whether_a_reopen_is_owed() {
         let (_cfg, root, state) = open_state();
@@ -1314,6 +1363,7 @@ mod tests {
                     destination: None,
                 },
             ));
+            requests.push(("write of a team", team_new_of(TEAM, None, false)));
             requests
         };
         let reopening = http_sentence(&StateAccessError::Reopening).await;
@@ -1349,8 +1399,13 @@ mod tests {
             "(whether a reopen is owed, the command, its answer)"
         );
         assert!(
-            !root.path().join("note.md").exists(),
-            "an open beside an empty cell made nothing"
+            !root.path().join("note.md").exists() && !root.path().join("teams").exists(),
+            "an open and a team's write beside an empty cell made nothing"
+        );
+        assert_eq!(
+            ctx.adapter.tenant.gate.test_witness().dispatches(),
+            [],
+            "and neither was minted an admit"
         );
     }
 
@@ -2466,5 +2521,375 @@ env = { CHAN_AGENT = "codex" }
         assert_eq!(log.admissions(), []);
         assert_eq!(log.effects(), []);
         assert_eq!(window_commands(&mut events), [] as [Value; 0]);
+    }
+
+    /// The directory the tests' team is written at.
+    const TEAM_DIR: &str = "teams/alpha";
+
+    /// A team of two members that run their login shell, so that neither is
+    /// an agent to poke: a lead and a hand.
+    const TEAM: &str = r#"
+team_name = "squad"
+host_name = "Neo"
+host_handle = "@@Neo"
+tab_group = "squad"
+created_at = "2026-05-29T00:00:00Z"
+
+[[members]]
+handle = "@@Boss"
+command = ""
+is_lead = true
+
+[[members]]
+handle = "@@Hand"
+command = ""
+is_lead = false
+"#;
+
+    /// [`TEAM`] as the command parses it.
+    fn team() -> chan_workspace::TeamConfig {
+        toml::from_str(TEAM).expect("a valid team")
+    }
+
+    /// [`TEAM`] with its members side by side in a grid of one row, which
+    /// the command carves out of the asking window's only pane.
+    fn positioned_team() -> String {
+        TEAM.replace(
+            "is_lead = true",
+            "is_lead = true\nposition = { row = 0, col = 0 }",
+        )
+        .replace(
+            "is_lead = false",
+            "is_lead = false\nposition = { row = 0, col = 1 }",
+        )
+    }
+
+    /// `cs terminal team new` of the team `config` describes at
+    /// [`TEAM_DIR`], asked from `window`, to write the team or, with
+    /// `script`, to print the script that would.
+    fn team_new_of(config: &str, window: Option<&str>, script: bool) -> ControlRequest {
+        ControlRequest::TerminalTeam {
+            focus: false,
+            dir: TEAM_DIR.into(),
+            op: TeamOp::New,
+            config_toml: Some(config.to_owned()),
+            brief_content: None,
+            script,
+            window_id: window.map(str::to_owned),
+            destination: None,
+            tabs: false,
+        }
+    }
+
+    /// Everything a written team's directory holds.
+    const WHOLE_TEAM: [&str; 5] = [
+        "bootstrap.md",
+        "config.toml",
+        "followups",
+        "journals",
+        "tasks",
+    ];
+
+    /// The one admission a write of a team at [`TEAM_DIR`] takes in a
+    /// workspace that holds nothing, as the write route's own test of the
+    /// operation expects it: a create over the two files, which it claims,
+    /// and by their exact keys the folder it makes the others in, here the
+    /// root, and each folder it makes.
+    fn team_create(generation: u64) -> AdmissionRecord {
+        AdmissionRecord {
+            op: Op::Create,
+            keys: [
+                "",
+                "teams",
+                "teams/alpha",
+                "teams/alpha/bootstrap.md",
+                "teams/alpha/config.toml",
+                "teams/alpha/followups",
+                "teams/alpha/journals",
+                "teams/alpha/tasks",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            generation,
+        }
+    }
+
+    /// The dispatch of `adapter`'s tenant has minted one admit, for a
+    /// team's write, in `generation`.
+    fn assert_one_team_admit(adapter: &ControlAdapter, generation: u64, name: &str) {
+        let dispatches = adapter.tenant.gate.test_witness().dispatches();
+        let [minted] = dispatches.as_slice() else {
+            panic!("{name}: the team's write is minted one admit, not {dispatches:?}");
+        };
+        assert_eq!(
+            (minted.command, minted.generation),
+            (ControlCommand::TeamNew, generation),
+            "{name}: the admit is the team write's, in the generation of the dispatch's view"
+        );
+    }
+
+    /// The admit `adapter`'s dispatch mints for a write of the tests' team
+    /// from no window, made as the dispatch makes its own: on the checked
+    /// write, in the generation of one view of the tenant's cell.
+    fn control_team_admit(adapter: &ControlAdapter) -> Admit<WriteTeamConfig> {
+        let view = adapter.tenant.read_view().expect("a live workspace");
+        let (_, generation) = view.pinned_in();
+        let write = TeamWrite {
+            dir: TEAM_DIR.to_owned(),
+            config: team(),
+            brief: None,
+            keep_config: false,
+            keep_bootstrap: false,
+        };
+        Admit::from_dispatch(
+            adapter.dispatched(ControlCommand::TeamNew, generation),
+            (write, None),
+        )
+    }
+
+    /// Answer the pane query the tests' window is sent next with a layout
+    /// of `panes` panes, through the window bus, as the window's page
+    /// would. A query that is not sent ends the wait, and the test, red.
+    async fn answer_pane_query(
+        events: &mut broadcast::Receiver<String>,
+        bus: &crate::window_bus::WindowBus,
+        panes: usize,
+    ) {
+        let frame = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("the command asks the window for its panes")
+            .expect("the pane query's frame");
+        let frame: Value = serde_json::from_str(&frame).expect("a JSON frame");
+        assert_eq!(
+            (&frame["command"], &frame["window_id"]),
+            (&json!("pane_query"), &json!(WINDOW)),
+            "{frame}"
+        );
+        let id = frame["request_id"].as_str().expect("the query's id");
+        let panes: Vec<Value> = (0..panes)
+            .map(|pane| json!({"id": format!("pane-{pane}"), "active": pane == 0}))
+            .collect();
+        assert!(
+            bus.complete(
+                id,
+                json!({"windowId": WINDOW, "activePaneId": "pane-0", "panes": panes}),
+            ),
+            "the query waits for its reply"
+        );
+    }
+
+    /// `cs terminal team new` reaches its write on one admit, minted for
+    /// the command in the generation the dispatch read with the workspace,
+    /// and writes the team through the operation the write route runs: the
+    /// gate grants the one admission that route's write of the same team
+    /// takes, a create over the team's two files and its folders, and the
+    /// team's directory holds the two files as the route writes them. With
+    /// no terminal registry the command reports the write and spawns
+    /// nothing.
+    #[tokio::test]
+    async fn a_team_new_is_minted_one_admit_and_writes_its_team_under_the_routes_one_create() {
+        use crate::routes::team_config::generate_bootstrap_md;
+
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let before = names_in(root.path());
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+        let log = gate.test_witness();
+
+        let response = test_request(team_new_of(TEAM, None, false), &ctx).await;
+        assert_eq!(
+            told(response),
+            "ok: team \"squad\" written to teams/alpha (2 member(s)); no terminal registry to \
+             spawn into"
+        );
+        assert_one_team_admit(&ctx.adapter, generation, "team new");
+        assert_eq!(
+            log.admissions(),
+            [team_create(generation)],
+            "the one create the route's write of this team takes"
+        );
+        assert_eq!(log.effects(), []);
+        assert_eq!(log.branches(), [], "a command takes no row's branch");
+        let dir = root.path().join(TEAM_DIR);
+        assert_eq!(names_in(&dir), WHOLE_TEAM);
+        assert_eq!(
+            (
+                std::fs::read_to_string(dir.join("config.toml")).ok(),
+                std::fs::read_to_string(dir.join("bootstrap.md")).ok(),
+            ),
+            (
+                Some(toml::to_string_pretty(&team()).expect("the team's toml")),
+                Some(generate_bootstrap_md(TEAM_DIR, &team(), None)),
+            ),
+            "(config.toml, bootstrap.md)"
+        );
+        let mut after = before;
+        after.push("teams".to_owned());
+        after.sort();
+        assert_eq!(
+            names_in(root.path()),
+            after,
+            "and nothing else is made in the root"
+        );
+    }
+
+    /// `cs terminal team new` answered ahead of its write is minted no
+    /// admit: a config its validation refuses, and `--script`, which prints
+    /// the script that would write the team. Neither reaches the dispatch,
+    /// so nothing is admitted and nothing is written.
+    #[tokio::test]
+    async fn a_team_new_answered_ahead_of_its_write_is_minted_no_admit() {
+        use crate::routes::team_config::generate_bootstrap_script;
+
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let before = names_in(root.path());
+        let log = ctx.adapter.tenant.gate.test_witness();
+
+        let leaderless = TEAM.replace("is_lead = true", "is_lead = false");
+        let answers = [
+            told(test_request(team_new_of(&leaderless, None, false), &ctx).await),
+            told(test_request(team_new_of(TEAM, None, true), &ctx).await),
+        ];
+        assert_eq!(
+            answers,
+            [
+                "error: exactly one member must be marked as lead".to_owned(),
+                format!(
+                    "ok: {}",
+                    generate_bootstrap_script(TEAM_DIR, &team(), None, false)
+                ),
+            ],
+            "(a team with no lead, --script)"
+        );
+        assert_eq!(log.dispatches(), [], "neither reached its write");
+        assert_eq!(log.admissions(), []);
+        assert_eq!(log.effects(), []);
+        assert_eq!(names_in(root.path()), before, "and nothing is written");
+    }
+
+    /// `cs terminal team new` refused in its body, past the dispatch, was
+    /// minted its one admit and leaves it unused: nothing is admitted at
+    /// the gate and nothing is written. A team with a grid asked into a
+    /// window of two panes is refused by the grid's check, with no terminal
+    /// spawned, and a team asked of a tenant whose state is gone is
+    /// answered the sentence of a busy workspace.
+    #[tokio::test]
+    async fn a_team_new_refused_in_its_body_leaves_its_admit_unused_and_writes_nothing() {
+        // A grid that refuses.
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        assert!(
+            ctx.terminal_registry
+                .set(Arc::clone(&state.terminal_sessions))
+                .is_ok(),
+            "a fresh registry cell"
+        );
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let mut events = state.events_tx.subscribe();
+        let before = names_in(root.path());
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+        let positioned = positioned_team();
+        let command = test_request(team_new_of(&positioned, Some(WINDOW), false), &ctx);
+        let layout = answer_pane_query(&mut events, &ctx.window_bus, 2);
+        let (response, ()) = tokio::join!(command, layout);
+        let answer = told(response);
+        assert!(
+            answer.starts_with(&format!(
+                "error: the team config positions its members into a pane grid, but window \
+                 {WINDOW} has 2 panes;"
+            )),
+            "{answer}"
+        );
+        assert_one_team_admit(&ctx.adapter, generation, "a grid that refuses");
+        assert_eq!(gate.test_witness().admissions(), []);
+        assert_eq!(gate.test_witness().effects(), []);
+        assert_eq!(
+            names_in(root.path()),
+            before,
+            "a refused grid writes nothing"
+        );
+        assert!(
+            state.terminal_sessions.roster().is_empty(),
+            "and spawns no terminal"
+        );
+
+        // A tenant whose state is gone.
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let before = names_in(root.path());
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+        drop(state);
+        assert_eq!(
+            ctx.app_state.get().map(|state| state.upgrade().is_some()),
+            Some(false),
+            "fixture: the tenant's state was installed and is gone"
+        );
+        let response = test_request(team_new_of(TEAM, None, false), &ctx).await;
+        assert_eq!(told(response), busy());
+        assert_one_team_admit(&ctx.adapter, generation, "a state that is gone");
+        assert_eq!(gate.test_witness().admissions(), []);
+        assert_eq!(gate.test_witness().effects(), []);
+        assert_eq!(
+            names_in(root.path()),
+            before,
+            "a tenant that is gone writes nothing"
+        );
+    }
+
+    /// Two tenants in one generation: a team write's admit that one
+    /// tenant's dispatch minted, handed to the other's operation, is
+    /// refused as an invariant broken, in the sentence the socket reports,
+    /// before anything of the write runs: nothing is admitted at either
+    /// gate and nothing is written in either workspace. The tenant's own
+    /// admit, minted the same way, writes the team under the write's one
+    /// create. No command carries an admit across tenants; the test hands
+    /// it over itself.
+    #[tokio::test]
+    async fn another_tenants_control_admit_writes_no_team() {
+        let (_cfg, root, ours) = open_state();
+        let (_their_cfg, their_root, theirs) = open_state();
+        let (ctx, their_ctx) = (context(&ours), context(&theirs));
+        let generation = ctx.adapter.tenant.gate.test_generation();
+        assert_eq!(
+            generation,
+            their_ctx.adapter.tenant.gate.test_generation(),
+            "fixture: both tenants are in one generation"
+        );
+        let (before, their_before) = (names_in(root.path()), names_in(their_root.path()));
+
+        let foreign = control_team_admit(&their_ctx.adapter);
+        let refused = top_level(ours.workspace.op_write_team_config(&ours, foreign))
+            .await
+            .expect_err("another tenant's admit wrote a team");
+        assert_eq!(refused.into_message(), "operation identity mismatch");
+        for (adapter, dir, names) in [
+            (&ctx.adapter, root.path(), &before),
+            (&their_ctx.adapter, their_root.path(), &their_before),
+        ] {
+            let log = adapter.tenant.gate.test_witness();
+            assert_eq!(log.admissions(), []);
+            assert_eq!(log.effects(), []);
+            assert_eq!(&names_in(dir), names, "nothing is written");
+        }
+
+        let own = control_team_admit(&ctx.adapter);
+        let written = top_level(ours.workspace.op_write_team_config(&ours, own))
+            .await
+            .expect("the tenant's own admit writes the team");
+        assert_eq!(written, TEAM_DIR);
+        assert_eq!(
+            ctx.adapter.tenant.gate.test_witness().admissions(),
+            [team_create(generation)]
+        );
+        assert_eq!(names_in(&root.path().join(TEAM_DIR)), WHOLE_TEAM);
+        assert_eq!(
+            names_in(their_root.path()),
+            their_before,
+            "the other tenant's workspace is as it was"
+        );
     }
 }

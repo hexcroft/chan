@@ -44,6 +44,11 @@ impl TenantWorkspace {
     /// is dropped, as is every event of a file written through its session,
     /// which the session's flush notes with no window.
     ///
+    /// The write route's admit and the one the control socket's dispatch
+    /// mints for `cs terminal team new` run this one body: the operation
+    /// holds an admit to its tenant and to itself, and does not ask which
+    /// of the two minted it.
+    ///
     /// The answer is the directory as the write spelled it, or the refusal,
     /// which carries both the HTTP answer and the sentence a control
     /// request reports. Refused with nothing looked at or written: an admit
@@ -417,10 +422,10 @@ enum Holder {
 }
 
 /// Write a team's directory tree, `config.toml` and `bootstrap.md` as one
-/// operation of the tenant's path gate, the one entry of the route's
-/// operation ([`TenantWorkspace::op_write_team_config`]) and of
-/// `cs terminal team new`. `window` is the requesting window, which the
-/// self-write note of each file put on the disk here names
+/// operation of the tenant's path gate: the body of the typed operation
+/// ([`TenantWorkspace::op_write_team_config`]), which the write route and
+/// `cs terminal team new` both run. `window` is the requesting window, which
+/// the self-write note of each file put on the disk here names
 /// ([`FileWrites::publish`]); a file written through its session is noted by
 /// the session, with no window. A written team answers its directory in the
 /// one spelling the write keys, writes and names it by.
@@ -428,7 +433,7 @@ enum Holder {
 /// The work runs to its end as a task of its own: a caller dropped
 /// meanwhile, a closed request or control socket, drops only its wait, never
 /// half a batch. A task that did not return answers 500.
-pub(crate) async fn write_team(
+async fn write_team(
     state: Arc<AppState>,
     workspace: Arc<Workspace>,
     write: TeamWrite,

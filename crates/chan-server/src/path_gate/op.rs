@@ -196,6 +196,10 @@ impl sealed::Http for WriteTeamConfig {}
 
 impl HttpOp for WriteTeamConfig {}
 
+impl sealed::Control for WriteTeamConfig {}
+
+impl ControlOp for WriteTeamConfig {}
+
 /// Turn the workspace's code report on or off. Two rows run it and neither
 /// binds a value: the row an admit was minted for says which.
 pub(crate) struct SetReports(());
@@ -751,6 +755,8 @@ pub(in crate::path_gate) enum ControlCommand {
     /// `cs window rm`, where it deletes the saved layout a window that is
     /// gone left behind.
     WindowClose,
+    /// `cs terminal team new`, where it writes the team.
+    TeamNew,
 }
 
 impl ControlCommand {
@@ -760,6 +766,7 @@ impl ControlCommand {
         match self {
             Self::Open => OpId::OpenPath,
             Self::WindowClose => OpId::SessionDelete,
+            Self::TeamNew => OpId::WriteTeamConfig,
         }
     }
 }

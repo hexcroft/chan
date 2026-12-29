@@ -20,7 +20,7 @@
 //!
 //! A `load --script` script writes `config.toml` and `bootstrap.md` only where each is missing, preserving existing files byte for byte. A `new --script` script writes both from the supplied config and brief. The dialog keeps an existing config when its loaded form is unchanged; edited Loads save the modeled config. Every dialog Load keeps an existing bootstrap.
 //!
-//! The write ([`write_team`]) and its typed operation live in [`crate::path_gate::team_config`]. The write route's handler is here: it refuses what it can judge alone, binds the checked write to its row's admit and answers what the operation answers. This module re-exports [`write_team`] under the name the control socket uses, and holds the config's checks, its read and the generated `bootstrap.md` and scripts.
+//! The write is the tenant's typed operation ([`TenantWorkspace::op_write_team_config`](crate::path_gate::TenantWorkspace::op_write_team_config)), which the write route and `cs terminal team new` both run. The write route's handler is here: it refuses what it can judge alone, binds the checked write to its row's admit and answers what the operation answers. This module also holds the config's checks, its read and the generated `bootstrap.md` and scripts.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -39,7 +39,6 @@ use crate::path_gate::{endpoint, Row};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
-pub(crate) use crate::path_gate::team_config::write_team;
 // The control socket's tests, which run on unix only, write teams with it.
 #[cfg(all(test, unix))]
 pub(crate) use crate::path_gate::team_config::write_team_fixture;

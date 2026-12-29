@@ -1153,7 +1153,6 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         &config.prefix,
         control_socket::ControlSocketCtx {
             library_id: control_identity.clone(),
-            workspace_cell: workspace_cell.clone(),
             events_tx: events_tx.clone(),
             app_state: Arc::clone(&control_state),
             terminal_registry: terminal_registry_cell.clone(),

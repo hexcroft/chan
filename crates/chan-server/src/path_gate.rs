@@ -195,9 +195,11 @@ pub(crate) mod session;
 pub(crate) mod witness;
 
 pub(crate) use http::GateTicket;
-pub(crate) use http::{
-    attachments, endpoint, files, open, sessions, team_config, terminal_files, Row,
-};
+// Outside this module tree only a fixture of the team write is named, by the
+// control socket's tests, which run on unix only.
+#[cfg(all(test, unix))]
+pub(crate) use http::team_config;
+pub(crate) use http::{attachments, endpoint, files, open, sessions, terminal_files, Row};
 pub(crate) use lifecycle::metadata::ImportArchive;
 pub(crate) use lifecycle::storage::ResetBody;
 pub(crate) use session::doc::{DocQuery, SyncBody};
