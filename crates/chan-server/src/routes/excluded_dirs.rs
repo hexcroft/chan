@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
+use crate::path_gate::read::WorkspaceReadView;
 use crate::routes::blocking_response;
 use crate::state::AppState;
 
@@ -50,7 +51,7 @@ pub struct PutBody {
     workspace: Vec<String>,
 }
 
-fn view(ws: &chan_workspace::Workspace) -> Result<ExcludedDirsView, chan_workspace::ChanError> {
+fn view(ws: &WorkspaceReadView) -> Result<ExcludedDirsView, chan_workspace::ChanError> {
     Ok(ExcludedDirsView {
         defaults: ws.global_excluded_dirs(),
         workspace: ws.excluded_dirs()?,
@@ -59,11 +60,11 @@ fn view(ws: &chan_workspace::Workspace) -> Result<ExcludedDirsView, chan_workspa
 }
 
 pub async fn api_excluded_dirs_get(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(w) => w,
+    let read = match state.workspace.read_view() {
+        Ok(read) => read,
         Err(e) => return err_state(&e),
     };
-    match view(&workspace) {
+    match view(&read) {
         Ok(v) => Json(v).into_response(),
         Err(e) => err_from(&e),
     }
@@ -167,12 +168,12 @@ fn first_entry_no_directory_has<'a>(
 /// directories at any depth, from a walk that is advanced, on the caller's
 /// blocking thread, only then.
 fn refused_backslash_entry(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     entries: &[String],
     backslash_separates: bool,
     directories: impl Iterator<Item = impl AsRef<str>>,
 ) -> Result<Option<BackslashRefusal>, chan_workspace::ChanError> {
-    let stored = workspace.excluded_dirs()?;
+    let stored = view.excluded_dirs()?;
     let asked: Vec<&String> = entries
         .iter()
         .filter(|entry| entry.contains('\\'))
@@ -204,14 +205,13 @@ pub async fn api_excluded_dirs_put(
         Ok(w) => w,
         Err(e) => return err_state(&e),
     };
+    let read = match state.workspace.read_view() {
+        Ok(read) => read,
+        Err(e) => return err_state(&e),
+    };
     blocking_response("excluded directories", move || {
         let directories = directory_names(workspace.root());
-        match refused_backslash_entry(
-            &workspace,
-            &body.workspace,
-            BACKSLASH_SEPARATES,
-            directories,
-        ) {
+        match refused_backslash_entry(&read, &body.workspace, BACKSLASH_SEPARATES, directories) {
             Ok(None) => {}
             Ok(Some(refusal)) => return err(StatusCode::BAD_REQUEST, refusal.message()),
             Err(e) => return err_from(&e),
@@ -224,7 +224,7 @@ pub async fn api_excluded_dirs_put(
         if let Ok(indexer) = state.try_indexer() {
             indexer.request_rebuild();
         }
-        match view(&workspace) {
+        match view(&read) {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_from(&e),
         }
@@ -454,7 +454,7 @@ mod tests {
     #[tokio::test]
     async fn the_routes_look_is_the_walk_it_is_handed_and_stops_at_the_name() {
         let app = route_test_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let view = app.state.workspace.read_view().unwrap();
         let before = chan_workspace::fs_ops::LIST_TREE_LIMIT + 1;
         let entries = vec!["vendor".to_string(), "X\\y".to_string()];
         let mut pulled = 0usize;
@@ -463,7 +463,7 @@ mod tests {
             .chain(std::iter::repeat_n("later", 3))
             .inspect(|_| pulled += 1);
         assert_eq!(
-            refused_backslash_entry(&workspace, &entries, false, directories).unwrap(),
+            refused_backslash_entry(&view, &entries, false, directories).unwrap(),
             None,
             "a name was refused that the walk handed to the look has, past a listing's limit"
         );
@@ -477,7 +477,7 @@ mod tests {
         let mut pulled = 0usize;
         let directories = std::iter::repeat_n("other", 3).inspect(|_| pulled += 1);
         assert_eq!(
-            refused_backslash_entry(&workspace, &unasked, false, directories).unwrap(),
+            refused_backslash_entry(&view, &unasked, false, directories).unwrap(),
             None,
             "a set with no name that holds a backslash was refused"
         );
@@ -518,6 +518,7 @@ mod tests {
     async fn where_a_backslash_separates_a_new_name_that_holds_one_is_a_path() {
         let app = route_test_app();
         let workspace = app.state.try_workspace().unwrap();
+        let view = app.state.workspace.read_view().unwrap();
         #[cfg(unix)]
         std::fs::create_dir(app.root.path().join("src\\gen")).unwrap();
         let entries = vec!["vendor".to_string(), "Src\\Gen".to_string()];
@@ -526,7 +527,7 @@ mod tests {
                 panic!("the tree was looked at where a backslash separates")
             })
         };
-        let refusal = refused_backslash_entry(&workspace, &entries, true, unlooked()).unwrap();
+        let refusal = refused_backslash_entry(&view, &entries, true, unlooked()).unwrap();
         assert_eq!(
             refusal,
             Some(BackslashRefusal::Path("Src\\Gen".to_string())),
@@ -546,7 +547,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            refused_backslash_entry(&workspace, &entries, true, unlooked()).unwrap(),
+            refused_backslash_entry(&view, &entries, true, unlooked()).unwrap(),
             None,
             "a stored name was refused where a backslash separates"
         );

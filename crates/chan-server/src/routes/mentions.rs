@@ -50,8 +50,8 @@ pub async fn api_get_mentions(
     State(state): State<Arc<AppState>>,
     Query(params): Query<MentionsQuery>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     let q = params.q.clone();
@@ -59,8 +59,7 @@ pub async fn api_get_mentions(
     let result = run_blocking(
         "mentions",
         move || -> Result<Vec<MentionItem>, chan_workspace::ChanError> {
-            let graph = workspace.graph()?;
-            let mentions = graph.mentions()?;
+            let mentions = view.graph_mentions()?;
             let prefix = q.to_lowercase();
             let filtered: Vec<MentionItem> = mentions
                 .into_iter()

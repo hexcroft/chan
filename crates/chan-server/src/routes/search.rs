@@ -27,6 +27,7 @@ use crate::path_gate::indexer::spine::{
     parent_dir, IndexingDirectoryState, IndexingStateNode, Mode, Scan,
 };
 use crate::path_gate::indexer::IndexStatus;
+use crate::path_gate::read::WorkspaceReadView;
 use crate::path_gate::{endpoint, Row};
 use crate::routes::blocking_response;
 use crate::state::AppState;
@@ -57,12 +58,12 @@ const MAX_FILE_SEARCH_LIMIT: usize = 50;
 const MAX_CONTENT_SEARCH_LIMIT: u32 = 200;
 
 fn filename_recovery(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     basename: &str,
     limit: usize,
 ) -> chan_workspace::Result<Vec<TreeEntry>> {
-    filename_recovery_with_contact_paths(workspace, basename, limit, || {
-        Ok(workspace
+    filename_recovery_with_contact_paths(view, basename, limit, || {
+        Ok(view
             .contacts()?
             .into_iter()
             .map(|contact| contact.rel_path)
@@ -71,12 +72,12 @@ fn filename_recovery(
 }
 
 fn filename_recovery_with_contact_paths(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     basename: &str,
     limit: usize,
     load_contact_paths: impl FnOnce() -> chan_workspace::Result<BTreeSet<String>>,
 ) -> chan_workspace::Result<Vec<TreeEntry>> {
-    let tree = workspace.list_tree()?;
+    let tree = view.list_tree()?;
     let contact_paths = load_contact_paths()?;
     let mut hits: Vec<TreeEntry> = tree
         .into_iter()
@@ -99,12 +100,12 @@ pub async fn api_search_files(
     State(state): State<Arc<AppState>>,
     Query(p): Query<FileSearchParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     blocking_response("file search", move || {
-        match filename_recovery(&workspace, &p.q, p.limit) {
+        match filename_recovery(&view, &p.q, p.limit) {
             Ok(hits) => Json(hits).into_response(),
             Err(error) => err_from(&error),
         }
@@ -167,25 +168,23 @@ pub async fn api_search_content(
     State(state): State<Arc<AppState>>,
     Query(p): Query<ContentSearchParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    search_content_with_mode_resolver(workspace, p, |workspace| {
+    search_content_with_mode_resolver(view, p, |view| {
         Ok((
-            legacy_search_mode(workspace.effective_search_mode()?),
-            workspace.readiness(),
+            legacy_search_mode(view.effective_search_mode()?),
+            view.readiness(),
         ))
     })
     .await
 }
 
 async fn search_content_with_mode_resolver(
-    workspace: Arc<chan_workspace::Workspace>,
+    view: WorkspaceReadView,
     p: ContentSearchParams,
-    resolve_mode: impl FnOnce(
-            &chan_workspace::Workspace,
-        ) -> chan_workspace::Result<(SearchMode, WorkspaceReadiness)>
+    resolve_mode: impl FnOnce(&WorkspaceReadView) -> chan_workspace::Result<(SearchMode, WorkspaceReadiness)>
         + Send
         + 'static,
 ) -> Response {
@@ -193,7 +192,7 @@ async fn search_content_with_mode_resolver(
     blocking_response("content search", move || {
         // Effective mode reads disk-backed configuration. Resolve it with
         // readiness and search in this one blocking operation.
-        let (mode, readiness) = match resolve_mode(&workspace) {
+        let (mode, readiness) = match resolve_mode(&view) {
             Ok(snapshot) => snapshot,
             Err(error) => return err_from(&error),
         };
@@ -211,7 +210,7 @@ async fn search_content_with_mode_resolver(
             limit: expanded_content_candidate_limit(response_limit),
             scope: p.scope,
         };
-        let results = match workspace.search(&p.q, &opts) {
+        let results = match view.search(&p.q, &opts) {
             Ok(r) => r,
             Err(e) => return err_from(&e),
         };
@@ -219,7 +218,7 @@ async fn search_content_with_mode_resolver(
             results.hits.into_iter().map(ContentHit::from),
             response_limit,
         );
-        let readiness = workspace.readiness();
+        let readiness = view.readiness();
         if !readiness.is_ready() {
             return Json(ContentSearchResponse {
                 ready: false,
@@ -253,12 +252,12 @@ pub async fn api_search_workspace(
             return crate::error::err(StatusCode::BAD_REQUEST, rejection.body_text());
         }
     };
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     blocking_response("workspace search", move || {
-        match workspace.workspace_search(&request) {
+        match view.workspace_search(&request) {
             Ok(result) => Json(result).into_response(),
             Err(error) => err_from(&error),
         }
@@ -318,11 +317,11 @@ where
 /// flight and to Idle (with chunk + vector counts plus the
 /// embedding model id) when it settles.
 pub async fn api_index_status(State(state): State<Arc<AppState>>) -> Response {
-    match state.try_workspace_and_indexer() {
-        Ok((workspace, indexer)) => {
-            let readiness = workspace.readiness();
+    match state.workspace.read_view() {
+        Ok(view) => {
+            let readiness = view.readiness();
             Json(IndexStatusResponse {
-                status: indexer.snapshot(),
+                status: view.index_status(),
                 readiness,
             })
             .into_response()
@@ -958,9 +957,10 @@ mod tests {
         use std::time::Duration;
 
         let app = route_test_app();
-        let workspace = app
+        let view = app
             .state
-            .try_workspace()
+            .workspace
+            .read_view()
             .expect("content search test workspace");
         let (resolver_started_tx, resolver_started_rx) = mpsc::channel();
         let (release_resolver_tx, release_resolver_rx) = mpsc::channel();
@@ -979,7 +979,7 @@ mod tests {
         });
 
         let response = search_content_with_mode_resolver(
-            workspace,
+            view,
             ContentSearchParams {
                 q: String::new(),
                 limit: default_content_limit(),
@@ -1029,12 +1029,13 @@ mod tests {
     #[tokio::test]
     async fn filename_recovery_loads_one_contact_path_set() {
         let app = route_test_app();
-        let workspace = app
+        let view = app
             .state
-            .try_workspace()
+            .workspace
+            .read_view()
             .expect("filename recovery test workspace");
         let mut contact_set_queries = 0;
-        filename_recovery_with_contact_paths(&workspace, "recovery.md", 50, || {
+        filename_recovery_with_contact_paths(&view, "recovery.md", 50, || {
             contact_set_queries += 1;
             Ok(BTreeSet::new())
         })

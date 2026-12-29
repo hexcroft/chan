@@ -84,7 +84,11 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     // connect -- a tower-http ERROR line in the desktop log per
     // Cmd+T / Cmd+Shift+N. The indexer block is diagnostics, not a
     // liveness gate; absent simply means "no indexer here right now".
-    let indexer = state.try_indexer().ok().map(|ix| ix.health_snapshot());
+    let indexer = state
+        .workspace
+        .read_view()
+        .ok()
+        .map(|view| view.index_health());
     Json(HealthResponse {
         status: "ok",
         instance: state.instance_id.clone(),

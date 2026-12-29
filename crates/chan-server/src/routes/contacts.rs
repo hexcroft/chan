@@ -94,14 +94,14 @@ pub async fn api_get_contacts(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ContactsListQuery>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     let needle = q.q;
     blocking_response("contacts list", move || {
         let needle = needle.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let rows = match workspace.contacts_filtered(needle, q.limit) {
+        let rows = match view.contacts_filtered(needle, q.limit) {
             Ok(v) => v,
             Err(e) => return err_from(&e),
         };

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::bulk_transfer::{
     BulkCancel, BulkOutcome, ClaimedBulkJob, ParkedBulkJob, Staged, Staging,
 };
-use crate::error::{err, err_code, err_from, err_state, path_busy_response};
+use crate::error::{err, err_code, err_from, err_state, path_busy_response, refused_read};
 use crate::extract::{Json, Query};
 use crate::path_gate::doc_sessions::Destination;
 use crate::path_gate::read::{DraftSource, ReadRefused, WorkspaceReadView};
@@ -88,15 +88,6 @@ fn draft_source(source: &FileIdentity) -> Result<DraftSource<'_>, chan_workspace
         id: draft_id_from_identity(source)?,
         path: &source.path,
     })
-}
-
-/// The answer to a draft read that has none: the cell's refusal where the
-/// read's view is no longer the cell's own, else the read's own error.
-fn refused_read(refused: &ReadRefused<chan_workspace::ChanError>) -> Response {
-    match refused {
-        ReadRefused::Stale(error) => err_state(error),
-        ReadRefused::Failed(error) => err_from(error),
-    }
 }
 
 #[derive(Deserialize)]

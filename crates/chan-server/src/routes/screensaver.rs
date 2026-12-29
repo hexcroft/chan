@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
+use crate::path_gate::read::WorkspaceReadView;
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -65,18 +66,15 @@ pub struct VerifyResult {
 
 /// `GET /api/screensaver/state`.
 pub async fn api_screensaver_state(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    screensaver_state_response(workspace).await
+    screensaver_state_response(view).await
 }
 
-async fn screensaver_state_response(workspace: Arc<chan_workspace::Workspace>) -> Response {
-    let result = run_blocking("screensaver state", move || {
-        screensaver_state_sync(&workspace)
-    })
-    .await;
+async fn screensaver_state_response(view: WorkspaceReadView) -> Response {
+    let result = run_blocking("screensaver state", move || screensaver_state_sync(&view)).await;
     match result {
         Ok(Ok(state)) => Json(state).into_response(),
         Ok(Err(e)) => err_from(&e),
@@ -84,12 +82,8 @@ async fn screensaver_state_response(workspace: Arc<chan_workspace::Workspace>) -
     }
 }
 
-fn screensaver_state_sync(
-    workspace: &chan_workspace::Workspace,
-) -> chan_workspace::Result<ScreensaverState> {
-    Ok(screensaver_state_from_config(
-        workspace.dashboard_snapshot()?,
-    ))
+fn screensaver_state_sync(view: &WorkspaceReadView) -> chan_workspace::Result<ScreensaverState> {
+    Ok(screensaver_state_from_config(view.dashboard_snapshot()?))
 }
 
 fn screensaver_state_from_config(config: chan_workspace::DashboardConfig) -> ScreensaverState {
@@ -157,9 +151,13 @@ pub async fn api_screensaver_set_pin(
         Ok(workspace) => workspace,
         Err(error) => return err_state(&error),
     };
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
+        Err(error) => return err_state(&error),
+    };
     let result = run_blocking("set screensaver pin", move || {
         workspace.set_screensaver_pin_hash(Some(bytes))?;
-        screensaver_state_sync(&workspace)
+        screensaver_state_sync(&view)
     })
     .await;
     match result {
@@ -175,9 +173,13 @@ pub async fn api_screensaver_clear_pin(State(state): State<Arc<AppState>>) -> Re
         Ok(workspace) => workspace,
         Err(error) => return err_state(&error),
     };
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
+        Err(error) => return err_state(&error),
+    };
     let result = run_blocking("clear screensaver pin", move || {
         workspace.set_screensaver_pin_hash(None)?;
-        screensaver_state_sync(&workspace)
+        screensaver_state_sync(&view)
     })
     .await;
     match result {
@@ -200,12 +202,12 @@ pub async fn api_screensaver_verify(
         Ok(b) => b,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")),
     };
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     let result = run_blocking("verify screensaver pin", move || {
-        let stored = workspace.screensaver_pin_hash()?;
+        let stored = view.screensaver_pin_hash()?;
         let verified = match stored {
             // Constant-time compare to avoid leaking PIN length /
             // prefix matches through response-timing. `subtle` is a

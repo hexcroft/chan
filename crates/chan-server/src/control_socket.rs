@@ -2526,7 +2526,7 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
                 Ok(workspace) => workspace,
                 Err(message) => return ControlResponse::Error { message },
             };
-            let config = match read_team_config(&workspace, dir) {
+            let config = match read_team_config(dir, |rel| workspace.read_text(rel)) {
                 Ok(config) => config,
                 Err(message) => return ControlResponse::Error { message },
             };
@@ -17625,7 +17625,8 @@ position = { row = 0, col = 1 }
             kept,
             "an existing bootstrap.md, brief included, is left as it is"
         );
-        let fresh = read_team_config(&workspace, "fresh").expect("fresh config");
+        let fresh =
+            read_team_config("fresh", |rel| workspace.read_text(rel)).expect("fresh config");
         assert_eq!(
             std::fs::read_to_string(root.path().join("fresh").join("bootstrap.md"))
                 .expect("fresh bootstrap.md"),

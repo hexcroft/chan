@@ -16,9 +16,13 @@
 
 use std::sync::Arc;
 
-use chan_workspace::{BootstrapTree, Workspace};
+use chan_workspace::{
+    BootstrapTree, ContactNode, DashboardConfig, EffectiveSearchMode, Mention, SearchOpts,
+    SearchResult, TreeEntry, Workspace, WorkspaceReadiness, WorkspaceSearchRequest,
+    WorkspaceSearchResult,
+};
 
-use super::indexer::Indexer;
+use super::indexer::{IndexStatus, Indexer, IndexerHealth};
 use super::TenantWorkspace;
 use crate::state::StateAccessError;
 
@@ -124,6 +128,141 @@ impl WorkspaceReadView {
     /// ([`Workspace::bootstrap`]). Blocking: it walks the root.
     pub(crate) fn bootstrap(&self) -> chan_workspace::Result<BootstrapTree> {
         self.pinned.bootstrap()
+    }
+}
+
+/// The workspace's own read methods, each answered by the pinned workspace
+/// or indexer as it is, with no final check: what they read is the
+/// workspace's own, and none of it is a physical path, a handle or a row of
+/// the library. Those that touch the disk or the index block, and are
+/// called on the blocking pool.
+impl WorkspaceReadView {
+    /// The workspace's readiness ([`Workspace::readiness`]).
+    pub(crate) fn readiness(&self) -> WorkspaceReadiness {
+        self.pinned.readiness()
+    }
+
+    /// The index status of the pinned indexer ([`Indexer::snapshot`]).
+    pub(crate) fn index_status(&self) -> IndexStatus {
+        self.indexer.snapshot()
+    }
+
+    /// The health of the pinned indexer ([`Indexer::health_snapshot`]).
+    pub(crate) fn index_health(&self) -> IndexerHealth {
+        self.indexer.health_snapshot()
+    }
+
+    /// Every file of the tree ([`Workspace::list_tree`]).
+    pub(crate) fn list_tree(&self) -> chan_workspace::Result<Vec<TreeEntry>> {
+        self.pinned.list_tree()
+    }
+
+    /// A text file's content ([`Workspace::read_text`]).
+    pub(crate) fn read_text(&self, rel: &str) -> chan_workspace::Result<String> {
+        self.pinned.read_text(rel)
+    }
+
+    /// The search mode a content query runs in
+    /// ([`Workspace::effective_search_mode`]).
+    pub(crate) fn effective_search_mode(&self) -> chan_workspace::Result<EffectiveSearchMode> {
+        self.pinned.effective_search_mode()
+    }
+
+    /// A content query ([`Workspace::search`]).
+    pub(crate) fn search(
+        &self,
+        query: &str,
+        opts: &SearchOpts,
+    ) -> chan_workspace::Result<SearchResult> {
+        self.pinned.search(query, opts)
+    }
+
+    /// A bounded retrieval and traversal ([`Workspace::workspace_search`]).
+    pub(crate) fn workspace_search(
+        &self,
+        request: &WorkspaceSearchRequest,
+    ) -> chan_workspace::Result<WorkspaceSearchResult> {
+        self.pinned.workspace_search(request)
+    }
+
+    /// The machine-wide excluded directory names the workspace opened with
+    /// ([`Workspace::global_excluded_dirs`]).
+    pub(crate) fn global_excluded_dirs(&self) -> Vec<String> {
+        self.pinned.global_excluded_dirs()
+    }
+
+    /// The workspace's own excluded directory names
+    /// ([`Workspace::excluded_dirs`]).
+    pub(crate) fn excluded_dirs(&self) -> chan_workspace::Result<Vec<String>> {
+        self.pinned.excluded_dirs()
+    }
+
+    /// The excluded directory names the workspace's walk skips
+    /// ([`Workspace::effective_excluded_dirs`]).
+    pub(crate) fn effective_excluded_dirs(&self) -> chan_workspace::Result<Vec<String>> {
+        self.pinned.effective_excluded_dirs()
+    }
+
+    /// The workspace's opt-in to hybrid search
+    /// ([`Workspace::semantic_enabled`]).
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn semantic_enabled(&self) -> chan_workspace::Result<bool> {
+        self.pinned.semantic_enabled()
+    }
+
+    /// The workspace's embedding model ([`Workspace::semantic_model`]).
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn semantic_model(&self) -> chan_workspace::Result<String> {
+        self.pinned.semantic_model()
+    }
+
+    /// Why the workspace's embedding model stands in for another
+    /// ([`Workspace::semantic_model_note`]).
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn semantic_model_note(&self) -> chan_workspace::Result<Option<String>> {
+        self.pinned.semantic_model_note()
+    }
+
+    /// The workspace's dashboard config ([`Workspace::dashboard_snapshot`]).
+    pub(crate) fn dashboard_snapshot(&self) -> chan_workspace::Result<DashboardConfig> {
+        self.pinned.dashboard_snapshot()
+    }
+
+    /// The stored screensaver PIN hash
+    /// ([`Workspace::screensaver_pin_hash`]).
+    pub(crate) fn screensaver_pin_hash(&self) -> chan_workspace::Result<Option<Vec<u8>>> {
+        self.pinned.screensaver_pin_hash()
+    }
+
+    /// A session blob ([`Workspace::get_session`]).
+    pub(crate) fn get_session(&self, key: &str) -> chan_workspace::Result<Option<Vec<u8>>> {
+        self.pinned.get_session(key)
+    }
+
+    /// The session keys ([`Workspace::list_sessions`]).
+    pub(crate) fn list_sessions(&self) -> chan_workspace::Result<Vec<String>> {
+        self.pinned.list_sessions()
+    }
+
+    /// Every contact note ([`Workspace::contacts`]).
+    pub(crate) fn contacts(&self) -> chan_workspace::Result<Vec<ContactNode>> {
+        self.pinned.contacts()
+    }
+
+    /// The contact notes `query` matches, at most `limit`
+    /// ([`Workspace::contacts_filtered`]).
+    pub(crate) fn contacts_filtered(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> chan_workspace::Result<Vec<ContactNode>> {
+        self.pinned.contacts_filtered(query, limit)
+    }
+
+    /// Every mention in the graph with its count
+    /// ([`GraphView::mentions`](chan_workspace::GraphView::mentions)).
+    pub(crate) fn graph_mentions(&self) -> chan_workspace::Result<Vec<Mention>> {
+        self.pinned.graph()?.mentions()
     }
 }
 

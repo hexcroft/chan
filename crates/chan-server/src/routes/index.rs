@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::Json;
+use crate::path_gate::read::WorkspaceReadView;
 use crate::routes::{blocking_response, run_blocking};
 use crate::state::AppState;
 
@@ -141,12 +142,10 @@ fn dir_total_size(dir: &std::path::Path) -> u64 {
     total
 }
 
-fn build_state(
-    workspace: &chan_workspace::Workspace,
-) -> Result<SemanticState, chan_workspace::ChanError> {
-    let model_name = workspace.semantic_model()?;
-    let model_note = workspace.semantic_model_note()?;
-    let semantic_enabled = workspace.semantic_enabled()?;
+fn build_state(view: &WorkspaceReadView) -> Result<SemanticState, chan_workspace::ChanError> {
+    let model_name = view.semantic_model()?;
+    let model_note = view.semantic_model_note()?;
+    let semantic_enabled = view.semantic_enabled()?;
     let expected_dir = global_models_dir().join(repo_dir_name(&model_name));
     let model_present = resolve_model(&model_name).is_ok();
     let model_size_bytes = if model_present {
@@ -177,11 +176,11 @@ fn build_state(
 
 /// `GET /api/index/semantic/state`. Read-only snapshot.
 pub async fn api_semantic_state(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    match run_blocking("semantic state", move || build_state(&workspace)).await {
+    match run_blocking("semantic state", move || build_state(&view)).await {
         Ok(Ok(s)) => Json(s).into_response(),
         Ok(Err(e)) => err_from(&e),
         Err(failed) => failed.into_response(),
@@ -190,12 +189,12 @@ pub async fn api_semantic_state(State(state): State<Arc<AppState>>) -> Response 
 
 /// `GET /api/index/semantic/models`. Curated picker state.
 pub async fn api_semantic_models(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     blocking_response("semantic models", move || {
-        let current_model = match workspace.semantic_model() {
+        let current_model = match view.semantic_model() {
             Ok(model) => model,
             Err(e) => return err_from(&e),
         };
@@ -228,11 +227,15 @@ pub async fn api_semantic_model_patch(
         Ok(workspace) => workspace,
         Err(error) => return err_state(&error),
     };
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
+        Err(error) => return err_state(&error),
+    };
     blocking_response("semantic model patch", move || {
         if let Err(e) = workspace.set_semantic_model(&model) {
             return err_from(&e);
         }
-        match build_state(&workspace) {
+        match build_state(&view) {
             Ok(s) => Json(s).into_response(),
             Err(e) => err_from(&e),
         }
@@ -271,6 +274,10 @@ pub async fn api_semantic_enable(State(state): State<Arc<AppState>>) -> Response
         Ok(workspace) => workspace,
         Err(error) => return err_state(&error),
     };
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
+        Err(error) => return err_state(&error),
+    };
     // Enabling opts in, so kick a from-scratch rebuild: the reindex now embeds
     // (semantic_enabled is true) and bypasses the file cap, so the whole tree
     // gets vectors. If the indexer handle is unavailable (a rare reset/shutdown
@@ -292,7 +299,7 @@ pub async fn api_semantic_enable(State(state): State<Arc<AppState>>) -> Response
         if let Some(indexer) = &indexer {
             indexer.request_rebuild();
         }
-        match build_state(&workspace) {
+        match build_state(&view) {
             Ok(s) => Json(s).into_response(),
             Err(e) => err_from(&e),
         }
@@ -309,11 +316,15 @@ pub async fn api_semantic_disable(State(state): State<Arc<AppState>>) -> Respons
         Ok(workspace) => workspace,
         Err(error) => return err_state(&error),
     };
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
+        Err(error) => return err_state(&error),
+    };
     blocking_response("semantic disable", move || {
         if let Err(e) = workspace.set_semantic_enabled(false) {
             return err_from(&e);
         }
-        match build_state(&workspace) {
+        match build_state(&view) {
             Ok(s) => Json(s).into_response(),
             Err(e) => err_from(&e),
         }
@@ -330,6 +341,10 @@ pub async fn api_semantic_disable(State(state): State<Arc<AppState>>) -> Respons
 pub async fn api_semantic_download(State(state): State<Arc<AppState>>) -> Response {
     let workspace = match state.try_workspace() {
         Ok(workspace) => workspace,
+        Err(error) => return err_state(&error),
+    };
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     blocking_response("download", move || {
@@ -351,7 +366,7 @@ pub async fn api_semantic_download(State(state): State<Arc<AppState>>) -> Respon
                 chan_workspace::index::IndexError::Embed(e).into();
             return err_from(&chan_err);
         }
-        match build_state(&workspace) {
+        match build_state(&view) {
             Ok(s) => Json(s).into_response(),
             Err(e) => err_from(&e),
         }

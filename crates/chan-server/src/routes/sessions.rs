@@ -124,7 +124,7 @@ pub async fn api_get_session(
     Query(q): Query<SessionQuery>,
 ) -> Response {
     let key = q.w;
-    let Ok(workspace) = state.try_workspace() else {
+    let Ok(view) = state.workspace.read_view() else {
         // Workspace-less terminal tenant: a persistent launcher store when one
         // is configured (a persisted devserver terminal), else the in-memory
         // store (control / desktop-local terminals). `app` picks the namespace.
@@ -144,7 +144,7 @@ pub async fn api_get_session(
             None => StatusCode::NO_CONTENT.into_response(),
         };
     };
-    blocking_response("get session", move || match workspace.get_session(&key) {
+    blocking_response("get session", move || match view.get_session(&key) {
         Ok(Some(bytes)) => raw_json_response(bytes),
         // 204 NO_CONTENT, not 404: "no session yet" is the normal
         // first-launch state. transport.ts treats an empty 2xx body
@@ -273,7 +273,7 @@ pub async fn api_list_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SessionListQuery>,
 ) -> Response {
-    let Ok(workspace) = state.try_workspace() else {
+    let Ok(view) = state.workspace.read_view() else {
         if let Some(dir) = standalone_blob_dir(&state, q.app) {
             return blocking_response("list terminal sessions", move || {
                 match crate::terminal_blob::list(&dir) {
@@ -286,7 +286,7 @@ pub async fn api_list_sessions(
         let keys: Vec<String> = ephemeral_map_lock(&state, q.app).keys().cloned().collect();
         return Json(keys).into_response();
     };
-    blocking_response("list sessions", move || match workspace.list_sessions() {
+    blocking_response("list sessions", move || match view.list_sessions() {
         Ok(keys) => Json(keys).into_response(),
         Err(e) => err_from(&e),
     })

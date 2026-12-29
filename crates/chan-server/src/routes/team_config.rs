@@ -224,12 +224,12 @@ pub async fn api_team_config_read(
         Ok(d) => d,
         Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
     };
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     let result = run_blocking("read team config", move || {
-        read_team_config(&workspace, &dir)
+        read_team_config(&dir, |rel| view.read_text(rel))
     })
     .await;
     match result {
@@ -284,14 +284,14 @@ pub async fn api_team_config_write(
     }
 }
 
+/// The team config of `dir`, parsed and validated: `read` is handed the
+/// config's workspace-relative path and answers the file's text.
 pub(crate) fn read_team_config(
-    workspace: &chan_workspace::Workspace,
     dir: &str,
+    read: impl FnOnce(&str) -> chan_workspace::Result<String>,
 ) -> Result<TeamConfig, String> {
     let rel = format!("{dir}/config.toml");
-    let text = workspace
-        .read_text(&rel)
-        .map_err(|e| format!("cannot read {rel}: {e}"))?;
+    let text = read(&rel).map_err(|e| format!("cannot read {rel}: {e}"))?;
     let mut config = toml::from_str::<TeamConfig>(&text)
         .map_err(|e| format!("invalid team config at {rel}: {e}"))?;
     restate_saved_tab_names(&mut config, &rel);
@@ -2084,7 +2084,7 @@ mod tests {
         let config = sample_config();
 
         write_team_fixture(&workspace, "new-team-1", &config, None).unwrap();
-        let read = read_team_config(&workspace, "new-team-1").unwrap();
+        let read = read_team_config("new-team-1", |rel| workspace.read_text(rel)).unwrap();
 
         assert_eq!(read, config, "read config must equal written config");
         assert_eq!(read.tab_group, "alpha", "tab_group must round-trip");
@@ -2448,7 +2448,8 @@ mod tests {
             )
             .unwrap();
 
-        let (lines, read) = capture_warnings(|| read_team_config(&workspace, "new-team-1"));
+        let (lines, read) =
+            capture_warnings(|| read_team_config("new-team-1", |rel| workspace.read_text(rel)));
         let read = read.expect("a saved CHAN_TAB_NAME that is not the handle refuses the read");
         assert_eq!(
             read.members[0].env.get("CHAN_TAB_NAME").map(String::as_str),
@@ -2516,7 +2517,7 @@ mod tests {
             )
             .unwrap();
 
-        let err = read_team_config(&workspace, "new-team-1")
+        let err = read_team_config("new-team-1", |rel| workspace.read_text(rel))
             .expect_err("a NUL in a saved member's env value is refused on read");
         assert!(err.contains("contains NUL"), "got: {err}");
     }
@@ -2644,7 +2645,7 @@ mod tests {
     #[test]
     fn read_errors_on_missing_config() {
         let (_cfg, _root, workspace) = test_workspace();
-        let err = read_team_config(&workspace, "no-such-team").unwrap_err();
+        let err = read_team_config("no-such-team", |rel| workspace.read_text(rel)).unwrap_err();
         assert!(
             err.contains("cannot read"),
             "expected read-failure message, got {err}"
@@ -3204,7 +3205,7 @@ sleep 3"
         workspace
             .write_text("saved/config.toml", &hand_edited)
             .unwrap();
-        let config = read_team_config(&workspace, "saved").unwrap();
+        let config = read_team_config("saved", |rel| workspace.read_text(rel)).unwrap();
         assert_eq!(
             config,
             sample_config(),
@@ -3228,7 +3229,10 @@ sleep 3"
                 "keep_bootstrap": true,
             });
             assert_eq!(post_write(router.clone(), body).await, StatusCode::OK);
-            assert_eq!(read_team_config(&workspace, dir).unwrap(), config);
+            assert_eq!(
+                read_team_config(dir, |rel| workspace.read_text(rel)).unwrap(),
+                config
+            );
         }
         assert_eq!(
             workspace.read_text("saved/config.toml").unwrap(),
@@ -3256,7 +3260,10 @@ sleep 3"
         edited.tab_group = "edited-group".into();
         let body = serde_json::json!({ "dir": "saved", "config": edited, "keep_bootstrap": true });
         assert_eq!(post_write(router, body).await, StatusCode::OK);
-        assert_eq!(read_team_config(&workspace, "saved").unwrap(), edited);
+        assert_eq!(
+            read_team_config("saved", |rel| workspace.read_text(rel)).unwrap(),
+            edited
+        );
         assert_eq!(
             workspace.read_text("saved/config.toml").unwrap(),
             toml::to_string_pretty(&edited).unwrap(),
@@ -3355,7 +3362,9 @@ sleep 3"
                 "{dir}"
             );
             assert_eq!(
-                read_team_config(&workspace, dir).unwrap().tab_group,
+                read_team_config(dir, |rel| workspace.read_text(rel))
+                    .unwrap()
+                    .tab_group,
                 "edited",
                 "{dir}: config.toml is re-saved"
             );
@@ -3459,7 +3468,7 @@ sleep 3"
             "(the team directory, the step ran, the status, the error, what bootstrap.md holds)"
         );
         assert_eq!(
-            read_team_config(&workspace, "late-file").unwrap(),
+            read_team_config("late-file", |rel| workspace.read_text(rel)).unwrap(),
             sample_config(),
             "the config beside a kept bootstrap.md is written"
         );
@@ -6186,7 +6195,7 @@ sleep 3"
             (
                 answer,
                 workspace.read_text("t/config.toml").unwrap(),
-                read_team_config(&workspace, "t"),
+                read_team_config("t", |rel| workspace.read_text(rel)),
                 page.session().http_read_view().content,
                 workspace.read_text("t/bootstrap.md").unwrap(),
                 entries_in(&root.path().join("t")),
