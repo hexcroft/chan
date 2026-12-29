@@ -3562,6 +3562,144 @@ describe("a live drawing", () => {
         });
       },
     );
+
+    /// A board attached at white, a stroke's push on the wire and red picked
+    /// to wait behind it, then the session degraded, the authority's own
+    /// white picked again, the board's Cmd+S held at fetch, and the tab
+    /// turned read only and writable again through its host, which shows
+    /// red. Any later write is answered as written. The tab, the board, its
+    /// socket, the authority's snapshot at white, a wait on fake time, what
+    /// fetch was handed, and the held write's answer let in: a session took
+    /// it and could not write the file, naming version 7.
+    async function turnedWithWriteHeld() {
+      const { tab, write } = await loadedTab("notes/picks.excalidraw", DRAWING);
+      const { board } = await mountBoard(tab);
+      // The seed's and the snapshot's renders run in order on fake time.
+      board.holdRenders();
+      await board.start();
+      await tick();
+      await vi.waitFor(() => expect(sceneSockets).toHaveLength(1));
+      vi.useFakeTimers();
+      const socket = sceneSockets[0]!;
+      const session = sceneSessionFor(tab.id)!;
+      const snapshot = {
+        type: "snapshot", path: tab.path, version: 1, elements: [ON_DISK], appState: { viewBackgroundColor: WHITE },
+        files: {}, dirty: false, mtime_ns: "1000000000", cursors: [],
+      };
+      const wait = async (ms = 235) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await tick();
+      };
+      socket.open();
+      socket.frame({ type: "hello" });
+      socket.frame({ ...snapshot, client: new URL(socket.url).searchParams.get("client") });
+      await board.render();
+      await wait();
+      board.stroke(STROKE);
+      await wait();
+      board.pickBackground(RED);
+      await wait();
+      expect({ pushes: socket.pushes().length, queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+        .toEqual({ pushes: 1, queued: true });
+      session.degrade();
+      board.pickBackground(WHITE);
+      await wait();
+      const puts: string[] = [];
+      let release!: () => void;
+      setFetchImpl(async (_input, init) => {
+        if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+        puts.push(String(init.body));
+        if (puts.length > 1) {
+          return new Response(JSON.stringify({ mtime: 9, mtime_ns: "9000000000" }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Promise((done) => {
+          release = () => done(new Response(JSON.stringify(UNFLUSHED_AT_7), { status: 503, headers: { "content-type": "application/json" } }));
+        });
+      });
+      const saving = saveTabByPerson(tab);
+      await wait(0);
+      expect({ writes: write.mock.calls.length, puts: puts.length }, "fixture: the write went out").toEqual({ writes: 1, puts: 1 });
+      applyFsWritable(tab.id, false);
+      await wait(10);
+      applyFsWritable(tab.id, true);
+      await wait(10);
+      expect(board.appState.viewBackgroundColor, "fixture: the turn shows red").toBe(RED);
+      return {
+        tab, board, socket, snapshot, wait, puts,
+        async answer() {
+          release();
+          await wait(0);
+          await saving;
+        },
+      };
+    }
+
+    /// `turnedWithWriteHeld`, then the authority's snapshot at version 5
+    /// heals the session, the write is taken and the stroke's push acked at
+    /// version 6, the grid switched on before the write is taken (`queued`)
+    /// or after that ack, so that a push of white with the grid is on the
+    /// wire as the write's own update at version 7 comes, naming the stroke
+    /// and no appState; then that push is acked and the scene flushed clean.
+    /// What the board shows then, and, once the canvas's serializer has run,
+    /// what the tab holds and what was pushed.
+    async function composedPushOverRed(queued: boolean) {
+      try {
+        const { tab, board, socket, snapshot, wait, puts, answer } = await turnedWithWriteHeld();
+        socket.frame({ ...snapshot, version: 5 });
+        await wait();
+        expect(board.appState.viewBackgroundColor, "fixture: the snapshot shows red").toBe(RED);
+        if (queued) {
+          board.switchGrid(true);
+          await wait();
+        }
+        await answer();
+        socket.frame({ type: "push-ok", changed: true, version: 6 });
+        if (!queued) {
+          board.switchGrid(true);
+          await wait();
+        }
+        expect(socket.pushes().map((p) => p.appState), "fixture: the stroke's push, then white with the grid on the wire")
+          .toEqual([undefined, { viewBackgroundColor: WHITE, gridModeEnabled: true }]);
+        socket.frame({ type: "update", version: 7, elements: [STROKE] });
+        await wait();
+        socket.frame({ type: "push-ok", changed: true, version: 8 });
+        socket.frame({ type: "flush", dirty: false, mtime_ns: "8000000000" });
+        // The board shows a handed appState at its next render.
+        await wait(0);
+        const shown = { background: board.appState.viewBackgroundColor, grid: board.appState.gridModeEnabled };
+        // The canvas serializes the board into the tab's buffer after its
+        // debounce.
+        await wait(500);
+        return {
+          putWhite: puts[0]?.includes(WHITE) === true && puts[0]?.includes(RED) === false,
+          ...shown,
+          red: tab.content.includes(RED),
+          savedRed: tab.saved.includes(RED),
+          dirty: isDirty(tab),
+          writes: puts.length,
+        };
+      } finally {
+        setFetchImpl(null);
+      }
+    }
+
+    test.each([
+      ["before the write is taken, waiting behind the stroke's push", true],
+      ["once the stroke's push is acked", false],
+    ] as const)(
+      "the tab turned read only and writable again and the authority's snapshot healing the session, the grid switched on %s, the write taken by a session that cannot write the file, naming the version it holds, and the stroke's push acked before the write's own update, which names no appState, so that a push of white with the grid is on the wire as that update comes; that push acked and the scene flushed clean: the board shows white with the grid, neither the tab's text nor its saved text names red once the canvas has serialized, and the tab reads saved",
+      async (_when, queued) => {
+        expect(await composedPushOverRed(queued)).toEqual({
+          putWhite: true,
+          background: WHITE,
+          grid: true,
+          red: false,
+          savedRed: false,
+          dirty: false,
+          writes: 1,
+        });
+      },
+    );
   });
 
   describe("a board whose session's echoed first snapshot with no file time is held for the removal on a socket the server is closing", () => {

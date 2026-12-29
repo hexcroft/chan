@@ -3425,12 +3425,11 @@ export class SceneSession {
         this.pushInFlight = false;
         // The authority holds the appState its push sent, and the ack is its
         // answer for the claim that appState carried. A claim that a key
-        // joined since is another and stands. The board shows that appState,
-        // so a hand owed to a frame at or before the ack's version is paid.
+        // joined since is another and stands.
+        const paysOwed = this.unacked?.appState != null && this.owedAppStateVersion !== null && f.version >= this.owedAppStateVersion;
         if (this.unacked?.appState != null) {
           this.shadowAppState = this.unacked.appState;
           this.shadowAppStateVersion = f.version;
-          if (this.owedAppStateVersion !== null && f.version >= this.owedAppStateVersion) this.owedAppStateVersion = null;
         }
         // The keys it carried show on the board at the authority's values.
         for (const key of Object.keys(this.unacked?.claim ?? {})) this.maskedAppStateKeys.delete(key);
@@ -3439,6 +3438,20 @@ export class SceneSession {
         }
         this.unacked = null;
         this.pumpQueue();
+        // A hand owed to a frame at or before the ack's version is made here.
+        // That frame came while this push was on the wire and handed the
+        // board nothing (`onUpdate`), and the push need not send what the
+        // board shows: one composed over the authority's appState sends the
+        // authority's value for a key the board was handed at this window's
+        // and a retirement ended. Made once the push that waited has gone,
+        // the hand is the acked appState with the claims of that push and of
+        // this window laid over it, what the authority holds once it lands.
+        if (paysOwed) {
+          // The board takes it in place of its own (`noteOffer`).
+          this.offeredAppState = null;
+          if (this.canvasAdopted) this.binding?.applyUpdate({ elements: [], appState: this.sceneAppState() });
+          this.owedAppStateVersion = null;
+        }
         this.confirmSaved();
         this.checkFlushWaiters();
         return;
