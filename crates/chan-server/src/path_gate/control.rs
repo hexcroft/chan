@@ -1,5 +1,16 @@
-//! The open of a path in a window of the tenant, as `cs open` and
-//! `POST /api/open` both ask for it.
+//! The control socket's way to its tenant's workspace and scope, and the
+//! open of a path that the socket and `POST /api/open` share.
+//!
+//! The socket's context holds a [`ControlAdapter`] and nothing else of the
+//! tenant. A command that needs the workspace reaches it as a
+//! [`WorkspaceCommand`], from the point where it first needs it, through
+//! [`dispatch_workspace`], which looks at the tenant's cell once and
+//! without waiting. What the socket may do with the scope the tenant is
+//! served in, it does through the adapter's projections: the process's
+//! identity, the close of what the process serves and the host's windows
+//! and tunnels.
+//!
+//! # The open of a path
 //!
 //! A request names an absolute path. One probe ([`probe_open`]) resolves it
 //! against the workspace's root and says whether it stays in the workspace
@@ -15,23 +26,232 @@
 //! from the probe on. The HTTP row's resolver runs the probe and the
 //! forward itself, and its operation the local body.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::response::{IntoResponse, Response};
 use chan_library::UnserveScope;
-use chan_shell::TabDestination;
+use chan_shell::{ControlResponse, Identity, ServeKind, TabDestination};
 use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
 use super::op::OpRefused;
+use super::read::WorkspaceReadView;
 use super::TenantWorkspace;
 use crate::control_socket::{
     describe_outside_open, parent_rel, queue_open, require_connected_window,
-    send_window_command_if_live, OpenTarget, WindowCommand,
+    send_window_command_if_live, ControlDeps, OpenTarget, WindowCommand,
 };
 use crate::session_presence::SessionRegistry;
 use crate::state::{AppState, StateAccessError};
+
+mod scope;
+
+#[cfg(test)]
+pub(crate) use self::scope::handle_unserve;
+use self::scope::CloseHandle;
+pub(crate) use self::scope::WindowHost;
+#[cfg(all(test, unix))]
+pub(crate) use self::scope::{host_unserve_bound, HOST_UNSERVE_TEST_BOUND, HOST_UNSERVE_TIMEOUT};
+
+/// The control socket's one way to its tenant's workspace and scope: what
+/// the socket's context holds of the tenant. Clones share the tenant.
+///
+/// It hands out no workspace, cell or scope. A command that needs the
+/// workspace goes through [`dispatch_workspace`], and what the socket may
+/// do with the scope is the projections here.
+#[derive(Clone)]
+pub(crate) struct ControlAdapter {
+    tenant: TenantWorkspace,
+}
+
+impl ControlAdapter {
+    /// The adapter of `tenant`: built where a tenant is assembled, for the
+    /// control socket that tenant starts.
+    pub(in crate::path_gate) fn new(tenant: TenantWorkspace) -> Self {
+        Self { tenant }
+    }
+
+    /// This process's identity as `chan ps` and `chan close` read it: what
+    /// it serves as (`kind`), its library and, where the tenant's cell holds
+    /// a workspace, that workspace's canonical root and metadata key. Both
+    /// are absent only for an empty cell.
+    ///
+    /// It waits for a cell a reset or an import holds, where every other
+    /// look at the cell answers busy at once, and lets the cell's guard go
+    /// before it builds the answer.
+    pub(crate) async fn identity(&self, kind: ServeKind, library_id: Option<String>) -> Identity {
+        // Waits for a held cell, without a thread: the CLI finds the
+        // process that serves a workspace by the root and key answered
+        // here, so a busy answer, or one with no workspace, would hide
+        // this process for as long as a reset or an import lasts.
+        let workspace_identity = {
+            let guard = self.tenant.cell.read().await;
+            guard.as_ref().map(|cell| {
+                (
+                    cell.workspace.canonical_root().to_path_buf(),
+                    cell.workspace.metadata_key().to_string(),
+                )
+            })
+        };
+        Identity {
+            kind,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            // Lets a caller that reached this socket by name-scanning
+            // (stable devserver sockets carry no pid in the filename)
+            // confirm which process it landed on.
+            pid: std::process::id(),
+            library_id,
+            workspace_root: workspace_identity.as_ref().map(|(root, _)| root.clone()),
+            metadata_key: workspace_identity.map(|(_, key)| key),
+        }
+    }
+
+    /// Whether the tenant is a standalone serve's, which stops by its own
+    /// shutdown signal, and not a host's.
+    pub(crate) fn serves_standalone(&self) -> bool {
+        matches!(self.tenant.scope, UnserveScope::Standalone { .. })
+    }
+
+    /// The close of whatever this process serves. The handle takes the
+    /// scope and nothing else of the tenant, so a connection that keeps it
+    /// past its context keeps no tenant alive.
+    pub(crate) fn close_handle(&self) -> CloseHandle {
+        CloseHandle {
+            scope: self.tenant.scope.clone(),
+        }
+    }
+
+    /// The tenant's host, upgraded once for a command's several calls: none
+    /// for a standalone serve, for a tenant no host serves and for a host
+    /// that is gone.
+    pub(crate) fn window_host(&self) -> Option<WindowHost> {
+        match &self.tenant.scope {
+            UnserveScope::Host(weak) => weak.upgrade().map(WindowHost),
+            UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl ControlAdapter {
+    /// The adapter of `tenant`, as the tenant's builder makes it: for a test
+    /// that builds a socket's context over a state's own tenant.
+    pub(crate) fn test_of(tenant: &TenantWorkspace) -> Self {
+        Self::new(tenant.clone())
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ControlAdapter {
+    /// An adapter over a tenant of its own around `cell`, for a test that
+    /// holds a bare cell: an open gate, registries of its own, no host, the
+    /// root of the workspace the cell holds now (none for an empty or a
+    /// held cell), and a library that lists no workspace, opened over a
+    /// registry file that does not exist and is never written.
+    pub(crate) fn test_over_cell(cell: Arc<super::WorkspaceCellLock>) -> Self {
+        let gate = super::PathGate::enabled();
+        let root = cell
+            .try_read()
+            .ok()
+            .and_then(|cell| {
+                cell.as_ref()
+                    .map(|cell| cell.workspace.root().to_path_buf())
+            })
+            .unwrap_or_default();
+        let registry = tempfile::tempdir().expect("a directory for an unwritten registry");
+        let library = chan_workspace::Library::open_at(registry.path().join("config.toml"))
+            .expect("a library over no registry file");
+        Self::new(TenantWorkspace::assemble(super::TenantParts {
+            cell,
+            root,
+            library,
+            gate: Arc::clone(&gate),
+            docs: Arc::new(super::doc_sessions::DocRegistry::with_gate(Arc::clone(
+                &gate,
+            ))),
+            scenes: Arc::new(super::scene_sessions::SceneRegistry::with_gate(Arc::clone(
+                &gate,
+            ))),
+            provisional: Arc::default(),
+            reopen_owed: Arc::default(),
+            scope: UnserveScope::Unsupported,
+        }))
+    }
+
+    /// This adapter with its tenant in `scope` in place of its own, every
+    /// other part shared: what a test's context takes to reach a host or a
+    /// standalone serve.
+    pub(crate) fn test_with_scope(&self, scope: UnserveScope) -> Self {
+        Self::new(self.tenant.test_with_scope(scope))
+    }
+
+    /// The cell of the adapter's tenant, for a test that builds a state
+    /// over it or reads its workspace back.
+    pub(crate) fn test_cell(&self) -> Arc<super::WorkspaceCellLock> {
+        Arc::clone(&self.tenant.cell)
+    }
+}
+
+/// A command of the control socket that needs the tenant's workspace, from
+/// the point where it first needs it: the socket's own dispatch keeps what
+/// the command checks before that, so the order of its refusals is the
+/// socket's.
+pub(crate) enum WorkspaceCommand {
+    /// `cs open` of `path` in the window `window_id` of a workspace tenant.
+    Open {
+        window_id: String,
+        path: PathBuf,
+        destination: Option<TabDestination>,
+        focus: bool,
+    },
+}
+
+/// Run `command` on the workspace of `adapter`'s tenant: the one entry of
+/// every command of the control socket that needs it.
+///
+/// The command is given one view of the tenant's cell, taken without
+/// waiting. A cell that has no view to give is the command's answer
+/// ([`cell_refusal`]) before anything of the command runs.
+pub(crate) async fn dispatch_workspace(
+    adapter: &ControlAdapter,
+    deps: ControlDeps<'_>,
+    command: WorkspaceCommand,
+) -> ControlResponse {
+    let WorkspaceCommand::Open {
+        window_id,
+        path,
+        destination,
+        focus,
+    } = command;
+    let view = match adapter.tenant.read_view() {
+        Ok(view) => view,
+        Err(error) => return cell_refusal(error),
+    };
+    answer(open_for_control(adapter, &view, deps, &window_id, &path, destination, focus).await)
+}
+
+/// What a command answers where the tenant's cell has no view to give: the
+/// sentence the HTTP handlers answer
+/// ([`WORKSPACE_BUSY`](crate::error::WORKSPACE_BUSY)) for a held cell, and
+/// what is wrong with the cell otherwise.
+fn cell_refusal(error: StateAccessError) -> ControlResponse {
+    ControlResponse::Error {
+        message: match error {
+            StateAccessError::Busy => crate::error::WORKSPACE_BUSY.to_string(),
+            StateAccessError::Missing => "workspace cell unavailable".to_string(),
+            StateAccessError::Reopening => crate::error::WORKSPACE_REOPENING.to_string(),
+        },
+    }
+}
+
+/// A command body's result as the socket answers it.
+fn answer(result: Result<String, String>) -> ControlResponse {
+    match result {
+        Ok(message) => ControlResponse::Ok { message },
+        Err(message) => ControlResponse::Error { message },
+    }
+}
 
 /// The control socket reports a sentence. HTTP also carries the file route's
 /// exact refusal, including its retry hint and error code.
@@ -306,10 +526,12 @@ async fn create_for_open(
     Ok(target)
 }
 
-/// `cs open` of `path` on a workspace tenant, from the probe on: `workspace`
-/// is what the socket read out of its tenant's cell, `scope` is what serves
-/// the tenant, and `state` hands the tenant's state over for a create, where
-/// the tenant still lives.
+/// `cs open` of `path` on a workspace tenant, from the probe on: `view` is
+/// the dispatch's look at the tenant's cell, whose workspace the path is
+/// judged against and opened in, the scope that serves `adapter`'s tenant
+/// is where a path that leaves is forwarded, and `deps` holds the windows,
+/// the events and the tenant's state, which hands itself over for a create
+/// where the tenant still lives.
 ///
 /// A path that leaves this workspace is not an error, it is a routing
 /// fact: the machine that owns it is already serving a surface that can
@@ -318,26 +540,27 @@ async fn create_for_open(
 /// resolution, which is the standalone tenant's job: a workspace tenant
 /// never learns what a machine path means. A path that stays is opened on
 /// the probe's own resolution of it.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_for_control(
-    workspace: &Arc<Workspace>,
-    scope: &UnserveScope,
-    state: impl FnOnce() -> Option<Arc<AppState>>,
+async fn open_for_control(
+    adapter: &ControlAdapter,
+    view: &WorkspaceReadView,
+    deps: ControlDeps<'_>,
     window_id: &str,
     path: &Path,
     destination: Option<TabDestination>,
     focus: bool,
-    session_registry: &Arc<SessionRegistry>,
-    events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
+    let (workspace, _) = view.pinned_in();
+    let session_registry = deps.session_registry;
+    let events_tx = deps.events_tx;
+    let state = || deps.app_state.get()?.upgrade();
     let probe = probe_open(workspace.root(), path)
         .await
         .map_err(|error| error.to_string())?;
     let resolved = match probe {
         Probe::Inside(resolved) => resolved,
         Probe::Escapes => {
-            return forward_through_scope(
-                scope,
+            return forward_open(
+                &adapter.tenant,
                 path,
                 window_id,
                 focus,

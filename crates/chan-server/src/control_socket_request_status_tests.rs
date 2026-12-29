@@ -1,6 +1,7 @@
 use super::tests::{status_registry, test_ctx, FakeHost};
 use super::*;
 use crate::terminal_sessions::{AttachHandle, CloseReason};
+use chan_library::UnserveScope;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -276,7 +277,10 @@ async fn owned_tunnel_waits_for_ack_and_distinguishes_client_from_desktop_end() 
         let mut rig = Rig::new();
         let fake = Arc::new(FakeHost::new(0));
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        rig.ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+        rig.ctx.adapter = rig
+            .ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
         let request = if outcome == "group-left" {
             rig.tunnel_group()
         } else {
@@ -397,7 +401,10 @@ async fn owned_requests_without_live_identity_run_and_survey_titles_are_clipped(
             let mut rig = Rig::new();
             let fake = Arc::new(FakeHost::new(0));
             let host: Arc<dyn chan_library::HostControl> = fake;
-            rig.ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            rig.ctx.adapter = rig
+                .ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
             let (mut request, command) = match kind {
                 "survey" => (rig.survey("outside"), "open_survey"),
                 "export" => (rig.export(), "export-job"),
@@ -475,7 +482,10 @@ async fn owned_tunnel_admission_failures_retain_only_a_fixed_error() {
         let fake = Arc::new(FakeHost::new(0));
         let host: Arc<dyn chan_library::HostControl> = fake;
         if hosted {
-            rig.ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            rig.ctx.adapter = rig
+                .ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
         }
         rig.ctx.events_tx = broadcast::channel(1).0;
         let (task, mut client) = rig.start(rig.tunnel()).await;

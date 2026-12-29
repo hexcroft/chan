@@ -21,6 +21,7 @@ use crate::desktop_window_ops::{CloseOpPolicy, CloseOutcome, DesktopWindowOp};
 use crate::handover_bus::{HandoverBus, HandoverReply};
 use crate::path_gate::control::abs_to_workspace_rel;
 use crate::path_gate::control::WorkspaceRelError;
+use crate::path_gate::control::{dispatch_workspace, ControlAdapter, WindowHost, WorkspaceCommand};
 use crate::session_presence::{HandoverError, ParticipantState, SessionRegistry};
 use crate::state::{AppState, StateAccessError, WorkspaceCell};
 use crate::terminal_sessions::Registry as TerminalRegistry;
@@ -46,7 +47,7 @@ pub use chan_shell::{ControlRequest, ControlResponse};
 // TeamOp tags the `cs terminal team` op (new | load).
 use crate::routes::transfer::TransferRoot;
 use chan_shell::{
-    submit_writes, Identity, PaneOp, PastePrefer, ServeKind, SubmitAgent, SurveyReply, SurveySpec,
+    submit_writes, PaneOp, PastePrefer, ServeKind, SubmitAgent, SurveyReply, SurveySpec,
     TabDestination, TeamOp, MAX_CLIPBOARD_BYTES, MAX_CONTROL_REQUEST_BYTES,
     MAX_TERMINAL_WRITE_BYTES,
 };
@@ -779,11 +780,10 @@ mod tenant_gate_tests {
     }
 }
 
-// `UnserveScope` lives in chan-library; its `Host` variant carries a
-// `Weak<dyn HostControl>`, so the control socket reaches the host (unserve)
-// without naming the concrete `WorkspaceHost` -- the handler upgrades the weak
-// and calls the trait-object method directly.
-use chan_library::UnserveScope;
+/// The close of what a bare scope serves, for the tests that hold a scope
+/// and no tenant.
+#[cfg(test)]
+pub(crate) use crate::path_gate::control::handle_unserve;
 
 #[path = "control_client_sessions.rs"]
 mod client_session_commands;
@@ -817,8 +817,11 @@ pub struct ControlSocketCtx {
     /// shared title map. The lifecycle verbs send ops down the channel.
     pub desktop: crate::desktop_window_ops::DesktopBridge,
     pub tenant: ControlTenant,
-    /// How `ControlRequest::Close` tears this process's workspace(s) down.
-    pub unserve: UnserveScope,
+    /// The tenant's workspace and scope as the socket reaches them: the
+    /// commands that need the workspace, how `ControlRequest::Close` tears
+    /// this process's workspace(s) down, the process's identity, and the
+    /// host's windows and tunnels.
+    pub(crate) adapter: ControlAdapter,
     /// The standalone filesystem surface this tenant mounted, when it has one.
     /// `cs open` and `cs terminal new PATH` reach the server machine's disk
     /// through it on a workspace-less tenant; `None` means terminals only, and
@@ -828,6 +831,29 @@ pub struct ControlSocketCtx {
     /// `[tunnel] max_live` when this tenant started and handed to the
     /// registry at each `cs tunnel` admission.
     pub tunnel_max_live: usize,
+}
+
+/// What a workspace command's body needs of the socket's context beside the
+/// workspace: borrowed parts of one [`ControlSocketCtx`].
+#[derive(Clone, Copy)]
+pub(crate) struct ControlDeps<'a> {
+    /// The tenant's `/ws` event broadcast.
+    pub(crate) events_tx: &'a broadcast::Sender<String>,
+    /// The tenant's windows.
+    pub(crate) session_registry: &'a Arc<SessionRegistry>,
+    /// The tenant's state, once it is installed and while it lives.
+    pub(crate) app_state: &'a OnceLock<std::sync::Weak<AppState>>,
+}
+
+impl ControlSocketCtx {
+    /// The parts of this context a workspace command's body reads.
+    fn deps(&self) -> ControlDeps<'_> {
+        ControlDeps {
+            events_tx: &self.events_tx,
+            session_registry: &self.session_registry,
+            app_state: &self.app_state,
+        }
+    }
 }
 
 /// Bind the control socket at `socket_path` and start accepting connections
@@ -1115,12 +1141,12 @@ where
             // The handler must still acknowledge its caller. Retain only the
             // teardown scope and reply half, with no tenant context. Bound
             // the host call, then bound the reply write if the client stalls.
-            let scope = ctx.unserve.clone();
+            let close = ctx.adapter.close_handle();
             drop(ctx);
             drop(reader);
             let unsaved = chan_workspace::UnsavedText::discard_if(discard_unsaved);
             let _ = tokio::spawn(async move {
-                let response = handle_unserve(&scope, &path, remove, unsaved).await;
+                let response = close.unserve(&path, remove, unsaved).await;
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     write_response(&mut write, &response),
@@ -1362,7 +1388,7 @@ where
         library_id,
         workspace_cell,
         events_tx,
-        app_state,
+        app_state: _,
         terminal_registry,
         survey_bus,
         window_bus,
@@ -1371,7 +1397,7 @@ where
         handover_bus,
         desktop,
         tenant,
-        unserve,
+        adapter,
         standalone_files,
         tunnel_max_live: _,
     } = ctx;
@@ -1422,24 +1448,17 @@ where
                 .await;
                 return into_response(result.unwrap_or_else(|_| Err("open task failed".into())));
             }
-            let workspace = match workspace_from_cell(workspace_cell) {
-                Ok(workspace) => workspace,
-                Err(message) => return ControlResponse::Error { message },
-            };
-            into_response(
-                crate::path_gate::control::open_for_control(
-                    &workspace,
-                    unserve,
-                    || app_state.get()?.upgrade(),
-                    &window_id,
-                    &path,
+            dispatch_workspace(
+                adapter,
+                ctx.deps(),
+                WorkspaceCommand::Open {
+                    window_id,
+                    path,
                     destination,
                     focus,
-                    session_registry,
-                    events_tx,
-                )
-                .await,
+                },
             )
+            .await
         }
         ControlRequest::OpenGraphLink {
             window_id,
@@ -1669,13 +1688,10 @@ where
             // so the listing can name each session's owning window + kind +
             // liveness. A standalone serve has no host, so the set is empty and
             // every session reads back `orphaned` -- honest, not wrong.
-            let windows = match unserve {
-                UnserveScope::Host(weak) => weak
-                    .upgrade()
-                    .map(|host| host.assemble_window_records())
-                    .unwrap_or_default(),
-                UnserveScope::Standalone { .. } | UnserveScope::Unsupported => Vec::new(),
-            };
+            let windows = adapter
+                .window_host()
+                .map(|host| host.assemble_window_records())
+                .unwrap_or_default();
             into_response(term_list(registry, &windows))
         }
         ControlRequest::TermRestart {
@@ -1734,13 +1750,10 @@ where
             // launcher, and `cs window list` all reconcile to, so they never
             // disagree. A standalone `chan serve` serve has no host and thus no
             // library window set -- the honest answer is empty.
-            let records = match unserve {
-                UnserveScope::Host(weak) => weak
-                    .upgrade()
-                    .map(|host| host.assemble_window_records())
-                    .unwrap_or_default(),
-                UnserveScope::Standalone { .. } | UnserveScope::Unsupported => Vec::new(),
-            };
+            let records = adapter
+                .window_host()
+                .map(|host| host.assemble_window_records())
+                .unwrap_or_default();
             into_response(
                 serde_json::to_string(&records).map_err(|e| format!("encoding window list: {e}")),
             )
@@ -1817,41 +1830,22 @@ where
             handle_session_takeover(session_registry, events_tx, window_id, force)
         }
         ControlRequest::Identify => {
-            // Classify this serving process for `chan ps`. `unserve` separates a
-            // standalone `serve` (its own shutdown signal) from a hosted tenant;
-            // among hosted tenants, an active desktop window-ops channel marks
-            // chan-desktop, its absence a headless devserver.
-            let kind = if matches!(unserve, UnserveScope::Standalone { .. }) {
+            // Classify this serving process for `chan ps`. The tenant's scope
+            // separates a standalone `serve` (its own shutdown signal) from a
+            // hosted tenant; among hosted tenants, an active desktop window-ops
+            // channel marks chan-desktop, its absence a headless devserver.
+            let kind = if adapter.serves_standalone() {
                 ServeKind::Standalone
             } else if desktop.window_ops.is_some() {
                 ServeKind::Desktop
             } else {
                 ServeKind::Devserver
             };
-            // Waits for a held cell, without a thread: the CLI finds the
-            // process that serves a workspace by the root and key answered
-            // here, so a busy answer, or one with no workspace, would hide
-            // this process for as long as a reset or an import lasts.
-            let workspace_identity = {
-                let guard = workspace_cell.read().await;
-                guard.as_ref().map(|cell| {
-                    (
-                        cell.workspace.canonical_root().to_path_buf(),
-                        cell.workspace.metadata_key().to_string(),
-                    )
-                })
-            };
-            let identity = Identity {
-                kind,
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                // Lets a caller that reached this socket by name-scanning
-                // (stable devserver sockets carry no pid in the filename)
-                // confirm which process it landed on.
-                pid: std::process::id(),
-                library_id: library_id.clone(),
-                workspace_root: workspace_identity.as_ref().map(|(root, _)| root.clone()),
-                metadata_key: workspace_identity.map(|(_, key)| key),
-            };
+            // Waits for a held cell, without a thread, and so takes no view
+            // of the workspace: a busy answer, or one with no workspace,
+            // would hide this process from the CLI for as long as a reset or
+            // an import lasts.
+            let identity = adapter.identity(kind, library_id.clone()).await;
             into_response(
                 serde_json::to_string(&identity).map_err(|e| format!("encoding identity: {e}")),
             )
@@ -2024,7 +2018,7 @@ where
         } => {
             handle_window_close(
                 desktop,
-                unserve,
+                adapter,
                 workspace_cell,
                 tenant,
                 library_id.as_deref(),
@@ -2037,19 +2031,20 @@ where
         ControlRequest::WindowHide {
             id,
             cancel_on_eof: _,
-        } => handle_window_hide(desktop, unserve, library_id.as_deref(), id, client_eof).await,
+        } => handle_window_hide(desktop, adapter, library_id.as_deref(), id, client_eof).await,
         ControlRequest::Close {
             path,
             remove,
             discard_unsaved,
         } => {
-            handle_unserve(
-                unserve,
-                &path,
-                remove,
-                chan_workspace::UnsavedText::discard_if(discard_unsaved),
-            )
-            .await
+            adapter
+                .close_handle()
+                .unserve(
+                    &path,
+                    remove,
+                    chan_workspace::UnsavedText::discard_if(discard_unsaved),
+                )
+                .await
         }
         // `cs tunnel` is served by `serve_connection` instead: the tunnel's
         // lifetime is the connection's, so its handler needs both halves and
@@ -2060,253 +2055,6 @@ where
                 .into(),
         },
     }
-}
-
-/// Builds the JSON refusal body the `chan` CLI parses for the live-terminal
-/// count.
-fn live_terminals_body(active_terminals: usize) -> String {
-    format!(r#"{{"error":"live_terminals","active_terminals":{active_terminals}}}"#)
-}
-
-/// How long the control socket waits for a host's close or removal of a
-/// workspace before it answers that the workspace is still releasing: as
-/// long as the desktop handoff waits for a removal, the tenant tasks' grace,
-/// the teardown's release wait and the two hops the host bounds that may
-/// ask the workspace's filesystem, the hold on the editors and the
-/// unregister, with three seconds for the rest. A close or a removal whose
-/// hops each answer within their own bounds answers with its own outcome.
-const HOST_UNSERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
-    chan_library::tenant::TENANT_TASK_SHUTDOWN_GRACE.as_secs()
-        + chan_library::host::WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT.as_secs()
-        + 2 * chan_library::host::REMOVAL_HOP_TIMEOUT.as_secs()
-        + 3,
-);
-
-#[cfg(test)]
-tokio::task_local! {
-    static HOST_UNSERVE_TEST_BOUND: std::time::Duration;
-}
-
-/// A test can shorten one control-socket host call without shortening other
-/// calls running in the same process.
-#[cfg(test)]
-fn host_unserve_bound() -> std::time::Duration {
-    HOST_UNSERVE_TEST_BOUND
-        .try_with(|bound| *bound)
-        .unwrap_or(HOST_UNSERVE_TIMEOUT)
-}
-
-#[cfg(not(test))]
-fn host_unserve_bound() -> std::time::Duration {
-    HOST_UNSERVE_TIMEOUT
-}
-
-/// Tear down whatever this process serves for `path`, the server side of
-/// `chan close`. The scope (built at mount time) decides: a standalone
-/// `chan serve` serve of that root fires its graceful-shutdown signal so the
-/// process exits and the flock releases; a multi-tenant host unmounts just
-/// that tenant; an opt-out process refuses. The response still flushes before
-/// a standalone process drains and exits.
-///
-/// `remove` carries `chan workspace forget` through to a HOST: it then also
-/// UNREGISTERS the workspace from its library + overlay (so a devserver-served
-/// workspace disappears from the launcher and does not survive a restart), not
-/// just unmounts it. The host's removal refuses, keeping the registration,
-/// while the workspace's editor recovery store holds a record or its drafts a
-/// draft that holds text, unless `unsaved` discards that text; the answer
-/// names the store, what it holds and the discard. A mounted workspace's
-/// removal refuses before it lets the workspace go, so a CLI one release
-/// behind, which deletes the workspace's metadata itself after a refusal once
-/// the writer lock is free, finds the lock held and stops.
-/// Before either closes anything, the editors' hold refuses while a session's
-/// text reached neither its file nor its record. A standalone serve holds its
-/// editors the same way, refusing over such text unless a forget discards it,
-/// keeps the hold to its exit, and otherwise exits; the caller forgets the
-/// local registry.
-///
-/// A host call has fifteen seconds to answer. At that bound the host future
-/// is dropped, releasing any root lock it holds, and the client receives
-/// the same retry answer as a still-releasing workspace. Key resolution, a
-/// blocking lookup or unregister, and a mounted close's teardown hop already
-/// started by the host can finish after that answer.
-pub(crate) async fn handle_unserve(
-    scope: &UnserveScope,
-    path: &Path,
-    remove: bool,
-    unsaved: chan_workspace::UnsavedText,
-) -> ControlResponse {
-    match scope {
-        UnserveScope::Standalone {
-            root,
-            shutdown_tx,
-            editors,
-        } => {
-            if !same_path(root, path) {
-                return ControlResponse::Error {
-                    message: format!(
-                        "this server does not serve {} (it serves {})",
-                        path.display(),
-                        root.display()
-                    ),
-                };
-            }
-            let doing = if remove { "removing" } else { "unmounting" };
-            // The editors are held as a host's close holds them, and the hold
-            // is kept to the process's exit, so the shutdown's own close finds
-            // every session as this look left it. Only a forget that
-            // discards the unsaved text goes ahead over text that reached
-            // neither its file nor its record.
-            if let Some(cell) = editors.cell() {
-                let still_writing = || ControlResponse::Error {
-                    message: format!(
-                        "{doing} {}: {}",
-                        path.display(),
-                        chan_library::Error::EditorsStillWriting
-                    ),
-                };
-                // Another close's hold in flight answers at once.
-                let Some(hold) = cell.hold_editors() else {
-                    return still_writing();
-                };
-                // The hold runs as a task of its own, so one that outlives
-                // the bound still ends, letting its freeze and claim go.
-                let held = tokio::time::timeout(
-                    chan_library::host::REMOVAL_HOP_TIMEOUT,
-                    tokio::spawn(hold),
-                )
-                .await;
-                let (hold, unrecorded) = match held {
-                    Ok(Ok(Ok(held))) => held,
-                    Ok(Ok(Err(error))) => {
-                        return ControlResponse::Error {
-                            message: format!("{doing} {}: {error}", path.display()),
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        return ControlResponse::Error {
-                            message: format!("{doing} {}: {error}", path.display()),
-                        }
-                    }
-                    Err(_) => return still_writing(),
-                };
-                let discards = remove && matches!(unsaved, chan_workspace::UnsavedText::Discard);
-                if !unrecorded.is_empty() && !discards {
-                    return ControlResponse::Error {
-                        message: format!(
-                            "{doing} {}: {}",
-                            path.display(),
-                            crate::routes::unwritten_text_sentence(
-                                &chan_library::Error::UnwrittenText { paths: unrecorded },
-                                Some(path)
-                            )
-                        ),
-                    };
-                }
-                editors.keep(hold);
-            }
-            // The serve exits because its workspace is closed: its pages'
-            // live editing ends.
-            editors.stop().close();
-            let _ = shutdown_tx.send(true);
-            ControlResponse::Ok {
-                message: format!("unserving {}", path.display()),
-            }
-        }
-        UnserveScope::Host(weak) => match weak.upgrade() {
-            None => ControlResponse::Error {
-                message: "host is shutting down".into(),
-            },
-            // `--remove` routes through the host's registry+overlay removal (the
-            // `DELETE /api/library/workspaces/{id}` equivalent), so the host's
-            // own library + persisted overlay reflect it; a plain close just
-            // unmounts the tenant and keeps the registration.
-            Some(host) => {
-                let (outcome, done, held, doing) = if remove {
-                    let outcome = tokio::time::timeout(
-                        host_unserve_bound(),
-                        host.remove_workspace_for_root(path, false, unsaved),
-                    )
-                    .await;
-                    (outcome, "removed", "registered", "removing")
-                } else {
-                    let outcome = tokio::time::timeout(
-                        host_unserve_bound(),
-                        host.close_workspace_for_root(path, false),
-                    )
-                    .await;
-                    (outcome, "unmounted", "mounted", "unmounting")
-                };
-                match outcome {
-                    Ok(Ok(chan_library::WorkspaceLifecycleOutcome::Completed)) => {
-                        ControlResponse::Ok {
-                            message: format!("{done} {}", path.display()),
-                        }
-                    }
-                    Ok(Ok(chan_library::WorkspaceLifecycleOutcome::NotFound)) => {
-                        ControlResponse::Error {
-                            message: format!("no workspace {held} for {}", path.display()),
-                        }
-                    }
-                    Ok(Ok(chan_library::WorkspaceLifecycleOutcome::Refused {
-                        active_terminals,
-                    })) => ControlResponse::Error {
-                        message: live_terminals_body(active_terminals),
-                    },
-                    // An earlier call still holds the root, this close's own
-                    // teardown is held, or this handler's bound expired.
-                    Ok(Err(chan_library::Error::Core(
-                        chan_workspace::ChanError::WorkspaceAlreadyOpen,
-                    )))
-                    | Err(_) => ControlResponse::Error {
-                        message: format!(
-                            "{doing} {}: {}",
-                            path.display(),
-                            chan_library::WORKSPACE_STILL_RELEASING
-                        ),
-                    },
-                    // The removal's wipe refused over the recovery store or
-                    // the drafts.
-                    Ok(Err(chan_library::Error::Core(
-                        error @ chan_workspace::ChanError::UnsavedRecoveryText { .. },
-                    ))) => ControlResponse::Error {
-                        message: format!(
-                            "{doing} {}: {}",
-                            path.display(),
-                            crate::routes::held_records_sentence(&error, &[], Some(path))
-                        ),
-                    },
-                    // The hold refused over text in neither its file nor
-                    // its record.
-                    Ok(Err(error @ chan_library::Error::UnwrittenText { .. })) => {
-                        ControlResponse::Error {
-                            message: format!(
-                                "{doing} {}: {}",
-                                path.display(),
-                                crate::routes::unwritten_text_sentence(&error, Some(path))
-                            ),
-                        }
-                    }
-                    Ok(Err(e)) => ControlResponse::Error {
-                        message: format!("{doing} {}: {e}", path.display()),
-                    },
-                }
-            }
-        },
-        UnserveScope::Unsupported => ControlResponse::Error {
-            message: format!(
-                "cannot unserve {} from here: this process exposes no control-socket teardown",
-                path.display()
-            ),
-        },
-    }
-}
-
-/// Whether two paths denote the same workspace root, comparing canonical
-/// forms and falling back to the literal path when the filesystem can't
-/// canonicalize (a root that moved or went missing still matches itself).
-fn same_path(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    canon(a) == canon(b)
 }
 
 /// `handle_team`'s dispatch payload: the `ControlRequest::TerminalTeam`
@@ -4331,7 +4079,7 @@ fn validate_standalone_window_id<'a>(
 /// tears down when the caller disconnects.
 async fn handle_window_hide<F>(
     desktop: &crate::desktop_window_ops::DesktopBridge,
-    unserve: &UnserveScope,
+    adapter: &ControlAdapter,
     library_id: Option<&str>,
     id: String,
     client_eof: &mut F,
@@ -4339,10 +4087,7 @@ async fn handle_window_hide<F>(
 where
     F: std::future::Future<Output = ()> + Unpin,
 {
-    let host = match unserve {
-        UnserveScope::Host(weak) => weak.upgrade(),
-        UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
-    };
+    let host = adapter.window_host();
     if let Some(host) = host.as_ref() {
         if let Err(err) = host.resolve_window_target(&id) {
             return ControlResponse::Error {
@@ -4367,7 +4112,7 @@ where
 }
 
 async fn reap_control_headless(
-    host: &Arc<dyn chan_library::HostControl>,
+    host: &WindowHost,
     id: &str,
     bare_id: &str,
     expected: ExpectedControlTenant,
@@ -4403,7 +4148,7 @@ async fn reap_control_headless(
 #[allow(clippy::too_many_arguments)]
 async fn handle_window_close<F>(
     desktop: &crate::desktop_window_ops::DesktopBridge,
-    unserve: &UnserveScope,
+    adapter: &ControlAdapter,
     workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
     tenant: ControlTenant,
     library_id: Option<&str>,
@@ -4414,10 +4159,7 @@ async fn handle_window_close<F>(
 where
     F: std::future::Future<Output = ()> + Unpin,
 {
-    let host = match unserve {
-        UnserveScope::Host(weak) => weak.upgrade(),
-        UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
-    };
+    let host = adapter.window_host();
 
     let target = match host.as_ref() {
         Some(host) => match host.resolve_window_target(&id) {
@@ -4715,10 +4457,7 @@ async fn handle_tunnel<R, W>(
 
     // The registry lives on the host, which is also what makes a tunnel
     // possible at all: a standalone `chan serve` has no window a desktop owns.
-    let host = match &ctx.unserve {
-        UnserveScope::Host(weak) => weak.upgrade(),
-        UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
-    };
+    let host = ctx.adapter.window_host();
     let Some(host) = host else {
         if let Some(status) = status.take() {
             status.tunnel_failed(false);
@@ -6141,7 +5880,7 @@ pub(crate) mod open_tests {
             handover_bus: state.handover_bus.clone(),
             desktop: crate::desktop_window_ops::DesktopBridge::default(),
             tenant: ControlTenant::Workspace,
-            unserve: UnserveScope::Unsupported,
+            adapter: ControlAdapter::test_of(&state.workspace),
             standalone_files: None,
             tunnel_max_live: crate::config::TunnelConfig::default().max_live(),
         }
@@ -6528,11 +6267,13 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    use chan_library::UnserveScope;
+    use chan_shell::Identity;
     use serde_json::Value;
 
     use crate::path_gate::control::{
-        escape_guidance, route_open_if_outside_workspace, test_open_path, OpenRoutingError,
-        RoutedOpen,
+        escape_guidance, host_unserve_bound, route_open_if_outside_workspace, test_open_path,
+        OpenRoutingError, RoutedOpen, HOST_UNSERVE_TEST_BOUND, HOST_UNSERVE_TIMEOUT,
     };
 
     #[test]
@@ -8048,6 +7789,10 @@ mod tests {
         let (events_tx, _) = broadcast::channel(1);
         ControlSocketCtx {
             library_id: None,
+            // The tenant behind the adapter is one of its own around the
+            // cell, in no scope: unit tests that exercise a close or a host
+            // put a scope in.
+            adapter: ControlAdapter::test_over_cell(Arc::clone(&workspace_cell)),
             workspace_cell,
             events_tx,
             app_state: Arc::new(OnceLock::new()),
@@ -8061,8 +7806,6 @@ mod tests {
             // the title map stays empty.
             desktop: crate::desktop_window_ops::DesktopBridge::default(),
             tenant,
-            // Unit tests don't exercise unserve; refuse it explicitly.
-            unserve: UnserveScope::Unsupported,
             // No filesystem surface: the tests that need one build it.
             standalone_files: None,
             tunnel_max_live: crate::config::TunnelConfig::default().max_live(),
@@ -8440,11 +8183,11 @@ mod tests {
         // A standalone `serve` (its own shutdown scope) => standalone.
         let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
         let (tx, _rx) = tokio::sync::watch::channel(false);
-        ctx.unserve = UnserveScope::Standalone {
+        ctx.adapter = ctx.adapter.test_with_scope(UnserveScope::Standalone {
             root: std::path::PathBuf::from("/tmp/standalone"),
             shutdown_tx: Arc::new(tx),
             editors: Arc::default(),
-        };
+        });
         assert_eq!(kind_of(&ctx).await, ServeKind::Standalone);
 
         // A hosted tenant WITH a live desktop window-ops channel => desktop.
@@ -9078,7 +8821,9 @@ mod tests {
             let fake = Arc::new(FakeHost::new(0));
             let host: Arc<dyn chan_library::HostControl> = fake.clone();
             let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            ctx.adapter = ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
             let handle = start(dir.path().join("control.sock"), ctx).unwrap();
             let mut client = tokio::net::UnixStream::connect(handle.socket_path())
                 .await
@@ -11508,7 +11253,9 @@ mod tests {
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let fake = Arc::new(FakeHost::new(live));
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
         let resp = handle_request(
             ControlRequest::WindowClose {
                 id: "w-1".into(),
@@ -11579,7 +11326,9 @@ mod tests {
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let fake = Arc::new(fake);
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop = crate::desktop_window_ops::DesktopBridge {
             window_ops: Some(ops_tx),
@@ -11714,7 +11463,9 @@ mod tests {
         });
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
         let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop.window_ops = Some(ops_tx);
         let desktop = tokio::spawn(async move {
@@ -11831,7 +11582,9 @@ mod tests {
 
             let control_host: Arc<dyn chan_library::HostControl> = host.clone();
             let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+            ctx.adapter = ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
             let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
             ctx.desktop.window_ops = Some(ops_tx);
 
@@ -11914,7 +11667,7 @@ mod tests {
                 }
             }
             let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Unsupported;
+            ctx.adapter = ctx.adapter.test_with_scope(UnserveScope::Unsupported);
             ctx.desktop.window_ops = None;
 
             let rejected = [
@@ -12022,7 +11775,9 @@ mod tests {
 
         let control_host: Arc<dyn chan_library::HostControl> = host.clone();
         let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
         ctx.desktop.window_ops = Some(ops_tx);
 
@@ -12173,7 +11928,9 @@ mod tests {
 
         let control_host: Arc<dyn chan_library::HostControl> = host.clone();
         let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
         ctx.desktop.window_ops = Some(ops_tx);
 
@@ -12317,7 +12074,9 @@ mod tests {
             });
             let host: Arc<dyn chan_library::HostControl> = fake.clone();
             let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            ctx.adapter = ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
 
             let foreign = handle_request(
                 ControlRequest::WindowClose {
@@ -13530,7 +13289,9 @@ mod tests {
             ));
             let host: Arc<dyn chan_library::HostControl> = fake.clone();
             let mut ctx = test_ctx(cell, ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            ctx.adapter = ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
             let _guard = ctx.session_registry.join("w-caller", true, None).guard;
             let mut frames = ctx.events_tx.subscribe();
             let response = handle_request(
@@ -16823,10 +16584,8 @@ position = { row = 0, col = 1 }
             chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
         let base = crate::state::test_support::base_app_state(library, root.path().to_path_buf());
         let state = Arc::new(AppState {
-            workspace: base
-                .workspace
-                .test_with_cell(Arc::clone(&ctx.workspace_cell)),
-            workspace_cell: Arc::clone(&ctx.workspace_cell),
+            workspace: base.workspace.test_with_cell(ctx.adapter.test_cell()),
+            workspace_cell: ctx.adapter.test_cell(),
             self_writes: Arc::new(crate::self_writes::SelfWrites::with_window(
                 std::time::Duration::from_secs(600),
             )),
@@ -16924,7 +16683,7 @@ position = { row = 0, col = 1 }
         let (cfg, root, cell) = bound_empty_cell();
         let ctx = test_ctx(cell, ControlTenant::Workspace);
         let _tenant = team_tenant(&cfg, &root, &ctx);
-        let workspace = workspace_from_cell(&ctx.workspace_cell).expect("bound cell");
+        let workspace = workspace_from_cell(&ctx.adapter.test_cell()).expect("bound cell");
         workspace
             .create_dir("agents/bootstrap.md")
             .expect("a directory at bootstrap.md");
@@ -16986,7 +16745,7 @@ position = { row = 0, col = 1 }
             let (cfg, root, cell) = bound_empty_cell();
             let ctx = test_ctx(cell, ControlTenant::Workspace);
             let _tenant = team_tenant(&cfg, &root, &ctx);
-            let workspace = workspace_from_cell(&ctx.workspace_cell).expect("bound cell");
+            let workspace = workspace_from_cell(&ctx.adapter.test_cell()).expect("bound cell");
             let (tx, made) = std::sync::mpsc::channel();
             let _hook = chan_workspace::judged_publish_hooks::set(
                 &workspace.root().join("pool-control"),
@@ -17710,10 +17469,12 @@ position = { row = 0, col = 1 }
             .contains("names no spec"));
     }
 
-    /// A ctx whose unserve scope reaches `fake`, as a hosted tenant's does.
+    /// A ctx whose adapter's scope reaches `host`, as a hosted tenant's does.
     fn tunnel_ctx(host: &Arc<dyn chan_library::HostControl>) -> ControlSocketCtx {
         let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(host));
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(host)));
         ctx
     }
 

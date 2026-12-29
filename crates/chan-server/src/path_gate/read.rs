@@ -171,6 +171,13 @@ impl WorkspaceReadView {
         outcome.map_err(ReadRefused::Failed)
     }
 
+    /// The workspace the view pins and the generation its gate was in, the
+    /// two of one cell state: what an operation of this module tree runs on
+    /// where the command it serves was given the view.
+    pub(in crate::path_gate) fn pinned_in(&self) -> (&Arc<Workspace>, u64) {
+        (&self.pinned, self.generation)
+    }
+
     /// The structural spine of the workspace root
     /// ([`Workspace::bootstrap`]). Blocking: it walks the root.
     pub(crate) fn bootstrap(&self) -> chan_workspace::Result<BootstrapTree> {

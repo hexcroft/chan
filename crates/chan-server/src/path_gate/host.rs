@@ -20,7 +20,9 @@ use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
 pub(crate) use self::mcp::McpServerFactory;
+use super::control::ControlAdapter;
 use super::http::Assembly;
+use super::TenantWorkspace;
 use crate::auth::auth_middleware;
 use crate::extensions;
 use crate::route_authority::TenantTable;
@@ -56,6 +58,13 @@ use crate::static_assets::serve_static;
 use crate::{
     redacted_request_span, tunnel_guard, TenantKind, DOC_SYNC_BODY_LIMIT, FS_CREATE_BODY_LIMIT,
 };
+
+/// The control adapter of `tenant`, for the control socket the tenant's
+/// builder starts: the socket's context holds the tenant through it and
+/// through nothing else.
+pub(crate) fn control_adapter(tenant: &TenantWorkspace) -> ControlAdapter {
+    ControlAdapter::new(tenant.clone())
+}
 
 /// The router of the tenant `state` belongs to, of the kind `kind` names:
 /// the one constructor of a tenant's routes.
