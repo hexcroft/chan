@@ -737,6 +737,131 @@ fn in_folder(mut error: MoveError, from: &Path) -> MoveError {
     error
 }
 
+/// Rename the entry `from_leaf` in `from_dir` to `to_leaf` in `to_dir` by
+/// the platform's rename that refuses an existing destination, and by no
+/// other arm. `Ok(true)`: the rename was made. `Ok(false)`: the platform
+/// or this filesystem has no such rename, and nothing was done. `Err`: the
+/// call's own error, `ErrorKind::AlreadyExists` for a taken destination.
+/// The entry renamed is whatever has the source's name at the call, of any
+/// kind: the caller judges what arrived. Nothing is synced.
+pub(crate) fn rename_native(
+    from_dir: &Dir,
+    from_leaf: &OsStr,
+    to_dir: &Dir,
+    to_leaf: &OsStr,
+) -> io::Result<bool> {
+    let ends = Ends {
+        from_dir,
+        from_leaf,
+        to_dir,
+        to_leaf,
+    };
+    match native_arm(&ends) {
+        Native::Done(result) => result.map(|()| true),
+        Native::Unsupported => Ok(false),
+    }
+}
+
+/// Move the directory `from_leaf` in `from_dir` to `to_leaf` in `to_dir`,
+/// refusing a `to_leaf` that exists: the platform's rename that refuses an
+/// existing destination, or on Unix without it the fallback's directory
+/// move alone, a look that requires a directory at the source and nothing
+/// at the destination and then a plain rename under the fallback's lock,
+/// with the limits the module text gives it. No arm takes any entry to a
+/// private name: an entry at the source's name that is not a directory is
+/// refused by the fallback (`ErrorKind::NotADirectory`) and moved whole by
+/// the platform's call, where the caller judges what arrived. Off Unix,
+/// without the platform's call, the answer is `ErrorKind::Unsupported`.
+/// Nothing is synced.
+pub(crate) fn move_dir_between(
+    from_dir: &Dir,
+    from_leaf: &OsStr,
+    to_dir: &Dir,
+    to_leaf: &OsStr,
+) -> io::Result<()> {
+    let ends = Ends {
+        from_dir,
+        from_leaf,
+        to_dir,
+        to_leaf,
+    };
+    match native_arm(&ends) {
+        Native::Done(result) => result,
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                fallback::move_dir(&ends)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(no_arm())
+            }
+        }
+    }
+}
+
+/// How far [`detach_planned`] has come when it calls back.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Detaching {
+    /// The source is linked to the probe name, and still has its own: the
+    /// caller unlinks the probe name here.
+    ProbeLinked,
+    /// The caller has unlinked the probe name, and the rename is next.
+    ProbeRemoved,
+    /// The source was renamed onto the hidden name.
+    Detached,
+}
+
+/// Take the regular file `from_leaf` in `from_dir` to the name `hidden` in
+/// that folder, by the steps [`move_aside`]'s fallback takes, with both
+/// private names given by the caller and nothing claimed or cleaned up:
+/// the file is linked to `probe` in `link_dir`; `between` is called with
+/// [`Detaching::ProbeLinked`], where the caller unlinks `probe` by its own
+/// look, and then with [`Detaching::ProbeRemoved`]; the file is renamed
+/// onto `hidden`, which replaces a file that has that name, and `between`
+/// is called with [`Detaching::Detached`]. An error `between` answers
+/// stops the call there, with nothing undone. Nothing is looked at:
+/// whether `probe` and `hidden` hold what they should is the caller's to
+/// ask, in `between`. Nothing is synced, and nothing is unlinked here.
+///
+/// A link the filesystem cannot make is [`Refusal::Unsupported`], or an
+/// error where the source is no longer a regular file; every other failure
+/// is the error of the call that failed. [`MoveError::detached`] names
+/// `hidden` where the rename was made, which is only where `between`
+/// refused after it.
+#[cfg(unix)]
+pub(crate) fn detach_planned(
+    from_dir: &Dir,
+    from_leaf: &OsStr,
+    link_dir: &Dir,
+    hidden: &OsStr,
+    probe: &OsStr,
+    between: &mut dyn FnMut(Detaching) -> io::Result<()>,
+) -> Result<(), MoveError> {
+    fallback::detach_planned(from_dir, from_leaf, link_dir, hidden, probe, between)
+}
+
+/// Link the entry `from_leaf` in `from_dir` to `to_leaf` in `to_dir` by a
+/// call that refuses an existing name, and unlink nothing: the entry has
+/// both names when this returns `Ok`. A taken `to_leaf` is
+/// `ErrorKind::AlreadyExists`, also where the filesystem answers it as a
+/// refused permission.
+#[cfg(unix)]
+pub(crate) fn link_private(
+    from_dir: &Dir,
+    from_leaf: &OsStr,
+    to_dir: &Dir,
+    to_leaf: &OsStr,
+) -> io::Result<()> {
+    fallback::link_planned(&Ends {
+        from_dir,
+        from_leaf,
+        to_dir,
+        to_leaf,
+    })
+}
+
 /// Sync the directory `dir`, so that the names a publication made in it
 /// survive a crash.
 pub(crate) fn sync_dir(dir: &Dir) -> io::Result<()> {

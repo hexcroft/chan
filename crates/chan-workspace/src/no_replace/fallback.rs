@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
 
-use super::{lost_after_create, Ends, Loss, MoveError, Refusal};
+use super::{lost_after_create, Detaching, Ends, Loss, MoveError, Refusal};
 use crate::file_identity::{self, FileId, NodeId};
 use crate::fs_ops::{claim_hidden, with_fresh_name};
 
@@ -641,6 +641,66 @@ pub(super) fn detach(
     }
 }
 
+/// [`detach`] with both private names given by the caller, which also
+/// asks what they hold and unlinks `probe` itself: the source is linked to
+/// `probe` in `link_dir`, `between` is called twice, the first time for
+/// the caller to unlink `probe`, and the source is renamed onto `hidden`
+/// in its own folder, after which `between` is called once more. An error
+/// of `between` stops the call with nothing undone. No name is claimed or
+/// unlinked here and nothing is looked at: a link the filesystem cannot
+/// make leaves the source as it is.
+pub(super) fn detach_planned(
+    from_dir: &Dir,
+    from_leaf: &OsStr,
+    link_dir: &Dir,
+    hidden: &OsStr,
+    probe: &OsStr,
+    between: &mut dyn FnMut(Detaching) -> io::Result<()>,
+) -> Result<(), MoveError> {
+    if let Err(error) = link(from_dir, from_leaf, link_dir, probe) {
+        if !link_unsupported(&PLATFORM, error.raw_os_error(), true) {
+            return Err(MoveError::untouched(error));
+        }
+        // `EPERM` is also what a link of a directory answers: a source
+        // that is no longer a regular file was replaced by another writer.
+        let still_a_file = from_dir
+            .symlink_metadata(from_leaf)
+            .is_ok_and(|meta| meta.file_type().is_file());
+        return Err(MoveError {
+            refusal: if still_a_file {
+                Refusal::Unsupported
+            } else {
+                Refusal::Io(io::Error::other(format!(
+                    "the source was replaced while it was being moved: {}",
+                    from_leaf.display()
+                )))
+            },
+            detached: None,
+        });
+    }
+    between(Detaching::ProbeLinked).map_err(MoveError::untouched)?;
+    between(Detaching::ProbeRemoved).map_err(MoveError::untouched)?;
+    from_dir
+        .rename(from_leaf, from_dir, hidden)
+        .map_err(MoveError::untouched)?;
+    between(Detaching::Detached).map_err(|error| MoveError {
+        refusal: Refusal::Io(error),
+        detached: Some(hidden.into()),
+    })
+}
+
+/// [`publish_inode`]'s link without its unlink: the entry has both names
+/// afterwards. A taken destination is `ErrorKind::AlreadyExists`, an
+/// `EPERM` over an existing name included.
+pub(super) fn link_planned(ends: &Ends<'_>) -> io::Result<()> {
+    match link(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf) {
+        Err(error) if eperm_over_taken(&error, ends.to_dir, ends.to_leaf) => {
+            Err(exists(ends.to_leaf))
+        }
+        answer => answer,
+    }
+}
+
 static FALLBACK_LOCK: Mutex<()> = Mutex::new(());
 
 /// [`super::move_owned`] without the native call: a look that finds the
@@ -692,7 +752,7 @@ pub(super) fn move_to_visible(ends: &Ends<'_>) -> io::Result<()> {
 /// directory, and rename(2) refuses a directory moved onto a file or a
 /// non-empty directory. What another writer can still do inside the window
 /// is described in the module text.
-fn move_dir(ends: &Ends<'_>) -> io::Result<()> {
+pub(super) fn move_dir(ends: &Ends<'_>) -> io::Result<()> {
     let _serial = FALLBACK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     if !ends
         .from_dir

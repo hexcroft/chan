@@ -2946,6 +2946,8 @@ fn answered<T>(answer: &std::result::Result<T, MoveFault>) -> String {
         Ok(_) => "ok".to_string(),
         Err(MoveFault::Unsealed(error)) => format!("unsealed: {error}"),
         Err(MoveFault::Uncertain { error, .. }) => format!("uncertain: {error}"),
+        Err(MoveFault::NeedsSpare(_)) => "needs its spare".to_string(),
+        Err(MoveFault::Unpublished { error, .. }) => format!("unpublished: {error}"),
     }
 }
 
@@ -4635,4 +4637,1869 @@ fn a_failed_witness_amendment_never_strands_the_placeholder() {
         answered(&unwound)
     );
     nothing_left(&f, "the unwind after an unread number");
+}
+
+/// The points a publication reaches for the steps of its leg, in the order
+/// reached, each with its item: the reads and observations it also reaches
+/// are left out.
+fn leg_steps(reached: &[(Point, String)]) -> Vec<(Point, String)> {
+    let step = |point: &Point| {
+        matches!(
+            point,
+            Point::LegTaken(_)
+                | Point::NativeRename
+                | Point::NativeSourceSync
+                | Point::NativeDestSync
+                | Point::PlaceholderRemove
+                | Point::PlaceholderRemoveSync
+                | Point::Published
+                | Point::ProbeLink
+                | Point::ProbeLinkSync
+                | Point::ProbeRemove
+                | Point::ProbeRemoveSync
+                | Point::Detach
+                | Point::DetachSync
+                | Point::LinkDest
+                | Point::LinkDestSync
+                | Point::PrivateRemove
+                | Point::PrivateRemoveSync
+                | Point::CaseFirstLeg
+                | Point::CaseFirstSync
+                | Point::CaseSecondLeg
+                | Point::CaseSecondSync
+                | Point::SpareRemove
+                | Point::SpareRemoveSync
+                | Point::RestoreSource
+                | Point::RestoreSourceSync
+        )
+    };
+    let steps = reached.iter().filter(|(point, _)| step(point));
+    steps.cloned().collect()
+}
+
+/// The steps of `steps` that follow the first reach of `point`.
+fn steps_after(steps: &[(Point, String)], point: Point) -> Vec<(Point, String)> {
+    let after = steps.iter().skip_while(|(reached, _)| *reached != point);
+    after.skip(1).cloned().collect()
+}
+
+/// One step of a leg, as [`leg_steps`] answers it.
+fn step(point: Point, item: &str) -> (Point, String) {
+    (point, item.to_string())
+}
+
+/// Publish `sealed` in the fixture's workspace: the answer, and the steps
+/// of its leg the publication reached.
+fn publish(
+    f: &Fixture,
+    sealed: SealedMove,
+) -> (
+    std::result::Result<PublishedMove, MoveFault>,
+    Vec<(Point, String)>,
+) {
+    let log = move_hooks::log(&[f.root()]);
+    let published = f.workspace.publish_move(sealed);
+    let reached = leg_steps(&log.entries());
+    drop(log);
+    (published, reached)
+}
+
+/// [`publish`] on a filesystem with no rename that refuses an existing
+/// name.
+#[cfg(unix)]
+fn publish_by_links(
+    f: &Fixture,
+    sealed: SealedMove,
+) -> (
+    std::result::Result<PublishedMove, MoveFault>,
+    Vec<(Point, String)>,
+) {
+    let _native_off = crate::no_replace::native_off::scope();
+    publish(f, sealed)
+}
+
+/// Whether a publication answered `Ok` with the leg `leg`.
+fn moved_by(published: &std::result::Result<PublishedMove, MoveFault>, leg: MoveLeg) -> bool {
+    matches!(published, Ok(moved) if moved.leg() == leg)
+}
+
+/// The fixture's file sealed for its move to `to`, with the private names
+/// its plan reserved.
+#[track_caller]
+fn sealed_file(f: &Fixture, to: &str) -> (Vec<String>, SealedMove) {
+    let (reserved, sealed) = seal_to(f, to);
+    let sealed = sealed
+        .unwrap_or_else(|fault| panic!("the move of {FILE} to {to} was not sealed: {fault:?}"));
+    (reserved, sealed)
+}
+
+/// The new spelling of the fixture's file in a change of its name's case.
+#[cfg(unix)]
+const CASED: &str = "notes/A.md";
+
+/// The fixture's file sealed for a change of its name's case to
+/// [`CASED`], fed as one where the volume holds the two spellings apart.
+#[track_caller]
+#[cfg(unix)]
+fn sealed_case(f: &Fixture) -> (Vec<String>, SealedMove) {
+    let _fed = move_hooks::feed_case_only(f.root(), FILE);
+    sealed_file(f, CASED)
+}
+
+/// The fixture's folder `notes` sealed for its move to `to`, with the
+/// private names its plan reserved.
+#[track_caller]
+fn sealed_folder_to(f: &Fixture, to: &str) -> (Vec<String>, SealedMove) {
+    let plan = stable(f, "notes", to);
+    let reserved = plan.reserved();
+    let manifest = MoveManifest {
+        sources: carrying(FILE, &format!("{to}/a.md"), None).sources,
+        ..MoveManifest::default()
+    };
+    let evidence = plan
+        .read_sources(&f.workspace, manifest)
+        .unwrap_or_else(|error| panic!("reading the sources of notes: {error}"));
+    let sealed = plan.seal(&f.workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("notes was not sealed: {fault:?}"));
+    (reserved, sealed)
+}
+
+/// The fixture's folder `notes` sealed for a change of its name's case to
+/// `Notes`, fed as one where the volume holds the two spellings apart.
+#[track_caller]
+fn sealed_case_folder(f: &Fixture) -> (Vec<String>, SealedMove) {
+    let _fed = move_hooks::feed_case_only(f.root(), "notes");
+    sealed_folder_to(f, "Notes")
+}
+
+/// Whether the fixture's volume holds two spellings of one name equal.
+fn folds(f: &Fixture) -> bool {
+    f.disk().join("NOTES").exists()
+}
+
+/// The whole number of the entry at `path`, `None` where nothing is there.
+fn number_or_none(path: &Path) -> Option<FileNumber> {
+    let held = FileNumber::at_path(path).ok().flatten();
+    held.map(|(number, _)| number)
+}
+
+/// The bytes of the file at `path` and its whole number, `None` for what
+/// is not there.
+#[cfg(unix)]
+fn file_or_none(path: &Path) -> (Option<Vec<u8>>, Option<FileNumber>) {
+    (std::fs::read(path).ok(), number_or_none(path))
+}
+
+/// At the `nth` reach of `point` under `root`, run `step` and answer what
+/// it answers: another program's step, or a failure of the call the point
+/// names.
+#[cfg(unix)]
+fn acting_at(
+    root: &Path,
+    point: Point,
+    nth: usize,
+    step: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+) -> move_hooks::Observing {
+    let root = root.to_path_buf();
+    let reaches = AtomicUsize::new(0);
+    move_hooks::observe(move |reached| {
+        if reached.scope == root
+            && reached.point == point
+            && reaches.fetch_add(1, Ordering::SeqCst) + 1 == nth
+        {
+            return step();
+        }
+        Ok(())
+    })
+}
+
+/// Put a new file holding `theirs` at `path` by a rename onto it, as
+/// another program's save does, and answer its whole number.
+#[cfg(unix)]
+fn put_theirs(path: &Path, staged: &Path) -> FileNumber {
+    std::fs::write(staged, b"theirs").unwrap();
+    let number = number_at_path(staged);
+    std::fs::rename(staged, path).unwrap();
+    number
+}
+
+/// The open record of the move `id` as its file spells it, asserted to be
+/// at its name and to parse.
+#[cfg(unix)]
+#[track_caller]
+fn record_of(f: &Fixture, id: &str) -> serde_json::Value {
+    let path = store_root(f).join(format!("moves/{id}.json"));
+    let parsed = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    assert!(
+        parsed.is_some(),
+        "the record {} is at its name and parses",
+        path.display()
+    );
+    parsed.unwrap_or_default()
+}
+
+#[test]
+fn a_file_moves_by_the_native_rename_and_its_placeholder_goes() {
+    // The file moves by one rename, and its placeholder goes.
+    let f = fixture();
+    let number = number_at_path(&f.disk().join(FILE));
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let (published, steps) = publish(&f, sealed);
+    assert!(
+        moved_by(&published, MoveLeg::Native),
+        "the move: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        names_in(&f.disk().join("notes")),
+        vec!["b.md".to_string()],
+        "the destination alone is left in the folder: no source, no placeholder"
+    );
+    assert_eq!(
+        number_or_none(&f.disk().join(BESIDE)),
+        Some(number),
+        "the destination holds the source's number"
+    );
+    assert_eq!(
+        records(&f),
+        vec![record],
+        "the record is still the open one"
+    );
+    let mut expected = Vec::new();
+    if cfg!(unix) {
+        let private = reserved.first().cloned().unwrap_or_default();
+        expected.extend([
+            step(Point::NativeRename, FILE),
+            step(Point::LegTaken(MoveLeg::Native), FILE),
+            step(Point::NativeSourceSync, "notes"),
+            step(Point::NativeDestSync, "notes"),
+            step(Point::PlaceholderRemove, &private),
+            step(Point::PlaceholderRemoveSync, "notes"),
+        ]);
+    } else {
+        expected.extend([
+            step(Point::LegTaken(MoveLeg::Native), FILE),
+            step(Point::NativeRename, FILE),
+            step(Point::NativeSourceSync, "notes"),
+            step(Point::NativeDestSync, "notes"),
+        ]);
+    }
+    expected.push(step(Point::Published, FILE));
+    assert_eq!(
+        steps, expected,
+        "both folders are synced before the move is published"
+    );
+
+    // The record at its name is not the bytes this value wrote: nothing
+    // moves.
+    let f = fixture();
+    let (source, destination) = (f.disk().join(FILE), f.disk().join(BESIDE));
+    let number = number_at_path(&source);
+    let (_, sealed) = sealed_file(&f, BESIDE);
+    let path = store_root(&f).join(format!("moves/{}.json", sealed.intent_id()));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&path, &bytes).unwrap();
+    let (published, steps) = publish(&f, sealed);
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a record that is not this value's: {}",
+        answered(&published)
+    );
+    assert_eq!(steps, Vec::new(), "no step of a leg is reached");
+    assert_eq!(
+        (number_or_none(&source), number_or_none(&destination)),
+        (Some(number), None),
+        "nothing moved"
+    );
+
+    #[cfg(unix)]
+    {
+        // Another program's file takes the placeholder's name before its
+        // removal: the move landed, and that file is kept.
+        let f = fixture();
+        let (reserved, sealed) = sealed_file(&f, BESIDE);
+        let private = f.disk().join(&reserved[0]);
+        let theirs = f.disk().join("theirs.md");
+        std::fs::write(&theirs, b"theirs").unwrap();
+        let planted = number_at_path(&theirs);
+        let replacing = at_reach(f.root(), Point::PlaceholderRemove, 1, {
+            let private = private.clone();
+            move || std::fs::rename(&theirs, &private).unwrap()
+        });
+        let (published, _) = publish(&f, sealed);
+        drop(replacing);
+        assert!(
+            matches!(published, Err(MoveFault::Uncertain { .. })),
+            "a file that took the placeholder's name: {}",
+            answered(&published)
+        );
+        assert_eq!(
+            file_or_none(&private),
+            (Some(b"theirs".to_vec()), Some(planted)),
+            "the file at the private name keeps its bytes and its number"
+        );
+
+        // A record that witnesses no placeholder: the seal's placeholder
+        // was removed and the seal could not end. Nothing moves.
+        let f = fixture();
+        let (source, destination) = (f.disk().join(FILE), f.disk().join(BESIDE));
+        let number = number_at_path(&source);
+        let unsynced = move_hooks::fail_at(f.root(), "", Point::PlaceholderDirSync, 1);
+        let unended = move_hooks::fail_at(f.root(), "", Point::PlaceholderRemoveSync, 1);
+        let (reserved, sealed) = seal_beside(&f);
+        drop((unsynced, unended));
+        assert!(
+            matches!(sealed, Err(MoveFault::Uncertain { .. })),
+            "a seal that could not end: {}",
+            answered(&sealed)
+        );
+        let Err(MoveFault::Uncertain { sealed, .. }) = sealed else {
+            return;
+        };
+        assert!(
+            open_record(&f, sealed.intent_id())["placeholder"].is_null()
+                && !f.disk().join(&reserved[0]).exists(),
+            "the record witnesses no placeholder, and none is at its name"
+        );
+        let (published, steps) = publish(&f, *sealed);
+        assert!(
+            matches!(published, Err(MoveFault::Uncertain { .. })),
+            "a record with no witness: {}",
+            answered(&published)
+        );
+        assert_eq!(steps, Vec::new(), "no step of a leg is reached");
+        assert_eq!(
+            (number_or_none(&source), number_or_none(&destination)),
+            (Some(number), None),
+            "nothing moved"
+        );
+
+        // Another program's file is at the private name before the leg: it
+        // is kept, and nothing moves.
+        let f = fixture();
+        let (source, destination) = (f.disk().join(FILE), f.disk().join(BESIDE));
+        let number = number_at_path(&source);
+        let (reserved, sealed) = sealed_file(&f, BESIDE);
+        let private = f.disk().join(&reserved[0]);
+        let planted = put_theirs(&private, &f.disk().join("theirs.md"));
+        let (published, steps) = publish(&f, sealed);
+        assert!(
+            matches!(published, Err(MoveFault::Uncertain { .. })),
+            "another file at the private name: {}",
+            answered(&published)
+        );
+        assert_eq!(steps, Vec::new(), "no step of a leg is reached");
+        assert_eq!(
+            (number_or_none(&source), number_or_none(&destination)),
+            (Some(number), None),
+            "nothing moved"
+        );
+        assert_eq!(
+            file_or_none(&private),
+            (Some(b"theirs".to_vec()), Some(planted)),
+            "the file at the private name is kept"
+        );
+
+        // Another program's file is at the source's name before the leg:
+        // it is kept there, and the move is not published.
+        let f = fixture();
+        let (source, destination) = (f.disk().join(FILE), f.disk().join(BESIDE));
+        let (_, sealed) = sealed_file(&f, BESIDE);
+        let planted = put_theirs(&source, &f.disk().join("theirs.md"));
+        let (published, steps) = publish(&f, sealed);
+        assert!(
+            matches!(
+                published,
+                Err(MoveFault::Unpublished {
+                    error: ChanError::WriteConflict { .. },
+                    ..
+                })
+            ),
+            "another file at the source's name: {}",
+            answered(&published)
+        );
+        assert_eq!(steps, Vec::new(), "no step of a leg is reached");
+        assert_eq!(
+            (file_or_none(&source), number_or_none(&destination)),
+            ((Some(b"theirs".to_vec()), Some(planted)), None),
+            "the other file is kept at the source's name, and nothing moved"
+        );
+
+        // The destination's folder is renamed aside and another folder made
+        // at its path before the leg: nothing moves.
+        let f = fixture_with_archive(fixture());
+        let source = f.disk().join(FILE);
+        let number = number_at_path(&source);
+        let (_, sealed) = sealed_file(&f, "archive/a.md");
+        std::fs::rename(f.disk().join("archive"), f.disk().join("aside")).unwrap();
+        std::fs::create_dir(f.disk().join("archive")).unwrap();
+        let (published, steps) = publish(&f, sealed);
+        assert!(
+            matches!(published, Err(MoveFault::Uncertain { .. })),
+            "a destination folder replaced before the leg: {}",
+            answered(&published)
+        );
+        assert_eq!(steps, Vec::new(), "no step of a leg is reached");
+        assert_eq!(
+            (
+                number_or_none(&source),
+                names_in(&f.disk().join("archive")),
+                names_in(&f.disk().join("aside"))
+            ),
+            (Some(number), Vec::<String>::new(), Vec::<String>::new()),
+            "the entry is at its source, and neither folder holds anything"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_without_the_native_rename_moves_by_probe_detach_and_link() {
+    let f = fixture();
+    let number = number_at_path(&f.disk().join(FILE));
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let (private, probe) = (reserved[0].clone(), reserved[1].clone());
+    let (published, steps) = publish_by_links(&f, sealed);
+    assert!(
+        moved_by(&published, MoveLeg::Link),
+        "the move: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        steps,
+        vec![
+            step(Point::NativeRename, FILE),
+            step(Point::LegTaken(MoveLeg::Link), FILE),
+            step(Point::ProbeLink, &probe),
+            step(Point::ProbeLinkSync, "notes"),
+            step(Point::ProbeRemove, &probe),
+            step(Point::ProbeRemoveSync, "notes"),
+            step(Point::Detach, FILE),
+            step(Point::DetachSync, "notes"),
+            step(Point::LinkDest, BESIDE),
+            step(Point::LinkDestSync, "notes"),
+            step(Point::PrivateRemove, &private),
+            step(Point::PrivateRemoveSync, "notes"),
+            step(Point::Published, FILE),
+        ],
+        "the native call answers that there is none, then the steps of the link leg, each with its sync"
+    );
+    assert_eq!(
+        names_in(&f.disk().join("notes")),
+        vec!["b.md".to_string()],
+        "no source, no private name, no probe name"
+    );
+    assert_eq!(
+        number_or_none(&f.disk().join(BESIDE)),
+        Some(number),
+        "the destination holds the source's number"
+    );
+
+    // Another program's file takes the probe name after the probe was
+    // proved, before it is unlinked: it is kept.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let number = number_at_path(&source);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let probe = f.disk().join(&reserved[1]);
+    let theirs = f.disk().join("theirs.md");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let planted = number_at_path(&theirs);
+    let replacing = at_reach(f.root(), Point::ProbeRemove, 1, {
+        let probe = probe.clone();
+        move || std::fs::rename(&theirs, &probe).unwrap()
+    });
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(replacing);
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a file that took the probe name: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        file_or_none(&probe),
+        (Some(b"theirs".to_vec()), Some(planted)),
+        "the file at the probe name keeps its bytes and its number"
+    );
+    assert_eq!(
+        (number_or_none(&source), records(&f)),
+        (Some(number), vec![record]),
+        "the source holds its entry, and the record is at its name"
+    );
+
+    // The probe's folder cannot be synced: the probe's link is unlinked,
+    // and the move is not published.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let number = number_at_path(&source);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let probe = f.disk().join(&reserved[1]);
+    let failed = move_hooks::fail_at(f.root(), "", Point::ProbeLinkSync, 1);
+    let (published, steps) = publish_by_links(&f, sealed);
+    drop(failed);
+    assert!(
+        matches!(
+            published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::Io(_),
+                ..
+            })
+        ),
+        "a probe whose folder was not synced: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (number_or_none(&probe), number_or_none(&source)),
+        (None, Some(number)),
+        "the probe name holds nothing, and the source its entry"
+    );
+    assert_eq!(
+        steps_after(&steps, Point::ProbeLinkSync),
+        vec![
+            step(Point::ProbeRemove, &reserved[1]),
+            step(Point::ProbeRemoveSync, "notes"),
+        ],
+        "the probe's link is unlinked, and its folder synced"
+    );
+
+    // The same, and the sync after the probe's link was unlinked fails as
+    // well: the move is uncertain.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let number = number_at_path(&source);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let probe = f.disk().join(&reserved[1]);
+    let unlinked = move_hooks::fail_at(f.root(), "", Point::ProbeLinkSync, 1);
+    let unsynced = move_hooks::fail_at(f.root(), "", Point::ProbeRemoveSync, 1);
+    let (published, _) = publish_by_links(&f, sealed);
+    drop((unlinked, unsynced));
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a probe's removal whose folder was not synced: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (number_or_none(&probe), number_or_none(&source)),
+        (None, Some(number)),
+        "the probe name holds nothing, and the source its entry"
+    );
+
+    // Another program's file takes the private name while the probe's
+    // removal is synced: it is kept, and the source is never renamed.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let before = file_or_none(&source);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let private = f.disk().join(&reserved[0]);
+    let theirs = f.disk().join("theirs.md");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let planted = number_at_path(&theirs);
+    let taking = at_reach(f.root(), Point::ProbeRemoveSync, 1, {
+        let private = private.clone();
+        move || std::fs::rename(&theirs, &private).unwrap()
+    });
+    let (published, steps) = publish_by_links(&f, sealed);
+    drop(taking);
+    assert!(
+        matches!(
+            &published,
+            Err(MoveFault::Uncertain {
+                error: ChanError::Io(message),
+                ..
+            }) if message.contains(&reserved[0])
+        ),
+        "a private name taken before the rename onto it: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (file_or_none(&private), file_or_none(&source)),
+        ((Some(b"theirs".to_vec()), Some(planted)), before),
+        "the file at the private name keeps its bytes and its number, and the source is unchanged"
+    );
+    assert!(
+        !steps.iter().any(|(point, _)| *point == Point::Detach),
+        "no rename onto the private name is reached: {steps:?}"
+    );
+
+    // Another program replaces the source before its probe link: the link
+    // made of its file is unlinked again, and its file is at the source.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let probe = f.disk().join(&reserved[1]);
+    let theirs = f.disk().join("theirs.md");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let planted = number_at_path(&theirs);
+    let swapping = at_reach(f.root(), Point::ProbeLink, 1, {
+        let (source, aside) = (source.clone(), f.disk().join("aside.md"));
+        move || {
+            std::fs::rename(&source, &aside).unwrap();
+            std::fs::rename(&theirs, &source).unwrap();
+        }
+    });
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(swapping);
+    assert!(
+        matches!(
+            published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::WriteConflict { .. },
+                ..
+            })
+        ),
+        "a source replaced before its probe link: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (file_or_none(&source), number_or_none(&probe)),
+        ((Some(b"theirs".to_vec()), Some(planted)), None),
+        "the other file is at the source's name, and the probe name holds nothing"
+    );
+
+    // The same with a symbolic link put at the source's name: the probe
+    // name's link of it is unlinked again by its number and its kind.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let probe = f.disk().join(&reserved[1]);
+    let link = f.disk().join("link.md");
+    std::os::unix::fs::symlink("nowhere.md", &link).unwrap();
+    let linked = number_at_path(&link);
+    let swapping = at_reach(f.root(), Point::ProbeLink, 1, {
+        let (source, aside) = (source.clone(), f.disk().join("aside.md"));
+        move || {
+            std::fs::rename(&source, &aside).unwrap();
+            std::fs::rename(&link, &source).unwrap();
+        }
+    });
+    let (published, steps) = publish_by_links(&f, sealed);
+    drop(swapping);
+    assert!(
+        matches!(
+            published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::WriteConflict { .. },
+                ..
+            })
+        ),
+        "a symbolic link put at the source before its probe link: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (
+            std::fs::read_link(&source).ok(),
+            number_or_none(&source),
+            number_or_none(&probe)
+        ),
+        (
+            Some(std::path::PathBuf::from("nowhere.md")),
+            Some(linked),
+            None
+        ),
+        "the link is at the source's name with its number, and the probe name holds nothing"
+    );
+    assert_eq!(
+        steps_after(&steps, Point::ProbeLink),
+        vec![
+            step(Point::ProbeLinkSync, "notes"),
+            step(Point::ProbeRemove, &reserved[1]),
+            step(Point::ProbeRemoveSync, "notes"),
+        ],
+        "the link was made at the probe name, then unlinked and its folder synced"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_destination_taken_after_the_detach_puts_the_source_back() {
+    let f = fixture();
+    let (source, destination) = (f.disk().join(FILE), f.disk().join(BESIDE));
+    let before = file_or_none(&source);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let private = reserved[0].clone();
+    let taking = at_reach(f.root(), Point::LinkDest, 1, {
+        let destination = destination.clone();
+        move || std::fs::write(&destination, b"theirs").unwrap()
+    });
+    let (published, steps) = publish_by_links(&f, sealed);
+    drop(taking);
+    assert!(
+        matches!(
+            &published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::PathAlreadyExists(path),
+                ..
+            }) if path == BESIDE
+        ),
+        "a destination taken after the detach: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        std::fs::read(&destination).ok(),
+        Some(b"theirs".to_vec()),
+        "the file that took the destination is kept"
+    );
+    assert_eq!(
+        file_or_none(&source),
+        before,
+        "the source is back at its name with its bytes and its number"
+    );
+    assert_eq!(
+        number_or_none(&f.disk().join(&private)),
+        None,
+        "the private name holds nothing"
+    );
+    assert_eq!(
+        steps_after(&steps, Point::LinkDest),
+        vec![
+            step(Point::RestoreSource, FILE),
+            step(Point::RestoreSourceSync, "notes"),
+            step(Point::PrivateRemove, &private),
+            step(Point::PrivateRemoveSync, "notes"),
+        ],
+        "the put-back's steps, each with its sync"
+    );
+
+    // The put-back's sync of the source's folder fails: the entry is at
+    // its source's name again, its second link at the private name is kept,
+    // and the move is uncertain.
+    let f = fixture();
+    let (source, destination) = (f.disk().join(FILE), f.disk().join(BESIDE));
+    let number = number_at_path(&source);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let taking = at_reach(f.root(), Point::LinkDest, 1, {
+        let destination = destination.clone();
+        move || std::fs::write(&destination, b"theirs").unwrap()
+    });
+    let failed = move_hooks::fail_at(f.root(), "", Point::RestoreSourceSync, 1);
+    let (published, _) = publish_by_links(&f, sealed);
+    drop((taking, failed));
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a put-back whose folder was not synced: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (
+            number_or_none(&source),
+            number_or_none(&f.disk().join(&reserved[0])),
+            records(&f)
+        ),
+        (Some(number), Some(number), vec![record]),
+        "the entry at its source and at the private name, and the record at its name"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_the_filesystem_refuses_leaves_the_source_untouched() {
+    use crate::no_replace::hooks::{force, Arm};
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let before = file_or_none(&source);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let (private, probe) = (f.disk().join(&reserved[0]), f.disk().join(&reserved[1]));
+    let placeholder = number_or_none(&private);
+    let forced = force(Arm::Copy);
+    let (published, steps) = publish(&f, sealed);
+    drop(forced);
+    assert!(
+        matches!(
+            published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::NoReplaceUnsupported { .. },
+                ..
+            })
+        ),
+        "a filesystem that links nothing: {}",
+        answered(&published)
+    );
+    assert_eq!(file_or_none(&source), before, "the source is untouched");
+    assert_eq!(
+        (number_or_none(&probe), number_or_none(&private)),
+        (None, placeholder),
+        "no probe link, and the placeholder at the private name"
+    );
+    assert_eq!(
+        steps,
+        vec![
+            step(Point::NativeRename, FILE),
+            step(Point::LegTaken(MoveLeg::Link), FILE),
+            step(Point::ProbeLink, &reserved[1]),
+        ],
+        "the rename answers that there is no such call, and nothing after the probe's link is reached"
+    );
+}
+
+#[test]
+fn a_folder_moves_whole_and_both_parents_are_synced() {
+    let f = fixture_with_archive(fixture());
+    let (folder, file) = (
+        number_at_path(&f.disk().join("notes")),
+        number_at_path(&f.disk().join(FILE)),
+    );
+    let plan = stable(&f, "notes", "archive/notes");
+    let manifest = || MoveManifest {
+        sources: carrying(FILE, "archive/notes/a.md", None).sources,
+        ..MoveManifest::default()
+    };
+    let evidence = plan.read_sources(&f.workspace, manifest()).unwrap();
+    // Another reading of the same plan, alive while the folder moves: it
+    // holds nothing of the folder or under it.
+    let kept = plan.read_sources(&f.workspace, manifest()).unwrap();
+    let sealed = plan.seal(&f.workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("notes was not sealed: {fault:?}"));
+    let (published, steps) = publish(&f, sealed);
+    drop(kept);
+    assert!(
+        moved_by(&published, MoveLeg::Native),
+        "the folder's move: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (
+            number_or_none(&f.disk().join("archive/notes")),
+            number_or_none(&f.disk().join("archive/notes/a.md")),
+            number_or_none(&f.disk().join("notes")),
+        ),
+        (Some(folder), Some(file), None),
+        "the folder moved whole"
+    );
+    assert_eq!(
+        steps,
+        vec![
+            step(Point::LegTaken(MoveLeg::Native), "notes"),
+            step(Point::NativeRename, "notes"),
+            step(Point::NativeSourceSync, ""),
+            step(Point::NativeDestSync, "archive"),
+            step(Point::Published, "notes"),
+        ],
+        "both parents are synced before the move is published"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_in_for_a_sealed_folder_is_never_detached() {
+    let f = fixture_with_archive(fixture());
+    let (_, sealed) = sealed_folder_to(&f, "archive/notes");
+    let folder = f.disk().join("notes");
+    let swapping = at_reach(f.root(), Point::NativeRename, 1, {
+        let (folder, aside) = (folder.clone(), f.disk().join("aside"));
+        move || {
+            std::fs::rename(&folder, &aside).unwrap();
+            std::fs::write(&folder, b"theirs").unwrap();
+        }
+    });
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(swapping);
+    assert!(
+        matches!(
+            published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::WriteConflict { .. },
+                ..
+            })
+        ),
+        "a file put at the sealed folder's name: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        std::fs::read(&folder).ok(),
+        Some(b"theirs".to_vec()),
+        "the file is at the folder's name with its bytes"
+    );
+    assert_eq!(
+        names_in(&f.disk().join("archive")),
+        Vec::<String>::new(),
+        "nothing is at the destination"
+    );
+    let mut names = names_in(f.disk());
+    names.extend(names_in(&f.disk().join("archive")));
+    names.retain(|name| fs_ops::is_made_temp_name(name));
+    assert_eq!(
+        names,
+        Vec::<String>::new(),
+        "no private name was made in either parent"
+    );
+
+    // With the platform's rename the swapped-in file is moved whole: what
+    // arrived at the destination is not the sealed folder.
+    let f = fixture_with_archive(fixture());
+    let (_, sealed) = sealed_folder_to(&f, "archive/notes");
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let (folder, destination) = (f.disk().join("notes"), f.disk().join("archive/notes"));
+    let theirs = f.disk().join("theirs.md");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let planted = number_at_path(&theirs);
+    let swapping = at_reach(f.root(), Point::NativeRename, 1, {
+        let (folder, aside) = (folder.clone(), f.disk().join("aside"));
+        move || {
+            std::fs::rename(&folder, &aside).unwrap();
+            std::fs::rename(&theirs, &folder).unwrap();
+        }
+    });
+    let (published, _) = publish(&f, sealed);
+    drop(swapping);
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a file moved in place of the sealed folder: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (file_or_none(&destination), records(&f)),
+        ((Some(b"theirs".to_vec()), Some(planted)), vec![record]),
+        "the other program's file is at the destination with its number, and the record at its name"
+    );
+}
+
+/// The fixture's file, fed as a change of its name's case, moves through
+/// its private name to [`CASED`], and its spare goes.
+#[cfg(unix)]
+#[track_caller]
+fn assert_case_only_file_moves(f: &Fixture) {
+    let number = number_at_path(&f.disk().join(FILE));
+    let (reserved, sealed) = sealed_case(f);
+    let (private, spare) = (reserved[0].clone(), reserved[2].clone());
+    let (published, steps) = publish(f, sealed);
+    assert!(
+        moved_by(&published, MoveLeg::CaseOnly),
+        "the change of case: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        names_in(&f.disk().join("notes")),
+        vec!["A.md".to_string()],
+        "the folder lists the new spelling alone: no private name, no spare"
+    );
+    assert_eq!(
+        (
+            number_or_none(&f.disk().join(CASED)),
+            number_or_none(&f.disk().join(&private))
+        ),
+        (Some(number), None),
+        "the new spelling holds the entry's number"
+    );
+    assert_eq!(
+        steps,
+        vec![
+            step(Point::CaseFirstLeg, FILE),
+            step(Point::LegTaken(MoveLeg::CaseOnly), FILE),
+            step(Point::CaseFirstSync, "notes"),
+            step(Point::CaseSecondLeg, CASED),
+            step(Point::CaseSecondSync, "notes"),
+            step(Point::SpareRemove, &spare),
+            step(Point::SpareRemoveSync, "notes"),
+            step(Point::Published, FILE),
+        ],
+        "the two renames, each with its folder's sync, then the spare"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_case_only_file_moves_through_its_private_name() {
+    assert_case_only_file_moves(&fixture());
+
+    // An entry is made at the new spelling before the second rename, where
+    // the two spellings are two names of this volume: the entry is put back
+    // at its source spelling.
+    let f = fixture();
+    if !folds(&f) {
+        let source = f.disk().join(FILE);
+        let before = file_or_none(&source);
+        let (reserved, sealed) = sealed_case(&f);
+        let cased = f.disk().join(CASED);
+        let planting = at_reach(f.root(), Point::CaseSecondLeg, 1, {
+            let cased = cased.clone();
+            move || std::fs::write(&cased, b"theirs").unwrap()
+        });
+        let (published, steps) = publish(&f, sealed);
+        drop(planting);
+        assert!(
+            matches!(
+                &published,
+                Err(MoveFault::Unpublished {
+                    error: ChanError::PathAlreadyExists(path),
+                    ..
+                }) if path == CASED
+            ),
+            "a new spelling taken before the second rename: {}",
+            answered(&published)
+        );
+        assert_eq!(
+            std::fs::read(&cased).ok(),
+            Some(b"theirs".to_vec()),
+            "the entry at the new spelling is kept"
+        );
+        assert_eq!(
+            (
+                file_or_none(&source),
+                number_or_none(&f.disk().join(&reserved[0]))
+            ),
+            (before, None),
+            "the entry is back at its source spelling, and the private name holds nothing"
+        );
+        assert_eq!(
+            steps_after(&steps, Point::CaseSecondLeg),
+            vec![
+                step(Point::RestoreSource, FILE),
+                step(Point::RestoreSourceSync, "notes"),
+            ],
+            "the put-back's rename, then its sync"
+        );
+    }
+
+    // Another program's file is put at the private name before the first
+    // rename, which answers an error: that file is kept, nothing is put
+    // back, and the move is uncertain.
+    let f = fixture();
+    if !folds(&f) {
+        let source = f.disk().join(FILE);
+        let before = file_or_none(&source);
+        let (reserved, sealed) = sealed_case(&f);
+        let record = format!("moves/{}.json", sealed.intent_id());
+        let private = f.disk().join(&reserved[0]);
+        let theirs = f.disk().join("theirs.md");
+        std::fs::write(&theirs, b"theirs").unwrap();
+        let planted = number_at_path(&theirs);
+        let planting = acting_at(f.root(), Point::CaseFirstLeg, 1, {
+            let private = private.clone();
+            move || {
+                std::fs::rename(&theirs, &private)?;
+                Err(std::io::Error::other("a test fails the first rename"))
+            }
+        });
+        let (published, steps) = publish(&f, sealed);
+        drop(planting);
+        assert!(
+            matches!(published, Err(MoveFault::Uncertain { .. })),
+            "a private name taken before the first rename: {}",
+            answered(&published)
+        );
+        assert_eq!(
+            (file_or_none(&private), file_or_none(&source), records(&f)),
+            (
+                (Some(b"theirs".to_vec()), Some(planted)),
+                before,
+                vec![record]
+            ),
+            "the file at the private name is kept, the source is untouched, the record at its name"
+        );
+        assert_eq!(
+            steps_after(&steps, Point::CaseFirstLeg),
+            vec![step(Point::LegTaken(MoveLeg::CaseOnly), FILE)],
+            "nothing is put back"
+        );
+    }
+
+    // Another program gives the entry its source spelling again while the
+    // first rename's folder is synced, which fails: nothing was put back
+    // by this call, so nothing of it is durable, and the move is uncertain.
+    let f = fixture();
+    let (reserved, sealed) = sealed_case(&f);
+    let restoring = acting_at(f.root(), Point::CaseFirstSync, 1, {
+        let (private, source) = (f.disk().join(&reserved[0]), f.disk().join(FILE));
+        move || {
+            std::fs::rename(&private, &source)?;
+            Err(std::io::Error::other(
+                "a test fails the first rename's sync",
+            ))
+        }
+    });
+    let (published, _) = publish(&f, sealed);
+    drop(restoring);
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a private name emptied by another program: {}",
+        answered(&published)
+    );
+
+    // A volume that holds the two spellings equal.
+    let test = "a_case_only_file_moves_through_its_private_name";
+    if let Some(base) = crate::workspace::casefold_test_dir(test) {
+        assert_case_only_file_moves(&fixture_under(&base));
+    }
+}
+
+/// The fixture's folder, fed as a change of its name's case, moves
+/// through its private name to `Notes`.
+#[track_caller]
+fn assert_case_only_folder_moves(f: &Fixture) {
+    let (folder, file) = (
+        number_at_path(&f.disk().join("notes")),
+        number_at_path(&f.disk().join(FILE)),
+    );
+    let (reserved, sealed) = sealed_case_folder(f);
+    let (published, steps) = publish(f, sealed);
+    assert!(
+        moved_by(&published, MoveLeg::CaseOnly),
+        "the change of case: {}",
+        answered(&published)
+    );
+    let names = names_in(f.disk());
+    assert!(
+        names.contains(&"Notes".to_string()) && !names.contains(&"notes".to_string()),
+        "the root lists the new spelling alone: {names:?}"
+    );
+    assert_eq!(
+        (
+            number_or_none(&f.disk().join("Notes")),
+            number_or_none(&f.disk().join("Notes/a.md")),
+            number_or_none(&f.disk().join(&reserved[0])),
+        ),
+        (Some(folder), Some(file), None),
+        "the folder moved whole, and the private name holds nothing"
+    );
+    assert_eq!(
+        steps,
+        vec![
+            step(Point::CaseFirstLeg, "notes"),
+            step(Point::LegTaken(MoveLeg::CaseOnly), "notes"),
+            step(Point::CaseFirstSync, ""),
+            step(Point::CaseSecondLeg, "Notes"),
+            step(Point::CaseSecondSync, ""),
+            step(Point::Published, "notes"),
+        ],
+        "the two renames, each with its folder's sync"
+    );
+}
+
+#[test]
+fn a_case_only_folder_moves_through_its_private_name() {
+    assert_case_only_folder_moves(&fixture());
+
+    // An entry is made at the new spelling before the second rename, where
+    // the two spellings are two names of this volume: the folder is put
+    // back at its source spelling.
+    let f = fixture();
+    if !folds(&f) {
+        let folder = number_at_path(&f.disk().join("notes"));
+        let (reserved, sealed) = sealed_case_folder(&f);
+        let cased = f.disk().join("Notes");
+        let planting = at_reach(f.root(), Point::CaseSecondLeg, 1, {
+            let cased = cased.clone();
+            move || std::fs::write(&cased, b"theirs").unwrap()
+        });
+        let (published, steps) = publish(&f, sealed);
+        drop(planting);
+        assert!(
+            matches!(
+                &published,
+                Err(MoveFault::Unpublished {
+                    error: ChanError::PathAlreadyExists(path),
+                    ..
+                }) if path == "Notes"
+            ),
+            "a new spelling taken before the second rename: {}",
+            answered(&published)
+        );
+        assert_eq!(
+            (
+                std::fs::read(&cased).ok(),
+                number_or_none(&f.disk().join("notes")),
+                number_or_none(&f.disk().join(&reserved[0])),
+            ),
+            (Some(b"theirs".to_vec()), Some(folder), None),
+            "the entry at the new spelling is kept, the folder is back, the private name empty"
+        );
+        assert_eq!(
+            steps_after(&steps, Point::CaseSecondLeg),
+            vec![
+                step(Point::RestoreSource, "notes"),
+                step(Point::RestoreSourceSync, ""),
+            ],
+            "the put-back's rename, then its sync"
+        );
+    }
+
+    // A volume that holds the two spellings equal.
+    let test = "a_case_only_folder_moves_through_its_private_name";
+    if let Some(base) = crate::workspace::casefold_test_dir(test) {
+        assert_case_only_folder_moves(&fixture_under(&base));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_case_only_file_without_the_native_rename_switches_its_spare() {
+    use crate::move_hooks::Transition;
+    let f = fixture();
+    let number = number_at_path(&f.disk().join(FILE));
+    let (reserved, sealed) = sealed_case(&f);
+    let spare = reserved[2].clone();
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let (first, _) = publish_by_links(&f, sealed);
+    assert!(
+        matches!(first, Err(MoveFault::NeedsSpare(_))),
+        "a change of case with no rename that refuses a name: {}",
+        answered(&first)
+    );
+    let Err(MoveFault::NeedsSpare(mut sealed)) = first else {
+        return;
+    };
+    let switched = sealed.switch_spare(&f.workspace);
+    assert!(
+        matches!(switched, Outcome::Done(())),
+        "the switch: {switched:?}"
+    );
+    let record = record_of(&f, sealed.intent_id());
+    assert_eq!(
+        (
+            record["private_leaf"].as_str(),
+            record["case_spare"].is_null()
+        ),
+        (spare.strip_prefix("notes/"), true),
+        "the record's private name is the spare, and it seals no spare"
+    );
+    let (second, _) = publish_by_links(&f, *sealed);
+    let reached = log.entries();
+    drop(log);
+    assert!(
+        moved_by(&second, MoveLeg::Link),
+        "the move after the switch: {}",
+        answered(&second)
+    );
+    let taken: Vec<Point> = reached
+        .iter()
+        .filter(|(point, _)| matches!(point, Point::LegTaken(_)))
+        .map(|(point, _)| *point)
+        .collect();
+    assert_eq!(
+        taken,
+        vec![Point::LegTaken(MoveLeg::Link)],
+        "one leg is taken, by links"
+    );
+    let durable = Point::Durable(Transition::SpareSwitched);
+    assert_eq!(
+        reached
+            .iter()
+            .filter(|(point, _)| *point == durable)
+            .count(),
+        1,
+        "the switch is reached as durable once: {reached:?}"
+    );
+    assert_eq!(
+        (
+            names_in(&f.disk().join("notes")),
+            number_or_none(&f.disk().join(CASED))
+        ),
+        (vec!["A.md".to_string()], Some(number)),
+        "the new spelling alone holds the entry"
+    );
+
+    // The switch's barrier fails, and a publication is refused before any
+    // leg while the switch is unsettled: the same switch again settles it,
+    // and the move goes by links.
+    let f = fixture();
+    let (reserved, sealed) = sealed_case(&f);
+    let (first, _) = publish_by_links(&f, sealed);
+    assert!(
+        matches!(first, Err(MoveFault::NeedsSpare(_))),
+        "a change of case with no rename that refuses a name: {}",
+        answered(&first)
+    );
+    let Err(MoveFault::NeedsSpare(mut sealed)) = first else {
+        return;
+    };
+    let unsettled = move_hooks::fail_at(&store_root(&f), "", durable, 1);
+    let switched = sealed.switch_spare(&f.workspace);
+    drop(unsettled);
+    assert!(
+        matches!(switched, Outcome::Unknown(_)),
+        "a switch whose barrier failed: {switched:?}"
+    );
+    let (refused, steps) = publish_by_links(&f, *sealed);
+    assert!(
+        matches!(refused, Err(MoveFault::Uncertain { .. })),
+        "a publication while the switch is unsettled: {}",
+        answered(&refused)
+    );
+    assert_eq!(steps, Vec::new(), "no step of a leg is reached");
+    let Err(MoveFault::Uncertain { mut sealed, .. }) = refused else {
+        return;
+    };
+    let switched = sealed.switch_spare(&f.workspace);
+    assert!(
+        matches!(switched, Outcome::Done(())),
+        "the same switch again: {switched:?}"
+    );
+    assert_eq!(
+        record_of(&f, sealed.intent_id())["private_leaf"].as_str(),
+        reserved[2].strip_prefix("notes/"),
+        "the record's private name is the spare"
+    );
+    let (second, _) = publish_by_links(&f, *sealed);
+    assert!(
+        moved_by(&second, MoveLeg::Link),
+        "the move after the settled switch: {}",
+        answered(&second)
+    );
+
+    // A change of case that needed its spare, then took its leg where the
+    // filesystem has the rename, and whose put-back failed, its entry under
+    // the private name: the spare is not switched in, and the record is
+    // unchanged.
+    let f = fixture();
+    let (_, sealed) = sealed_case(&f);
+    let (first, _) = publish_by_links(&f, sealed);
+    assert!(
+        matches!(first, Err(MoveFault::NeedsSpare(_))),
+        "a change of case with no rename that refuses a name: {}",
+        answered(&first)
+    );
+    let Err(MoveFault::NeedsSpare(sealed)) = first else {
+        return;
+    };
+    let planting = at_reach(f.root(), Point::CaseSecondLeg, 1, {
+        let cased = f.disk().join(CASED);
+        move || std::fs::write(&cased, b"theirs").unwrap()
+    });
+    let failed = move_hooks::fail_at(f.root(), "", Point::RestoreSource, 1);
+    let (published, _) = publish(&f, *sealed);
+    drop((planting, failed));
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a put-back that failed: {}",
+        answered(&published)
+    );
+    let Err(MoveFault::Uncertain { mut sealed, .. }) = published else {
+        return;
+    };
+    let path = store_root(&f).join(format!("moves/{}.json", sealed.intent_id()));
+    let before = std::fs::read(&path).ok();
+    let switched = sealed.switch_spare(&f.workspace);
+    assert!(
+        matches!(switched, Outcome::NotDone(_)),
+        "a switch after an uncertain move: {switched:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).ok(),
+        before,
+        "the record's bytes are unchanged"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_swapped_in_source_is_put_back_in_the_same_call() {
+    for sync_fails in [false, true] {
+        let arm = if sync_fails {
+            "with the source folder's sync failing"
+        } else {
+            "with every sync made"
+        };
+        let f = fixture();
+        let source = f.disk().join(FILE);
+        let (reserved, sealed) = sealed_file(&f, BESIDE);
+        let private = reserved[0].clone();
+        let theirs = f.disk().join("theirs.md");
+        std::fs::write(&theirs, b"theirs").unwrap();
+        let planted = number_at_path(&theirs);
+        let swapping = at_reach(f.root(), Point::Detach, 1, {
+            let (source, aside) = (source.clone(), f.disk().join("aside.md"));
+            move || {
+                std::fs::rename(&source, &aside).unwrap();
+                std::fs::rename(&theirs, &source).unwrap();
+            }
+        });
+        let failed = sync_fails.then(|| move_hooks::fail_at(f.root(), "", Point::DetachSync, 1));
+        let (published, steps) = publish_by_links(&f, sealed);
+        drop((swapping, failed));
+        assert!(
+            matches!(
+                published,
+                Err(MoveFault::Unpublished {
+                    error: ChanError::WriteConflict { .. },
+                    ..
+                })
+            ),
+            "{arm}: a source swapped after its recheck: {}",
+            answered(&published)
+        );
+        assert_eq!(
+            file_or_none(&source),
+            (Some(b"theirs".to_vec()), Some(planted)),
+            "{arm}: the other file is back at the source's name"
+        );
+        assert_eq!(
+            (
+                number_or_none(&f.disk().join(&private)),
+                number_or_none(&f.disk().join(BESIDE))
+            ),
+            (None, None),
+            "{arm}: the private name and the destination hold nothing"
+        );
+        assert_eq!(
+            steps_after(&steps, Point::DetachSync),
+            vec![
+                step(Point::RestoreSource, FILE),
+                step(Point::RestoreSourceSync, "notes"),
+                step(Point::PrivateRemove, &private),
+                step(Point::PrivateRemoveSync, "notes"),
+            ],
+            "{arm}: the put-back's steps, each with its sync"
+        );
+    }
+
+    // The rename onto the private name answers an error, another program's
+    // file having taken the source's name and then the private name: that
+    // file is put back.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let private = f.disk().join(&reserved[0]);
+    let theirs = f.disk().join("theirs.md");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let planted = number_at_path(&theirs);
+    let taking = at_reach(f.root(), Point::Detach, 1, {
+        let (source, aside, private) = (source.clone(), f.disk().join("aside.md"), private.clone());
+        move || {
+            std::fs::rename(&source, &aside).unwrap();
+            std::fs::rename(&theirs, &private).unwrap();
+        }
+    });
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(taking);
+    assert!(
+        matches!(
+            published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::WriteConflict { .. },
+                ..
+            })
+        ),
+        "a rename that failed with another file at the private name: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (file_or_none(&source), number_or_none(&private)),
+        ((Some(b"theirs".to_vec()), Some(planted)), None),
+        "the other file is at the source's name, and the private name holds nothing"
+    );
+
+    // Another program puts a symbolic link at the source's name after its
+    // recheck: the rename takes the link to the private name, and it is
+    // put back and unlinked there by its number and its kind.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let link = f.disk().join("link.md");
+    std::os::unix::fs::symlink("nowhere.md", &link).unwrap();
+    let linked = number_at_path(&link);
+    let swapping = at_reach(f.root(), Point::Detach, 1, {
+        let (source, aside) = (source.clone(), f.disk().join("aside.md"));
+        move || {
+            std::fs::rename(&source, &aside).unwrap();
+            std::fs::rename(&link, &source).unwrap();
+        }
+    });
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(swapping);
+    assert!(
+        matches!(
+            published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::WriteConflict { .. },
+                ..
+            })
+        ),
+        "a symbolic link swapped in after the recheck: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (
+            std::fs::read_link(&source).ok(),
+            number_or_none(&source),
+            number_or_none(&f.disk().join(&reserved[0]))
+        ),
+        (
+            Some(std::path::PathBuf::from("nowhere.md")),
+            Some(linked),
+            None
+        ),
+        "the link is back at the source's name with its number, and the private name holds nothing"
+    );
+
+    // The probe's link fails, the source's name having emptied and another
+    // program's file having taken the private name: no rename was issued,
+    // so nothing is put back, and that file is kept.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let private = f.disk().join(&reserved[0]);
+    let theirs = f.disk().join("theirs.md");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let planted = number_at_path(&theirs);
+    let taking = at_reach(f.root(), Point::ProbeLink, 1, {
+        let (source, aside, private) = (source.clone(), f.disk().join("aside.md"), private.clone());
+        move || {
+            std::fs::rename(&source, &aside).unwrap();
+            std::fs::rename(&theirs, &private).unwrap();
+        }
+    });
+    let (published, steps) = publish_by_links(&f, sealed);
+    drop(taking);
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a probe link that failed with another file at the private name: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (file_or_none(&private), number_or_none(&source)),
+        ((Some(b"theirs".to_vec()), Some(planted)), None),
+        "the other file is kept at the private name, and the source's name holds nothing"
+    );
+    assert_eq!(
+        steps_after(&steps, Point::ProbeLink),
+        Vec::new(),
+        "nothing is put back"
+    );
+
+    // The rename onto the private name fails while another program's
+    // folder has the source's name and its file the private name: the
+    // source's name is not empty, so nothing is put back.
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let private = f.disk().join(&reserved[0]);
+    let theirs = f.disk().join("theirs.md");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let planted = number_at_path(&theirs);
+    let taking = at_reach(f.root(), Point::Detach, 1, {
+        let (source, aside, private) = (source.clone(), f.disk().join("aside.md"), private.clone());
+        move || {
+            std::fs::rename(&source, &aside).unwrap();
+            std::fs::create_dir(&source).unwrap();
+            std::fs::rename(&theirs, &private).unwrap();
+        }
+    });
+    let (published, steps) = publish_by_links(&f, sealed);
+    drop(taking);
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a rename that failed with a folder at the source's name: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (file_or_none(&private), source.is_dir()),
+        ((Some(b"theirs".to_vec()), Some(planted)), true),
+        "the other file is kept at the private name, and the folder at the source's name"
+    );
+    assert_eq!(
+        steps_after(&steps, Point::Detach),
+        Vec::new(),
+        "nothing is put back"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_rename_is_unpublished_only_on_evidence() {
+    // The rename is made and its call answers an error: the destination
+    // holds the entry, and the move goes on.
+    let f = fixture();
+    let (source, destination) = (f.disk().join(FILE), f.disk().join(BESIDE));
+    let number = number_at_path(&source);
+    let (_, sealed) = sealed_file(&f, BESIDE);
+    let renaming = acting_at(f.root(), Point::NativeRename, 1, {
+        let (source, destination) = (source.clone(), destination.clone());
+        move || {
+            std::fs::rename(&source, &destination)?;
+            Err(std::io::Error::other("a test fails a rename it made"))
+        }
+    });
+    let (published, _) = publish(&f, sealed);
+    drop(renaming);
+    assert!(
+        moved_by(&published, MoveLeg::Native),
+        "a rename that landed and answered an error: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (
+            number_or_none(&destination),
+            names_in(&f.disk().join("notes"))
+        ),
+        (Some(number), vec!["b.md".to_string()]),
+        "the destination holds the entry, and nothing else is left"
+    );
+
+    // The call answers an error and renames nothing.
+    let f = fixture();
+    let (source, destination) = (f.disk().join(FILE), f.disk().join(BESIDE));
+    let number = number_at_path(&source);
+    let (_, sealed) = sealed_file(&f, BESIDE);
+    let failed = move_hooks::fail_at(f.root(), "", Point::NativeRename, 1);
+    let (published, _) = publish(&f, sealed);
+    drop(failed);
+    assert!(
+        matches!(
+            published,
+            Err(MoveFault::Unpublished {
+                error: ChanError::Io(_),
+                ..
+            })
+        ),
+        "a rename that moved nothing: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (number_or_none(&source), number_or_none(&destination)),
+        (Some(number), None),
+        "the source holds its entry, the destination nothing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sealed_move_unwinds_to_nothing_or_refuses() {
+    let standing = |f: &Fixture, private: &str| {
+        (
+            records(f),
+            file_or_none(&f.disk().join(FILE)),
+            number_or_none(&f.disk().join(private)),
+            number_or_none(&f.disk().join(BESIDE)),
+        )
+    };
+
+    // A destination taken after the detach: the source was put back, and
+    // the move unwinds to nothing.
+    let f = fixture();
+    let before = file_or_none(&f.disk().join(FILE));
+    let (_, sealed) = sealed_file(&f, BESIDE);
+    let taking = at_reach(f.root(), Point::LinkDest, 1, {
+        let destination = f.disk().join(BESIDE);
+        move || std::fs::write(&destination, b"theirs").unwrap()
+    });
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(taking);
+    assert!(
+        matches!(published, Err(MoveFault::Unpublished { .. })),
+        "a destination taken after the detach: {}",
+        answered(&published)
+    );
+    let Err(MoveFault::Unpublished { sealed, .. }) = published else {
+        return;
+    };
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(unwound.is_ok(), "the unwind: {}", answered(&unwound));
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is left");
+    assert!(no_intents(&f), "the store answers no move");
+    assert_eq!(
+        (
+            names_in(&f.disk().join("notes")),
+            file_or_none(&f.disk().join(FILE))
+        ),
+        (vec!["a.md".to_string(), "b.md".to_string()], before),
+        "no placeholder, the source intact, the other file at the destination"
+    );
+
+    // The source's folder cannot be synced after the detach: the entry is
+    // under the private name, and the unwind refuses.
+    let f = fixture();
+    let number = number_at_path(&f.disk().join(FILE));
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let private = reserved[0].clone();
+    let failed = move_hooks::fail_at(f.root(), "", Point::DetachSync, 1);
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(failed);
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a detach whose folder was not synced: {}",
+        answered(&published)
+    );
+    let Err(MoveFault::Uncertain { sealed, .. }) = published else {
+        return;
+    };
+    let left = standing(&f, &private);
+    assert_eq!(left.2, Some(number), "the entry is under the private name");
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        matches!(unwound, Err(MoveFault::Uncertain { .. })),
+        "the unwind of an entry under its private name: {}",
+        answered(&unwound)
+    );
+    assert_eq!(
+        standing(&f, &private),
+        left,
+        "the private name, the record and the destination are as they were"
+    );
+
+    // The destination's folder cannot be synced after the rename: the
+    // entry is at the destination and the placeholder at the private
+    // name, and only the unwind's proof refuses. Then the same with
+    // another program's file at the source's name, where the look at the
+    // destination alone refuses.
+    for theirs_at_source in [false, true] {
+        let arm = if theirs_at_source {
+            "another file at the source's name"
+        } else {
+            "the source's name empty"
+        };
+        let f = fixture();
+        let number = number_at_path(&f.disk().join(FILE));
+        let (reserved, sealed) = sealed_file(&f, BESIDE);
+        let private = reserved[0].clone();
+        let placeholder = number_or_none(&f.disk().join(&private));
+        let failed = move_hooks::fail_at(f.root(), "", Point::NativeDestSync, 1);
+        let (published, _) = publish(&f, sealed);
+        drop(failed);
+        assert!(
+            matches!(published, Err(MoveFault::Uncertain { .. })),
+            "{arm}: a rename whose destination folder was not synced: {}",
+            answered(&published)
+        );
+        let Err(MoveFault::Uncertain { sealed, .. }) = published else {
+            return;
+        };
+        if theirs_at_source {
+            std::fs::write(f.disk().join(FILE), b"theirs").unwrap();
+        }
+        let left = standing(&f, &private);
+        assert_eq!(
+            (left.2, left.3),
+            (placeholder, Some(number)),
+            "{arm}: the placeholder at the private name, the entry at the destination"
+        );
+        let unwound = sealed.unwind(&f.workspace);
+        assert!(
+            matches!(unwound, Err(MoveFault::Uncertain { .. })),
+            "{arm}: the unwind of a move that landed: {}",
+            answered(&unwound)
+        );
+        assert_eq!(
+            standing(&f, &private),
+            left,
+            "{arm}: the placeholder, the record, the source and the destination are as they were"
+        );
+    }
+
+    // A probe link is left: the unwind unlinks it only after the source's
+    // folder is synced.
+    let f = fixture();
+    let (reserved, sealed) = sealed_file(&f, BESIDE);
+    let probe = reserved[1].clone();
+    let failed = move_hooks::fail_at(f.root(), "", Point::ProbeRemove, 1);
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(failed);
+    assert!(
+        matches!(published, Err(MoveFault::Unpublished { .. })),
+        "a probe that could not be unlinked: {}",
+        answered(&published)
+    );
+    let Err(MoveFault::Unpublished { sealed, .. }) = published else {
+        return;
+    };
+    assert!(
+        f.disk().join(&probe).exists(),
+        "the probe's link is left at {probe}"
+    );
+    let log = move_hooks::log(&[f.root()]);
+    let unwound = sealed.unwind(&f.workspace);
+    let reached = log.entries();
+    drop(log);
+    assert!(unwound.is_ok(), "the unwind: {}", answered(&unwound));
+    let synced = reached_at(&reached, Point::VisibleSync, |item| item == "notes");
+    let removed = reached_at(&reached, Point::ProbeRemove, |item| item == probe);
+    assert!(
+        matches!((synced, removed), (Some(synced), Some(removed)) if synced < removed),
+        "the source's folder is synced before the probe is unlinked: {reached:?}"
+    );
+    assert_eq!(
+        (records(&f), f.disk().join(&probe).exists()),
+        (Vec::<String>::new(), false),
+        "no record and no probe link are left"
+    );
+
+    // The leg's sync of the probe's removal fails: the unwind syncs it
+    // before the record goes, and refuses while that sync fails.
+    let f = fixture();
+    let (_, sealed) = sealed_file(&f, BESIDE);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let failed = move_hooks::fail_at(f.root(), "", Point::ProbeRemoveSync, 1);
+    let (published, _) = publish_by_links(&f, sealed);
+    drop(failed);
+    assert!(
+        matches!(published, Err(MoveFault::Unpublished { .. })),
+        "a probe removal that was not synced: {}",
+        answered(&published)
+    );
+    let Err(MoveFault::Unpublished { sealed, .. }) = published else {
+        return;
+    };
+    let failed = move_hooks::fail_at(f.root(), "", Point::ProbeRemoveSync, 1);
+    let unwound = sealed.unwind(&f.workspace);
+    drop(failed);
+    assert!(
+        matches!(unwound, Err(MoveFault::Uncertain { .. })),
+        "an unwind whose probe folder's sync fails: {}",
+        answered(&unwound)
+    );
+    assert_eq!(records(&f), vec![record], "the record is at its name");
+    let Err(MoveFault::Uncertain { sealed, .. }) = unwound else {
+        return;
+    };
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        unwound.is_ok(),
+        "the same call again: {}",
+        answered(&unwound)
+    );
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is left");
+
+    // A change of a folder's case whose second rename is refused and whose
+    // put-back's sync fails: the unwind syncs the folder before the record
+    // goes, and refuses while that sync fails.
+    let f = fixture();
+    if folds(&f) {
+        return;
+    }
+    let folder = number_at_path(&f.disk().join("notes"));
+    let (_, sealed) = sealed_case_folder(&f);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let planting = at_reach(f.root(), Point::CaseSecondLeg, 1, {
+        let cased = f.disk().join("Notes");
+        move || std::fs::write(&cased, b"theirs").unwrap()
+    });
+    let failed = move_hooks::fail_at(f.root(), "", Point::RestoreSourceSync, 1);
+    let (published, _) = publish(&f, sealed);
+    drop((planting, failed));
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a put-back whose sync failed: {}",
+        answered(&published)
+    );
+    let Err(MoveFault::Uncertain { sealed, .. }) = published else {
+        return;
+    };
+    let failed = move_hooks::fail_at(f.root(), "", Point::PlaceholderRemoveSync, 1);
+    let unwound = sealed.unwind(&f.workspace);
+    drop(failed);
+    assert!(
+        matches!(unwound, Err(MoveFault::Uncertain { .. })),
+        "an unwind whose folder's sync fails: {}",
+        answered(&unwound)
+    );
+    assert_eq!(records(&f), vec![record], "the record is at its name");
+    let Err(MoveFault::Uncertain { sealed, .. }) = unwound else {
+        return;
+    };
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        unwound.is_ok(),
+        "the same call again: {}",
+        answered(&unwound)
+    );
+    assert_eq!(
+        (records(&f), number_or_none(&f.disk().join("notes"))),
+        (Vec::<String>::new(), Some(folder)),
+        "no record is left, and the folder is at its source spelling"
+    );
 }

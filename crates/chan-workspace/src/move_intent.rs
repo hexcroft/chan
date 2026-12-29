@@ -37,9 +37,9 @@
 //! A move's open record is created with the place the store gives it in
 //! the sequence of its moves, one above every place a record of the store
 //! holds, and changes as a held envelope does, by a replacement over its
-//! owner's bytes ([`MoveStore::seal_open`], [`MoveStore::amend`]). While a
-//! value of this process owns a move, no other takes it
-//! ([`MoveStore::own`]).
+//! owner's bytes ([`MoveStore::seal_open`], [`MoveStore::amend`],
+//! [`MoveStore::switch`]). While a value of this process owns a move, no
+//! other takes it ([`MoveStore::own`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1086,6 +1086,12 @@ impl MoveIntent {
         self.wire.kind == EntryKind::Dir
     }
 
+    /// Whether the move changes only how its entry's name is stored: the
+    /// same letters in another case.
+    pub(crate) fn is_case_only(&self) -> bool {
+        self.wire.case_only
+    }
+
     /// The open record of the move `parts` describes, as a reader decodes
     /// the bytes a writer gives it, or why a reader would refuse them. It
     /// holds no witness of a placeholder and nothing landed, and its place
@@ -1182,6 +1188,24 @@ impl MoveIntent {
             Some(spare) => spare.witness = witness,
             None => wire.placeholder = witness,
         }
+        record_of(wire)
+    }
+
+    /// This open record with its spare taken as its private name: the
+    /// spare's name is the private name, the spare's witness the witness
+    /// of the placeholder there, and the record seals no spare. A record
+    /// that seals no spare, or whose spare holds no witness, has no such
+    /// form. Nothing is read or written.
+    pub(crate) fn switched(&self) -> std::result::Result<Self, &'static str> {
+        let mut wire = self.wire.clone();
+        let Some(spare) = wire.case_spare.take() else {
+            return Err("its record seals no spare");
+        };
+        if spare.witness.is_none() {
+            return Err("its record witnesses no placeholder at its spare");
+        }
+        wire.private_leaf = Some(spare.leaf);
+        wire.placeholder = spare.witness;
         record_of(wire)
     }
 
@@ -2335,9 +2359,9 @@ impl MoveStore {
     }
 
     /// Replace the open record `prior` of a move, at
-    /// `moves/<intent id>.json`, with `next`, the same move's record with
-    /// the witness of its placeholder, only while the name holds exactly
-    /// the bytes of `prior`.
+    /// `moves/<intent id>.json`, with `next`, another open record of the
+    /// same move, only while the name holds exactly the bytes of `prior`,
+    /// and answer this call's hold on the move with the record's name.
     ///
     /// The record is replaced as [`advance_held`](Self::advance_held)
     /// replaces an envelope: the name is read strictly first; the new
@@ -2349,29 +2373,100 @@ impl MoveStore {
     /// that answered `Unknown`, those bytes are proved durable afresh in
     /// this call, and nothing is written.
     ///
-    /// `Done`: `next` is at the name, durably ([`MoveStore`]). `NotDone`:
-    /// nothing was replaced. `Unknown`: the name may hold either record,
-    /// with nothing saying `next` would survive a crash; the same call
-    /// again, with the same two records, settles it. A call made while
-    /// another call has the move is `NotDone` with nothing read
-    /// ([`MoveStore`]).
-    #[cfg(unix)]
-    pub(crate) fn amend(&self, prior: &MoveIntent, next: &MoveIntent) -> Outcome<()> {
+    /// `Done`: `next` is at the name, durably ([`MoveStore`]), and the
+    /// hold answered keeps every other call from the move's records until
+    /// it is dropped. `NotDone`: nothing was replaced. `Unknown`: the name
+    /// may hold either record, with nothing saying `next` would survive a
+    /// crash; the same call again, with the same two records, settles it.
+    /// A call made while another call has the move is `NotDone` with
+    /// nothing read ([`MoveStore`]).
+    fn replace_open<'s>(
+        &'s self,
+        prior: &MoveIntent,
+        next: &MoveIntent,
+    ) -> Outcome<(Claim<'s>, String)> {
         let claim = match self.claim(prior.intent_id()) {
             Ok(claim) => claim,
             Err(busy) => return Outcome::NotDone(busy),
         };
         let rel = format!("{MOVES}/{}", record_name(prior.intent_id()));
         match self.settle(&claim, &rel, Some(&prior.bytes), &next.bytes) {
-            Outcome::Done(()) => {}
-            other => return other,
+            Outcome::Done(()) => Outcome::Done((claim, rel)),
+            Outcome::NotDone(error) => Outcome::NotDone(error),
+            Outcome::Unknown(error) => Outcome::Unknown(error),
         }
+    }
+
+    /// Replace the open record `prior` of a move with `next`, the same
+    /// move's record with the witness of its placeholder
+    /// ([`MoveIntent::witnessed`]), only while its name holds exactly the
+    /// bytes of `prior`: the replacement, its syncs and its answers are
+    /// [`replace_open`](Self::replace_open)'s, made under one hold on the
+    /// move that lasts until this call answers.
+    #[cfg(unix)]
+    pub(crate) fn amend(&self, prior: &MoveIntent, next: &MoveIntent) -> Outcome<()> {
+        let (_claim, rel) = match self.replace_open(prior, next) {
+            Outcome::Done(held) => held,
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        };
         let reached = move_point!(
             self.records.root(),
             &rel,
             Durable(crate::move_hooks::Transition::Witnessed)
         );
         settled(reached, &rel, ())
+    }
+
+    /// Replace the open record `prior` of a move with `next`, the same
+    /// move's record with its spare taken as its private name
+    /// ([`MoveIntent::switched`]), only while its name holds exactly the
+    /// bytes of `prior`: the replacement, its syncs and its answers are
+    /// [`replace_open`](Self::replace_open)'s, made under one hold on the
+    /// move that lasts until this call answers. Nothing in the user's tree
+    /// is touched.
+    pub(crate) fn switch(&self, prior: &MoveIntent, next: &MoveIntent) -> Outcome<()> {
+        let (_claim, rel) = match self.replace_open(prior, next) {
+            Outcome::Done(held) => held,
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        };
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::SpareSwitched)
+        );
+        settled(reached, &rel, ())
+    }
+
+    /// Prove that the open record `open` of a move stands: its name,
+    /// `moves/<intent id>.json`, read strictly, holds exactly the bytes of
+    /// `open`, and those bytes are on stable storage there
+    /// ([`prove`](Self::prove): by what this value remembers of the very
+    /// file the name still holds, and otherwise by a fresh barrier, with
+    /// its syncs). The read and the proof are made under one hold on the
+    /// move. Nothing is written.
+    ///
+    /// `Done`: the record is at its name, durably ([`MoveStore`]).
+    /// `NotDone`: the name holds nothing, or anything but these bytes, or
+    /// could not be read, or another call has the move; nothing was
+    /// synced. `Unknown`: the name holds the record and its barrier did
+    /// not succeed.
+    pub(crate) fn prove_open(&self, open: &MoveIntent) -> Outcome<()> {
+        let claim = match self.claim(open.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
+        let rel = format!("{MOVES}/{}", record_name(open.intent_id()));
+        let proved = match self.records.read_strict(&rel, RECOVERY_RECORD_LIMIT) {
+            Ok(StrictRead::Bytes(found)) if found == open.bytes => self.prove(&rel, &open.bytes),
+            Ok(_) => Outcome::NotDone(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            }),
+            Err(error) => Outcome::NotDone(error),
+        };
+        drop(claim);
+        proved
     }
 
     /// Write the held envelope of the move `open` records, holding `paths`

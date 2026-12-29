@@ -41,7 +41,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use crate::file_identity::FileNumber;
 use crate::move_volume::{classify_walks, label, read_domain, same_domain, Classified};
 use crate::sidecar_store::stages::{self, Stage};
-use crate::{MoveArm, RawDomain};
+use crate::{MoveArm, MoveLeg, RawDomain};
 
 /// The environment variable that names the filesystem a move test runs on,
 /// read by [`volume`]: `btrfs`, `ext4`, `apfs` or `ntfs`.
@@ -174,6 +174,95 @@ pub enum Point {
     /// was unlinked or its name found to hold nothing. Its item is that
     /// folder's root-relative path, the empty string for the root.
     PlaceholderRemoveSync,
+    /// The leg a publication of a move takes, reached where the
+    /// publication commits to it: for a regular file on Unix once the
+    /// rename that refuses an existing name has moved the entry, or before
+    /// the probe link where the filesystem has no such rename; for a
+    /// folder, and for a file elsewhere, before the rename; for a change of
+    /// a name's stored case once the first rename has returned, unless it
+    /// answered that the filesystem has no such rename for a regular file
+    /// on Unix. Its item is the move's source path.
+    LegTaken(MoveLeg),
+    /// The rename of a move's entry from its source to its destination, by
+    /// the call that refuses an existing name. Its item is the move's
+    /// source path.
+    NativeRename,
+    /// The sync of the source's folder after the rename took the entry out
+    /// of it. Its item is that folder's root-relative path, the empty
+    /// string for the root.
+    NativeSourceSync,
+    /// The sync of the destination's folder after the rename gave the
+    /// entry its name there, reached before the destination is observed.
+    /// Its item is that folder's root-relative path, the empty string for
+    /// the root.
+    NativeDestSync,
+    /// The end of a publication, reached once every step of its leg was
+    /// made and synced and before the move is answered as published. Its
+    /// item is the move's source path.
+    Published,
+    /// The link of a move's source to its probe name. Its item is the
+    /// probe name's root-relative path.
+    ProbeLink,
+    /// The sync of the folder a probe name is in, after the probe was
+    /// linked, reached before the probe name is looked at. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    ProbeLinkSync,
+    /// The rename of a move's source onto the placeholder at its private
+    /// name, reached once the private name and the source were looked at
+    /// again. Its item is the move's source path.
+    Detach,
+    /// The sync of the source's folder after the source was renamed onto
+    /// its private name, reached before the private name is looked at. Its
+    /// item is that folder's root-relative path, the empty string for the
+    /// root.
+    DetachSync,
+    /// The link of the entry under a move's private name to its
+    /// destination, by a call that refuses an existing name. Its item is
+    /// the move's destination path.
+    LinkDest,
+    /// The sync of the destination's folder after the entry was linked
+    /// there, reached before the destination is observed. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    LinkDestSync,
+    /// The unlink of a move's private name, once its entry has another
+    /// name. Its item is the private name's root-relative path.
+    PrivateRemove,
+    /// The sync of the folder a private name is in, after the name was
+    /// unlinked or found to hold nothing. Its item is that folder's
+    /// root-relative path, the empty string for the root.
+    PrivateRemoveSync,
+    /// The first rename of a change of a name's stored case: the entry
+    /// from its source spelling to its private name. Its item is the
+    /// move's source path.
+    CaseFirstLeg,
+    /// The sync of the folder after the first rename of a change of case,
+    /// reached before the private name is looked at. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    CaseFirstSync,
+    /// The second rename of a change of a name's stored case: the entry
+    /// from its private name to its destination spelling. Its item is the
+    /// move's destination path.
+    CaseSecondLeg,
+    /// The sync of the folder after the second rename of a change of case,
+    /// reached before the two spellings are observed. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    CaseSecondSync,
+    /// The unlink of the spare's placeholder, which a change of case that
+    /// went by two renames never used. Its item is the spare's
+    /// root-relative path.
+    SpareRemove,
+    /// The sync of the folder the spare is in, after its placeholder was
+    /// unlinked or its name found to hold nothing. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    SpareRemoveSync,
+    /// The call that gives the entry under a move's private name its
+    /// source name again: a rename or a link that refuses an existing
+    /// name. Its item is the move's source path.
+    RestoreSource,
+    /// The sync of the source's folder after an entry was given its source
+    /// name again, reached before that name is looked at. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    RestoreSourceSync,
 }
 
 /// A step of a move's records in its store, as [`Point::Durable`] names it.
@@ -206,6 +295,10 @@ pub enum Transition {
     /// A move's open record that holds the witness of its placeholder is at
     /// its name, in the place of the one that held none.
     Witnessed,
+    /// A move's open record whose private name is the spare, with the
+    /// spare's witness as its placeholder's, is at its name, in the place
+    /// of the one that sealed the spare beside the private name.
+    SpareSwitched,
 }
 
 /// One reach of a point: the root it is under, as that root was given to

@@ -14,9 +14,12 @@ use crate::move_intent::{
     Standing,
 };
 pub use crate::move_intent::{PartKind, SourceKind, SourceState};
-use crate::move_private::{end_sealed, folder_of, look_named, names_gone, remove_own, NameAt};
+use crate::move_private::{
+    end_sealed, folder_of, look_named, names_gone, publish_case_only, publish_entry, remove_own,
+    LegEnds, LegFault, NameAt, SealedNames,
+};
 #[cfg(unix)]
-use crate::move_private::{make_placeholder, OwnedPlaceholder, Placeholder};
+use crate::move_private::{make_placeholder, publish_file, OwnedPlaceholder, Placeholder};
 use crate::move_volume::{
     classify_walks, root_matches, same_domain, stamp_proves, Classified, MoveArm, MoveClass,
     MoveWitness, RawDomain, RootFields,
@@ -276,6 +279,100 @@ impl Workspace {
                 nonce: NEXT_PLAN.fetch_add(1, Ordering::Relaxed),
             }),
         })
+    }
+
+    /// Publish the sealed move `sealed`: take its entry from its source to
+    /// its destination, by renames and links that never replace an entry
+    /// and never unlink one that is not the move's own.
+    ///
+    /// Before anything moves, in this order. The move's open record must
+    /// stand: its name holds exactly the bytes this value last wrote,
+    /// proved on stable storage ([`MoveStore`]), and the value carries no
+    /// change of its record that is unproved. A regular file on Unix must
+    /// be sealed whole, its record witnessing its placeholder. The folder
+    /// of the source and the folder of the destination, walked to with no
+    /// link followed, must be the directories the record seals; their two
+    /// handles are held until the call answers, and every rename, link,
+    /// unlink and sync goes through them. Any of these that fails is
+    /// [`MoveFault::Uncertain`] with nothing moved. Then the source's path
+    /// is observed holding the sealed entry and the destination's holding
+    /// nothing, and each private name is looked at and holds what the
+    /// record seals there.
+    ///
+    /// Then the entry is moved, each step followed by the sync of the
+    /// folder it changed (on Unix) before the next step that depends on
+    /// it:
+    ///
+    /// - A folder, and a file off Unix, by one rename that refuses an
+    ///   existing destination ([`MoveLeg::Native`]).
+    /// - A regular file on Unix by that rename where the filesystem has
+    ///   one, and its placeholder is then unlinked while its name still
+    ///   holds it ([`MoveLeg::Native`]). Where the filesystem has none,
+    ///   by links ([`MoveLeg::Link`]): the file is linked to its probe
+    ///   name and that link removed, renamed onto its placeholder at its
+    ///   private name, linked from there to the destination by a call
+    ///   that refuses an existing name, and the private name is unlinked.
+    /// - A move that changes only the stored case of the entry's name by
+    ///   two renames through its private name ([`MoveLeg::CaseOnly`]),
+    ///   and the unused spare of a regular file on Unix is then unlinked.
+    ///   Where the filesystem has no rename that refuses an existing name
+    ///   for such a file, nothing is moved and the answer is
+    ///   [`MoveFault::NeedsSpare`]: after
+    ///   [`SealedMove::switch_spare`] the same call goes by links.
+    ///
+    /// `Ok` is a move whose entry was observed at its destination, by its
+    /// exact spelling in the root's volume, after the destination's folder
+    /// was synced (on Unix: elsewhere a folder's sync does nothing). Beyond
+    /// that, each leg verifies what it changed: by one rename, the source's
+    /// name was looked at holding nothing after the source's folder was
+    /// synced, and for a regular file on Unix the private name was then
+    /// unlinked and looked at holding nothing after its folder's sync; by
+    /// links, the private name was looked at holding nothing after its
+    /// folder's sync; by two renames, the source's spelling was observed
+    /// no longer listed, and for a regular file on Unix the spare was looked
+    /// at holding nothing after its folder's sync. The value answered owns
+    /// the move as `sealed` did, and its record is still the open one.
+    ///
+    /// An error of a rename or of a link decides nothing by itself.
+    /// [`MoveFault::Unpublished`] is answered only on a look made after
+    /// the last step, at the move's names through the two folders'
+    /// handles: the entry is at its source, or another program's entry is
+    /// there that this call never took or put back itself, which is
+    /// [`ChanError::WriteConflict`] whatever the failed call said; the
+    /// destination does not hold the entry; and each private name holds
+    /// nothing or what the record seals there. An entry this call took to
+    /// a private name is put back at its source in the same call before
+    /// that is answered: a destination taken meanwhile is
+    /// [`ChanError::PathAlreadyExists`], and that entry is kept. Anything
+    /// else is [`MoveFault::Uncertain`]: the entry may be at its
+    /// destination or under a private name the record names, and a move
+    /// that landed with a later step failed is uncertain too. Every fault
+    /// hands the sealed value back; nothing is recorded by this call, and
+    /// the workspace's rename log is not touched.
+    pub fn publish_move(
+        &self,
+        mut sealed: SealedMove,
+    ) -> std::result::Result<PublishedMove, MoveFault> {
+        let published = sealed.published(self);
+        match published {
+            Ok(leg) => {
+                let SealedMove { open, _owner, .. } = sealed;
+                Ok(PublishedMove { open, leg, _owner })
+            }
+            Err(LegFault::Unpublished(error)) => Err(MoveFault::Unpublished {
+                error,
+                sealed: Box::new(sealed),
+            }),
+            Err(LegFault::Uncertain(error)) => Err(MoveFault::Uncertain {
+                error,
+                sealed: Box::new(sealed),
+            }),
+            #[cfg(unix)]
+            Err(LegFault::NeedsSpare) => {
+                sealed.needs_spare = true;
+                Err(MoveFault::NeedsSpare(Box::new(sealed)))
+            }
+        }
     }
 }
 
@@ -1123,6 +1220,7 @@ impl MovePlan {
             _owner: owner,
             #[cfg(unix)]
             placeholder: None,
+            needs_spare: false,
         };
         match written {
             Outcome::Done(()) => {}
@@ -1260,11 +1358,13 @@ fn sealed_folder(fs: &RootedFs, dirs: &str, sealed: FileNumber) -> Result<cap_st
     }
 }
 
-/// A move whose open record was written ([`MovePlan::seal`]), and that no
-/// rename has taken yet. The value owns its move in this process for as
-/// long as it lives: no other value is given the move meanwhile, and
-/// dropping it, alone or inside the fault that carries it, leaves the move
-/// to recovery with its record and whatever it made as they are.
+/// A move whose open record was written ([`MovePlan::seal`]), and that is
+/// not published: [`Workspace::publish_move`] moves its entry, and until
+/// that answers `Ok` the value is what the move is known by. The value
+/// owns its move in this process for as long as it lives: no other value
+/// is given the move meanwhile, and dropping it, alone or inside the fault
+/// that carries it, leaves the move to recovery with its record, whatever
+/// it made and wherever its entry is as they are.
 #[derive(Debug)]
 pub struct SealedMove {
     /// The open record as this value last knew it written.
@@ -1278,6 +1378,11 @@ pub struct SealedMove {
     /// move's.
     #[cfg(unix)]
     placeholder: Option<OwnedPlaceholder>,
+    /// Set where a publication of this value answered
+    /// [`MoveFault::NeedsSpare`], and cleared once a later publication took
+    /// a leg or the spare was switched in: while it is set nothing of the
+    /// move was moved, and only then may the spare be switched in.
+    needs_spare: bool,
 }
 
 /// Why a step of a move did not go through, and what stands of the move.
@@ -1287,16 +1392,73 @@ pub enum MoveFault {
     /// of it is on disk.
     Unsealed(ChanError),
     /// The move's record may stand, and with it what the move made: its
-    /// placeholder may be at its private name, or a change of its record
-    /// may be unproved. Nothing may be decided from it.
-    /// [`SealedMove::unwind`] ends the move, and can be called again after
-    /// any failure; it refuses for as long as what it found stands: an
+    /// placeholder may be at its private name, a change of its record may
+    /// be unproved, its entry may be at its destination or under a
+    /// private name its record names. Nothing may be decided from it.
+    /// [`SealedMove::unwind`] ends a move whose entry is still at its
+    /// source, and can be called again after any failure; it refuses for
+    /// as long as what it found stands: the entry at its destination, an
     /// entry it cannot prove its own at a private name, a source that
     /// holds nothing. Dropping the value leaves the move to recovery.
     Uncertain {
         error: ChanError,
         sealed: Box<SealedMove>,
     },
+    /// The filesystem has no rename that refuses an existing name, and the
+    /// move changes the stored case of a regular file's name: nothing was
+    /// moved. [`SealedMove::switch_spare`] makes the move one that goes by
+    /// links, and [`Workspace::publish_move`] is then called again;
+    /// [`SealedMove::unwind`] ends it.
+    NeedsSpare(Box<SealedMove>),
+    /// The move is not published, its record stands, and a look made after
+    /// the last step found where everything is: the entry at its source,
+    /// or with [`ChanError::WriteConflict`] another program's entry there,
+    /// the destination not holding the entry, and each private name
+    /// holding nothing or what the record seals there. `error` says why.
+    /// [`SealedMove::unwind`] ends the move.
+    Unpublished {
+        error: ChanError,
+        sealed: Box<SealedMove>,
+    },
+}
+
+/// How a move's entry was taken to its destination
+/// ([`Workspace::publish_move`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MoveLeg {
+    /// By one rename that refuses an existing destination.
+    Native,
+    /// By links, through the move's private name: a regular file on a
+    /// filesystem with no such rename.
+    Link,
+    /// By two renames through the move's private name: a move that
+    /// changes only the stored case of the entry's name.
+    CaseOnly,
+}
+
+/// A move whose entry is at its destination
+/// ([`Workspace::publish_move`]), its open record still at its name. The
+/// value owns its move in this process as the sealed value did, for as
+/// long as it lives: dropping it leaves the move to recovery, with its
+/// entry at the destination and its record open.
+#[derive(Debug)]
+pub struct PublishedMove {
+    /// The open record of the move, as its sealed value last wrote it.
+    open: MoveIntent,
+    leg: MoveLeg,
+    _owner: LiveOwner,
+}
+
+impl PublishedMove {
+    /// The move's open record.
+    pub fn intent(&self) -> &MoveIntent {
+        &self.open
+    }
+
+    /// How the entry was taken to its destination.
+    pub fn leg(&self) -> MoveLeg {
+        self.leg
+    }
 }
 
 impl SealedMove {
@@ -1304,6 +1466,159 @@ impl SealedMove {
     /// editor store.
     pub fn intent_id(&self) -> &str {
         self.open.intent_id()
+    }
+
+    /// Make this move, which changes the stored case of a regular file's
+    /// name, one that goes by links ([`MoveFault::NeedsSpare`]): its open
+    /// record is replaced, only over its own bytes, by one whose private
+    /// name is the spare and whose placeholder is the spare's, and that
+    /// seals no spare. The record is synced in a temporary, renamed over
+    /// its name with nothing unlinked, its directory and the store's root
+    /// are synced (on Unix), and it is read back ([`MoveStore`]). Nothing
+    /// in the user's tree is renamed, made or removed: the placeholder at
+    /// the spare is where it was, and is the move's private name from
+    /// here on.
+    ///
+    /// Only a value whose publication answered [`MoveFault::NeedsSpare`],
+    /// and that no publication since took a leg for, is switched: once a
+    /// leg is taken the entry may be under the private name the record
+    /// names now, which a switch would leave named by no record. A
+    /// publication refused before any leg leaves the value as it was.
+    ///
+    /// `Done`: the value holds the new record, which is at its name,
+    /// durably on Unix. `NotDone`: nothing was replaced; a value that does
+    /// not need its spare, a move that seals no witnessed spare, and a
+    /// value that carries another unproved change of its record, are
+    /// refused so, with nothing read or written.
+    /// `Unknown`: the name may hold either record; the same call again
+    /// settles it, and until then [`Workspace::publish_move`] refuses the
+    /// value and [`unwind`](Self::unwind) ends the move by whichever record
+    /// it finds.
+    pub fn switch_spare(&mut self, workspace: &Workspace) -> Outcome<()> {
+        let refused = |why: &str| {
+            Outcome::NotDone(ChanError::Io(format!(
+                "the move of {} does not take its spare: {why}",
+                self.open.src()
+            )))
+        };
+        if !self.needs_spare {
+            return refused("no publication answered that it needs its spare since its last leg");
+        }
+        let next = match self.open.switched() {
+            Ok(next) => next,
+            Err(why) => return refused(why),
+        };
+        if self.unproved.as_ref().is_some_and(|change| *change != next) {
+            return refused("another change of its record is not proved");
+        }
+        let store = match workspace.move_store() {
+            Ok(store) => store,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let switched = store.switch(&self.open, &next);
+        match &switched {
+            Outcome::Done(()) => {
+                self.open = next;
+                self.unproved = None;
+                self.needs_spare = false;
+            }
+            Outcome::Unknown(_) => self.unproved = Some(next),
+            Outcome::NotDone(_) => {}
+        }
+        switched
+    }
+
+    /// The steps of [`Workspace::publish_move`]: the record proved, the
+    /// two folders opened as the directories it seals, and the leg the
+    /// move takes. Once a leg was taken the value no longer needs its
+    /// spare, whatever the leg answers; a refusal before that leaves the
+    /// mark as it was.
+    fn published(&mut self, workspace: &Workspace) -> std::result::Result<MoveLeg, LegFault> {
+        let record = &self.open;
+        let (from, to) = (record.src(), record.dst());
+        let unsure = |why: &str| {
+            LegFault::Uncertain(ChanError::Io(format!(
+                "the move of {from} is not published: {why}"
+            )))
+        };
+        if self.unproved.is_some() {
+            return Err(unsure("a change of its record is not proved"));
+        }
+        let store = workspace.move_store().map_err(LegFault::Uncertain)?;
+        match store.prove_open(record) {
+            Outcome::Done(()) => {}
+            Outcome::NotDone(error) | Outcome::Unknown(error) => {
+                return Err(LegFault::Uncertain(error))
+            }
+        }
+        let (Some(entry), Some((source_number, destination_number))) =
+            (record.entry(), record.parents())
+        else {
+            return Err(unsure("its record names no entry"));
+        };
+        let private = record.sealed(PrivateRole::PrivateLeaf);
+        let probe = record.sealed(PrivateRole::ProbeLeaf);
+        let spare = record.sealed(PrivateRole::CaseSpare);
+        let (at_private, at_spare) = (
+            record.witness(PrivateRole::PrivateLeaf),
+            record.witness(PrivateRole::CaseSpare),
+        );
+        let names = SealedNames {
+            entry,
+            folder: record.is_folder(),
+            case_only: record.is_case_only(),
+            private: private.as_deref().map(|rel| (rel, at_private)),
+            probe: probe.as_deref(),
+            spare: spare.as_deref().map(|rel| (rel, at_spare)),
+            taken: std::cell::Cell::new(false),
+        };
+        // A regular file on Unix goes by its placeholder, at its private
+        // name or at its spare: its record must witness one.
+        #[cfg(unix)]
+        if !names.folder {
+            let placeholder = match names.spare {
+                Some((_, witness)) => witness,
+                None => names.private.and_then(|(_, witness)| witness),
+            };
+            if placeholder.is_none() {
+                return Err(unsure("its record witnesses no placeholder"));
+            }
+        }
+        let fs = &workspace.fs;
+        let source_folder =
+            sealed_folder(fs, folder_of(from), source_number).map_err(LegFault::Uncertain)?;
+        let destination_folder =
+            sealed_folder(fs, folder_of(to), destination_number).map_err(LegFault::Uncertain)?;
+        let ends = LegEnds {
+            from: NameAt {
+                fs,
+                parent: &source_folder,
+                rel: from,
+            },
+            to: NameAt {
+                fs,
+                parent: &destination_folder,
+                rel: to,
+            },
+        };
+        let leg = || {
+            // A regular file on Unix whose move is no change of case, or
+            // is one whose record took its spare as its private name.
+            #[cfg(unix)]
+            if !names.folder && (!names.case_only || names.spare.is_none()) {
+                return publish_file(&ends, &names);
+            }
+            if names.case_only {
+                publish_case_only(&ends, &names)
+            } else {
+                publish_entry(&ends, &names)
+            }
+        };
+        let answer = leg();
+        if names.taken.get() {
+            self.needs_spare = false;
+        }
+        answer
     }
 
     /// End a sealed move no rename of which stands: prove that its entry

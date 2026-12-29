@@ -220,8 +220,8 @@ pub use workspace::{
 };
 pub use workspace::{ComposedPlan, RetainedLinks};
 pub use workspace::{
-    MoveAlias, MoveFault, MoveManifest, MovePlan, MoveSource, MovedLineage, MovedPart, PartKind,
-    SealedMove, SourceEvidence, SourceKind, SourceState,
+    MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveSource, MovedLineage, MovedPart,
+    PartKind, PublishedMove, SealedMove, SourceEvidence, SourceKind, SourceState,
 };
 pub use workspace::{Observed, Proof, PublishedFile};
 pub use workspace_search::{
