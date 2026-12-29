@@ -356,6 +356,55 @@ impl Indexer {
     }
 }
 
+#[cfg(test)]
+impl Indexer {
+    /// An indexer that does nothing, for a test that needs a cell filled
+    /// over a workspace it holds bare: it knows no workspace, so it installs
+    /// no recovery driver and a rebuild asked of it reaches nothing, and its
+    /// two tasks have no work. It needs no runtime, so a test with none can
+    /// build it.
+    pub(crate) fn test_inert() -> Self {
+        // A task with nothing to do, on the caller's runtime or, for a
+        // caller with none, on one dropped at once: the handle outlives it.
+        fn idle_task() -> JoinHandle<()> {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => runtime.spawn(async {}),
+                Err(_) => tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("a runtime for an idle task")
+                    .spawn(async {}),
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (events_tx, _) = broadcast::channel(1);
+        let (tx, _) = mpsc::unbounded_channel();
+        Self {
+            spine: Arc::default(),
+            reports: reports::Jobs::new(events_tx, cancel.clone()),
+            status: Arc::new(Mutex::new(IndexStatus::Idle {
+                indexed_docs: 0,
+                indexed_vectors: 0,
+                model: chan_workspace::DEFAULT_MODEL.to_owned(),
+                embedding: None,
+            })),
+            telemetry: Arc::new(Mutex::new(IndexerTelemetry {
+                queue_depth: 0,
+                last_event_at: None,
+                last_settled_at: None,
+                coalesced_rebuild: false,
+            })),
+            rebuild_requester: RebuildRequester {
+                workspace: Weak::new(),
+            },
+            cancel,
+            workspace: Weak::new(),
+            recovery_driver: Arc::new(CoordinatorDriver { tx }),
+            _watcher_task: idle_task(),
+            _coordinator_task: idle_task(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RebuildRequester {
     workspace: Weak<Workspace>,

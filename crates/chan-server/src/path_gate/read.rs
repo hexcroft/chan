@@ -1,0 +1,414 @@
+//! Reads of a tenant's workspace for the code outside the path gate.
+//!
+//! A [`WorkspaceReadView`] is one look at the tenant's cell
+//! ([`TenantWorkspace::read_view`]): the workspace and the indexer the cell
+//! held and the generation its gate was in, the three taken under one read
+//! of the cell. Its methods answer with owned data: names, rows, text and
+//! display strings. No workspace, handle, reader or physical path leaves it.
+//!
+//! A read that needs more than the workspace's own read methods (the root,
+//! the library's rows, a draft's pin, the editor registries) is a trusted
+//! read: its body lives in this module tree, and it runs the view's final
+//! check ([`WorkspaceReadView::still_current`]) once its work is done and
+//! before it answers. A view kept across a reset or an import so answers as
+//! the check does, never with what it read of a workspace the cell has let
+//! go.
+
+use std::sync::Arc;
+
+use chan_workspace::{BootstrapTree, Workspace};
+
+use super::indexer::Indexer;
+use super::TenantWorkspace;
+use crate::state::StateAccessError;
+
+mod drafts;
+mod library;
+mod warnings;
+
+pub(crate) use drafts::DraftSource;
+pub(crate) use warnings::WorkspaceWarning;
+
+/// One look at a tenant's cell: the workspace and the indexer it held, and
+/// the generation the tenant's gate was in, all of one cell state. Clones
+/// share the pin.
+#[derive(Clone)]
+pub(crate) struct WorkspaceReadView {
+    pinned: Arc<Workspace>,
+    indexer: Arc<Indexer>,
+    generation: u64,
+    /// The tenant the view was taken from: the cell and the gate its final
+    /// check looks at again, and what its trusted reads read beside the
+    /// workspace.
+    tenant: TenantWorkspace,
+}
+
+/// Why a trusted read has no answer.
+#[derive(Debug)]
+pub(crate) enum ReadRefused<E> {
+    /// The view is no longer the cell's own: what its final check answered.
+    Stale(StateAccessError),
+    /// The read failed on a view that is still current.
+    Failed(E),
+}
+
+impl TenantWorkspace {
+    /// A view of the cell as it is now, taken without waiting: a cell a
+    /// reset or an import holds is [`StateAccessError::Busy`], and an empty
+    /// one is being reopened or missing, as it is to every other look at the
+    /// cell. The workspace, the indexer and the gate's generation are read
+    /// under one read guard of the cell, and a generation begins only under
+    /// the cell's write guard, so the three are of one cell state.
+    pub(crate) fn read_view(&self) -> Result<WorkspaceReadView, StateAccessError> {
+        let cell = self.cell.try_read().map_err(|_| StateAccessError::Busy)?;
+        let Some(cell) = cell.as_ref() else {
+            return Err(self.empty_cell());
+        };
+        Ok(WorkspaceReadView {
+            pinned: Arc::clone(&cell.workspace),
+            indexer: Arc::clone(&cell.indexer),
+            generation: self.gate.sampled().0,
+            tenant: self.clone(),
+        })
+    }
+
+    /// Whether `view` was taken from this tenant, by its gate's identity. A
+    /// read this tenant runs on a view refuses another tenant's view as it
+    /// refuses one that is no longer current.
+    fn own_view(&self, view: &WorkspaceReadView) -> Result<(), StateAccessError> {
+        if Arc::ptr_eq(&self.gate, &view.tenant.gate) {
+            Ok(())
+        } else {
+            Err(StateAccessError::Busy)
+        }
+    }
+}
+
+impl WorkspaceReadView {
+    /// The view's final check: whether the cell still holds the workspace
+    /// and the indexer the view pinned, with the gate still in the view's
+    /// generation. One read of the cell, taken without waiting: a held cell
+    /// and a cell in any other state are [`StateAccessError::Busy`], and an
+    /// empty one is being reopened or missing.
+    ///
+    /// The indexer and the generation are compared beside the workspace
+    /// because a reset or an import that could not go through puts the same
+    /// workspace back with a fresh indexer in a new generation: a view from
+    /// before it is not current, though the workspace it pins is the cell's.
+    pub(in crate::path_gate) fn still_current(&self) -> Result<(), StateAccessError> {
+        let tenant = &self.tenant;
+        let cell = tenant.cell.try_read().map_err(|_| StateAccessError::Busy)?;
+        let Some(cell) = cell.as_ref() else {
+            return Err(tenant.empty_cell());
+        };
+        if Arc::ptr_eq(&cell.workspace, &self.pinned)
+            && Arc::ptr_eq(&cell.indexer, &self.indexer)
+            && tenant.gate.sampled().0 == self.generation
+        {
+            Ok(())
+        } else {
+            Err(StateAccessError::Busy)
+        }
+    }
+
+    /// The answer of a trusted read whose work came to `outcome`: the final
+    /// check's refusal where the view is no longer current, whatever the
+    /// work came to, else the outcome. A read that failed because its
+    /// workspace left the cell so answers as the check does.
+    fn settle<T, E>(&self, outcome: Result<T, E>) -> Result<T, ReadRefused<E>> {
+        self.still_current().map_err(ReadRefused::Stale)?;
+        outcome.map_err(ReadRefused::Failed)
+    }
+
+    /// The structural spine of the workspace root
+    /// ([`Workspace::bootstrap`]). Blocking: it walks the root.
+    pub(crate) fn bootstrap(&self) -> chan_workspace::Result<BootstrapTree> {
+        self.pinned.bootstrap()
+    }
+}
+
+#[cfg(test)]
+impl TenantWorkspace {
+    /// A tenant of its own over `workspace`, a row of `library`, for a test
+    /// that holds a bare workspace and reads it through a view: a filled
+    /// cell, an open gate, registries of its own and an indexer that does
+    /// nothing ([`Indexer::test_inert`]).
+    pub(crate) fn test_over(library: chan_workspace::Library, workspace: Arc<Workspace>) -> Self {
+        let gate = super::PathGate::enabled();
+        let cell = super::WorkspaceCell {
+            workspace,
+            watch_handle: None,
+            indexer: Arc::new(Indexer::test_inert()),
+        };
+        Self::assemble(
+            Arc::new(tokio::sync::RwLock::new(Some(cell))),
+            library,
+            Arc::clone(&gate),
+            Arc::new(super::doc_sessions::DocRegistry::with_gate(Arc::clone(
+                &gate,
+            ))),
+            Arc::new(super::scene_sessions::SceneRegistry::with_gate(Arc::clone(
+                &gate,
+            ))),
+            Arc::default(),
+        )
+    }
+}
+
+#[cfg(test)]
+impl WorkspaceReadView {
+    /// Whether the view pins `workspace` itself: what a test outside this
+    /// module tree compares, the pin never leaving the view.
+    pub(crate) fn test_same_workspace(&self, workspace: &Arc<Workspace>) -> bool {
+        Arc::ptr_eq(&self.pinned, workspace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use chan_workspace::{ChanError, Library};
+    use tempfile::TempDir;
+
+    use super::super::WorkspaceCell;
+    use super::*;
+
+    /// A tenant of its own over a fresh workspace, with what keeps the two
+    /// on disk.
+    struct Fixture {
+        _config: TempDir,
+        _root: TempDir,
+        library: Library,
+        workspace: Arc<Workspace>,
+        tenant: TenantWorkspace,
+    }
+
+    fn fixture() -> Fixture {
+        let config = TempDir::new().expect("config dir");
+        let root = TempDir::new().expect("workspace root");
+        let library = Library::open_at(config.path().join("config.toml")).expect("library");
+        library.register_workspace(root.path()).expect("register");
+        let workspace = library.open_workspace(root.path()).expect("open workspace");
+        let tenant = TenantWorkspace::test_over(library.clone(), Arc::clone(&workspace));
+        Fixture {
+            _config: config,
+            _root: root,
+            library,
+            workspace,
+            tenant,
+        }
+    }
+
+    /// Put `workspace` and `indexer` in `tenant`'s cell, in the generation
+    /// the gate is in.
+    fn fill(tenant: &TenantWorkspace, workspace: &Arc<Workspace>, indexer: &Arc<Indexer>) {
+        *tenant.cell.try_write().expect("a free cell") = Some(WorkspaceCell {
+            workspace: Arc::clone(workspace),
+            watch_handle: None,
+            indexer: Arc::clone(indexer),
+        });
+    }
+
+    /// What a check, or a read that only the check can refuse, answered.
+    fn told<T>(answer: Result<T, StateAccessError>) -> &'static str {
+        match answer {
+            Ok(_) => "current",
+            Err(StateAccessError::Busy) => "busy",
+            Err(StateAccessError::Missing) => "missing",
+            Err(StateAccessError::Reopening) => "reopening",
+        }
+    }
+
+    /// What a trusted read that can fail of its own answered.
+    fn told_read<T>(answer: Result<T, ReadRefused<ChanError>>) -> String {
+        match answer {
+            Ok(_) => "current".into(),
+            Err(ReadRefused::Stale(error)) => told::<()>(Err(error)).into(),
+            Err(ReadRefused::Failed(error)) => format!("failed: {error}"),
+        }
+    }
+
+    /// A view passes its final check for as long as the cell holds what it
+    /// pinned in the generation it was taken in: again on a second look, and
+    /// beside a later view of the same cell.
+    #[test]
+    fn a_view_is_current_while_its_cell_stands() {
+        let fx = fixture();
+        let view = fx.tenant.read_view().expect("a filled cell");
+        let first = told(view.still_current());
+        let later = fx.tenant.read_view().expect("a filled cell");
+        assert_eq!(
+            (
+                first,
+                told(view.still_current()),
+                told(later.still_current())
+            ),
+            ("current", "current", "current"),
+            "(the view at once, the view again, a later view of the same cell)"
+        );
+    }
+
+    /// A gate that began a new generation leaves a view of the one before
+    /// busy, with the cell holding the very workspace and indexer the view
+    /// pinned; a view taken in the new generation is current.
+    #[test]
+    fn a_view_of_a_generation_the_gate_left_is_busy() {
+        let fx = fixture();
+        let view = fx.tenant.read_view().expect("a filled cell");
+        fx.tenant.gate.test_advance_generation();
+        let fresh = fx.tenant.read_view().expect("a filled cell");
+        assert_eq!(
+            (told(view.still_current()), told(fresh.still_current())),
+            ("busy", "current"),
+            "(the view from before the new generation, a view taken in it)"
+        );
+    }
+
+    /// A cell that holds the view's workspace with another indexer, in the
+    /// view's generation, leaves the view busy: the shape a restore after a
+    /// refused reset has, but for its generation.
+    #[test]
+    fn a_view_whose_indexer_left_the_cell_is_busy() {
+        let fx = fixture();
+        let view = fx.tenant.read_view().expect("a filled cell");
+        fill(&fx.tenant, &fx.workspace, &Arc::new(Indexer::test_inert()));
+        let fresh = fx.tenant.read_view().expect("a filled cell");
+        assert_eq!(
+            (
+                view.test_same_workspace(&fx.workspace),
+                fresh.test_same_workspace(&fx.workspace),
+                told(view.still_current()),
+                told(fresh.still_current())
+            ),
+            (true, true, "busy", "current"),
+            "(the old view pins the cell's workspace, the new one too, the old view's check, \
+             the new view's)"
+        );
+    }
+
+    /// A cell that holds another workspace with the view's own indexer, in
+    /// the view's generation, leaves the view busy.
+    #[test]
+    fn a_view_whose_workspace_left_the_cell_is_busy() {
+        let fx = fixture();
+        let other_root = TempDir::new().expect("another root");
+        fx.library
+            .register_workspace(other_root.path())
+            .expect("register");
+        let other = fx
+            .library
+            .open_workspace(other_root.path())
+            .expect("open another workspace");
+        let view = fx.tenant.read_view().expect("a filled cell");
+        fill(&fx.tenant, &other, &view.indexer);
+        let fresh = fx.tenant.read_view().expect("a filled cell");
+        assert_eq!(
+            (
+                fresh.test_same_workspace(&other),
+                told(view.still_current()),
+                told(fresh.still_current())
+            ),
+            (true, "busy", "current"),
+            "(the new view pins the other workspace, the old view's check, the new view's)"
+        );
+    }
+
+    /// A view checked while its cell is held, or empty, answers as a look at
+    /// that cell does: busy while a writer holds it, missing once it is
+    /// empty, and reopening while the tenant owes the empty cell a workspace.
+    #[test]
+    fn a_view_checked_on_a_held_or_an_empty_cell_answers_as_the_cell_does() {
+        let fx = fixture();
+        let view = fx.tenant.read_view().expect("a filled cell");
+        let mut writer = fx.tenant.cell.try_write().expect("a free cell");
+        let held = (told(view.still_current()), told(fx.tenant.read_view()));
+        *writer = None;
+        drop(writer);
+        let empty = (told(view.still_current()), told(fx.tenant.read_view()));
+        fx.tenant.reopen_owed.store(true, Ordering::SeqCst);
+        let owed = (told(view.still_current()), told(fx.tenant.read_view()));
+        assert_eq!(
+            (held, empty, owed),
+            (
+                ("busy", "busy"),
+                ("missing", "missing"),
+                ("reopening", "reopening")
+            ),
+            "(the kept view's check, a new view) on a held cell, an empty cell, an empty cell \
+             owed a workspace"
+        );
+    }
+
+    /// Every trusted read answers as the final check does, with nothing of
+    /// what it read, on a view of a generation the gate has left, though the
+    /// cell still holds the workspace it read. The same reads answer on the
+    /// view before that, and on a view taken after.
+    #[test]
+    fn every_trusted_read_of_a_view_that_is_not_current_answers_as_the_check() {
+        let fx = fixture();
+        fx.workspace
+            .create_draft("untitled", "draft.md", "kept")
+            .expect("a draft");
+        let id = fx.workspace.draft_id("untitled").expect("the draft's id");
+        let source = DraftSource {
+            name: "untitled",
+            id: &id,
+            path: "untitled/draft.md",
+        };
+        let answers = |view: &WorkspaceReadView| {
+            [
+                told(fx.tenant.workspace_entry(view)).to_string(),
+                told(view.workspace_warnings()).to_string(),
+                told(view.recovery_warnings()).to_string(),
+                told_read(view.draft_rows()),
+                told_read(view.inspect_draft_source(source)),
+                told_read(view.draft_terminal_paths(&[source])),
+            ]
+        };
+        let kept = fx.tenant.read_view().expect("a filled cell");
+        let before = answers(&kept);
+        fx.tenant.gate.test_advance_generation();
+        let stale = answers(&kept);
+        let fresh = answers(&fx.tenant.read_view().expect("a filled cell"));
+        let all = |answer: &str| -> [String; 6] { std::array::from_fn(|_| answer.to_string()) };
+        assert_eq!(
+            (before, stale, fresh),
+            (all("current"), all("busy"), all("current")),
+            "[workspace_entry, workspace_warnings, recovery_warnings, draft_rows, \
+             inspect_draft_source, draft_terminal_paths] on (the view in its generation, the \
+             same view once the gate left it, a view taken after)"
+        );
+    }
+
+    /// A read a tenant runs on a view refuses the view of another tenant as
+    /// one that is not current, though that view is current for its own
+    /// tenant, and answers its own view with the root that view pins.
+    #[test]
+    fn a_tenant_refuses_to_read_through_another_tenants_view() {
+        let (ours, theirs) = (fixture(), fixture());
+        let own = ours.tenant.read_view().expect("a filled cell");
+        let foreign = theirs.tenant.read_view().expect("a filled cell");
+        let root = ours
+            .tenant
+            .workspace_entry(&own)
+            .map(|entry| entry.root)
+            .expect("the tenant's own view");
+        assert_eq!(
+            (
+                root,
+                told(foreign.still_current()),
+                told(ours.tenant.workspace_entry(&foreign)),
+                told(theirs.tenant.workspace_entry(&foreign))
+            ),
+            (
+                ours.workspace.root().to_string_lossy().into_owned(),
+                "current",
+                "busy",
+                "current"
+            ),
+            "(the root our own view answers, their view's check, our read on their view, their \
+             read on it)"
+        );
+    }
+}

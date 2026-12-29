@@ -543,16 +543,17 @@ pub(crate) mod test_support {
         ));
         let reopen_owed = Arc::new(AtomicBool::new(false));
         AppState {
-            library,
             unserve: chan_library::UnserveScope::Unsupported,
             workspace_root: workspace_root.clone(),
             workspace: crate::path_gate::TenantWorkspace::assemble(
                 Arc::clone(&workspace_cell),
+                library.clone(),
                 Arc::clone(&gate),
                 Arc::clone(&doc_sessions),
                 Arc::clone(&scene_sessions),
                 Arc::clone(&reopen_owed),
             ),
+            library,
             workspace_cell,
             token: None,
             prefix: Arc::from(""),

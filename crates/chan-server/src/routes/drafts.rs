@@ -22,12 +22,12 @@ use crate::bulk_transfer::{
 use crate::error::{err, err_code, err_from, err_state, path_busy_response};
 use crate::extract::{Json, Query};
 use crate::path_gate::doc_sessions::Destination;
+use crate::path_gate::read::{DraftSource, ReadRefused, WorkspaceReadView};
 use crate::path_gate::{Busy, ExclusiveLease, Lease, Op, Refused, ADMISSION_WAIT};
 use crate::routes::files::MutationWindowQuery;
 use crate::routes::files::{
     draft_event, editors_closing, editors_frozen_response, FileIdentity, FileRoot,
 };
-use crate::routes::workspace::{workspace_warnings, WorkspaceWarning};
 use crate::routes::{run_blocking, run_to_end, DropOnPool, PoolJobFailed};
 use crate::self_writes::SelfWriteReservation;
 use crate::state::{AppState, FencedPaths, MutationPaths};
@@ -79,6 +79,26 @@ fn draft_id_from_identity(source: &FileIdentity) -> Result<&str, chan_workspace:
         .ok_or(chan_workspace::ChanError::PathEscape)
 }
 
+/// The draft file `source` names, for a read of it: its draft's name and the
+/// lifetime id the request holds, or the refusal of a source that names no
+/// draft file.
+fn draft_source(source: &FileIdentity) -> Result<DraftSource<'_>, chan_workspace::ChanError> {
+    Ok(DraftSource {
+        name: draft_name_from_identity(source)?,
+        id: draft_id_from_identity(source)?,
+        path: &source.path,
+    })
+}
+
+/// The answer to a draft read that has none: the cell's refusal where the
+/// read's view is no longer the cell's own, else the read's own error.
+fn refused_read(refused: &ReadRefused<chan_workspace::ChanError>) -> Response {
+    match refused {
+        ReadRefused::Stale(error) => err_state(error),
+        ReadRefused::Failed(error) => err_from(error),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct DraftPathPayload {
     /// Any path inside the draft directory, usually
@@ -119,20 +139,6 @@ struct TaggedDraftCreateResponse {
     #[serde(flatten)]
     base: DraftCreateResponse,
     primary: FileIdentity,
-}
-
-#[derive(Serialize)]
-struct DraftListRow {
-    name: String,
-    primary: FileIdentity,
-    has_attachments: bool,
-    busy: bool,
-}
-
-#[derive(Serialize)]
-struct DraftListResponse {
-    drafts: Vec<DraftListRow>,
-    warnings: Vec<WorkspaceWarning>,
 }
 
 #[derive(Deserialize)]
@@ -213,151 +219,15 @@ pub(crate) fn draft_seed_for_body(body: &[u8]) -> Result<&'static str, String> {
 
 /// List healthy sidecar drafts and their non-fatal preflight warnings in one read.
 pub async fn api_list_drafts(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    let result = run_blocking("list drafts", move || list_drafts_sync(&workspace)).await;
+    let result = run_blocking("list drafts", move || view.draft_rows()).await;
     match result {
         Ok(Ok(out)) => Json(out).into_response(),
-        Ok(Err(error)) => err_from(&error),
+        Ok(Err(refused)) => refused_read(&refused),
         Err(failed) => failed.into_response(),
-    }
-}
-
-fn list_drafts_sync(
-    workspace: &Arc<chan_workspace::Workspace>,
-) -> Result<DraftListResponse, chan_workspace::ChanError> {
-    let mut warnings = workspace_warnings(workspace);
-    if warnings
-        .iter()
-        .any(|warning| warning.kind == "draft_preflight_failed")
-    {
-        return Ok(DraftListResponse {
-            drafts: Vec::new(),
-            warnings,
-        });
-    }
-    let mut drafts = Vec::new();
-    for draft in workspace.list_drafts()? {
-        if warnings.iter().any(|warning| {
-            warning.kind == "broken_draft"
-                && warning.draft_name.as_deref() == Some(draft.name.as_str())
-        }) {
-            continue;
-        }
-        let id = match workspace.draft_id(&draft.name) {
-            Ok(id) => id,
-            Err(chan_workspace::ChanError::NotFound(_)) => continue,
-            Err(error) => {
-                warnings.push(broken_row_warning(&draft, error)?);
-                continue;
-            }
-        };
-        let pin = match workspace.pin_draft(&draft.name, &id) {
-            Ok(pin) => pin,
-            Err(
-                chan_workspace::ChanError::StaleDraft { .. }
-                | chan_workspace::ChanError::BusyDraft { .. },
-            ) => {
-                // A row can disappear or be replaced after enumeration.
-                // Only the same still-present lifetime can be closing.
-                match workspace.draft_id(&draft.name) {
-                    Ok(current) if current == id => {
-                        drafts.push(busy_draft_row(workspace, &draft, id));
-                    }
-                    Ok(_) | Err(chan_workspace::ChanError::NotFound(_)) => {}
-                    Err(error) => warnings.push(broken_row_warning(&draft, error)?),
-                }
-                continue;
-            }
-            Err(chan_workspace::ChanError::NotFound(_)) => continue,
-            Err(error) => {
-                warnings.push(broken_row_warning(&draft, error)?);
-                continue;
-            }
-        };
-        let info = match pin.workspace().inspect_draft(&draft.name) {
-            Ok(info) => info,
-            Err(chan_workspace::ChanError::NotFound(_)) => continue,
-            Err(error) => {
-                warnings.push(draft_row_warning(
-                    &draft,
-                    "broken_draft",
-                    error.to_string(),
-                    Some(FileIdentity::draft(draft.name.clone(), id)),
-                ));
-                continue;
-            }
-        };
-        drafts.push(DraftListRow {
-            primary: FileIdentity::draft(format!("{}/{}", draft.name, info.primary_path), id),
-            name: draft.name,
-            has_attachments: info.has_attachments,
-            busy: false,
-        });
-    }
-    Ok(DraftListResponse { drafts, warnings })
-}
-
-fn busy_draft_row(
-    workspace: &chan_workspace::Workspace,
-    draft: &chan_workspace::DraftRef,
-    id: String,
-) -> DraftListRow {
-    // Inspection is a read and takes no draft permit. If the closing
-    // lifecycle has already moved the files, the bare-name source still
-    // carries the lifetime the client needs to keep its tab alive.
-    let (path, has_attachments) = match workspace.inspect_draft(&draft.name) {
-        Ok(info) => (
-            format!("{}/{}", draft.name, info.primary_path),
-            info.has_attachments,
-        ),
-        Err(_) => (draft.name.clone(), false),
-    };
-    DraftListRow {
-        name: draft.name.clone(),
-        primary: FileIdentity::draft(path, id),
-        has_attachments,
-        busy: true,
-    }
-}
-
-/// Classify a failed read of one row. A broken draft is that draft's own
-/// fault and becomes its warning, named by its bare-name source so the
-/// client can discard it. Any other error is the workspace's, such as a
-/// missing or unreachable root, and fails the list as a whole.
-fn broken_row_warning(
-    draft: &chan_workspace::DraftRef,
-    error: chan_workspace::ChanError,
-) -> Result<WorkspaceWarning, chan_workspace::ChanError> {
-    match error {
-        chan_workspace::ChanError::DraftBroken { .. } => Ok(draft_row_warning(
-            draft,
-            "broken_draft",
-            error.to_string(),
-            Some(FileIdentity {
-                root: FileRoot::Draft,
-                path: draft.name.clone(),
-                draft_id: None,
-            }),
-        )),
-        error => Err(error),
-    }
-}
-
-fn draft_row_warning(
-    draft: &chan_workspace::DraftRef,
-    kind: &'static str,
-    message: String,
-    source: Option<FileIdentity>,
-) -> WorkspaceWarning {
-    WorkspaceWarning {
-        kind,
-        path: draft.abs.to_string_lossy().into_owned(),
-        message,
-        source,
-        draft_name: Some(draft.name.clone()),
     }
 }
 
@@ -366,39 +236,51 @@ pub async fn api_draft_terminal_paths(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DraftTerminalPathsPayload>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     let result = run_blocking("draft terminal paths", move || {
-        terminal_paths_sync(&workspace, payload.sources)
+        terminal_paths_sync(&view, payload.sources)
     })
     .await;
     match result {
         Ok(Ok(out)) => Json(out).into_response(),
-        Ok(Err(error)) => err_from(&error),
+        Ok(Err(refused)) => refused_read(&refused),
         Err(failed) => failed.into_response(),
     }
 }
 
 fn terminal_paths_sync(
-    workspace: &Arc<chan_workspace::Workspace>,
+    view: &WorkspaceReadView,
     sources: Vec<FileIdentity>,
-) -> Result<DraftTerminalPathsResponse, chan_workspace::ChanError> {
-    let mut paths = Vec::with_capacity(sources.len());
-    for source in sources {
-        let name = draft_name_from_identity(&source)?;
-        let id = draft_id_from_identity(&source)?;
-        let pin = workspace.pin_draft(name, id)?;
-        let absolute = pin
-            .workspace()
-            .draft_files()?
-            .terminal_path(&source.path, pin.id())?;
-        paths.push(DraftTerminalPath {
-            source,
-            absolute_path: absolute.to_string_lossy().into_owned(),
-        });
+) -> Result<DraftTerminalPathsResponse, ReadRefused<chan_workspace::ChanError>> {
+    // The sources are taken in order, and the first that is refused is the
+    // answer: one that names no draft file ends the request only once
+    // every source before it has resolved.
+    let mut named = Vec::with_capacity(sources.len());
+    let mut invalid = None;
+    for source in &sources {
+        match draft_source(source) {
+            Ok(source) => named.push(source),
+            Err(error) => {
+                invalid = Some(error);
+                break;
+            }
+        }
     }
+    let absolute = view.draft_terminal_paths(&named)?;
+    if let Some(error) = invalid {
+        return Err(ReadRefused::Failed(error));
+    }
+    let paths = sources
+        .into_iter()
+        .zip(absolute)
+        .map(|(source, absolute_path)| DraftTerminalPath {
+            source,
+            absolute_path,
+        })
+        .collect();
     Ok(DraftTerminalPathsResponse { paths })
 }
 
@@ -542,18 +424,18 @@ pub async fn api_inspect_draft(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<TaggedDraftSourcePayload>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     let result = run_blocking("inspect draft", move || {
-        inspect_draft_sync(&workspace, &payload.source)
+        inspect_draft_sync(&view, &payload.source)
     })
     .await;
 
     match result {
         Ok(Ok(out)) => Json(out).into_response(),
-        Ok(Err(e)) => err_from(&e),
+        Ok(Err(refused)) => refused_read(&refused),
         Err(failed) => failed.into_response(),
     }
 }
@@ -624,16 +506,12 @@ pub async fn api_promote_draft(
 }
 
 fn inspect_draft_sync(
-    workspace: &Arc<chan_workspace::Workspace>,
+    view: &WorkspaceReadView,
     source: &FileIdentity,
-) -> Result<TaggedDraftInspectResponse, chan_workspace::ChanError> {
-    let name = draft_name_from_identity(source)?;
-    let id = draft_id_from_identity(source)?;
-    let pin = workspace.pin_draft(name, id)?;
-    pin.workspace()
-        .draft_files()?
-        .check_file(&source.path, id)?;
-    let info = pin.workspace().inspect_draft(name)?;
+) -> Result<TaggedDraftInspectResponse, ReadRefused<chan_workspace::ChanError>> {
+    let named = draft_source(source).map_err(ReadRefused::Failed)?;
+    let (name, id) = (named.name, named.id);
+    let info = view.inspect_draft_source(named)?;
     let primary = FileIdentity::draft(format!("{name}/{}", info.primary_path), id.to_string());
     Ok(TaggedDraftInspectResponse {
         base: DraftInspectResponse {
@@ -2355,7 +2233,7 @@ mod tests {
 
     #[test]
     fn inspect_draft_sync_reports_workspace_shape() {
-        let (_cfg, _root, workspace) = make_workspace();
+        let (cfg, _root, workspace) = make_workspace();
         workspace.create_draft_dir("untitled-1").unwrap();
         let id = workspace.draft_id("untitled-1").unwrap();
         workspace
@@ -2370,7 +2248,11 @@ mod tests {
             .unwrap();
 
         let source = FileIdentity::draft("untitled-1/draft.md".into(), id.clone());
-        let out = inspect_draft_sync(&workspace, &source).unwrap();
+        let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        let view = crate::path_gate::TenantWorkspace::test_over(library, workspace.clone())
+            .read_view()
+            .unwrap();
+        let out = inspect_draft_sync(&view, &source).unwrap();
 
         assert_eq!(out.base.name, "untitled-1");
         assert_eq!(out.base.path, "untitled-1/draft.md");
@@ -2787,41 +2669,6 @@ mod tests {
         assert_eq!(healthy["busy"], false);
         assert_eq!(healthy["primary"], second["primary"]);
         assert!(list["warnings"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn only_a_broken_draft_becomes_its_rows_warning() {
-        let draft = chan_workspace::DraftRef {
-            name: "untitled".into(),
-            abs: "/sidecar/Drafts/untitled".into(),
-        };
-        let broken = chan_workspace::ChanError::DraftBroken {
-            name: "untitled".into(),
-            message: "draft identity is unavailable".into(),
-        };
-        let warning = broken_row_warning(&draft, broken).unwrap();
-        assert_eq!(warning.draft_name.as_deref(), Some("untitled"));
-        let wire = serde_json::to_value(&warning).unwrap();
-        assert_eq!(wire["kind"], "broken_draft");
-        assert_eq!(wire["path"], "/sidecar/Drafts/untitled");
-        assert_eq!(
-            wire["source"],
-            serde_json::json!({"root": "draft", "path": "untitled"})
-        );
-
-        let missing = chan_workspace::ChanError::WorkspaceRootMissing("/gone".into());
-        assert!(matches!(
-            broken_row_warning(&draft, missing),
-            Err(chan_workspace::ChanError::WorkspaceRootMissing(_))
-        ));
-        let unavailable = chan_workspace::ChanError::RootUnavailable {
-            path: "/stalled".into(),
-            reason: "transport endpoint is not connected".into(),
-        };
-        assert!(matches!(
-            broken_row_warning(&draft, unavailable),
-            Err(chan_workspace::ChanError::RootUnavailable { .. })
-        ));
     }
 
     #[tokio::test]

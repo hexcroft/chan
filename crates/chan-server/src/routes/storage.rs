@@ -1867,6 +1867,77 @@ mod tests {
         state.try_workspace().expect("new workspace generation");
     }
 
+    /// A view kept across a reset pins its workspace, so the reset answers
+    /// busy and puts that workspace back, with a fresh indexer and in the
+    /// generation its first root fence began. The kept view pins the very
+    /// workspace the cell holds again and is still not current: each trusted
+    /// read through it answers as the cell's busy refusal does, where the
+    /// same reads answered before the reset and answer on a view taken after
+    /// it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_kept_across_a_busy_reset_is_not_current_for_the_workspace_put_back() {
+        use crate::path_gate::read::{ReadRefused, WorkspaceReadView};
+        use crate::state::StateAccessError;
+
+        /// What `view` answers: (the draft store's warnings, the drafts
+        /// list).
+        fn reads(view: &WorkspaceReadView) -> (&'static str, &'static str) {
+            let warnings = match view.workspace_warnings() {
+                Ok(_) => "read",
+                Err(StateAccessError::Busy) => "busy",
+                Err(_) => "another refusal",
+            };
+            let drafts = match view.draft_rows() {
+                Ok(_) => "read",
+                Err(ReadRefused::Stale(StateAccessError::Busy)) => "busy",
+                Err(_) => "another refusal",
+            };
+            (warnings, drafts)
+        }
+
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let generation = state.gate.test_generation();
+        let kept = state
+            .workspace
+            .read_view()
+            .expect("a view before the reset");
+        let before = reads(&kept);
+
+        let busy = crate::path_gate::top_level(api_storage_reset(
+            State(state.clone()),
+            Json(ResetBody {
+                mode: ResetModeView::Workspace,
+            }),
+        ))
+        .await;
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+
+        let restored = state.try_workspace().expect("restored workspace");
+        let fresh = state.workspace.read_view().expect("a view after the reset");
+        assert_eq!(
+            (
+                before,
+                kept.test_same_workspace(&restored),
+                state.gate.test_generation() - generation,
+                reads(&kept),
+                fresh.test_same_workspace(&restored),
+                reads(&fresh),
+            ),
+            (
+                ("read", "read"),
+                true,
+                1,
+                ("busy", "busy"),
+                true,
+                ("read", "read")
+            ),
+            "(the kept view's reads before the reset, the kept view pins the workspace put \
+             back, the generations the reset began, the kept view's reads after it, a new view \
+             pins that workspace, the new view's reads)"
+        );
+    }
+
     /// How long a reference upgraded beside a route's drop is kept once the
     /// route has dropped its own and waits for the workspace's last owner.
     /// That wait is lengthened past any host's cost for the fixtures that
@@ -3460,8 +3531,10 @@ mod tests {
             sentence.contains(place.to_str().unwrap()) && sentence.contains("remove"),
             "{sentence}"
         );
-        let workspace = state.try_workspace().unwrap();
-        let warnings: Vec<_> = super::super::workspace::recovery_warnings(&state, &workspace)
+        let view = state.workspace.read_view().unwrap();
+        let warnings: Vec<_> = view
+            .recovery_warnings()
+            .unwrap()
             .into_iter()
             .map(|warning| (warning.kind, warning.path))
             .collect();

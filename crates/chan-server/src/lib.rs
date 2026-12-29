@@ -1249,17 +1249,18 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     ));
     let reopen_owed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let state = Arc::new(AppState {
-        // The host's live registry handle, shared by every tenant: a terminal
-        // has no workspace of its own, but `/api/config` still joins the
-        // library's workspace list and transfer cap into the global view.
-        library,
         workspace: path_gate::TenantWorkspace::assemble(
             workspace_cell.clone(),
+            library.clone(),
             Arc::clone(&gate),
             Arc::clone(&doc_sessions),
             Arc::clone(&scene_sessions),
             Arc::clone(&reopen_owed),
         ),
+        // The host's live registry handle, shared by every tenant: a terminal
+        // has no workspace of its own, but `/api/config` still joins the
+        // library's workspace list and transfer cap into the global view.
+        library,
         workspace_root,
         unserve: unserve_scope,
         workspace_cell: workspace_cell.clone(),
