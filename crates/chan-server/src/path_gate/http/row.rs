@@ -12,8 +12,8 @@
 //! picks the operation its admit is for. The marker also says what the row
 //! holds of its context's ticket, and a row that may run a typed operation
 //! holds the ticket itself: consuming the row for an operation
-//! ([`Row::admit`], [`Row::admit_arm`]) is the one way to an admit of an
-//! HTTP request.
+//! ([`Row::admit`], [`Row::admit_arm`], [`Row::by_tenant`]) is the one way
+//! to an admit of an HTTP request.
 //!
 //! A row whose effect has several arms is consumed by its endpoint's
 //! resolver ([`Row::resolve`]): the one implementation of
@@ -23,6 +23,13 @@
 //! its table states: with the admit of the arm's operation, for which the
 //! row's ticket is spent ([`Row::admit_arm`]), or, for an arm that runs
 //! none, with nothing ([`Row::leave`]).
+//!
+//! A handler that two tenants mount, one as a row of one operation and the
+//! other as a row with no workspace effect, has a resolver too. Its row
+//! holds a ticket or none, as its tenant's row is issued one, and the
+//! resolver takes it by the tenant it was extracted on
+//! ([`Row::by_tenant`]): the operation's admit comes of the row that runs
+//! the operation, and of no other.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -108,8 +115,9 @@ mod sealed {
         /// rows are gated rows of one operation.
         const SINGLE: Option<OpId>;
         /// What a row of the endpoint holds of its context's ticket: the
-        /// ticket itself where every one of those rows holds one, and
-        /// nothing where none of them does.
+        /// ticket itself where every one of those rows holds one, nothing
+        /// where none of them does, and a ticket or none where the tenants
+        /// that mount the handler differ in it.
         type Ticket: Hold;
     }
 
@@ -133,6 +141,14 @@ mod sealed {
             ticket.is_none().then_some(())
         }
     }
+
+    /// A ticket or none, as the row's context has it: extraction has
+    /// already held the context to what its row's effect issues.
+    impl Hold for Option<GateTicket> {
+        fn of(ticket: Option<GateTicket>) -> Option<Self> {
+            Some(ticket)
+        }
+    }
 }
 
 /// The marker of one route a handler serves, named by the handler's
@@ -154,8 +170,9 @@ pub(super) mod resolver {
 
     use super::{Endpoint, Row};
 
-    /// The resolver of an endpoint whose rows have several arms: how a
-    /// request to one of them is sent down the arm it names.
+    /// The resolver of an endpoint whose rows have several arms, or
+    /// differ by the tenant that mounts them: how a request to one of
+    /// them is sent down its arm.
     pub trait Resolver: Endpoint {
         /// What of the request picks the arm, and what the arm runs on.
         type Input;
@@ -168,9 +185,10 @@ pub(super) mod resolver {
     }
 }
 
-/// An endpoint whose rows have several arms: its row is consumed by
-/// [`Row::resolve`], which runs the endpoint's resolver. Every marker with
-/// a [`resolver::Resolver`] is one, and no other.
+/// An endpoint whose rows have several arms, or differ by the tenant that
+/// mounts them: its row is consumed by [`Row::resolve`], which runs the
+/// endpoint's resolver. Every marker with a [`resolver::Resolver`] is one,
+/// and no other.
 pub(crate) trait Resolves: Endpoint + resolver::Resolver {}
 
 impl<E: resolver::Resolver> Resolves for E {}
@@ -264,6 +282,60 @@ impl sealed::Bound for PostTerminalFsUpload {
 }
 
 impl Endpoint for PostTerminalFsUpload {}
+
+/// `PUT /api/session` as both tenants mount it: a workspace tenant's row
+/// runs a typed operation and holds a ticket, and a terminal tenant's runs
+/// none and holds none.
+pub(crate) struct PutSession(());
+
+impl sealed::Bound for PutSession {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[
+        (
+            TenantTable::Workspace,
+            RowKey {
+                verb: Verb::Put,
+                path: "/api/session",
+            },
+        ),
+        (
+            TenantTable::Terminal,
+            RowKey {
+                verb: Verb::Put,
+                path: "/api/session",
+            },
+        ),
+    ];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = Option<GateTicket>;
+}
+
+impl Endpoint for PutSession {}
+
+/// `DELETE /api/session` as both tenants mount it, as [`PutSession`] is.
+pub(crate) struct DeleteSession(());
+
+impl sealed::Bound for DeleteSession {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[
+        (
+            TenantTable::Workspace,
+            RowKey {
+                verb: Verb::Delete,
+                path: "/api/session",
+            },
+        ),
+        (
+            TenantTable::Terminal,
+            RowKey {
+                verb: Verb::Delete,
+                path: "/api/session",
+            },
+        ),
+    ];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = Option<GateTicket>;
+}
+
+impl Endpoint for DeleteSession {}
 
 /// `POST /api/index/rebuild` on a workspace tenant.
 pub(crate) struct PostIndexRebuild(());
@@ -683,10 +755,12 @@ impl<E: Endpoint> FromRequestParts<Arc<AppState>> for Row<E> {
         if !E::ROWS.contains(&(table, row)) {
             return Err(unticketed("the context is another row's"));
         }
-        // Whatever the endpoint holds, a row whose effect may run a typed
-        // operation has its ticket.
-        if effect.ticketed() && ticket.is_none() {
-            return Err(unticketed("the row's context holds no ticket"));
+        // Whatever the endpoint holds, a context holds a ticket exactly
+        // where its row's effect may run a typed operation.
+        if ticket.is_some() != effect.ticketed() {
+            return Err(unticketed(
+                "the context's ticket is not what its row's effect issues",
+            ));
         }
         if let Some(ticket) = &ticket {
             if !own(&ticket.binding.gate) || ticket.row != row {
@@ -788,11 +862,12 @@ fn unclassified_branch(table: TenantTable, row: RowKey, branch: Branch, nonce: N
     )
 }
 
-/// A row, consumed: what [`Row::admit`] and [`Row::admit_arm`] hand over
-/// for the admit, with what the row's ticket held, which is consumed for
-/// it. Only this module builds one, its last field being private to it,
-/// and only from a row it extracted, so an admit of an HTTP request is
-/// always made from the ticket that request's mint issued.
+/// A row, consumed: what [`Row::admit`], [`Row::admit_arm`] and
+/// [`Row::by_tenant`] hand over for the admit, with what the row's ticket
+/// held, which is consumed for it. Only this module builds one, its last
+/// field being private to it, and only from a row it extracted, so an
+/// admit of an HTTP request is always made from the ticket that request's
+/// mint issued.
 pub(in crate::path_gate) struct Spent {
     pub(in crate::path_gate) table: TenantTable,
     /// The branch the row's resolver took; none for a row of one operation.
@@ -876,6 +951,78 @@ impl<E: Resolves + sealed::Bound<Ticket = GateTicket>> Row<E> {
     }
 }
 
+/// The arms of an endpoint that a workspace tenant mounts as a row of the
+/// operation `O` and a terminal tenant as a row with no workspace effect:
+/// the sum of both tenants' rows.
+pub(crate) enum ByTenant<O: HttpOp> {
+    /// The workspace tenant's row: the operation's admit, on the input.
+    Workspace(Admit<O>),
+    /// The terminal tenant's row: the input, back in the handler's hands.
+    Terminal(O::Input),
+    /// The row is neither: its answer.
+    Refused(Response),
+}
+
+impl<E: Resolves + sealed::Bound<Ticket = Option<GateTicket>>> Row<E> {
+    /// Consume the row as the tenant it was extracted on mounts it. A row
+    /// whose effect is the operation `O` gives the admit of `O` on `input`,
+    /// made from the row's ticket as [`Row::admit`] makes it. A row with no
+    /// workspace effect, which holds no ticket, gives `input` back.
+    ///
+    /// The two are rows of two tables and not arms of one row, so no branch
+    /// is taken and none is recorded.
+    ///
+    /// Refused, 500 `unclassified branch`, where the row is neither: its
+    /// effect is another operation, or a kind of effect this way out does
+    /// not serve. A ticket the row holds is then dropped unspent.
+    pub(in crate::path_gate) fn by_tenant<O: HttpOp>(self, input: O::Input) -> ByTenant<O> {
+        match (self.effect, self.ticket) {
+            (RouteEffect::Gated(op), Some(GateTicket { binding, row })) if op == O::ID => {
+                ByTenant::Workspace(Admit::from_row(
+                    Spent {
+                        table: self.table,
+                        branch: None,
+                        nonce: self.nonce,
+                        row,
+                        gate: binding.gate,
+                        generation: binding.generation,
+                        _built_here: (),
+                    },
+                    input,
+                ))
+            }
+            (RouteEffect::Control, None) => ByTenant::Terminal(input),
+            (
+                RouteEffect::Gated(_)
+                | RouteEffect::Mixed(_)
+                | RouteEffect::Read
+                | RouteEffect::External(_)
+                | RouteEffect::Control
+                | RouteEffect::Static
+                | RouteEffect::HostAdmin,
+                _,
+            ) => ByTenant::Refused(unclassified_tenant(self.table, self.row, O::ID, self.nonce)),
+        }
+    }
+}
+
+/// The answer to a resolver that took its row by tenant for `op` where the
+/// row neither runs `op` nor is a row with no workspace effect.
+fn unclassified_tenant(table: TenantTable, row: RowKey, op: OpId, nonce: Nonce) -> Response {
+    tracing::error!(
+        ?table,
+        verb = ?row.verb,
+        path = row.path,
+        ?op,
+        nonce = nonce.0,
+        "row taken by tenant that neither runs the operation nor has no workspace effect"
+    );
+    crate::error::err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unclassified branch".into(),
+    )
+}
+
 #[cfg(test)]
 impl<E: Endpoint> Row<E> {
     /// Note in the tenant's witness log that the row is consumed for
@@ -928,6 +1075,38 @@ impl<E: Endpoint + sealed::Bound<Ticket = GateTicket>> Row<E> {
 }
 
 #[cfg(test)]
+impl<E: Endpoint + sealed::Bound<Ticket = Option<GateTicket>>> Row<E> {
+    /// The row of `E` on `table` as a request to `state`'s tenant holds it
+    /// once that row's mint has issued its context and the extractor has
+    /// taken it: the effect the table states, a fresh nonce, and, where the
+    /// effect may run a typed operation, a ticket of the tenant's own gate
+    /// in the generation the gate is in now. It serves the tests that call
+    /// a handler both tenants mount as a plain function, where no router
+    /// mints for them.
+    pub(crate) fn test_minted_on(state: &Arc<AppState>, table: TenantTable) -> Self {
+        let Some(&(_, row)) = E::ROWS.iter().find(|(of, _)| *of == table) else {
+            panic!("the endpoint has no row on {table:?}");
+        };
+        let effect = crate::route_authority::row(table.rows(), row.verb, row.path)
+            .expect("the endpoint's row is a row of its table")
+            .3;
+        let gate = &state.workspace.gate;
+        let ticket = effect.ticketed().then(|| {
+            let (generation, _open) = gate.sampled();
+            GateTicket::mint(Arc::downgrade(gate), generation, row)
+        });
+        Self {
+            table,
+            row,
+            effect,
+            nonce: Nonce::draw(),
+            ticket,
+            state: Arc::clone(state),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::any::TypeId;
 
@@ -937,32 +1116,53 @@ mod tests {
     use axum::response::IntoResponse;
     use tower::ServiceExt;
 
-    use super::super::super::op::{ReadDraft, ReadFile, Source};
+    use super::super::super::op::{ReadDraft, ReadFile, SessionDelete, Source};
     use super::super::super::witness::BranchRecord;
     use super::super::files::{GetFsPathInput, ReadFileQuery};
     use super::super::test_support::issued;
     use super::super::Assembly;
     use super::*;
     use crate::route_authority::{self, RouteRow};
+    use crate::routes::sessions::SessionQuery;
     use crate::state::test_support::make_test_state;
 
+    /// What a marker's row holds of its context's ticket.
+    enum Holds {
+        /// The ticket itself.
+        Ticket,
+        /// Nothing.
+        Nothing,
+        /// A ticket or none, as the context has it.
+        Either,
+    }
+
     /// What one endpoint marker claims: its rows, the one operation they
-    /// run, whether its row holds a ticket, and whether a resolver answers
+    /// run, what its row holds of a ticket, and whether a resolver answers
     /// its rows.
     struct Claim {
         name: &'static str,
         rows: &'static [(TenantTable, RowKey)],
         single: Option<OpId>,
-        ticket: bool,
+        holds: Holds,
         resolves: bool,
     }
 
     fn claim<E: Endpoint>(name: &'static str) -> Claim {
+        let held = TypeId::of::<E::Ticket>();
+        let holds = if held == TypeId::of::<GateTicket>() {
+            Holds::Ticket
+        } else if held == TypeId::of::<()>() {
+            Holds::Nothing
+        } else if held == TypeId::of::<Option<GateTicket>>() {
+            Holds::Either
+        } else {
+            panic!("{name} holds what no row holds of a ticket");
+        };
         Claim {
             name,
             rows: E::ROWS,
             single: E::SINGLE,
-            ticket: TypeId::of::<E::Ticket>() == TypeId::of::<GateTicket>(),
+            holds,
             resolves: false,
         }
     }
@@ -991,6 +1191,8 @@ mod tests {
             resolving::<PutFsPath>("PutFsPath"),
             resolving::<PostFsUpload>("PostFsUpload"),
             resolving::<PostTerminalFsUpload>("PostTerminalFsUpload"),
+            resolving::<PutSession>("PutSession"),
+            resolving::<DeleteSession>("DeleteSession"),
             claim::<PostReportsEnable>("PostReportsEnable"),
             claim::<PostReportsDisable>("PostReportsDisable"),
             claim::<PatchScreensaverState>("PatchScreensaverState"),
@@ -1022,11 +1224,30 @@ mod tests {
         route_authority::row(table.rows(), key.verb, key.path)
     }
 
+    /// Whether `effects` are the rows of one handler as two tenants mount
+    /// it, which its resolver takes by tenant: the workspace's row of one
+    /// operation and the terminal's row with no workspace effect.
+    fn of_two_tenants(effects: &[(TenantTable, RouteEffect)]) -> bool {
+        matches!(
+            effects,
+            [
+                (TenantTable::Workspace, RouteEffect::Gated(_)),
+                (TenantTable::Terminal, RouteEffect::Control)
+            ] | [
+                (TenantTable::Terminal, RouteEffect::Control),
+                (TenantTable::Workspace, RouteEffect::Gated(_))
+            ]
+        )
+    }
+
     /// Each declared marker claims rows its table holds, and no row is
     /// claimed by two markers. A marker of one operation claims rows whose
-    /// effect is that gated operation, a marker with a resolver claims rows
-    /// of several arms, and a marker's row holds a ticket exactly where a
-    /// request to each of its rows is issued one.
+    /// effect is that gated operation. A marker's row holds the ticket
+    /// itself where a request to every one of its rows is issued one,
+    /// nothing where a request to none of them is, and a ticket or none
+    /// only where its rows differ in it. A marker with a resolver claims
+    /// rows of several arms each, or the two rows of one handler on two
+    /// tenants.
     #[test]
     fn every_declared_endpoint_claims_rows_of_its_operation() {
         let declared = declared();
@@ -1036,11 +1257,12 @@ mod tests {
             name,
             rows,
             single,
-            ticket,
+            holds,
             resolves,
         } in declared
         {
             assert!(!rows.is_empty(), "{name} claims no row");
+            let mut effects = Vec::new();
             for &(table, key) in rows {
                 let Some(row) = table_row(table, key) else {
                     panic!("{name} claims {key:?}, which {table:?} does not hold");
@@ -1053,65 +1275,47 @@ mod tests {
                     );
                     assert!(row.3.ticketed(), "{name}: {key:?} holds no ticket");
                 }
-                if resolves {
-                    assert!(
-                        matches!(row.3, RouteEffect::Mixed(_)),
-                        "{name}: {key:?} of {table:?} has no arms to resolve"
-                    );
-                }
-                assert_eq!(
-                    ticket,
-                    row.3.ticketed(),
-                    "{name}: {key:?} of {table:?} is issued what the marker's row does not hold"
-                );
                 assert!(
                     !claimed.contains(&(table, key)),
                     "{key:?} of {table:?} is claimed twice"
                 );
                 claimed.push((table, key));
+                effects.push((table, row.3));
+            }
+            let issued = effects
+                .iter()
+                .filter(|(_, effect)| effect.ticketed())
+                .count();
+            match holds {
+                Holds::Ticket => assert_eq!(
+                    issued,
+                    effects.len(),
+                    "{name} holds a ticket that a request to one of its rows is not issued"
+                ),
+                Holds::Nothing => assert_eq!(
+                    issued, 0,
+                    "{name} holds nothing of a ticket that a request to one of its rows is issued"
+                ),
+                Holds::Either => assert!(
+                    0 < issued && issued < effects.len(),
+                    "{name} holds a ticket or none, and its rows do not differ in it"
+                ),
+            }
+            if resolves {
+                let several_arms = effects
+                    .iter()
+                    .all(|(_, effect)| matches!(effect, RouteEffect::Mixed(_)));
+                assert!(
+                    several_arms || of_two_tenants(&effects),
+                    "{name} has a resolver, and its rows neither have several arms each nor are \
+                     one handler's on two tenants"
+                );
             }
         }
     }
 
     const REBUILD: &str = "/api/index/rebuild";
     const SESSION: &str = "/api/session";
-
-    /// `PUT /api/session` as both tenants mount it: the workspace's row runs
-    /// a typed operation and holds a ticket, and the terminal's holds none.
-    /// No handler extracts this row, so the marker is declared here, for
-    /// these tests alone: over both rows, holding a ticket where the row's
-    /// context has one.
-    struct PutSession(());
-
-    impl sealed::Bound for PutSession {
-        const ROWS: &'static [(TenantTable, RowKey)] = &[
-            (
-                TenantTable::Workspace,
-                RowKey {
-                    verb: Verb::Put,
-                    path: SESSION,
-                },
-            ),
-            (
-                TenantTable::Terminal,
-                RowKey {
-                    verb: Verb::Put,
-                    path: SESSION,
-                },
-            ),
-        ];
-        const SINGLE: Option<OpId> = None;
-        type Ticket = Option<GateTicket>;
-    }
-
-    impl Endpoint for PutSession {}
-
-    /// A ticket or none, as the row's context has it.
-    impl sealed::Hold for Option<GateTicket> {
-        fn of(ticket: Option<GateTicket>) -> Option<Self> {
-            Some(ticket)
-        }
-    }
 
     /// The extensions of a request to `verb` on `path`, as the row's own
     /// mint leaves them for the handler.
@@ -1276,6 +1480,52 @@ mod tests {
             panic!("the row's own minted context is taken");
         };
         assert!(row.ticket.is_some(), "the workspace's row holds its ticket");
+    }
+
+    /// A context of a row whose effect runs no typed operation is refused
+    /// where it holds a ticket, though the endpoint's rows hold a ticket or
+    /// none: extraction itself refuses it, before any way out of the row
+    /// could. No mint issues such a context, so this test builds it itself:
+    /// the terminal's session row, with a ticket of the extracting tenant's
+    /// own gate, minted for that very row in the gate's present generation.
+    #[tokio::test]
+    async fn a_context_of_a_row_that_runs_no_operation_with_a_ticket_is_refused() {
+        let state = make_test_state(false);
+        let row = RowKey {
+            verb: Verb::Put,
+            path: SESSION,
+        };
+        let effect = table_row(TenantTable::Terminal, row)
+            .expect("the terminal table holds the row")
+            .3;
+        assert!(!effect.ticketed());
+        let gate = &state.workspace.gate;
+        let context = |ticket: Option<GateTicket>| {
+            let mut extensions = Extensions::new();
+            extensions.insert(TicketSlot::holding(RowContext {
+                table: TenantTable::Terminal,
+                row,
+                effect,
+                nonce: Nonce::draw(),
+                gate: Arc::downgrade(gate),
+                ticket,
+            }));
+            extensions
+        };
+        let (generation, _open) = gate.sampled();
+        let stray = GateTicket::mint(Arc::downgrade(gate), generation, row);
+        let refused = extract::<PutSession>(context(Some(stray)), &state).await;
+        assert_eq!(
+            refused.err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR),
+            "a ticket in the context of a row that is issued none"
+        );
+
+        // The same context with no ticket in it is the row's own.
+        let Ok(row) = extract::<PutSession>(context(None), &state).await else {
+            panic!("the row's context, with no ticket in it, is taken");
+        };
+        assert!(row.ticket.is_none(), "the terminal's row holds no ticket");
     }
 
     /// `PUT /api/session` as both tenants mount it, declared here, for one
@@ -1702,6 +1952,159 @@ mod tests {
             );
         }
         assert_eq!(recorded.len(), 3);
+        assert_eq!(log.admissions(), [], "no way out of a row admits a path");
+    }
+
+    /// Every row of `/api/session` on both tenants, declared here, for one
+    /// test alone, as one endpoint whose resolver takes its row by tenant
+    /// for the delete of a session blob: only the two `DELETE` rows are
+    /// that operation's as two tenants mount it.
+    struct AnySession(());
+
+    impl sealed::Bound for AnySession {
+        const ROWS: &'static [(TenantTable, RowKey)] = &[
+            (
+                TenantTable::Workspace,
+                RowKey {
+                    verb: Verb::Get,
+                    path: SESSION,
+                },
+            ),
+            (
+                TenantTable::Workspace,
+                RowKey {
+                    verb: Verb::Put,
+                    path: SESSION,
+                },
+            ),
+            (
+                TenantTable::Workspace,
+                RowKey {
+                    verb: Verb::Delete,
+                    path: SESSION,
+                },
+            ),
+            (
+                TenantTable::Terminal,
+                RowKey {
+                    verb: Verb::Get,
+                    path: SESSION,
+                },
+            ),
+            (
+                TenantTable::Terminal,
+                RowKey {
+                    verb: Verb::Put,
+                    path: SESSION,
+                },
+            ),
+            (
+                TenantTable::Terminal,
+                RowKey {
+                    verb: Verb::Delete,
+                    path: SESSION,
+                },
+            ),
+        ];
+        const SINGLE: Option<OpId> = None;
+        type Ticket = Option<GateTicket>;
+    }
+
+    impl Endpoint for AnySession {}
+
+    impl resolver::Resolver for AnySession {
+        type Input = SessionQuery;
+        type Arms = ByTenant<SessionDelete>;
+
+        async fn resolve(row: Row<Self>, input: SessionQuery) -> Self::Arms {
+            row.by_tenant(input)
+        }
+    }
+
+    /// The answer to a request to `table`'s session row of `verb` whose
+    /// resolver takes the row by tenant for the delete of a session blob:
+    /// the name of the arm the row gave, or the row's refusal. The route is
+    /// registered through a real assembly, so the request passes the row's
+    /// own mint.
+    async fn taken_by_tenant(state: &Arc<AppState>, table: TenantTable, verb: Verb) -> Response {
+        let handler = |row: Row<AnySession>| async move {
+            let uri: axum::http::Uri = "/api/session?w=w-1".parse().expect("a request target");
+            let axum::extract::Query(query) =
+                axum::extract::Query::<SessionQuery>::try_from_uri(&uri).expect("a session query");
+            match row.resolve(query).await {
+                ByTenant::Workspace(_admit) => "workspace".into_response(),
+                ByTenant::Terminal(_input) => "terminal".into_response(),
+                ByTenant::Refused(refused) => refused,
+            }
+        };
+        let mut assembly = Assembly::new(&state.workspace, table);
+        let (method, router) = match verb {
+            Verb::Get => ("GET", assembly.get(SESSION, handler)),
+            Verb::Put => ("PUT", assembly.put(SESSION, handler)),
+            Verb::Delete => ("DELETE", assembly.delete(SESSION, handler)),
+            other => panic!("no session route for {other:?}"),
+        };
+        router
+            .with_state(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(SESSION)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible router")
+    }
+
+    /// A row taken by tenant gives the operation's admit where its effect
+    /// is that operation, and the input back where it has no workspace
+    /// effect. A row of another operation, and a row of any other effect,
+    /// are answered 500 `unclassified branch`. No branch is recorded and no
+    /// path is admitted either way: the rows of two tenants are not arms of
+    /// one row.
+    #[tokio::test]
+    async fn a_row_is_taken_by_tenant_only_as_its_operations_row_or_one_with_no_workspace_effect() {
+        let state = make_test_state(false);
+        let log = state.gate.test_witness();
+        for (table, verb, arm) in [
+            // The delete's own row on each tenant.
+            (TenantTable::Workspace, Verb::Delete, Some("workspace")),
+            (TenantTable::Terminal, Verb::Delete, Some("terminal")),
+            // Another row with no workspace effect: this way out cannot
+            // tell it from the delete's, and the marker's rows must.
+            (TenantTable::Terminal, Verb::Put, Some("terminal")),
+            // A row of another operation.
+            (TenantTable::Workspace, Verb::Put, None),
+            // Rows that read.
+            (TenantTable::Workspace, Verb::Get, None),
+            (TenantTable::Terminal, Verb::Get, None),
+        ] {
+            let name = format!("{verb:?} on {table:?}");
+            let response = taken_by_tenant(&state, table, verb).await;
+            let issued = issued(&response);
+            assert_eq!(
+                issued.ticket,
+                table == TenantTable::Workspace && verb != Verb::Get,
+                "{name}: only a row that runs an operation holds a ticket"
+            );
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .expect("body");
+            let body = String::from_utf8_lossy(&body);
+            match arm {
+                Some(arm) => {
+                    assert_eq!(status, StatusCode::OK, "{name}");
+                    assert_eq!(body, arm, "{name}");
+                }
+                None => {
+                    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+                    assert_eq!(body, r#"{"error":"unclassified branch"}"#, "{name}");
+                }
+            }
+            assert_eq!(log.branches(), [], "{name}: no branch is taken");
+        }
         assert_eq!(log.admissions(), [], "no way out of a row admits a path");
     }
 }

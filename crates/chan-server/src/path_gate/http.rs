@@ -22,6 +22,7 @@ pub(crate) mod contacts;
 pub(crate) mod drafts;
 pub(crate) mod files;
 mod row;
+pub(crate) mod sessions;
 pub(crate) mod team_config;
 pub(crate) mod terminal_files;
 #[cfg(test)]
@@ -51,10 +52,10 @@ use crate::state::AppState;
 /// The endpoint markers a handler names in its [`Row`].
 pub(crate) mod endpoint {
     pub(crate) use super::row::{
-        DeleteFsPath, DeleteScreensaverPin, GetFsPath, GetTerminalFsPath, PatchScreensaverState,
-        PostFs, PostFsTransfer, PostFsUpload, PostIndexRebuild, PostMove, PostPreflightDecision,
-        PostReportsDisable, PostReportsEnable, PostScreensaverPin, PostSessionConflictsResolve,
-        PostTerminalFsUpload, PutExcludedDirs, PutFsPath,
+        DeleteFsPath, DeleteScreensaverPin, DeleteSession, GetFsPath, GetTerminalFsPath,
+        PatchScreensaverState, PostFs, PostFsTransfer, PostFsUpload, PostIndexRebuild, PostMove,
+        PostPreflightDecision, PostReportsDisable, PostReportsEnable, PostScreensaverPin,
+        PostSessionConflictsResolve, PostTerminalFsUpload, PutExcludedDirs, PutFsPath, PutSession,
     };
     #[cfg(feature = "embeddings")]
     pub(crate) use super::row::{

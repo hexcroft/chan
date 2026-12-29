@@ -388,6 +388,36 @@ impl sealed::Http for FsCreateUpload {}
 
 impl HttpOp for FsCreateUpload {}
 
+/// Store a window's layout blob in the workspace's session store, on the
+/// request's query and its body, the blob.
+pub(crate) struct SessionPut(());
+
+impl sealed::Sealed for SessionPut {}
+
+impl TypedOp for SessionPut {
+    const ID: OpId = OpId::SessionPut;
+    type Input = (crate::routes::sessions::SessionQuery, axum::body::Bytes);
+}
+
+impl sealed::Http for SessionPut {}
+
+impl HttpOp for SessionPut {}
+
+/// Delete a window's layout blob from the workspace's session store, on the
+/// request's query.
+pub(crate) struct SessionDelete(());
+
+impl sealed::Sealed for SessionDelete {}
+
+impl TypedOp for SessionDelete {
+    const ID: OpId = OpId::SessionDelete;
+    type Input = crate::routes::sessions::SessionQuery;
+}
+
+impl sealed::Http for SessionDelete {}
+
+impl HttpOp for SessionDelete {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {
@@ -625,6 +655,19 @@ impl TenantWorkspace {
     pub(in crate::path_gate) fn open_in(&self, expected: u64) -> Result<(), OpRefused> {
         let (generation, open) = self.gate.sampled();
         if open && generation == expected {
+            Ok(())
+        } else {
+            Err(OpRefused::Busy)
+        }
+    }
+
+    /// Whether the gate is in the generation `expected`, open or closed:
+    /// `Busy` otherwise. A gate that left `expected` makes a stale sample of
+    /// the admit that carries it; one that only closed does not. It reads
+    /// the gate's life and never the cell, as [`Self::open_in`] does.
+    pub(in crate::path_gate) fn current_in(&self, expected: u64) -> Result<(), OpRefused> {
+        let (generation, _open) = self.gate.sampled();
+        if generation == expected {
             Ok(())
         } else {
             Err(OpRefused::Busy)

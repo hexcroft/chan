@@ -14,6 +14,8 @@ use serde::Deserialize;
 
 use crate::error::{err, err_from};
 use crate::extract::Query;
+use crate::path_gate::sessions::{ByTenant, SessionEnd};
+use crate::path_gate::{endpoint, Row};
 use crate::routes::blocking_response;
 use crate::state::AppState;
 use crate::util::raw_json_response;
@@ -48,7 +50,7 @@ pub async fn api_resume_client(
 /// layout; workspace tenants keep their one on-disk store and ignore it.
 #[derive(Deserialize)]
 pub struct SessionQuery {
-    w: String,
+    pub(crate) w: String,
     /// Explicit page library identity; absent for browser and legacy pages.
     managed: Option<String>,
     #[serde(default)]
@@ -56,7 +58,7 @@ pub struct SessionQuery {
     #[serde(default)]
     session: Option<String>,
     #[serde(default)]
-    client: Option<String>,
+    pub(crate) client: Option<String>,
     #[serde(default)]
     app: Option<crate::app_query::AppQuery>,
 }
@@ -108,7 +110,12 @@ fn ephemeral_map_lock(
 /// Built with serde_json because `w` and `client` are client-supplied. A
 /// no-subscriber `send` is the only `Err` a broadcast yields, so it is
 /// ignored.
-fn broadcast_session_changed(state: &AppState, w: &str, client: Option<&str>, deleted: bool) {
+pub(crate) fn broadcast_session_changed(
+    state: &AppState,
+    w: &str,
+    client: Option<&str>,
+    deleted: bool,
+) {
     let mut frame = serde_json::json!({ "kind": "session_changed", "w": w });
     if let Some(client) = client {
         frame["client"] = client.into();
@@ -155,7 +162,51 @@ pub async fn api_get_session(
     .await
 }
 
+/// The window's part of a layout PUT. A saved layout blob makes its window
+/// persisted: its detached terminal sessions are kept alive (reattachable)
+/// instead of orphan-reaped. The SPA PUTs only windows with durable content;
+/// an explicit discard DELETEs ([`release_window`]). The window is marked
+/// whichever store keeps the blob.
+pub(crate) fn persist_window(state: &AppState, q: &SessionQuery) {
+    state.terminal_sessions.mark_window_persisted(&q.w);
+}
+
+/// The window's part of a layout DELETE, which either discards the window or
+/// signals a cross-window move-out:
+/// - `?w=W` (discard: ^W to empty / ^D / Ctrl+Shift+W (off-mac tab close) /
+///   Ctrl+Alt+W (off-mac window close) / an empty window): drop it from the
+///   persisted set and reap its sessions (kill the PTYs, release the fds),
+///   the "discard => reap" half that frees a busy detached session the
+///   pruner keeps alive.
+/// - `?w=W&moved=1&session=S`: the source window emptied because its tab
+///   moved to another window. Unpersist it, so it leaves `cs window list`,
+///   but do not reap; the moved PTY `S` survives, and reattach re-binds it
+///   to the target window. Skipping the reap is the deterministic guard
+///   against the source DELETE racing ahead of the target's attach/rebind.
+///
+/// Either way the blob is deleted after it (an unsaved window can still go).
+pub(crate) fn release_window(state: &AppState, q: &SessionQuery) {
+    if matches!(q.moved.as_deref(), Some("1")) {
+        state
+            .terminal_sessions
+            .unpersist_window(&q.w, q.session.as_deref());
+    } else {
+        state.terminal_sessions.forget_window(&q.w);
+    }
+}
+
+/// `PUT /api/session`, on a workspace tenant and on a terminal tenant. The
+/// managed-window check comes first on both. A workspace tenant's request
+/// then runs [`TenantWorkspace::op_session_put`], which marks the window and
+/// writes the blob to the workspace's store, or hands the request back where
+/// the tenant's cell holds no workspace to write to. A terminal tenant's
+/// request marks the window here. A request that is not written to a
+/// workspace's store keeps its blob in the tenant's own: the terminal blob
+/// dir where the tenant has one, else the in-memory map.
+///
+/// [`TenantWorkspace::op_session_put`]: crate::path_gate::TenantWorkspace::op_session_put
 pub async fn api_put_session(
+    row: Row<endpoint::PutSession>,
     State(state): State<Arc<AppState>>,
     Query(q): Query<SessionQuery>,
     crate::extract::Bytes(body): crate::extract::Bytes,
@@ -165,108 +216,90 @@ pub async fn api_put_session(
         Ok(false) => {}
         Err(response) => return *response,
     }
+    let (q, body) = match row.resolve((q, body)).await {
+        ByTenant::Workspace(admit) => match state.workspace.op_session_put(&state, admit).await {
+            Ok(SessionEnd::Done) => return StatusCode::NO_CONTENT.into_response(),
+            Ok(SessionEnd::NotLive(input)) => input,
+            Err(refused) => return refused.into_response(),
+        },
+        ByTenant::Terminal((q, body)) => {
+            persist_window(&state, &q);
+            (q, body)
+        }
+        ByTenant::Refused(response) => return response,
+    };
     let key = q.w;
     let app = q.app;
     let client = q.client;
-    // A saved layout blob makes this window PERSISTED: its detached terminal
-    // sessions are kept alive (reattachable) instead of orphan-reaped. The SPA
-    // PUTs only windows with durable content; an explicit discard DELETEs (see
-    // `api_delete_session`). Marked regardless of which blob backend stores it.
-    state.terminal_sessions.mark_window_persisted(&key);
-    let Ok(workspace) = state.try_workspace() else {
-        if let Some(dir) = standalone_blob_dir(&state, app) {
-            return blocking_response(
-                "put terminal session",
-                move || match crate::terminal_blob::put(&dir, &key, &body) {
-                    Ok(()) => {
-                        #[cfg(test)]
-                        tests::pause_after_write(&key);
-                        broadcast_session_changed(&state, &key, client.as_deref(), false);
-                        StatusCode::NO_CONTENT.into_response()
-                    }
-                    Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                },
-            )
-            .await;
-        }
-        ephemeral_map_lock(&state, app).insert(key.clone(), body.to_vec());
-        broadcast_session_changed(&state, &key, client.as_deref(), false);
-        return StatusCode::NO_CONTENT.into_response();
-    };
-    blocking_response("put session", move || {
-        match workspace.put_session(&key, &body) {
-            Ok(()) => {
-                #[cfg(test)]
-                tests::pause_after_write(&key);
-                broadcast_session_changed(&state, &key, client.as_deref(), false);
-                StatusCode::NO_CONTENT.into_response()
-            }
-            Err(e) => err_from(&e),
-        }
-    })
-    .await
+    if let Some(dir) = standalone_blob_dir(&state, app) {
+        return blocking_response(
+            "put terminal session",
+            move || match crate::terminal_blob::put(&dir, &key, &body) {
+                Ok(()) => {
+                    #[cfg(test)]
+                    tests::pause_after_write(&key);
+                    broadcast_session_changed(&state, &key, client.as_deref(), false);
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            },
+        )
+        .await;
+    }
+    ephemeral_map_lock(&state, app).insert(key.clone(), body.to_vec());
+    broadcast_session_changed(&state, &key, client.as_deref(), false);
+    StatusCode::NO_CONTENT.into_response()
 }
 
+/// `DELETE /api/session`, on a workspace tenant and on a terminal tenant. A
+/// workspace tenant's request runs [`TenantWorkspace::op_session_delete`],
+/// which releases the window and deletes the blob from the workspace's
+/// store, or hands the request back where the tenant's cell holds no
+/// workspace to delete from. A terminal tenant's request releases the window
+/// here ([`release_window`]). A request that is not answered from a
+/// workspace's store deletes the blob from the tenant's own: the terminal
+/// blob dir where the tenant has one, else the in-memory map.
+///
+/// [`TenantWorkspace::op_session_delete`]: crate::path_gate::TenantWorkspace::op_session_delete
 pub async fn api_delete_session(
+    row: Row<endpoint::DeleteSession>,
     State(state): State<Arc<AppState>>,
     Query(q): Query<SessionQuery>,
 ) -> Response {
-    let moved = matches!(q.moved.as_deref(), Some("1"));
+    let q = match row.resolve(q).await {
+        ByTenant::Workspace(admit) => {
+            match state.workspace.op_session_delete(&state, admit).await {
+                Ok(SessionEnd::Done) => return StatusCode::NO_CONTENT.into_response(),
+                Ok(SessionEnd::NotLive(q)) => q,
+                Err(refused) => return refused.into_response(),
+            }
+        }
+        ByTenant::Terminal(q) => {
+            release_window(&state, &q);
+            q
+        }
+        ByTenant::Refused(response) => return response,
+    };
     let key = q.w;
     let app = q.app;
     let client = q.client;
-    let moved_session = q.session.as_deref();
-    // A DELETE either DISCARDS the window or signals a cross-window MOVE-OUT:
-    // - `?w=W` (discard: ^W to empty / ^D / Ctrl+Shift+W (off-mac tab close) /
-    //   Ctrl+Alt+W (off-mac window close) / an empty window):
-    //   drop it from the persisted set AND reap its sessions (kill the PTYs,
-    //   release the fds) -- the "discard ⇒ reap" half that frees a busy detached
-    //   session the pruner keeps alive.
-    // - `?w=W&moved=1&session=S`: the source window emptied because its tab
-    //   moved to another window. Drop the blob + unpersist so it leaves
-    //   `cs window list`, but do NOT reap; the moved PTY `S` survives, and
-    //   reattach re-binds it to the target window. Skipping the
-    //   reap is the deterministic guard against the source DELETE racing ahead
-    //   of the target's attach/rebind.
-    // Either way the blob delete below runs (an unsaved window can still go).
-    if moved {
-        state
-            .terminal_sessions
-            .unpersist_window(&key, moved_session);
-    } else {
-        state.terminal_sessions.forget_window(&key);
-    }
-    let Ok(workspace) = state.try_workspace() else {
-        if let Some(dir) = standalone_blob_dir(&state, app) {
-            return blocking_response("delete terminal session", move || {
-                match crate::terminal_blob::delete(&dir, &key) {
-                    Ok(()) => {
-                        #[cfg(test)]
-                        tests::pause_after_write(&key);
-                        broadcast_session_changed(&state, &key, client.as_deref(), true);
-                        StatusCode::NO_CONTENT.into_response()
-                    }
-                    Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    if let Some(dir) = standalone_blob_dir(&state, app) {
+        return blocking_response("delete terminal session", move || {
+            match crate::terminal_blob::delete(&dir, &key) {
+                Ok(()) => {
+                    #[cfg(test)]
+                    tests::pause_after_write(&key);
+                    broadcast_session_changed(&state, &key, client.as_deref(), true);
+                    StatusCode::NO_CONTENT.into_response()
                 }
-            })
-            .await;
-        }
-        ephemeral_map_lock(&state, app).remove(&key);
-        broadcast_session_changed(&state, &key, client.as_deref(), true);
-        return StatusCode::NO_CONTENT.into_response();
-    };
-    blocking_response("delete session", move || {
-        match workspace.delete_session(&key) {
-            Ok(()) => {
-                #[cfg(test)]
-                tests::pause_after_write(&key);
-                broadcast_session_changed(&state, &key, client.as_deref(), true);
-                StatusCode::NO_CONTENT.into_response()
+                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
-            Err(e) => err_from(&e),
-        }
-    })
-    .await
+        })
+        .await;
+    }
+    ephemeral_map_lock(&state, app).remove(&key);
+    broadcast_session_changed(&state, &key, client.as_deref(), true);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn api_list_sessions(
@@ -293,6 +326,12 @@ pub async fn api_list_sessions(
     .await
 }
 
+// The pause a test sets after a durable write, inside the write's blocking
+// task: the workspace's writes run theirs in the path gate's session
+// operations.
+#[cfg(test)]
+pub(crate) use tests::pause_after_write;
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -301,16 +340,50 @@ mod tests {
     use axum::body::{to_bytes, Bytes};
     use axum::extract::State;
     use axum::http::StatusCode;
+    use axum::response::Response;
     use tempfile::TempDir;
 
-    use super::{
-        api_delete_session, api_get_session, api_list_sessions, api_put_session, SessionListQuery,
-        SessionQuery,
-    };
+    use super::{api_get_session, api_list_sessions, SessionListQuery, SessionQuery};
+    use crate::path_gate::Row;
+    use crate::route_authority::TenantTable;
     use crate::state::test_support::{
         assert_uses_blocking_pool, make_test_state, workspace_app_state,
     };
     use crate::state::AppState;
+
+    /// The table a request to `state`'s tenant is minted on: the workspace
+    /// tenant's where the state's cell holds a workspace, and the terminal
+    /// tenant's where it holds none.
+    fn table_of(state: &AppState) -> TenantTable {
+        if state.try_workspace().is_ok() {
+            TenantTable::Workspace
+        } else {
+            TenantTable::Terminal
+        }
+    }
+
+    /// The handler of `PUT /api/session` as these tests call it, a plain
+    /// function: the route's own handler over a row minted for the test on
+    /// the table of the state's tenant.
+    async fn api_put_session(
+        State(state): State<Arc<AppState>>,
+        query: Query<SessionQuery>,
+        body: crate::extract::Bytes,
+    ) -> Response {
+        let row = Row::test_minted_on(&state, table_of(&state));
+        super::api_put_session(row, State(state), query, body).await
+    }
+
+    /// The handler of `DELETE /api/session` as these tests call it, a plain
+    /// function: the route's own handler over a row minted for the test on
+    /// the table of the state's tenant.
+    async fn api_delete_session(
+        State(state): State<Arc<AppState>>,
+        query: Query<SessionQuery>,
+    ) -> Response {
+        let row = Row::test_minted_on(&state, table_of(&state));
+        super::api_delete_session(row, State(state), query).await
+    }
 
     fn query(w: &str, client: Option<&str>) -> Query<SessionQuery> {
         Query(SessionQuery {
@@ -733,7 +806,7 @@ mod tests {
 
     // Hold the completed write inside its blocking task, so dropping the
     // request cannot race that task's return and its handler's next poll.
-    pub(super) fn pause_after_write(key: &str) {
+    pub(crate) fn pause_after_write(key: &str) {
         let gate = WRITE_GATES.lock().unwrap().remove(key);
         if let Some(gate) = gate {
             let _ = gate.entered.send(());
@@ -764,7 +837,6 @@ mod tests {
     async fn cancelled_request_announces(state: Arc<AppState>, key: String, deleted: bool) {
         use axum::body::Body;
         use axum::http::{Method, Request};
-        use axum::routing::put;
         use std::time::Duration;
         use tower::ServiceExt;
 
@@ -808,12 +880,13 @@ mod tests {
             release: release_tx,
         };
         let mut events = state.events_tx.subscribe();
-        let router = axum::Router::new()
-            .route(
-                "/api/session",
-                put(api_put_session).delete(api_delete_session),
-            )
-            .with_state(state.clone());
+        // The tenant's own router: a workspace tenant's where the state's
+        // cell holds a workspace, and a terminal tenant's where it holds
+        // none.
+        let router = match table_of(&state) {
+            TenantTable::Workspace => crate::router(state.clone()),
+            TenantTable::Terminal => crate::terminal_router(state.clone()),
+        };
         let request = Request::builder()
             .method(if deleted { Method::DELETE } else { Method::PUT })
             .uri(format!("/api/session?w={key}&client=cancelled-writer"))

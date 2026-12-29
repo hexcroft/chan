@@ -73,6 +73,9 @@ pub(crate) enum Effect {
     /// A write to the draft store: the operation that wrote, and the draft
     /// it wrote in, by its name and the lifetime id it was pinned under.
     Sidecar { op: OpId, draft: String, id: String },
+    /// A window's layout blob written to the workspace's session store, or
+    /// deleted from it: the operation, and the window's key.
+    Session { op: OpId, key: String },
 }
 
 /// Where an operation that admits no path is: between its checks

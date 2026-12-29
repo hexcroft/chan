@@ -193,7 +193,7 @@ pub(crate) mod witness;
 
 pub(crate) use http::GateTicket;
 pub(crate) use http::{
-    attachments, contacts, drafts, endpoint, files, team_config, terminal_files, Row,
+    attachments, contacts, drafts, endpoint, files, sessions, team_config, terminal_files, Row,
 };
 
 /// How long one admission may wait, its contention retries included.

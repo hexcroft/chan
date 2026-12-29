@@ -58,7 +58,10 @@ pub(crate) mod scene;
 pub(crate) mod screensaver;
 mod search;
 mod session_handover;
-mod sessions;
+// pub(crate) so the path gate's session operations name the query their
+// admits bind, and run the window's part of a request and the announcement
+// of a change, which stay with the route.
+pub(crate) mod sessions;
 // pub(crate) so the terminal router (`crate::lib`) mounts the standalone
 // Files handlers and the transfer lane dispatches its shared-path GET and
 // upload branches into them.
