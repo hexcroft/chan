@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use chan_workspace::{Library, WatchEvent, Workspace};
 use tokio::sync::{broadcast, watch};
 
+#[cfg(any(test, feature = "embeddings"))]
 use crate::path_gate::indexer;
 pub(crate) use crate::path_gate::{
     FencedPaths, MutationPaths, ProvisionalFolders, ProvisionalHold, WorkspaceCell,
@@ -324,12 +325,14 @@ impl AppState {
     }
 
     /// Snapshot the live indexer Arc without waiting for a reset writer.
+    #[cfg(any(test, feature = "embeddings"))]
     pub fn try_indexer(&self) -> Result<Arc<indexer::Indexer>, StateAccessError> {
         Ok(self.try_workspace_and_indexer()?.1)
     }
 
     /// Keep a directory coverage cache paired with its workspace across
     /// resets. Full-text reader generations are local to an open workspace.
+    #[cfg(any(test, feature = "embeddings"))]
     pub(crate) fn try_workspace_and_indexer(
         &self,
     ) -> Result<(Arc<Workspace>, Arc<indexer::Indexer>), StateAccessError> {

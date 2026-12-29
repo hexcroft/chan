@@ -10,7 +10,8 @@
 //!
 //! A test can also step into an operation that admits no path ([`Step`]):
 //! the hook it sets on the gate's log runs between the operation's checks,
-//! where a reset or an import of another request would have to come in.
+//! and between its read of the cell and its write, where a reset or an
+//! import of another request would have to come in.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -64,8 +65,9 @@ pub(crate) enum Effect {
     },
 }
 
-/// Where an operation that admits no path is, between its checks
-/// ([`TenantWorkspace::with_cell_in`](super::TenantWorkspace::with_cell_in)).
+/// Where an operation that admits no path is: between its checks
+/// ([`TenantWorkspace::with_cell_in`](super::TenantWorkspace::with_cell_in))
+/// or, for one that works with the cell let go, before its write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// Its admit is verified, and it has looked at neither the gate's life
@@ -76,6 +78,9 @@ pub(crate) enum Step {
     /// It holds the cell and has judged the gate's life under it: its
     /// effect is next.
     Checked,
+    /// It has let the cell go with what its work needs of it: its last
+    /// judge of the gate's life is next, and then its write.
+    Released,
 }
 
 /// What a test runs at each step.

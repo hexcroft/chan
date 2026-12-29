@@ -104,6 +104,25 @@ impl TenantWorkspace {
         })
     }
 
+    /// The view of `cell`, the tenant's cell as an operation holds it, in
+    /// `generation`: the generation the operation judged the gate to be in
+    /// under the cell's read guard. It is the view [`Self::read_view`] takes
+    /// under such a guard, so an operation that reads the cell once writes
+    /// through the workspace it took there and answers from a view of the
+    /// same cell state.
+    pub(in crate::path_gate) fn view_in(
+        &self,
+        cell: &super::WorkspaceCell,
+        generation: u64,
+    ) -> WorkspaceReadView {
+        WorkspaceReadView {
+            pinned: Arc::clone(&cell.workspace),
+            indexer: Arc::clone(&cell.indexer),
+            generation,
+            tenant: self.clone(),
+        }
+    }
+
     /// Whether `view` was taken from this tenant, by its gate's identity. A
     /// read this tenant runs on a view refuses another tenant's view as it
     /// refuses one that is no longer current.
@@ -156,6 +175,22 @@ impl WorkspaceReadView {
     /// ([`Workspace::bootstrap`]). Blocking: it walks the root.
     pub(crate) fn bootstrap(&self) -> chan_workspace::Result<BootstrapTree> {
         self.pinned.bootstrap()
+    }
+
+    /// The names of the directories the workspace's listing walk admits,
+    /// one at each step: `.git`, `.chan` and reserved atomic-write subtrees
+    /// are not entered. No listing of the tree is built and no entry is
+    /// counted: the walk of the physical root advances only as a name is
+    /// taken, on the thread that takes it. A name that is not Unicode is
+    /// spelled as the walk's own filter spells it.
+    ///
+    /// It runs no final check. The names serve the look an operation takes
+    /// before its write, and the operation judges the gate's life again
+    /// after the look ([`TenantWorkspace::open_in`]).
+    pub(in crate::path_gate) fn directory_names(&self) -> impl Iterator<Item = String> {
+        chan_workspace::fs_ops::walk_workspace(self.pinned.root())
+            .filter(|entry| entry.file_type().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
     }
 }
 
@@ -462,6 +497,58 @@ mod tests {
             ),
             ("current", "current", "current"),
             "(the view at once, the view again, a later view of the same cell)"
+        );
+    }
+
+    /// A view made of a cell an operation holds, in the generation the
+    /// operation judged, pins that cell's workspace and is current while
+    /// the gate stays in that generation, as a view taken by a look at the
+    /// cell is; once the gate leaves the generation it is busy.
+    #[test]
+    fn a_view_made_of_a_held_cell_is_of_that_cell_in_its_generation() {
+        let fx = fixture();
+        let generation = fx.tenant.gate.test_generation();
+        let view = {
+            let cell = fx.tenant.cell.try_read().expect("a free cell");
+            fx.tenant
+                .view_in(cell.as_ref().expect("a filled cell"), generation)
+        };
+        let made = (
+            view.test_same_workspace(&fx.workspace),
+            told(view.still_current()),
+        );
+        fx.tenant.gate.test_advance_generation();
+        assert_eq!(
+            (made, told(view.still_current())),
+            ((true, "current"), "busy"),
+            "((the view pins the cell's workspace, its check in its generation), its check once \
+             the gate left it)"
+        );
+    }
+
+    /// The directory names come from a walk in progress and not from a
+    /// listing built ahead of it: a directory made under one the walk has
+    /// named and not yet read is met by the same walk.
+    #[test]
+    fn the_look_walks_the_tree_as_it_goes() {
+        let fx = fixture();
+        let root = fx.workspace.root().to_path_buf();
+        std::fs::create_dir_all(root.join("a").join("b")).expect("two directories");
+        let late = root.join("a").join("b").join("Late");
+        let view = fx.tenant.read_view().expect("a filled cell");
+        let mut names = view.directory_names().inspect(|name| {
+            if name == "a" {
+                std::fs::create_dir(&late).expect("a directory made under way");
+            }
+        });
+        assert!(
+            names.any(|name| name == "Late"),
+            "a directory made while the walk was under way was not met, so the names were \
+             listed ahead of the look"
+        );
+        assert!(
+            late.is_dir(),
+            "fixture: the walk never named the first directory"
         );
     }
 

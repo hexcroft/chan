@@ -50,6 +50,8 @@ pub(in crate::path_gate) async fn minted_admit<E: SingleOp>(
     let mut assembly = Assembly::new(&state.workspace, table);
     let (method, router) = match verb {
         Verb::Post => ("POST", assembly.post(path, capture)),
+        Verb::Put => ("PUT", assembly.put(path, capture)),
+        Verb::Patch => ("PATCH", assembly.patch(path, capture)),
         Verb::Delete => ("DELETE", assembly.delete(path, capture)),
         other => panic!("no capture route for {other:?}"),
     };

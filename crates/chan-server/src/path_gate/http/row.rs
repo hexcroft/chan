@@ -30,8 +30,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use super::super::op::{
-    Admit, CreatePath, DeletePath, HttpOp, MovePaths, RequestRebuild, ResolveConflict,
-    TransferPaths, TypedOp,
+    Admit, ClearScreensaverPin, CreatePath, DeletePath, HttpOp, MovePaths, PreflightDecision,
+    RequestRebuild, ResolveConflict, SetExcludedDirs, SetReports, SetScreensaver,
+    SetScreensaverPin, TransferPaths, TypedOp,
 };
 use super::super::{GateTicket, PathGate};
 use crate::route_authority::{ArmEffect, Branch, OpId, RouteEffect, TenantTable, Verb};
@@ -311,6 +312,153 @@ impl Endpoint for PostSessionConflictsResolve {}
 
 impl SingleOp for PostSessionConflictsResolve {
     type Op = ResolveConflict;
+}
+
+/// `POST /api/index/reports/enable` on a workspace tenant.
+pub(crate) struct PostReportsEnable(());
+
+impl sealed::Bound for PostReportsEnable {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/index/reports/enable",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<SetReports as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostReportsEnable {}
+
+impl SingleOp for PostReportsEnable {
+    type Op = SetReports;
+}
+
+/// `POST /api/index/reports/disable` on a workspace tenant.
+pub(crate) struct PostReportsDisable(());
+
+impl sealed::Bound for PostReportsDisable {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/index/reports/disable",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<SetReports as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostReportsDisable {}
+
+impl SingleOp for PostReportsDisable {
+    type Op = SetReports;
+}
+
+/// `PATCH /api/screensaver/state` on a workspace tenant.
+pub(crate) struct PatchScreensaverState(());
+
+impl sealed::Bound for PatchScreensaverState {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Patch,
+            path: "/api/screensaver/state",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<SetScreensaver as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PatchScreensaverState {}
+
+impl SingleOp for PatchScreensaverState {
+    type Op = SetScreensaver;
+}
+
+/// `POST /api/screensaver/pin` on a workspace tenant.
+pub(crate) struct PostScreensaverPin(());
+
+impl sealed::Bound for PostScreensaverPin {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/screensaver/pin",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<SetScreensaverPin as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostScreensaverPin {}
+
+impl SingleOp for PostScreensaverPin {
+    type Op = SetScreensaverPin;
+}
+
+/// `DELETE /api/screensaver/pin` on a workspace tenant.
+pub(crate) struct DeleteScreensaverPin(());
+
+impl sealed::Bound for DeleteScreensaverPin {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Delete,
+            path: "/api/screensaver/pin",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<ClearScreensaverPin as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for DeleteScreensaverPin {}
+
+impl SingleOp for DeleteScreensaverPin {
+    type Op = ClearScreensaverPin;
+}
+
+/// `PUT /api/index/excluded-dirs` on a workspace tenant.
+pub(crate) struct PutExcludedDirs(());
+
+impl sealed::Bound for PutExcludedDirs {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Put,
+            path: "/api/index/excluded-dirs",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<SetExcludedDirs as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PutExcludedDirs {}
+
+impl SingleOp for PutExcludedDirs {
+    type Op = SetExcludedDirs;
+}
+
+/// `POST /api/preflight/decision` on a workspace tenant.
+pub(crate) struct PostPreflightDecision(());
+
+impl sealed::Bound for PostPreflightDecision {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/preflight/decision",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<PreflightDecision as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostPreflightDecision {}
+
+impl SingleOp for PostPreflightDecision {
+    type Op = PreflightDecision;
 }
 
 /// The context of the request, taken from its slot: what a handler of the
@@ -602,6 +750,13 @@ mod tests {
             claim::<PostFsTransfer>("PostFsTransfer"),
             claim::<PostSessionConflictsResolve>("PostSessionConflictsResolve"),
             resolving::<GetTerminalFsPath>("GetTerminalFsPath"),
+            claim::<PostReportsEnable>("PostReportsEnable"),
+            claim::<PostReportsDisable>("PostReportsDisable"),
+            claim::<PatchScreensaverState>("PatchScreensaverState"),
+            claim::<PostScreensaverPin>("PostScreensaverPin"),
+            claim::<DeleteScreensaverPin>("DeleteScreensaverPin"),
+            claim::<PutExcludedDirs>("PutExcludedDirs"),
+            claim::<PostPreflightDecision>("PostPreflightDecision"),
         ]
     }
 

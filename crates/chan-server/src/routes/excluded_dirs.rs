@@ -18,7 +18,6 @@
 //! rebuild to apply the same policy to search and graph.
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -29,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
 use crate::path_gate::read::WorkspaceReadView;
+use crate::path_gate::{endpoint, Row};
 use crate::routes::blocking_response;
 use crate::state::AppState;
 
@@ -72,7 +72,7 @@ pub async fn api_excluded_dirs_get(State(state): State<Arc<AppState>>) -> Respon
 
 /// Whether a `\` separates path components on this platform, so that no
 /// directory's name can hold one.
-const BACKSLASH_SEPARATES: bool = cfg!(windows);
+pub(crate) const BACKSLASH_SEPARATES: bool = cfg!(windows);
 
 /// The refusal of an entry that is a path, where the set holds names. The
 /// entry is in plain quotes, as it was typed: the response's JSON encoding
@@ -84,7 +84,7 @@ fn not_a_bare_name(entry: &str) -> String {
 /// Why a set is refused for an entry that holds a `\`. Each carries the
 /// entry as it was sent, and quotes it as [`not_a_bare_name`] does.
 #[derive(Debug, PartialEq, Eq)]
-enum BackslashRefusal {
+pub(crate) enum BackslashRefusal {
     /// A `\` separates components on this platform, so the entry is a path.
     Path(String),
     /// A `\` is part of a name on this platform, and no directory of the
@@ -93,7 +93,7 @@ enum BackslashRefusal {
 }
 
 impl BackslashRefusal {
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             Self::Path(entry) => not_a_bare_name(entry),
             Self::NoDirectory(entry) => format!(
@@ -128,13 +128,6 @@ fn normalize(raw: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Directory names admitted by the workspace listing walk, one at each step: `.git`, `.chan` and reserved atomic-write subtrees are not entered. No listing of the tree is built and no entry is counted. A name that is not Unicode is spelled as the walk's own filter spells it.
-fn directory_names(root: &Path) -> impl Iterator<Item = String> {
-    chan_workspace::fs_ops::walk_workspace(root)
-        .filter(|entry| entry.file_type().is_dir())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-}
-
 /// The first of `entries` that none of `directories` is named: each entry
 /// trimmed, as the stored set trims it, and compared ignoring ASCII case, as
 /// the walk compares a name.
@@ -167,7 +160,7 @@ fn first_entry_no_directory_has<'a>(
 /// taken when one of `directories` is it: the names of the tree's
 /// directories at any depth, from a walk that is advanced, on the caller's
 /// blocking thread, only then.
-fn refused_backslash_entry(
+pub(crate) fn refused_backslash_entry(
     view: &WorkspaceReadView,
     entries: &[String],
     backslash_separates: bool,
@@ -194,6 +187,7 @@ fn refused_backslash_entry(
 }
 
 pub async fn api_excluded_dirs_put(
+    row: Row<endpoint::PutExcludedDirs>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<PutBody>,
 ) -> Response {
@@ -201,29 +195,12 @@ pub async fn api_excluded_dirs_put(
         Ok(d) => d,
         Err(bad) => return err(StatusCode::BAD_REQUEST, not_a_bare_name(&bad)),
     };
-    let workspace = match state.try_workspace() {
-        Ok(w) => w,
-        Err(e) => return err_state(&e),
-    };
-    let read = match state.workspace.read_view() {
-        Ok(read) => read,
-        Err(e) => return err_state(&e),
-    };
+    let admit = row.admit((body.workspace, dirs));
     blocking_response("excluded directories", move || {
-        let directories = directory_names(workspace.root());
-        match refused_backslash_entry(&read, &body.workspace, BACKSLASH_SEPARATES, directories) {
-            Ok(None) => {}
-            Ok(Some(refusal)) => return err(StatusCode::BAD_REQUEST, refusal.message()),
-            Err(e) => return err_from(&e),
-        }
-        if let Err(e) = workspace.set_excluded_dirs(dirs) {
-            return err_from(&e);
-        }
-        // The warm report has already been rescanned. Search and graph
-        // converge through the indexer's separate rebuild worker.
-        if let Ok(indexer) = state.try_indexer() {
-            indexer.request_rebuild();
-        }
+        let read = match state.workspace.op_set_excluded_dirs(admit) {
+            Ok(read) => read,
+            Err(refused) => return refused.into_response(),
+        };
         match view(&read) {
             Ok(v) => Json(v).into_response(),
             Err(e) => err_from(&e),
@@ -271,13 +248,9 @@ mod tests {
     /// PUT `names` as the workspace's additions and return the answer's
     /// status and JSON body.
     async fn put_names(app: &RouteTestApp, names: &[&str]) -> (StatusCode, serde_json::Value) {
-        let router = axum::Router::new()
-            .route(
-                "/api/index/excluded-dirs",
-                axum::routing::put(api_excluded_dirs_put),
-            )
-            .with_state(app.state.clone());
+        let router = crate::router(app.state.clone());
         let request = Request::put("/api/index/excluded-dirs")
+            .header(header::AUTHORIZATION, "Bearer secret")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::json!({ "workspace": names }).to_string(),
@@ -484,32 +457,6 @@ mod tests {
         assert_eq!(pulled, 0, "a set that needs no look advanced the walk");
     }
 
-    /// The names come from a walk in progress and not from a listing built
-    /// ahead of it: a directory made under one the walk has named and not
-    /// yet read is met by the same walk.
-    #[test]
-    fn the_look_walks_the_tree_as_it_goes() {
-        let root = TempDir::new().unwrap();
-        std::fs::create_dir_all(root.path().join("a").join("b")).unwrap();
-        let late = root.path().join("a").join("b").join("Late");
-        let asked = "late".to_string();
-        let names = directory_names(root.path()).inspect(|name| {
-            if name == "a" {
-                std::fs::create_dir(&late).unwrap();
-            }
-        });
-        assert_eq!(
-            first_entry_no_directory_has(&[&asked], names),
-            None,
-            "a directory made while the walk was under way was not met, so the names were \
-             listed ahead of the look"
-        );
-        assert!(
-            late.is_dir(),
-            "fixture: the walk never named the first directory"
-        );
-    }
-
     /// Where a `\` separates path components no directory's name holds
     /// one, so a name that is not stored is refused as a path, in the
     /// path's words and with no look at the tree: a directory that has the
@@ -605,13 +552,9 @@ mod tests {
             let app = route_test_app();
             let workspace = app.state.try_workspace().unwrap();
             workspace.report().unwrap();
-            let router = axum::Router::new()
-                .route(
-                    "/api/index/excluded-dirs",
-                    axum::routing::put(api_excluded_dirs_put),
-                )
-                .with_state(app.state.clone());
+            let router = crate::router(app.state.clone());
             let request = Request::put("/api/index/excluded-dirs")
+                .header(header::AUTHORIZATION, "Bearer secret")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"workspace":["vendor"]}"#))
                 .unwrap();

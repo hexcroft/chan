@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
 use crate::path_gate::read::WorkspaceReadView;
+use crate::path_gate::{endpoint, Row};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -100,6 +101,7 @@ fn screensaver_state_from_config(config: chan_workspace::DashboardConfig) -> Scr
 /// post-update state, mirroring the semantic + reports toggle
 /// shape so the SPA can update its cache from the response.
 pub async fn api_screensaver_patch(
+    row: Row<endpoint::PatchScreensaverState>,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<PatchPayload>,
 ) -> Response {
@@ -111,25 +113,17 @@ pub async fn api_screensaver_patch(
             );
         }
     }
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let result = run_blocking(
-        "patch screensaver",
-        move || -> Result<ScreensaverState, chan_workspace::ChanError> {
-            let config = workspace.update_screensaver(
-                payload.enabled,
-                payload.timeout_secs,
-                payload.theme,
-            )?;
-            Ok(screensaver_state_from_config(config))
-        },
-    )
+    let admit = row.admit(payload);
+    let result = run_blocking("patch screensaver", move || {
+        state
+            .workspace
+            .op_set_screensaver(admit)
+            .map(screensaver_state_from_config)
+    })
     .await;
     match result {
         Ok(Ok(state)) => Json(state).into_response(),
-        Ok(Err(e)) => err_from(&e),
+        Ok(Err(refused)) => refused.into_response(),
         Err(failed) => failed.into_response(),
     }
 }
@@ -137,6 +131,7 @@ pub async fn api_screensaver_patch(
 /// `POST /api/screensaver/pin`. Set the PIN hash (overwrites any
 /// existing one).
 pub async fn api_screensaver_set_pin(
+    row: Row<endpoint::PostScreensaverPin>,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<PinPayload>,
 ) -> Response {
@@ -147,44 +142,37 @@ pub async fn api_screensaver_set_pin(
     if bytes.is_empty() {
         return err(StatusCode::BAD_REQUEST, "empty hash".to_string());
     }
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(error) => return err_state(&error),
-    };
+    let admit = row.admit(bytes);
     let result = run_blocking("set screensaver pin", move || {
-        workspace.set_screensaver_pin_hash(Some(bytes))?;
-        screensaver_state_sync(&view)
+        state
+            .workspace
+            .op_set_screensaver_pin(admit)
+            .and_then(|view| screensaver_state_sync(&view).map_err(Into::into))
     })
     .await;
     match result {
         Ok(Ok(state)) => Json(state).into_response(),
-        Ok(Err(e)) => err_from(&e),
+        Ok(Err(refused)) => refused.into_response(),
         Err(failed) => failed.into_response(),
     }
 }
 
 /// `DELETE /api/screensaver/pin`. Clear the PIN.
-pub async fn api_screensaver_clear_pin(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(error) => return err_state(&error),
-    };
+pub async fn api_screensaver_clear_pin(
+    row: Row<endpoint::DeleteScreensaverPin>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let admit = row.admit(());
     let result = run_blocking("clear screensaver pin", move || {
-        workspace.set_screensaver_pin_hash(None)?;
-        screensaver_state_sync(&view)
+        state
+            .workspace
+            .op_clear_screensaver_pin(admit)
+            .and_then(|view| screensaver_state_sync(&view).map_err(Into::into))
     })
     .await;
     match result {
         Ok(Ok(state)) => Json(state).into_response(),
-        Ok(Err(e)) => err_from(&e),
+        Ok(Err(refused)) => refused.into_response(),
         Err(failed) => failed.into_response(),
     }
 }

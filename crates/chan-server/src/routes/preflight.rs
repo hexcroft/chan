@@ -19,8 +19,8 @@
 //!     Recovery that has no worker assigned to it never converges, so it
 //!     reports as a decision offering a rebuild, and that DOES lock. The
 //!     route never reports it for a served workspace, whose indexer
-//!     installs a recovery driver when it spawns; `index_decision` says
-//!     what the rebuild does.
+//!     installs a recovery driver when it spawns; `api_preflight_decision`
+//!     says what the rebuild does.
 //!   - `model` step (embeddings builds only): when the workspace has
 //!     semantic search enabled but the embedding model is not on disk,
 //!     the user must choose -- download it or fall back to keyword
@@ -35,15 +35,15 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chan_workspace::WorkspaceReadiness;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err, err_state};
+use crate::error::err_state;
 use crate::extract::Json;
 use crate::path_gate::indexer::IndexStatus;
 use crate::path_gate::read::WorkspaceReadView;
+use crate::path_gate::{endpoint, Row};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -364,118 +364,53 @@ pub async fn api_preflight(State(state): State<Arc<AppState>>) -> Response {
 
 #[derive(Debug, Deserialize)]
 pub struct DecisionBody {
-    step: String,
-    choice: String,
+    pub(crate) step: String,
+    pub(crate) choice: String,
 }
 
+/// Apply a step's decision, then return the fresh snapshot so the shell
+/// re-renders without a second poll. The decision is the row's operation's
+/// to judge and apply: a step with nothing to decide and a choice the step
+/// does not offer are its refusals.
+///
+/// The `index` step offers a decision only when a recovery pass is parked
+/// with no claimant. `rebuild` is the one choice. It makes the same
+/// `Indexer::request_rebuild` call as `POST /api/index/rebuild`, which raises
+/// the parked pass to a full rebuild and wakes the workspace's recovery
+/// driver. It does not claim the pass, so a workspace with no driver keeps
+/// the pass parked and still asks for this decision. The route never serves
+/// such a workspace: the indexer the operation reads from the workspace cell
+/// installed the driver when it spawned, before the cell was stored.
+///
+/// The `model` step (embeddings builds only) offers two. `download` fetches
+/// the model, here, once the operation has admitted it, and the workspace's
+/// semantic flag stays on; `skip` flips the workspace back to keyword-only,
+/// which makes the model step drop out of the snapshot entirely.
 pub async fn api_preflight_decision(
+    row: Row<endpoint::PostPreflightDecision>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<DecisionBody>,
 ) -> Response {
-    match body.step.as_str() {
-        "index" => index_decision(&state, &body.choice).await,
-        #[cfg(feature = "embeddings")]
-        "model" => model_decision(&state, &body.choice).await,
-        other => err(
-            StatusCode::BAD_REQUEST,
-            format!("no pending pre-flight decision for step {other:?}"),
-        ),
-    }
-}
-
-/// Apply an `index` step decision, then return the fresh snapshot so the shell
-/// re-renders without a second poll.
-///
-/// The step offers this only when a recovery pass is parked with no claimant.
-/// `rebuild` is the one choice. It makes the same `Indexer::request_rebuild`
-/// call as `POST /api/index/rebuild`, which raises the parked pass to a full
-/// rebuild and wakes the workspace's recovery driver. It does not claim the
-/// pass, so a workspace with no driver keeps the pass parked and still asks
-/// for this decision. The route never serves such a workspace: the indexer
-/// this handler reads from the workspace cell installed the driver when it
-/// spawned, before the cell was stored.
-async fn index_decision(state: &Arc<AppState>, choice: &str) -> Response {
-    if choice != "rebuild" {
-        return err(
-            StatusCode::BAD_REQUEST,
-            format!("unknown choice {choice:?} for pre-flight step \"index\""),
-        );
-    }
-    let indexer = match state.try_indexer() {
-        Ok(indexer) => indexer,
-        Err(e) => return err_state(&e),
-    };
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(e) => return err_state(&e),
-    };
-    indexer.request_rebuild();
-    match run_blocking("preflight decision", move || {
-        let readiness = view.readiness();
-        settled_snapshot(&view, &view.index_status(), readiness)
-    })
-    .await
-    {
-        Ok(snapshot) => Json(snapshot).into_response(),
-        Err(failed) => failed.into_response(),
-    }
-}
-
-/// Apply a `model` step decision, then return the fresh snapshot so the
-/// shell re-renders without a second poll. `download` fetches the model
-/// (and the workspace's semantic flag stays on); `skip` flips the
-/// workspace back to keyword-only, which makes the model step drop out
-/// of the snapshot entirely.
-#[cfg(feature = "embeddings")]
-async fn model_decision(state: &Arc<AppState>, choice: &str) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(e) => return err_state(&e),
-    };
-    let choice = choice.to_owned();
+    let admit = row.admit(body);
     // The blocking closure carries its error as `Box<Response>` so the
     // `Result` Err variant stays pointer-sized (an axum `Response` is
     // large; clippy::result_large_err otherwise fires under -D warnings).
     match run_blocking(
         "preflight decision",
         move || -> Result<PreflightSnapshot, Box<Response>> {
-            use chan_workspace::index::embeddings::{global_models_dir, Embedder};
-            match choice.as_str() {
-                "download" => {
-                    let model = workspace
-                        .semantic_model()
-                        .map_err(|e| Box::new(crate::error::err_from(&e)))?;
-                    let cache_dir = global_models_dir();
-                    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
-                        return Err(Box::new(err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("creating model cache {}: {e}", cache_dir.display()),
-                        )));
-                    }
-                    if let Err(e) = Embedder::open(&model, &cache_dir).map(|_| ()) {
-                        let chan_err: chan_workspace::ChanError =
-                            chan_workspace::index::IndexError::Embed(e).into();
-                        return Err(Box::new(crate::error::err_from(&chan_err)));
-                    }
-                }
-                "skip" => {
-                    workspace
-                        .set_semantic_enabled(false)
-                        .map_err(|e| Box::new(crate::error::err_from(&e)))?;
-                }
-                other => {
-                    return Err(Box::new(err(
-                        StatusCode::BAD_REQUEST,
-                        format!("unknown choice {other:?} for pre-flight step \"model\""),
-                    )));
+            let decided = state
+                .workspace
+                .op_preflight_decision(admit)
+                .map_err(|refused| Box::new(refused.into_response()))?;
+            #[cfg(feature = "embeddings")]
+            {
+                if decided.fetches_model() {
+                    model_decision(decided.view())?;
                 }
             }
+            let view = decided.view();
             let readiness = view.readiness();
-            Ok(settled_snapshot(&view, &view.index_status(), readiness))
+            Ok(settled_snapshot(view, &view.index_status(), readiness))
         },
     )
     .await
@@ -486,9 +421,36 @@ async fn model_decision(state: &Arc<AppState>, choice: &str) -> Response {
     }
 }
 
+/// Fetch the embedding model the workspace of `view` names into the
+/// machine's model cache: the `download` choice of the `model` step. It
+/// writes nothing in the workspace. Blocking: the fetch runs to its end.
+#[cfg(feature = "embeddings")]
+fn model_decision(view: &WorkspaceReadView) -> Result<(), Box<Response>> {
+    use axum::http::StatusCode;
+    use chan_workspace::index::embeddings::{global_models_dir, Embedder};
+
+    use crate::error::{err, err_from};
+
+    let model = view.semantic_model().map_err(|e| Box::new(err_from(&e)))?;
+    let cache_dir = global_models_dir();
+    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+        return Err(Box::new(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("creating model cache {}: {e}", cache_dir.display()),
+        )));
+    }
+    if let Err(e) = Embedder::open(&model, &cache_dir).map(|_| ()) {
+        let chan_err: chan_workspace::ChanError =
+            chan_workspace::index::IndexError::Embed(e).into();
+        return Err(Box::new(err_from(&chan_err)));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use tempfile::TempDir;
 
     /// How many times to re-open a fixture workspace that did not open cleanly.

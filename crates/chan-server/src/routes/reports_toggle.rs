@@ -10,6 +10,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{err_from, err_state};
+use crate::path_gate::op::{Admit, SetReports};
+use crate::path_gate::{endpoint, Row};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -62,28 +64,26 @@ pub async fn api_reports_state(
     .await
 }
 
-pub async fn api_reports_enable(State(state): State<Arc<AppState>>) -> Response {
-    set_reports(state, true).await
+pub async fn api_reports_enable(
+    row: Row<endpoint::PostReportsEnable>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_reports(state, row.admit(())).await
 }
 
-pub async fn api_reports_disable(State(state): State<Arc<AppState>>) -> Response {
-    set_reports(state, false).await
+pub async fn api_reports_disable(
+    row: Row<endpoint::PostReportsDisable>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_reports(state, row.admit(())).await
 }
 
-async fn set_reports(state: Arc<AppState>, enabled: bool) -> Response {
-    let (workspace, indexer) = match state.try_workspace_and_indexer() {
-        Ok(pair) => pair,
-        Err(error) => return err_state(&error),
-    };
-    match run_blocking("set reports", move || {
-        workspace.set_reports_enabled(enabled)?;
-        indexer.reports.toggle(enabled);
-        Ok(())
-    })
-    .await
-    {
-        Ok(Ok(())) => Json(ReportsState { enabled }).into_response(),
-        Ok(Err(e)) => err_from(&e),
+/// Run the toggle `admit` is for and answer the state it wrote: on or off
+/// is the admit's row's to say, not this function's.
+async fn set_reports(state: Arc<AppState>, admit: Admit<SetReports>) -> Response {
+    match run_blocking("set reports", move || state.workspace.op_set_reports(admit)).await {
+        Ok(Ok(enabled)) => Json(ReportsState { enabled }).into_response(),
+        Ok(Err(refused)) => refused.into_response(),
         Err(failed) => failed.into_response(),
     }
 }

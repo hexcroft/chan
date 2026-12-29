@@ -21,7 +21,9 @@ mod contacts;
 // serves; the frame enums in `doc` are the wire contract's single source.
 pub(crate) mod doc;
 pub(crate) mod drafts;
-mod excluded_dirs;
+// pub(crate) so the path gate's operation on the excluded names calls the
+// judge of a name that holds a backslash, which stays with the route.
+pub(crate) mod excluded_dirs;
 mod extensions;
 pub(crate) mod files;
 pub(crate) mod fs_graph;
@@ -37,7 +39,9 @@ mod metadata;
 pub(crate) mod metrics;
 mod open;
 mod preferences;
-mod preflight;
+// pub(crate) so the path gate's boot-decision operation names the body its
+// admit binds.
+pub(crate) mod preflight;
 #[cfg(test)]
 pub(crate) mod refusal_tests;
 mod report;
@@ -47,7 +51,9 @@ mod reports_toggle;
 // `/api/scene/ws` route serves; the frame enums in `scene` are the wire
 // contract's single source.
 pub(crate) mod scene;
-mod screensaver;
+// pub(crate) so the path gate's screensaver operation names the body its
+// admit binds.
+pub(crate) mod screensaver;
 mod search;
 mod session_handover;
 mod sessions;
@@ -682,6 +688,7 @@ pub(crate) mod tests {
     async fn excluded_dirs_put_join_error_body() {
         let (_cfg, _root, state) = served_state();
         let response = with_blocking_tasks_cancelled(api_excluded_dirs_put(
+            crate::path_gate::Row::test_minted(&state),
             State(state),
             Json(serde_json::from_value(serde_json::json!({ "workspace": ["vendor"] })).unwrap()),
         ))

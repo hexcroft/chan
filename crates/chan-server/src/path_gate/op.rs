@@ -21,6 +21,8 @@ use super::witness::Step;
 use super::{PathGate, TenantWorkspace, WorkspaceCell};
 use crate::route_authority::{self, Arm, ArmEffect, Branch, OpId, RouteEffect, TenantTable};
 use crate::routes::files::{CreateBody, MoveBody, MutationWindowQuery, TransferBody};
+use crate::routes::preflight::DecisionBody;
+use crate::routes::screensaver::PatchPayload;
 use crate::state::StateAccessError;
 
 mod sealed {
@@ -138,6 +140,96 @@ impl sealed::Http for ResolveConflict {}
 
 impl HttpOp for ResolveConflict {}
 
+/// Turn the workspace's code report on or off. Two rows run it and neither
+/// binds a value: the row an admit was minted for says which.
+pub(crate) struct SetReports(());
+
+impl sealed::Sealed for SetReports {}
+
+impl TypedOp for SetReports {
+    const ID: OpId = OpId::SetReports;
+    type Input = ();
+}
+
+impl sealed::Http for SetReports {}
+
+impl HttpOp for SetReports {}
+
+/// Change the screensaver's settings, on the request's body: the fields it
+/// names, its timeout already found within the bounds.
+pub(crate) struct SetScreensaver(());
+
+impl sealed::Sealed for SetScreensaver {}
+
+impl TypedOp for SetScreensaver {
+    const ID: OpId = OpId::SetScreensaver;
+    type Input = PatchPayload;
+}
+
+impl sealed::Http for SetScreensaver {}
+
+impl HttpOp for SetScreensaver {}
+
+/// Store the screensaver's PIN hash, on the bytes the request's body
+/// decoded to, which are not empty.
+pub(crate) struct SetScreensaverPin(());
+
+impl sealed::Sealed for SetScreensaverPin {}
+
+impl TypedOp for SetScreensaverPin {
+    const ID: OpId = OpId::SetScreensaverPin;
+    type Input = Vec<u8>;
+}
+
+impl sealed::Http for SetScreensaverPin {}
+
+impl HttpOp for SetScreensaverPin {}
+
+/// Clear the screensaver's PIN hash.
+pub(crate) struct ClearScreensaverPin(());
+
+impl sealed::Sealed for ClearScreensaverPin {}
+
+impl TypedOp for ClearScreensaverPin {
+    const ID: OpId = OpId::ClearScreensaverPin;
+    type Input = ();
+}
+
+impl sealed::Http for ClearScreensaverPin {}
+
+impl HttpOp for ClearScreensaverPin {}
+
+/// Replace the directory names the workspace's own walk skips, on the names
+/// as the request sent them and as they are stored: trimmed, lower-cased,
+/// with no blank, no path and no name twice.
+pub(crate) struct SetExcludedDirs(());
+
+impl sealed::Sealed for SetExcludedDirs {}
+
+impl TypedOp for SetExcludedDirs {
+    const ID: OpId = OpId::SetExcludedDirs;
+    type Input = (Vec<String>, Vec<String>);
+}
+
+impl sealed::Http for SetExcludedDirs {}
+
+impl HttpOp for SetExcludedDirs {}
+
+/// Apply a choice the boot overlay offered, on the request's body: the step
+/// and the choice, neither judged yet.
+pub(crate) struct PreflightDecision(());
+
+impl sealed::Sealed for PreflightDecision {}
+
+impl TypedOp for PreflightDecision {
+    const ID: OpId = OpId::PreflightDecision;
+    type Input = DecisionBody;
+}
+
+impl sealed::Http for PreflightDecision {}
+
+impl HttpOp for PreflightDecision {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {
@@ -150,6 +242,17 @@ pub(in crate::path_gate) enum Source {
         branch: Option<Branch>,
         nonce: Nonce,
     },
+}
+
+impl Source {
+    /// The nonce of the request the admit was minted for: what a record of
+    /// an operation's effect names its request by.
+    #[cfg(test)]
+    pub(in crate::path_gate) fn nonce(&self) -> Nonce {
+        match self {
+            Self::Http { nonce, .. } => *nonce,
+        }
+    }
 }
 
 /// The right to run the operation `O` once, on the input bound to it.
@@ -212,12 +315,14 @@ impl<O: TypedOp> Admit<O> {
         tenant: &TenantWorkspace,
     ) -> Result<Admitted<O>, OpRefused> {
         let own_gate = std::ptr::eq(self.gate.as_ptr(), Arc::as_ptr(&tenant.gate));
-        let Source::Http {
-            table,
-            row,
-            branch,
-            nonce,
-        } = self.source;
+        let (table, row, branch, nonce) = match self.source {
+            Source::Http {
+                table,
+                row,
+                branch,
+                nonce,
+            } => (table, row, branch, nonce),
+        };
         let effect = route_authority::row(table.rows(), row.verb, row.path).map(|row| row.3);
         let names_op = match effect {
             Some(RouteEffect::Gated(op)) => branch.is_none() && op == O::ID,
@@ -259,20 +364,19 @@ impl<O: TypedOp> Admit<O> {
         Ok(Admitted {
             input: self.input,
             expected: self.expected,
-            #[cfg(test)]
             source: self.source,
         })
     }
 }
 
-/// What a verified admit hands its operation: the input bound to it and the
+/// What a verified admit hands its operation: the input bound to it, the
 /// generation it was minted in, which every later check of the gate is made
-/// against.
+/// against, and where it was minted.
 pub(in crate::path_gate) struct Admitted<O: TypedOp> {
     pub(in crate::path_gate) input: O::Input,
     pub(in crate::path_gate) expected: u64,
-    /// Where the admit was minted, for the records tests read.
-    #[cfg(test)]
+    /// Where the admit was minted: the row an operation that several rows
+    /// run reads its value from, and the nonce of the records tests read.
     pub(in crate::path_gate) source: Source,
 }
 
@@ -325,11 +429,10 @@ impl TenantWorkspace {
     /// was minted in, or it does not run.
     ///
     /// The guard is held across `effect`, which therefore neither blocks nor
-    /// awaits. An operation whose effect does either makes these checks the
-    /// same way, takes what its work needs out of the cell under the guard,
-    /// lets the guard go, and carries `expected` into the work, which is
-    /// judged against the gate's generation again wherever it would touch
-    /// the workspace.
+    /// awaits. An operation whose effect does either passes an `effect` that
+    /// only takes what its work needs out of the cell, so the guard is let
+    /// go, and carries `expected` into the work, which is judged against the
+    /// gate's life again ([`Self::open_in`]) immediately before it writes.
     pub(in crate::path_gate) fn with_cell_in<T>(
         &self,
         expected: u64,
@@ -356,7 +459,7 @@ impl TenantWorkspace {
     /// Whether the gate is open, in the generation `expected`: `Busy`
     /// otherwise. It reads the gate's life and never the cell, so a held
     /// cell cannot hide a generation that moved on.
-    fn open_in(&self, expected: u64) -> Result<(), OpRefused> {
+    pub(in crate::path_gate) fn open_in(&self, expected: u64) -> Result<(), OpRefused> {
         let (generation, open) = self.gate.sampled();
         if open && generation == expected {
             Ok(())
