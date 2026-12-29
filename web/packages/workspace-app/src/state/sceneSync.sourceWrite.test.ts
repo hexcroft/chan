@@ -1299,6 +1299,29 @@ describe("a pick that waited behind a stroke as the tab turned read only and wri
   });
 });
 
+describe("a pick that waited behind another pick of the same key on the wire as the tab turned read only and writable again, once the board's socket is lost", () => {
+  test("red picked on a live board and its push on the wire, then blue picked, which waits behind it; the tab turned read only and writable again, which ends the session's claim, then the socket lost: the next socket's snapshot has the board handed blue and the session offer blue, the later pick, and no push but the first carries red (control)", () => {
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    pick(canvas, RED);
+    pick(canvas, BLUE);
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: red's push is on the wire and blue waits behind it")
+      .toEqual({ pushed: [RED], queued: true });
+    applyFsWritable(tab.id, false);
+    session.tabTurnedReadOnly();
+    applyFsWritable(tab.id, true);
+    expect(session.closeReading().appStateClaim, "fixture: the session's claim has ended").toBe(false);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE }));
+
+    expect({ handed: canvas.snapshots.at(-1)?.appState, offered: pushedOn(next), redPushes: redPushes() })
+      .toEqual({ handed: BLUE, offered: [BLUE], redPushes: 1 });
+  });
+});
+
 describe("a pick that waited behind a stroke and was picked again on the degraded board, once a write of the text that names the later pick is answered before the push that waited is acked", () => {
   /// A stroke's push on the wire of a live board, red picked to wait behind it, then the session degraded, blue picked on it and its Cmd+S of a text that names blue sent and held by a files route that answers it as taken by a session that cannot write the file, naming version 7; then the stroke's push acked, which sends the push that waited, with red. The board, its session and socket, and the write's answer let in, which ends the save.
   async function redSentAfterBlueWent(tab: FileTab): Promise<{ session: SceneSession; canvas: FakeCanvas; sock: FakeSceneSocket; answer(): Promise<void> }> {
