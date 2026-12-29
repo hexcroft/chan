@@ -808,11 +808,28 @@ fn arm_handles_kept() {
     let observed = f.observe(FILE);
     assert_saw(&observed, Saw::Read, "before a rename above the file");
     let (notes, moved) = (f.disk().join("notes"), f.disk().join("moved"));
-    let renamed = std::fs::rename(&notes, &moved);
-    assert!(renamed.is_ok(), "with the observation alive: {renamed:?}");
-    drop(observed);
+    // The value's handle is on the file. Windows keeps every folder above
+    // an open file at its name; elsewhere the folder renames under it.
+    #[cfg(windows)]
+    {
+        let refused = std::fs::rename(&notes, &moved);
+        assert_eq!(
+            refused.as_ref().map_err(std::io::Error::kind),
+            Err(std::io::ErrorKind::PermissionDenied),
+            "with the observation alive: {refused:?}"
+        );
+        drop(observed);
+        let renamed = std::fs::rename(&notes, &moved);
+        assert!(renamed.is_ok(), "with the observation dropped: {renamed:?}");
+    }
+    #[cfg(not(windows))]
+    {
+        let renamed = std::fs::rename(&notes, &moved);
+        assert!(renamed.is_ok(), "with the observation alive: {renamed:?}");
+        drop(observed);
+    }
     let renamed = std::fs::rename(&moved, &notes);
-    assert!(renamed.is_ok(), "with the observation dropped: {renamed:?}");
+    assert!(renamed.is_ok(), "back at its name: {renamed:?}");
 }
 
 /// The root renamed aside between the read and the second walk, and a tree

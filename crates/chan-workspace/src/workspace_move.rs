@@ -421,7 +421,7 @@ impl Landed {
 ///
 /// A value that read a file keeps the handle the file was read through for
 /// as long as it lives, so the file's number is given to no other file
-/// meanwhile. On Windows that handle may keep a folder above the file from
+/// meanwhile. On Windows that handle keeps every folder above the file from
 /// being renamed: drop the value before renaming one.
 pub struct Observed {
     /// The path observed: root-relative as a validated path is spelled, or
