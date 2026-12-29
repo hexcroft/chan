@@ -22,7 +22,10 @@ use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::Response;
 
-use super::super::op::{Admit, HttpOp, RequestRebuild, TypedOp};
+use super::super::op::{
+    Admit, CreatePath, DeletePath, HttpOp, MovePaths, RequestRebuild, ResolveConflict,
+    TransferPaths, TypedOp,
+};
 use super::super::{GateTicket, PathGate};
 use crate::route_authority::{Branch, OpId, RouteEffect, TenantTable, Verb};
 use crate::state::AppState;
@@ -143,6 +146,111 @@ impl SingleOp for PostIndexRebuild {
     type Op = RequestRebuild;
 }
 
+/// `DELETE /api/fs/{*path}` on a workspace tenant.
+pub(crate) struct DeleteFsPath(());
+
+impl sealed::Bound for DeleteFsPath {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Delete,
+            path: "/api/fs/{*path}",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<DeletePath as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for DeleteFsPath {}
+
+impl SingleOp for DeleteFsPath {
+    type Op = DeletePath;
+}
+
+/// `POST /api/fs` on a workspace tenant.
+pub(crate) struct PostFs(());
+
+impl sealed::Bound for PostFs {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/fs",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<CreatePath as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostFs {}
+
+impl SingleOp for PostFs {
+    type Op = CreatePath;
+}
+
+/// `POST /api/move` on a workspace tenant.
+pub(crate) struct PostMove(());
+
+impl sealed::Bound for PostMove {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/move",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<MovePaths as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostMove {}
+
+impl SingleOp for PostMove {
+    type Op = MovePaths;
+}
+
+/// `POST /api/fs/transfer` on a workspace tenant.
+pub(crate) struct PostFsTransfer(());
+
+impl sealed::Bound for PostFsTransfer {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/fs/transfer",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<TransferPaths as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostFsTransfer {}
+
+impl SingleOp for PostFsTransfer {
+    type Op = TransferPaths;
+}
+
+/// `POST /api/session-conflicts/resolve` on a workspace tenant.
+pub(crate) struct PostSessionConflictsResolve(());
+
+impl sealed::Bound for PostSessionConflictsResolve {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/session-conflicts/resolve",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<ResolveConflict as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostSessionConflictsResolve {}
+
+impl SingleOp for PostSessionConflictsResolve {
+    type Op = ResolveConflict;
+}
+
 /// The context of the request, taken from its slot: what a handler of the
 /// endpoint `E` extracts first and consumes to act on its row. It keeps the
 /// context's ticket as `E`'s rows hold it.
@@ -261,6 +369,27 @@ impl<E: SingleOp> Row<E> {
 }
 
 #[cfg(test)]
+impl<E: SingleOp> Row<E> {
+    /// The row of `E` as a request to `state`'s tenant holds it once the
+    /// row's mint has issued its context and the extractor has taken it: the
+    /// endpoint's one row, a fresh nonce, and a ticket of the tenant's own
+    /// gate in the generation the gate is in now. It serves the tests that
+    /// call a handler as a plain function, where no router mints for them.
+    pub(crate) fn test_minted(state: &Arc<AppState>) -> Self {
+        let &[(table, row)] = E::ROWS else {
+            panic!("a test mint serves an endpoint of one row");
+        };
+        let gate = &state.workspace.gate;
+        let (generation, _open) = gate.sampled();
+        Self {
+            table,
+            nonce: Nonce::draw(),
+            ticket: GateTicket::mint(Arc::downgrade(gate), generation, row),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use axum::body::Body;
     use axum::extract::Request;
@@ -291,7 +420,14 @@ mod tests {
     /// Every endpoint marker this module declares. A new marker is added
     /// here.
     fn declared() -> Vec<Claim> {
-        vec![claim::<PostIndexRebuild>("PostIndexRebuild")]
+        vec![
+            claim::<PostIndexRebuild>("PostIndexRebuild"),
+            claim::<DeleteFsPath>("DeleteFsPath"),
+            claim::<PostFs>("PostFs"),
+            claim::<PostMove>("PostMove"),
+            claim::<PostFsTransfer>("PostFsTransfer"),
+            claim::<PostSessionConflictsResolve>("PostSessionConflictsResolve"),
+        ]
     }
 
     fn table_row(table: TenantTable, key: RowKey) -> Option<&'static RouteRow> {

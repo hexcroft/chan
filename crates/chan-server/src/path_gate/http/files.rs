@@ -25,10 +25,16 @@ use crate::path_gate::doc_sessions::{
     StageWhole, StagedSide, Unflushed,
 };
 use crate::path_gate::hosted_text::IssueTurn;
+use crate::path_gate::op::{
+    Admit, CreatePath, DeletePath, MovePaths, ResolveConflict, TransferPaths,
+};
 use crate::path_gate::scene_sessions::scene::SceneError;
 use crate::path_gate::scene_sessions::{
     flush_session_under as flush_scene_session_under, SceneSession,
 };
+#[cfg(test)]
+use crate::path_gate::Row;
+use crate::path_gate::TenantWorkspace;
 use crate::routes::files::{
     accumulate_text_body, admit_upload_job, basename, consume_transfer_body,
     content_disposition_archive, content_disposition_attachment, download_filename,
@@ -38,13 +44,14 @@ use crate::routes::files::{
     upload_incomplete, upload_leaf_filename, upload_write_conflict, window_from_query,
     with_upload_destination_checked, workspace_post_tag_refusal, write_precondition_response,
     write_refusal, CreateBody, FileIdentity, FileResponse, FileRoot, FileStreamEvent,
-    FileStreamMessage, MoveBody, MoveResponse, MutationWindowQuery, RangeOutcome,
-    RequestBodyMessage, TransferBody, TransferItem, TransferOp, TransferResponse, UploadAdmission,
-    UploadDestination, UploadDestinationParts, UploadFileResponse, WriteResponse,
+    FileStreamMessage, MoveResponse, RangeOutcome, RequestBodyMessage, TransferBody, TransferItem,
+    TransferOp, TransferResponse, UploadAdmission, UploadDestination, UploadDestinationParts,
+    UploadFileResponse, WriteResponse,
 };
 #[cfg(test)]
 use crate::routes::files::{
-    api_list_files, list_dir_entries, list_files_sync, project_kind, ListFilesQuery, TreeEntryView,
+    api_list_files, list_dir_entries, list_files_sync, project_kind, ListFilesQuery, MoveBody,
+    MutationWindowQuery, TreeEntryView,
 };
 use crate::routes::{run_blocking, BlockingTaskFailed};
 use crate::self_writes::{
@@ -1511,243 +1518,243 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// Resolve retained disk divergence explicitly. Ordinary PUT remains
-/// non-destructive while a session is conflicted; this route is the
-/// only HTTP surface that may choose either retained side.
-///
-/// A resolution decides only over what the page showed: one that names a
-/// version, or a document's object, the session no longer holds is refused
-/// with 409 `stale_resolution` and takes nothing, so a reload never discards,
-/// and an overwrite never writes, text that reached the session after the
-/// choice. An overwrite is refused alike, writing nothing, where the file is
-/// not the disk side its conflict holds, by time and content (another
-/// program wrote, removed or created it since, one that put the file's time
-/// back included), not at the time the body names, or not the side whose
-/// name the body names (a side the conflict took in after the page was
-/// shown another). A field the body leaves out is not compared.
-///
-/// A document's resolution is admitted as a mutation of its path, which it
-/// claims ([`AppState::admit_mutation`]). Before it lets a text go it keeps
-/// that text as a draft and tells of it as a `recovered_draft` warning: a
-/// reload keeps the head it lets go, where that head holds text the file
-/// lacks, and an overwrite keeps the file's text it writes over, byte for
-/// byte, where its look read the file as text, and any other regular file it
-/// writes over (bytes that are not UTF-8, a file past the look's bound)
-/// whole, as `original.bin` with a `draft.md` naming its size and SHA-256.
-/// Such a file is kept only within the transfer ceiling (413 past it) and
-/// by the filesystem's native no-replace rename (501 without one). It
-/// streams on a slot of the tenant's transfer lane reserved before the
-/// resolution's admission: a first admission that finds such a file lets
-/// everything go, and the resolution is admitted again once a slot is
-/// reserved, 503 `path_busy` with nothing kept where the lane is full.
-/// While the file streams the resolution holds nothing of the path but its
-/// claim's fences; then it re-enters the path, up to three times, to
-/// publish the draft, 503 `path_busy` with nothing kept where every
-/// re-entry is refused. Once the draft is published it holds those fences
-/// alone again while it holds the draft's lifecycle and proves the draft
-/// again on its slot of the lane; then it re-enters the path up to three
-/// times more, 503 `path_busy` with the draft kept where every re-entry is
-/// refused, and proves the draft once more, reading none of it, under the
-/// re-entered admission. A file that moved before its draft is published
-/// takes nothing and is answered 409 `stale_resolution`; an overwrite over
-/// a name that holds no regular file takes nothing and answers 409. The
-/// draft's lifecycle is held and the draft proved again before the
-/// resolution takes its record slot;
-/// with the slot held it looks at the file's name once more and checks again
-/// what it decided over, and a drift (another file at the name, a push since
-/// it decided, save for an overwrite that names no version over a side it
-/// kept as a draft or a gone side, which writes the newer head) takes nothing
-/// and is answered 409 `stale_resolution`. Its 200 names the draft it kept as
-/// `saved_draft` (`draft`, `draft_id`), absent where it kept none. A reload
-/// over a gone file still answers 404, its draft told of by the warning
-/// alone.
-///
-/// A resolution that could not be made answers 409. One refused over its
-/// file or its draft, with nothing of it recorded, says why
-/// ([`doc_refusal_response`]): 409 `resolution_disk_unreadable` for a file it
-/// cannot open or read, `resolution_draft_unproven` for a draft not proven
-/// durable, `resolution_draft_names_exhausted` where every name the draft may
-/// take is held, and `draft_stale` for a draft discarded meanwhile; 503
-/// `draft_busy` where a pin or another lifecycle still held the draft at the
-/// lifecycle's deadline, and 503 `path_busy` where the path's gate refused
-/// the resolution's admission again between tries of a text draft's
-/// lifecycle, where the transfer lane had no slot for a file an overwrite
-/// keeps whole, or where that overwrite's re-entries, before its draft's
-/// publication or after its proof again, were all refused or the lane ended
-/// its job, a stage or proof job that panicked on the lane included. A
-/// draft told of before a refusal stays, with its warning.
-///
-/// A document's overwrite that was recorded and whose write of the file did
-/// not land answers 503 `write_unflushed`, naming the version and the
-/// history of the text the overwrite captured under its record slot
-/// ([`overwrite_unflushed_response`]): the conflict stands, its draft stays,
-/// and the person chooses again.
-pub async fn api_resolve_session_conflict(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<ConflictResolutionBody>,
-) -> Response {
-    let disk_mtime_ns = match &body.disk_mtime_ns {
-        None => None,
-        Some(None) => Some(None),
-        Some(Some(named)) => match named.trim().parse::<i64>() {
-            Ok(ns) => Some(Some(ns)),
-            Err(_) => {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "disk_mtime_ns must be a decimal nanosecond timestamp or null".into(),
-                )
-            }
-        },
-    };
-    let chosen = ChosenOver {
-        version: body.authority_version,
-        epoch: body.authority_epoch.clone(),
-        disk_mtime_ns,
-        disk_side: body.disk_side.clone(),
-    };
-    // Ahead of both registries: they are keyed by a bare path, and a
-    // draft's path can spell a user file's.
-    if crate::routes::doc::names_another_root(body.root, body.draft_id.as_deref()) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "session conflicts are resolved for workspace files only".into(),
-        );
-    }
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    // A path the workspace refuses has no session either: the 404 below.
-    let Ok(path) = session_path(&body.path) else {
-        return err(
-            StatusCode::NOT_FOUND,
-            "path has no live document or scene session".into(),
-        );
-    };
+impl TenantWorkspace {
+    /// Resolve retained disk divergence explicitly. Ordinary PUT remains
+    /// non-destructive while a session is conflicted; this route is the
+    /// only HTTP surface that may choose either retained side.
+    ///
+    /// A resolution decides only over what the page showed: one that names a
+    /// version, or a document's object, the session no longer holds is refused
+    /// with 409 `stale_resolution` and takes nothing, so a reload never discards,
+    /// and an overwrite never writes, text that reached the session after the
+    /// choice. An overwrite is refused alike, writing nothing, where the file is
+    /// not the disk side its conflict holds, by time and content (another
+    /// program wrote, removed or created it since, one that put the file's time
+    /// back included), not at the time the body names, or not the side whose
+    /// name the body names (a side the conflict took in after the page was
+    /// shown another). A field the body leaves out is not compared.
+    ///
+    /// A document's resolution is admitted as a mutation of its path, which it
+    /// claims ([`AppState::admit_mutation`]). Before it lets a text go it keeps
+    /// that text as a draft and tells of it as a `recovered_draft` warning: a
+    /// reload keeps the head it lets go, where that head holds text the file
+    /// lacks, and an overwrite keeps the file's text it writes over, byte for
+    /// byte, where its look read the file as text, and any other regular file it
+    /// writes over (bytes that are not UTF-8, a file past the look's bound)
+    /// whole, as `original.bin` with a `draft.md` naming its size and SHA-256.
+    /// Such a file is kept only within the transfer ceiling (413 past it) and
+    /// by the filesystem's native no-replace rename (501 without one). It
+    /// streams on a slot of the tenant's transfer lane reserved before the
+    /// resolution's admission: a first admission that finds such a file lets
+    /// everything go, and the resolution is admitted again once a slot is
+    /// reserved, 503 `path_busy` with nothing kept where the lane is full.
+    /// While the file streams the resolution holds nothing of the path but its
+    /// claim's fences; then it re-enters the path, up to three times, to
+    /// publish the draft, 503 `path_busy` with nothing kept where every
+    /// re-entry is refused. Once the draft is published it holds those fences
+    /// alone again while it holds the draft's lifecycle and proves the draft
+    /// again on its slot of the lane; then it re-enters the path up to three
+    /// times more, 503 `path_busy` with the draft kept where every re-entry is
+    /// refused, and proves the draft once more, reading none of it, under the
+    /// re-entered admission. A file that moved before its draft is published
+    /// takes nothing and is answered 409 `stale_resolution`; an overwrite over
+    /// a name that holds no regular file takes nothing and answers 409. The
+    /// draft's lifecycle is held and the draft proved again before the
+    /// resolution takes its record slot;
+    /// with the slot held it looks at the file's name once more and checks again
+    /// what it decided over, and a drift (another file at the name, a push since
+    /// it decided, save for an overwrite that names no version over a side it
+    /// kept as a draft or a gone side, which writes the newer head) takes nothing
+    /// and is answered 409 `stale_resolution`. Its 200 names the draft it kept as
+    /// `saved_draft` (`draft`, `draft_id`), absent where it kept none. A reload
+    /// over a gone file still answers 404, its draft told of by the warning
+    /// alone.
+    ///
+    /// A resolution that could not be made answers 409. One refused over its
+    /// file or its draft, with nothing of it recorded, says why
+    /// ([`doc_refusal_response`]): 409 `resolution_disk_unreadable` for a file it
+    /// cannot open or read, `resolution_draft_unproven` for a draft not proven
+    /// durable, `resolution_draft_names_exhausted` where every name the draft may
+    /// take is held, and `draft_stale` for a draft discarded meanwhile; 503
+    /// `draft_busy` where a pin or another lifecycle still held the draft at the
+    /// lifecycle's deadline, and 503 `path_busy` where the path's gate refused
+    /// the resolution's admission again between tries of a text draft's
+    /// lifecycle, where the transfer lane had no slot for a file an overwrite
+    /// keeps whole, or where that overwrite's re-entries, before its draft's
+    /// publication or after its proof again, were all refused or the lane ended
+    /// its job, a stage or proof job that panicked on the lane included. A
+    /// draft told of before a refusal stays, with its warning.
+    ///
+    /// A document's overwrite that was recorded and whose write of the file did
+    /// not land answers 503 `write_unflushed`, naming the version and the
+    /// history of the text the overwrite captured under its record slot
+    /// ([`overwrite_unflushed_response`]): the conflict stands, its draft stays,
+    /// and the person chooses again.
+    ///
+    /// An admit that is not this tenant's own for this operation is refused
+    /// before anything of it is read, with nothing resolved.
+    pub(crate) async fn op_resolve_conflict(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<ResolveConflict>,
+    ) -> Response {
+        let body = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The work below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        let disk_mtime_ns = match &body.disk_mtime_ns {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(named)) => match named.trim().parse::<i64>() {
+                Ok(ns) => Some(Some(ns)),
+                Err(_) => {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        "disk_mtime_ns must be a decimal nanosecond timestamp or null".into(),
+                    )
+                }
+            },
+        };
+        let chosen = ChosenOver {
+            version: body.authority_version,
+            epoch: body.authority_epoch.clone(),
+            disk_mtime_ns,
+            disk_side: body.disk_side.clone(),
+        };
+        // Ahead of both registries: they are keyed by a bare path, and a
+        // draft's path can spell a user file's.
+        if crate::routes::doc::names_another_root(body.root, body.draft_id.as_deref()) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "session conflicts are resolved for workspace files only".into(),
+            );
+        }
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(e) => return err_state(&e),
+        };
+        // A path the workspace refuses has no session either: the 404 below.
+        let Ok(path) = session_path(&body.path) else {
+            return err(
+                StatusCode::NOT_FOUND,
+                "path has no live document or scene session".into(),
+            );
+        };
 
-    // While a close, a reset or an import holds the editors, a resolve
-    // changes no session, as a push or a classic write does not: 503 with
-    // `Retry-After`, and the page asks again once the workspace is open.
-    let writer = match document_writer(&state, &workspace, &path, false).await {
-        Ok(writer) => writer,
-        Err(response) => return response,
-    };
-    if let Some(writer) = writer {
-        let session = Arc::clone(&writer.session);
-        // The resolve runs as a task of its own: a request dropped meanwhile
-        // drops only its wait, so an overwrite still takes in its writer's
-        // answer, and a reload still records the state it leaves. Its answer
-        // is what the session did, or the response of a refusal.
-        let resolving = crate::routes::run_to_end("resolution", {
-            let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
-            let (action, chosen) = (body.action, chosen.clone());
-            async move {
-                let session = &writer.session;
-                // The resolution holds the admission whole, its claim
-                // included, until it returns, letting it go only between
-                // tries of a text draft's lifecycle and, for an overwrite
-                // that keeps a side whole, to be admitted again once a lane
-                // slot is reserved, and turning it into its claim's fences
-                // alone while that side streams and from its draft's
-                // publication until it re-enters once the draft is proved
-                // again.
-                let admitted = admit_mutation(
-                    &state,
-                    &workspace,
-                    crate::path_gate::Op::Resolve,
-                    std::slice::from_ref(&session.path),
-                    &[],
-                    None,
-                )
-                .await?;
-                if editors_closing(&state) {
-                    return Ok(Resolution::Frozen.into());
-                }
-                if !state
-                    .doc_sessions
-                    .get(&session.path)
-                    .is_some_and(|live| Arc::ptr_eq(session, &live))
-                {
-                    return Ok(Resolution::Closed.into());
-                }
-                if session.is_removed()
-                    && crate::path_gate::doc_sessions::file_is_back(&workspace, &session.path).await
-                {
-                    return Ok(Resolution::Stale.into());
-                }
-                let editors = state.doc_sessions.freezes();
-                // A resolution that let its admission go to try its draft's
-                // lifecycle again is admitted again as this one was, by the
-                // cutoff it names.
-                let readmit = {
-                    let (state, workspace, path) = (
-                        Arc::clone(&state),
-                        Arc::clone(&workspace),
-                        session.path.clone(),
-                    );
-                    move |cutoff| {
-                        let (state, workspace, path) =
-                            (Arc::clone(&state), Arc::clone(&workspace), path.clone());
-                        async move {
-                            state
-                                .admit_mutation(
-                                    &workspace,
-                                    crate::path_gate::Op::Resolve,
-                                    std::slice::from_ref(&path),
-                                    &[],
-                                    Some(cutoff),
-                                )
-                                .await
-                                .map(|admitted| {
-                                    ResolveAdmission::new(admitted.lease.share(), admitted)
-                                })
+        // While a close, a reset or an import holds the editors, a resolve
+        // changes no session, as a push or a classic write does not: 503 with
+        // `Retry-After`, and the page asks again once the workspace is open.
+        let writer = match document_writer(&state, &workspace, &path, false).await {
+            Ok(writer) => writer,
+            Err(response) => return response,
+        };
+        if let Some(writer) = writer {
+            let session = Arc::clone(&writer.session);
+            // The resolve runs as a task of its own: a request dropped meanwhile
+            // drops only its wait, so an overwrite still takes in its writer's
+            // answer, and a reload still records the state it leaves. Its answer
+            // is what the session did, or the response of a refusal.
+            let resolving = crate::routes::run_to_end("resolution", {
+                let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
+                let (action, chosen) = (body.action, chosen.clone());
+                async move {
+                    let session = &writer.session;
+                    // The resolution holds the admission whole, its claim
+                    // included, until it returns, letting it go only between
+                    // tries of a text draft's lifecycle and, for an overwrite
+                    // that keeps a side whole, to be admitted again once a lane
+                    // slot is reserved, and turning it into its claim's fences
+                    // alone while that side streams and from its draft's
+                    // publication until it re-enters once the draft is proved
+                    // again.
+                    let admitted = admit_mutation(
+                        &state,
+                        &workspace,
+                        crate::path_gate::Op::Resolve,
+                        std::slice::from_ref(&session.path),
+                        &[],
+                        None,
+                    )
+                    .await?;
+                    if editors_closing(&state) {
+                        return Ok(Resolution::Frozen.into());
+                    }
+                    if !state
+                        .doc_sessions
+                        .get(&session.path)
+                        .is_some_and(|live| Arc::ptr_eq(session, &live))
+                    {
+                        return Ok(Resolution::Closed.into());
+                    }
+                    if session.is_removed()
+                        && crate::path_gate::doc_sessions::file_is_back(&workspace, &session.path)
+                            .await
+                    {
+                        return Ok(Resolution::Stale.into());
+                    }
+                    let editors = state.doc_sessions.freezes();
+                    // A resolution that let its admission go to try its draft's
+                    // lifecycle again is admitted again as this one was, by the
+                    // cutoff it names.
+                    let readmit = {
+                        let (state, workspace, path) = (
+                            Arc::clone(&state),
+                            Arc::clone(&workspace),
+                            session.path.clone(),
+                        );
+                        move |cutoff| {
+                            let (state, workspace, path) =
+                                (Arc::clone(&state), Arc::clone(&workspace), path.clone());
+                            async move {
+                                state
+                                    .admit_mutation(
+                                        &workspace,
+                                        crate::path_gate::Op::Resolve,
+                                        std::slice::from_ref(&path),
+                                        &[],
+                                        Some(cutoff),
+                                    )
+                                    .await
+                                    .map(|admitted| {
+                                        ResolveAdmission::new(admitted.lease.share(), admitted)
+                                    })
+                            }
                         }
-                    }
-                };
-                // An overwrite stages a side it keeps whole on the slot of the
-                // transfer lane reserved for it before its admission
-                // (`stage_whole`), and on none under its first admission.
-                let reserved = Arc::new(std::sync::Mutex::new(None));
-                let stager = {
-                    let reserved = Arc::clone(&reserved);
-                    move || {
-                        let slot = reserved
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take()?;
-                        let staging: StageWhole =
-                            Box::new(move |admission: ResolveAdmission, job: StageJob| {
-                                futures::FutureExt::boxed(stage_whole(slot, admission, job))
-                            });
-                        Some(staging)
-                    }
-                };
-                let env = state.doc_sessions.resolve_env(readmit, stager);
-                let lease = admitted.lease.share();
-                let admission = ResolveAdmission::new(lease, admitted);
-                match action {
-                    // Reload deliberately works in EVERY session state, not
-                    // just conflicts: it is the editor's "force reload from
-                    // disk", and it must adopt the live disk rather than a
-                    // retained capture that may lag further external writes.
-                    // The reload records the state it leaves itself, before
-                    // the reaper may close the session.
-                    // Both run under the resolve's lease, which their io lock
-                    // and their flush take a share of.
-                    ConflictResolutionAction::Reload => session
-                        .reload_from_disk_under(
-                            &workspace,
-                            &state.self_writes,
-                            editors,
-                            &chosen,
-                            &env,
-                            admission,
-                        )
-                        .await
-                        .map_err(doc_refusal_response),
-                    ConflictResolutionAction::Overwrite => {
-                        let mut overwritten = session
-                            .overwrite_conflict_under(
+                    };
+                    // An overwrite stages a side it keeps whole on the slot of the
+                    // transfer lane reserved for it before its admission
+                    // (`stage_whole`), and on none under its first admission.
+                    let reserved = Arc::new(std::sync::Mutex::new(None));
+                    let stager = {
+                        let reserved = Arc::clone(&reserved);
+                        move || {
+                            let slot = reserved
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()?;
+                            let staging: StageWhole =
+                                Box::new(move |admission: ResolveAdmission, job: StageJob| {
+                                    futures::FutureExt::boxed(stage_whole(slot, admission, job))
+                                });
+                            Some(staging)
+                        }
+                    };
+                    let env = state.doc_sessions.resolve_env(readmit, stager);
+                    let lease = admitted.lease.share();
+                    let admission = ResolveAdmission::new(lease, admitted);
+                    match action {
+                        // Reload deliberately works in EVERY session state, not
+                        // just conflicts: it is the editor's "force reload from
+                        // disk", and it must adopt the live disk rather than a
+                        // retained capture that may lag further external writes.
+                        // The reload records the state it leaves itself, before
+                        // the reaper may close the session.
+                        // Both run under the resolve's lease, which their io lock
+                        // and their flush take a share of.
+                        ConflictResolutionAction::Reload => session
+                            .reload_from_disk_under(
                                 &workspace,
                                 &state.self_writes,
                                 editors,
@@ -1755,170 +1762,196 @@ pub async fn api_resolve_session_conflict(
                                 &env,
                                 admission,
                             )
-                            .await;
-                        // One that met a side to keep whole with no slot to
-                        // stage it on let its admission go and took nothing:
-                        // it runs once more, a slot reserved before it is
-                        // admitted again.
-                        if matches!(overwritten, Err(NotOverwritten::NeedsSlot)) {
-                            let slot = overwrite_slot(&state).await?;
-                            *reserved
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slot);
-                            let admitted = admit_mutation(
-                                &state,
-                                &workspace,
-                                crate::path_gate::Op::Resolve,
-                                std::slice::from_ref(&session.path),
-                                &[],
-                                None,
-                            )
-                            .await?;
-                            let lease = admitted.lease.share();
-                            overwritten = session
+                            .await
+                            .map_err(doc_refusal_response),
+                        ConflictResolutionAction::Overwrite => {
+                            let mut overwritten = session
                                 .overwrite_conflict_under(
                                     &workspace,
                                     &state.self_writes,
                                     editors,
                                     &chosen,
                                     &env,
-                                    ResolveAdmission::new(lease, admitted),
+                                    admission,
                                 )
                                 .await;
-                        }
-                        match overwritten {
-                            Ok(resolved) => Ok(resolved),
-                            Err(NotOverwritten::Refused(refusal)) => {
-                                Err(doc_refusal_response(refusal))
+                            // One that met a side to keep whole with no slot to
+                            // stage it on let its admission go and took nothing:
+                            // it runs once more, a slot reserved before it is
+                            // admitted again.
+                            if matches!(overwritten, Err(NotOverwritten::NeedsSlot)) {
+                                let slot = overwrite_slot(&state).await?;
+                                *reserved
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(slot);
+                                let admitted = admit_mutation(
+                                    &state,
+                                    &workspace,
+                                    crate::path_gate::Op::Resolve,
+                                    std::slice::from_ref(&session.path),
+                                    &[],
+                                    None,
+                                )
+                                .await?;
+                                let lease = admitted.lease.share();
+                                overwritten = session
+                                    .overwrite_conflict_under(
+                                        &workspace,
+                                        &state.self_writes,
+                                        editors,
+                                        &chosen,
+                                        &env,
+                                        ResolveAdmission::new(lease, admitted),
+                                    )
+                                    .await;
                             }
-                            Err(NotOverwritten::Unflushed(unflushed)) => {
-                                Err(overwrite_unflushed_response(unflushed))
+                            match overwritten {
+                                Ok(resolved) => Ok(resolved),
+                                Err(NotOverwritten::Refused(refusal)) => {
+                                    Err(doc_refusal_response(refusal))
+                                }
+                                Err(NotOverwritten::Unflushed(unflushed)) => {
+                                    Err(overwrite_unflushed_response(unflushed))
+                                }
+                                // An overwrite run with a slot never stops for one.
+                                Err(NotOverwritten::NeedsSlot) => Ok(Resolution::Failed.into()),
                             }
-                            // An overwrite run with a slot never stops for one.
-                            Err(NotOverwritten::NeedsSlot) => Ok(Resolution::Failed.into()),
                         }
                     }
                 }
-            }
-        });
-        let resolved = match resolving.await {
-            Ok(Ok(resolved)) => resolved,
-            Ok(Err(refused)) => return refused,
-            Err(failed) => return failed.into_response(),
-        };
-        let saved_draft = match resolved.resolution {
-            Resolution::Resolved => resolved.saved_draft,
-            Resolution::Frozen => return editors_frozen_response("resolution"),
-            Resolution::Closed => return session_closed_response("resolution"),
-            Resolution::Stale => return stale_resolution_response("document"),
-            Resolution::Failed => {
-                return err(
-                    StatusCode::CONFLICT,
-                    "document session conflict could not be resolved".into(),
-                )
-            }
-        };
-        // A reload that found the file gone let the session's text go and
-        // left the session removed, which serves no read: the answer is the
-        // disk's, as a read of the path gets, so a gone file is 404 and the
-        // let-go text is never answered as the file's.
-        if session.is_removed() {
-            return disk_read_response(&state, workspace, path, None, None).await;
-        }
-        return read_via_session(
-            &workspace,
-            session.http_read_view(),
-            &path,
-            &ReadFileQuery::default(),
-            saved_draft,
-        )
-        .await;
-    }
-
-    if let Some(session) = state.scene_sessions.get(&path) {
-        let resolving = crate::routes::run_to_end("resolution", {
-            let (state, workspace, session) = (
-                Arc::clone(&state),
-                Arc::clone(&workspace),
-                Arc::clone(&session),
-            );
-            let (action, chosen) = (body.action, chosen);
-            async move {
-                // Admitted to the path for its io lock and its flush.
-                let Ok(lease) = state
-                    .gate
-                    .admit(
-                        crate::path_gate::Op::Resolve,
-                        vec![session.path.clone()],
-                        None,
+            });
+            let resolved = match resolving.await {
+                Ok(Ok(resolved)) => resolved,
+                Ok(Err(refused)) => return refused,
+                Err(failed) => return failed.into_response(),
+            };
+            let saved_draft = match resolved.resolution {
+                Resolution::Resolved => resolved.saved_draft,
+                Resolution::Frozen => return editors_frozen_response("resolution"),
+                Resolution::Closed => return session_closed_response("resolution"),
+                Resolution::Stale => return stale_resolution_response("document"),
+                Resolution::Failed => {
+                    return err(
+                        StatusCode::CONFLICT,
+                        "document session conflict could not be resolved".into(),
                     )
-                    .await
-                else {
-                    return None;
-                };
-                let editors = state.scene_sessions.freezes();
-                Some(match action {
-                    ConflictResolutionAction::Reload => {
-                        session
-                            .reload_conflict_under(&workspace, editors, &chosen, lease)
-                            .await
-                    }
-                    ConflictResolutionAction::Overwrite => {
-                        session
-                            .overwrite_conflict_under(
-                                &workspace,
-                                &state.self_writes,
-                                editors,
-                                &chosen,
-                                lease,
-                            )
-                            .await
-                    }
-                })
+                }
+            };
+            // A reload that found the file gone let the session's text go and
+            // left the session removed, which serves no read: the answer is the
+            // disk's, as a read of the path gets, so a gone file is 404 and the
+            // let-go text is never answered as the file's.
+            if session.is_removed() {
+                return disk_read_response(&state, workspace, path, None, None).await;
             }
-        });
-        // None: the path gate did not admit the resolve in time, and nothing
-        // was resolved.
-        let resolved = match resolving.await {
-            Ok(Some(resolved)) => resolved,
-            Ok(None) => return crate::error::path_busy_response(),
-            Err(failed) => return failed.into_response(),
-        };
-        match resolved {
-            Resolution::Resolved => {}
-            Resolution::Frozen => return editors_frozen_response("resolution"),
-            Resolution::Closed => return session_closed_response("resolution"),
-            Resolution::Stale => return stale_resolution_response("drawing"),
-            Resolution::Failed => {
-                return err(
-                    StatusCode::CONFLICT,
-                    "scene session conflict could not be resolved".into(),
-                )
-            }
+            return read_via_session(
+                &workspace,
+                session.http_read_view(),
+                &path,
+                &ReadFileQuery::default(),
+                saved_draft,
+            )
+            .await;
         }
-        // As for a document: a removed session serves no read.
-        if session.is_removed() {
-            return disk_read_response(&state, workspace, path, None, None).await;
-        }
-        return read_via_session(
-            &workspace,
-            session.http_read_view(),
-            &path,
-            &ReadFileQuery::default(),
-            None,
-        )
-        .await;
-    }
 
-    // NOT_FOUND, not CONFLICT: the client's fallback decision hinges on
-    // this. With no live session a plain re-fetch reads the disk
-    // honestly; after a failed resolve on a LIVE session the diverted
-    // GET would re-serve the authority, so the client must not fall
-    // back there.
-    err(
-        StatusCode::NOT_FOUND,
-        "path has no live document or scene session".into(),
-    )
+        if let Some(session) = state.scene_sessions.get(&path) {
+            let resolving = crate::routes::run_to_end("resolution", {
+                let (state, workspace, session) = (
+                    Arc::clone(&state),
+                    Arc::clone(&workspace),
+                    Arc::clone(&session),
+                );
+                let (action, chosen) = (body.action, chosen);
+                async move {
+                    // Admitted to the path for its io lock and its flush.
+                    let Ok(lease) = state
+                        .gate
+                        .admit(
+                            crate::path_gate::Op::Resolve,
+                            vec![session.path.clone()],
+                            None,
+                        )
+                        .await
+                    else {
+                        return None;
+                    };
+                    let editors = state.scene_sessions.freezes();
+                    Some(match action {
+                        ConflictResolutionAction::Reload => {
+                            session
+                                .reload_conflict_under(&workspace, editors, &chosen, lease)
+                                .await
+                        }
+                        ConflictResolutionAction::Overwrite => {
+                            session
+                                .overwrite_conflict_under(
+                                    &workspace,
+                                    &state.self_writes,
+                                    editors,
+                                    &chosen,
+                                    lease,
+                                )
+                                .await
+                        }
+                    })
+                }
+            });
+            // None: the path gate did not admit the resolve in time, and nothing
+            // was resolved.
+            let resolved = match resolving.await {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => return crate::error::path_busy_response(),
+                Err(failed) => return failed.into_response(),
+            };
+            match resolved {
+                Resolution::Resolved => {}
+                Resolution::Frozen => return editors_frozen_response("resolution"),
+                Resolution::Closed => return session_closed_response("resolution"),
+                Resolution::Stale => return stale_resolution_response("drawing"),
+                Resolution::Failed => {
+                    return err(
+                        StatusCode::CONFLICT,
+                        "scene session conflict could not be resolved".into(),
+                    )
+                }
+            }
+            // As for a document: a removed session serves no read.
+            if session.is_removed() {
+                return disk_read_response(&state, workspace, path, None, None).await;
+            }
+            return read_via_session(
+                &workspace,
+                session.http_read_view(),
+                &path,
+                &ReadFileQuery::default(),
+                None,
+            )
+            .await;
+        }
+
+        // NOT_FOUND, not CONFLICT: the client's fallback decision hinges on
+        // this. With no live session a plain re-fetch reads the disk
+        // honestly; after a failed resolve on a LIVE session the diverted
+        // GET would re-serve the authority, so the client must not fall
+        // back there.
+        err(
+            StatusCode::NOT_FOUND,
+            "path has no live document or scene session".into(),
+        )
+    }
+}
+
+/// The handler of `POST /api/session-conflicts/resolve` as a test calls it,
+/// a plain function: the route's own handler over a row minted for the
+/// test.
+#[cfg(test)]
+pub(crate) async fn api_resolve_session_conflict(
+    State(state): State<Arc<AppState>>,
+    body: Json<ConflictResolutionBody>,
+) -> Response {
+    crate::routes::files::api_resolve_session_conflict(Row::test_minted(&state), State(state), body)
+        .await
 }
 
 /// How many fresh admissions a document overwrite makes to re-enter its
@@ -6824,72 +6857,105 @@ impl DeleteFileQuery {
     }
 }
 
-pub async fn api_create_file(
-    State(state): State<Arc<AppState>>,
-    Query(window): Query<MutationWindowQuery>,
-    Json(mut body): Json<CreateBody>,
-) -> Response {
-    if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
-        return workspace_post_tag_refusal();
-    }
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    let path = match session_path(&body.path) {
-        Ok(path) => path,
-        Err(error) => return err_from(&error),
-    };
-    // The look at the folders, the keys and the facade's calls all take the
-    // spelling the admission holds.
-    body.path.clone_from(&path);
-    crate::routes::run_to_end("create file", async move {
-        let (paths, folders) = match admit_create(&state, &workspace, &path).await {
-            Ok(admitted) => admitted,
-            Err(refusal) => return refusal,
+impl TenantWorkspace {
+    /// Create the file or the folder the request's body names, with the
+    /// folders above it that are missing, under the create's admission
+    /// ([`admit_create`]). A file takes the body's content, and the create
+    /// is noted for the request's window before it is made.
+    ///
+    /// Refused with nothing made: an admit that is not this tenant's own for
+    /// this operation; a query or a body that names a draft or a filesystem
+    /// identity (400); a cell that is held or empty; a path the workspace
+    /// refuses; what the admission refuses, 503 `path_busy` where the gate
+    /// does not grant it; a close of the editors under way; a destination a
+    /// live session holds with edits its file lacks (409
+    /// `unwritten_edits`); and a create the workspace refuses, the folders
+    /// made for it taken back.
+    pub(crate) async fn op_create_path(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<CreatePath>,
+    ) -> Response {
+        let (window, mut body) = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
         };
-        if editors_closing(&state) {
-            return editors_frozen_response("create");
+        // The work below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
+            return workspace_post_tag_refusal();
         }
-        match prepare_destination(&state, &workspace, &path, &paths.lease, "create").await {
-            Ok(false) => {}
-            Ok(true) => {
-                return occupied_destinations_refusal("created", std::slice::from_ref(&path));
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(e) => return err_state(&e),
+        };
+        let path = match session_path(&body.path) {
+            Ok(path) => path,
+            Err(error) => return err_from(&error),
+        };
+        // The look at the folders, the keys and the facade's calls all take the
+        // spelling the admission holds.
+        body.path.clone_from(&path);
+        crate::routes::run_to_end("create file", async move {
+            let (paths, folders) = match admit_create(&state, &workspace, &path).await {
+                Ok(admitted) => admitted,
+                Err(refusal) => return refusal,
+            };
+            if editors_closing(&state) {
+                return editors_frozen_response("create");
             }
-            Err(refusal) => return refusal,
-        }
-        // Record the self-write before the blocking create so the
-        // watcher's echo carries the requesting window without racing the await;
-        // see api_write_file for the timing rationale. A create that fails wrote
-        // nothing, so its reservation is withdrawn: left in place it would hide
-        // a real external change to the same path for the whole window.
-        let reservation = state.self_writes.reserve_from(&path, window.window());
-        let result = run_blocking("create file", {
-            let state = Arc::clone(&state);
-            // The job holds a share of the lease, so the folders it makes,
-            // and takes back where the create fails, stay held until it ends.
-            let cover = paths.lease.share();
-            move || {
-                let _cover = cover;
-                if editors_closing(&state) {
-                    return None;
+            match prepare_destination(&state, &workspace, &path, &paths.lease, "create").await {
+                Ok(false) => {}
+                Ok(true) => {
+                    return occupied_destinations_refusal("created", std::slice::from_ref(&path));
                 }
-                Some(create_with_folders(&workspace, &folders.missing, body))
+                Err(refusal) => return refusal,
+            }
+            // Record the self-write before the blocking create so the
+            // watcher's echo carries the requesting window without racing the await;
+            // see api_write_file for the timing rationale. A create that fails wrote
+            // nothing, so its reservation is withdrawn: left in place it would hide
+            // a real external change to the same path for the whole window.
+            let reservation = state.self_writes.reserve_from(&path, window.window());
+            let result = run_blocking("create file", {
+                let state = Arc::clone(&state);
+                // The job holds a share of the lease, so the folders it makes,
+                // and takes back where the create fails, stay held until it ends.
+                let cover = paths.lease.share();
+                move || {
+                    let _cover = cover;
+                    if editors_closing(&state) {
+                        return None;
+                    }
+                    Some(create_with_folders(&workspace, &folders.missing, body))
+                }
+            })
+            .await;
+            if !matches!(result, Ok(Some(Ok(())))) {
+                state.self_writes.cancel(reservation);
+            }
+            match result {
+                Ok(Some(Ok(()))) => StatusCode::CREATED.into_response(),
+                Ok(Some(Err(error))) => err_from(&error),
+                Ok(None) => editors_frozen_response("create"),
+                Err(failed) => failed.into_response(),
             }
         })
-        .await;
-        if !matches!(result, Ok(Some(Ok(())))) {
-            state.self_writes.cancel(reservation);
-        }
-        match result {
-            Ok(Some(Ok(()))) => StatusCode::CREATED.into_response(),
-            Ok(Some(Err(error))) => err_from(&error),
-            Ok(None) => editors_frozen_response("create"),
-            Err(failed) => failed.into_response(),
-        }
-    })
-    .await
-    .into_response()
+        .await
+        .into_response()
+    }
+}
+
+/// The handler of `POST /api/fs` as a test calls it, a plain function: the
+/// route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_create_file(
+    State(state): State<Arc<AppState>>,
+    window: Query<MutationWindowQuery>,
+    body: Json<CreateBody>,
+) -> Response {
+    crate::routes::files::api_create_file(Row::test_minted(&state), State(state), window, body)
+        .await
 }
 
 /// Admit a create of `path` with the folders it needs held, and hand back
@@ -13215,32 +13281,61 @@ mod write_tests {
     }
 }
 
-pub async fn api_delete_file(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<DeleteFileQuery>,
-    AxumPath(path): AxumPath<String>,
-) -> Response {
-    if query.root.is_some_and(|root| root != FileRoot::Workspace) || query.draft_id.is_some() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "draft and filesystem identities cannot be deleted through the workspace file route"
-                .into(),
-        );
+impl TenantWorkspace {
+    /// Delete the path the request names to the workspace's trash, where it
+    /// can be restored: a regular file, or a folder with everything under
+    /// it ([`delete_file`], which runs to its end even if the client drops
+    /// its response). With the query's `if_empty` a file is removed only
+    /// while it is empty.
+    ///
+    /// Refused with nothing removed: an admit that is not this tenant's own
+    /// for this operation; a query that names a draft or a filesystem
+    /// identity (400); a cell that is held or empty; and a path the
+    /// workspace refuses. Every later refusal is the delete's own.
+    pub(crate) async fn op_delete_path(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<DeletePath>,
+    ) -> Response {
+        let (query, path) = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The work below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        if query.root.is_some_and(|root| root != FileRoot::Workspace) || query.draft_id.is_some() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "draft and filesystem identities cannot be deleted through the workspace file route"
+                    .into(),
+            );
+        }
+        // A delete moves a regular file, or a folder with everything under it,
+        // to the workspace's trash, where it can be restored, and refuses links
+        // and other special files.
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(e) => return err_state(&e),
+        };
+        let path = match session_path(&path) {
+            Ok(path) => path,
+            Err(error) => return err_from(&error),
+        };
+        crate::routes::run_to_end("delete file", delete_file(state, workspace, path, query))
+            .await
+            .into_response()
     }
-    // A delete moves a regular file, or a folder with everything under it,
-    // to the workspace's trash, where it can be restored, and refuses links
-    // and other special files.
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    let path = match session_path(&path) {
-        Ok(path) => path,
-        Err(error) => return err_from(&error),
-    };
-    crate::routes::run_to_end("delete file", delete_file(state, workspace, path, query))
-        .await
-        .into_response()
+}
+
+/// The handler of `DELETE /api/fs/{*path}` as a test calls it, a plain
+/// function: the route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_delete_file(
+    State(state): State<Arc<AppState>>,
+    query: Query<DeleteFileQuery>,
+    path: AxumPath<String>,
+) -> Response {
+    crate::routes::files::api_delete_file(Row::test_minted(&state), State(state), query, path).await
 }
 
 /// Delete `path` to the workspace's trash, run to its end even if the client
@@ -18002,278 +18097,351 @@ fn occupied_destinations_refusal(done: &str, paths: &[String]) -> Response {
     )
 }
 
-pub async fn api_move(
-    State(state): State<Arc<AppState>>,
-    Query(window): Query<MutationWindowQuery>,
-    Json(body): Json<MoveBody>,
-) -> Response {
-    // The request's receipt, from which the move's cutoff counts.
-    let received = tokio::time::Instant::now();
-    if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
-        return workspace_post_tag_refusal();
-    }
-    // The seal, which also plans the link rewrite, a replan of the link
-    // rewrite, the renames and each note's visit run as jobs of the blocking
-    // pool: the seal walks a folder source and reads the graph, a replan
-    // reads it again, and the rewrite reads and writes each note it visits
-    // synchronously, which on a big folder's move can take a few hundred ms,
-    // and keeping them off the runtime's workers keeps them from blocking
-    // other requests meanwhile.
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    let (from, to) = match (session_path(&body.from), session_path(&body.to)) {
-        (Ok(from), Ok(to)) => (from, to),
-        (Err(error), _) | (_, Err(error)) => return err_from(&error),
-    };
-    let cutoff = received + MOVE_CUTOFF;
-    #[cfg(test)]
-    let cutoff =
-        move_cutoff_length::get(workspace.root()).map_or(cutoff, |length| received + length);
-    crate::routes::run_to_end("move", async move {
-        let (paths, folders) = match admit_move(&state, &workspace, &from, &to, cutoff).await {
-            Ok(admitted) => admitted,
-            Err(refusal) => return refusal,
+impl TenantWorkspace {
+    /// Move the path the request's body names to the name it gives, a file
+    /// or a folder with everything under it, and rewrite the links to what
+    /// moved. The move's cutoff ([`MOVE_CUTOFF`]) counts from the request's
+    /// receipt, taken here. In this order: the admission of both names
+    /// ([`admit_move`]); the preflight; the write of every live session the
+    /// move takes ([`write_sessions_a_move_takes`]); the seal
+    /// ([`seal_move`]); the renames, with the tree held exclusive
+    /// ([`rename_sealed_move`]); the settle and the link rewrite
+    /// ([`finish_move`]). A path moved onto itself moves nothing.
+    ///
+    /// Refused with nothing moved: an admit that is not this tenant's own
+    /// for this operation; a query or a body that names a draft or a
+    /// filesystem identity (400); a cell that is held or empty; a path the
+    /// workspace refuses; and what each step before the renames refuses.
+    pub(crate) async fn op_move_paths(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<MovePaths>,
+    ) -> Response {
+        let (window, body) = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
         };
-        let destination = match run_blocking("plan move", {
-            let (workspace, cover) = (Arc::clone(&workspace), paths.lease.share());
-            let (from, to) = (from.clone(), to.clone());
-            move || {
-                let _cover = cover;
-                workspace.preflight_rename(&from, &to)
-            }
-        })
-        .await
-        {
-            Ok(Ok(destination)) => destination,
-            Ok(Err(error)) => return err_from(&error),
-            Err(failed) => return failed.into_response(),
-        };
-        // A path moved onto itself moves nothing: it is answered at once,
-        // with no session written, no folder made and nothing renamed, and
-        // its admission goes with the answer.
-        if from == to {
-            return Json(MoveResponse::default()).into_response();
+        // The request's receipt, from which the move's cutoff counts.
+        let received = tokio::time::Instant::now();
+        // The work below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
+            return workspace_post_tag_refusal();
         }
-        // A look at the folders that failed is the answer once the preflight
-        // passed (a link that leads nowhere on the way), before any session
-        // is flagged or written.
-        let missing = match folders {
-            Ok(folders) => folders.missing,
-            Err(refusal) => return refusal,
+        // The seal, which also plans the link rewrite, a replan of the link
+        // rewrite, the renames and each note's visit run as jobs of the blocking
+        // pool: the seal walks a folder source and reads the graph, a replan
+        // reads it again, and the rewrite reads and writes each note it visits
+        // synchronously, which on a big folder's move can take a few hundred ms,
+        // and keeping them off the runtime's workers keeps them from blocking
+        // other requests meanwhile.
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(e) => return err_state(&e),
         };
-        let items = [TransferItem { from, to }];
-        let mut hold = match write_sessions_a_move_takes(
-            &state,
-            &workspace,
-            &items,
-            paths,
-            destination,
-            cutoff,
-        )
-        .await
-        {
-            Ok(hold) => hold,
-            Err(refusal) => return refusal,
+        let (from, to) = match (session_path(&body.from), session_path(&body.to)) {
+            (Ok(from), Ok(to)) => (from, to),
+            (Err(error), _) | (_, Err(error)) => return err_from(&error),
         };
-        let preview = match seal_move(
-            &state,
-            &mut hold,
-            &workspace,
-            &items,
-            destination,
-            missing,
-            cutoff,
-        )
-        .await
-        {
-            Ok(preview) => preview,
-            Err(refusal) => return refusal,
-        };
-        let renamed = match rename_sealed_move(
-            &state,
-            &workspace,
-            hold,
-            preview,
-            &items,
-            window.window(),
-            crate::path_gate::Op::Move,
-            "move",
-            |_: &chan_workspace::RenamePlan| {},
-            cutoff,
-        )
-        .await
-        {
-            Ok(renamed) => renamed,
-            Err(answer) => return answer,
-        };
-        let (plans, renames, links) = match finish_move(&state, &workspace, renamed, cutoff).await {
-            Ok(finished) => finished,
-            Err(answer) => return answer,
-        };
-        // A move onto another name of its source that needed no rename moved
-        // nothing, and answers the empty outcome.
-        let renamed = match (plans.first(), renames.answers.first()) {
-            (Some(plan), Some(Ok(true))) => plan.renamed().to_vec(),
-            _ => Vec::new(),
-        };
-        Json(MoveResponse {
-            renamed,
-            rewritten: links.rewritten,
-            conflicts: links.conflicts,
-        })
-        .into_response()
-    })
-    .await
-    .into_response()
-}
-
-pub async fn api_fs_transfer(
-    State(state): State<Arc<AppState>>,
-    Query(window): Query<MutationWindowQuery>,
-    headers: HeaderMap,
-    Json(body): Json<TransferBody>,
-) -> Response {
-    // The request's receipt, from which a move's cutoff counts; a copy reads
-    // none.
-    let received = tokio::time::Instant::now();
-    if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
-        return workspace_post_tag_refusal();
-    }
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    let op = body.op;
-    let body = Arc::new(body);
-    let self_writes = Arc::clone(&state.self_writes);
-    let source_w = window.window().map(str::to_string);
-
-    // A copy moves bytes and is admitted to the transfer lane. A move is not,
-    // and that is deliberate rather than an omission: it is a rename plus a
-    // link-rewrite walk over markdown, which is metadata-sized work, and
-    // putting it behind a two-slot bound would make an ordinary file-browser
-    // drag wait behind two multi-gigabyte downloads. The lane exists to keep
-    // interactive work ahead of bulk work, so admitting a move would invert it.
-    let tracking = if matches!(op, TransferOp::Copy) {
-        match crate::routes::transfer::TransferTracking::noncancellable(&headers, &state) {
-            Ok(tracking) => tracking,
-            Err(response) => return *response,
-        }
-    } else {
-        None
-    };
-    match op {
-        TransferOp::Copy => copy_workspace_batch(state, workspace, body, source_w, tracking).await,
-        TransferOp::Move => {
-            let initial = match TransferPlan::resolve_async(&workspace, &body).await {
-                Ok(plan) => plan,
-                Err(response) => return response,
+        let cutoff = received + MOVE_CUTOFF;
+        #[cfg(test)]
+        let cutoff =
+            move_cutoff_length::get(workspace.root()).map_or(cutoff, |length| received + length);
+        crate::routes::run_to_end("move", async move {
+            let (paths, folders) = match admit_move(&state, &workspace, &from, &to, cutoff).await {
+                Ok(admitted) => admitted,
+                Err(refusal) => return refusal,
             };
-            if initial.items.is_empty() {
-                return Json(TransferResponse {
-                    skipped: initial.skipped,
-                    ..Default::default()
-                })
-                .into_response();
+            let destination = match run_blocking("plan move", {
+                let (workspace, cover) = (Arc::clone(&workspace), paths.lease.share());
+                let (from, to) = (from.clone(), to.clone());
+                move || {
+                    let _cover = cover;
+                    workspace.preflight_rename(&from, &to)
+                }
+            })
+            .await
+            {
+                Ok(Ok(destination)) => destination,
+                Ok(Err(error)) => return err_from(&error),
+                Err(failed) => return failed.into_response(),
+            };
+            // A path moved onto itself moves nothing: it is answered at once,
+            // with no session written, no folder made and nothing renamed, and
+            // its admission goes with the answer.
+            if from == to {
+                return Json(MoveResponse::default()).into_response();
             }
-            // A source named twice, or one at or under another, is refused
-            // before anything is asked of the gate.
-            if let Some((outer, inner)) = overlapping_sources(&initial.items) {
-                let error = if outer == inner {
-                    format!("nothing was moved: {outer} is named twice")
-                } else {
-                    format!(
-                        "nothing was moved: {inner} is inside {outer}, which this move also moves"
-                    )
-                };
-                return err(StatusCode::BAD_REQUEST, error);
-            }
-            let cutoff = received + MOVE_CUTOFF;
-            #[cfg(test)]
-            let cutoff = move_cutoff_length::get(workspace.root())
-                .map_or(cutoff, |length| received + length);
-            let (plan, paths, missing) = match TransferPlan::checked(
+            // A look at the folders that failed is the answer once the preflight
+            // passed (a link that leads nowhere on the way), before any session
+            // is flagged or written.
+            let missing = match folders {
+                Ok(folders) => folders.missing,
+                Err(refusal) => return refusal,
+            };
+            let items = [TransferItem { from, to }];
+            let mut hold = match write_sessions_a_move_takes(
                 &state,
                 &workspace,
-                &body,
-                &initial,
-                Some(cutoff),
+                &items,
+                paths,
+                destination,
+                cutoff,
             )
             .await
             {
-                Ok(checked) => checked,
-                Err(response) => return response,
+                Ok(hold) => hold,
+                Err(refusal) => return refusal,
             };
-            crate::routes::run_to_end("transfer", async move {
-                let mut hold = match write_sessions_a_move_takes(
-                    &state,
-                    &workspace,
-                    &plan.items,
-                    paths,
-                    RenameDestination::Absent,
-                    cutoff,
-                )
-                .await
-                {
-                    Ok(hold) => hold,
-                    Err(refusal) => return refusal,
-                };
-                let preview = match seal_move(
-                    &state,
-                    &mut hold,
-                    &workspace,
-                    &plan.items,
-                    RenameDestination::Absent,
-                    missing,
-                    cutoff,
-                )
-                .await
-                {
-                    Ok(preview) => preview,
-                    Err(refusal) => return refusal,
-                };
-                let noted_for = source_w.clone();
-                let renamed = match rename_sealed_move(
-                    &state,
-                    &workspace,
-                    hold,
-                    preview,
-                    &plan.items,
-                    source_w.as_deref(),
-                    crate::path_gate::Op::Transfer,
-                    "transfer",
-                    move |renamed: &chan_workspace::RenamePlan| {
-                        // The files a folder's rename moved are noted for
-                        // the request's window, as its two ends are.
-                        for (from, to) in renamed.renamed() {
-                            self_writes.note_from(from, noted_for.as_deref());
-                            self_writes.note_from(to, noted_for.as_deref());
-                        }
-                    },
-                    cutoff,
-                )
-                .await
-                {
-                    Ok(renamed) => renamed,
-                    Err(answer) => return answer,
-                };
-                let (_, _, links) = match finish_move(&state, &workspace, renamed, cutoff).await {
+            let preview = match seal_move(
+                &state,
+                &mut hold,
+                &workspace,
+                &items,
+                destination,
+                missing,
+                cutoff,
+            )
+            .await
+            {
+                Ok(preview) => preview,
+                Err(refusal) => return refusal,
+            };
+            let renamed = match rename_sealed_move(
+                &state,
+                &workspace,
+                hold,
+                preview,
+                &items,
+                window.window(),
+                crate::path_gate::Op::Move,
+                "move",
+                |_: &chan_workspace::RenamePlan| {},
+                cutoff,
+            )
+            .await
+            {
+                Ok(renamed) => renamed,
+                Err(answer) => return answer,
+            };
+            let (plans, renames, links) =
+                match finish_move(&state, &workspace, renamed, cutoff).await {
                     Ok(finished) => finished,
                     Err(answer) => return answer,
                 };
-                Json(TransferResponse {
-                    moved: plan.items,
-                    skipped: plan.skipped,
-                    conflicts: links.conflicts,
-                })
-                .into_response()
+            // A move onto another name of its source that needed no rename moved
+            // nothing, and answers the empty outcome.
+            let renamed = match (plans.first(), renames.answers.first()) {
+                (Some(plan), Some(Ok(true))) => plan.renamed().to_vec(),
+                _ => Vec::new(),
+            };
+            Json(MoveResponse {
+                renamed,
+                rewritten: links.rewritten,
+                conflicts: links.conflicts,
             })
-            .await
             .into_response()
+        })
+        .await
+        .into_response()
+    }
+}
+
+/// The handler of `POST /api/move` as a test calls it, a plain function:
+/// the route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_move(
+    State(state): State<Arc<AppState>>,
+    window: Query<MutationWindowQuery>,
+    body: Json<MoveBody>,
+) -> Response {
+    crate::routes::files::api_move(Row::test_minted(&state), State(state), window, body).await
+}
+
+impl TenantWorkspace {
+    /// Move or copy the batch of paths the request's body names into one
+    /// folder, each under a free name there. A copy runs as one job of the
+    /// transfer lane ([`copy_workspace_batch`]), tracked where the
+    /// request's headers name a window and a transfer. A move takes no slot
+    /// of the lane: it is admitted to every source and destination at once
+    /// ([`TransferPlan::checked`]) and then goes as a single move does, its
+    /// cutoff ([`MOVE_CUTOFF`]) counted from the request's receipt, taken
+    /// here.
+    ///
+    /// Refused with nothing moved or copied: an admit that is not this
+    /// tenant's own for this operation; a query or a body that names a
+    /// draft or a filesystem identity (400); a cell that is held or empty;
+    /// a copy whose tracking is refused or whose lane is full; a move that
+    /// names a source twice, or one inside another (400); and what each
+    /// later step refuses before it renames or publishes.
+    pub(crate) async fn op_transfer_paths(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<TransferPaths>,
+    ) -> Response {
+        let (window, headers, body) = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The request's receipt, from which a move's cutoff counts; a copy reads
+        // none.
+        let received = tokio::time::Instant::now();
+        // The work below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
+            return workspace_post_tag_refusal();
+        }
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(e) => return err_state(&e),
+        };
+        let op = body.op;
+        let body = Arc::new(body);
+        let self_writes = Arc::clone(&state.self_writes);
+        let source_w = window.window().map(str::to_string);
+
+        // A copy moves bytes and is admitted to the transfer lane. A move is not,
+        // and that is deliberate rather than an omission: it is a rename plus a
+        // link-rewrite walk over markdown, which is metadata-sized work, and
+        // putting it behind a two-slot bound would make an ordinary file-browser
+        // drag wait behind two multi-gigabyte downloads. The lane exists to keep
+        // interactive work ahead of bulk work, so admitting a move would invert it.
+        let tracking = if matches!(op, TransferOp::Copy) {
+            match crate::routes::transfer::TransferTracking::noncancellable(&headers, &state) {
+                Ok(tracking) => tracking,
+                Err(response) => return *response,
+            }
+        } else {
+            None
+        };
+        match op {
+            TransferOp::Copy => {
+                copy_workspace_batch(state, workspace, body, source_w, tracking).await
+            }
+            TransferOp::Move => {
+                let initial = match TransferPlan::resolve_async(&workspace, &body).await {
+                    Ok(plan) => plan,
+                    Err(response) => return response,
+                };
+                if initial.items.is_empty() {
+                    return Json(TransferResponse {
+                        skipped: initial.skipped,
+                        ..Default::default()
+                    })
+                    .into_response();
+                }
+                // A source named twice, or one at or under another, is refused
+                // before anything is asked of the gate.
+                if let Some((outer, inner)) = overlapping_sources(&initial.items) {
+                    let error = if outer == inner {
+                        format!("nothing was moved: {outer} is named twice")
+                    } else {
+                        format!(
+                            "nothing was moved: {inner} is inside {outer}, which this move also moves"
+                        )
+                    };
+                    return err(StatusCode::BAD_REQUEST, error);
+                }
+                let cutoff = received + MOVE_CUTOFF;
+                #[cfg(test)]
+                let cutoff = move_cutoff_length::get(workspace.root())
+                    .map_or(cutoff, |length| received + length);
+                let (plan, paths, missing) =
+                    match TransferPlan::checked(&state, &workspace, &body, &initial, Some(cutoff))
+                        .await
+                    {
+                        Ok(checked) => checked,
+                        Err(response) => return response,
+                    };
+                crate::routes::run_to_end("transfer", async move {
+                    let mut hold = match write_sessions_a_move_takes(
+                        &state,
+                        &workspace,
+                        &plan.items,
+                        paths,
+                        RenameDestination::Absent,
+                        cutoff,
+                    )
+                    .await
+                    {
+                        Ok(hold) => hold,
+                        Err(refusal) => return refusal,
+                    };
+                    let preview = match seal_move(
+                        &state,
+                        &mut hold,
+                        &workspace,
+                        &plan.items,
+                        RenameDestination::Absent,
+                        missing,
+                        cutoff,
+                    )
+                    .await
+                    {
+                        Ok(preview) => preview,
+                        Err(refusal) => return refusal,
+                    };
+                    let noted_for = source_w.clone();
+                    let renamed = match rename_sealed_move(
+                        &state,
+                        &workspace,
+                        hold,
+                        preview,
+                        &plan.items,
+                        source_w.as_deref(),
+                        crate::path_gate::Op::Transfer,
+                        "transfer",
+                        move |renamed: &chan_workspace::RenamePlan| {
+                            // The files a folder's rename moved are noted for
+                            // the request's window, as its two ends are.
+                            for (from, to) in renamed.renamed() {
+                                self_writes.note_from(from, noted_for.as_deref());
+                                self_writes.note_from(to, noted_for.as_deref());
+                            }
+                        },
+                        cutoff,
+                    )
+                    .await
+                    {
+                        Ok(renamed) => renamed,
+                        Err(answer) => return answer,
+                    };
+                    let (_, _, links) = match finish_move(&state, &workspace, renamed, cutoff).await
+                    {
+                        Ok(finished) => finished,
+                        Err(answer) => return answer,
+                    };
+                    Json(TransferResponse {
+                        moved: plan.items,
+                        skipped: plan.skipped,
+                        conflicts: links.conflicts,
+                    })
+                    .into_response()
+                })
+                .await
+                .into_response()
+            }
         }
     }
+}
+
+/// The handler of `POST /api/fs/transfer` as a test calls it, a plain
+/// function: the route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_fs_transfer(
+    State(state): State<Arc<AppState>>,
+    window: Query<MutationWindowQuery>,
+    headers: HeaderMap,
+    body: Json<TransferBody>,
+) -> Response {
+    crate::routes::files::api_fs_transfer(
+        Row::test_minted(&state),
+        State(state),
+        window,
+        headers,
+        body,
+    )
+    .await
 }
 
 /// The answer to a copy whose job ended before its claim: a dropped
@@ -66060,5 +66228,560 @@ mod workspace_copy_tests {
             "(the folder's descriptors beyond those before at the first publication, the \
              status, once answered)"
         );
+    }
+}
+
+/// The rows that run one typed operation each, through the tenant's own
+/// router over a real workspace: what a request admits at the gate, what an
+/// admit another tenant minted is answered, and what a request its extractor
+/// rejects leaves behind. No flusher, reconciler or reaper runs on these
+/// tenants, so a tenant's admission log holds what its requests admitted and
+/// nothing else.
+#[cfg(test)]
+mod typed_op_tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, Request, StatusCode};
+    use axum::response::Response;
+    use serde_json::{json, Value};
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    use super::super::test_support::{issued, minted_admit};
+    use super::doc_divert_tests::{body_json, divert_app, entries_in};
+    use super::{ConflictResolutionBody, DeleteFileQuery};
+    use crate::path_gate::endpoint::{
+        DeleteFsPath, PostFs, PostFsTransfer, PostMove, PostSessionConflictsResolve,
+    };
+    use crate::path_gate::witness::AdmissionRecord;
+    use crate::path_gate::{top_level, Op};
+    use crate::routes::files::{
+        CreateBody, MoveBody, MutationWindowQuery, TransferBody, TransferOp,
+    };
+    use crate::self_writes::SelfWriteOrigin;
+    use crate::state::AppState;
+
+    /// One request through the tenant's own router, with `body` as its JSON
+    /// where one is given.
+    async fn send(state: &Arc<AppState>, method: &str, uri: &str, body: Option<Value>) -> Response {
+        let request = Request::builder().method(method).uri(uri);
+        let request = match body {
+            Some(body) => request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())),
+            None => request.body(Body::empty()),
+        };
+        crate::router(Arc::clone(state))
+            .oneshot(request.expect("request"))
+            .await
+            .expect("infallible router")
+    }
+
+    /// How a test spells the hidden name a removal reserved, whose id is
+    /// drawn at the reservation.
+    const RESERVED: &str = ".chan-trash-del-<id>";
+
+    /// The tenant's admission log, each hidden name a removal reserved at
+    /// the root spelled [`RESERVED`].
+    fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
+        let mut log = state.gate.test_witness().admissions();
+        for key in log.iter_mut().flat_map(|record| &mut record.keys) {
+            if key.starts_with(".chan-trash-del-") {
+                RESERVED.clone_into(key);
+            }
+        }
+        log
+    }
+
+    /// One admission the gate granted: `op` over `keys`, in `generation`.
+    fn admission(op: Op, keys: &[&str], generation: u64) -> AdmissionRecord {
+        AdmissionRecord {
+            op,
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            generation,
+        }
+    }
+
+    fn read(root: &TempDir, path: &str) -> Option<String> {
+        std::fs::read_to_string(root.path().join(path)).ok()
+    }
+
+    /// What an operation answers an admit that is not its tenant's own.
+    async fn assert_identity_refused(response: Response) {
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_json(response).await,
+            json!({"error": "operation identity mismatch"})
+        );
+    }
+
+    /// A delete of a file moves it to the trash and admits once: a delete
+    /// over the two prefixes it claims, the file's path and the hidden name
+    /// its removal reserved. A file on the trash's device is removed under
+    /// that one lease, with no re-entry.
+    #[tokio::test]
+    async fn a_delete_admits_its_path_and_its_reserved_name_once() {
+        let (_cfg, root, state) = divert_app();
+        std::fs::write(root.path().join("note.md"), "to the trash\n").unwrap();
+        let generation = state.gate.test_generation();
+        let response = send(&state, "DELETE", "/api/fs/note.md", None).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(issued(&response).ticket, "the row holds a ticket");
+        assert_eq!(
+            entries_in(root.path()),
+            Some(Vec::new()),
+            "neither the file nor its hidden name is left"
+        );
+        assert_eq!(
+            admissions(&state),
+            [admission(Op::Delete, &[RESERVED, "note.md"], generation)]
+        );
+    }
+
+    /// The delete's input, as its row's handler binds it.
+    fn delete_input() -> (DeleteFileQuery, String) {
+        (DeleteFileQuery::default(), "note.md".to_owned())
+    }
+
+    /// Two tenants in one generation: a delete's admit one minted, handed
+    /// to the other's operation, is refused as an invariant broken, and the
+    /// file the admit names stays. The tenant's own admit, minted the same
+    /// way, deletes it.
+    #[tokio::test]
+    async fn a_delete_refuses_an_admit_another_tenant_minted() {
+        let (_cfg, root, ours) = divert_app();
+        let (_their_cfg, _their_root, theirs) = divert_app();
+        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        std::fs::write(root.path().join("note.md"), "stays\n").unwrap();
+        let foreign =
+            minted_admit::<DeleteFsPath>(&theirs, "/api/fs/note.md", delete_input()).await;
+        let response = top_level(ours.workspace.op_delete_path(&ours, foreign)).await;
+        assert_identity_refused(response).await;
+        assert_eq!(read(&root, "note.md").as_deref(), Some("stays\n"));
+        assert_eq!(admissions(&ours), []);
+        assert_eq!(admissions(&theirs), []);
+
+        let own = minted_admit::<DeleteFsPath>(&ours, "/api/fs/note.md", delete_input()).await;
+        let response = top_level(ours.workspace.op_delete_path(&ours, own)).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(read(&root, "note.md"), None);
+    }
+
+    /// A create of a file in a folder that is missing makes both and admits
+    /// once: a create over the path it claims and, by their exact keys, the
+    /// folder the missing one is made in, here the root, whose key is the
+    /// empty string, and the missing folder. The query's window reaches the
+    /// operation with the body.
+    #[tokio::test]
+    async fn a_create_admits_its_path_and_its_folders_once() {
+        let (_cfg, root, state) = divert_app();
+        let generation = state.gate.test_generation();
+        let body = json!({"path": "made/new.md", "is_dir": false, "content": "hello\n"});
+        let response = send(&state, "POST", "/api/fs?w=w-1", Some(body)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert!(issued(&response).ticket, "the row holds a ticket");
+        assert_eq!(read(&root, "made/new.md").as_deref(), Some("hello\n"));
+        assert_eq!(
+            state.self_writes.origin("made/new.md"),
+            SelfWriteOrigin::Window("w-1".into())
+        );
+        assert_eq!(
+            admissions(&state),
+            [admission(
+                Op::Create,
+                &["", "made", "made/new.md"],
+                generation
+            )]
+        );
+    }
+
+    /// The create's input, as its row's handler binds it.
+    fn create_input() -> (MutationWindowQuery, CreateBody) {
+        (
+            MutationWindowQuery::default(),
+            CreateBody {
+                path: "made/new.md".into(),
+                is_dir: false,
+                content: Some("hello\n".into()),
+                tag: Default::default(),
+            },
+        )
+    }
+
+    /// A create's admit another tenant minted is refused with no folder and
+    /// no file made; the tenant's own makes both.
+    #[tokio::test]
+    async fn a_create_refuses_an_admit_another_tenant_minted() {
+        let (_cfg, root, ours) = divert_app();
+        let (_their_cfg, their_root, theirs) = divert_app();
+        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        let foreign = minted_admit::<PostFs>(&theirs, "/api/fs", create_input()).await;
+        let response = top_level(ours.workspace.op_create_path(&ours, foreign)).await;
+        assert_identity_refused(response).await;
+        assert_eq!(entries_in(root.path()), Some(Vec::new()));
+        assert_eq!(entries_in(their_root.path()), Some(Vec::new()));
+        assert_eq!(admissions(&ours), []);
+        assert_eq!(admissions(&theirs), []);
+
+        let own = minted_admit::<PostFs>(&ours, "/api/fs", create_input()).await;
+        let response = top_level(ours.workspace.op_create_path(&ours, own)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(read(&root, "made/new.md").as_deref(), Some("hello\n"));
+    }
+
+    /// The create route's body limit, 16 MiB, written out here so the test
+    /// pins the value and not whatever the constant holds.
+    const CREATE_LIMIT: usize = 16 * 1024 * 1024;
+
+    /// A create of `path` holding `x`, padded with JSON whitespace to
+    /// exactly `len` bytes, so nothing but its length can refuse it.
+    async fn padded_create(state: &Arc<AppState>, path: &str, len: usize) -> Response {
+        let head = format!(r#"{{"path":"{path}","is_dir":false,"content":"x""#);
+        let body = format!("{head}{}}}", " ".repeat(len - head.len() - 1));
+        assert_eq!(body.len(), len, "fixture: the body's length");
+        crate::router(Arc::clone(state))
+            .oneshot(
+                Request::post("/api/fs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible router")
+    }
+
+    /// A create whose body is one byte past the route's limit passed the
+    /// row's mint and is refused by its body's extractor: the context it was
+    /// issued is dropped unused, so it admits nothing and makes nothing. The
+    /// same create exactly at the limit is taken and admits its create,
+    /// which shows the limit that refused the first is the route's own.
+    #[tokio::test]
+    async fn a_create_over_its_body_limit_is_minted_and_admits_nothing() {
+        let (_cfg, root, state) = divert_app();
+        let generation = state.gate.test_generation();
+        let response = padded_create(&state, "over.md", CREATE_LIMIT + 1).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            issued(&response).ticket,
+            "the request held its row's ticket when its body was refused"
+        );
+        assert_eq!(
+            body_json(response).await,
+            json!({"error": "the request body is too large"})
+        );
+        assert_eq!(admissions(&state), [], "a rejected request admits nothing");
+        assert_eq!(entries_in(root.path()), Some(Vec::new()));
+
+        let response = padded_create(&state, "at.md", CREATE_LIMIT).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(read(&root, "at.md").as_deref(), Some("x"));
+        assert_eq!(
+            admissions(&state),
+            [admission(Op::Create, &["", "at.md"], generation)]
+        );
+    }
+
+    /// A tenant whose workspace holds `a.md`, a note `index.md` that links
+    /// to it, known to the link graph, and an empty folder `shelf`.
+    fn linked_notes() -> (TempDir, TempDir, Arc<AppState>) {
+        let (cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "a\n").unwrap();
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        (cfg, root, state)
+    }
+
+    /// A move of a note into a folder that exists renames it and rewrites
+    /// the note that links to it. It admits, in this order: the move over
+    /// the two names it claims, with no folder's key since its destination
+    /// lacks none; the same sealed keys again, with the tree exclusive, for
+    /// its renames; and then, with nothing of the move held, one write per
+    /// note its link rewrite visits, each over that note's own key: the note
+    /// that links to the moved file, and the moved file at its new name.
+    #[tokio::test]
+    async fn a_move_admits_its_names_twice_and_each_note_it_rewrites() {
+        let (_cfg, root, state) = linked_notes();
+        let generation = state.gate.test_generation();
+        let body = json!({"from": "a.md", "to": "shelf/a.md"});
+        let response = send(&state, "POST", "/api/move", Some(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(issued(&response).ticket, "the row holds a ticket");
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "renamed": [["a.md", "shelf/a.md"]],
+                "rewritten": ["index.md"],
+                "conflicts": [],
+            })
+        );
+        assert_eq!(
+            [
+                read(&root, "a.md"),
+                read(&root, "shelf/a.md"),
+                read(&root, "index.md")
+            ],
+            [
+                None,
+                Some("a\n".to_owned()),
+                Some("see [a](shelf/a.md)\n".to_owned())
+            ]
+        );
+        assert_eq!(
+            admissions(&state),
+            [
+                admission(Op::Move, &["a.md", "shelf/a.md"], generation),
+                admission(Op::Move, &["a.md", "shelf/a.md"], generation),
+                admission(Op::Write, &["index.md"], generation),
+                admission(Op::Write, &["shelf/a.md"], generation),
+            ]
+        );
+    }
+
+    /// The move's input, as its row's handler binds it.
+    fn move_input() -> (MutationWindowQuery, MoveBody) {
+        (
+            MutationWindowQuery::default(),
+            MoveBody {
+                from: "a.md".into(),
+                to: "shelf/a.md".into(),
+                tag: Default::default(),
+            },
+        )
+    }
+
+    /// A move's admit another tenant minted is refused with nothing renamed
+    /// and no link rewritten; the tenant's own moves the note.
+    #[tokio::test]
+    async fn a_move_refuses_an_admit_another_tenant_minted() {
+        let (_cfg, root, ours) = linked_notes();
+        let (_their_cfg, _their_root, theirs) = divert_app();
+        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        let foreign = minted_admit::<PostMove>(&theirs, "/api/move", move_input()).await;
+        let response = top_level(ours.workspace.op_move_paths(&ours, foreign)).await;
+        assert_identity_refused(response).await;
+        assert_eq!(
+            [
+                read(&root, "a.md"),
+                read(&root, "shelf/a.md"),
+                read(&root, "index.md")
+            ],
+            [
+                Some("a\n".to_owned()),
+                None,
+                Some("see [a](a.md)\n".to_owned())
+            ]
+        );
+        assert_eq!(admissions(&ours), []);
+        assert_eq!(admissions(&theirs), []);
+
+        let own = minted_admit::<PostMove>(&ours, "/api/move", move_input()).await;
+        let response = top_level(ours.workspace.op_move_paths(&ours, own)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read(&root, "shelf/a.md").as_deref(), Some("a\n"));
+    }
+
+    /// A tenant whose workspace holds a file `copied.bin`, a note
+    /// `moved.md` and an empty folder `dest`.
+    fn transfer_sources() -> (TempDir, TempDir, Arc<AppState>) {
+        let (cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_bytes("copied.bin", b"payload").unwrap();
+        workspace.write_text("moved.md", "moved\n").unwrap();
+        workspace.create_dir("dest").unwrap();
+        (cfg, root, state)
+    }
+
+    /// A transfer admits its batch once and re-enters its sealed keys once.
+    /// A copy is admitted over the source and the destination name it
+    /// claims and, by its exact key, the folder it copies into, and
+    /// re-enters shared to publish what it staged. A move is admitted over
+    /// its source and its destination name, with no folder's key since its
+    /// destination folder exists, re-enters with the tree exclusive for its
+    /// rename, and then, with nothing of the move held, admits one write
+    /// for the note it moved, which its link rewrite visits at its new name.
+    #[tokio::test]
+    async fn a_transfer_admits_its_batch_and_re_enters_it_once() {
+        let (_cfg, root, state) = transfer_sources();
+        let generation = state.gate.test_generation();
+        let body = json!({"op": "copy", "sources": ["copied.bin"], "dest_dir": "dest"});
+        let response = send(&state, "POST", "/api/fs/transfer", Some(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(issued(&response).ticket, "the row holds a ticket");
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "moved": [{"from": "copied.bin", "to": "dest/copied.bin"}],
+                "skipped": [],
+                "conflicts": [],
+            })
+        );
+        assert_eq!(
+            [read(&root, "copied.bin"), read(&root, "dest/copied.bin")],
+            [Some("payload".to_owned()), Some("payload".to_owned())]
+        );
+        let copy = [
+            admission(
+                Op::Transfer,
+                &["copied.bin", "dest", "dest/copied.bin"],
+                generation,
+            ),
+            admission(
+                Op::Transfer,
+                &["copied.bin", "dest", "dest/copied.bin"],
+                generation,
+            ),
+        ];
+        assert_eq!(admissions(&state), copy);
+
+        let body = json!({"op": "move", "sources": ["moved.md"], "dest_dir": "dest"});
+        let response = send(&state, "POST", "/api/fs/transfer", Some(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(issued(&response).ticket, "the row holds a ticket");
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "moved": [{"from": "moved.md", "to": "dest/moved.md"}],
+                "skipped": [],
+                "conflicts": [],
+            })
+        );
+        assert_eq!(
+            [read(&root, "moved.md"), read(&root, "dest/moved.md")],
+            [None, Some("moved\n".to_owned())]
+        );
+        assert_eq!(
+            admissions(&state)[copy.len()..],
+            [
+                admission(Op::Transfer, &["dest/moved.md", "moved.md"], generation),
+                admission(Op::Transfer, &["dest/moved.md", "moved.md"], generation),
+                admission(Op::Write, &["dest/moved.md"], generation),
+            ]
+        );
+    }
+
+    /// The transfer's input, as its row's handler binds it: a copy.
+    fn transfer_input() -> (MutationWindowQuery, HeaderMap, TransferBody) {
+        (
+            MutationWindowQuery::default(),
+            HeaderMap::new(),
+            TransferBody {
+                op: TransferOp::Copy,
+                sources: vec!["copied.bin".into()],
+                dest_dir: "dest".into(),
+                tag: Default::default(),
+            },
+        )
+    }
+
+    /// A transfer's admit another tenant minted is refused with nothing
+    /// copied; the tenant's own copies the file.
+    #[tokio::test]
+    async fn a_transfer_refuses_an_admit_another_tenant_minted() {
+        let (_cfg, root, ours) = transfer_sources();
+        let (_their_cfg, _their_root, theirs) = divert_app();
+        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        let foreign =
+            minted_admit::<PostFsTransfer>(&theirs, "/api/fs/transfer", transfer_input()).await;
+        let response = top_level(ours.workspace.op_transfer_paths(&ours, foreign)).await;
+        assert_identity_refused(response).await;
+        assert_eq!(entries_in(&root.path().join("dest")), Some(Vec::new()));
+        assert_eq!(admissions(&ours), []);
+        assert_eq!(admissions(&theirs), []);
+
+        let own = minted_admit::<PostFsTransfer>(&ours, "/api/fs/transfer", transfer_input()).await;
+        let response = top_level(ours.workspace.op_transfer_paths(&ours, own)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read(&root, "dest/copied.bin").as_deref(), Some("payload"));
+    }
+
+    const RESOLVE: &str = "/api/session-conflicts/resolve";
+
+    /// A tenant whose note `resolve.md` holds `disk` on the disk and a live
+    /// session in conflict with it, whose text is `local`; the page that
+    /// keeps the session attached is handed back with it.
+    async fn conflicted_note() -> (
+        (TempDir, TempDir, Arc<AppState>),
+        crate::path_gate::doc_sessions::DocAttachHandle,
+    ) {
+        let (cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("resolve.md", "baseline\n").unwrap();
+        let page = state
+            .doc_sessions
+            .attach(&workspace, "resolve.md", "win-1", None)
+            .await
+            .unwrap();
+        page.session().apply_replace("local", "local\n").unwrap();
+        workspace.write_text("resolve.md", "disk\n").unwrap();
+        let stat = workspace.stat("resolve.md").unwrap();
+        page.session().test_force_conflict("disk\n".into(), &stat);
+        ((cfg, root, state), page)
+    }
+
+    /// A reload of a session in conflict takes the file's text and admits
+    /// once: the resolution over its session's path, which it claims. The
+    /// lookup before it finds the live session and admits nothing, and the
+    /// draft of the text the reload lets go has its lifecycle at the first
+    /// try, so the resolution is never admitted again.
+    #[tokio::test]
+    async fn a_resolution_admits_its_sessions_path_once() {
+        let ((_cfg, root, state), page) = conflicted_note().await;
+        let generation = state.gate.test_generation();
+        // What the fixture's attach admitted, before the request.
+        let attached = admissions(&state);
+        let body = json!({"path": "resolve.md", "action": "reload"});
+        let response = send(&state, "POST", RESOLVE, Some(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(issued(&response).ticket, "the row holds a ticket");
+        let answer = body_json(response).await;
+        assert_eq!(
+            (&answer["content"], &answer["disk_conflicted"]),
+            (&json!("disk\n"), &json!(false))
+        );
+        assert_eq!(page.session().authority_view().0, "disk\n");
+        assert_eq!(read(&root, "resolve.md").as_deref(), Some("disk\n"));
+        let log = admissions(&state);
+        assert_eq!(log[..attached.len()], attached);
+        assert_eq!(
+            log[attached.len()..],
+            [admission(Op::Resolve, &["resolve.md"], generation)]
+        );
+    }
+
+    /// The resolution's input, as its row's handler binds it: a reload.
+    fn resolve_input() -> ConflictResolutionBody {
+        serde_json::from_value(json!({"path": "resolve.md", "action": "reload"})).unwrap()
+    }
+
+    /// A resolution's admit another tenant minted is refused with the
+    /// session still in conflict over its own text; the tenant's own
+    /// reloads it.
+    #[tokio::test]
+    async fn a_resolution_refuses_an_admit_another_tenant_minted() {
+        let ((_cfg, root, ours), page) = conflicted_note().await;
+        let (_their_cfg, _their_root, theirs) = divert_app();
+        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        let attached = admissions(&ours);
+        let foreign =
+            minted_admit::<PostSessionConflictsResolve>(&theirs, RESOLVE, resolve_input()).await;
+        let response = top_level(ours.workspace.op_resolve_conflict(&ours, foreign)).await;
+        assert_identity_refused(response).await;
+        let view = page.session().http_read_view();
+        assert_eq!(
+            (view.content.as_str(), view.disk_conflicted),
+            ("local\n", true)
+        );
+        assert_eq!(read(&root, "resolve.md").as_deref(), Some("disk\n"));
+        assert_eq!(admissions(&ours), attached);
+        assert_eq!(admissions(&theirs), []);
+
+        let own =
+            minted_admit::<PostSessionConflictsResolve>(&ours, RESOLVE, resolve_input()).await;
+        let response = top_level(ours.workspace.op_resolve_conflict(&ours, own)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(page.session().authority_view().0, "disk\n");
     }
 }

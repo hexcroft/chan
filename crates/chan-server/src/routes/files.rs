@@ -1,24 +1,28 @@
 //! The workspace file routes' wire types and request plumbing, which the
 //! standalone and transfer routes share, and the directory listing.
 //!
-//! The handlers that read and change workspace files live in
-//! [`crate::path_gate::files`]; this module re-exports them, and the items
-//! other routes call there, under the names the routes use.
+//! What reads and changes workspace files lives in
+//! [`crate::path_gate::files`]. A route whose row runs one typed operation
+//! has its handler here: it takes the row's context and what the request
+//! carries, binds the latter to the row's admit and hands the admit to the
+//! tenant's operation. This module re-exports the other handlers, and the
+//! items other routes call there, under the names the routes use.
 
 use std::{convert::Infallible, sync::Arc};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{multipart::Field, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::error::{err, err_code, err_from, err_state, refused_read};
-use crate::extract::{Json, Multipart, Query};
+use crate::extract::{Json, Multipart, Path as AxumPath, Query};
+use crate::path_gate::files::{ConflictResolutionBody, DeleteFileQuery};
 use crate::path_gate::read::{ReadRefused, WorkspaceReadView};
-use crate::path_gate::TenantWorkspace;
+use crate::path_gate::{endpoint, Row, TenantWorkspace};
 use crate::routes::run_blocking;
 use crate::self_writes::LiveAuthority;
 use crate::state::AppState;
@@ -35,10 +39,7 @@ pub(crate) use crate::path_gate::files::{
     after_preflight_hold, commit_answers, commit_handover_hold, create_plan_hold, issue_point_hold,
     judged_again_hold, move_exclusive_hold, move_gap_hold, take_back_hold, write_end_hold,
 };
-pub use crate::path_gate::files::{
-    api_create_file, api_delete_file, api_fs_transfer, api_move, api_read_file,
-    api_resolve_session_conflict, api_upload_file, api_write_file,
-};
+pub use crate::path_gate::files::{api_read_file, api_upload_file, api_write_file};
 
 /// File capability named by a workspace window. Omission on existing file
 /// routes selects the user-root workspace capability.
@@ -1552,4 +1553,74 @@ pub(crate) fn parent_dir(path: &str) -> &str {
         Some(i) => &path[..i],
         None => "",
     }
+}
+
+/// `POST /api/session-conflicts/resolve`: the request's body, bound to the
+/// row's admit, for [`TenantWorkspace::op_resolve_conflict`].
+pub async fn api_resolve_session_conflict(
+    row: Row<endpoint::PostSessionConflictsResolve>,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ConflictResolutionBody>,
+) -> Response {
+    state
+        .workspace
+        .op_resolve_conflict(&state, row.admit(body))
+        .await
+}
+
+/// `POST /api/fs`: the request's query and body, bound to the row's admit,
+/// for [`TenantWorkspace::op_create_path`].
+pub async fn api_create_file(
+    row: Row<endpoint::PostFs>,
+    State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
+    Json(body): Json<CreateBody>,
+) -> Response {
+    state
+        .workspace
+        .op_create_path(&state, row.admit((window, body)))
+        .await
+}
+
+/// `DELETE /api/fs/{*path}`: the request's query and the path it names, bound
+/// to the row's admit, for [`TenantWorkspace::op_delete_path`].
+pub async fn api_delete_file(
+    row: Row<endpoint::DeleteFsPath>,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeleteFileQuery>,
+    AxumPath(path): AxumPath<String>,
+) -> Response {
+    state
+        .workspace
+        .op_delete_path(&state, row.admit((query, path)))
+        .await
+}
+
+/// `POST /api/move`: the request's query and body, bound to the row's admit,
+/// for [`TenantWorkspace::op_move_paths`].
+pub async fn api_move(
+    row: Row<endpoint::PostMove>,
+    State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
+    Json(body): Json<MoveBody>,
+) -> Response {
+    state
+        .workspace
+        .op_move_paths(&state, row.admit((window, body)))
+        .await
+}
+
+/// `POST /api/fs/transfer`: the request's query, headers and body, bound to
+/// the row's admit, for [`TenantWorkspace::op_transfer_paths`].
+pub async fn api_fs_transfer(
+    row: Row<endpoint::PostFsTransfer>,
+    State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
+    headers: HeaderMap,
+    Json(body): Json<TransferBody>,
+) -> Response {
+    state
+        .workspace
+        .op_transfer_paths(&state, row.admit((window, headers, body)))
+        .await
 }

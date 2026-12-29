@@ -19,6 +19,8 @@
 mod admin;
 pub(crate) mod files;
 mod row;
+#[cfg(test)]
+mod test_support;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
@@ -43,7 +45,10 @@ use crate::state::AppState;
 
 /// The endpoint markers a handler names in its [`Row`].
 pub(crate) mod endpoint {
-    pub(crate) use super::row::PostIndexRebuild;
+    pub(crate) use super::row::{
+        DeleteFsPath, PostFs, PostFsTransfer, PostIndexRebuild, PostMove,
+        PostSessionConflictsResolve,
+    };
 }
 
 /// The routes of one tenant's router as they are registered: the table they
@@ -286,9 +291,9 @@ struct Binding {
 /// row it was minted for. It is the one thing an HTTP admit is made from:
 /// the admit takes its gate, its generation and its row from the ticket its
 /// request's row was holding, which is consumed for it. It cannot be cloned
-/// or copied, and only the mint builds one: its fields are private to this
-/// module and its children, so no other part of the path gate can build or
-/// open one.
+/// or copied, and outside tests only the mint builds one: its fields are
+/// private to this module and its children, so no other part of the path
+/// gate can build or open one.
 pub(crate) struct GateTicket {
     binding: Binding,
     row: RowKey,
@@ -296,8 +301,8 @@ pub(crate) struct GateTicket {
 
 impl GateTicket {
     /// The ticket of a request to `row`, minted at `gate` in `generation`.
-    /// It is declared beside the mint, its one caller, and is private to
-    /// this module.
+    /// It is declared beside the mint, its one caller outside tests, and is
+    /// private to this module.
     fn mint(gate: Weak<PathGate>, generation: u64, row: RowKey) -> Self {
         Self {
             binding: Binding { gate, generation },

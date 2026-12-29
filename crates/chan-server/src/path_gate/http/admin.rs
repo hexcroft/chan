@@ -63,10 +63,11 @@ mod tests {
 
     use super::super::super::endpoint::PostIndexRebuild;
     use super::super::super::witness::{Effect, EffectRecord, Step};
-    use super::super::super::{PathGate, Row, WorkspaceCellLock};
-    use super::super::{Assembly, Issued, MintWitness};
+    use super::super::super::{PathGate, WorkspaceCellLock};
+    use super::super::test_support::{issued, minted_admit};
+    use super::super::MintWitness;
     use super::*;
-    use crate::route_authority::{OpId, TenantTable};
+    use crate::route_authority::OpId;
     use crate::state::test_support::{make_test_state, workspace_app_state};
     use crate::state::AppState;
 
@@ -129,15 +130,6 @@ mod tests {
             .expect("infallible router")
     }
 
-    fn issued(response: &Response) -> Issued {
-        response
-            .extensions()
-            .get::<MintWitness>()
-            .expect("the request passed the row's mint")
-            .issued
-            .expect("the mint issued a slot")
-    }
-
     async fn json(response: Response) -> serde_json::Value {
         let body = axum::body::to_bytes(response.into_body(), 1 << 16)
             .await
@@ -177,26 +169,6 @@ mod tests {
         );
     }
 
-    /// The admit a real request to `state`'s own rebuild row yields: minted
-    /// by the row's mint and taken by the row's extractor, and handed out of
-    /// the handler in place of the operation.
-    async fn minted_admit(state: &Arc<AppState>) -> Admit<RequestRebuild> {
-        let (handed, admit) = tokio::sync::oneshot::channel();
-        let handed = Arc::new(Mutex::new(Some(handed)));
-        let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
-        let router = assembly
-            .post(REBUILD, move |row: Row<PostIndexRebuild>| {
-                let handed = Arc::clone(&handed);
-                async move {
-                    let handed = handed.lock().unwrap().take().expect("one request");
-                    let _ = handed.send(row.admit(()));
-                }
-            })
-            .with_state(Arc::clone(state));
-        assert_eq!(post(&router).await.status(), StatusCode::OK);
-        admit.await.expect("the handler took the row")
-    }
-
     /// Two tenants in the same generation: an admit one minted, handed to
     /// the other's operation, is refused as an invariant broken, with no
     /// rebuild asked and no record written. No production path carries an
@@ -210,7 +182,7 @@ mod tests {
             theirs.state.gate.test_generation()
         );
         let before = asked(&ours.workspace).await;
-        let foreign = minted_admit(&theirs.state).await;
+        let foreign = minted_admit::<PostIndexRebuild>(&theirs.state, REBUILD, ()).await;
         let refused = ours
             .state
             .workspace
@@ -228,7 +200,7 @@ mod tests {
         assert_eq!(ours.workspace.recovery_status().generation, before);
 
         // The tenant's own admit, minted the same way, runs.
-        let own = minted_admit(&ours.state).await;
+        let own = minted_admit::<PostIndexRebuild>(&ours.state, REBUILD, ()).await;
         ours.state
             .workspace
             .op_request_rebuild(own)

@@ -11,14 +11,16 @@
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
+use super::http::files::{ConflictResolutionBody, DeleteFileQuery};
 use super::http::{Nonce, RowKey, Spent};
 #[cfg(test)]
 use super::witness::Step;
 use super::{PathGate, TenantWorkspace, WorkspaceCell};
 use crate::route_authority::{self, Arm, ArmEffect, Branch, OpId, RouteEffect, TenantTable};
+use crate::routes::files::{CreateBody, MoveBody, MutationWindowQuery, TransferBody};
 use crate::state::StateAccessError;
 
 mod sealed {
@@ -60,6 +62,81 @@ impl TypedOp for RequestRebuild {
 impl sealed::Http for RequestRebuild {}
 
 impl HttpOp for RequestRebuild {}
+
+/// Delete a path of the workspace to its trash, on the request's query and
+/// the path it names.
+pub(crate) struct DeletePath(());
+
+impl sealed::Sealed for DeletePath {}
+
+impl TypedOp for DeletePath {
+    const ID: OpId = OpId::DeletePath;
+    type Input = (DeleteFileQuery, String);
+}
+
+impl sealed::Http for DeletePath {}
+
+impl HttpOp for DeletePath {}
+
+/// Create a file or a folder in the workspace, on the request's query and
+/// its body.
+pub(crate) struct CreatePath(());
+
+impl sealed::Sealed for CreatePath {}
+
+impl TypedOp for CreatePath {
+    const ID: OpId = OpId::CreatePath;
+    type Input = (MutationWindowQuery, CreateBody);
+}
+
+impl sealed::Http for CreatePath {}
+
+impl HttpOp for CreatePath {}
+
+/// Move one path of the workspace and rewrite the links to it, on the
+/// request's query and its body.
+pub(crate) struct MovePaths(());
+
+impl sealed::Sealed for MovePaths {}
+
+impl TypedOp for MovePaths {
+    const ID: OpId = OpId::MovePaths;
+    type Input = (MutationWindowQuery, MoveBody);
+}
+
+impl sealed::Http for MovePaths {}
+
+impl HttpOp for MovePaths {}
+
+/// Move or copy a batch of paths of the workspace into one folder, on the
+/// request's query, its headers and its body.
+pub(crate) struct TransferPaths(());
+
+impl sealed::Sealed for TransferPaths {}
+
+impl TypedOp for TransferPaths {
+    const ID: OpId = OpId::TransferPaths;
+    type Input = (MutationWindowQuery, HeaderMap, TransferBody);
+}
+
+impl sealed::Http for TransferPaths {}
+
+impl HttpOp for TransferPaths {}
+
+/// Resolve the conflict of a live session with its file, on the request's
+/// body.
+pub(crate) struct ResolveConflict(());
+
+impl sealed::Sealed for ResolveConflict {}
+
+impl TypedOp for ResolveConflict {
+    const ID: OpId = OpId::ResolveConflict;
+    type Input = ConflictResolutionBody;
+}
+
+impl sealed::Http for ResolveConflict {}
+
+impl HttpOp for ResolveConflict {}
 
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
