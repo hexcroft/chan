@@ -467,8 +467,9 @@ impl sealed::Http for SessionPut {}
 
 impl HttpOp for SessionPut {}
 
-/// Delete a window's layout blob from the workspace's session store, on the
-/// request's query.
+/// Delete a window's layout blob from the workspace's session store: for an
+/// HTTP request on the request's query, and for a window close of the
+/// control socket on a query that names the window and nothing else.
 pub(crate) struct SessionDelete(());
 
 impl sealed::Sealed for SessionDelete {}
@@ -481,6 +482,10 @@ impl TypedOp for SessionDelete {
 impl sealed::Http for SessionDelete {}
 
 impl HttpOp for SessionDelete {}
+
+impl sealed::Control for SessionDelete {}
+
+impl ControlOp for SessionDelete {}
 
 /// Create a draft with its seeded `draft.md`, on the request's query and its
 /// body, which names the seed or is empty.
@@ -743,6 +748,9 @@ impl McpTool {
 pub(in crate::path_gate) enum ControlCommand {
     /// `cs open` of a path that lies in the workspace.
     Open,
+    /// `cs window rm`, where it deletes the saved layout a window that is
+    /// gone left behind.
+    WindowClose,
 }
 
 impl ControlCommand {
@@ -751,6 +759,7 @@ impl ControlCommand {
     pub(in crate::path_gate) const fn op(self) -> OpId {
         match self {
             Self::Open => OpId::OpenPath,
+            Self::WindowClose => OpId::SessionDelete,
         }
     }
 }

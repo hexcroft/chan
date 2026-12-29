@@ -4,12 +4,14 @@
 //! The socket's context holds a [`ControlAdapter`] and nothing else of the
 //! tenant. A command that needs the workspace reaches it as a
 //! [`WorkspaceCommand`], from the point where it first needs it, through
-//! [`dispatch_workspace`], which looks at the tenant's cell once and
-//! without waiting: a command that reads the workspace runs on that view,
-//! and the open of a path in the workspace it pins. What the socket may do
-//! with the scope the tenant is served in, it does through the adapter's
-//! projections: the process's identity, the close of what the process
-//! serves and the host's windows and tunnels.
+//! [`dispatch_workspace`]. For a command that reads the workspace, and for
+//! the open of a path, the dispatch looks at the tenant's cell once and
+//! without waiting: the command runs on that view, and the open in the
+//! workspace it pins. A window close's delete of a layout its window left
+//! behind is handed no view: its operation reads the cell itself. What the
+//! socket may do with the scope the tenant is served in, it does through
+//! the adapter's projections: the process's identity, the close of what
+//! the process serves and the host's windows and tunnels.
 //!
 //! # The open of a path
 //!
@@ -30,11 +32,14 @@
 //! # A command that writes
 //!
 //! The local body of an open runs on an admit of the open's typed
-//! operation, whichever source asked for it. The socket's dispatch mints
-//! its own once a command has reached its body, from a [`Dispatched`],
-//! which only [`ControlAdapter`] builds, in the generation the dispatch
-//! read with the workspace. An open that is forwarded never reaches the
-//! body and holds no admit.
+//! operation, whichever source asked for it, and a window close deletes a
+//! layout its window left behind through the session delete's. The
+//! socket's dispatch mints each admit once a command has reached its body,
+//! from a [`Dispatched`], which only [`ControlAdapter`] builds: an open's
+//! in the generation the dispatch read with the workspace, and a delete's
+//! in the generation the gate is in when the close comes to it. An open
+//! that is forwarded never reaches the body and holds no admit, and
+//! neither does a close that removed a window.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -46,8 +51,9 @@ use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
 use super::http::Nonce;
-use super::op::{Admit, Admitted, ControlCommand, OpRefused, OpenPath};
+use super::op::{Admit, Admitted, ControlCommand, OpRefused, OpenPath, SessionDelete};
 use super::read::WorkspaceReadView;
+use super::sessions::StaleLayout;
 #[cfg(test)]
 use super::witness::DispatchRecord;
 use super::{PathGate, TenantWorkspace};
@@ -55,6 +61,7 @@ use crate::control_socket::{
     describe_outside_open, parent_rel, queue_open, read_command, require_connected_window,
     send_window_command_if_live, ControlDeps, OpenTarget, ReadCommand, WindowCommand,
 };
+use crate::routes::sessions::SessionQuery;
 use crate::session_presence::SessionRegistry;
 use crate::state::{AppState, StateAccessError};
 
@@ -263,16 +270,27 @@ pub(crate) enum WorkspaceCommand {
         destination: Option<TabDestination>,
         focus: bool,
     },
+    /// The delete of the saved layout a window that is gone left behind,
+    /// which a window close comes to once it has found no window to
+    /// remove: `key` names the layout in the workspace's session store, and
+    /// `id` the window as the command named it, which the answer repeats.
+    StaleLayout { id: String, key: String },
 }
 
 /// Run `command` on the workspace of `adapter`'s tenant: the one entry of
 /// every command of the control socket that needs it.
 ///
-/// The command is given one view of the tenant's cell, taken without
-/// waiting. A cell that has no view to give is the command's answer
-/// ([`cell_refusal`]) before anything of the command runs. A reading
-/// command is handed the view, to let go of when it has read what it
-/// needs; the open keeps it for its own length.
+/// A command that reads, and the open, are given one view of the tenant's
+/// cell, taken without waiting. A cell that has no view to give is the
+/// command's answer ([`cell_refusal`]) before anything of the command runs.
+/// A reading command is handed the view, to let go of when it has read
+/// what it needs; the open keeps it for its own length.
+///
+/// The delete of a stale layout is given no view. It is minted its admit
+/// here, in the generation the gate is in now, which is when the window
+/// close came to the delete and not when the close arrived, and its
+/// operation judges the gate and reads the cell itself
+/// ([`TenantWorkspace::op_session_delete_for_control`]).
 pub(crate) async fn dispatch_workspace(
     adapter: &ControlAdapter,
     deps: ControlDeps<'_>,
@@ -297,6 +315,44 @@ pub(crate) async fn dispatch_workspace(
                 open_for_control(adapter, &view, deps, &window_id, &path, destination, focus).await,
             )
         }
+        WorkspaceCommand::StaleLayout { id, key } => {
+            let tenant = &adapter.tenant;
+            let dispatched =
+                adapter.dispatched(ControlCommand::WindowClose, tenant.gate.generation());
+            let admit =
+                Admit::<SessionDelete>::from_dispatch(dispatched, SessionQuery::for_window(key));
+            stale_layout_answer(&id, tenant.op_session_delete_for_control(admit).await)
+        }
+    }
+}
+
+/// What a window close answers for the delete of the layout its window
+/// left behind. A layout that was there is deleted. A delete that could
+/// not look for one answers the sentence the HTTP handlers answer a held
+/// cell ([`WORKSPACE_BUSY`](crate::error::WORKSPACE_BUSY)): the cell is
+/// held, or the gate is closed or has left the generation the admit was
+/// minted in. A store that holds no such layout, and a cell that holds no
+/// workspace, answer that nothing by the window's id exists.
+fn stale_layout_answer(id: &str, ended: Result<StaleLayout, OpRefused>) -> ControlResponse {
+    match ended {
+        Ok(StaleLayout::Deleted) => ControlResponse::Ok {
+            message: format!("deleted saved layout for {id} (no live window)"),
+        },
+        // A delete that could not look does not know whether the window
+        // left a saved layout. With no window closed either, that is not an
+        // answer that nothing by this id exists.
+        Err(OpRefused::Busy | OpRefused::State(StateAccessError::Busy)) => ControlResponse::Error {
+            message: crate::error::WORKSPACE_BUSY.to_string(),
+        },
+        Ok(StaleLayout::Absent)
+        | Err(OpRefused::State(StateAccessError::Missing | StateAccessError::Reopening)) => {
+            ControlResponse::Error {
+                message: format!("no window or saved layout for {id}"),
+            }
+        }
+        Err(OpRefused::Identity) => ControlResponse::Error {
+            message: "operation identity mismatch".to_owned(),
+        },
     }
 }
 
@@ -1023,12 +1079,13 @@ mod tests {
     use super::*;
     use crate::control_socket::open_tests::{open_state, ready_open_context};
     use crate::control_socket::{test_request, ControlSocketCtx};
-    use crate::path_gate::endpoint::PostOpen;
+    use crate::path_gate::endpoint::{DeleteSession, PostOpen};
     use crate::path_gate::http::Assembly;
     use crate::path_gate::open::OpenArms;
-    use crate::path_gate::witness::AdmissionRecord;
+    use crate::path_gate::sessions::{ByTenant, SessionEnd, SessionRefused};
+    use crate::path_gate::witness::{AdmissionRecord, Effect, EffectRecord, Step};
     use crate::path_gate::{top_level, Op, Row};
-    use crate::route_authority::TenantTable;
+    use crate::route_authority::{OpId, TenantTable};
     use crate::routes::open::OpenRequest;
 
     /// The window the commands of these tests name.
@@ -1908,5 +1965,506 @@ env = { CHAN_AGENT = "codex" }
             [create_of("fresh.md", generation)]
         );
         assert_eq!(window_commands(&mut events), [open_file("fresh.md")]);
+    }
+
+    /// The path of the row that deletes a window's layout over HTTP.
+    const SESSION: &str = "/api/session";
+
+    /// The layout blob the tests' window left in the workspace's store.
+    const LAYOUT: &[u8] = br#"{"saved":true}"#;
+
+    /// `cs window rm` of the tests' window, on a tenant with no desktop
+    /// and no host: no window is removed, so the close comes to the delete
+    /// of the layout the window left behind.
+    fn close_of_the_window() -> ControlRequest {
+        ControlRequest::WindowClose {
+            id: WINDOW.into(),
+            force: false,
+            cancel_on_eof: false,
+        }
+    }
+
+    /// What a close answers where it deleted the window's layout.
+    fn deleted() -> String {
+        format!("ok: deleted saved layout for {WINDOW} (no live window)")
+    }
+
+    /// What a close answers where it could not look for the layout.
+    fn busy() -> String {
+        format!("error: {}", crate::error::WORKSPACE_BUSY)
+    }
+
+    /// What a close answers where nothing by the window's id exists.
+    fn no_match() -> String {
+        format!("error: no window or saved layout for {WINDOW}")
+    }
+
+    /// The workspace the cell of `adapter`'s tenant holds.
+    fn live_workspace(adapter: &ControlAdapter) -> Arc<Workspace> {
+        let view = adapter.tenant.read_view().expect("a live workspace");
+        Arc::clone(view.pinned_in().0)
+    }
+
+    /// Leave the tests' window as a window that is gone leaves it: marked
+    /// persisted, with its layout in the workspace's store.
+    fn leave_layout(state: &AppState, workspace: &Workspace) {
+        state.terminal_sessions.mark_window_persisted(WINDOW);
+        workspace
+            .put_session(WINDOW, LAYOUT)
+            .expect("the session store");
+    }
+
+    /// What a delete of the window's layout may change: whether the window
+    /// is marked persisted, the blob the workspace's store keeps for it,
+    /// and the blob the tenant's in-memory map keeps for it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Kept {
+        persisted: bool,
+        stored: Option<Vec<u8>>,
+        ephemeral: Option<Vec<u8>>,
+    }
+
+    impl Kept {
+        /// The window as [`leave_layout`] left it.
+        fn untouched() -> Self {
+            Self {
+                persisted: true,
+                stored: Some(LAYOUT.to_vec()),
+                ephemeral: None,
+            }
+        }
+    }
+
+    /// What the tenant holds for the tests' window now, `workspace` being
+    /// the workspace its layout was left in.
+    fn kept(state: &AppState, workspace: &Workspace) -> Kept {
+        Kept {
+            persisted: state.terminal_sessions.is_window_persisted(WINDOW),
+            stored: workspace.get_session(WINDOW).expect("the session store"),
+            ephemeral: state
+                .ephemeral_sessions
+                .lock()
+                .unwrap()
+                .get(WINDOW)
+                .cloned(),
+        }
+    }
+
+    /// Every `session_changed` frame sent on the tenant's bus since
+    /// `events` was subscribed or last read.
+    fn session_frames(events: &mut broadcast::Receiver<String>) -> Vec<Value> {
+        let mut frames = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(frame) => {
+                    let frame: Value = serde_json::from_str(&frame).expect("a JSON frame");
+                    if frame["kind"] == "session_changed" {
+                        frames.push(frame);
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return frames,
+            }
+        }
+    }
+
+    /// The one admit the dispatch of `adapter`'s tenant has minted, which
+    /// was minted for a window close in `generation`: its record.
+    fn the_closes_admit(adapter: &ControlAdapter, generation: u64, name: &str) -> DispatchRecord {
+        let dispatches = adapter.tenant.gate.test_witness().dispatches();
+        let [minted] = dispatches.as_slice() else {
+            panic!("{name}: the close is minted one admit, not {dispatches:?}");
+        };
+        assert_eq!(
+            (minted.command, minted.generation),
+            (ControlCommand::WindowClose, generation),
+            "{name}: the admit is the close's, in the generation the gate was in"
+        );
+        minted.clone()
+    }
+
+    /// The admit `adapter`'s dispatch mints under `command` for a delete of
+    /// the tests' window's layout, made as the dispatch makes its own: in
+    /// the generation the gate is in.
+    fn control_delete_admit(
+        adapter: &ControlAdapter,
+        command: ControlCommand,
+    ) -> Admit<SessionDelete> {
+        let generation = adapter.tenant.gate.generation();
+        Admit::from_dispatch(
+            adapter.dispatched(command, generation),
+            SessionQuery::for_window(WINDOW.into()),
+        )
+    }
+
+    /// The admit of a delete of the tests' window's layout that a real
+    /// `DELETE /api/session` to `state`'s own row of the workspace's table
+    /// yields: the row is minted by its mint and taken by its extractor,
+    /// in a handler registered at the row through a real assembly, which
+    /// hands the row out in place of consuming it, and the row's own
+    /// resolver then binds the admit.
+    async fn route_delete_admit(state: &Arc<AppState>) -> Admit<SessionDelete> {
+        let (handed, row) = tokio::sync::oneshot::channel();
+        let handed = Arc::new(Mutex::new(Some(handed)));
+        let capture = move |row: Row<DeleteSession>| {
+            let handed = Arc::clone(&handed);
+            async move {
+                let handed = handed.lock().unwrap().take().expect("one request");
+                let _ = handed.send(row);
+            }
+        };
+        let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+        sent(state, assembly.delete(SESSION, capture), "DELETE", SESSION).await;
+        let row = row.await.expect("the handler took the row");
+        match row.resolve(SessionQuery::for_window(WINDOW.into())).await {
+            ByTenant::Workspace(admit) => admit,
+            ByTenant::Terminal(_) | ByTenant::Refused(_) => {
+                panic!("the workspace's row gives the operation's admit")
+            }
+        }
+    }
+
+    /// A window close that finds no window to remove deletes the layout
+    /// the window left in the workspace's store, on one admit minted for
+    /// the close in the generation the gate is in, and writes the delete's
+    /// one effect record under that admit's nonce. It admits no path and
+    /// touches no window: the window stays marked persisted, the tenant's
+    /// in-memory map is not written, and no change is announced.
+    #[tokio::test]
+    async fn a_window_close_deletes_the_layout_left_behind_and_touches_no_window() {
+        let (_cfg, _root, state) = open_state();
+        let ctx = context(&state);
+        let workspace = live_workspace(&ctx.adapter);
+        leave_layout(&state, &workspace);
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+        let log = gate.test_witness();
+        let mut events = state.events_tx.subscribe();
+
+        let response = test_request(close_of_the_window(), &ctx).await;
+        assert_eq!(told(response), deleted());
+        let minted = the_closes_admit(&ctx.adapter, generation, "a layout left behind");
+        let record = EffectRecord {
+            nonce: minted.nonce,
+            generation,
+            effect: Effect::Session {
+                op: OpId::SessionDelete,
+                key: WINDOW.into(),
+            },
+        };
+        assert_eq!(
+            log.effects_of(minted.nonce),
+            std::slice::from_ref(&record),
+            "the delete's one record, under the nonce of the close's admit"
+        );
+        assert_eq!(log.effects(), [record], "no effect of another command");
+        assert_eq!(log.admissions(), [], "the delete admits no path");
+        assert_eq!(log.branches(), [], "a command takes no row's branch");
+        assert_eq!(
+            kept(&state, &workspace),
+            Kept {
+                persisted: true,
+                stored: None,
+                ephemeral: None,
+            },
+            "the layout is gone, and the window is as it was"
+        );
+        assert_eq!(
+            session_frames(&mut events),
+            [] as [Value; 0],
+            "the close's delete announces nothing"
+        );
+    }
+
+    /// A window close that finds no window to remove and no layout in the
+    /// workspace's store answers that nothing by the window's id exists.
+    /// The close was minted its one admit, which reached the look for the
+    /// layout; nothing is deleted, no effect is recorded and no window is
+    /// touched.
+    #[tokio::test]
+    async fn a_window_close_that_finds_no_layout_answers_that_nothing_by_the_id_exists() {
+        let (_cfg, _root, state) = open_state();
+        let ctx = context(&state);
+        let workspace = live_workspace(&ctx.adapter);
+        state.terminal_sessions.mark_window_persisted(WINDOW);
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+        let log = gate.test_witness();
+        let mut events = state.events_tx.subscribe();
+
+        let response = test_request(close_of_the_window(), &ctx).await;
+        assert_eq!(told(response), no_match());
+        the_closes_admit(&ctx.adapter, generation, "no layout");
+        assert_eq!(log.effects(), [], "nothing was deleted");
+        assert_eq!(log.admissions(), []);
+        assert_eq!(
+            kept(&state, &workspace),
+            Kept {
+                persisted: true,
+                stored: None,
+                ephemeral: None,
+            }
+        );
+        assert_eq!(session_frames(&mut events), [] as [Value; 0]);
+    }
+
+    /// The gate moves while a window close deletes the layout its window
+    /// left behind: before the delete's first look at the gate, between
+    /// that look and its read of the cell, and between its look for the
+    /// layout and the delete itself. Whether the gate began a new
+    /// generation or closed in its own, the close answers busy, the layout
+    /// stays in the store, no effect is recorded and no window is touched.
+    #[tokio::test]
+    async fn a_window_close_whose_gate_moves_under_its_delete_answers_busy_and_keeps_the_layout() {
+        for (at, place) in [
+            (Step::Verified, "before the delete's first look at the gate"),
+            (Step::Judged, "between that look and the read of the cell"),
+            (
+                Step::Released,
+                "between the look for the layout and its delete",
+            ),
+        ] {
+            for (moved, disturb) in [
+                (
+                    "a new generation",
+                    (|gate: &PathGate| gate.test_advance_generation()) as fn(&PathGate),
+                ),
+                ("a closed gate", |gate: &PathGate| gate.test_close()),
+            ] {
+                let name = format!("{moved}, {place}");
+                let (_cfg, _root, state) = open_state();
+                let ctx = context(&state);
+                let workspace = live_workspace(&ctx.adapter);
+                leave_layout(&state, &workspace);
+                let gate = &ctx.adapter.tenant.gate;
+                let generation = gate.test_generation();
+                let log = gate.test_witness();
+                let steps = Arc::new(Mutex::new(Vec::new()));
+                log.on_step({
+                    let gate = Arc::downgrade(gate);
+                    let steps = Arc::clone(&steps);
+                    move |step: Step| {
+                        steps.lock().unwrap().push(step);
+                        if step == at {
+                            disturb(&gate.upgrade().expect("the tenant's gate"));
+                        }
+                    }
+                });
+                let mut events = state.events_tx.subscribe();
+
+                let response = test_request(close_of_the_window(), &ctx).await;
+                assert_eq!(told(response), busy(), "{name}");
+                assert_eq!(
+                    steps.lock().unwrap().last(),
+                    Some(&at),
+                    "{name}: the delete went no further than its look after the move"
+                );
+                the_closes_admit(&ctx.adapter, generation, &name);
+                assert_eq!(kept(&state, &workspace), Kept::untouched(), "{name}");
+                assert_eq!(log.effects(), [], "{name}");
+                assert_eq!(log.admissions(), [], "{name}");
+                assert_eq!(session_frames(&mut events), [] as [Value; 0], "{name}");
+            }
+        }
+    }
+
+    /// A window close comes to its delete beside a gate that is closed,
+    /// and answers busy whatever the cell holds: a live workspace with the
+    /// window's layout in its store, or no workspace, owed one or not. A
+    /// closed gate is not an answer that nothing by the window's id
+    /// exists. Nothing is deleted, no effect is recorded and no window is
+    /// touched. A live cell beside a closed gate is what a tenant's socket
+    /// serves beside while the tenant loads its records, before its gate
+    /// first opens.
+    #[tokio::test]
+    async fn a_window_close_beside_a_closed_gate_answers_busy_whatever_the_cell_holds() {
+        for (name, live, owed) in [
+            ("a live cell", true, false),
+            ("an empty cell", false, false),
+            ("an empty cell owed a workspace", false, true),
+        ] {
+            let (_cfg, _root, state) = open_state();
+            let ctx = context(&state);
+            let tenant = &ctx.adapter.tenant;
+            let workspace = live_workspace(&ctx.adapter);
+            leave_layout(&state, &workspace);
+            let _emptied = (!live).then(|| {
+                tenant.reopen_owed.store(owed, Ordering::SeqCst);
+                let emptied = tenant.cell.try_write().expect("a free cell").take();
+                emptied.expect("fixture: the cell held a workspace")
+            });
+            tenant.gate.test_close();
+            let generation = tenant.gate.test_generation();
+            let log = tenant.gate.test_witness();
+            let mut events = state.events_tx.subscribe();
+
+            let response = test_request(close_of_the_window(), &ctx).await;
+            assert_eq!(told(response), busy(), "{name}");
+            the_closes_admit(&ctx.adapter, generation, name);
+            assert_eq!(kept(&state, &workspace), Kept::untouched(), "{name}");
+            assert_eq!(log.effects(), [], "{name}");
+            assert_eq!(log.admissions(), [], "{name}");
+            assert_eq!(session_frames(&mut events), [] as [Value; 0], "{name}");
+        }
+    }
+
+    /// A window close that comes to its delete beside an open gate and a
+    /// cell that holds no workspace has no store to look in, and answers
+    /// that nothing by the window's id exists, whether the tenant owes the
+    /// cell a workspace or not. Nothing is deleted and no window is
+    /// touched.
+    #[tokio::test]
+    async fn a_window_close_beside_an_empty_cell_and_an_open_gate_finds_nothing_by_the_id() {
+        for owed in [false, true] {
+            let name = format!("a reopen owed: {owed}");
+            let (_cfg, _root, state) = open_state();
+            let ctx = context(&state);
+            let tenant = &ctx.adapter.tenant;
+            let workspace = live_workspace(&ctx.adapter);
+            leave_layout(&state, &workspace);
+            tenant.reopen_owed.store(owed, Ordering::SeqCst);
+            let emptied = tenant.cell.try_write().expect("a free cell").take();
+            assert!(emptied.is_some(), "fixture: the cell held a workspace");
+            let generation = tenant.gate.test_generation();
+            let log = tenant.gate.test_witness();
+            let mut events = state.events_tx.subscribe();
+
+            let response = test_request(close_of_the_window(), &ctx).await;
+            assert_eq!(told(response), no_match(), "{name}");
+            assert!(tenant.gate.test_open(), "{name}: fixture: the gate is open");
+            the_closes_admit(&ctx.adapter, generation, &name);
+            assert_eq!(kept(&state, &workspace), Kept::untouched(), "{name}");
+            assert_eq!(log.effects(), [], "{name}");
+            assert_eq!(session_frames(&mut events), [] as [Value; 0], "{name}");
+        }
+    }
+
+    /// The delete of a window's layout has an entry for each source that
+    /// mints its admits, and each entry runs only its own source's. An
+    /// admit the socket's dispatch minted, handed to the route's operation,
+    /// and one a route's mint made, handed to the socket's entry, are each
+    /// the tenant's own for the delete, and each is refused as an invariant
+    /// broken: the layout stays in the store, the window stays marked
+    /// persisted, nothing is announced and nothing is recorded. Each then
+    /// runs through its own entry: the socket's deletes the layout and
+    /// leaves the window, and the route's releases the window and
+    /// announces the delete.
+    #[tokio::test]
+    async fn a_layout_deletes_admit_is_refused_by_the_entry_of_the_other_source() {
+        let (_cfg, _root, state) = open_state();
+        let ctx = context(&state);
+        let tenant = &ctx.adapter.tenant;
+        let workspace = live_workspace(&ctx.adapter);
+        leave_layout(&state, &workspace);
+        let log = tenant.gate.test_witness();
+        let mut events = state.events_tx.subscribe();
+
+        // The socket's admit, at the route's operation.
+        let minted = control_delete_admit(&ctx.adapter, ControlCommand::WindowClose);
+        let Err(refused) = tenant.op_session_delete(&state, minted).await else {
+            panic!("a control admit ran the route's delete");
+        };
+        assert!(matches!(refused, SessionRefused::Op(OpRefused::Identity)));
+        assert_eq!(
+            http_answer(refused.into_response()).await,
+            identity_mismatch()
+        );
+
+        // A route's admit, at the socket's entry.
+        let minted = route_delete_admit(&state).await;
+        let refused = tenant.op_session_delete_for_control(minted).await;
+        assert!(matches!(refused, Err(OpRefused::Identity)), "{refused:?}");
+
+        assert_eq!(kept(&state, &workspace), Kept::untouched());
+        assert_eq!(log.effects(), [], "a refused admit deletes nothing");
+        assert_eq!(log.admissions(), []);
+        assert_eq!(session_frames(&mut events), [] as [Value; 0]);
+
+        // Each admit's like, at the entry of its own source.
+        let own = control_delete_admit(&ctx.adapter, ControlCommand::WindowClose);
+        let ended = tenant.op_session_delete_for_control(own).await;
+        assert!(matches!(ended, Ok(StaleLayout::Deleted)), "{ended:?}");
+        assert_eq!(
+            kept(&state, &workspace),
+            Kept {
+                persisted: true,
+                stored: None,
+                ephemeral: None,
+            },
+            "the socket's entry deletes the layout and leaves the window"
+        );
+        assert_eq!(session_frames(&mut events), [] as [Value; 0]);
+        workspace
+            .put_session(WINDOW, LAYOUT)
+            .expect("the session store");
+        let own = route_delete_admit(&state).await;
+        let Ok(SessionEnd::Done) = tenant.op_session_delete(&state, own).await else {
+            panic!("the route's own admit did not run");
+        };
+        assert_eq!(
+            kept(&state, &workspace),
+            Kept {
+                persisted: false,
+                stored: None,
+                ephemeral: None,
+            },
+            "the route's operation deletes the layout and releases the window"
+        );
+        assert_eq!(
+            session_frames(&mut events),
+            [json!({"kind": "session_changed", "w": WINDOW, "deleted": true})]
+        );
+        assert_eq!(log.effects().len(), 2, "one record of each entry's delete");
+    }
+
+    /// The dispatch names the command an admit is minted for, and the
+    /// operation the admit reaches holds it to that name. An open's admit
+    /// minted under the window close's name, and a layout delete's minted
+    /// under the open's, are refused as an invariant broken: nothing is
+    /// made, nothing is deleted, nothing is admitted or recorded and no
+    /// frame is sent.
+    #[tokio::test]
+    async fn an_admit_minted_under_another_commands_name_is_refused() {
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let tenant = &ctx.adapter.tenant;
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let workspace = live_workspace(&ctx.adapter);
+        leave_layout(&state, &workspace);
+        let before = names_in(root.path());
+        let log = tenant.gate.test_witness();
+        let mut events = state.events_tx.subscribe();
+
+        let misnamed = control_open_admit(
+            &ctx.adapter,
+            ControlCommand::WindowClose,
+            &root.path().join("fresh.md"),
+        )
+        .await;
+        assert_eq!(
+            open_on(&ctx.adapter, &state, misnamed).await,
+            Err("operation identity mismatch".to_owned())
+        );
+        let misnamed = control_delete_admit(&ctx.adapter, ControlCommand::Open);
+        let refused = tenant.op_session_delete_for_control(misnamed).await;
+        assert!(matches!(refused, Err(OpRefused::Identity)), "{refused:?}");
+
+        let named: Vec<_> = log
+            .dispatches()
+            .iter()
+            .map(|record| record.command)
+            .collect();
+        assert_eq!(
+            named,
+            [ControlCommand::WindowClose, ControlCommand::Open],
+            "fixture: the commands the two admits were minted under"
+        );
+        assert_eq!(names_in(root.path()), before, "nothing is made");
+        assert_eq!(kept(&state, &workspace), Kept::untouched());
+        assert_eq!(log.admissions(), []);
+        assert_eq!(log.effects(), []);
+        assert_eq!(window_commands(&mut events), [] as [Value; 0]);
     }
 }

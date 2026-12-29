@@ -1406,7 +1406,7 @@ where
 {
     let ControlSocketCtx {
         library_id,
-        workspace_cell,
+        workspace_cell: _,
         events_tx,
         app_state: _,
         terminal_registry,
@@ -2041,7 +2041,7 @@ where
             handle_window_close(
                 desktop,
                 adapter,
-                workspace_cell,
+                ctx.deps(),
                 tenant,
                 library_id.as_deref(),
                 id,
@@ -4172,45 +4172,29 @@ fn live_terminals_close_error(id: &str, live: usize) -> ControlResponse {
     }
 }
 
+/// What a window close answers once neither the desktop nor the host had
+/// a window to remove. On a workspace tenant, for a window whose saved
+/// layout the workspace may hold, the layout is looked for and deleted
+/// through the workspace commands' dispatch, whose answer this is. Any
+/// other close has nothing by the id.
 async fn delete_stale_layout_or_missing(
-    workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
+    adapter: &ControlAdapter,
+    deps: ControlDeps<'_>,
     tenant: ControlTenant,
     allow_blob_fallback: bool,
     id: &str,
     bare_id: &str,
 ) -> ControlResponse {
     if allow_blob_fallback && tenant == ControlTenant::Workspace {
-        match try_workspace_from_cell(workspace_cell) {
-            Ok(workspace) => {
-                let key = bare_id.to_owned();
-                let had_blob = tokio::task::spawn_blocking(move || {
-                    let existed = workspace
-                        .get_session(&key)
-                        .map(|blob| blob.is_some())
-                        .unwrap_or(false);
-                    if existed {
-                        let _ = workspace.delete_session(&key);
-                    }
-                    existed
-                })
-                .await
-                .unwrap_or(false);
-                if had_blob {
-                    return ControlResponse::Ok {
-                        message: format!("deleted saved layout for {id} (no live window)"),
-                    };
-                }
-            }
-            // A held cell hides whether the window left a saved layout.
-            // With no window closed either, that is not an answer that
-            // nothing by this id exists.
-            Err(StateAccessError::Busy) => {
-                return ControlResponse::Error {
-                    message: crate::error::WORKSPACE_BUSY.to_string(),
-                };
-            }
-            Err(_) => {}
-        }
+        return dispatch_workspace(
+            adapter,
+            deps,
+            WorkspaceCommand::StaleLayout {
+                id: id.to_owned(),
+                key: bare_id.to_owned(),
+            },
+        )
+        .await;
     }
     ControlResponse::Error {
         message: format!("no window or saved layout for {id}"),
@@ -4330,7 +4314,7 @@ async fn reap_control_headless(
 async fn handle_window_close<F>(
     desktop: &crate::desktop_window_ops::DesktopBridge,
     adapter: &ControlAdapter,
-    workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
+    deps: ControlDeps<'_>,
     tenant: ControlTenant,
     library_id: Option<&str>,
     id: String,
@@ -4485,14 +4469,8 @@ where
                     Ok(DiscardWindowOutcome::NotFound) | Err(_) => {}
                 }
             }
-            delete_stale_layout_or_missing(
-                workspace_cell,
-                tenant,
-                allow_blob_fallback,
-                &id,
-                bare_id,
-            )
-            .await
+            delete_stale_layout_or_missing(adapter, deps, tenant, allow_blob_fallback, &id, bare_id)
+                .await
         }
         Err(message) if message == crate::NO_DESKTOP => {
             if is_remote {
@@ -4522,14 +4500,8 @@ where
                     Ok(DiscardWindowOutcome::NotFound) | Err(_) => {}
                 }
             }
-            delete_stale_layout_or_missing(
-                workspace_cell,
-                tenant,
-                allow_blob_fallback,
-                &id,
-                bare_id,
-            )
-            .await
+            delete_stale_layout_or_missing(adapter, deps, tenant, allow_blob_fallback, &id, bare_id)
+                .await
         }
         Err(message) => ControlResponse::Error { message },
     }

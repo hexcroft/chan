@@ -63,6 +63,21 @@ pub struct SessionQuery {
     app: Option<crate::app_query::AppQuery>,
 }
 
+impl SessionQuery {
+    /// The query that names the window `w` and nothing else: what a window
+    /// close of the control socket names a window's saved layout by.
+    pub(crate) fn for_window(w: String) -> Self {
+        Self {
+            w,
+            managed: None,
+            moved: None,
+            session: None,
+            client: None,
+            app: None,
+        }
+    }
+}
+
 /// `GET /api/sessions` query: `app=files` lists the Files namespace instead of
 /// the ordinary Terminal one.
 #[derive(Deserialize)]

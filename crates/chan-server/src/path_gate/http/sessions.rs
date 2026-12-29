@@ -18,6 +18,14 @@
 //! the gate in two parts, both ahead of every effect: that the admit's
 //! generation is the gate's present one, whatever the cell holds, and that
 //! the gate is open, only beside a live cell.
+//!
+//! A window close of the control socket deletes a layout too: the one a
+//! window that is gone left behind. That delete is a second entry of the
+//! delete's operation ([`TenantWorkspace::op_session_delete_for_control`]),
+//! for an admit the socket's dispatch minted. It runs no effect on a window
+//! and has no store to fall back on, so it asks for an open gate before it
+//! looks at the cell. Each entry refuses an admit the other's source
+//! minted.
 
 use std::sync::Arc;
 
@@ -27,7 +35,7 @@ use chan_workspace::{ChanError, Workspace};
 
 #[cfg(test)]
 use super::super::op::TypedOp;
-use super::super::op::{Admit, OpRefused, SessionDelete, SessionPut};
+use super::super::op::{Admit, Admitted, OpRefused, SessionDelete, SessionPut};
 #[cfg(test)]
 use super::super::witness::{Effect, EffectRecord, Step};
 use super::super::TenantWorkspace;
@@ -108,6 +116,16 @@ impl IntoResponse for SessionRefused {
     }
 }
 
+/// How a window close's delete of the layout its window left behind ended
+/// ([`TenantWorkspace::op_session_delete_for_control`]).
+#[derive(Debug)]
+pub(in crate::path_gate) enum StaleLayout {
+    /// The store held the window's blob, and it is deleted.
+    Deleted,
+    /// The store holds no blob by the window's key.
+    Absent,
+}
+
 impl TenantWorkspace {
     /// Store the blob the request carries as its window's layout, in the
     /// workspace's session store, and mark the window persisted.
@@ -179,18 +197,21 @@ impl TenantWorkspace {
     /// dropped meanwhile loses neither.
     ///
     /// Refused with the window untouched and nothing deleted: an admit that
-    /// is not this tenant's own for this operation, and a gate that has
-    /// left the generation the admit was minted in, or that is closed
-    /// beside a live cell. Where the cell is held, empty or being filled
-    /// again in the admit's own generation the window is released and the
-    /// input handed back ([`SessionEnd::NotLive`]). A delete the store
-    /// fails is answered after the window is released.
+    /// is not this tenant's own for this operation, or that no route's mint
+    /// made, the control socket's delete having an entry of its own
+    /// ([`Self::op_session_delete_for_control`]); and a gate that has left
+    /// the generation the admit was minted in, or that is closed beside a
+    /// live cell. Where the cell is held, empty or being filled again in
+    /// the admit's own generation the window is released and the input
+    /// handed back ([`SessionEnd::NotLive`]). A delete the store fails is
+    /// answered after the window is released.
     pub(crate) async fn op_session_delete(
         &self,
         state: &Arc<AppState>,
         admit: Admit<SessionDelete>,
     ) -> Result<SessionEnd<SessionQuery>, SessionRefused> {
         let admitted = admit.verify(self)?;
+        let admitted = Admitted::from_http(admitted)?;
         let expected = admitted.expected;
         #[cfg(test)]
         let nonce = admitted.source.nonce();
@@ -225,6 +246,73 @@ impl TenantWorkspace {
         .map_err(SessionRefused::Unreturned)?;
         deleted?;
         Ok(SessionEnd::Done)
+    }
+
+    /// Delete the layout blob of the admit's window from the workspace's
+    /// session store, where the store holds one: what a window close of the
+    /// control socket does for a window that is gone and left its layout
+    /// behind. It is the delete's entry for an admit the socket's dispatch
+    /// minted, as [`Self::op_session_delete`] is its entry for a route's.
+    ///
+    /// It touches no window: none is unpersisted and no terminal session is
+    /// reaped, nothing is kept in or dropped from the tenant's own stores,
+    /// and no change is announced. It takes no fallback either: with no
+    /// live workspace to look in it has no answer of its own.
+    ///
+    /// In order: the admit is checked, and that the socket's dispatch
+    /// minted it; the gate and the cell are judged
+    /// ([`Self::with_cell_in`]), the gate open in the admit's generation
+    /// first, whatever the cell holds, and the cell then read once without
+    /// waiting; and, in one job of the blocking pool with the cell let go,
+    /// the store is asked for the blob and, where it holds one, the gate is
+    /// judged again immediately before the delete.
+    ///
+    /// Refused with nothing deleted: an admit that is not this tenant's own
+    /// for this operation, or that a route's mint made; a gate that is
+    /// closed or has left the admit's generation, at any of those looks;
+    /// and a cell that is held or empty in that generation. A store that
+    /// cannot say whether it holds the blob, and a job that does not
+    /// return, are answered as no blob, and a delete the store refuses as
+    /// the delete.
+    pub(in crate::path_gate) async fn op_session_delete_for_control(
+        &self,
+        admit: Admit<SessionDelete>,
+    ) -> Result<StaleLayout, OpRefused> {
+        let admitted = admit.verify(self).and_then(Admitted::from_control)?;
+        let expected = admitted.expected;
+        #[cfg(test)]
+        let nonce = admitted.source.nonce();
+        let SessionQuery { w: key, .. } = admitted.input;
+        let workspace = self.with_cell_in(expected, |cell| Arc::clone(&cell.workspace))?;
+        // The job outlives this call's borrows.
+        let tenant = self.clone();
+        let ended = tokio::task::spawn_blocking(move || -> Result<StaleLayout, OpRefused> {
+            let kept = workspace
+                .get_session(&key)
+                .map(|blob| blob.is_some())
+                .unwrap_or(false);
+            if !kept {
+                return Ok(StaleLayout::Absent);
+            }
+            #[cfg(test)]
+            tenant.gate.test_witness().step(Step::Released);
+            tenant.open_in(expected)?;
+            // Only a delete that held is recorded.
+            if workspace.delete_session(&key).is_ok() {
+                #[cfg(test)]
+                tenant.gate.test_witness().effect(EffectRecord {
+                    nonce,
+                    generation: expected,
+                    effect: Effect::Session {
+                        op: SessionDelete::ID,
+                        key,
+                    },
+                });
+            }
+            Ok(StaleLayout::Deleted)
+        })
+        .await;
+        ended.unwrap_or(Ok(StaleLayout::Absent))
     }
 
     /// What a session operation does before any effect, once its admit is
