@@ -114,7 +114,7 @@ mod tests {
     /// keeps the two on disk.
     struct Fixture {
         _config: TempDir,
-        root: TempDir,
+        _root: TempDir,
         tenant: TenantWorkspace,
     }
 
@@ -130,7 +130,7 @@ mod tests {
         let tenant = TenantWorkspace::test_over(library, Arc::clone(&workspace));
         Fixture {
             _config: config,
-            root,
+            _root: root,
             tenant,
         }
     }
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn the_batch_reads_answer_each_path_in_order() {
         let fx = fixture();
-        let notes = fx.root.path().join("notes");
+        let notes = fx._root.path().join("notes");
         std::fs::hard_link(notes.join("a.md"), notes.join("b.md")).expect("a hard link");
         std::os::unix::fs::symlink("a.md", notes.join("link.md")).expect("a symlink");
         let view = fx.tenant.read_view().expect("a filled cell");
