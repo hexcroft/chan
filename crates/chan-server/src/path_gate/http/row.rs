@@ -211,6 +211,24 @@ impl sealed::Bound for GetFsPath {
 
 impl Endpoint for GetFsPath {}
 
+/// `PUT /api/fs/{*path}` on a workspace tenant. Both of its arms run a typed
+/// operation, so its row holds a ticket.
+pub(crate) struct PutFsPath(());
+
+impl sealed::Bound for PutFsPath {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Put,
+            path: "/api/fs/{*path}",
+        },
+    )];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PutFsPath {}
+
 /// `POST /api/index/rebuild` on a workspace tenant.
 pub(crate) struct PostIndexRebuild(());
 
@@ -934,6 +952,7 @@ mod tests {
             claim::<PostSessionConflictsResolve>("PostSessionConflictsResolve"),
             resolving::<GetTerminalFsPath>("GetTerminalFsPath"),
             resolving::<GetFsPath>("GetFsPath"),
+            resolving::<PutFsPath>("PutFsPath"),
             claim::<PostReportsEnable>("PostReportsEnable"),
             claim::<PostReportsDisable>("PostReportsDisable"),
             claim::<PatchScreensaverState>("PatchScreensaverState"),

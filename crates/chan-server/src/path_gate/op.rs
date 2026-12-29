@@ -14,7 +14,9 @@ use std::sync::{Arc, Weak};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use super::http::files::{ConflictResolutionBody, DeleteFileQuery, GetFsPathInput};
+use super::http::files::{
+    ConflictResolutionBody, DeleteFileQuery, DraftWriteInput, GetFsPathInput, WriteFileInput,
+};
 use super::http::{Nonce, RowKey, Spent};
 #[cfg(test)]
 use super::witness::Step;
@@ -321,6 +323,37 @@ impl sealed::Http for ReadDraft {}
 
 impl HttpOp for ReadDraft {}
 
+/// Write the whole text of a file of the workspace, on the path the request
+/// names, the conditions its query states and its body.
+pub(crate) struct WriteFile(());
+
+impl sealed::Sealed for WriteFile {}
+
+impl TypedOp for WriteFile {
+    const ID: OpId = OpId::WriteFile;
+    type Input = WriteFileInput;
+}
+
+impl sealed::Http for WriteFile {}
+
+impl HttpOp for WriteFile {}
+
+/// Write the whole text of a file of a draft under a pin of the draft, on
+/// the path the request names, the draft's lifetime id, the asking window,
+/// the conditions the query states and the request's body.
+pub(crate) struct DraftWrite(());
+
+impl sealed::Sealed for DraftWrite {}
+
+impl TypedOp for DraftWrite {
+    const ID: OpId = OpId::DraftWrite;
+    type Input = DraftWriteInput;
+}
+
+impl sealed::Http for DraftWrite {}
+
+impl HttpOp for DraftWrite {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {
@@ -550,6 +583,11 @@ impl TenantWorkspace {
     /// Whether the gate is open, in the generation `expected`: `Busy`
     /// otherwise. It reads the gate's life and never the cell, so a held
     /// cell cannot hide a generation that moved on.
+    ///
+    /// An operation that admits no path and whose effect waits, for a
+    /// request's body or for a job of its own, asks this again immediately
+    /// before the effect, in the job that applies it: what it took out of
+    /// the cell ([`Self::with_cell_in`]) says nothing of the gate by then.
     pub(in crate::path_gate) fn open_in(&self, expected: u64) -> Result<(), OpRefused> {
         let (generation, open) = self.gate.sampled();
         if open && generation == expected {

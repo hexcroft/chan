@@ -5,11 +5,11 @@
 //! [`crate::path_gate::files`]. A route whose row runs one typed operation
 //! has its handler here: it takes the row's context and what the request
 //! carries, binds the latter to the row's admit and hands the admit to the
-//! tenant's operation. So has the read of `/api/fs/{*path}`, whose row has
-//! several arms: its handler hands what the request carries to the row's
-//! resolver and runs the arm the resolver picked. This module re-exports
-//! the other handlers, and the items other routes call there, under the
-//! names the routes use.
+//! tenant's operation. So have the read and the write of `/api/fs/{*path}`,
+//! whose rows have several arms: each handler hands what its request
+//! carries to its row's resolver and runs the arm the resolver picked. This
+//! module re-exports the other handlers, and the items other routes call
+//! there, under the names the routes use.
 
 use std::{convert::Infallible, sync::Arc};
 
@@ -24,7 +24,8 @@ use tokio::sync::mpsc;
 use crate::error::{err, err_code, err_from, err_state, refused_read};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
 use crate::path_gate::files::{
-    ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput, ReadFileQuery,
+    ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput, PutFsPathArms,
+    PutFsPathInput, ReadFileQuery, WriteFileQuery,
 };
 use crate::path_gate::read::{ReadRefused, WorkspaceReadView};
 use crate::path_gate::{endpoint, Row, TenantWorkspace};
@@ -32,6 +33,7 @@ use crate::routes::run_blocking;
 use crate::self_writes::LiveAuthority;
 use crate::state::AppState;
 
+pub use crate::path_gate::files::api_upload_file;
 pub(crate) use crate::path_gate::files::{
     admit_create, create_folder_keys, document_writer, draft_event, editors_closing,
     editors_frozen_response, held_preconditions, look_at_folders, make_folders, replace_held,
@@ -44,7 +46,6 @@ pub(crate) use crate::path_gate::files::{
     after_preflight_hold, commit_answers, commit_handover_hold, create_plan_hold, issue_point_hold,
     judged_again_hold, move_exclusive_hold, move_gap_hold, take_back_hold, write_end_hold,
 };
-pub use crate::path_gate::files::{api_upload_file, api_write_file};
 
 /// File capability named by a workspace window. Omission on existing file
 /// routes selects the user-root workspace capability.
@@ -1628,6 +1629,25 @@ pub async fn api_delete_file(
         .workspace
         .op_delete_path(&state, row.admit((query, path)))
         .await
+}
+
+/// `PUT /api/fs/{*path}`: the path the request names, its query and its body
+/// go to the row's resolver, and this runs the arm the resolver picked. A
+/// file of the workspace is written by [`TenantWorkspace::op_write_file`] and
+/// a file of a draft by [`TenantWorkspace::op_draft_write`], each on the
+/// admit that holds what the request carried.
+pub async fn api_write_file(
+    row: Row<endpoint::PutFsPath>,
+    State(state): State<Arc<AppState>>,
+    AxumPath(path): AxumPath<String>,
+    Query(query): Query<WriteFileQuery>,
+    body: Body,
+) -> Response {
+    match row.resolve(PutFsPathInput { path, query, body }).await {
+        PutFsPathArms::Workspace(admit) => state.workspace.op_write_file(&state, admit).await,
+        PutFsPathArms::Draft(admit) => state.workspace.op_draft_write(&state, admit).await,
+        PutFsPathArms::Refused(refusal) => refusal,
+    }
 }
 
 /// `POST /api/move`: the request's query and body, bound to the row's admit,

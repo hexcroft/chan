@@ -16,7 +16,9 @@ use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 
 use super::row::resolver::Resolver;
 use crate::error::{err, err_code, err_from, err_state};
-use crate::extract::{Json, Multipart, Path as AxumPath, Query};
+#[cfg(test)]
+use crate::extract::Path as AxumPath;
+use crate::extract::{Json, Multipart, Query};
 use crate::path_gate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
@@ -25,12 +27,13 @@ use crate::path_gate::doc_sessions::{
     NotOverwritten, ProofJob, ReenterWhole, RehashWhole, ResolveAdmission, SavedDraft, StageJob,
     StageWhole, StagedSide, Unflushed,
 };
-use crate::path_gate::endpoint::GetFsPath;
+use crate::path_gate::endpoint::{GetFsPath, PutFsPath};
 use crate::path_gate::hosted_text::IssueTurn;
 #[cfg(test)]
 use crate::path_gate::op::Source;
 use crate::path_gate::op::{
-    Admit, CreatePath, DeletePath, MovePaths, ReadDraft, ReadFile, ResolveConflict, TransferPaths,
+    Admit, CreatePath, DeletePath, DraftWrite, MovePaths, OpRefused, ReadDraft, ReadFile,
+    ResolveConflict, TransferPaths, WriteFile,
 };
 #[cfg(test)]
 use crate::path_gate::read::name_preflight_path;
@@ -957,35 +960,60 @@ async fn disk_read_response(
     }
 }
 
+/// The draft a request for the draft file `path` names, as its name, the
+/// path's first component, and the lifetime id `id` the request holds.
+/// Refused (400): a request that holds no id, and one that names no draft.
+fn draft_of_file<'a>(
+    path: &'a str,
+    id: Option<&'a str>,
+) -> Result<(&'a str, &'a str), Box<Response>> {
+    let Some(id) = id.filter(|id| !id.is_empty()) else {
+        return Err(Box::new(err(
+            StatusCode::BAD_REQUEST,
+            "draft_id is required".into(),
+        )));
+    };
+    let Some(name) = path.split('/').next().filter(|name| !name.is_empty()) else {
+        return Err(Box::new(err(
+            StatusCode::BAD_REQUEST,
+            "draft path is required".into(),
+        )));
+    };
+    Ok((name, id))
+}
+
+/// The pin of the draft `name` under the lifetime id `id`, taken in
+/// `workspace`. Refused: a draft the workspace does not pin under that id.
+async fn pin_draft_in(
+    workspace: &Arc<chan_workspace::Workspace>,
+    name: &str,
+    id: &str,
+) -> Result<DraftPin, Response> {
+    let name = name.to_string();
+    let id = id.to_string();
+    let pinning = Arc::clone(workspace);
+    let result = run_blocking("pin draft file", move || pinning.pin_draft(&name, &id)).await;
+    match result {
+        Ok(Ok(pin)) => Ok(pin),
+        Ok(Err(error)) => Err(err_from(&error)),
+        Err(failed) => Err(failed.into_response()),
+    }
+}
+
 /// The pin of the draft whose file `path` names, its first component being
 /// the draft's name, under the lifetime id `id`, with the workspace the pin
-/// was taken in. Refused: a request that holds no id or names no draft
-/// (400), a cell that is held or empty, and a draft the workspace does not
-/// pin under that id.
+/// was taken in, the one the tenant's cell holds. Refused: a request that
+/// holds no id or names no draft (400), a cell that is held or empty, and a
+/// draft the workspace does not pin under that id.
 async fn pin_draft_file(
     state: &Arc<AppState>,
     path: &str,
     id: Option<&str>,
 ) -> Result<(Arc<chan_workspace::Workspace>, DraftPin), Response> {
-    let Some(id) = id.filter(|id| !id.is_empty()) else {
-        return Err(err(StatusCode::BAD_REQUEST, "draft_id is required".into()));
-    };
-    let Some(name) = path.split('/').next().filter(|name| !name.is_empty()) else {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "draft path is required".into(),
-        ));
-    };
+    let (name, id) = draft_of_file(path, id).map_err(|refused| *refused)?;
     let workspace = state.try_workspace().map_err(|error| err_state(&error))?;
-    let name = name.to_string();
-    let id = id.to_string();
-    let pinning = Arc::clone(&workspace);
-    let result = run_blocking("pin draft file", move || pinning.pin_draft(&name, &id)).await;
-    match result {
-        Ok(Ok(pin)) => Ok((workspace, pin)),
-        Ok(Err(error)) => Err(err_from(&error)),
-        Err(failed) => Err(failed.into_response()),
-    }
+    let pin = pin_draft_in(&workspace, name, id).await?;
+    Ok((workspace, pin))
 }
 
 #[cfg(test)]
@@ -4990,248 +5018,361 @@ fn session_took(state: &AppState, path: &str) -> bool {
             .is_some_and(|session| session.diverts_http_write())
 }
 
-pub async fn api_write_file(
-    State(state): State<Arc<AppState>>,
-    AxumPath(path): AxumPath<String>,
-    Query(query): Query<WriteFileQuery>,
-    body: Body,
-) -> Response {
-    // The arrival, before the body: a session's attach fence compares it
-    // with the instant the session last answered an attach with a snapshot.
-    let arrived = std::time::Instant::now();
-    if path.contains('\0') {
-        return err_from(&chan_workspace::ChanError::PathEscape);
-    }
-    let expected_mtime_ns = match parse_optional_mtime_ns(query.expected_mtime_ns.as_deref()) {
-        Ok(mtime_ns) => mtime_ns,
-        Err(message) => return err(StatusCode::BAD_REQUEST, message),
-    };
-    let base_sha256 = match crate::routes::standalone_fs::parse_optional_sha256(
-        "base_sha256",
-        query.base_sha256.as_deref(),
-    ) {
-        Ok(hash) => hash,
-        Err(message) => return err(StatusCode::BAD_REQUEST, message),
-    };
-    let preconditions = WritePreconditions {
-        expected_mtime: query.expected_mtime,
-        expected_mtime_ns,
-        authority_version: query.authority_version,
-        authority_epoch: query.authority_epoch,
-        base_sha256,
-        if_absent: query_flag(&query.if_absent),
-        arrived: Some(arrived),
-        at_path: PathLook::NotLooked,
-        claims: None,
-    };
-    if query.root == Some(FileRoot::Draft) {
-        return write_draft_file(
-            &state,
+/// What of a write of `/api/fs/{*path}` on a workspace tenant picks its
+/// arm: the path the request names, its query and its body, of which no
+/// byte is read before the arm's operation runs.
+pub(crate) struct PutFsPathInput {
+    pub(crate) path: String,
+    pub(crate) query: WriteFileQuery,
+    pub(crate) body: Body,
+}
+
+/// What a write of a file of the workspace runs on: the path the request
+/// names, the conditions its query states, with the instant the request
+/// arrived, and its body.
+pub(crate) struct WriteFileInput {
+    pub(in crate::path_gate) path: String,
+    pub(in crate::path_gate) preconditions: WritePreconditions,
+    pub(in crate::path_gate) body: Body,
+}
+
+/// What a write of a file of a draft runs on: the path the request names,
+/// whose first component is the draft's name, the lifetime id and the
+/// window its query names, the conditions the query states, with the
+/// instant the request arrived, and the request's body.
+pub(crate) struct DraftWriteInput {
+    pub(in crate::path_gate) path: String,
+    pub(in crate::path_gate) draft_id: Option<String>,
+    pub(in crate::path_gate) source_w: Option<String>,
+    pub(in crate::path_gate) preconditions: WritePreconditions,
+    pub(in crate::path_gate) body: Body,
+}
+
+/// The arms of `PUT /api/fs/{*path}` on a workspace tenant.
+pub(crate) enum PutFsPathArms {
+    /// A file of the workspace: the admit of its write, which holds what
+    /// the request carried.
+    Workspace(Admit<WriteFile>),
+    /// A file of a draft: the admit of its write, which holds what the
+    /// request carried.
+    Draft(Admit<DraftWrite>),
+    /// The request was refused before it took an arm, or the row refused
+    /// the way out the resolver took: the answer.
+    Refused(Response),
+}
+
+impl Resolver for PutFsPath {
+    type Input = PutFsPathInput;
+    type Arms = PutFsPathArms;
+
+    /// The root the query names picks the arm: the write of a draft's file
+    /// for `root=draft`, and the write of a file of the workspace for a
+    /// request that names the workspace root or none. The conditions the
+    /// query states are read once, here, with the instant the request
+    /// arrived, and bound to the arm's admit beside the path and the body,
+    /// so the operation judges the write by them and reads no query. A
+    /// request is refused here, with no arm taken and its row's ticket
+    /// dropped unspent, where its path holds a NUL, where its
+    /// `expected_mtime_ns` or its `base_sha256` is malformed, and where it
+    /// names no draft root and holds a `draft_id` or names the filesystem
+    /// root, which takes no write.
+    async fn resolve(row: Row<Self>, input: PutFsPathInput) -> PutFsPathArms {
+        // The arrival, before the body: a session's attach fence compares it
+        // with the instant the session last answered an attach with a snapshot.
+        let arrived = std::time::Instant::now();
+        let PutFsPathInput { path, query, body } = input;
+        if path.contains('\0') {
+            return PutFsPathArms::Refused(err_from(&chan_workspace::ChanError::PathEscape));
+        }
+        let expected_mtime_ns = match parse_optional_mtime_ns(query.expected_mtime_ns.as_deref()) {
+            Ok(mtime_ns) => mtime_ns,
+            Err(message) => return PutFsPathArms::Refused(err(StatusCode::BAD_REQUEST, message)),
+        };
+        let base_sha256 = match crate::routes::standalone_fs::parse_optional_sha256(
+            "base_sha256",
+            query.base_sha256.as_deref(),
+        ) {
+            Ok(hash) => hash,
+            Err(message) => return PutFsPathArms::Refused(err(StatusCode::BAD_REQUEST, message)),
+        };
+        let preconditions = WritePreconditions {
+            expected_mtime: query.expected_mtime,
+            expected_mtime_ns,
+            authority_version: query.authority_version,
+            authority_epoch: query.authority_epoch,
+            base_sha256,
+            if_absent: query_flag(&query.if_absent),
+            arrived: Some(arrived),
+            at_path: PathLook::NotLooked,
+            claims: None,
+        };
+        if query.root == Some(FileRoot::Draft) {
+            let input = DraftWriteInput {
+                path,
+                draft_id: query.draft_id,
+                source_w: query.w,
+                preconditions,
+                body,
+            };
+            return match row.admit_arm::<DraftWrite>(Branch::Draft, input) {
+                Ok(admit) => PutFsPathArms::Draft(admit),
+                Err(refused) => PutFsPathArms::Refused(*refused),
+            };
+        }
+        if query.draft_id.is_some() || query.root == Some(FileRoot::Filesystem) {
+            return PutFsPathArms::Refused(err(
+                StatusCode::BAD_REQUEST,
+                "invalid root or draft_id for workspace write".into(),
+            ));
+        }
+        let input = WriteFileInput {
             path,
-            query.draft_id.as_deref(),
-            query.w.as_deref(),
             preconditions,
             body,
-        )
-        .await;
-    }
-    if query.draft_id.is_some() || query.root == Some(FileRoot::Filesystem) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "invalid root or draft_id for workspace write".into(),
-        );
-    }
-    // One spelling from here on: the registries and the path's lock below
-    // key on it.
-    let path = match session_path(&path) {
-        Ok(path) => path,
-        Err(error) => return err_from(&error),
-    };
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    // A live or persisted document owns its path. Its detached writer
-    // holds no attachment, and no path guard while the body arrives.
-    // A proved removal can admit a new file under the final guard.
-    // A session a close took after this lookup (the reaper's, or a
-    // registry's), or that turned removed while the body arrived, takes
-    // nothing, and the write is judged again by what holds the path now,
-    // with the text its body was read into, through the workspace the
-    // tenant's cell holds now: a removed session's path goes to the disk
-    // path, under the path's lock. Never while the editors are
-    // frozen or the process is stopping: a close is then under way, and a
-    // write judged again on the disk path would land over the text it wrote
-    // (503, retried once the workspace is open again). A closed session
-    // leaves the registries, so a write comes back here once for each close
-    // that races it, and a few times at most. A write a document session did
-    // not record is answered and never judged again: once its step began the
-    // store may hold it, and the file is not written behind it.
-    let mut workspace = workspace;
-    let mut body = Some(body);
-    let mut text: Option<String> = None;
-    let mut dispatches = 0;
-    loop {
-        dispatches += 1;
-        if dispatches > SESSION_WRITE_DISPATCHES {
-            return session_closed_response("write");
-        }
-        let writer = match document_writer(&state, &workspace, &path, true).await {
-            Ok(writer) => writer,
-            Err(response) => return response,
         };
-        if let Some(writer) = writer {
-            let session = &writer.session;
-            if session.diverts_http_write() {
-                let view =
-                    match unconflicted_view(&state, &path, || session.http_write_view()).await {
-                        Ok(view) => view,
-                        Err(response) => return response,
-                    };
-                let content = match session_write_text(
-                    &state,
-                    &mut body,
-                    &mut text,
-                    view.write_budget,
-                    &path,
-                )
-                .await
-                {
-                    Ok(content) => content,
-                    Err(response) => return response,
-                };
-                // The write's clock starts once the session that takes it has
-                // diffed it ([`write_via_session`]): neither a slow body nor a
-                // slow diff takes the time its step has. A write dispatched
-                // again is diffed again by the session it meets, and its clock
-                // starts again from the end of that diff.
-                //
-                // The session's change and the flush that answers it run as
-                // a task of their own: a request dropped meanwhile drops only
-                // its wait, never the flush's bookkeeping or its record.
-                let applied = crate::routes::run_to_end("write", {
-                    let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
-                    let preconditions = preconditions.clone();
-                    async move {
-                        let answer = write_via_session(
-                            &state,
-                            &workspace,
-                            &writer.session,
-                            preconditions,
-                            &content,
-                        )
-                        .await;
-                        (answer, content)
-                    }
-                })
-                .await;
-                let (answer, content) = match applied {
-                    Ok(applied) => applied,
-                    Err(failed) => return failed.into_response(),
-                };
-                match answer {
-                    Some(response) => return response,
-                    None => {
-                        #[cfg(test)]
-                        judged_again_hold::run(workspace.root(), &path);
-                        workspace = match judged_again(&state) {
-                            Ok(workspace) => workspace,
-                            Err(response) => return *response,
-                        };
-                        text = Some(content);
-                        continue;
-                    }
-                }
-            }
+        match row.admit_arm::<WriteFile>(Branch::Workspace, input) {
+            Ok(admit) => PutFsPathArms::Workspace(admit),
+            Err(refused) => PutFsPathArms::Refused(*refused),
         }
-        // Same divert for a live scene session: CAS against the session
-        // token, the body becomes the scene authority through the replace
-        // semantics, and the reply awaits a forced flush. The removed-state
-        // fall-through matches the doc divert above.
-        if let Some(session) = state.scene_sessions.get(&path) {
-            if session.diverts_http_write() {
-                let view =
-                    match unconflicted_view(&state, &path, || session.http_write_view()).await {
-                        Ok(view) => view,
-                        Err(response) => return response,
-                    };
-                let content = match session_write_text(
-                    &state,
-                    &mut body,
-                    &mut text,
-                    view.write_budget,
-                    &path,
-                )
-                .await
-                {
-                    Ok(content) => content,
-                    Err(response) => return response,
-                };
-                // The session's change and the flush that answers it run as
-                // a task of their own: a request dropped meanwhile drops only
-                // its wait, never the flush's bookkeeping or its record.
-                let applied = crate::routes::run_to_end("write", {
-                    let (state, workspace, session) = (
-                        Arc::clone(&state),
-                        Arc::clone(&workspace),
-                        Arc::clone(&session),
-                    );
-                    let preconditions = preconditions.clone();
-                    async move {
-                        write_via_scene_session(
-                            &state,
-                            &workspace,
-                            &session,
-                            preconditions,
-                            content,
-                        )
+    }
+}
+
+impl TenantWorkspace {
+    /// Write the request's body as the whole text of the file of the
+    /// workspace the request names, judged by the conditions bound to the
+    /// admit. A path a live document or drawing session holds is written
+    /// through that session, whose text the body replaces and which
+    /// flushes it to the file. Any other path is written on the disk path
+    /// ([`write_streamed_text`]): the write's stage is opened under one
+    /// admission of the path, its body is fed with nothing of the gate
+    /// held, and it is published over the file under a second admission.
+    ///
+    /// Refused with nothing written: an admit that is not this tenant's own
+    /// for this operation; a path the workspace refuses; and a cell that is
+    /// held or empty. Every later refusal is the write's own.
+    pub(crate) async fn op_write_file(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<WriteFile>,
+    ) -> Response {
+        let WriteFileInput {
+            path,
+            preconditions,
+            body,
+        } = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The work below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        // One spelling from here on: the registries and the path's lock below
+        // key on it.
+        let path = match session_path(&path) {
+            Ok(path) => path,
+            Err(error) => return err_from(&error),
+        };
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(e) => return err_state(&e),
+        };
+        // A live or persisted document owns its path. Its detached writer
+        // holds no attachment, and no path guard while the body arrives.
+        // A proved removal can admit a new file under the final guard.
+        // A session a close took after this lookup (the reaper's, or a
+        // registry's), or that turned removed while the body arrived, takes
+        // nothing, and the write is judged again by what holds the path now,
+        // with the text its body was read into, through the workspace the
+        // tenant's cell holds now: a removed session's path goes to the disk
+        // path, under the path's lock. Never while the editors are
+        // frozen or the process is stopping: a close is then under way, and a
+        // write judged again on the disk path would land over the text it wrote
+        // (503, retried once the workspace is open again). A closed session
+        // leaves the registries, so a write comes back here once for each close
+        // that races it, and a few times at most. A write a document session did
+        // not record is answered and never judged again: once its step began the
+        // store may hold it, and the file is not written behind it.
+        let mut workspace = workspace;
+        let mut body = Some(body);
+        let mut text: Option<String> = None;
+        let mut dispatches = 0;
+        loop {
+            dispatches += 1;
+            if dispatches > SESSION_WRITE_DISPATCHES {
+                return session_closed_response("write");
+            }
+            let writer = match document_writer(&state, &workspace, &path, true).await {
+                Ok(writer) => writer,
+                Err(response) => return response,
+            };
+            if let Some(writer) = writer {
+                let session = &writer.session;
+                if session.diverts_http_write() {
+                    let view = match unconflicted_view(&state, &path, || session.http_write_view())
                         .await
-                    }
-                })
-                .await;
-                let (answer, content) = match applied {
-                    Ok(applied) => applied,
-                    Err(failed) => return failed.into_response(),
-                };
-                match answer {
-                    Some(response) => return response,
-                    None => {
-                        #[cfg(test)]
-                        judged_again_hold::run(workspace.root(), &path);
-                        workspace = match judged_again(&state) {
-                            Ok(workspace) => workspace,
-                            Err(response) => return *response,
-                        };
-                        text = Some(content);
-                        continue;
+                    {
+                        Ok(view) => view,
+                        Err(response) => return response,
+                    };
+                    let content = match session_write_text(
+                        &state,
+                        &mut body,
+                        &mut text,
+                        view.write_budget,
+                        &path,
+                    )
+                    .await
+                    {
+                        Ok(content) => content,
+                        Err(response) => return response,
+                    };
+                    // The write's clock starts once the session that takes it has
+                    // diffed it ([`write_via_session`]): neither a slow body nor a
+                    // slow diff takes the time its step has. A write dispatched
+                    // again is diffed again by the session it meets, and its clock
+                    // starts again from the end of that diff.
+                    //
+                    // The session's change and the flush that answers it run as
+                    // a task of their own: a request dropped meanwhile drops only
+                    // its wait, never the flush's bookkeeping or its record.
+                    let applied = crate::routes::run_to_end("write", {
+                        let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
+                        let preconditions = preconditions.clone();
+                        async move {
+                            let answer = write_via_session(
+                                &state,
+                                &workspace,
+                                &writer.session,
+                                preconditions,
+                                &content,
+                            )
+                            .await;
+                            (answer, content)
+                        }
+                    })
+                    .await;
+                    let (answer, content) = match applied {
+                        Ok(applied) => applied,
+                        Err(failed) => return failed.into_response(),
+                    };
+                    match answer {
+                        Some(response) => return response,
+                        None => {
+                            #[cfg(test)]
+                            judged_again_hold::run(workspace.root(), &path);
+                            workspace = match judged_again(&state) {
+                                Ok(workspace) => workspace,
+                                Err(response) => return *response,
+                            };
+                            text = Some(content);
+                            continue;
+                        }
                     }
                 }
             }
+            // Same divert for a live scene session: CAS against the session
+            // token, the body becomes the scene authority through the replace
+            // semantics, and the reply awaits a forced flush. The removed-state
+            // fall-through matches the doc divert above.
+            if let Some(session) = state.scene_sessions.get(&path) {
+                if session.diverts_http_write() {
+                    let view = match unconflicted_view(&state, &path, || session.http_write_view())
+                        .await
+                    {
+                        Ok(view) => view,
+                        Err(response) => return response,
+                    };
+                    let content = match session_write_text(
+                        &state,
+                        &mut body,
+                        &mut text,
+                        view.write_budget,
+                        &path,
+                    )
+                    .await
+                    {
+                        Ok(content) => content,
+                        Err(response) => return response,
+                    };
+                    // The session's change and the flush that answers it run as
+                    // a task of their own: a request dropped meanwhile drops only
+                    // its wait, never the flush's bookkeeping or its record.
+                    let applied = crate::routes::run_to_end("write", {
+                        let (state, workspace, session) = (
+                            Arc::clone(&state),
+                            Arc::clone(&workspace),
+                            Arc::clone(&session),
+                        );
+                        let preconditions = preconditions.clone();
+                        async move {
+                            write_via_scene_session(
+                                &state,
+                                &workspace,
+                                &session,
+                                preconditions,
+                                content,
+                            )
+                            .await
+                        }
+                    })
+                    .await;
+                    let (answer, content) = match applied {
+                        Ok(applied) => applied,
+                        Err(failed) => return failed.into_response(),
+                    };
+                    match answer {
+                        Some(response) => return response,
+                        None => {
+                            #[cfg(test)]
+                            judged_again_hold::run(workspace.root(), &path);
+                            workspace = match judged_again(&state) {
+                                Ok(workspace) => workspace,
+                                Err(response) => return *response,
+                            };
+                            text = Some(content);
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
         }
-        break;
-    }
-    let body = match text {
-        Some(content) => Body::from(content),
-        None => body.expect("a write's body is read only by a session's divert"),
-    };
-    // The disk path runs as a task of its own to its end; `_request` goes
-    // with this request, so a request dropped meanwhile ends the write's
-    // body where it is still arriving, and the write with nothing published
-    // where its commit has not begun ([`write_streamed_text`]). The answer
-    // is made here, in the request, once that task has ended.
-    let (_request, request_gone) = RequestGone::new();
-    let ended = crate::routes::run_to_end("write", {
-        let (state, path) = (Arc::clone(&state), path.clone());
-        async move {
-            write_streamed_text(&state, workspace, path, preconditions, body, request_gone).await
+        let body = match text {
+            Some(content) => Body::from(content),
+            None => body.expect("a write's body is read only by a session's divert"),
+        };
+        // The disk path runs as a task of its own to its end; `_request` goes
+        // with this request, so a request dropped meanwhile ends the write's
+        // body where it is still arriving, and the write with nothing published
+        // where its commit has not begun ([`write_streamed_text`]). The answer
+        // is made here, in the request, once that task has ended.
+        let (_request, request_gone) = RequestGone::new();
+        let ended = crate::routes::run_to_end("write", {
+            let (state, path) = (Arc::clone(&state), path.clone());
+            async move {
+                write_streamed_text(&state, workspace, path, preconditions, body, request_gone)
+                    .await
+            }
+        })
+        .await;
+        match ended {
+            Ok(Ok(written)) => disk_write_response(&state, &path, written),
+            Ok(Err(refused)) => refused,
+            Err(failed) => failed.into_response(),
         }
-    })
-    .await;
-    match ended {
-        Ok(Ok(written)) => disk_write_response(&state, &path, written),
-        Ok(Err(refused)) => refused,
-        Err(failed) => failed.into_response(),
     }
+}
+
+/// The handler of `PUT /api/fs/{*path}` as a test calls it, a plain
+/// function: the route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_write_file(
+    State(state): State<Arc<AppState>>,
+    path: AxumPath<String>,
+    query: Query<WriteFileQuery>,
+    body: Body,
+) -> Response {
+    crate::routes::files::api_write_file(Row::test_minted(&state), State(state), path, query, body)
+        .await
 }
 
 /// Loading may publish recovery before returning the detached writer.
@@ -5444,111 +5585,210 @@ fn doc_refusal_response(refusal: DocRefusal) -> Response {
     )
 }
 
-async fn write_draft_file(
-    state: &Arc<AppState>,
-    path: String,
-    draft_id: Option<&str>,
-    source_w: Option<&str>,
-    preconditions: WritePreconditions,
-    body: Body,
-) -> Response {
-    let pin = match pin_draft_file(state, &path, draft_id).await {
-        Ok((_, pin)) => pin,
-        Err(response) => return response,
-    };
-    let source = FileIdentity::draft(path.clone(), pin.id().to_string());
-    let (tx, mut rx) = mpsc::channel(8);
-    let write_path = path.clone();
-    let events_tx = state.events_tx.clone();
-    let source_w = window_from_query(source_w).map(str::to_string);
-    let cancel = state.bulk_transfer.stall_signal();
-    let consumer = tokio::task::spawn_blocking(move || {
+#[cfg(test)]
+impl TenantWorkspace {
+    /// Note in the tenant's witness log that the draft write whose admit
+    /// was minted at `source`, in `generation`, wrote a file of the draft
+    /// `pin` holds.
+    fn record_draft_write(&self, source: Source, generation: u64, pin: &DraftPin) {
+        use crate::path_gate::op::TypedOp;
+
+        let record = EffectRecord {
+            nonce: source.nonce(),
+            generation,
+            effect: Effect::Sidecar {
+                op: DraftWrite::ID,
+                draft: pin.name().to_owned(),
+                id: pin.id().to_owned(),
+            },
+        };
+        self.gate.test_witness().effect(record);
+    }
+}
+
+impl TenantWorkspace {
+    /// Write the request's body as the whole text of the file of a draft
+    /// the request names, under one pin of the draft, by the name that is
+    /// the path's first component and the lifetime id bound to the admit,
+    /// judged by the conditions bound to it. One job on the blocking pool
+    /// stages the body beside the file as it arrives, judges it against the
+    /// file, publishes it over the file and announces the write to the
+    /// tenant's pages. A file that already holds the body is left as it is,
+    /// and nothing is announced.
+    ///
+    /// The write admits no path at the gate, so the operation looks at the
+    /// gate itself, twice. It takes its workspace out of the cell in the
+    /// generation its admit was minted in ([`Self::with_cell_in`]) before
+    /// it pins the draft. The pin and the body's arrival lie between that
+    /// look and the write, so the job judges the gate again
+    /// ([`Self::open_in`]) once the body is staged whole and judged, with
+    /// only the staged body's sync and its publication left.
+    ///
+    /// Refused with nothing written: an admit that is not this tenant's own
+    /// for this operation; a request that holds no `draft_id` or names no
+    /// draft (400); a gate that is closed or has left the admit's
+    /// generation, at either look (503 `path_busy` with `Retry-After: 1`);
+    /// a cell that is held or empty in that generation; and a draft the
+    /// workspace does not pin under that id, one whose lifetime is
+    /// another's or retired, or that is closing. Every later refusal is the
+    /// write's own.
+    pub(crate) async fn op_draft_write(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<DraftWrite>,
+    ) -> Response {
+        let admitted = match admit.verify(self) {
+            Ok(admitted) => admitted,
+            Err(refused) => return refused.into_response(),
+        };
+        let expected = admitted.expected;
         #[cfg(test)]
-        let _measured = judged_reads::measure(pin.workspace().root(), &write_path);
-        let files = pin.workspace().draft_files()?;
-        let mut unchanged = None;
-        let mut body_digest = BodyDigest::new();
-        let digest = || {
-            digest_file(|take| {
-                files.read_text_with_stat_chunked(&write_path, pin.id(), JUDGED_READ_CHUNK, take)
-            })
+        let minted = admitted.source;
+        let DraftWriteInput {
+            path,
+            draft_id,
+            source_w,
+            preconditions,
+            body,
+        } = admitted.input;
+        let (name, id) = match draft_of_file(&path, draft_id.as_deref()) {
+            Ok(draft) => draft,
+            Err(refused) => return *refused,
         };
-        let holds = |at: u64, chunk: &[u8]| {
-            file_holds(
-                files.read_bytes_bounded_slice(&write_path, pin.id(), at, chunk.len() as u64),
-                chunk,
-            )
+        let workspace = match self.with_cell_in(expected, |cell| Arc::clone(&cell.workspace)) {
+            Ok(workspace) => workspace,
+            Err(refused) => return refused.into_response(),
         };
-        let judge_now = || {
-            let target = files.writable_target(&write_path, pin.id())?;
-            EarlyRefusal::at_start(target.stat.as_ref(), digest, &preconditions)
+        let pin = match pin_draft_in(&workspace, name, id).await {
+            Ok(pin) => pin,
+            Err(response) => return response,
         };
-        let mut early = judge_now()?;
-        let feed = |sink: &mut dyn chan_workspace::AtomicWriteSink| {
-            consume_transfer_body(&mut rx, &cancel, &write_path, |chunk| {
-                if let Some(judgment) = early.take() {
-                    early = judgment.advance(chunk, holds, judge_now)?;
-                }
-                body_digest.update(chunk);
-                sink.write_chunk(chunk)
-            })?;
-            let writable = files.ensure_writable(&write_path, pin.id())?;
+        #[cfg(test)]
+        self.record_draft_pin(minted, expected, &pin);
+        let source = FileIdentity::draft(path.clone(), pin.id().to_string());
+        let (tx, mut rx) = mpsc::channel(8);
+        let write_path = path.clone();
+        let events_tx = state.events_tx.clone();
+        let source_w = window_from_query(source_w.as_deref()).map(str::to_string);
+        let cancel = state.bulk_transfer.stall_signal();
+        // The job judges the gate itself, where it is about to publish.
+        let tenant = self.clone();
+        let consumer = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
-            after_preflight_hold::run(pin.workspace().root(), &write_path);
-            let body = std::mem::replace(&mut body_digest, BodyDigest::new());
-            if let Judged::Unchanged(stat) =
-                judge_disk_write(writable.stat.as_ref(), body, digest, &preconditions)?
-            {
-                unchanged = Some(stat);
-                return Err(chan_workspace::ChanError::Io(
-                    "the file holds the body".into(),
-                ));
+            let _measured = judged_reads::measure(workspace.root(), &write_path);
+            let files = workspace.draft_files()?;
+            let mut unchanged = None;
+            let mut refused: Option<OpRefused> = None;
+            let mut body_digest = BodyDigest::new();
+            let digest = || {
+                digest_file(|take| {
+                    files.read_text_with_stat_chunked(
+                        &write_path,
+                        pin.id(),
+                        JUDGED_READ_CHUNK,
+                        take,
+                    )
+                })
+            };
+            let holds = |at: u64, chunk: &[u8]| {
+                file_holds(
+                    files.read_bytes_bounded_slice(&write_path, pin.id(), at, chunk.len() as u64),
+                    chunk,
+                )
+            };
+            let judge_now = || {
+                let target = files.writable_target(&write_path, pin.id())?;
+                EarlyRefusal::at_start(target.stat.as_ref(), digest, &preconditions)
+            };
+            let mut early = judge_now()?;
+            let feed = |sink: &mut dyn chan_workspace::AtomicWriteSink| {
+                consume_transfer_body(&mut rx, &cancel, &write_path, |chunk| {
+                    if let Some(judgment) = early.take() {
+                        early = judgment.advance(chunk, holds, judge_now)?;
+                    }
+                    body_digest.update(chunk);
+                    sink.write_chunk(chunk)
+                })?;
+                let writable = files.ensure_writable(&write_path, pin.id())?;
+                #[cfg(test)]
+                after_preflight_hold::run(workspace.root(), &write_path);
+                let body = std::mem::replace(&mut body_digest, BodyDigest::new());
+                if let Judged::Unchanged(stat) =
+                    judge_disk_write(writable.stat.as_ref(), body, digest, &preconditions)?
+                {
+                    unchanged = Some(stat);
+                    return Err(chan_workspace::ChanError::Io(
+                        "the file holds the body".into(),
+                    ));
+                }
+                // The body is staged whole and the file is judged: what is left
+                // is the staged body's sync and its publication, with nothing of
+                // the request to wait for. The gate is judged here, the last
+                // point this job has before the store publishes.
+                #[cfg(test)]
+                tenant
+                    .gate
+                    .test_witness()
+                    .step(crate::path_gate::witness::Step::Released);
+                if let Err(moved_on) = tenant.open_in(expected) {
+                    refused = Some(moved_on);
+                    return Err(chan_workspace::ChanError::Io(
+                        "the gate no longer admits the write".into(),
+                    ));
+                }
+                Ok(())
+            };
+            // A write judged create-only found no file at its look, and takes the
+            // name only where nothing has it by its rename.
+            let written = if preconditions.creates_only_without_a_session() {
+                files.write_atomic_stream_create_only(
+                    &write_path,
+                    pin.id(),
+                    AtomicWriteKind::Text,
+                    feed,
+                )
+            } else {
+                files.write_atomic_stream(&write_path, pin.id(), AtomicWriteKind::Text, feed)
+            };
+            if let Some(stat) = unchanged {
+                // Nothing was written, so nothing is announced.
+                return Ok(Ok(stat));
             }
-            Ok(())
+            if let Some(refused) = refused {
+                // The staged body was let go unpublished.
+                return Ok(Err(refused));
+            }
+            let stat = written?;
+            #[cfg(test)]
+            crate::routes::announce_hold::after_store(source_w.as_deref());
+            #[cfg(test)]
+            tenant.record_draft_write(minted, expected, &pin);
+            let _ = events_tx.send(draft_event("modified", source, None, source_w.as_deref()));
+            Ok::<_, chan_workspace::ChanError>(Ok(stat))
+        });
+        let stat = match feed_body_until_consumed(body, tx, consumer).await {
+            Ok(Ok(Ok(stat))) => stat,
+            Ok(Ok(Err(refused))) => return refused.into_response(),
+            Ok(Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns })) => {
+                return write_precondition_response(
+                    StatusCode::CONFLICT,
+                    current_mtime_ns,
+                    None,
+                    false,
+                );
+            }
+            Ok(Err(error)) => return err_from(&error),
+            Err(error) => return err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         };
-        // A write judged create-only found no file at its look, and takes the
-        // name only where nothing has it by its rename.
-        let written = if preconditions.creates_only_without_a_session() {
-            files.write_atomic_stream_create_only(
-                &write_path,
-                pin.id(),
-                AtomicWriteKind::Text,
-                feed,
-            )
-        } else {
-            files.write_atomic_stream(&write_path, pin.id(), AtomicWriteKind::Text, feed)
-        };
-        if let Some(stat) = unchanged {
-            // Nothing was written, so nothing is announced.
-            return Ok(stat);
-        }
-        let stat = written?;
-        #[cfg(test)]
-        crate::routes::announce_hold::after_store(source_w.as_deref());
-        let _ = events_tx.send(draft_event("modified", source, None, source_w.as_deref()));
-        Ok::<_, chan_workspace::ChanError>(stat)
-    });
-    let stat = match feed_body_until_consumed(body, tx, consumer).await {
-        Ok(Ok(stat)) => stat,
-        Ok(Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns })) => {
-            return write_precondition_response(
-                StatusCode::CONFLICT,
-                current_mtime_ns,
-                None,
-                false,
-            );
-        }
-        Ok(Err(error)) => return err_from(&error),
-        Err(error) => return err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
-    };
-    Json(WriteResponse {
-        mtime: stat.mtime,
-        mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
-        authority_version: None,
-        authority_epoch: None,
-        disk_conflicted: false,
-    })
-    .into_response()
+        Json(WriteResponse {
+            mtime: stat.mtime,
+            mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
+            authority_version: None,
+            authority_epoch: None,
+            disk_conflicted: false,
+        })
+        .into_response()
+    }
 }
 
 /// The refusal a session's replace gate answered with, if it refused.
@@ -66011,8 +66251,9 @@ mod workspace_copy_tests {
 /// admit another tenant minted is answered, and what a request its extractor
 /// rejects leaves behind. No flusher, reconciler or reaper runs on these
 /// tenants, so a tenant's admission log holds what its requests admitted and
-/// nothing else. The read row, whose resolver picks one of several arms,
-/// has a module of its own here, `read_row`.
+/// nothing else. The read row and the write row, whose resolvers pick one
+/// of several arms, each have a module of their own here, `read_row` and
+/// `write_row`.
 #[cfg(test)]
 mod typed_op_tests {
     use std::sync::Arc;
@@ -66098,15 +66339,13 @@ mod typed_op_tests {
     /// admission; and the filesystem's download, which runs no operation of
     /// the workspace.
     mod read_row {
-        use std::sync::Mutex;
-
         use super::*;
         use crate::path_gate::endpoint::GetFsPath;
         use crate::path_gate::files::{GetFsPathArms, GetFsPathInput, ReadFileQuery};
-        use crate::path_gate::http::{Assembly, Issued};
+        use crate::path_gate::http::test_support::minted_row;
+        use crate::path_gate::http::Issued;
         use crate::path_gate::op::{Admit, ReadDraft, ReadFile};
         use crate::path_gate::witness::{BranchRecord, Effect, EffectRecord};
-        use crate::path_gate::Row;
         use crate::route_authority::{Branch, TenantTable, Verb};
         use crate::routes::files::FileRoot;
 
@@ -66436,36 +66675,6 @@ mod typed_op_tests {
             assert_eq!(log.effects(), [], "a refused read pins nothing");
         }
 
-        /// The row a real GET of `uri` to `state`'s own read row yields:
-        /// minted by the row's mint and taken by the row's extractor, in a
-        /// handler registered at the row through a real assembly, which
-        /// hands its row out in place of resolving it.
-        async fn minted_row(state: &Arc<AppState>, uri: &str) -> Row<GetFsPath> {
-            let (handed, row) = tokio::sync::oneshot::channel();
-            let handed = Arc::new(Mutex::new(Some(handed)));
-            let capture = move |row: Row<GetFsPath>| {
-                let handed = Arc::clone(&handed);
-                async move {
-                    let handed = handed.lock().unwrap().take().expect("one request");
-                    let _ = handed.send(row);
-                }
-            };
-            let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
-            let response = assembly
-                .get(READ, capture)
-                .with_state(Arc::clone(state))
-                .oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("infallible router");
-            assert_eq!(response.status(), StatusCode::OK);
-            row.await.expect("the handler took the row")
-        }
-
         /// What the read row's handler binds of a request for `path` with
         /// `query`.
         fn read_input(path: &str, query: ReadFileQuery) -> GetFsPathInput {
@@ -66479,7 +66688,7 @@ mod typed_op_tests {
         /// The admit of a read of `note.md` that a real request to `state`'s
         /// read row yields through the row's own resolver.
         async fn file_admit(state: &Arc<AppState>) -> Admit<ReadFile> {
-            let row = minted_row(state, "/api/fs/note.md").await;
+            let row = minted_row::<GetFsPath>(state, "/api/fs/note.md").await;
             let input = read_input("note.md", ReadFileQuery::default());
             match row.resolve(input).await {
                 GetFsPathArms::Workspace(admit) => admit,
@@ -66492,7 +66701,7 @@ mod typed_op_tests {
         /// row's own resolver.
         async fn draft_admit(state: &Arc<AppState>, id: &str) -> Admit<ReadDraft> {
             let uri = format!("/api/fs/d/draft.md?root=draft&draft_id={id}");
-            let row = minted_row(state, &uri).await;
+            let row = minted_row::<GetFsPath>(state, &uri).await;
             let query = ReadFileQuery {
                 root: Some(FileRoot::Draft),
                 draft_id: Some(id.to_owned()),
@@ -66573,6 +66782,491 @@ mod typed_op_tests {
                 )]
             );
             assert_eq!(admissions(&ours), [], "a draft read admits no path");
+        }
+    }
+
+    /// `PUT /api/fs/{*path}`, whose resolver sends each request down one of
+    /// two arms: the write of a file of the workspace, admitted at the gate
+    /// to open its stage and again to publish it; and the write of a file
+    /// of a draft, under a pin and with no admission, which looks at the
+    /// gate itself before it reads the cell and again before it publishes.
+    mod write_row {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::*;
+        use crate::path_gate::endpoint::PutFsPath;
+        use crate::path_gate::files::{PutFsPathArms, PutFsPathInput, WriteFileQuery};
+        use crate::path_gate::http::test_support::minted_row;
+        use crate::path_gate::http::Issued;
+        use crate::path_gate::op::{Admit, DraftWrite, WriteFile};
+        use crate::path_gate::witness::{BranchRecord, Effect, EffectRecord, Step};
+        use crate::path_gate::PathGate;
+        use crate::route_authority::{Branch, OpId, TenantTable, Verb};
+        use crate::routes::files::FileRoot;
+
+        const WRITE: &str = "/api/fs/{*path}";
+
+        /// One PUT of `body` to `uri` through the tenant's own router.
+        async fn put(state: &Arc<AppState>, uri: &str, body: &'static str) -> Response {
+            crate::router(Arc::clone(state))
+                .oneshot(Request::put(uri).body(Body::from(body)).expect("request"))
+                .await
+                .expect("infallible router")
+        }
+
+        /// The record of the request `issued` names taking `branch` of the
+        /// workspace's write row.
+        fn took(branch: Branch, issued: Issued) -> BranchRecord {
+            BranchRecord {
+                table: TenantTable::Workspace,
+                verb: Verb::Put,
+                path: WRITE,
+                branch,
+                nonce: issued.nonce,
+            }
+        }
+
+        /// The record of the request `issued` names pinning the draft `d`
+        /// under `id`, in `generation`.
+        fn pin_record(issued: Issued, generation: u64, id: &str) -> EffectRecord {
+            EffectRecord {
+                nonce: issued.nonce,
+                generation,
+                effect: Effect::DraftPin {
+                    name: "d".to_owned(),
+                    id: id.to_owned(),
+                },
+            }
+        }
+
+        /// The record of the request `issued` names writing a file of the
+        /// draft `d` under `id`, in `generation`.
+        fn write_record(issued: Issued, generation: u64, id: &str) -> EffectRecord {
+            EffectRecord {
+                nonce: issued.nonce,
+                generation,
+                effect: Effect::Sidecar {
+                    op: OpId::DraftWrite,
+                    draft: "d".to_owned(),
+                    id: id.to_owned(),
+                },
+            }
+        }
+
+        /// A tenant whose workspace holds the draft `d`, its primary file
+        /// `draft.md` holding `hello`.
+        struct Drafted {
+            _cfg: TempDir,
+            _root: TempDir,
+            state: Arc<AppState>,
+            /// The draft's lifetime id.
+            id: String,
+            /// The target of a write of the draft's primary file.
+            uri: String,
+            /// The draft's folder in the workspace's draft store.
+            folder: std::path::PathBuf,
+        }
+
+        fn drafted() -> Drafted {
+            let (cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let id = workspace.create_draft("d", "draft.md", "hello\n").unwrap();
+            let uri = format!("/api/fs/d/draft.md?root=draft&draft_id={id}");
+            let folder = workspace.drafts_dir().join("d");
+            Drafted {
+                _cfg: cfg,
+                _root: root,
+                state,
+                id,
+                uri,
+                folder,
+            }
+        }
+
+        /// The text of the draft's primary file, as its folder holds it.
+        fn draft_text(folder: &std::path::Path) -> String {
+            std::fs::read_to_string(folder.join("draft.md")).expect("the draft's file")
+        }
+
+        /// A write of a file of the workspace that no session holds and
+        /// that has no stored history takes the Workspace arm on its row's
+        /// ticket and admits twice, each time a write over the key of the
+        /// folder the file is in, here the root, whose key is the empty
+        /// string, and the file's own key: once to open its stage, and once
+        /// to publish its body. The lookup of a document at the path finds
+        /// no stored history and admits nothing. It writes no effect record.
+        #[tokio::test]
+        async fn a_workspace_write_admits_its_path_to_stage_and_to_publish() {
+            let (_cfg, root, state) = divert_app();
+            std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
+            let generation = state.gate.test_generation();
+            let log = state.gate.test_witness();
+            let response = put(&state, "/api/fs/note.md", "changed\n").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let issued = issued(&response);
+            assert!(issued.ticket, "the row holds a ticket");
+            assert_eq!(log.branches(), [took(Branch::Workspace, issued)]);
+            assert_eq!(read(&root, "note.md").as_deref(), Some("changed\n"));
+            let write = admission(Op::Write, &["", "note.md"], generation);
+            assert_eq!(
+                admissions(&state),
+                [write.clone(), write],
+                "the stage's opening, then the publication"
+            );
+            assert_eq!(log.effects(), [], "a write of the workspace pins no draft");
+        }
+
+        /// A write of a file of a draft takes the Draft arm on its row's
+        /// ticket, pins the draft once and writes the file, each recorded
+        /// under the request's nonce in the generation the request was
+        /// minted in, the pin first, and admits nothing at the gate. The
+        /// same body sent again finds the file holding it: the draft is
+        /// pinned, nothing is written, and no write is recorded.
+        #[tokio::test]
+        async fn a_draft_write_records_its_pin_then_its_write_and_admits_nothing() {
+            let Drafted {
+                _cfg,
+                _root,
+                state,
+                id,
+                uri,
+                folder,
+            } = drafted();
+            let generation = state.gate.test_generation();
+            let log = state.gate.test_witness();
+            let response = put(&state, &uri, "changed\n").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let first = issued(&response);
+            assert!(first.ticket, "the row holds a ticket");
+            assert_eq!(log.branches_of(first.nonce), [took(Branch::Draft, first)]);
+            assert_eq!(
+                log.effects_of(first.nonce),
+                [
+                    pin_record(first, generation, &id),
+                    write_record(first, generation, &id)
+                ],
+                "the pin, then the write"
+            );
+            assert_eq!(draft_text(&folder), "changed\n");
+
+            let response = put(&state, &uri, "changed\n").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let again = issued(&response);
+            assert_eq!(log.branches_of(again.nonce), [took(Branch::Draft, again)]);
+            assert_eq!(
+                log.effects_of(again.nonce),
+                [pin_record(again, generation, &id)],
+                "a file that holds the body is not written"
+            );
+            assert_eq!(draft_text(&folder), "changed\n");
+
+            assert_eq!(log.branches().len(), 2);
+            assert_eq!(log.effects().len(), 3);
+            assert_eq!(admissions(&state), [], "a draft write admits no path");
+        }
+
+        /// A write refused before it took an arm was minted and held its
+        /// row's ticket when it was refused. The first is refused by the
+        /// query's extractor, before the handler runs; the others by the
+        /// row's resolver, in its order: a path that holds a NUL, a
+        /// malformed nanosecond token, on the draft root too, where the
+        /// conditions are read before the arm is picked, a malformed base
+        /// hash, a `draft_id` with no draft root, and the filesystem root.
+        /// Each leaves no branch record, admits nothing, pins nothing and
+        /// leaves the file as it was.
+        #[tokio::test]
+        async fn a_write_refused_before_its_arm_records_no_branch_and_admits_nothing() {
+            let (_cfg, root, state) = divert_app();
+            std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
+            let log = state.gate.test_witness();
+            for (uri, refusal) in [
+                (
+                    "/api/fs/note.md?expected_mtime=abc",
+                    "the query string does not match what this route accepts".to_owned(),
+                ),
+                (
+                    "/api/fs/no%00te.md",
+                    chan_workspace::ChanError::PathEscape.to_string(),
+                ),
+                (
+                    "/api/fs/note.md?expected_mtime_ns=abc",
+                    "expected_mtime_ns must be a decimal nanosecond timestamp".to_owned(),
+                ),
+                (
+                    "/api/fs/d/draft.md?root=draft&draft_id=d-1&expected_mtime_ns=abc",
+                    "expected_mtime_ns must be a decimal nanosecond timestamp".to_owned(),
+                ),
+                (
+                    "/api/fs/note.md?base_sha256=xyz",
+                    "base_sha256 must be 64 hexadecimal characters".to_owned(),
+                ),
+                (
+                    "/api/fs/note.md?draft_id=d-1",
+                    "invalid root or draft_id for workspace write".to_owned(),
+                ),
+                (
+                    "/api/fs/note.md?root=filesystem",
+                    "invalid root or draft_id for workspace write".to_owned(),
+                ),
+            ] {
+                let response = put(&state, uri, "changed\n").await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+                let issued = issued(&response);
+                assert!(
+                    issued.ticket,
+                    "{uri}: the request held its row's ticket when it was refused"
+                );
+                assert_eq!(body_json(response).await["error"], refusal, "{uri}");
+                assert_eq!(log.branches_of(issued.nonce), [], "{uri}");
+            }
+            assert_eq!(log.branches(), [], "a refused write takes no arm");
+            assert_eq!(admissions(&state), [], "a refused write admits nothing");
+            assert_eq!(log.effects(), [], "a refused write pins nothing");
+            assert_eq!(read(&root, "note.md").as_deref(), Some("hello\n"));
+        }
+
+        /// What a test does to a gate to move it on.
+        type Move = fn(&PathGate);
+
+        /// How a test moves a gate on from the generation a request was
+        /// minted in: into a new generation, or closed.
+        const MOVES: [(&str, Move); 2] = [
+            ("a new generation", PathGate::test_advance_generation),
+            ("a closed gate", PathGate::test_close),
+        ];
+
+        /// Have `moved` done to `state`'s gate each time an operation at
+        /// that gate that admits no path is at `at`, and count the times.
+        fn move_at(state: &Arc<AppState>, at: Step, moved: Move) -> Arc<AtomicUsize> {
+            let moves = Arc::new(AtomicUsize::new(0));
+            state.gate.test_witness().on_step({
+                let gate = Arc::downgrade(&state.gate);
+                let moves = Arc::clone(&moves);
+                move |step: Step| {
+                    if step == at {
+                        moved(&gate.upgrade().expect("the tenant's gate"));
+                        moves.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            moves
+        }
+
+        /// What a draft write is answered where the gate has moved on from
+        /// the generation it was minted in: 503 `path_busy` with
+        /// `Retry-After: 1`, to a request that held its row's ticket. The
+        /// request's mint is handed back.
+        async fn assert_path_busy(response: Response, name: &str) -> Issued {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{name}");
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1", "{name}");
+            let issued = issued(&response);
+            assert!(issued.ticket, "{name}: the request was minted");
+            assert_eq!(body_json(response).await["code"], "path_busy", "{name}");
+            issued
+        }
+
+        /// A gate that leaves the request's generation, or closes, between
+        /// the mint and the draft write's first look at it, before the
+        /// operation reads the cell: 503 `path_busy` with `Retry-After: 1`.
+        /// The request took its arm, and that is all it left: the draft is
+        /// not pinned, nothing is written and nothing is admitted.
+        #[tokio::test]
+        async fn a_gate_that_moved_on_before_the_cell_is_read_refuses_the_draft_write() {
+            for (name, moved) in MOVES {
+                let Drafted {
+                    _cfg,
+                    _root,
+                    state,
+                    id: _,
+                    uri,
+                    folder,
+                } = drafted();
+                let before = entries_in(&folder);
+                // After the mint, the resolver and the admit's verification,
+                // before the operation looks at the gate.
+                let moves = move_at(&state, Step::Verified, moved);
+                let response = put(&state, &uri, "changed\n").await;
+                assert_eq!(moves.load(Ordering::SeqCst), 1, "{name}");
+                let issued = assert_path_busy(response, name).await;
+                let log = state.gate.test_witness();
+                assert_eq!(log.branches(), [took(Branch::Draft, issued)], "{name}");
+                assert_eq!(log.effects(), [], "{name}: no pin and no write");
+                assert_eq!(admissions(&state), [], "{name}");
+                assert_eq!(draft_text(&folder), "hello\n", "{name}");
+                assert_eq!(entries_in(&folder), before, "{name}");
+            }
+        }
+
+        /// A gate that leaves the request's generation, or closes, once the
+        /// draft write has read the cell, pinned its draft and staged its
+        /// whole body, before it publishes: 503 `path_busy` with
+        /// `Retry-After: 1`. The pin was taken, and is recorded; the body
+        /// is not published, no write is recorded, the staged body is gone
+        /// from the draft's folder, and nothing is admitted.
+        #[tokio::test]
+        async fn a_gate_that_moved_on_before_the_publication_refuses_the_draft_write() {
+            for (name, moved) in MOVES {
+                let Drafted {
+                    _cfg,
+                    _root,
+                    state,
+                    id,
+                    uri,
+                    folder,
+                } = drafted();
+                let generation = state.gate.test_generation();
+                let before = entries_in(&folder);
+                // In the write's job, the body staged whole and judged,
+                // before the job's own look at the gate.
+                let moves = move_at(&state, Step::Released, moved);
+                let response = put(&state, &uri, "changed\n").await;
+                assert_eq!(
+                    moves.load(Ordering::SeqCst),
+                    1,
+                    "{name}: the write came to its publication"
+                );
+                let issued = assert_path_busy(response, name).await;
+                let log = state.gate.test_witness();
+                assert_eq!(log.branches(), [took(Branch::Draft, issued)], "{name}");
+                assert_eq!(
+                    log.effects(),
+                    [pin_record(issued, generation, &id)],
+                    "{name}: the pin, and no write"
+                );
+                assert_eq!(admissions(&state), [], "{name}");
+                assert_eq!(draft_text(&folder), "hello\n", "{name}");
+                assert_eq!(
+                    entries_in(&folder),
+                    before,
+                    "{name}: no staged body is left beside the file"
+                );
+            }
+        }
+
+        /// What the write row's handler binds of a request for `path` with
+        /// `query` and `body`.
+        fn write_input(path: &str, query: WriteFileQuery, body: &'static str) -> PutFsPathInput {
+            PutFsPathInput {
+                path: path.to_owned(),
+                query,
+                body: Body::from(body),
+            }
+        }
+
+        /// The admit of a write of `body` to `note.md` that a real request
+        /// to `state`'s write row yields through the row's own resolver.
+        async fn file_admit(state: &Arc<AppState>, body: &'static str) -> Admit<WriteFile> {
+            let row = minted_row::<PutFsPath>(state, "/api/fs/note.md").await;
+            let input = write_input("note.md", WriteFileQuery::default(), body);
+            match row.resolve(input).await {
+                PutFsPathArms::Workspace(admit) => admit,
+                _ => panic!("a write that names no root takes the Workspace arm"),
+            }
+        }
+
+        /// The admit of a write of `body` to the draft `d`'s primary file
+        /// under `id` that a real request to `state`'s write row yields
+        /// through the row's own resolver.
+        async fn draft_admit(
+            state: &Arc<AppState>,
+            id: &str,
+            body: &'static str,
+        ) -> Admit<DraftWrite> {
+            let uri = format!("/api/fs/d/draft.md?root=draft&draft_id={id}");
+            let row = minted_row::<PutFsPath>(state, &uri).await;
+            let query = WriteFileQuery {
+                root: Some(FileRoot::Draft),
+                draft_id: Some(id.to_owned()),
+                ..Default::default()
+            };
+            match row.resolve(write_input("d/draft.md", query, body)).await {
+                PutFsPathArms::Draft(admit) => admit,
+                _ => panic!("a write that names the draft root takes the Draft arm"),
+            }
+        }
+
+        /// Two tenants in one generation: a file write's admit one minted,
+        /// handed to the other's operation, is refused as an invariant
+        /// broken, with nothing admitted and the file as it was. The
+        /// tenant's own admit, minted the same way, writes the file under
+        /// its two admissions.
+        #[tokio::test]
+        async fn a_file_write_refuses_an_admit_another_tenant_minted() {
+            let (_cfg, root, ours) = divert_app();
+            let (_their_cfg, _their_root, theirs) = divert_app();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            std::fs::write(root.path().join("note.md"), "ours\n").unwrap();
+            let foreign = file_admit(&theirs, "theirs\n").await;
+            let response = top_level(ours.workspace.op_write_file(&ours, foreign)).await;
+            assert_identity_refused(response).await;
+            assert_eq!(read(&root, "note.md").as_deref(), Some("ours\n"));
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+
+            let own = file_admit(&ours, "written\n").await;
+            let response = top_level(ours.workspace.op_write_file(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(read(&root, "note.md").as_deref(), Some("written\n"));
+            let write = admission(Op::Write, &["", "note.md"], generation);
+            assert_eq!(admissions(&ours), [write.clone(), write]);
+        }
+
+        /// A draft write's admit another tenant minted is refused with the
+        /// draft not pinned and its file as it was; the tenant's own pins
+        /// the draft once and writes its file.
+        #[tokio::test]
+        async fn a_draft_write_refuses_an_admit_another_tenant_minted() {
+            let Drafted {
+                _cfg,
+                _root,
+                state: ours,
+                id,
+                uri: _,
+                folder,
+            } = drafted();
+            let (_their_cfg, _their_root, theirs) = divert_app();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let foreign = draft_admit(&theirs, &id, "theirs\n").await;
+            let response = top_level(ours.workspace.op_draft_write(&ours, foreign)).await;
+            assert_identity_refused(response).await;
+            assert_eq!(draft_text(&folder), "hello\n");
+            assert_eq!(ours.gate.test_witness().effects(), []);
+            assert_eq!(theirs.gate.test_witness().effects(), []);
+
+            let own = draft_admit(&ours, &id, "written\n").await;
+            let response = top_level(ours.workspace.op_draft_write(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(draft_text(&folder), "written\n");
+            let effects: Vec<_> = ours
+                .gate
+                .test_witness()
+                .effects()
+                .into_iter()
+                .map(|record| (record.generation, record.effect))
+                .collect();
+            assert_eq!(
+                effects,
+                [
+                    (
+                        generation,
+                        Effect::DraftPin {
+                            name: "d".to_owned(),
+                            id: id.clone(),
+                        }
+                    ),
+                    (
+                        generation,
+                        Effect::Sidecar {
+                            op: OpId::DraftWrite,
+                            draft: "d".to_owned(),
+                            id,
+                        }
+                    ),
+                ]
+            );
+            assert_eq!(admissions(&ours), [], "a draft write admits no path");
         }
     }
 

@@ -1,6 +1,6 @@
 //! What the tests of typed operations share: how they read what a mint
-//! issued a request from its response, and how they come by an admit a
-//! tenant's own mint and extractor made.
+//! issued a request from its response, and how they come by a row or an
+//! admit a tenant's own mint and extractor made.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +10,7 @@ use axum::response::Response;
 use tower::ServiceExt;
 
 use super::super::op::{Admit, TypedOp};
-use super::row::SingleOp;
+use super::row::{Endpoint, SingleOp};
 use super::{Assembly, Issued, MintWitness, Row, RowKey};
 use crate::route_authority::Verb;
 use crate::state::AppState;
@@ -68,4 +68,50 @@ pub(in crate::path_gate) async fn minted_admit<E: SingleOp>(
         .expect("infallible router");
     assert_eq!(response.status(), StatusCode::OK);
     row.await.expect("the handler took the row").admit(input)
+}
+
+/// The row a real request for `uri` to `state`'s own row of `E` yields:
+/// minted by the row's mint and taken by the row's extractor, in a handler
+/// registered at the row through a real assembly, which hands its row out
+/// in place of consuming it. `uri` is a request target the row's path
+/// matches. What the test then does with the row, through the endpoint's
+/// resolver or its one operation, is what a handler of the row could do.
+pub(in crate::path_gate) async fn minted_row<E: Endpoint>(
+    state: &Arc<AppState>,
+    uri: &str,
+) -> Row<E> {
+    let &[(table, RowKey { verb, path })] = E::ROWS else {
+        panic!("a row is minted here for an endpoint of one row");
+    };
+    let (handed, row) = tokio::sync::oneshot::channel();
+    let handed = Arc::new(Mutex::new(Some(handed)));
+    let capture = move |row: Row<E>| {
+        let handed = Arc::clone(&handed);
+        async move {
+            let handed = handed.lock().unwrap().take().expect("one request");
+            let _ = handed.send(row);
+        }
+    };
+    let mut assembly = Assembly::new(&state.workspace, table);
+    let (method, router) = match verb {
+        Verb::Get => ("GET", assembly.get(path, capture)),
+        Verb::Post => ("POST", assembly.post(path, capture)),
+        Verb::Put => ("PUT", assembly.put(path, capture)),
+        Verb::Patch => ("PATCH", assembly.patch(path, capture)),
+        Verb::Delete => ("DELETE", assembly.delete(path, capture)),
+        other => panic!("no capture route for {other:?}"),
+    };
+    let response = router
+        .with_state(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("infallible router");
+    assert_eq!(response.status(), StatusCode::OK);
+    row.await.expect("the handler took the row")
 }

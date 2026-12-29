@@ -68,8 +68,11 @@ pub(crate) enum Effect {
         value: String,
     },
     /// A pin of a draft, by its name and the lifetime id it was pinned
-    /// under: what an operation reads the draft's files under.
+    /// under: what an operation reads or writes the draft's files under.
     DraftPin { name: String, id: String },
+    /// A write to the draft store: the operation that wrote, and the draft
+    /// it wrote in, by its name and the lifetime id it was pinned under.
+    Sidecar { op: OpId, draft: String, id: String },
 }
 
 /// Where an operation that admits no path is: between its checks

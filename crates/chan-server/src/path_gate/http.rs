@@ -54,7 +54,7 @@ pub(crate) mod endpoint {
         DeleteFsPath, DeleteScreensaverPin, GetFsPath, GetTerminalFsPath, PatchScreensaverState,
         PostFs, PostFsTransfer, PostIndexRebuild, PostMove, PostPreflightDecision,
         PostReportsDisable, PostReportsEnable, PostScreensaverPin, PostSessionConflictsResolve,
-        PutExcludedDirs,
+        PutExcludedDirs, PutFsPath,
     };
     #[cfg(feature = "embeddings")]
     pub(crate) use super::row::{
