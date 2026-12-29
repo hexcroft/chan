@@ -220,16 +220,22 @@ fn unticketed(why: &'static str) -> Response {
     crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, "unticketed".into())
 }
 
-/// A row, consumed: what [`Row::admit`] hands over for the admit, the
-/// row's ticket in it. Only this module builds one, its last field being
-/// private to it, and only from a row it extracted, so an admit of an HTTP
-/// request is always made from the ticket that request's mint issued.
+/// A row, consumed: what [`Row::admit`] hands over for the admit, with
+/// what the row's ticket held, which is consumed for it. Only this module
+/// builds one, its last field being private to it, and only from a row it
+/// extracted, so an admit of an HTTP request is always made from the ticket
+/// that request's mint issued.
 pub(in crate::path_gate) struct Spent {
     pub(in crate::path_gate) table: TenantTable,
     /// The branch the row's resolver took; none for a row of one operation.
     pub(in crate::path_gate) branch: Option<Branch>,
     pub(in crate::path_gate) nonce: Nonce,
-    pub(in crate::path_gate) ticket: GateTicket,
+    /// The row the ticket was minted for.
+    pub(in crate::path_gate) row: RowKey,
+    /// The gate the ticket was minted at.
+    pub(in crate::path_gate) gate: Weak<PathGate>,
+    /// The generation the ticket was minted in.
+    pub(in crate::path_gate) generation: u64,
     _built_here: (),
 }
 
@@ -238,12 +244,15 @@ impl<E: SingleOp> Row<E> {
     /// operation runs on. The row and its ticket are consumed: a request
     /// admits once.
     pub(crate) fn admit(self, input: <E::Op as TypedOp>::Input) -> Admit<E::Op> {
+        let GateTicket { binding, row } = self.ticket;
         Admit::from_row(
             Spent {
                 table: self.table,
                 branch: None,
                 nonce: self.nonce,
-                ticket: self.ticket,
+                row,
+                gate: binding.gate,
+                generation: binding.generation,
                 _built_here: (),
             },
             input,

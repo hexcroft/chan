@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use super::http::{Nonce, RowKey, Spent};
 #[cfg(test)]
 use super::witness::Step;
-use super::{GateTicket, PathGate, TenantWorkspace, WorkspaceCell};
+use super::{PathGate, TenantWorkspace, WorkspaceCell};
 use crate::route_authority::{self, Arm, ArmEffect, Branch, OpId, RouteEffect, TenantTable};
 use crate::state::StateAccessError;
 
@@ -91,7 +91,7 @@ pub(crate) struct Admit<O: TypedOp> {
 impl<O: HttpOp> Admit<O> {
     /// The admit of the request whose row was `spent`, on `input`: in the
     /// gate and generation of the row's ticket, for the row the ticket was
-    /// minted for. The ticket is consumed.
+    /// minted for. The ticket was consumed to build `spent`.
     ///
     /// It is the one way to an HTTP admit. A [`Spent`] is built only where a
     /// [`Row`](super::Row) is consumed, from the context the request's mint
@@ -102,10 +102,11 @@ impl<O: HttpOp> Admit<O> {
             table,
             branch,
             nonce,
-            ticket,
+            row,
+            gate,
+            generation,
             ..
         } = spent;
-        let GateTicket { binding, row } = ticket;
         Self {
             op: PhantomData,
             source: Source::Http {
@@ -114,8 +115,8 @@ impl<O: HttpOp> Admit<O> {
                 branch,
                 nonce,
             },
-            gate: binding.gate,
-            expected: binding.generation,
+            gate,
+            expected: generation,
             input,
         }
     }

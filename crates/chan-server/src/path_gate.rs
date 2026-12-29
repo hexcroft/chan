@@ -163,7 +163,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chan_workspace::{Library, WatchHandle, Workspace};
@@ -190,6 +190,7 @@ pub(crate) mod scene_sessions;
 #[cfg(test)]
 pub(crate) mod witness;
 
+pub(crate) use http::GateTicket;
 pub(crate) use http::{endpoint, files, Row};
 
 /// How long one admission may wait, its contention retries included.
@@ -1493,24 +1494,6 @@ impl MutationPaths {
         }
         .into_fenced()
     }
-}
-
-/// The gate a ticket was minted at and the generation the gate was in then.
-/// The gate is held weakly: a ticket keeps no tenant alive.
-struct Binding {
-    gate: Weak<PathGate>,
-    generation: u64,
-}
-
-/// What a route's mint issues a request whose row may run a typed
-/// operation: the gate and generation the request was minted in, and the
-/// row it was minted for. It is the one thing an HTTP admit is made from:
-/// the admit takes its gate, its generation and its row from the ticket its
-/// request's row was holding, which is consumed for it. It cannot be cloned
-/// or copied, and only the mint builds one.
-pub(crate) struct GateTicket {
-    binding: Binding,
-    row: http::RowKey,
 }
 
 /// One tenant's workspace as the path gate's own code holds it: the cell

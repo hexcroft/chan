@@ -34,7 +34,7 @@ use axum::Router;
 pub(in crate::path_gate) use self::row::Spent;
 pub(crate) use self::row::{Nonce, Row, RowKey};
 use self::row::{RowContext, TicketSlot};
-use super::{Binding, GateTicket, PathGate, TenantWorkspace};
+use super::{PathGate, TenantWorkspace};
 use crate::route_authority::{
     self, unclassified_route, ExternalKind, OpId, RouteEffect, RouteRow, TenantTable, Verb,
     EVERY_VERB, FALLBACK,
@@ -272,6 +272,26 @@ struct Mint {
     table: TenantTable,
     row: &'static RouteRow,
     gate: Weak<PathGate>,
+}
+
+/// The gate a ticket was minted at and the generation the gate was in then.
+/// The gate is held weakly: a ticket keeps no tenant alive.
+struct Binding {
+    gate: Weak<PathGate>,
+    generation: u64,
+}
+
+/// What a route's mint issues a request whose row may run a typed
+/// operation: the gate and generation the request was minted in, and the
+/// row it was minted for. It is the one thing an HTTP admit is made from:
+/// the admit takes its gate, its generation and its row from the ticket its
+/// request's row was holding, which is consumed for it. It cannot be cloned
+/// or copied, and only the mint builds one: its fields are private to this
+/// module and its children, so no other part of the path gate can build or
+/// open one.
+pub(crate) struct GateTicket {
+    binding: Binding,
+    row: RowKey,
 }
 
 impl GateTicket {
