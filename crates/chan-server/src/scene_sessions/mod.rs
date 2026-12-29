@@ -493,8 +493,8 @@ fn now_unix_millis() -> i64 {
 }
 
 /// Serialization of the scene wire frames cannot fail: every shape is
-/// string-keyed plain data. The pin tests in routes/scene.rs would
-/// catch a change that breaks this before it could panic here.
+/// string-keyed plain data. The pin tests in path_gate/session/scene.rs
+/// would catch a change that breaks this before it could panic here.
 fn serialize(frame: &ServerFrame) -> String {
     serde_json::to_string(frame).expect("serialize scene server frame")
 }
@@ -4661,7 +4661,9 @@ fn reconcile_conflicted_locked(st: &mut SceneState, disk_stat: &FileStat, hash: 
 
 /// The background flusher: debounced dirty-session writes, detach
 /// flushes, the detach-grace reaper, and the flush-all on shutdown.
-/// Spawned once in build_app next to the doc-session tasks.
+/// Spawned once per workspace tenant, through
+/// `path_gate::session::spawn_scene_flusher`, next to the doc-session
+/// tasks.
 ///
 /// A tick that finds the workspace cell held does its flushes at a later
 /// tick. Told to stop beside a held cell, it looks again every `CELL_RETRY`

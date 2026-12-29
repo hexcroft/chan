@@ -318,7 +318,8 @@ fn workspace_routes(
             .merge(asm.get("/api/health", api_health))
             .merge(asm.get("/api/terminal/ws", api_terminal_ws))
             // Live co-editing doc sessions: one duplex socket per (editor
-            // mount, document). Wire contract pinned in routes/doc.rs.
+            // mount, document). Wire contract pinned in
+            // path_gate/session/doc.rs.
             .merge(asm.get("/api/doc/ws", api_doc_ws))
             // One exchange of that socket over HTTP, for a page that cannot
             // hold one.
@@ -327,7 +328,8 @@ fn workspace_routes(
                     .route_layer(DefaultBodyLimit::max(DOC_SYNC_BODY_LIMIT)),
             )
             // Live Excalidraw scene sessions: one duplex socket per (canvas
-            // mount, scene). Wire contract pinned in routes/scene.rs.
+            // mount, scene). Wire contract pinned in
+            // path_gate/session/scene.rs.
             .merge(asm.get("/api/scene/ws", api_scene_ws))
             // Per-workspace Terminal-N sequence + cross-window roster seed.
             // Same handlers as the slim terminal router; the per-tenant registry

@@ -572,9 +572,9 @@ fn check_push(push: &Value, peer: Option<&str>) -> Result<()> {
 }
 
 /// The keys a fixture's server frame of type `kind` names, from the wire
-/// shape of `ServerFrame` in `routes/doc.rs`: those every such frame names,
-/// then those it may name. The runner compares a frame on the keys it names
-/// alone, so a wire key outside the first list is optional.
+/// shape of `ServerFrame` in `path_gate/session/doc.rs`: those every such
+/// frame names, then those it may name. The runner compares a frame on the
+/// keys it names alone, so a wire key outside the first list is optional.
 fn frame_keys(kind: &str) -> Result<(&'static [&'static str], &'static [&'static str])> {
     let keys: (&'static [&'static str], &'static [&'static str]) = match kind {
         "snapshot" => (

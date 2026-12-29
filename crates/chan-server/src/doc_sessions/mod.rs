@@ -5235,8 +5235,8 @@ fn now_unix_millis() -> i64 {
 }
 
 /// Serialization of the doc wire frames cannot fail: every shape is
-/// string-keyed plain data. The pin tests in routes/doc.rs would catch
-/// a change that breaks this before it could panic here.
+/// string-keyed plain data. The pin tests in path_gate/session/doc.rs
+/// would catch a change that breaks this before it could panic here.
 fn serialize(frame: &ServerFrame) -> String {
     serde_json::to_string(frame).expect("serialize doc server frame")
 }
@@ -20315,7 +20315,9 @@ pub(crate) async fn read_cell_once_let_go(
 
 /// The background flusher: debounced dirty-session writes, detach
 /// flushes, the detach-grace reaper, and the flush-all on shutdown.
-/// Spawned once in build_app next to the other long-lived tasks.
+/// Spawned once per workspace tenant, through
+/// `path_gate::session::spawn_doc_flusher`, next to the tenant's other
+/// long-lived tasks.
 ///
 /// A tick that finds the workspace cell held does its flushes at a later
 /// tick. Told to stop beside a held cell, it looks again every `CELL_RETRY`

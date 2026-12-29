@@ -240,8 +240,8 @@ pub struct AppState {
     pub(crate) editor_hold_in_flight: std::sync::atomic::AtomicBool,
     /// Set while the tenant owes its cell a workspace: a reset or an import
     /// let the workspace go and could not reopen it, and the tenant asks for
-    /// it again on a timer (`routes::metadata::owe_a_reopen`). A request
-    /// that finds the cell empty meanwhile is told to retry
+    /// it again on a timer (`path_gate::lifecycle::metadata::owe_a_reopen`).
+    /// A request that finds the cell empty meanwhile is told to retry
     /// ([`StateAccessError::Reopening`]) rather than that the workspace is
     /// missing.
     pub(crate) reopen_owed: Arc<std::sync::atomic::AtomicBool>,
