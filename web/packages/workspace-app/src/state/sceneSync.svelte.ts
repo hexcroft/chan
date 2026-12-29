@@ -1218,8 +1218,18 @@ export class SceneSession {
   /// The scene version at whose frame the board is owed the scene's
   /// appState: a retirement ended a masked key while the appState held was
   /// older than the version the retirement is judged by, and left the hand
-  /// to the frame of that version (`reconcileRetiredOverlay`), which makes
-  /// it whether or not it names an appState (`onUpdate`). Null with no hand
+  /// to the frame of that version (`reconcileRetiredOverlay`). The first of
+  /// these hands the board the scene's appState and clears it: an update at
+  /// or past it while no appState of this window's is on the wire, whether
+  /// or not the update names one (`onUpdate`); the ack at or past it of a
+  /// push of this window's that carried an appState, its hand following the
+  /// queue's turn; a snapshot while none is on the wire, whose replay lays
+  /// the scene's appState (`onSnapshot`); a later retirement that hands at
+  /// once from an appState held at or past it. It is cleared with no hand
+  /// at a dial and at a socket's close (`dial`, `onSocketClosed`), save the
+  /// close that ends a released session's wait for its push's answer, and
+  /// where the appState claim ends (`endAppStateClaim`): at a resolution
+  /// that takes the disk (`tookDisk`) and at Restore. Null with no hand
   /// owed.
   private owedAppStateVersion: number | null = null;
   /// The socket the last snapshot came on. Every dial answers with a
@@ -3451,9 +3461,12 @@ export class SceneSession {
         // board nothing (`onUpdate`), and the push need not send what the
         // board shows: one composed over the authority's appState sends the
         // authority's value for a key the board was handed at this window's
-        // and a retirement ended. Made once the push that waited has gone,
-        // the hand is the acked appState with the claims of that push and of
-        // this window laid over it, what the authority holds once it lands.
+        // and a retirement ended. The hand is made after the queue's turn, so
+        // it is the scene's appState as it stands then (`sceneAppState`),
+        // whether the push that waited went out or is held for a resolution's
+        // request: the acked appState, or the one the push that went out
+        // composed over it, with the claims of a push still held and of this
+        // window laid over it.
         if (paysOwed) {
           // The board takes it in place of its own (`noteOffer`).
           this.offeredAppState = null;
