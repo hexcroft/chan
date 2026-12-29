@@ -790,8 +790,8 @@ mod tests {
             let (release, released) = std::sync::mpsc::channel();
             crate::routes::install_test_session_close_gate(&state.workspace_root, flushing, released);
             let app = axum::Router::new()
-                .route("/reset", axum::routing::post(crate::routes::api_storage_reset))
-                .route("/import", axum::routing::post(crate::routes::api_metadata_import))
+                .route("/reset", axum::routing::post(crate::path_gate::lifecycle::storage::api_storage_reset))
+                .route("/import", axum::routing::post(crate::path_gate::lifecycle::metadata::api_metadata_import))
                 .with_state(state.clone());
             let request = || if let Some(archive) = &archive {
                 let mut body = b"--import\r\nContent-Disposition: form-data; name=\"rescan\"\r\n\r\nfalse\r\n--import\r\nContent-Disposition: form-data; name=\"file\"; filename=\"metadata.tar.zst\"\r\n\r\n".to_vec();

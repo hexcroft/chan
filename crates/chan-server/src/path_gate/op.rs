@@ -597,6 +597,36 @@ impl sealed::Http for DocSync {}
 
 impl HttpOp for DocSync {}
 
+/// Reset the workspace's storage, on the request's body, which names the
+/// mode.
+pub(crate) struct StorageReset(());
+
+impl sealed::Sealed for StorageReset {}
+
+impl TypedOp for StorageReset {
+    const ID: OpId = OpId::StorageReset;
+    type Input = super::lifecycle::storage::ResetBody;
+}
+
+impl sealed::Http for StorageReset {}
+
+impl HttpOp for StorageReset {}
+
+/// Import a metadata archive into the workspace, on the archive and the
+/// flags the request's multipart body carried, read to its end.
+pub(crate) struct MetadataImport(());
+
+impl sealed::Sealed for MetadataImport {}
+
+impl TypedOp for MetadataImport {
+    const ID: OpId = OpId::MetadataImport;
+    type Input = super::lifecycle::metadata::ImportArchive;
+}
+
+impl sealed::Http for MetadataImport {}
+
+impl HttpOp for MetadataImport {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {

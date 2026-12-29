@@ -4,10 +4,13 @@
 //! exposes browser-safe archive endpoints without giving the browser
 //! host filesystem paths.
 //!
-//! The export is answered here. The import swaps the workspace and lives
-//! with the other swaps in `crate::path_gate::lifecycle::metadata`. The
-//! refusals over unsaved text that a reset, an import, a close or a removal
-//! answer with are built here, with their words.
+//! The export is answered here. The import's handler reads its request's
+//! multipart body to the end, binds the archive and the flags it carried to
+//! its row's admit and hands the admit to the tenant's operation, which
+//! swaps the workspace and lives with the other swaps in
+//! `crate::path_gate::lifecycle::metadata`. The refusals over unsaved text
+//! that a reset, an import, a close or a removal answer with are built here,
+//! with their words.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,12 +20,13 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::error::{err, err_code, err_from};
+use crate::extract::Multipart;
 use crate::path_gate::doc_sessions::recovery::Unsettled;
 use crate::path_gate::read::MetadataExport;
+use crate::path_gate::{endpoint, ImportArchive, Row};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
-pub use crate::path_gate::lifecycle::metadata::api_metadata_import;
 #[cfg(all(test, unix))]
 pub(crate) use crate::path_gate::lifecycle::metadata::install_test_session_close_gate;
 #[cfg(all(test, unix))]
@@ -32,6 +36,74 @@ pub(crate) use crate::path_gate::lifecycle::metadata::EditorFreeze;
 pub(crate) use crate::path_gate::lifecycle::metadata::{
     hold_editors, load_editor_recoveries, HoldClaim,
 };
+
+/// `POST /api/metadata/import`: the archive and the flags the request's
+/// multipart body carries, read to its end and bound to the row's admit, for
+/// [`crate::path_gate::TenantWorkspace::op_metadata_import`]. A body that
+/// cannot be read, that holds no `file` part or whose archive is empty is
+/// answered 400 here, with its row's admit never made.
+pub async fn api_metadata_import(
+    row: Row<endpoint::PostMetadataImport>,
+    State(state): State<Arc<AppState>>,
+    mut multipart: Multipart,
+) -> Response {
+    let mut archive_bytes: Option<Vec<u8>> = None;
+    let mut rescan = true;
+    let mut force_scm = false;
+
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                let name = field.name().unwrap_or("").to_owned();
+                match name.as_str() {
+                    "file" if archive_bytes.is_none() => match field.bytes().await {
+                        Ok(bytes) => archive_bytes = Some(bytes.to_vec()),
+                        Err(e) => {
+                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
+                        }
+                    },
+                    "rescan" => match field.text().await {
+                        Ok(value) => rescan = parse_bool_field(&value),
+                        Err(e) => {
+                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
+                        }
+                    },
+                    "force_scm" => match field.text().await {
+                        Ok(value) => force_scm = parse_bool_field(&value),
+                        Err(e) => {
+                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
+                        }
+                    },
+                    _ => {
+                        let _ = field.bytes().await;
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return err(StatusCode::BAD_REQUEST, format!("multipart parse: {e}")),
+        }
+    }
+
+    let Some(bytes) = archive_bytes else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "missing `file` part in multipart body".into(),
+        );
+    };
+    if bytes.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "empty metadata archive".into());
+    }
+
+    let archive = ImportArchive {
+        bytes,
+        rescan,
+        force_scm,
+    };
+    state
+        .workspace
+        .op_metadata_import(&state, row.admit(archive))
+        .await
+}
 
 struct MetadataExportDownload {
     bytes: Vec<u8>,
@@ -524,7 +596,7 @@ pub(crate) fn unwritten_text_refusal(error: &chan_library::Error, root: Option<&
     )
 }
 
-pub(crate) fn parse_bool_field(value: &str) -> bool {
+fn parse_bool_field(value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
     matches!(value.as_str(), "true" | "1" | "yes" | "on")
 }

@@ -195,6 +195,8 @@ pub(crate) mod witness;
 
 pub(crate) use http::GateTicket;
 pub(crate) use http::{attachments, endpoint, files, sessions, team_config, terminal_files, Row};
+pub(crate) use lifecycle::metadata::ImportArchive;
+pub(crate) use lifecycle::storage::ResetBody;
 pub(crate) use session::doc::{DocQuery, SyncBody};
 pub(crate) use session::scene::SceneQuery;
 

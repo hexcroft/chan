@@ -4817,11 +4817,11 @@ mod tests {
         let app = axum::Router::new()
             .route(
                 "/reset",
-                axum::routing::post(crate::routes::api_storage_reset),
+                axum::routing::post(crate::path_gate::lifecycle::storage::api_storage_reset),
             )
             .route(
                 "/import",
-                axum::routing::post(crate::routes::api_metadata_import),
+                axum::routing::post(crate::path_gate::lifecycle::metadata::api_metadata_import),
             )
             .with_state(Arc::clone(&state));
         // Within the held calls' own bound, so a swap held up by them is

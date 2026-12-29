@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use axum::extract::State;
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderValue, StatusCode};
@@ -21,6 +22,10 @@ use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
 use crate::path_gate::collab_sessions::RecoveryNotice;
 use crate::path_gate::doc_sessions::recovery::Unsettled;
+use crate::path_gate::op::{Admit, Admitted, StorageReset};
+#[cfg(test)]
+use crate::path_gate::Row;
+use crate::path_gate::TenantWorkspace;
 use crate::routes::metadata::{unsaved_text_refusal, KeptDraft, UNSETTLED_WHY};
 use crate::state::{AppState, WorkspaceCell};
 
@@ -80,31 +85,59 @@ const RESET_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const RESET_DRAIN_DEADLINE: Duration = Duration::from_millis(2000);
 
-pub async fn api_storage_reset(
+impl TenantWorkspace {
+    /// Reset the workspace's storage, `POST /api/storage/reset`, in the mode
+    /// the body its admit binds names ([`perform_reset`]). A workspace that
+    /// is held, missing or being reopened is answered as every route answers
+    /// it, before anything is let go. The reset then runs to its end even if
+    /// the client drops its request.
+    ///
+    /// An admit that is not this tenant's own for this operation is refused
+    /// before the workspace is looked for, with nothing reset.
+    pub(crate) async fn op_storage_reset(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<StorageReset>,
+    ) -> Response {
+        let body = match admit.verify(self) {
+            Ok(Admitted { input, .. }) => input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The swap below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        // settings_disabled is enforced by `tunnel_guard::settings_guard`
+        // at the router layer; no per-handler gate.
+        let mode: ResetMode = body.mode.into();
+        if let Err(e) = state.try_workspace() {
+            return err_state(&e);
+        }
+        // The reset runs on the runtime, its filesystem work (the wipe, the
+        // reopen, the editors' writes) on the blocking pool: every wait it makes,
+        // for the cell, a path's lock, the editors and the workspace's release,
+        // takes no thread of the pool. It runs as a task of its own, so a request
+        // dropped while the workspace is out of its cell leaves the swap to put
+        // one back.
+        let swap =
+            crate::routes::run_to_end("reset", async move { perform_reset(&state, mode).await });
+        match swap.await {
+            Ok(Ok(report)) => Json(ResetResponse {
+                removed_entries: report.removed_entries,
+            })
+            .into_response(),
+            Ok(Err(e)) => err_from_reset(&e),
+            Err(failed) => failed.into_response(),
+        }
+    }
+}
+
+/// The handler of `POST /api/storage/reset` as a test calls it, a plain
+/// function: the route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_storage_reset(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<ResetBody>,
+    body: Json<ResetBody>,
 ) -> Response {
-    // settings_disabled is enforced by `tunnel_guard::settings_guard`
-    // at the router layer; no per-handler gate.
-    let mode: ResetMode = body.mode.into();
-    if let Err(e) = state.try_workspace() {
-        return err_state(&e);
-    }
-    // The reset runs on the runtime, its filesystem work (the wipe, the
-    // reopen, the editors' writes) on the blocking pool: every wait it makes,
-    // for the cell, a path's lock, the editors and the workspace's release,
-    // takes no thread of the pool. It runs as a task of its own, so a request
-    // dropped while the workspace is out of its cell leaves the swap to put
-    // one back.
-    let swap = crate::routes::run_to_end("reset", async move { perform_reset(&state, mode).await });
-    match swap.await {
-        Ok(Ok(report)) => Json(ResetResponse {
-            removed_entries: report.removed_entries,
-        })
-        .into_response(),
-        Ok(Err(e)) => err_from_reset(&e),
-        Err(failed) => failed.into_response(),
-    }
+    crate::routes::api_storage_reset(Row::test_minted(&state), State(state), body).await
 }
 
 #[derive(Debug)]
@@ -4433,6 +4466,237 @@ mod tests {
                 generation + 1,
                 "import {import}: in the new generation"
             );
+        }
+    }
+
+    /// The reset's row, a row of one typed operation, through the tenant's
+    /// own router over a real workspace: what a reset admits at the gate,
+    /// what a request the settings guard refuses never reaches, and what an
+    /// admit another tenant minted is answered. No flusher, reconciler or
+    /// reaper runs on these tenants, so a tenant's admission log holds what
+    /// its requests and its fixture admitted and nothing else.
+    mod typed_ops {
+        use super::*;
+        use axum::body::Body;
+        use axum::http::Request;
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+
+        use crate::path_gate::endpoint::PostStorageReset;
+        use crate::path_gate::http::test_support::{issued, minted_admit};
+        use crate::path_gate::http::MintWitness;
+        use crate::path_gate::witness::AdmissionRecord;
+        use crate::path_gate::{top_level, Op};
+
+        /// A workspace-mode reset through the tenant's whole router: the
+        /// answer as the router gave it, with what the row's mint left on
+        /// it.
+        async fn reset_through_router(state: &Arc<AppState>) -> Response {
+            crate::router(Arc::clone(state))
+                .oneshot(
+                    Request::post("/api/storage/reset")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"mode":"workspace"}"#))
+                        .expect("request"),
+                )
+                .await
+                .expect("infallible router")
+        }
+
+        /// The whole body of `response`, which is JSON.
+        async fn body_json(response: Response) -> Value {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            serde_json::from_slice(&bytes).expect("a JSON answer")
+        }
+
+        /// The tenant's admission log.
+        fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
+            state.gate.test_witness().admissions()
+        }
+
+        /// One admission the gate granted: `op` over the key `path`, in
+        /// `generation`.
+        fn admission(op: Op, path: &str, generation: u64) -> AdmissionRecord {
+            AdmissionRecord {
+                op,
+                keys: vec![path.to_owned()],
+                generation,
+            }
+        }
+
+        /// [`reset_test_state`] on a serve whose settings are locked.
+        fn settings_locked_state() -> ResetTestState {
+            let ResetTestState {
+                _config,
+                _root,
+                state,
+            } = reset_test_state();
+            let state = Arc::into_inner(state).expect("the fixture's state has one owner");
+            ResetTestState {
+                _config,
+                _root,
+                state: Arc::new(AppState {
+                    settings_disabled: true,
+                    ..state
+                }),
+            }
+        }
+
+        /// A reset on a serve whose settings are locked is refused 403 by
+        /// the settings guard, outside the row's mint: it is issued nothing,
+        /// the cell holds the workspace it held, and the gate is open in the
+        /// generation it was in with nothing admitted.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reset_the_settings_guard_refuses_is_never_minted() {
+            let test = settings_locked_state();
+            let state = test.state.clone();
+            let generation = state.gate.test_generation();
+            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            let response = reset_through_router(&state).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                response.extensions().get::<MintWitness>(),
+                None,
+                "a request the settings guard refused reached no mint"
+            );
+            assert!(
+                Arc::ptr_eq(
+                    &workspace,
+                    &state.try_workspace().expect("the cell holds a workspace")
+                ),
+                "the cell holds the workspace it held"
+            );
+            assert_eq!(state.gate.test_generation(), generation);
+            assert!(state.gate.test_open());
+            assert_eq!(admissions(&state), []);
+        }
+
+        /// A reset through the tenant's own router, with one document
+        /// attached that holds unwritten text, runs on its row's ticket and
+        /// swaps the cell: the gate is open again one generation on, over
+        /// another workspace, the document's text is in its file and its
+        /// attachment heard `closed` with the reset's reason. Past the
+        /// fixture's attach, in the generation the request was minted in,
+        /// the reset admits the document's path three times as a close, each
+        /// in the generation its first fence began: the record pass before
+        /// anything closes, then the close's own record step and the close.
+        /// The closing flush wrote the text, so no record is left for the
+        /// fill to load and nothing is admitted as a recovery.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reset_through_the_tenants_router_swaps_the_cell_under_its_ticket() {
+            let test = reset_test_state();
+            let state = test.state.clone();
+            let generation = state.gate.test_generation();
+            // No reference to the workspace is kept across the reset: one
+            // would hold its drain.
+            let (mut doc, replaced) = {
+                let workspace = state.try_workspace().expect("the cell holds a workspace");
+                workspace.write_text("live.md", "original").unwrap();
+                let doc = state
+                    .doc_sessions
+                    .attach(&workspace, "live.md", "window", None)
+                    .await
+                    .unwrap();
+                (doc, Arc::downgrade(&workspace))
+            };
+            let mut frames = doc.take_frames();
+            doc.session()
+                .apply_replace("writer", "dirty content")
+                .unwrap();
+
+            let response = reset_through_router(&state).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(issued(&response).ticket, "the row holds a ticket");
+            let answer = body_json(response).await;
+            assert!(answer["removed_entries"].is_u64(), "{answer}");
+
+            assert_eq!(
+                state.gate.test_generation(),
+                generation + 1,
+                "the reset's first fence began one generation"
+            );
+            assert!(state.gate.test_open(), "the fill opened the gate again");
+            assert!(
+                replaced.upgrade().is_none(),
+                "the cell holds another workspace than it held"
+            );
+            assert_eq!(
+                state
+                    .try_workspace()
+                    .expect("the cell holds a workspace")
+                    .read_text("live.md")
+                    .unwrap(),
+                "dirty content"
+            );
+            assert!(state.doc_sessions.get("live.md").is_none());
+            assert!(
+                std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
+                    let frame: Value = serde_json::from_str(&frame).unwrap();
+                    frame["type"] == "closed" && frame["reason"] == "reset"
+                }),
+                "the attachment heard its session closed by the reset"
+            );
+            assert_eq!(
+                admissions(&state),
+                [
+                    admission(Op::Attach, "live.md", generation),
+                    admission(Op::Close, "live.md", generation + 1),
+                    admission(Op::Close, "live.md", generation + 1),
+                    admission(Op::Close, "live.md", generation + 1),
+                ]
+            );
+        }
+
+        /// The reset's input, as its row's handler binds it.
+        fn reset_input() -> ResetBody {
+            ResetBody {
+                mode: ResetModeView::Workspace,
+            }
+        }
+
+        /// Two tenants in one generation: a reset's admit one minted, handed
+        /// to the other's operation, is refused as an invariant broken, and
+        /// neither tenant's gate leaves its generation, closes or admits
+        /// anything: the cell holds the workspace it held. The tenant's own
+        /// admit, minted the same way, resets it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reset_admit_minted_by_another_tenant_is_refused() {
+            let (our_test, their_test) = (reset_test_state(), reset_test_state());
+            let (ours, theirs) = (our_test.state.clone(), their_test.state.clone());
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let held = Arc::downgrade(&ours.try_workspace().expect("the cell holds a workspace"));
+            let foreign =
+                minted_admit::<PostStorageReset>(&theirs, "/api/storage/reset", reset_input())
+                    .await;
+            let response = top_level(ours.workspace.op_storage_reset(&ours, foreign)).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                body_json(response).await,
+                json!({"error": "operation identity mismatch"})
+            );
+            for (name, state) in [("ours", &ours), ("theirs", &theirs)] {
+                assert_eq!(state.gate.test_generation(), generation, "{name}");
+                assert!(state.gate.test_open(), "{name}");
+                assert_eq!(admissions(state), [], "{name}");
+            }
+            assert!(
+                held.upgrade().is_some_and(|workspace| Arc::ptr_eq(
+                    &workspace,
+                    &ours.try_workspace().expect("the cell holds a workspace")
+                )),
+                "the cell holds the workspace it held"
+            );
+
+            let own =
+                minted_admit::<PostStorageReset>(&ours, "/api/storage/reset", reset_input()).await;
+            let response = top_level(ours.workspace.op_storage_reset(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(ours.gate.test_generation(), generation + 1);
+            assert!(ours.gate.test_open());
+            assert_eq!(theirs.gate.test_generation(), generation);
         }
     }
 }

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -19,84 +20,84 @@ use chan_workspace::{
 
 use crate::bus::{make_progress_broadcast, make_watch_bridge};
 use crate::error::{err, err_from};
+#[cfg(test)]
 use crate::extract::Multipart;
 use crate::path_gate::collab_sessions::FreezeHold;
 use crate::path_gate::doc_sessions::recovery::{GoneFiles, Unsettled};
 use crate::path_gate::indexer::Indexer;
-use crate::path_gate::{Busy, PathGate, RootFence};
-use crate::routes::metadata::{parse_bool_field, unsaved_text_refusal};
+use crate::path_gate::op::{Admit, Admitted, MetadataImport};
+#[cfg(test)]
+use crate::path_gate::Row;
+use crate::path_gate::{Busy, PathGate, RootFence, TenantWorkspace};
+use crate::routes::metadata::unsaved_text_refusal;
 use crate::state::{AppState, WorkspaceCell};
 use crate::terminal_sessions::CloseReason;
 
-pub async fn api_metadata_import(
-    State(state): State<Arc<AppState>>,
-    mut multipart: Multipart,
-) -> Response {
-    let mut archive_bytes: Option<Vec<u8>> = None;
-    let mut rescan = true;
-    let mut force_scm = false;
+/// What an import runs on: the archive's bytes, which are not empty, and the
+/// two flags of the request, each as the request's multipart body carried
+/// it, read to its end.
+pub(crate) struct ImportArchive {
+    /// The metadata archive.
+    pub(crate) bytes: Vec<u8>,
+    /// Whether the workspace is indexed again once the archive is in.
+    pub(crate) rescan: bool,
+    /// Whether the import goes on where the archive's Git identity is not
+    /// the workspace's.
+    pub(crate) force_scm: bool,
+}
 
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) => {
-                let name = field.name().unwrap_or("").to_owned();
-                match name.as_str() {
-                    "file" if archive_bytes.is_none() => match field.bytes().await {
-                        Ok(bytes) => archive_bytes = Some(bytes.to_vec()),
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    "rescan" => match field.text().await {
-                        Ok(value) => rescan = parse_bool_field(&value),
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    "force_scm" => match field.text().await {
-                        Ok(value) => force_scm = parse_bool_field(&value),
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    _ => {
-                        let _ = field.bytes().await;
-                    }
-                }
-            }
-            Ok(None) => break,
-            Err(e) => return err(StatusCode::BAD_REQUEST, format!("multipart parse: {e}")),
+impl TenantWorkspace {
+    /// Import a metadata archive into the workspace, `POST
+    /// /api/metadata/import`, on the archive and the flags its admit binds
+    /// ([`perform_metadata_import`]). The import runs to its end even if the
+    /// client drops its request.
+    ///
+    /// An admit that is not this tenant's own for this operation is refused
+    /// before anything of it is read, with nothing imported.
+    pub(crate) async fn op_metadata_import(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<MetadataImport>,
+    ) -> Response {
+        let ImportArchive {
+            bytes,
+            rescan,
+            force_scm,
+        } = match admit.verify(self) {
+            Ok(Admitted { input, .. }) => input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The swap below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        // The import runs on the runtime, its filesystem work on the blocking
+        // pool: every wait it makes, for the cell, a path's lock, the editors'
+        // writes and the workspace's release, takes no thread of the pool. It
+        // runs as a task of its own, so a request dropped while the workspace is
+        // out of its cell leaves the swap to put one back.
+        let swap = crate::routes::run_to_end("import", async move {
+            perform_metadata_import(&state, bytes, rescan, force_scm).await
+        });
+        match swap.await {
+            Ok(Ok(report)) => Json(report).into_response(),
+            Ok(Err(e)) => err_from_metadata_import(&e),
+            Err(failed) => failed.into_response(),
         }
     }
+}
 
-    let Some(bytes) = archive_bytes else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "missing `file` part in multipart body".into(),
-        );
-    };
-    if bytes.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "empty metadata archive".into());
-    }
-
-    // The import runs on the runtime, its filesystem work on the blocking
-    // pool: every wait it makes, for the cell, a path's lock, the editors'
-    // writes and the workspace's release, takes no thread of the pool. It
-    // runs as a task of its own, so a request dropped while the workspace is
-    // out of its cell leaves the swap to put one back.
-    let swap = crate::routes::run_to_end("import", async move {
-        perform_metadata_import(&state, bytes, rescan, force_scm).await
-    });
-    match swap.await {
-        Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(e)) => err_from_metadata_import(&e),
-        Err(failed) => failed.into_response(),
-    }
+/// The handler of `POST /api/metadata/import` as a test mounts it on a bare
+/// route: the route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_metadata_import(
+    State(state): State<Arc<AppState>>,
+    multipart: Multipart,
+) -> Response {
+    crate::routes::api_metadata_import(Row::test_minted(&state), State(state), multipart).await
 }
 
 #[cfg(not(test))]
 pub(super) const IMPORT_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
-// Under test, the value of the reset's test bound (`routes::storage`):
+// Under test, the value of the reset's test bound (`storage`):
 // the late-owner fixtures that size it run both routes.
 #[cfg(test)]
 pub(super) const IMPORT_DRAIN_DEADLINE: Duration = Duration::from_millis(2000);
@@ -2020,5 +2021,249 @@ mod tests {
             (axum::http::StatusCode::SERVICE_UNAVAILABLE, true, true),
             "(the answer meanwhile, Retry-After, the cell filled once the lock was let go)"
         );
+    }
+
+    /// The import's row, a row of one typed operation, through the tenant's
+    /// own router over a real workspace: what a request the settings guard
+    /// refuses never reaches, what a body the handler refuses leaves behind,
+    /// and what an admit another tenant minted is answered. No flusher,
+    /// reconciler or reaper runs on these tenants, so a tenant's admission
+    /// log holds what its requests admitted and nothing else.
+    mod typed_ops {
+        use super::*;
+        use axum::body::Body;
+        use axum::http::Request;
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+
+        use crate::path_gate::endpoint::PostMetadataImport;
+        use crate::path_gate::http::test_support::{issued, minted_admit};
+        use crate::path_gate::http::MintWitness;
+        use crate::path_gate::top_level;
+        use crate::path_gate::witness::AdmissionRecord;
+
+        /// A tenant's state over one workspace holding one note, on a serve
+        /// whose settings are locked or not. Called inside a runtime, where
+        /// the state's indexer starts its tasks.
+        fn served(
+            settings_disabled: bool,
+        ) -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
+            let config = tempfile::TempDir::new().unwrap();
+            let root = tempfile::TempDir::new().unwrap();
+            let library =
+                chan_workspace::Library::open_at(config.path().join("config.toml")).unwrap();
+            library.register_workspace(root.path()).unwrap();
+            let workspace = library.open_workspace(root.path()).unwrap();
+            workspace.write_text("note.md", "hello").unwrap();
+            let state = Arc::new(AppState {
+                settings_disabled,
+                ..crate::state::test_support::workspace_app_state(
+                    library,
+                    root.path().to_path_buf(),
+                    workspace,
+                )
+            });
+            (config, root, state)
+        }
+
+        /// An import whose multipart body holds `parts`, each a field's
+        /// name, its file name where it has one, and its content.
+        fn import_request(parts: &[(&str, Option<&str>, &str)]) -> Request<Body> {
+            let mut body = String::new();
+            for (name, filename, content) in parts {
+                body.push_str("--import\r\nContent-Disposition: form-data; name=\"");
+                body.push_str(name);
+                body.push('"');
+                if let Some(filename) = filename {
+                    body.push_str("; filename=\"");
+                    body.push_str(filename);
+                    body.push('"');
+                }
+                body.push_str("\r\n\r\n");
+                body.push_str(content);
+                body.push_str("\r\n");
+            }
+            body.push_str("--import--\r\n");
+            Request::post("/api/metadata/import")
+                .header("content-type", "multipart/form-data; boundary=import")
+                .body(Body::from(body))
+                .expect("request")
+        }
+
+        /// `request` through the tenant's whole router: the answer as the
+        /// router gave it, with what the row's mint left on it.
+        async fn send(state: &Arc<AppState>, request: Request<Body>) -> Response {
+            crate::router(Arc::clone(state))
+                .oneshot(request)
+                .await
+                .expect("infallible router")
+        }
+
+        /// The whole body of `response`, which is JSON.
+        async fn body_json(response: Response) -> Value {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            serde_json::from_slice(&bytes).expect("a JSON answer")
+        }
+
+        /// The tenant's admission log.
+        fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
+            state.gate.test_witness().admissions()
+        }
+
+        /// An import on a serve whose settings are locked is refused 403 by
+        /// the settings guard, outside the row's mint: it is issued nothing,
+        /// the cell holds the workspace it held, and the gate is open in the
+        /// generation it was in with nothing admitted.
+        #[tokio::test]
+        async fn an_import_the_settings_guard_refuses_is_never_minted() {
+            let (_config, _root, state) = served(true);
+            let generation = state.gate.test_generation();
+            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            let request = import_request(&[("file", Some("metadata.tar.zst"), "an archive")]);
+            let response = send(&state, request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                response.extensions().get::<MintWitness>(),
+                None,
+                "a request the settings guard refused reached no mint"
+            );
+            assert!(
+                Arc::ptr_eq(
+                    &workspace,
+                    &state.try_workspace().expect("the cell holds a workspace")
+                ),
+                "the cell holds the workspace it held"
+            );
+            assert_eq!(state.gate.test_generation(), generation);
+            assert!(state.gate.test_open());
+            assert_eq!(admissions(&state), []);
+        }
+
+        /// An import whose body holds `parts` passed the row's mint, which
+        /// issued it a ticket, and is refused 400 by the handler with
+        /// `sentence` once its body is read to the end: the row's admit is
+        /// never made, so the cell holds the workspace it held and the gate
+        /// is open in the generation it was in with nothing admitted.
+        async fn assert_refused_before_its_admit(
+            parts: &[(&str, Option<&str>, &str)],
+            sentence: &str,
+        ) {
+            let (_config, _root, state) = served(false);
+            let generation = state.gate.test_generation();
+            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            let response = send(&state, import_request(parts)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                issued(&response).ticket,
+                "the request held its row's ticket when its body was refused"
+            );
+            assert_eq!(body_json(response).await, json!({"error": sentence}));
+            assert!(
+                Arc::ptr_eq(
+                    &workspace,
+                    &state.try_workspace().expect("the cell holds a workspace")
+                ),
+                "the cell holds the workspace it held"
+            );
+            assert_eq!(state.gate.test_generation(), generation);
+            assert!(state.gate.test_open());
+            assert_eq!(admissions(&state), []);
+        }
+
+        /// An import whose body holds a flag and no `file` part is refused
+        /// once its body is read to the end, with its admit never made.
+        #[tokio::test]
+        async fn an_import_with_no_file_part_admits_nothing() {
+            assert_refused_before_its_admit(
+                &[("rescan", None, "false")],
+                "missing `file` part in multipart body",
+            )
+            .await;
+        }
+
+        /// An import whose `file` part holds no byte is refused once its
+        /// body is read to the end, with its admit never made.
+        #[tokio::test]
+        async fn an_import_of_an_empty_archive_admits_nothing() {
+            assert_refused_before_its_admit(
+                &[("file", Some("metadata.tar.zst"), "")],
+                "empty metadata archive",
+            )
+            .await;
+        }
+
+        /// The import's input, as its row's handler binds it: an archive of
+        /// `state`'s own metadata, imported with no rescan.
+        fn import_input(state: &AppState) -> ImportArchive {
+            let exported = tempfile::TempDir::new().unwrap();
+            let path = exported.path().join("metadata.tar.zst");
+            state
+                .library
+                .export_metadata_archive(
+                    &state.workspace_root,
+                    &path,
+                    chan_workspace::MetadataExportOptions {
+                        chan_version: "test".into(),
+                    },
+                )
+                .unwrap();
+            ImportArchive {
+                bytes: std::fs::read(path).unwrap(),
+                rescan: false,
+                force_scm: false,
+            }
+        }
+
+        /// Two tenants in one generation: an import's admit one minted,
+        /// handed to the other's operation, is refused as an invariant
+        /// broken, and neither tenant's gate leaves its generation, closes
+        /// or admits anything: the cell holds the workspace it held. The
+        /// tenant's own admit, minted the same way, imports the archive.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_import_admit_minted_by_another_tenant_is_refused() {
+            let (_config, _root, ours) = served(false);
+            let (_their_config, _their_root, theirs) = served(false);
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let held = Arc::downgrade(&ours.try_workspace().expect("the cell holds a workspace"));
+            let foreign = minted_admit::<PostMetadataImport>(
+                &theirs,
+                "/api/metadata/import",
+                import_input(&ours),
+            )
+            .await;
+            let response = top_level(ours.workspace.op_metadata_import(&ours, foreign)).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                body_json(response).await,
+                json!({"error": "operation identity mismatch"})
+            );
+            for (name, state) in [("ours", &ours), ("theirs", &theirs)] {
+                assert_eq!(state.gate.test_generation(), generation, "{name}");
+                assert!(state.gate.test_open(), "{name}");
+                assert_eq!(admissions(state), [], "{name}");
+            }
+            assert!(
+                held.upgrade().is_some_and(|workspace| Arc::ptr_eq(
+                    &workspace,
+                    &ours.try_workspace().expect("the cell holds a workspace")
+                )),
+                "the cell holds the workspace it held"
+            );
+
+            let own = minted_admit::<PostMetadataImport>(
+                &ours,
+                "/api/metadata/import",
+                import_input(&ours),
+            )
+            .await;
+            let response = top_level(ours.workspace.op_metadata_import(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(ours.gate.test_generation(), generation + 1);
+            assert!(ours.gate.test_open());
+            assert_eq!(theirs.gate.test_generation(), generation);
+        }
     }
 }

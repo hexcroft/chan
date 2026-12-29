@@ -818,6 +818,48 @@ impl SingleOp for PostDocSync {
     type Op = super::super::op::DocSync;
 }
 
+/// `POST /api/storage/reset` on a workspace tenant.
+pub(crate) struct PostStorageReset(());
+
+impl sealed::Bound for PostStorageReset {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/storage/reset",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<super::super::op::StorageReset as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostStorageReset {}
+
+impl SingleOp for PostStorageReset {
+    type Op = super::super::op::StorageReset;
+}
+
+/// `POST /api/metadata/import` on a workspace tenant.
+pub(crate) struct PostMetadataImport(());
+
+impl sealed::Bound for PostMetadataImport {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/metadata/import",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<super::super::op::MetadataImport as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostMetadataImport {}
+
+impl SingleOp for PostMetadataImport {
+    type Op = super::super::op::MetadataImport;
+}
+
 /// `POST /api/index/semantic/enable` on a workspace tenant.
 #[cfg(feature = "embeddings")]
 pub(crate) struct PostSemanticEnable(());
@@ -1418,6 +1460,8 @@ mod tests {
             claim::<GetDocWs>("GetDocWs"),
             claim::<GetSceneWs>("GetSceneWs"),
             claim::<PostDocSync>("PostDocSync"),
+            claim::<PostStorageReset>("PostStorageReset"),
+            claim::<PostMetadataImport>("PostMetadataImport"),
         ];
         declared.extend(declared_with_embeddings());
         declared

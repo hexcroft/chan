@@ -67,7 +67,7 @@ pub(crate) mod sessions;
 // upload branches into them.
 pub(crate) mod standalone_drafts;
 pub(crate) mod standalone_fs;
-use crate::path_gate::lifecycle::storage;
+mod storage;
 mod survey;
 // pub(crate) so the `cs terminal team` control-socket handler
 // (`crate::control_socket`, a sibling of `routes`) can reuse the team
@@ -545,6 +545,7 @@ pub(crate) mod tests {
     use axum::http::header;
     use tempfile::TempDir;
 
+    use crate::path_gate::lifecycle::storage::api_storage_reset;
     use crate::state::AppState;
 
     #[tokio::test]
