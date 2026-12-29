@@ -1,10 +1,12 @@
-//! What a test reads of one tenant's gate: every admission the gate
-//! granted, and every effect a typed operation applied without one.
+//! What a test reads of one tenant's gate: every branch a row's resolver
+//! took, every admission the gate granted, and every effect a typed
+//! operation applied without one.
 //!
 //! The records are kept on the gate, so two tenants in one test never share
-//! a log. An effect record carries the nonce of the request that caused it,
-//! which a test reads from the request's response, so an effect of another
-//! request cannot stand in for the one a test looks for.
+//! a log. A branch record and an effect record carry the nonce of the
+//! request that caused them, which a test reads from the request's response,
+//! so a record of another request cannot stand in for the one a test looks
+//! for.
 //!
 //! A test can also step into an operation that admits no path ([`Step`]):
 //! the hook it sets on the gate's log runs between the operation's checks,
@@ -14,7 +16,22 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::http::Nonce;
 use super::Op;
-use crate::route_authority::OpId;
+use crate::route_authority::{Branch, OpId, TenantTable, Verb};
+
+/// One branch a row's resolver took: the row, by its table and key, and
+/// the branch. It is written where the row is consumed for the branch
+/// ([`Row::leave`](super::Row::leave)), once the row's table has said the
+/// branch is an arm the resolver may take that way. A row that refuses the
+/// branch, and a request refused before its resolver took one, leave none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BranchRecord {
+    pub(crate) table: TenantTable,
+    pub(crate) verb: Verb,
+    pub(crate) path: &'static str,
+    pub(crate) branch: Branch,
+    /// The request the resolver ran for.
+    pub(crate) nonce: Nonce,
+}
 
 /// One admission the gate granted: what it was for, the keys it holds and
 /// the generation it was made in.
@@ -74,6 +91,7 @@ pub(crate) struct Log {
 
 #[derive(Default)]
 struct Records {
+    branches: Vec<BranchRecord>,
     admissions: Vec<AdmissionRecord>,
     effects: Vec<EffectRecord>,
 }
@@ -107,6 +125,11 @@ impl Log {
         }
     }
 
+    /// Note a branch a row's resolver took.
+    pub(in crate::path_gate) fn branch(&self, record: BranchRecord) {
+        self.records().branches.push(record);
+    }
+
     /// Note an admission the gate granted.
     pub(in crate::path_gate) fn admission(&self, op: Op, keys: &[String], generation: u64) {
         self.records().admissions.push(AdmissionRecord {
@@ -119,6 +142,21 @@ impl Log {
     /// Note an effect applied with no admission.
     pub(in crate::path_gate) fn effect(&self, record: EffectRecord) {
         self.records().effects.push(record);
+    }
+
+    /// Every branch recorded so far, whatever its request.
+    pub(crate) fn branches(&self) -> Vec<BranchRecord> {
+        self.records().branches.clone()
+    }
+
+    /// The branches recorded for the request `nonce` names.
+    pub(crate) fn branches_of(&self, nonce: Nonce) -> Vec<BranchRecord> {
+        self.records()
+            .branches
+            .iter()
+            .filter(|record| record.nonce == nonce)
+            .cloned()
+            .collect()
     }
 
     /// Every admission the gate granted so far.

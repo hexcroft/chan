@@ -39,6 +39,8 @@ use crate::bulk_transfer::{
 };
 use crate::error::{err, err_from};
 use crate::extract::{Multipart, Path as AxumPath, Query};
+use crate::path_gate::terminal_files::{TerminalFsRead, TerminalReadArms};
+use crate::path_gate::{endpoint, Row};
 use crate::routes::files::{
     consume_transfer_body, content_disposition_archive, content_disposition_attachment,
     download_filename, is_active_content_path, query_flag, stream_upload_tracked,
@@ -792,38 +794,37 @@ pub(crate) async fn filesystem_download_response(
     .await
 }
 
-/// `GET /api/fs/{*path}?download=1` on the terminal tenant: stream the cwd /
-/// uid-scoped file or a tar of the directory. Mounted only on the slim terminal
-/// router, so `{*path}` is always a filesystem-absolute target (see
-/// [`abs_from_terminal_path`]).
+/// `GET /api/fs/{*path}` on the terminal tenant. The row's resolver picks the
+/// arm from the `download` flag and from whether the tenant serves Files, and
+/// this runs the arm it picked: with `?download=1`, stream the cwd /
+/// uid-scoped file or a tar of the directory; a bare GET is the standalone
+/// Files application's read lane, or a refusal on a tenant without Files
+/// state. Mounted only on the slim terminal router, so `{*path}` is always a
+/// filesystem-absolute target (see [`abs_from_terminal_path`]).
 pub async fn api_terminal_read_file(
+    row: Row<endpoint::GetTerminalFsPath>,
     State(state): State<std::sync::Arc<crate::state::AppState>>,
     AxumPath(path): AxumPath<String>,
     Query(query): Query<TerminalDownloadQuery>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    // A bare GET is the standalone Files application's read lane: this
-    // route owns the path, so the dispatch happens here rather than as a
-    // second registration axum would refuse at router build. A tenant without
-    // Files state fetches no file content inline; its only legitimate GET is the
-    // download gesture.
-    if !query_flag(&query.download) {
-        if let Some(files) = state.standalone_files.clone() {
-            return crate::routes::standalone_fs::standalone_read_file(
+    let read = TerminalFsRead {
+        download: query_flag(&query.download),
+    };
+    match row.resolve(read).await {
+        TerminalReadArms::Standalone(files) => {
+            crate::routes::standalone_fs::standalone_read_file(
                 state.bulk_transfer.stall_signal(),
                 files,
                 path,
                 query_flag(&query.stream),
                 &headers,
             )
-            .await;
+            .await
         }
-        return err(
-            StatusCode::BAD_REQUEST,
-            "terminal file route requires ?download=1".into(),
-        );
+        TerminalReadArms::Filesystem => filesystem_download_response(&state, &path, &headers).await,
+        TerminalReadArms::NoFiles(refusal) | TerminalReadArms::Refused(refusal) => refusal,
     }
-    filesystem_download_response(&state, &path, &headers).await
 }
 
 /// One absolute regular-file stream, read lazily by whoever pulls it.

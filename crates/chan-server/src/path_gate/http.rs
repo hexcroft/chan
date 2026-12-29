@@ -19,6 +19,7 @@
 mod admin;
 pub(crate) mod files;
 mod row;
+pub(crate) mod terminal_files;
 #[cfg(test)]
 mod test_support;
 
@@ -46,7 +47,7 @@ use crate::state::AppState;
 /// The endpoint markers a handler names in its [`Row`].
 pub(crate) mod endpoint {
     pub(crate) use super::row::{
-        DeleteFsPath, PostFs, PostFsTransfer, PostIndexRebuild, PostMove,
+        DeleteFsPath, GetTerminalFsPath, PostFs, PostFsTransfer, PostIndexRebuild, PostMove,
         PostSessionConflictsResolve,
     };
 }

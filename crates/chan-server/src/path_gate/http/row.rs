@@ -13,6 +13,13 @@
 //! holds of its context's ticket, and a row of one operation holds the
 //! ticket itself: consuming the row ([`Row::admit`]) is the one way to an
 //! admit of an HTTP request.
+//!
+//! A row whose effect has several arms is consumed by its endpoint's
+//! resolver ([`Row::resolve`]): the one implementation of
+//! [`resolver::Resolver`] for the marker, which only the HTTP side of the
+//! path gate can write. The resolver picks the arm from what the handler
+//! extracted of the request, and the row lets it out only through an arm
+//! its table states ([`Row::leave`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -27,7 +34,7 @@ use super::super::op::{
     TransferPaths, TypedOp,
 };
 use super::super::{GateTicket, PathGate};
-use crate::route_authority::{Branch, OpId, RouteEffect, TenantTable, Verb};
+use crate::route_authority::{ArmEffect, Branch, OpId, RouteEffect, TenantTable, Verb};
 use crate::state::AppState;
 
 /// A row of a tenant table, by its key.
@@ -95,7 +102,8 @@ mod sealed {
         /// rows are gated rows of one operation.
         const SINGLE: Option<OpId>;
         /// What a row of the endpoint holds of its context's ticket: the
-        /// ticket itself where every one of those rows holds one.
+        /// ticket itself where every one of those rows holds one, and
+        /// nothing where none of them does.
         type Ticket: Hold;
     }
 
@@ -112,6 +120,13 @@ mod sealed {
             ticket
         }
     }
+
+    /// No ticket: a context with one is not such a row's.
+    impl Hold for () {
+        fn of(ticket: Option<GateTicket>) -> Option<Self> {
+            ticket.is_none().then_some(())
+        }
+    }
 }
 
 /// The marker of one route a handler serves, named by the handler's
@@ -124,6 +139,53 @@ pub(crate) trait SingleOp: Endpoint + sealed::Bound<Ticket = GateTicket> {
     /// The operation.
     type Op: HttpOp;
 }
+
+/// The seal of [`Resolves`]. The module is visible to the HTTP side of the
+/// path gate and to nothing outside it, so a resolver is written there,
+/// beside what its arms run, and never by a handler.
+pub(super) mod resolver {
+    use std::future::Future;
+
+    use super::{Endpoint, Row};
+
+    /// The resolver of an endpoint whose rows have several arms: how a
+    /// request to one of them is sent down the arm it names.
+    pub trait Resolver: Endpoint {
+        /// What of the request picks the arm, and what the arm runs on.
+        type Input;
+        /// The arms: one variant each, holding what the handler needs to
+        /// answer that arm.
+        type Arms;
+
+        /// Pick the arm `input` names and consume `row` for it.
+        fn resolve(row: Row<Self>, input: Self::Input) -> impl Future<Output = Self::Arms> + Send;
+    }
+}
+
+/// An endpoint whose rows have several arms: its row is consumed by
+/// [`Row::resolve`], which runs the endpoint's resolver. Every marker with
+/// a [`resolver::Resolver`] is one, and no other.
+pub(crate) trait Resolves: Endpoint + resolver::Resolver {}
+
+impl<E: resolver::Resolver> Resolves for E {}
+
+/// `GET /api/fs/{*path}` on a terminal tenant. None of its arms runs a typed
+/// operation, so its row holds no ticket.
+pub(crate) struct GetTerminalFsPath(());
+
+impl sealed::Bound for GetTerminalFsPath {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Terminal,
+        RowKey {
+            verb: Verb::Get,
+            path: "/api/fs/{*path}",
+        },
+    )];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = ();
+}
+
+impl Endpoint for GetTerminalFsPath {}
 
 /// `POST /api/index/rebuild` on a workspace tenant.
 pub(crate) struct PostIndexRebuild(());
@@ -253,14 +315,18 @@ impl SingleOp for PostSessionConflictsResolve {
 
 /// The context of the request, taken from its slot: what a handler of the
 /// endpoint `E` extracts first and consumes to act on its row. It keeps the
-/// context's ticket as `E`'s rows hold it.
+/// context's ticket as `E`'s rows hold it, the row's key and effect, and
+/// the state of the tenant it was extracted on.
 ///
 /// Extraction answers 500 `unticketed` unless the request passed the mint of
 /// one of `E`'s rows on this tenant and its context is still there to take.
 pub(crate) struct Row<E: Endpoint> {
     table: TenantTable,
+    row: RowKey,
+    effect: RouteEffect,
     nonce: Nonce,
     ticket: E::Ticket,
+    state: Arc<AppState>,
 }
 
 impl<E: Endpoint> FromRequestParts<Arc<AppState>> for Row<E> {
@@ -316,8 +382,11 @@ impl<E: Endpoint> FromRequestParts<Arc<AppState>> for Row<E> {
         };
         Ok(Self {
             table,
+            row,
+            effect,
             nonce,
             ticket,
+            state: Arc::clone(state),
         })
     }
 }
@@ -326,6 +395,86 @@ impl<E: Endpoint> FromRequestParts<Arc<AppState>> for Row<E> {
 fn unticketed(why: &'static str) -> Response {
     tracing::error!(why, "row extraction refused");
     crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, "unticketed".into())
+}
+
+impl<E: Resolves> Row<E> {
+    /// The arm of the row's request on `input`, what the handler extracted
+    /// of the request: picked by the endpoint's resolver, which the marker
+    /// fixes and the handler cannot choose, and to which the row is handed
+    /// whole. The row is consumed: a request is resolved once.
+    ///
+    /// The arms of every endpoint include one, `Refused`, that holds an
+    /// answer and nothing to run: a resolver answers it where it sends the
+    /// request down no arm, as when the row refused the way out the
+    /// resolver took.
+    pub(crate) async fn resolve(self, input: E::Input) -> E::Arms {
+        E::resolve(self, input).await
+    }
+
+    /// The state of the tenant the row was extracted on, for what a
+    /// resolver must read of the tenant to pick an arm.
+    pub(in crate::path_gate) fn state(&self) -> &Arc<AppState> {
+        &self.state
+    }
+
+    /// Consume the row for `branch`, an arm that runs no typed operation:
+    /// work outside the tenant's workspace, work on no workspace state, a
+    /// request handed to the host, or a refusal. The row's ticket, where it
+    /// holds one, is dropped unspent: such an arm has no admit.
+    ///
+    /// Refused, 500 `unclassified branch`, where the row's effect states no
+    /// arm for `branch`, or states one that runs a typed operation: the
+    /// resolver took a way out its row does not have.
+    pub(in crate::path_gate) fn leave(self, branch: Branch) -> Result<(), Box<Response>> {
+        let leaves = match self.effect.arm(branch) {
+            Some(
+                ArmEffect::External(_)
+                | ArmEffect::Control
+                | ArmEffect::Forward
+                | ArmEffect::Refuse,
+            ) => true,
+            Some(ArmEffect::Gated(_) | ArmEffect::Pinned(_)) | None => false,
+        };
+        if !leaves {
+            return Err(Box::new(unclassified_branch(
+                self.table, self.row, branch, self.nonce,
+            )));
+        }
+        #[cfg(test)]
+        {
+            use super::super::witness::BranchRecord;
+
+            self.state
+                .workspace
+                .gate
+                .test_witness()
+                .branch(BranchRecord {
+                    table: self.table,
+                    verb: self.row.verb,
+                    path: self.row.path,
+                    branch,
+                    nonce: self.nonce,
+                });
+        }
+        Ok(())
+    }
+}
+
+/// The answer to a resolver that took a way out of its row for a branch the
+/// row has no such arm for.
+fn unclassified_branch(table: TenantTable, row: RowKey, branch: Branch, nonce: Nonce) -> Response {
+    tracing::error!(
+        ?table,
+        verb = ?row.verb,
+        path = row.path,
+        ?branch,
+        nonce = nonce.0,
+        "row consumed for a branch that is no such arm of it"
+    );
+    crate::error::err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unclassified branch".into(),
+    )
 }
 
 /// A row, consumed: what [`Row::admit`] hands over for the admit, with
@@ -372,41 +521,56 @@ impl<E: SingleOp> Row<E> {
 impl<E: SingleOp> Row<E> {
     /// The row of `E` as a request to `state`'s tenant holds it once the
     /// row's mint has issued its context and the extractor has taken it: the
-    /// endpoint's one row, a fresh nonce, and a ticket of the tenant's own
-    /// gate in the generation the gate is in now. It serves the tests that
-    /// call a handler as a plain function, where no router mints for them.
+    /// endpoint's one row with the effect its table states, a fresh nonce,
+    /// and a ticket of the tenant's own gate in the generation the gate is
+    /// in now. It serves the tests that call a handler as a plain function,
+    /// where no router mints for them.
     pub(crate) fn test_minted(state: &Arc<AppState>) -> Self {
         let &[(table, row)] = E::ROWS else {
             panic!("a test mint serves an endpoint of one row");
         };
+        let effect = crate::route_authority::row(table.rows(), row.verb, row.path)
+            .expect("the endpoint's row is a row of its table")
+            .3;
         let gate = &state.workspace.gate;
         let (generation, _open) = gate.sampled();
         Self {
             table,
+            row,
+            effect,
             nonce: Nonce::draw(),
             ticket: GateTicket::mint(Arc::downgrade(gate), generation, row),
+            state: Arc::clone(state),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::any::TypeId;
+
     use axum::body::Body;
     use axum::extract::Request;
     use axum::http::Extensions;
+    use axum::response::IntoResponse;
     use tower::ServiceExt;
 
+    use super::super::super::witness::BranchRecord;
+    use super::super::test_support::issued;
     use super::super::Assembly;
     use super::*;
     use crate::route_authority::{self, RouteRow};
     use crate::state::test_support::make_test_state;
 
-    /// What one endpoint marker claims: its rows, and the one operation
-    /// they run.
+    /// What one endpoint marker claims: its rows, the one operation they
+    /// run, whether its row holds a ticket, and whether a resolver answers
+    /// its rows.
     struct Claim {
         name: &'static str,
         rows: &'static [(TenantTable, RowKey)],
         single: Option<OpId>,
+        ticket: bool,
+        resolves: bool,
     }
 
     fn claim<E: Endpoint>(name: &'static str) -> Claim {
@@ -414,6 +578,16 @@ mod tests {
             name,
             rows: E::ROWS,
             single: E::SINGLE,
+            ticket: TypeId::of::<E::Ticket>() == TypeId::of::<GateTicket>(),
+            resolves: false,
+        }
+    }
+
+    /// The claim of a marker with a resolver.
+    fn resolving<E: Resolves>(name: &'static str) -> Claim {
+        Claim {
+            resolves: true,
+            ..claim::<E>(name)
         }
     }
 
@@ -427,6 +601,7 @@ mod tests {
             claim::<PostMove>("PostMove"),
             claim::<PostFsTransfer>("PostFsTransfer"),
             claim::<PostSessionConflictsResolve>("PostSessionConflictsResolve"),
+            resolving::<GetTerminalFsPath>("GetTerminalFsPath"),
         ]
     }
 
@@ -434,15 +609,24 @@ mod tests {
         route_authority::row(table.rows(), key.verb, key.path)
     }
 
-    /// Each declared marker claims rows its table holds, whose effect is the
-    /// one gated operation the marker names, and no row is claimed by two
-    /// markers.
+    /// Each declared marker claims rows its table holds, and no row is
+    /// claimed by two markers. A marker of one operation claims rows whose
+    /// effect is that gated operation, a marker with a resolver claims rows
+    /// of several arms, and a marker's row holds a ticket exactly where a
+    /// request to each of its rows is issued one.
     #[test]
     fn every_declared_endpoint_claims_rows_of_its_operation() {
         let declared = declared();
         assert!(!declared.is_empty());
         let mut claimed = Vec::new();
-        for Claim { name, rows, single } in declared {
+        for Claim {
+            name,
+            rows,
+            single,
+            ticket,
+            resolves,
+        } in declared
+        {
             assert!(!rows.is_empty(), "{name} claims no row");
             for &(table, key) in rows {
                 let Some(row) = table_row(table, key) else {
@@ -456,6 +640,17 @@ mod tests {
                     );
                     assert!(row.3.ticketed(), "{name}: {key:?} holds no ticket");
                 }
+                if resolves {
+                    assert!(
+                        matches!(row.3, RouteEffect::Mixed(_)),
+                        "{name}: {key:?} of {table:?} has no arms to resolve"
+                    );
+                }
+                assert_eq!(
+                    ticket,
+                    row.3.ticketed(),
+                    "{name}: {key:?} of {table:?} is issued what the marker's row does not hold"
+                );
                 assert!(
                     !claimed.contains(&(table, key)),
                     "{key:?} of {table:?} is claimed twice"
@@ -668,5 +863,195 @@ mod tests {
             panic!("the row's own minted context is taken");
         };
         assert!(row.ticket.is_some(), "the workspace's row holds its ticket");
+    }
+
+    /// `PUT /api/session` as both tenants mount it, declared here, for one
+    /// test alone, as a row that holds no ticket: the terminal's is one, and
+    /// the workspace's is not.
+    struct TicketlessSession(());
+
+    impl sealed::Bound for TicketlessSession {
+        const ROWS: &'static [(TenantTable, RowKey)] = &[
+            (
+                TenantTable::Workspace,
+                RowKey {
+                    verb: Verb::Put,
+                    path: SESSION,
+                },
+            ),
+            (
+                TenantTable::Terminal,
+                RowKey {
+                    verb: Verb::Put,
+                    path: SESSION,
+                },
+            ),
+        ];
+        const SINGLE: Option<OpId> = None;
+        type Ticket = ();
+    }
+
+    impl Endpoint for TicketlessSession {}
+
+    /// An endpoint whose rows hold no ticket takes a context that holds
+    /// none and refuses one that holds a ticket: no handler drops a ticket
+    /// its row was issued by declaring that the row holds nothing.
+    #[tokio::test]
+    async fn an_endpoint_that_holds_no_ticket_refuses_a_context_with_one() {
+        let state = make_test_state(false);
+        let ticketless = minted_extensions(&state, TenantTable::Terminal, Verb::Put, SESSION).await;
+        assert!(
+            extract::<TicketlessSession>(ticketless, &state)
+                .await
+                .is_ok(),
+            "the terminal's context, with no ticket in it, is taken"
+        );
+        let ticketed = minted_extensions(&state, TenantTable::Workspace, Verb::Put, SESSION).await;
+        assert_eq!(
+            extract::<TicketlessSession>(ticketed, &state).await.err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR),
+            "the workspace's context, with its ticket in it"
+        );
+    }
+
+    const UPLOAD: &str = "/api/fs/upload";
+
+    /// `POST /api/fs/upload` as both tenants mount it, each with several
+    /// arms: the workspace's context holds a ticket and the terminal's holds
+    /// none. The marker is declared here, for one test alone: over both
+    /// rows, holding a ticket where the row's context has one, with a
+    /// resolver that takes the way out of its row for the branch it is
+    /// handed.
+    struct PostUpload(());
+
+    impl sealed::Bound for PostUpload {
+        const ROWS: &'static [(TenantTable, RowKey)] = &[
+            (
+                TenantTable::Workspace,
+                RowKey {
+                    verb: Verb::Post,
+                    path: UPLOAD,
+                },
+            ),
+            (
+                TenantTable::Terminal,
+                RowKey {
+                    verb: Verb::Post,
+                    path: UPLOAD,
+                },
+            ),
+        ];
+        const SINGLE: Option<OpId> = None;
+        type Ticket = Option<GateTicket>;
+    }
+
+    impl Endpoint for PostUpload {}
+
+    impl resolver::Resolver for PostUpload {
+        type Input = Branch;
+        type Arms = Result<(), Box<Response>>;
+
+        async fn resolve(row: Row<Self>, branch: Branch) -> Self::Arms {
+            row.leave(branch)
+        }
+    }
+
+    /// The answer to a request to `table`'s upload row whose resolver
+    /// leaves the row through `branch`: 204 where the row let it out, and
+    /// the row's refusal where it did not. The route is registered through
+    /// a real assembly, so the request passes the row's own mint.
+    async fn left_through(state: &Arc<AppState>, table: TenantTable, branch: Branch) -> Response {
+        let mut assembly = Assembly::new(&state.workspace, table);
+        let router = assembly.post(UPLOAD, move |row: Row<PostUpload>| async move {
+            match row.resolve(branch).await {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(refused) => *refused,
+            }
+        });
+        router
+            .with_state(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(UPLOAD)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible router")
+    }
+
+    /// A resolver leaves its row only through an arm the row's table states
+    /// that runs no typed operation, and the branch is then recorded under
+    /// the request's nonce. A branch the row has no arm for, and an arm
+    /// that runs an operation, are answered 500 `unclassified branch` with
+    /// no record.
+    #[tokio::test]
+    async fn a_row_is_left_only_through_an_arm_of_its_own_that_runs_no_operation() {
+        let state = make_test_state(false);
+        let log = state.gate.test_witness();
+        let mut recorded = Vec::new();
+        for (table, branch, leaves) in [
+            // The arms of the terminal's row: its Files surface and the
+            // filesystem.
+            (TenantTable::Terminal, Branch::Standalone, true),
+            (TenantTable::Terminal, Branch::Filesystem, true),
+            // An arm of the terminal's read row, and none of this one.
+            (TenantTable::Terminal, Branch::NoFiles, false),
+            // The arms of the workspace's row that run no operation: the
+            // refusal of another registered root, and the filesystem
+            // outside every root.
+            (TenantTable::Workspace, Branch::FsOtherRoot, true),
+            (TenantTable::Workspace, Branch::FsOutside, true),
+            // Its arms that run one.
+            (TenantTable::Workspace, Branch::Workspace, false),
+            (TenantTable::Workspace, Branch::FsInside, false),
+            // An arm of the terminal's row, and none of the workspace's.
+            (TenantTable::Workspace, Branch::Standalone, false),
+        ] {
+            let name = format!("{branch:?} on {table:?}");
+            let response = left_through(&state, table, branch).await;
+            let issued = issued(&response);
+            assert_eq!(
+                issued.ticket,
+                table == TenantTable::Workspace,
+                "{name}: only the workspace's row holds a ticket"
+            );
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .expect("body");
+            if leaves {
+                assert_eq!(status, StatusCode::NO_CONTENT, "{name}");
+                let record = BranchRecord {
+                    table,
+                    verb: Verb::Post,
+                    path: UPLOAD,
+                    branch,
+                    nonce: issued.nonce,
+                };
+                assert_eq!(
+                    log.branches_of(issued.nonce),
+                    std::slice::from_ref(&record),
+                    "{name}"
+                );
+                recorded.push(record);
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+                assert_eq!(
+                    String::from_utf8_lossy(&body),
+                    r#"{"error":"unclassified branch"}"#,
+                    "{name}"
+                );
+                assert_eq!(log.branches_of(issued.nonce), [], "{name}");
+            }
+            assert_eq!(
+                log.branches(),
+                recorded,
+                "{name}: a record of a branch no row let out, or one lost"
+            );
+        }
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(log.admissions(), [], "no way out of a row admits a path");
     }
 }

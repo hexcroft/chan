@@ -134,6 +134,24 @@ impl RouteEffect {
             }
         }
     }
+
+    /// What a request to the row does on `branch`: the effect of the arm a
+    /// mixed row states for it. None where the row states no arm for the
+    /// branch, and on every row that is not mixed.
+    pub(crate) fn arm(self, branch: Branch) -> Option<ArmEffect> {
+        match self {
+            Self::Mixed(arms) => arms
+                .iter()
+                .find(|Arm(taken, _)| *taken == branch)
+                .map(|Arm(_, effect)| *effect),
+            Self::Gated(_)
+            | Self::Read
+            | Self::External(_)
+            | Self::Control
+            | Self::Static
+            | Self::HostAdmin => None,
+        }
+    }
 }
 
 /// One arm of a [`RouteEffect::Mixed`] row: the branch a request takes and
