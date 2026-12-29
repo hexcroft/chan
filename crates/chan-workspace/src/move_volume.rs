@@ -12,6 +12,7 @@
 
 use std::io;
 
+use crate::error::{ChanError, Result};
 use crate::file_identity::{FileNumber, Opened};
 use crate::move_intent::Stamp;
 
@@ -38,16 +39,71 @@ pub enum MoveArm {
 }
 
 /// The way one move is carried out, as [`MoveClass::classify`] found it for
-/// its two names at the time of that call.
+/// its two names at the time of that call. The value keeps which move it
+/// was found for and what the call read of the way to its destination, for
+/// the plan of that move to hold the tree to.
 #[derive(Debug)]
 pub struct MoveClass {
     pub(crate) arm: MoveArm,
+    /// The source the class was found for, a root-relative path as it is
+    /// stored.
+    pub(crate) from: String,
+    /// The destination the class was found for, spelled as `from` is.
+    pub(crate) to: String,
+    /// The read of the workspace root's volume the class was judged by.
+    pub(crate) root: RawDomain,
+    /// How much of the path of the destination's folder existed, in bytes
+    /// of `to`: the end of the nearest folder on the way to the
+    /// destination that was there, zero for the root. Every folder past it
+    /// was made since, and was never read.
+    pub(crate) ancestor: usize,
 }
 
 impl MoveClass {
     /// How the move is carried out.
     pub fn arm(&self) -> MoveArm {
         self.arm
+    }
+}
+
+/// The entry a move is planned for, as its record names it: the workspace
+/// root the plan ran under, by what names that root in a record and by its
+/// directory's whole number, and the entry's own whole number, on the
+/// root's device or volume.
+#[derive(Clone, Debug)]
+pub struct MoveWitness {
+    pub(crate) root: RootFields,
+    pub(crate) root_number: FileNumber,
+    pub(crate) entry: FileNumber,
+}
+
+impl MoveWitness {
+    /// The witness of the entry numbered `entry` under the workspace root
+    /// whose volume reads as `root` and whose directory is numbered
+    /// `root_number`. An error where a record cannot name that root
+    /// ([`RootFields::live`]), and where the entry is not on the root's
+    /// device or volume: a record puts the entry it moves there.
+    pub(crate) fn capture(
+        root: &RawDomain,
+        root_number: FileNumber,
+        entry: FileNumber,
+    ) -> Result<Self> {
+        let Some(fields) = RootFields::live(root, &root_number) else {
+            return Err(ChanError::Io(
+                "the workspace root is on a volume no move record can name".to_string(),
+            ));
+        };
+        if entry.device() != root_number.device() {
+            return Err(ChanError::Io(format!(
+                "the entry numbered {entry} is not on the device of the workspace root, numbered \
+                 {root_number}"
+            )));
+        }
+        Ok(Self {
+            root: fields,
+            root_number,
+            entry,
+        })
     }
 }
 

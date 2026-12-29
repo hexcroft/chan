@@ -2,18 +2,29 @@
 // a crash at any point leaves recoverable, from the records it keeps in the
 // workspace's editor store.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::{FileStat, Workspace};
+use super::{FileStat, RenameDestination, RenamePlan, Workspace, RECOVERY_RECORD_LIMIT};
 use crate::error::{ChanError, Result};
-use crate::file_identity::{open_entry_at, EntryAt, FileJudgment, FileNumber, Opened};
+use crate::file_identity::{dir_node, open_entry_at, EntryAt, FileJudgment, FileNumber, Opened};
 use crate::fs_ops::{self, map_cap_err, WriteFailure};
-use crate::move_intent::{Landed, MoveStore};
-use crate::move_volume::{
-    classify_walks, root_matches, stamp_proves, Classified, MoveArm, MoveClass, RawDomain,
-    RootFields,
+use crate::move_intent::{
+    mint_id, Landed, LiveOwner, MoveIntent, MoveStore, OpenParts, PrivateRole, SourceImage,
+    Standing,
 };
-use crate::rooted_fs::{Observation, RootedFs, StagedWrite, Unobserved, Unproved, Way, WayEnd};
+pub use crate::move_intent::{PartKind, SourceKind, SourceState};
+use crate::move_private::{end_sealed, folder_of, look_named, names_gone, remove_own, NameAt};
+#[cfg(unix)]
+use crate::move_private::{make_placeholder, OwnedPlaceholder, Placeholder};
+use crate::move_volume::{
+    classify_walks, root_matches, same_domain, stamp_proves, Classified, MoveArm, MoveClass,
+    MoveWitness, RawDomain, RootFields,
+};
+use crate::rooted_fs::{
+    EntryObservation, Observation, RootedFs, StagedWrite, Unobserved, Unproved, Way, WayEnd,
+};
+use crate::sidecar_store::Outcome;
 
 impl Workspace {
     /// The records of this workspace's moves, kept in its editor store
@@ -30,6 +41,211 @@ impl Workspace {
         }
         let records = Arc::clone(self.editor_store()?);
         Ok(self.move_store.get_or_init(|| MoveStore::open(records)))
+    }
+
+    /// Plan the move `rename` planned, whose class is `class`
+    /// ([`MoveClass::classify`] of the same two paths): decide whether it
+    /// is carried out as a recorded move, and if so witness its entry and
+    /// reserve its private names.
+    ///
+    /// The plan's [`arm`](MovePlan::arm) is [`MoveArm::Fallback`], and the
+    /// call looks at nothing more and syncs nothing, where `class` is the
+    /// fallback, where the two paths are the same path, and where the
+    /// destination is the source itself under a name that does not change
+    /// how the entry's name is stored (on Unix a hard link to the source,
+    /// or a folder spelled in another case with the name unchanged): such
+    /// a move is renamed as any entry is, and takes no record.
+    ///
+    /// Otherwise the folder that holds the destination's name is walked to
+    /// from the root with no link followed. It must be the folder `rename`
+    /// recorded, and the nearest folder on the way that was there when the
+    /// class was found, with every folder past it, which was not, must lie
+    /// in the volume the class was judged by: anything else is
+    /// [`ChanError::WriteConflict`], the tree having changed since. On
+    /// Unix the destination's folder and every directory above it up
+    /// to the workspace root are then synced, so that folders made for the
+    /// move are on stable storage before a record names them. The source
+    /// is observed: found by its exact spelling on two walks that follow
+    /// no link, in the root's volume
+    /// ([`ChanError::WriteConflict`] where it is not found so), and its
+    /// whole number is kept with the root's and with the numbers of the
+    /// two folders. Private names are reserved, as names
+    /// alone: for a regular file on Unix one in the source's folder and one
+    /// in the destination's, and a spare in the source's folder where the
+    /// move changes only the stored case of the name; for any other entry
+    /// whose move changes only that case, one in the source's folder; and
+    /// none otherwise. A name a record of the store already holds is never
+    /// reserved. A store with a record that cannot be read refuses the
+    /// plan where the plan reserves a name; a plan that reserves none does
+    /// not read the store, and its seal is refused instead.
+    ///
+    /// The call writes no record and makes no file or folder; beyond the
+    /// syncs it changes nothing, and it holds no handle when it returns.
+    /// The plan is of the tree as this call saw it:
+    /// [`MovePlan::seal`] checks it again.
+    pub fn plan_move(&self, class: &MoveClass, rename: &RenamePlan) -> Result<MovePlan> {
+        let fs = &self.fs;
+        let look = &rename.look;
+        let from_path = fs_ops::validate_rel(rename.from_path())?;
+        let to_path = fs_ops::validate_rel(rename.to_path())?;
+        let from = fs_ops::rel_path_text(&from_path);
+        let to = fs_ops::rel_path_text(&to_path);
+        let reached = |point: std::io::Result<()>, doing: &str| {
+            point.map_err(|error| {
+                ChanError::io_with_context(error, format!("planning the move of {from}: {doing}"))
+            })
+        };
+        reached(
+            move_point!(fs.root(), &from, Classified(class.arm)),
+            "taking its class",
+        )?;
+        if class.from != from || class.to != to {
+            return Err(ChanError::Io(format!(
+                "the class given is of the move of {} to {}, not of {from} to {to}",
+                class.from, class.to
+            )));
+        }
+        if class.arm == MoveArm::Fallback || look.is_noop() {
+            return Ok(MovePlan::unrecorded(from, to));
+        }
+        let case_only = fs.is_case_change(look)?;
+        if !case_only && look.destination() != RenameDestination::Absent {
+            return Ok(MovePlan::unrecorded(from, to));
+        }
+        let folder = look.is_folder();
+        let changed = || ChanError::WriteConflict {
+            current_mtime_ns: None,
+        };
+
+        // The root's handle and the number read at its open, as one view.
+        let (root, root_number) = fs.root_held();
+        let (from_dirs, to_dirs) = (folder_of(&from), folder_of(&to));
+        let way = fs
+            .pass_way(&root, to_dirs)
+            .map_err(|error| map_cap_err(error, &to_path))?;
+        if way.end != WayEnd::Whole {
+            return Err(changed());
+        }
+        let parent = way.passed.last().map_or(&*root, |passed| &passed.dir);
+        let reached_folder = dir_node(parent).map_err(|error| map_cap_err(error, &to_path))?;
+        if reached_folder != look.folder() {
+            return Err(changed());
+        }
+        // The nearest folder the class found, which a mount may cover
+        // since, and every folder past it, which was made since.
+        for passed in way.passed.iter().filter(|at| at.upto >= class.ancestor) {
+            let read = domain_of(fs, &to_dirs[..passed.upto], &passed.dir)?;
+            if !same_domain(&class.root, &read) {
+                return Err(changed());
+            }
+        }
+        #[cfg(unix)]
+        {
+            let top = fs.climb_top();
+            let climb = fs_ops::climb(parent, Some(top));
+            match climb.end {
+                fs_ops::ClimbEnd::Met => {}
+                fs_ops::ClimbEnd::TreeTop => {
+                    return Err(ChanError::Io(format!(
+                        "the folder of {to} is no longer under the workspace root"
+                    )))
+                }
+                fs_ops::ClimbEnd::Failed(error) => {
+                    let context = format!("opening a folder above {to} to sync it");
+                    return Err(ChanError::io_with_context(error, context));
+                }
+            }
+            // The folder itself, then each directory above it: the path of
+            // each is the folder of the path before it.
+            let mut synced = to_dirs;
+            for dir in std::iter::once(parent).chain(&climb.dirs) {
+                reached(
+                    move_point!(fs.root(), synced, ParentChainSync),
+                    "syncing the folders on the way to its destination",
+                )?;
+                fs_ops::sync_dir_observed(dir).map_err(|error| {
+                    ChanError::Io(format!(
+                        "planning the move of {from}: syncing the folder {synced:?} on the way \
+                         to its destination: {error}"
+                    ))
+                })?;
+                synced = folder_of(synced);
+            }
+            fs_ops::climb_still_meets(parent, top, &climb.dirs, &to_path)?;
+        }
+        reached(
+            move_point!(fs.root(), &from, Planned),
+            "observing its source",
+        )?;
+
+        let entry = match fs.observe_entry(&from, folder) {
+            EntryObservation::Found(number) => number,
+            EntryObservation::Unproved(_) => return Err(changed()),
+            EntryObservation::Unobserved(error) => return Err(error),
+        };
+        let Some(root_number) = root_number else {
+            return Err(ChanError::Io(format!(
+                "planning the move of {from}: the workspace root answered no file number when \
+                 it was opened"
+            )));
+        };
+        let witness = MoveWitness::capture(&class.root, root_number, entry).map_err(|error| {
+            ChanError::Io(format!(
+                "planning the move of {from}: witnessing its source: {error}"
+            ))
+        })?;
+        let source_way = fs
+            .pass_way(&root, from_dirs)
+            .map_err(|error| map_cap_err(error, &from_path))?;
+        if source_way.end != WayEnd::Whole {
+            return Err(changed());
+        }
+        let source_parent = source_way.passed.last();
+        let source_parent = source_parent.map_or(&*root, |passed| &passed.dir);
+        let parents = (
+            fs.dir_number(from_dirs, source_parent)
+                .map_err(|error| map_cap_err(error, &from_path))?,
+            fs.dir_number(to_dirs, parent)
+                .map_err(|error| map_cap_err(error, &to_path))?,
+        );
+
+        let file = cfg!(unix) && !folder;
+        let (private_leaf, probe_leaf, case_spare) = if file || case_only {
+            let store = self.move_store()?;
+            #[cfg(any(test, feature = "test-hooks"))]
+            let _scope = crate::move_hooks::scoped(fs.root(), &from);
+            let unread = std::cell::RefCell::new(None);
+            let taken = |leaf: &str| match store.name_taken(leaf) {
+                Ok(taken) => taken,
+                Err(error) => {
+                    unread.borrow_mut().get_or_insert(error);
+                    false
+                }
+            };
+            let reserve = |wanted: bool| wanted.then(|| fs_ops::reserve_name(&taken));
+            let names = (reserve(true), reserve(file), reserve(file && case_only));
+            if let Some(error) = unread.into_inner() {
+                return Err(error);
+            }
+            names
+        } else {
+            (None, None, None)
+        };
+        Ok(MovePlan {
+            from,
+            to,
+            sealing: Some(Sealing {
+                folder,
+                case_only,
+                domain: class.root.clone(),
+                witness,
+                parents,
+                private_leaf,
+                probe_leaf,
+                case_spare,
+                nonce: NEXT_PLAN.fetch_add(1, Ordering::Relaxed),
+            }),
+        })
     }
 }
 
@@ -66,9 +282,6 @@ impl MoveClass {
         let to_path = fs_ops::validate_rel(to)?;
         let from = fs_ops::rel_path_text(&from_path);
         let to = fs_ops::rel_path_text(&to_path);
-        let fallback = MoveClass {
-            arm: MoveArm::Fallback,
-        };
         let absent = || {
             let error = std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -80,6 +293,13 @@ impl MoveClass {
         fs.ensure_root_available()?;
         let root = fs.dir();
         let root_domain = domain_of(fs, "", &*root)?;
+        let class = |arm: MoveArm, ancestor: usize| MoveClass {
+            arm,
+            from: from.clone(),
+            to: to.clone(),
+            root: root_domain.clone(),
+            ancestor,
+        };
 
         let (from_dirs, from_leaf) = from.rsplit_once('/').unwrap_or(("", &from));
         let way = fs
@@ -89,7 +309,7 @@ impl MoveClass {
             return Err(absent());
         }
         let Some(mut from_domains) = passed_domains(fs, from_dirs, &way)? else {
-            return Ok(fallback);
+            return Ok(class(MoveArm::Fallback, 0));
         };
         let folder = way.passed.last().map_or(&*root, |passed| &passed.dir);
         let opened = open_entry_at(folder, std::ffi::OsStr::new(from_leaf)).map_err(|error| {
@@ -97,7 +317,7 @@ impl MoveClass {
         })?;
         match opened {
             EntryAt::Absent => return Err(absent()),
-            EntryAt::Other => return Ok(fallback),
+            EntryAt::Other => return Ok(class(MoveArm::Fallback, 0)),
             EntryAt::File(handle) | EntryAt::Directory(handle) => {
                 from_domains.push(domain_of(fs, &from, &handle)?);
             }
@@ -109,8 +329,9 @@ impl MoveClass {
             .pass_way(&root, to_dirs)
             .map_err(|error| map_cap_err(error, &to_path))?;
         let Some(to_domains) = passed_domains(fs, to_dirs, &way)? else {
-            return Ok(fallback);
+            return Ok(class(MoveArm::Fallback, 0));
         };
+        let ancestor = way.passed.last().map_or(0, |passed| passed.upto);
         drop(way);
 
         let arm = match classify_walks(&root_domain, &from_domains, &to_domains) {
@@ -126,7 +347,7 @@ impl MoveClass {
         };
         #[cfg(any(test, feature = "test-hooks"))]
         let arm = crate::move_hooks::forced_class(fs.root(), &from).unwrap_or(arm);
-        Ok(MoveClass { arm })
+        Ok(class(arm, ancestor))
     }
 }
 
@@ -426,6 +647,1021 @@ impl PublishedFile {
     pub fn number(&self) -> Option<FileNumber> {
         self.number
     }
+}
+
+/// Tells one plan of a move from every other of this process, so that
+/// evidence is sealed only by the plan it was read for.
+static NEXT_PLAN: AtomicU64 = AtomicU64::new(0);
+
+/// The id a record built only to be checked or measured is given: no
+/// record is written under it.
+const UNSEALED_ID: &str = "00000000000000000000000000000000";
+
+/// The plan of one move ([`Workspace::plan_move`]): how the move is
+/// carried out and, for a recorded move, what the plan saw of its entry,
+/// of the two folders and of the root, with the private names reserved for
+/// it. It holds no handle and no record, and nothing on disk stands for
+/// it: a plan that is dropped leaves nothing behind.
+#[derive(Debug)]
+pub struct MovePlan {
+    /// The source and the destination, root-relative as they are stored.
+    from: String,
+    to: String,
+    /// What a recorded move seals; `None` for a move that takes no record.
+    sealing: Option<Sealing>,
+}
+
+/// What the plan of a recorded move saw and reserved.
+#[derive(Debug)]
+struct Sealing {
+    folder: bool,
+    case_only: bool,
+    /// The read of the root's volume the move's class was judged by.
+    domain: RawDomain,
+    witness: MoveWitness,
+    /// The whole numbers of the source's folder and of the destination's.
+    parents: (FileNumber, FileNumber),
+    private_leaf: Option<String>,
+    probe_leaf: Option<String>,
+    case_spare: Option<String>,
+    nonce: u64,
+}
+
+/// Everything a move carries beside its entry, as its caller found it: the
+/// document histories, the files the editor represents and the files of
+/// the editor store that go with them. It can also declare store entries
+/// renamed where they stand, and a name the root of the histories goes
+/// through on its way: no move carries either, and a manifest that
+/// declares one is refused. Every path is relative to the workspace root,
+/// or to the store's root for a store entry, spelled as it is stored;
+/// every `path` is the move's source or lies under it, and its `new_path`
+/// is the same path under the destination. Each list is sorted as a move
+/// record keeps it ([`MovePlan::read_sources`] says what is refused).
+#[derive(Clone, Debug, Default)]
+pub struct MoveManifest {
+    /// The document histories the move carries, sorted by `path`.
+    pub lineages: Vec<MovedLineage>,
+    /// The files the move represents, sorted by `path`: one for each
+    /// history, a document, and one for each scene, a drawing.
+    pub sources: Vec<MoveSource>,
+    /// The files of the editor store the move carries, sorted by `path`
+    /// and then by part.
+    pub files: Vec<MovedPart>,
+    /// Store entries declared as renamed where they stand, in the place
+    /// of being carried file by file: a parent before what lies under it
+    /// and then by name. [`MovePlan::read_sources`] refuses a manifest
+    /// that declares one.
+    pub aliases: Vec<MoveAlias>,
+    /// A name declared for the root of the histories to go through
+    /// between its name at the source and its name at the destination:
+    /// one path component. [`MovePlan::read_sources`] refuses a manifest
+    /// that declares one.
+    pub lineage_tmp: Option<String>,
+}
+
+/// One document history a move carries.
+#[derive(Clone, Debug)]
+pub struct MovedLineage {
+    /// The document's path at the source.
+    pub path: String,
+    /// The history's epoch: 32 lowercase hex digits.
+    pub epoch: String,
+    /// The document's path at the destination.
+    pub new_path: String,
+}
+
+/// One file a move represents: a document or a drawing the editor keeps
+/// state for.
+#[derive(Clone, Debug)]
+pub struct MoveSource {
+    /// The file's path at the source.
+    pub path: String,
+    /// The file's path at the destination.
+    pub new_path: String,
+    /// Whether the file is a document or a drawing.
+    pub kind: SourceKind,
+    /// How the editor held the file.
+    pub state: SourceState,
+    /// The image the caller vouches for the file by, where it has one. The
+    /// move is then sealed with the file as observed only where the
+    /// observation proves this very image, and with this image otherwise.
+    pub vouched: Option<Landed>,
+}
+
+/// One file of the editor store a move carries.
+#[derive(Clone, Debug)]
+pub struct MovedPart {
+    /// The path of the document or drawing the file belongs to, at the
+    /// source.
+    pub path: String,
+    /// That path at the destination.
+    pub new_path: String,
+    /// Which file of the store it is.
+    pub part: PartKind,
+    /// The SHA-256 and the length in bytes of the file before the move.
+    pub before: ([u8; 32], u64),
+    /// The SHA-256 and the length in bytes of the file after the move.
+    pub after: ([u8; 32], u64),
+    /// The path the file records as its own, as the file spells it, where
+    /// the move rewrites it.
+    pub old_token: Option<String>,
+}
+
+/// One entry of the editor store a manifest declares as renamed where it
+/// stands. No move renames one: [`MovePlan::read_sources`] refuses a
+/// manifest that declares any.
+#[derive(Clone, Debug)]
+pub struct MoveAlias {
+    /// The name the entry is declared to have before the move, relative
+    /// to the store's root.
+    pub from: String,
+    /// The name it is declared to take, in the same directory.
+    pub to: String,
+    /// The name it is declared to go through between the two: one path
+    /// component, of that directory.
+    pub tmp: String,
+}
+
+/// What [`MovePlan::read_sources`] read for one plan: the manifest, found
+/// valid, and what each file it represents is sealed as. It holds no
+/// handle and stands for nothing on disk: dropped, it leaves nothing
+/// behind. Only the plan it was read for seals it.
+#[derive(Debug)]
+pub struct SourceEvidence {
+    manifest: MoveManifest,
+    /// One for each source of the manifest, in its sequence.
+    sources: Vec<SourceImage>,
+    nonce: u64,
+}
+
+impl MovePlan {
+    /// The plan of a move that takes no record.
+    fn unrecorded(from: String, to: String) -> Self {
+        Self {
+            from,
+            to,
+            sealing: None,
+        }
+    }
+
+    /// The refusal of a plan that takes no record to be read for or
+    /// sealed.
+    fn takes_no_record(&self) -> ChanError {
+        ChanError::Io(format!(
+            "the move of {} to {} takes no record: it is renamed as any entry is",
+            self.from, self.to
+        ))
+    }
+
+    /// How the move is carried out: [`MoveArm::Stable`] for a move that is
+    /// recorded, which this plan seals, and [`MoveArm::Fallback`] for one
+    /// that is renamed as any entry is, which this plan refuses to read
+    /// for and to seal.
+    pub fn arm(&self) -> MoveArm {
+        match self.sealing {
+            Some(_) => MoveArm::Stable,
+            None => MoveArm::Fallback,
+        }
+    }
+
+    /// The private names reserved for the move, as paths relative to the
+    /// workspace root: the one in the source's folder, the one in the
+    /// destination's, then the spare in the source's folder, each where
+    /// the plan reserved one. Nothing is at any of them yet.
+    pub fn reserved(&self) -> Vec<String> {
+        let Some(sealing) = &self.sealing else {
+            return Vec::new();
+        };
+        let (source, destination) = (folder_of(&self.from), folder_of(&self.to));
+        let names = [
+            (source, &sealing.private_leaf),
+            (destination, &sealing.probe_leaf),
+            (source, &sealing.case_spare),
+        ];
+        let under = |(folder, leaf): (&str, &Option<String>)| {
+            let leaf = leaf.as_ref()?;
+            Some(if folder.is_empty() {
+                leaf.clone()
+            } else {
+                format!("{folder}/{leaf}")
+            })
+        };
+        names.into_iter().filter_map(under).collect()
+    }
+
+    /// Read what the move is sealed with: check `manifest`, observe every
+    /// file it represents, and measure the records the move can write.
+    ///
+    /// In this order, and nothing is read before the manifest is found
+    /// valid. The manifest is refused where a move record of it would be
+    /// refused by a reader: a path not spelled as it is stored, a path
+    /// that is not the source or under it, a new path that is not that
+    /// path under the destination, a list out of its sequence or with a
+    /// path twice, a history without a document as its source, a scene
+    /// without a drawing as its source, an epoch or a name of the wrong
+    /// shape. It is also refused where a journal is carried without the
+    /// record of its document, and where it declares any store entry
+    /// renamed where it stands (`aliases`) or a name the root of the
+    /// histories goes through (`lineage_tmp`): no move carries either.
+    ///
+    /// Then each represented file is observed once
+    /// ([`Landed::observe`]): read whole, by its exact spelling, in the
+    /// root's volume. A file with no vouched image must be read, and must
+    /// be on the device of the workspace root. A file with one is sealed
+    /// as read where the observation proves that image, and as the image
+    /// otherwise, whatever the observation found; an image that is not of
+    /// an entry of this workspace root is refused.
+    ///
+    /// Last, the move is refused
+    /// ([`ChanError::WriteTooLarge`]) where its open record with every
+    /// history landed, its done record, or a held envelope of it with a
+    /// draft for every represented path would be longer than a record may
+    /// be.
+    ///
+    /// The call writes no record, makes no file and syncs nothing, and the
+    /// value it answers holds no handle. A plan that takes no record
+    /// ([`arm`](Self::arm)) refuses.
+    pub fn read_sources(
+        &self,
+        workspace: &Workspace,
+        manifest: MoveManifest,
+    ) -> Result<SourceEvidence> {
+        let Some(sealing) = &self.sealing else {
+            return Err(self.takes_no_record());
+        };
+        let fs = &workspace.fs;
+        let refused = |why: &str| {
+            ChanError::Io(format!(
+                "the manifest of the move of {} to {} is refused: {why}",
+                self.from, self.to
+            ))
+        };
+        if let Some(why) = Self::misplaced(&manifest) {
+            return Err(refused(why));
+        }
+        // A record of the manifest with nothing read yet: what a reader
+        // would refuse of it is refused here.
+        let unread = SourceImage {
+            stamp: sealing.witness.root_number.stamp(),
+            len: 0,
+            sha256: [0; 32],
+        };
+        let unread = vec![unread; manifest.sources.len()];
+        let draft = MoveIntent::open(&self.parts(sealing, UNSEALED_ID, &manifest, &unread, 0))
+            .map_err(refused)?;
+        drop(unread);
+
+        let mut sources = Vec::with_capacity(manifest.sources.len());
+        for source in &manifest.sources {
+            move_point!(fs.root(), &source.path, SourceLook).map_err(|error| {
+                let context = format!("observing the represented file {}", source.path);
+                ChanError::io_with_context(error, context)
+            })?;
+            let observed = Landed::observe(workspace, &source.path);
+            sources.push(sealing.sealed(source, &observed)?);
+        }
+
+        let longest = draft.longest_record(&sources).map_err(refused)?;
+        if longest > RECOVERY_RECORD_LIMIT {
+            return Err(ChanError::WriteTooLarge {
+                kind: "move record",
+                size: longest,
+                limit: RECOVERY_RECORD_LIMIT,
+            });
+        }
+        Ok(SourceEvidence {
+            manifest,
+            sources,
+            nonce: sealing.nonce,
+        })
+    }
+
+    /// Why `manifest` is refused by a rule a reader of a record does not
+    /// ask, or `None`: a journal carried without its document's record,
+    /// any entry of the store declared as renamed where it stands, and a
+    /// name declared for the root of the histories to go through.
+    fn misplaced(manifest: &MoveManifest) -> Option<&'static str> {
+        let of = |kind: PartKind| manifest.files.iter().filter(move |part| part.part == kind);
+        let documents: std::collections::HashSet<&str> = of(PartKind::Document)
+            .map(|part| part.path.as_str())
+            .collect();
+        if !of(PartKind::Journal).all(|part| documents.contains(part.path.as_str())) {
+            return Some("a journal is carried without the record of its document");
+        }
+        if !manifest.aliases.is_empty() {
+            return Some("it renames an entry of the store where it stands, which no move carries");
+        }
+        if manifest.lineage_tmp.is_some() {
+            return Some(
+                "it takes the root of its histories through a name on its way, which no move \
+                 carries",
+            );
+        }
+        None
+    }
+
+    /// What the open record of this move is built from, with `sources` as
+    /// what each file `manifest` represents is sealed as.
+    fn parts<'a>(
+        &'a self,
+        sealing: &'a Sealing,
+        intent_id: &'a str,
+        manifest: &'a MoveManifest,
+        sources: &'a [SourceImage],
+        created_at: u64,
+    ) -> OpenParts<'a> {
+        OpenParts {
+            intent_id,
+            src: &self.from,
+            dst: &self.to,
+            folder: sealing.folder,
+            case_only: sealing.case_only,
+            witness: &sealing.witness,
+            parents: sealing.parents,
+            private_leaf: sealing.private_leaf.as_deref(),
+            probe_leaf: sealing.probe_leaf.as_deref(),
+            case_spare: sealing.case_spare.as_deref(),
+            manifest,
+            sources,
+            created_at,
+        }
+    }
+
+    /// Seal the move: write its open record and, for a regular file on
+    /// Unix, make its placeholder and record that placeholder's witness.
+    /// `evidence` is what [`read_sources`](Self::read_sources) of this
+    /// very plan answered; it may have aged, and no represented file is
+    /// read again: a file that changed since is sealed as it was read.
+    ///
+    /// In this order:
+    ///
+    /// 1. What the plan saw must still stand: the evidence is this plan's;
+    ///    the folder of the source and the folder of the destination,
+    ///    walked to with no link followed, are the directories the plan
+    ///    numbered; and the source's name holds the entry the plan
+    ///    numbered. Anything else is `Unsealed`
+    ///    ([`ChanError::WriteConflict`] for a tree that changed), with
+    ///    nothing written.
+    /// 2. The move is given an id no value of this process owns, and is
+    ///    owned by the value answered from here on.
+    /// 3. Its open record is created in the workspace's editor store with
+    ///    the next place in the store's sequence
+    ///    ([`MoveStore`]): synced in a temporary, given its name only
+    ///    while nothing has it, its directory and the store's root synced
+    ///    (on Unix), and read back. A record that was not written is
+    ///    `Unsealed`; one that may be written is `Uncertain`.
+    ///
+    /// A folder, and every entry off Unix, is sealed there. For a regular
+    /// file on Unix:
+    ///
+    /// 4. The placeholder is made at the private name in the source's
+    ///    folder, or at the spare where the move changes only the stored
+    ///    case of the name: an empty file with no permission bits, by a
+    ///    create that takes the name only while nothing has it. A name
+    ///    that holds an entry is another program's: it is left untouched,
+    ///    and the seal ends as below
+    ///    ([`ChanError::PathAlreadyExists`] naming it).
+    /// 5. The placeholder is synced, its folder is synced, and its name
+    ///    must hold the file its handle made.
+    /// 6. The open record is replaced, only over its own bytes, by one
+    ///    that holds the placeholder's whole number, with the same syncs
+    ///    as its creation. A replacement that is not done is tried once
+    ///    more, which proves a record that was written and writes one that
+    ///    was not.
+    ///
+    /// A seal that fails after its open record was written ends itself in
+    /// the same call: its own placeholder is unlinked while its name still
+    /// holds the file the handle made, the folder is synced and the name
+    /// looked at again, and then the open record is removed, its absence
+    /// synced. Where all of that is done the answer is `Unsealed`, and
+    /// nothing of the move is on disk. Where any of it is not, the answer
+    /// is `Uncertain` with the sealed value, which keeps the placeholder's
+    /// handle while the record does not witness it:
+    /// [`SealedMove::unwind`] ends it later, or dropping it leaves it to
+    /// recovery.
+    ///
+    /// `Ok` is a move whose open record is at its name, durably on Unix,
+    /// with its placeholder witnessed where it has one. A plan that takes
+    /// no record ([`arm`](Self::arm)) is `Unsealed`.
+    pub fn seal(
+        self,
+        workspace: &Workspace,
+        evidence: SourceEvidence,
+    ) -> std::result::Result<SealedMove, MoveFault> {
+        let Some(sealing) = &self.sealing else {
+            return Err(MoveFault::Unsealed(self.takes_no_record()));
+        };
+        let fs = &workspace.fs;
+        let source_folder = match sealing.stands(fs, &self.from, &self.to, &evidence) {
+            Ok(folder) => folder,
+            Err(error) => return Err(MoveFault::Unsealed(error)),
+        };
+        let store = match workspace.move_store() {
+            Ok(store) => store,
+            Err(error) => return Err(MoveFault::Unsealed(error)),
+        };
+        let (intent_id, owner) = loop {
+            let minted = mint_id();
+            if let Some(owner) = store.own(&minted) {
+                break (minted, owner);
+            }
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let created_at = now.map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+        let parts = self.parts(
+            sealing,
+            &intent_id,
+            &evidence.manifest,
+            &evidence.sources,
+            created_at,
+        );
+        let mut open = match MoveIntent::open(&parts) {
+            Ok(open) => open,
+            Err(why) => {
+                return Err(MoveFault::Unsealed(ChanError::Io(format!(
+                    "the move of {} to {} is not sealed: {why}",
+                    self.from, self.to
+                ))))
+            }
+        };
+        let written = store.seal_open(&mut open);
+        let sealed = SealedMove {
+            open,
+            unproved: None,
+            _owner: owner,
+            #[cfg(unix)]
+            placeholder: None,
+        };
+        match written {
+            Outcome::Done(()) => {}
+            Outcome::NotDone(error) => return Err(MoveFault::Unsealed(error)),
+            Outcome::Unknown(error) => {
+                return Err(MoveFault::Uncertain {
+                    error,
+                    sealed: Box::new(sealed),
+                })
+            }
+        }
+        #[cfg(unix)]
+        let sealed = sealed.with_placeholder(fs, store, &source_folder)?;
+        drop(source_folder);
+        Ok(sealed)
+    }
+}
+
+impl Sealing {
+    /// What the represented file `source` is sealed as, `observed` being
+    /// its one observation: the file as read, or the image its caller
+    /// vouches for it by where the observation does not prove that image.
+    fn sealed(&self, source: &MoveSource, observed: &Observed) -> Result<SourceImage> {
+        let path = &source.path;
+        let root_number = &self.witness.root_number;
+        if let Some(vouched) = &source.vouched {
+            if observed.against(vouched) != Proof::Proved {
+                // The image is carried as it was vouched for. A record
+                // puts every file it names on the device of its root, so
+                // the image must be of an entry of this root, and is
+                // stamped with the root's device as it is numbered now.
+                let recorded = vouched.root.as_ref();
+                let rooted = vouched.rooted
+                    && recorded.is_some_and(|root| root_matches(root, &self.domain, root_number));
+                if !rooted {
+                    return Err(ChanError::Io(format!(
+                        "the image vouched for {path} is not of an entry of this workspace root"
+                    )));
+                }
+                let mut stamp = root_number.stamp();
+                stamp.id.clone_from(&vouched.stamp.id);
+                return Ok(SourceImage {
+                    stamp,
+                    len: vouched.size(),
+                    sha256: vouched.sha256(),
+                });
+            }
+        }
+        let read = match &observed.observation {
+            Observation::Read(read) => read,
+            Observation::Unproved(why) => {
+                return Err(ChanError::Io(format!(
+                    "the represented file {path} is not sealed: its observation found {}",
+                    found(*why)
+                )))
+            }
+            Observation::Unobserved(_, error) => {
+                return Err(ChanError::Io(format!(
+                    "the represented file {path} is not sealed: it was not observed: {error}"
+                )))
+            }
+        };
+        if read.number.device() != root_number.device() {
+            return Err(ChanError::Io(format!(
+                "the represented file {path} is not sealed: it is not on the device of the \
+                 workspace root"
+            )));
+        }
+        Ok(SourceImage {
+            stamp: read.number.stamp(),
+            len: read.stat.size,
+            sha256: read.sha256,
+        })
+    }
+
+    /// Check, for a seal, that what this plan saw still stands, and answer
+    /// the folder that holds the source's name, opened as the directory
+    /// the plan numbered: `evidence` was read for this plan; the folders
+    /// of `from` and of `to` are the directories the plan numbered
+    /// ([`sealed_folder`]); and the name `from` holds the entry the plan
+    /// numbered. No represented file is read.
+    fn stands(
+        &self,
+        fs: &RootedFs,
+        from: &str,
+        to: &str,
+        evidence: &SourceEvidence,
+    ) -> Result<cap_std::fs::Dir> {
+        let looked = |error: std::io::Error| {
+            ChanError::io_with_context(error, format!("checking the source {from} before its seal"))
+        };
+        move_point!(fs.root(), from, SealCheck).map_err(looked)?;
+        if evidence.nonce != self.nonce {
+            return Err(ChanError::Io(format!(
+                "the evidence given for the move of {from} was read for another plan"
+            )));
+        }
+        let source_folder = sealed_folder(fs, folder_of(from), self.parents.0)?;
+        drop(sealed_folder(fs, folder_of(to), self.parents.1)?);
+        let source = NameAt {
+            fs,
+            parent: &source_folder,
+            rel: from,
+        };
+        let named = look_named(&source).map_err(looked)?;
+        if named.map(|(number, _)| number) != Some(self.witness.entry) {
+            return Err(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            });
+        }
+        Ok(source_folder)
+    }
+}
+
+/// Open the folder at `dirs`, a root-relative path of directories, as the
+/// directory a move numbered `sealed`: walked to with no link followed
+/// ([`RootedFs::open_folder_exact`]), its whole number the one given. A
+/// path that leads to no folder, or to another directory, is
+/// [`ChanError::WriteConflict`].
+fn sealed_folder(fs: &RootedFs, dirs: &str, sealed: FileNumber) -> Result<cap_std::fs::Dir> {
+    match fs.open_folder_exact(dirs) {
+        Ok(Some((folder, number))) if number == sealed => Ok(folder),
+        Ok(_) => Err(ChanError::WriteConflict {
+            current_mtime_ns: None,
+        }),
+        Err(error) => {
+            let folder = if dirs.is_empty() {
+                "the workspace root"
+            } else {
+                dirs
+            };
+            let context = format!("opening {folder} as a folder of a move");
+            Err(ChanError::io_with_context(error, context))
+        }
+    }
+}
+
+/// A move whose open record was written ([`MovePlan::seal`]), and that no
+/// rename has taken yet. The value owns its move in this process for as
+/// long as it lives: no other value is given the move meanwhile, and
+/// dropping it, alone or inside the fault that carries it, leaves the move
+/// to recovery with its record and whatever it made as they are.
+#[derive(Debug)]
+pub struct SealedMove {
+    /// The open record as this value last knew it written.
+    open: MoveIntent,
+    /// The record that takes its place, where the write of it is not
+    /// proved: the name may hold either.
+    unproved: Option<MoveIntent>,
+    _owner: LiveOwner,
+    /// The placeholder this value made, kept while no proved record
+    /// witnesses it: its handle is the only proof that the file is this
+    /// move's.
+    #[cfg(unix)]
+    placeholder: Option<OwnedPlaceholder>,
+}
+
+/// Why a step of a move did not go through, and what stands of the move.
+#[derive(Debug)]
+pub enum MoveFault {
+    /// The move is not sealed: no record of it is at its name and nothing
+    /// of it is on disk.
+    Unsealed(ChanError),
+    /// The move's record may stand, and with it what the move made: its
+    /// placeholder may be at its private name, or a change of its record
+    /// may be unproved. Nothing may be decided from it.
+    /// [`SealedMove::unwind`] ends the move, and can be called again after
+    /// any failure; it refuses for as long as what it found stands: an
+    /// entry it cannot prove its own at a private name, a source that
+    /// holds nothing. Dropping the value leaves the move to recovery.
+    Uncertain {
+        error: ChanError,
+        sealed: Box<SealedMove>,
+    },
+}
+
+impl SealedMove {
+    /// The move's id: its record is `moves/<id>.json` in the workspace's
+    /// editor store.
+    pub fn intent_id(&self) -> &str {
+        self.open.intent_id()
+    }
+
+    /// End a sealed move no rename of which stands: prove that its entry
+    /// was not moved, remove what it made, and remove its record.
+    ///
+    /// In this order, each step trusting no earlier answer:
+    ///
+    /// 1. The record's name is read strictly. A name that holds nothing
+    ///    goes straight to the last step; one that holds anything but a
+    ///    record of this value refuses.
+    /// 2. The proof, by looks alone. The two folders, walked to with no
+    ///    link followed, are the directories the record seals, the
+    ///    destination's whether or not a private name is sealed in it. The
+    ///    destination, observed, is not the sealed entry. The source,
+    ///    observed, holds an entry: the sealed one or another program's. Each
+    ///    private name holds nothing or what this move put there: at the
+    ///    private name and at the spare its placeholder, by the number
+    ///    the record witnesses or by the handle this value kept; at the
+    ///    probe name a link of the sealed entry, the source's name holding
+    ///    that entry. Anything else refuses, with nothing changed.
+    /// 3. A link at the probe name is unlinked, once the source's folder
+    ///    was synced and the source's name still holds the sealed entry.
+    /// 4. The placeholder is unlinked, while its name still holds it.
+    /// 5. The barrier, on Unix: the destination's folder is synced where
+    ///    the record seals a probe name, and the source's folder is
+    ///    synced whatever the private names held. Then the private names
+    ///    are looked at again and must hold nothing, and the source is
+    ///    observed again and must hold what it held.
+    /// 6. The record is removed, only while its name holds it, and the
+    ///    store's directory is synced (on Unix); a name that holds nothing
+    ///    is synced as holding nothing
+    ///    ([`MoveStore::remove_open`]).
+    ///
+    /// `Ok` means that nothing of the move is on disk, durably on Unix,
+    /// and the value is gone: the move is owned by nobody. Any refusal or
+    /// failure hands the value back in [`MoveFault::Uncertain`] with the
+    /// record still at its name unless the last step itself failed; the
+    /// call can be made again, and a step found already made is made
+    /// durable before it counts.
+    pub fn unwind(self, workspace: &Workspace) -> std::result::Result<(), MoveFault> {
+        match self.unwound(workspace) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(MoveFault::Uncertain {
+                error,
+                sealed: Box::new(self),
+            }),
+        }
+    }
+
+    fn unwound(&self, workspace: &Workspace) -> Result<()> {
+        let store = workspace.move_store()?;
+        match store.standing(&self.open, self.unproved.as_ref())? {
+            Standing::Absent => {}
+            Standing::Holds(record) => self.clear_tree(&workspace.fs, record)?,
+            Standing::Other => {
+                return Err(ChanError::Io(format!(
+                    "the record of move {} is not one this value wrote",
+                    self.intent_id()
+                )))
+            }
+        }
+        match end_sealed(store, &self.open, self.unproved.as_ref(), None) {
+            Outcome::Done(()) => Ok(()),
+            Outcome::NotDone(error) | Outcome::Unknown(error) => Err(error),
+        }
+    }
+
+    /// Prove that the entry of the move `record` seals was not moved,
+    /// remove what the move made in the tree, and make that durable: every
+    /// step of [`unwind`](Self::unwind) between the read of the record and
+    /// its removal.
+    fn clear_tree(&self, fs: &RootedFs, record: &MoveIntent) -> Result<()> {
+        let (from, to, folder) = (record.src(), record.dst(), record.is_folder());
+        let refused =
+            |why: &str| ChanError::Io(format!("the move of {from} is not unwound: {why}"));
+        let looked = |error: std::io::Error| {
+            ChanError::io_with_context(error, format!("unwinding the move of {from}"))
+        };
+        let (Some(entry), Some((source_number, destination_number))) =
+            (record.entry(), record.parents())
+        else {
+            return Err(refused("its record names no entry"));
+        };
+
+        let destination_folder = sealed_folder(fs, folder_of(to), destination_number)?;
+        match fs.observe_entry(to, folder) {
+            EntryObservation::Found(number) if number == entry => {
+                return Err(refused("its entry is at the destination"));
+            }
+            EntryObservation::Found(_) | EntryObservation::Unproved(_) => {}
+            EntryObservation::Unobserved(error) => return Err(error),
+        }
+        let held = source_holds(fs, from, folder)?;
+        let source_folder = sealed_folder(fs, folder_of(from), source_number)?;
+        let source = NameAt {
+            fs,
+            parent: &source_folder,
+            rel: from,
+        };
+
+        // The private names of the source's folder, and the placeholder
+        // found at each.
+        let private = [PrivateRole::PrivateLeaf, PrivateRole::CaseSpare];
+        let private: Vec<(PrivateRole, String)> = private
+            .into_iter()
+            .filter_map(|role| Some((role, record.sealed(role)?)))
+            .collect();
+        let mut placeholders = Vec::new();
+        for (role, rel) in &private {
+            let at = NameAt {
+                fs,
+                parent: &source_folder,
+                rel,
+            };
+            match look_named(&at).map_err(looked)? {
+                None => {}
+                Some((number, _)) if self.made(record, *role, &at, number)? => {
+                    placeholders.push((rel.as_str(), number));
+                }
+                Some(_) => {
+                    return Err(refused(&format!(
+                        "its private name {rel} holds an entry it cannot prove its own"
+                    )))
+                }
+            }
+        }
+        // The probe name, in the destination's folder.
+        let probe = record.sealed(PrivateRole::ProbeLeaf);
+        let probe = probe.as_ref().map(|rel| NameAt {
+            fs,
+            parent: &destination_folder,
+            rel,
+        });
+        let linked = match &probe {
+            None => false,
+            Some(at) => match look_named(at).map_err(looked)? {
+                None => false,
+                Some((number, _)) if number == entry && held == Some(entry) => true,
+                Some(_) => {
+                    return Err(refused(&format!(
+                        "its probe name {} holds an entry it cannot prove its own",
+                        at.rel
+                    )))
+                }
+            },
+        };
+
+        if let (true, Some(at)) = (linked, &probe) {
+            move_point!(fs.root(), folder_of(from), VisibleSync).map_err(looked)?;
+            fs_ops::sync_dir_observed(&source_folder)?;
+            let named = look_named(&source).map_err(looked)?;
+            if named.map(|(number, _)| number) != Some(entry) {
+                return Err(refused("its source no longer holds its entry"));
+            }
+            move_point!(fs.root(), at.rel, ProbeRemove).map_err(looked)?;
+            remove_own(at, entry).map_err(looked)?;
+        }
+        for (rel, number) in placeholders {
+            let at = NameAt {
+                fs,
+                parent: &source_folder,
+                rel,
+            };
+            move_point!(fs.root(), rel, PlaceholderRemove).map_err(looked)?;
+            remove_own(&at, number).map_err(looked)?;
+        }
+        let private: Vec<&str> = private.iter().map(|(_, rel)| rel.as_str()).collect();
+        closing_barrier(&source, &private, probe.as_ref(), folder, held)
+    }
+
+    /// Whether the regular file numbered `number`, found at the name `at`
+    /// that `record` seals for `role`, is the placeholder this move made
+    /// there: the one `record` witnesses, or the one whose handle this
+    /// value kept. Once the record witnesses the placeholder, the witnessed
+    /// number is the only proof: the handle is closed by then, so a file
+    /// that was given the placeholder's freed number at the same name is
+    /// not told from it.
+    fn made(
+        &self,
+        record: &MoveIntent,
+        role: PrivateRole,
+        at: &NameAt<'_>,
+        number: FileNumber,
+    ) -> Result<bool> {
+        if record.witness(role) == Some(number) {
+            return Ok(true);
+        }
+        #[cfg(unix)]
+        if let Some(owned) = &self.placeholder {
+            let kept = owned.number(at).map_err(|error| {
+                let context = format!("reading the number of the placeholder made at {}", at.rel);
+                ChanError::io_with_context(error, context)
+            })?;
+            return Ok(kept == number);
+        }
+        #[cfg(not(unix))]
+        let _ = at;
+        Ok(false)
+    }
+
+    /// Make the placeholder of this sealed move and record its witness:
+    /// the steps of [`MovePlan::seal`] after the open record, for a
+    /// regular file. `folder` is the source's folder, as the seal opened
+    /// it. A move that seals no name for a placeholder is answered as it
+    /// is.
+    #[cfg(unix)]
+    fn with_placeholder(
+        mut self,
+        fs: &RootedFs,
+        store: &MoveStore,
+        folder: &cap_std::fs::Dir,
+    ) -> std::result::Result<Self, MoveFault> {
+        if self.open.is_folder() {
+            return Ok(self);
+        }
+        let spare = self.open.sealed(PrivateRole::CaseSpare);
+        let Some(rel) = spare.or_else(|| self.open.sealed(PrivateRole::PrivateLeaf)) else {
+            return Ok(self);
+        };
+        let at = NameAt {
+            fs,
+            parent: folder,
+            rel: &rel,
+        };
+        let made = make_placeholder(&at);
+        let owned = match made {
+            Ok(owned) => owned,
+            Err(refused) => {
+                let error = match refused {
+                    Placeholder::Occupied => ChanError::PathAlreadyExists(rel.clone()),
+                    Placeholder::Failed(error) => {
+                        ChanError::io_with_context(error, format!("making the placeholder {rel}"))
+                    }
+                };
+                return Err(self.ended(store, None, error));
+            }
+        };
+        let durable = placed(&owned, &at);
+        self.placeholder = Some(owned);
+        let number = match durable {
+            Ok(number) => number,
+            Err(error) => return Err(self.ended(store, Some(&at), error)),
+        };
+        let witnessed = match self.open.witnessed(number) {
+            Ok(witnessed) => witnessed,
+            Err(why) => {
+                let error = ChanError::Io(format!(
+                    "the witness of the placeholder {rel} is not recorded: {why}"
+                ));
+                return Err(self.ended(store, Some(&at), error));
+            }
+        };
+        let mut amended = store.amend(&self.open, &witnessed);
+        if !matches!(amended, Outcome::Done(())) {
+            // The same call again: a record that was written is proved,
+            // and one that was not is written.
+            amended = store.amend(&self.open, &witnessed);
+        }
+        match amended {
+            Outcome::Done(()) => {
+                self.open = witnessed;
+                self.placeholder = None;
+                Ok(self)
+            }
+            Outcome::NotDone(error) | Outcome::Unknown(error) => {
+                self.unproved = Some(witnessed);
+                Err(self.ended(store, Some(&at), error))
+            }
+        }
+    }
+
+    /// End this sealed move inside the seal that failed with `error`
+    /// ([`end_sealed`]), `at` being the name of its placeholder where it
+    /// made one: `Unsealed` where every step was done, `Uncertain` with
+    /// the value otherwise, the placeholder's handle kept.
+    #[cfg(unix)]
+    fn ended(self, store: &MoveStore, at: Option<&NameAt<'_>>, error: ChanError) -> MoveFault {
+        let own = match (&self.placeholder, at) {
+            (Some(owned), Some(at)) => match owned.number(at) {
+                Ok(number) => Some((at, number)),
+                Err(unread) => {
+                    tracing::warn!(
+                        placeholder = at.rel,
+                        error = %unread,
+                        "a placeholder's number cannot be read, so it is left with its record"
+                    );
+                    return MoveFault::Uncertain {
+                        error,
+                        sealed: Box::new(self),
+                    };
+                }
+            },
+            _ => None,
+        };
+        match end_sealed(store, &self.open, self.unproved.as_ref(), own) {
+            Outcome::Done(()) => MoveFault::Unsealed(error),
+            Outcome::NotDone(left) | Outcome::Unknown(left) => {
+                tracing::warn!(
+                    intent = self.intent_id(),
+                    error = %left,
+                    "a seal that failed could not end its move"
+                );
+                MoveFault::Uncertain {
+                    error,
+                    sealed: Box::new(self),
+                }
+            }
+        }
+    }
+}
+
+/// Make the placeholder `owned`, just made at the name `at`, durable, and
+/// answer its whole number: its file is synced through its handle, its
+/// folder is synced, and its name must hold the file the handle answers
+/// the number of.
+#[cfg(unix)]
+fn placed(owned: &OwnedPlaceholder, at: &NameAt<'_>) -> Result<FileNumber> {
+    let rel = at.rel;
+    let failed = |error: std::io::Error| {
+        ChanError::io_with_context(error, format!("making the placeholder {rel} durable"))
+    };
+    move_point!(at.fs.root(), rel, PlaceholderFileSync).map_err(failed)?;
+    owned.sync()?;
+    move_point!(at.fs.root(), folder_of(rel), PlaceholderDirSync).map_err(failed)?;
+    fs_ops::sync_dir_observed(at.parent)?;
+    move_point!(at.fs.root(), rel, PlaceholderCheck).map_err(failed)?;
+    let number = owned.number(at).map_err(failed)?;
+    match look_named(at).map_err(failed)? {
+        Some((named, _)) if named == number => Ok(number),
+        _ => Err(ChanError::Io(format!(
+            "the placeholder {rel} is no longer the file made at its name"
+        ))),
+    }
+}
+
+/// What the source's name `from` holds, for an unwind: the whole number of
+/// an entry of the kind the move seals, or `None` for an entry of another
+/// kind, which is another program's. A name that holds nothing, that is
+/// spelled another way or that leads out of the root's volume, and an
+/// observation that could not be made, are errors: the entry is then at no
+/// name this move knows.
+fn source_holds(fs: &RootedFs, from: &str, folder: bool) -> Result<Option<FileNumber>> {
+    match fs.observe_entry(from, folder) {
+        EntryObservation::Found(number) => Ok(Some(number)),
+        EntryObservation::Unproved(Unproved::Kind) => Ok(None),
+        EntryObservation::Unproved(why) => Err(ChanError::Io(format!(
+            "the move of {from} is not unwound: its source holds {}",
+            found(why)
+        ))),
+        EntryObservation::Unobserved(error) => Err(error),
+    }
+}
+
+/// The barrier that closes an unwind, after its removals: what it found
+/// absent or removed is made durable and looked at again, before the
+/// move's record goes. The destination's folder is synced where the move
+/// seals a probe name (`probe`), and the source's folder is synced
+/// whatever the private names held (on Unix; off Unix a directory sync is
+/// no call). Then every private name of the source's folder (`private`)
+/// and the probe name must hold nothing, and the source's name must hold
+/// what it held before the removals (`held`).
+fn closing_barrier(
+    source: &NameAt<'_>,
+    private: &[&str],
+    probe: Option<&NameAt<'_>>,
+    folder: bool,
+    held: Option<FileNumber>,
+) -> Result<()> {
+    let (fs, from) = (source.fs, source.rel);
+    let looked = |error: std::io::Error| {
+        ChanError::io_with_context(error, format!("unwinding the move of {from}"))
+    };
+    if let Some(at) = probe {
+        move_point!(fs.root(), folder_of(at.rel), ProbeRemoveSync).map_err(looked)?;
+        fs_ops::sync_dir_observed(at.parent)?;
+    }
+    names_gone(fs, folder_of(from), source.parent, private)?;
+    if let Some(at) = probe {
+        if look_named(at).map_err(looked)?.is_some() {
+            return Err(ChanError::PathAlreadyExists(at.rel.to_string()));
+        }
+    }
+    if source_holds(fs, from, folder)? != held {
+        return Err(ChanError::Io(format!(
+            "the move of {from} is not unwound: its source changed while it was unwound"
+        )));
+    }
+    Ok(())
 }
 
 /// What an observation that vouches for no file found, in words.

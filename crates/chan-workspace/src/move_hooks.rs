@@ -1,7 +1,7 @@
 //! Test seam of a move: named points, fed observations and a forced class.
 //!
 //! A move is made of steps a test must be able to see, fail and stand in
-//! for, on a host whose volume may be none the move's rules name. Three
+//! for, on a host whose volume may be none the move's rules name. Four
 //! tools do that, each keyed by a root, so that tests that run at once in
 //! one process do not meet:
 //!
@@ -23,6 +23,9 @@
 //!   filesystem the rules do not name answers one they do, every other
 //!   field the volume's own. [`volume`] is how a test of a move picks
 //!   between that and a real volume.
+//! - [`feed_case_only`] has a plan take one move as a change of its entry's
+//!   stored case, on a volume that folds nothing, and [`feed_name`] gives
+//!   a plan the first private name it draws.
 //!
 //! Each tool is held by a guard and ends when the guard drops. Compiled for
 //! this crate's tests and for downstream builds that enable `test-hooks`; a
@@ -122,6 +125,55 @@ pub enum Point {
     /// root-relative path of the file a numbered publication publishes, or
     /// of the entry a number is read of.
     EntryOpen,
+    /// The class a plan of a move was given, reached as the plan begins and
+    /// before it looks at anything. Its item is the move's source path.
+    Classified(MoveArm),
+    /// A plan's sync of one directory on the way from the folder that holds
+    /// the destination's name up to the workspace root, that folder first
+    /// and the root last. Its item is the directory's root-relative path,
+    /// the empty string for the root.
+    ParentChainSync,
+    /// The end of a plan's syncs, reached once the directories synced were
+    /// found still on the way to the root, and before the source is
+    /// observed. Its item is the move's source path.
+    Planned,
+    /// The observation of one file a move represents, before the move is
+    /// sealed. Its item is the file's root-relative path.
+    SourceLook,
+    /// A seal's check that what its plan and its evidence saw still stands:
+    /// reached before the two parents are opened and the source's name is
+    /// looked at. Its item is the move's source path.
+    SealCheck,
+    /// The exclusive create of a seal's placeholder at its reserved private
+    /// name. Its item is that name's root-relative path.
+    PlaceholderCreate,
+    /// The sync of a placeholder's own file, through the handle that made
+    /// it. Its item is the placeholder's root-relative path.
+    PlaceholderFileSync,
+    /// The sync of the folder a placeholder was made in. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    PlaceholderDirSync,
+    /// A seal's look at its placeholder's name, which must hold the file
+    /// its handle made. Its item is the placeholder's root-relative path.
+    PlaceholderCheck,
+    /// The sync of the folder that holds a visible name of a move, before
+    /// a private second name of the same entry is removed. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    VisibleSync,
+    /// The unlink of a move's probe name. Its item is that name's
+    /// root-relative path.
+    ProbeRemove,
+    /// The unlink of a placeholder. Its item is the placeholder's
+    /// root-relative path.
+    PlaceholderRemove,
+    /// The sync of the folder a probe name is in, after the name was
+    /// unlinked or found to hold nothing. Its item is that folder's
+    /// root-relative path, the empty string for the root.
+    ProbeRemoveSync,
+    /// The sync of the folder a placeholder is in, after the placeholder
+    /// was unlinked or its name found to hold nothing. Its item is that
+    /// folder's root-relative path, the empty string for the root.
+    PlaceholderRemoveSync,
 }
 
 /// A step of a move's records in its store, as [`Point::Durable`] names it.
@@ -148,6 +200,12 @@ pub enum Transition {
     /// A held envelope that owes one private name less is at its name, in
     /// the place of the one that owed it.
     DebtCleared,
+    /// A move's open record is at its name, with its place in the store's
+    /// sequence and no witness of a placeholder.
+    Sealed,
+    /// A move's open record that holds the witness of its placeholder is at
+    /// its name, in the place of the one that held none.
+    Witnessed,
 }
 
 /// One reach of a point: the root it is under, as that root was given to
@@ -292,6 +350,11 @@ enum Feed {
     },
     /// What is added to the device of every read under `root`.
     Renumber { root: PathBuf, delta: u64 },
+    /// Whether the move whose source is `item` under `root` changes the
+    /// stored case of its entry's name.
+    CaseOnly { root: PathBuf, item: String },
+    /// The first private name the next plan under `root` draws.
+    Name { root: PathBuf, name: String },
 }
 
 /// Ends what it stands for when dropped: a fed observation or a forced
@@ -377,6 +440,32 @@ pub fn renumber(root: &Path, delta: u64) -> Fed {
     feed(Feed::Renumber {
         root: root.to_path_buf(),
         delta,
+    })
+}
+
+/// Answer that the move whose source is `item`, a root-relative path under
+/// the workspace root `root`, changes only the stored case of its entry's
+/// name, until the guard drops: a plan of that move whose two paths lie in
+/// one folder takes the two renames of a case change, whatever the volume
+/// folds and whatever its destination's name holds. A move whose two paths
+/// are the same path, or lie in two folders, is judged as it is.
+pub fn feed_case_only(root: &Path, item: &str) -> Fed {
+    feed(Feed::CaseOnly {
+        root: root.to_path_buf(),
+        item: item.to_string(),
+    })
+}
+
+/// Make `name` the first private name the next plan under the workspace
+/// root `root` draws, in the place of the first name it would take from the
+/// atomic writer's counter. The name is drawn once, by the first private
+/// name a plan reserves after the feed is armed, and is judged as a drawn
+/// one is: a name the store's records already hold is passed over. The
+/// feed ends when it is drawn or when the guard drops.
+pub fn feed_name(root: &Path, name: &str) -> Fed {
+    feed(Feed::Name {
+        root: root.to_path_buf(),
+        name: name.to_string(),
     })
 }
 
@@ -523,6 +612,29 @@ pub(crate) fn fed_domain(root: &Path, rel: &str) -> Option<RawDomain> {
         } if fed == root && of == rel => Some(domain.clone()),
         _ => None,
     })
+}
+
+/// Whether a feed says that the move whose source is `item` under `root`
+/// changes only the stored case of its entry's name ([`feed_case_only`]).
+pub(crate) fn fed_case_only(root: &Path, item: &str) -> bool {
+    lock(&FEEDS).iter().any(|(_, feed)| {
+        matches!(feed, Feed::CaseOnly { root: fed, item: of } if fed == root && of == item)
+    })
+}
+
+/// The first private name fed for the root of the scope open on this
+/// thread ([`feed_name`]), the newest feed deciding, taken out of the feeds
+/// so that it is drawn once. `None` with no scope open or no name fed.
+pub(crate) fn fed_name() -> Option<String> {
+    let root = SCOPES.with(|scopes| scopes.borrow().last().map(|(root, _)| root.clone()))?;
+    let mut feeds = lock(&FEEDS);
+    let newest = feeds
+        .iter()
+        .rposition(|(_, feed)| matches!(feed, Feed::Name { root: fed, .. } if *fed == root))?;
+    match feeds.remove(newest).1 {
+        Feed::Name { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 /// `read`, a read made under `root`, as a forced stable class has it

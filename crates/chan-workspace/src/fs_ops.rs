@@ -47,7 +47,10 @@ use crate::workspace::{FileStat, WorkspaceGeneration};
 mod atomic_write_temp;
 #[cfg(unix)]
 pub(crate) use atomic_write_temp::claim_hidden;
+#[cfg(unix)]
+pub(crate) use atomic_write_temp::claim_named;
 pub(crate) use atomic_write_temp::is_made_temp_name;
+pub(crate) use atomic_write_temp::reserve_name;
 pub(crate) use atomic_write_temp::AtomicWriteStage;
 pub(crate) use atomic_write_temp::{with_fresh_name, AtomicWriteDestination, AtomicWriteTemp};
 

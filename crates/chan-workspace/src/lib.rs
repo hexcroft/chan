@@ -82,6 +82,7 @@ pub mod move_hooks;
 mod move_intent;
 #[cfg(test)]
 mod move_kill_tests;
+mod move_private;
 mod move_volume;
 mod no_replace;
 mod paced_lock;
@@ -156,7 +157,7 @@ pub use move_intent::{
 };
 #[doc(hidden)]
 pub use move_volume::RawDomain;
-pub use move_volume::{MoveArm, MoveClass};
+pub use move_volume::{MoveArm, MoveClass, MoveWitness};
 #[cfg(all(unix, any(test, feature = "test-hooks")))]
 #[doc(hidden)]
 pub use no_replace::copy_arm_faults;
@@ -218,6 +219,10 @@ pub use workspace::{
     WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
 pub use workspace::{ComposedPlan, RetainedLinks};
+pub use workspace::{
+    MoveAlias, MoveFault, MoveManifest, MovePlan, MoveSource, MovedLineage, MovedPart, PartKind,
+    SealedMove, SourceEvidence, SourceKind, SourceState,
+};
 pub use workspace::{Observed, Proof, PublishedFile};
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,

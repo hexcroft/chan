@@ -23,7 +23,7 @@ struct Fixture {
     library: Library,
     dir: tempfile::TempDir,
     _config: tempfile::TempDir,
-    _volume: move_hooks::Fed,
+    _volume: Option<move_hooks::Fed>,
 }
 
 fn open(library: &Library, root: &Path) -> Arc<Workspace> {
@@ -33,6 +33,16 @@ fn open(library: &Library, root: &Path) -> Arc<Workspace> {
 }
 
 fn fixture() -> Fixture {
+    fixture_on(true)
+}
+
+/// The fixture with no volume chosen for it: its moves are judged by what
+/// its volume reads, or by what a test feeds for those reads.
+fn unforced() -> Fixture {
+    fixture_on(false)
+}
+
+fn fixture_on(chosen: bool) -> Fixture {
     let config = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("notes")).unwrap();
@@ -40,7 +50,7 @@ fn fixture() -> Fixture {
     let library = Library::open_at(config.path().join("config.toml")).unwrap();
     library.register_workspace(dir.path()).unwrap();
     let workspace = open(&library, dir.path());
-    let volume = move_hooks::volume(workspace.root());
+    let volume = chosen.then(|| move_hooks::volume(workspace.root()));
     Fixture {
         workspace,
         library,
@@ -2832,4 +2842,1595 @@ fn an_edit_in_place_during_the_last_comparison_refuses_the_write() {
             );
         }
     }
+}
+
+// A move's plan, its seal and the seal's unwind.
+
+const EPOCH: &str = "00112233445566778899aabbccddeeff";
+
+/// The fixture's file under another name of its folder: the destination of
+/// most moves of these tests.
+const BESIDE: &str = "notes/b.md";
+
+/// The class and the rename plan of the move of `from` to `to`, and then
+/// the plan of that move.
+fn plan(f: &Fixture, from: &str, to: &str) -> Result<MovePlan> {
+    let class = MoveClass::classify(&f.workspace, from, to)?;
+    let rename = f.workspace.plan_rename(from, to, None, &|| false)?;
+    f.workspace.plan_move(&class, &rename)
+}
+
+/// Every class a plan was reached with under the log's scopes, each with
+/// the source it was reached for.
+fn classified(log: &move_hooks::Log) -> Vec<(MoveArm, String)> {
+    let entries = log.entries().into_iter();
+    entries
+        .filter_map(|(point, item)| match point {
+            Point::Classified(arm) => Some((arm, item)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Plan the move of `from` to `to`, which must be planned once, with the
+/// class `class`, and answer the plan, whose arm must be `arm`.
+#[track_caller]
+fn planned(f: &Fixture, from: &str, to: &str, class: MoveArm, arm: MoveArm) -> MovePlan {
+    let log = move_hooks::log(&[f.root()]);
+    let plan = plan(f, from, to)
+        .unwrap_or_else(|error| panic!("planning the move of {from} to {to}: {error}"));
+    assert_eq!(
+        classified(&log),
+        vec![(class, from.to_string())],
+        "the move of {from} to {to} is planned once, with its class"
+    );
+    assert_eq!(plan.arm(), arm, "the plan of the move of {from} to {to}");
+    plan
+}
+
+/// Plan a move that is recorded.
+#[track_caller]
+fn stable(f: &Fixture, from: &str, to: &str) -> MovePlan {
+    planned(f, from, to, MoveArm::Stable, MoveArm::Stable)
+}
+
+/// The manifest of a move that carries one document with its history: the
+/// file at `path`, which the move takes to `new_path`.
+fn carrying(path: &str, new_path: &str, vouched: Option<Landed>) -> MoveManifest {
+    MoveManifest {
+        lineages: vec![MovedLineage {
+            path: path.to_string(),
+            epoch: EPOCH.to_string(),
+            new_path: new_path.to_string(),
+        }],
+        sources: vec![MoveSource {
+            path: path.to_string(),
+            new_path: new_path.to_string(),
+            kind: SourceKind::Document,
+            state: SourceState::Clean,
+            vouched,
+        }],
+        ..MoveManifest::default()
+    }
+}
+
+/// What a step of a move answered, without what it holds.
+fn answered<T>(answer: &std::result::Result<T, MoveFault>) -> String {
+    match answer {
+        Ok(_) => "ok".to_string(),
+        Err(MoveFault::Unsealed(error)) => format!("unsealed: {error}"),
+        Err(MoveFault::Uncertain { error, .. }) => format!("uncertain: {error}"),
+    }
+}
+
+/// Plan the move of the fixture's file to `notes/b.md`, read its one
+/// document and seal it: the private names the plan reserved, and the
+/// seal's answer.
+#[track_caller]
+fn seal_beside(f: &Fixture) -> (Vec<String>, std::result::Result<SealedMove, MoveFault>) {
+    seal_to(f, BESIDE)
+}
+
+/// Plan the move of the fixture's file to `to`, read its one document and
+/// seal it: the private names the plan reserved, and the seal's answer.
+#[track_caller]
+fn seal_to(f: &Fixture, to: &str) -> (Vec<String>, std::result::Result<SealedMove, MoveFault>) {
+    let plan = stable(f, FILE, to);
+    let reserved = plan.reserved();
+    let evidence = plan
+        .read_sources(&f.workspace, carrying(FILE, to, None))
+        .unwrap_or_else(|error| panic!("reading the sources of {FILE}: {error}"));
+    (reserved, plan.seal(&f.workspace, evidence))
+}
+
+/// The root of the fixture's editor store, the scope of its stages.
+fn store_root(f: &Fixture) -> std::path::PathBuf {
+    f.workspace.editor_sessions().unwrap().root().to_path_buf()
+}
+
+/// The names in `dir`, sorted; a directory that is not there holds none.
+fn names_in(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every file of the fixture's store that stands for a move, by its
+/// store-relative name.
+fn records(f: &Fixture) -> Vec<String> {
+    let store = store_root(f);
+    let of = |dir: &'static str| {
+        let names = names_in(&store.join(dir)).into_iter();
+        names.map(move |name| format!("{dir}/{name}"))
+    };
+    of("moves").chain(of("moves-held")).collect()
+}
+
+/// The open record of the move `id` as its file spells it.
+fn open_record(f: &Fixture, id: &str) -> serde_json::Value {
+    let path = store_root(f).join(format!("moves/{id}.json"));
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|error| panic!("reading the record {}: {error}", path.display()));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Whether the store's reads answer nothing at all: no open record, no
+/// held envelope, nothing uncertain and nothing unread.
+fn no_intents(f: &Fixture) -> bool {
+    let found = f.workspace.move_store().unwrap().open_intents().unwrap();
+    found.intents.is_empty()
+        && found.held.is_empty()
+        && found.uncertain.is_empty()
+        && found.unproved.is_empty()
+}
+
+/// Fail every reach of one of `points` under `scope` until the guard
+/// drops.
+#[cfg(unix)]
+fn failing(scope: &Path, points: &[Point]) -> move_hooks::Observing {
+    let (scope, points) = (scope.to_path_buf(), points.to_vec());
+    move_hooks::observe(move |reached| {
+        if reached.scope == scope && points.contains(&reached.point) {
+            return Err(std::io::Error::other(format!(
+                "a test fails every {:?}",
+                reached.point
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// The identity of the seeded records: an entry of an ext4 volume that is
+/// none of the fixture's.
+const SEEDED_IDENTITY: &str = r#"{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null}"#;
+
+/// The bytes of a record of a move of `drafts/x.md` to `drafts/y.md` that
+/// carries nothing, at the place `order` of its store's sequence: done, or
+/// open with `private_leaf` as its private name. Written key by key as a
+/// record is spelled.
+fn bare_record(id: &str, order: u64, private_leaf: Option<&str>, done: bool) -> Vec<u8> {
+    let quoted = |text: &str| format!(r#""{text}""#);
+    let null = || "null".to_string();
+    let empty = || "[]".to_string();
+    let stamp = r#"{"dev":"2049","id":"131080"}"#;
+    let values = [
+        "1".to_string(),
+        quoted(id),
+        quoted(&order.to_string()),
+        quoted("drafts/x.md"),
+        quoted("drafts/y.md"),
+        quoted("file"),
+        SEEDED_IDENTITY.to_string(),
+        format!(r#"{{"src":{stamp},"dst":{stamp}}}"#),
+        "false".to_string(),
+        private_leaf.map_or_else(null, quoted),
+        null(),
+        null(),
+        null(),
+        null(),
+        null(),
+        empty(),
+        empty(),
+        empty(),
+        empty(),
+        done.to_string(),
+        quoted(if done { "Done" } else { "Open" }),
+        quoted("1798400000000"),
+        if done {
+            quoted("1798400000500")
+        } else {
+            null()
+        },
+    ];
+    let digest = hex(&Sha256::digest(format!("[{}]", values.join(","))));
+    let fields: Vec<String> = KEYS
+        .iter()
+        .zip(&values)
+        .map(|(key, value)| format!(r#""{key}":{value}"#))
+        .collect();
+    format!(r#"{{{},"sha256":"{digest}"}}"#, fields.join(",")).into_bytes()
+}
+
+/// The bytes of a held envelope that holds the open record `open` with no
+/// path and no private name owed.
+fn bare_envelope(open: &[u8]) -> Vec<u8> {
+    let open = std::str::from_utf8(open).unwrap();
+    let digest = hex(&Sha256::digest(format!("[1,{open},[],[]]")));
+    format!(r#"{{"format":1,"open":{open},"private_pending":[],"paths":[],"sha256":"{digest}"}}"#)
+        .into_bytes()
+}
+
+/// Put `envelope` in the fixture's store as the held envelope of the move
+/// `id`.
+fn seed_held(f: &Fixture, id: &str, envelope: &[u8]) {
+    let held = store_root(f).join("moves-held");
+    std::fs::create_dir_all(&held).unwrap();
+    std::fs::write(held.join(format!("{id}.json")), envelope).unwrap();
+}
+
+/// The fixture's store must read every record seeded in it.
+#[track_caller]
+fn assert_seeded(f: &Fixture, opens: usize, dones: usize, held: usize) {
+    let scan = f.workspace.move_store().unwrap().scan();
+    assert_eq!(
+        (
+            scan.opens.len(),
+            scan.dones.len(),
+            scan.held.len(),
+            scan.unreadable
+        ),
+        (opens, dones, held, Vec::new()),
+        "the seeded records are read as records"
+    );
+}
+
+#[test]
+fn intent_sequence_starts_above_every_recorded_one() {
+    // An open record, a done one and a held envelope, each at its place.
+    let f = fixture();
+    seed(
+        &f,
+        &"a".repeat(32),
+        &bare_record(&"a".repeat(32), 5, None, false),
+    );
+    seed(
+        &f,
+        &"b".repeat(32),
+        &bare_record(&"b".repeat(32), 9, None, true),
+    );
+    let held = bare_record(&"c".repeat(32), 12, None, false);
+    seed_held(&f, &"c".repeat(32), &bare_envelope(&held));
+    assert_seeded(&f, 1, 1, 1);
+    let (_, sealed) = seal_beside(&f);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+    let record = open_record(&f, sealed.intent_id());
+    assert_eq!(
+        record["order"], "13",
+        "a move is sealed one above the largest place of an open record (5), a done record (9) \
+         and a held envelope (12)"
+    );
+    let intents = f.workspace.move_store().unwrap().open_intents().unwrap();
+    let orders: Vec<(String, u64)> = intents
+        .intents
+        .iter()
+        .map(|intent| (intent.intent_id().to_string(), intent.order()))
+        .collect();
+    assert!(
+        orders.contains(&(sealed.intent_id().to_string(), 13)),
+        "the store reads the sealed move at its place: {orders:?}"
+    );
+
+    // A record at the last place there is: no move is sealed after it.
+    let f = fixture();
+    let last = "d".repeat(32);
+    seed(&f, &last, &bare_record(&last, u64::MAX, None, false));
+    assert_seeded(&f, 1, 0, 0);
+    let (reserved, sealed) = seal_beside(&f);
+    assert!(
+        matches!(sealed, Err(MoveFault::Unsealed(_))),
+        "a store whose sequence is spent seals nothing: {}",
+        answered(&sealed)
+    );
+    assert_eq!(
+        records(&f),
+        vec![format!("moves/{last}.json")],
+        "nothing was written to the store"
+    );
+    assert_eq!(
+        names_in(&f.disk().join("notes")),
+        vec!["a.md".to_string()],
+        "nothing was made beside the source (reserved {reserved:?})"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn planned_private_names_skip_every_pending_manifest_name() {
+    const RECORDED: &str = ".chan-write-new-1f-0000000000000007";
+
+    // With no record that holds it, the fed name is the plan's first.
+    let f = fixture();
+    let fed = move_hooks::feed_name(f.root(), RECORDED);
+    let reserved = stable(&f, FILE, BESIDE).reserved();
+    drop(fed);
+    assert_eq!(
+        reserved.first().map(String::as_str),
+        Some(format!("notes/{RECORDED}").as_str()),
+        "a fed name is the first private name a plan draws: {reserved:?}"
+    );
+
+    // A held envelope records the name: the plan passes it over.
+    let f = fixture();
+    let id = "e".repeat(32);
+    let open = bare_record(&id, 3, Some(RECORDED), false);
+    seed_held(&f, &id, &bare_envelope(&open));
+    assert_seeded(&f, 0, 0, 1);
+    let fed = move_hooks::feed_name(f.root(), RECORDED);
+    let reserved = stable(&f, FILE, BESIDE).reserved();
+    drop(fed);
+    let private = reserved.first().cloned().unwrap_or_default();
+    assert_ne!(
+        private,
+        format!("notes/{RECORDED}"),
+        "a name a held envelope records is never reserved again: {reserved:?}"
+    );
+    let leaf = private.strip_prefix("notes/").unwrap_or("");
+    assert!(
+        fs_ops::is_made_temp_name(leaf),
+        "the plan reserves another private name in the source's folder: {reserved:?}"
+    );
+
+    // A record that cannot be read may hold any name: no plan is made.
+    let f = fixture();
+    seed(&f, &"f".repeat(32), b"no record");
+    let unknown = plan(&f, FILE, BESIDE);
+    assert!(
+        unknown.is_err(),
+        "a store with a record that cannot be read refuses the plan: {:?}",
+        unknown.as_ref().map(MovePlan::reserved)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_occupant_at_a_reserved_private_name_unwinds_to_the_source() {
+    let f = fixture();
+    let source = f.disk().join(FILE);
+    let source_number = number_at_path(&source);
+    let plan = stable(&f, FILE, BESIDE);
+    let reserved = plan.reserved();
+    let private = reserved
+        .first()
+        .cloned()
+        .expect("a private name is reserved");
+    let occupant = f.disk().join(&private);
+    let planted = Arc::new(Mutex::new(None));
+    let planting = at_reach(f.root(), Point::PlaceholderCreate, 1, {
+        let (occupant, planted) = (occupant.clone(), Arc::clone(&planted));
+        move || {
+            std::fs::write(&occupant, b"theirs").unwrap();
+            *planted.lock().unwrap() = Some(number_at_path(&occupant));
+        }
+    });
+    let evidence = plan
+        .read_sources(&f.workspace, carrying(FILE, BESIDE, None))
+        .unwrap();
+    let sealed = plan.seal(&f.workspace, evidence);
+    drop(planting);
+    assert!(
+        matches!(
+            &sealed,
+            Err(MoveFault::Unsealed(ChanError::PathAlreadyExists(taken))) if *taken == private
+        ),
+        "an occupied private name unseals the move, naming {private}: {}",
+        answered(&sealed)
+    );
+    assert!(no_intents(&f), "the store answers no move");
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is left");
+    assert_eq!(
+        (std::fs::read(&source).unwrap(), number_at_path(&source)),
+        (TEXT.as_bytes().to_vec(), source_number),
+        "the source keeps its bytes and its number"
+    );
+    let planted = planted.lock().unwrap().expect("the occupant was planted");
+    assert_eq!(
+        (std::fs::read(&occupant).unwrap(), number_at_path(&occupant)),
+        (b"theirs".to_vec(), planted),
+        "the occupant keeps its bytes and its number"
+    );
+}
+
+/// A read of a Linux volume a move record can name, for the entry `ino`
+/// of it.
+fn ext4_entry(ino: u64) -> RawDomain {
+    RawDomain::Linux {
+        magic: 0xEF53,
+        fsid: [0x5eed_0001, 0x0bad_cafe],
+        mount_id: Some(41),
+        subvol: None,
+        dev: 2049,
+        ino,
+    }
+}
+
+/// Feed each of `rels` a read of one same ext4 volume, an entry of its
+/// own each, with `change` applied to the reads of `changed`.
+fn feed_volume(
+    f: &Fixture,
+    rels: &[&str],
+    changed: &[&str],
+    change: impl Fn(&RawDomain) -> RawDomain,
+) -> Vec<move_hooks::Fed> {
+    let reads = rels.iter().zip(2..);
+    reads
+        .map(|(rel, ino)| {
+            let read = ext4_entry(ino);
+            let read = if changed.contains(rel) {
+                change(&read)
+            } else {
+                read
+            };
+            move_hooks::feed_domain(f.root(), rel, read)
+        })
+        .collect()
+}
+
+#[test]
+fn classification_takes_the_nearest_existing_ancestor_and_rechecks_created_parents() {
+    const TO: &str = "archive/2026/a.md";
+    let all = ["", "notes", FILE, "archive", "archive/2026"];
+    let same = |read: &RawDomain| read.clone();
+    let classify = |f: &Fixture, to: &str| MoveClass::classify(&f.workspace, FILE, to);
+    let made = |f: &Fixture| std::fs::create_dir_all(f.disk().join("archive/2026")).unwrap();
+    let rename = |f: &Fixture| f.workspace.plan_rename(FILE, TO, None, &|| false).unwrap();
+
+    // The destination's two folders are not there: the class is found from
+    // the root, the nearest folder that is, and nothing is made.
+    let f = unforced();
+    let fed = feed_volume(&f, &all, &[], same);
+    let class = classify(&f, TO).unwrap();
+    assert_eq!(class.arm(), MoveArm::Stable, "two folders missing");
+    assert!(
+        !f.disk().join("archive").exists(),
+        "classifying makes no folder"
+    );
+    // Made since, and in the root's volume: the plan stands.
+    made(&f);
+    let log = move_hooks::log(&[f.root()]);
+    let planned = f.workspace.plan_move(&class, &rename(&f));
+    assert!(
+        matches!(&planned, Ok(plan) if plan.arm() == MoveArm::Stable),
+        "folders made in the root's volume: {:?}",
+        planned.as_ref().map(MovePlan::arm)
+    );
+    assert_eq!(
+        classified(&log),
+        vec![(MoveArm::Stable, FILE.to_string())],
+        "the plan is reached with its class"
+    );
+    drop((fed, log));
+
+    // A folder made since lies in another volume: the tree changed.
+    let f = unforced();
+    let fed = feed_volume(&f, &all, &[], same);
+    let class = classify(&f, TO).unwrap();
+    drop(fed);
+    made(&f);
+    let _fed = feed_volume(&f, &all, &["archive/2026"], elsewhere);
+    let planned = f.workspace.plan_move(&class, &rename(&f));
+    assert!(
+        matches!(
+            planned,
+            Err(ChanError::WriteConflict {
+                current_mtime_ns: None
+            })
+        ),
+        "a folder made in another volume: {:?}",
+        planned.as_ref().map(MovePlan::arm)
+    );
+    assert_eq!(
+        records(&f),
+        Vec::<String>::new(),
+        "a refused plan records nothing"
+    );
+
+    // The destination's folder was there when the class was found, and
+    // lies in another volume by the plan.
+    let f = unforced();
+    made(&f);
+    let fed = feed_volume(&f, &all, &[], same);
+    let class = classify(&f, TO).unwrap();
+    drop(fed);
+    let covered = feed_volume(&f, &all, &["archive/2026"], elsewhere);
+    let planned = f.workspace.plan_move(&class, &rename(&f));
+    drop(covered);
+    assert!(
+        matches!(
+            planned,
+            Err(ChanError::WriteConflict {
+                current_mtime_ns: None
+            })
+        ),
+        "the destination's own folder in another volume: {:?}",
+        planned.as_ref().map(MovePlan::arm)
+    );
+
+    // The read of a folder made since fails: an error, never a plan.
+    let f = unforced();
+    let fed = feed_volume(&f, &all, &[], same);
+    let class = classify(&f, TO).unwrap();
+    made(&f);
+    let failed = move_hooks::fail_at(f.root(), "archive/2026", Point::DomainRead, 1);
+    let planned = f.workspace.plan_move(&class, &rename(&f));
+    drop((failed, fed));
+    assert!(
+        matches!(&planned, Err(error) if !matches!(error, ChanError::WriteConflict { .. })),
+        "a read that fails in the plan: {:?}",
+        planned.as_ref().map(MovePlan::arm)
+    );
+
+    // A read that fails while the class is found: an error, never a class.
+    let f = unforced();
+    let fed = feed_volume(&f, &all, &[], same);
+    let failed = move_hooks::fail_at(f.root(), "", Point::DomainRead, 1);
+    let class = classify(&f, TO);
+    drop((failed, fed));
+    assert!(
+        class.is_err(),
+        "a read that fails in the classifier: {:?}",
+        class.as_ref().map(MoveClass::arm)
+    );
+
+    // Both names behind one same mount below the root: the fallback.
+    let behind = |read: &RawDomain| match read.clone() {
+        RawDomain::Linux {
+            magic,
+            fsid,
+            subvol,
+            dev,
+            ino,
+            ..
+        } => RawDomain::Linux {
+            magic,
+            fsid,
+            mount_id: Some(77),
+            subvol,
+            dev,
+            ino,
+        },
+        other => other,
+    };
+    let f = unforced();
+    let fed = feed_volume(&f, &all, &["notes", FILE], behind);
+    let class = classify(&f, BESIDE).unwrap();
+    assert_eq!(
+        class.arm(),
+        MoveArm::Fallback,
+        "both names behind one nested mount"
+    );
+    let log = move_hooks::log(&[f.root()]);
+    let rename = f.workspace.plan_rename(FILE, BESIDE, None, &|| false);
+    let planned = f.workspace.plan_move(&class, &rename.unwrap()).unwrap();
+    assert_eq!(
+        (planned.arm(), classified(&log)),
+        (
+            MoveArm::Fallback,
+            vec![(MoveArm::Fallback, FILE.to_string())]
+        ),
+        "a fallback class plans a move that takes no record"
+    );
+    drop((fed, log));
+
+    // The source behind a mount the destination is not behind.
+    let f = unforced();
+    std::fs::create_dir(f.disk().join("archive")).unwrap();
+    let _fed = feed_volume(&f, &all, &["notes", FILE], behind);
+    let class = classify(&f, "archive/a.md");
+    assert!(
+        matches!(&class, Err(ChanError::Io(said)) if said.contains("different volumes")),
+        "two names on two mounts: {:?}",
+        class.as_ref().map(MoveClass::arm)
+    );
+}
+
+#[test]
+fn a_carried_source_seals_its_vouched_image_unless_the_file_proves() {
+    let sha = hex(&Sha256::digest(TEXT));
+    let sealed_source = |f: &Fixture, vouched: Landed| {
+        let plan = stable(f, FILE, BESIDE);
+        let evidence = plan
+            .read_sources(&f.workspace, carrying(FILE, BESIDE, Some(vouched)))
+            .unwrap_or_else(|error| panic!("reading the carried source: {error}"));
+        let sealed = plan.seal(&f.workspace, evidence);
+        let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+        let record = open_record(f, sealed.intent_id());
+        let source = &record["sources"][0];
+        (
+            source["len"].clone(),
+            source["sha256"].clone(),
+            source["id"].clone(),
+        )
+    };
+
+    // The file was written since it was vouched for: the image is sealed,
+    // not the file as it reads now.
+    let f = fixture();
+    let (_, inode) = parts(number_at_path(&f.disk().join(FILE)));
+    let vouched = f.observe(FILE).evidence().expect("the file is read");
+    std::fs::write(f.disk().join(FILE), "written since\n").unwrap();
+    assert_eq!(
+        f.observe(FILE).against(&vouched),
+        Proof::Unproved(Unproved::Bytes),
+        "the file no longer proves its image"
+    );
+    assert_eq!(
+        sealed_source(&f, vouched),
+        (
+            serde_json::json!(TEXT.len().to_string()),
+            serde_json::json!(sha),
+            serde_json::json!(inode)
+        ),
+        "a source that does not prove its image is sealed as the image"
+    );
+
+    // The file proves its image: it is sealed as it was read.
+    let f = fixture();
+    let (_, inode) = parts(number_at_path(&f.disk().join(FILE)));
+    let vouched = f.observe(FILE).evidence().expect("the file is read");
+    assert_eq!(f.observe(FILE).against(&vouched), Proof::Proved);
+    assert_eq!(
+        sealed_source(&f, vouched),
+        (
+            serde_json::json!(TEXT.len().to_string()),
+            serde_json::json!(sha),
+            serde_json::json!(inode)
+        ),
+        "a source that proves its image is sealed as it was read"
+    );
+
+    // An image the file does not prove, and that names another root: it is
+    // of no entry of this workspace, and nothing is sealed as it.
+    let f = fixture();
+    let mut vouched = f.observe(FILE).evidence().expect("the file is read");
+    let root = vouched.root.as_mut().expect("the image names its root");
+    root.root_id = "0".to_string();
+    let plan = stable(&f, FILE, BESIDE);
+    let read = plan.read_sources(&f.workspace, carrying(FILE, BESIDE, Some(vouched)));
+    assert!(
+        matches!(&read, Err(ChanError::Io(said)) if said.contains("not of an entry of this workspace root")),
+        "an image of another root is not carried: {:?}",
+        read.as_ref().map(|_| "read")
+    );
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is written");
+}
+
+/// The folder move of the bound test: `notes`, with the fixture's file and
+/// `files` more beside it, to `papers`.
+const PAPERS: &str = "papers";
+
+/// The manifest of the move of `notes` to `papers` that represents each of
+/// `names` in it as a document with no history, and carries one store
+/// record whose recorded path is `token`.
+fn papers_manifest(names: &[String], token: String) -> MoveManifest {
+    let source = |name: &String| MoveSource {
+        path: format!("notes/{name}"),
+        new_path: format!("{PAPERS}/{name}"),
+        kind: SourceKind::Document,
+        state: SourceState::Dirty,
+        vouched: None,
+    };
+    let first = names.first().expect("a file is represented");
+    MoveManifest {
+        sources: names.iter().map(source).collect(),
+        files: vec![MovedPart {
+            path: format!("notes/{first}"),
+            new_path: format!("{PAPERS}/{first}"),
+            part: PartKind::Document,
+            before: ([1; 32], 1),
+            after: ([2; 32], 2),
+            old_token: Some(token),
+        }],
+        ..MoveManifest::default()
+    }
+}
+
+/// A fixture whose `notes` holds forty files, with their names, sorted.
+fn fixture_of_forty() -> (Fixture, Vec<String>) {
+    let f = fixture();
+    let mut names = vec!["a.md".to_string()];
+    for at in 0..39 {
+        let name = format!("f{at:02}.md");
+        std::fs::write(f.disk().join("notes").join(&name), "text\n").unwrap();
+        names.push(name);
+    }
+    names.sort();
+    (f, names)
+}
+
+#[test]
+fn a_plan_whose_records_could_pass_the_bound_is_refused_before_any_record() {
+    // How long the open record of the move is with nothing in its token,
+    // from the record a seal writes.
+    let (f, names) = fixture_of_forty();
+    let plan = stable(&f, "notes", PAPERS);
+    let evidence = plan
+        .read_sources(&f.workspace, papers_manifest(&names, String::new()))
+        .unwrap_or_else(|error| panic!("reading the sources of a small move: {error}"));
+    let sealed = plan.seal(&f.workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+    let record = store_root(&f).join(format!("moves/{}.json", sealed.intent_id()));
+    let small = std::fs::metadata(&record).unwrap().len();
+
+    // The same move with a token that brings its open record to 4 KiB
+    // under the bound. Each of its forty represented paths adds more than
+    // 200 bytes to a held envelope of it (its two paths, its phase and a
+    // draft with an id and a digest), which then passes the bound.
+    let (f, names) = fixture_of_forty();
+    let room = RECOVERY_RECORD_LIMIT - small - 4096;
+    let token = "t".repeat(usize::try_from(room).unwrap());
+    let plan = stable(&f, "notes", PAPERS);
+    let refused = plan.read_sources(&f.workspace, papers_manifest(&names, token));
+    // What is refused is the longest record. The envelope is that one, and
+    // it passes the bound by less than its forty paths add to it: the open
+    // record it holds is within the bound.
+    assert!(
+        matches!(
+            &refused,
+            Err(ChanError::WriteTooLarge { size, limit, .. })
+                if *limit == RECOVERY_RECORD_LIMIT && *size > *limit && *size < *limit + 40 * 200
+        ),
+        "a move whose held envelope alone would pass the bound is refused: {:?}",
+        refused
+            .as_ref()
+            .map(|_| "read")
+            .map_err(|error| error.to_string())
+    );
+    assert_eq!(
+        records(&f),
+        Vec::<String>::new(),
+        "the store holds nothing of the refused move"
+    );
+}
+
+#[test]
+fn reading_the_sources_writes_nothing_and_stale_evidence_is_refused() {
+    let tree = |f: &Fixture| {
+        (
+            names_in(f.disk()),
+            names_in(&f.disk().join("notes")),
+            records(f),
+        )
+    };
+
+    // The read step, and the evidence dropped.
+    let f = fixture();
+    let plan = stable(&f, FILE, BESIDE);
+    let before = tree(&f);
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let evidence = plan
+        .read_sources(&f.workspace, carrying(FILE, BESIDE, None))
+        .unwrap();
+    let reached = log.entries();
+    assert!(
+        reached.contains(&(Point::SourceLook, FILE.to_string())),
+        "the represented file is observed: {reached:?}"
+    );
+    let stages: Vec<_> = reached
+        .iter()
+        .filter(|(point, _)| matches!(point, Point::Store(_)))
+        .collect();
+    assert!(
+        stages.is_empty(),
+        "the read step reaches no store stage: {stages:?}"
+    );
+    assert_eq!(tree(&f), before, "the read step makes nothing");
+    drop(evidence);
+    assert_eq!(tree(&f), before, "evidence that is dropped leaves nothing");
+    drop(log);
+
+    // The source is another file by the seal.
+    let f = fixture();
+    let plan = stable(&f, FILE, BESIDE);
+    let evidence = plan
+        .read_sources(&f.workspace, carrying(FILE, BESIDE, None))
+        .unwrap();
+    let source = f.disk().join(FILE);
+    let swapped = f.disk().join("swapped.md");
+    std::fs::write(&swapped, TEXT).unwrap();
+    std::fs::rename(&swapped, &source).unwrap();
+    let before = tree(&f);
+    let sealed = plan.seal(&f.workspace, evidence);
+    assert!(
+        matches!(
+            sealed,
+            Err(MoveFault::Unsealed(ChanError::WriteConflict { .. }))
+        ),
+        "a source replaced since it was planned is not sealed: {}",
+        answered(&sealed)
+    );
+    assert_eq!(tree(&f), before, "the refused seal writes nothing");
+
+    // The source's folder is another directory by the seal, the very file
+    // under the same name in it.
+    let f = fixture();
+    let plan = stable(&f, FILE, BESIDE);
+    let evidence = plan
+        .read_sources(&f.workspace, carrying(FILE, BESIDE, None))
+        .unwrap();
+    let (notes, aside) = (f.disk().join("notes"), f.disk().join("aside"));
+    std::fs::rename(&notes, &aside).unwrap();
+    std::fs::create_dir(&notes).unwrap();
+    std::fs::rename(aside.join("a.md"), notes.join("a.md")).unwrap();
+    let before = tree(&f);
+    let sealed = plan.seal(&f.workspace, evidence);
+    assert!(
+        matches!(
+            sealed,
+            Err(MoveFault::Unsealed(ChanError::WriteConflict { .. }))
+        ),
+        "a source whose folder was replaced since it was planned is not sealed: {}",
+        answered(&sealed)
+    );
+    assert_eq!(tree(&f), before, "the refused seal writes nothing");
+
+    // A represented file under the moved folder is edited after the read:
+    // the folder is sealed, with the file as it was read.
+    let f = fixture();
+    let plan = stable(&f, "notes", PAPERS);
+    let manifest = MoveManifest {
+        sources: carrying(FILE, "papers/a.md", None).sources,
+        ..MoveManifest::default()
+    };
+    let evidence = plan.read_sources(&f.workspace, manifest).unwrap();
+    std::fs::write(f.disk().join(FILE), "edited after the read\n").unwrap();
+    let sealed = plan.seal(&f.workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the folder was not sealed: {fault:?}"));
+    let record = open_record(&f, sealed.intent_id());
+    assert_eq!(
+        (
+            &record["sources"][0]["len"],
+            &record["sources"][0]["sha256"]
+        ),
+        (
+            &serde_json::json!(TEXT.len().to_string()),
+            &serde_json::json!(hex(&Sha256::digest(TEXT)))
+        ),
+        "a represented file edited after its read is sealed as it was read"
+    );
+
+    // A manifest that renames an entry of the store where it stands, or
+    // takes the root of the histories through a name: refused before
+    // anything is read.
+    let alias = MoveAlias {
+        from: "v1/documents/notes/a.md.json".to_string(),
+        to: "v1/documents/notes/b.md.json".to_string(),
+        tmp: "a.md.moving".to_string(),
+    };
+    let renaming = [
+        (
+            MoveManifest {
+                aliases: vec![alias],
+                ..carrying(FILE, BESIDE, None)
+            },
+            "where it stands",
+        ),
+        (
+            MoveManifest {
+                lineage_tmp: Some("a.md.moving".to_string()),
+                ..carrying(FILE, BESIDE, None)
+            },
+            "through a name on its way",
+        ),
+    ];
+    for (manifest, why) in renaming {
+        let f = fixture();
+        let plan = stable(&f, FILE, BESIDE);
+        let log = move_hooks::log(&[f.root()]);
+        let read = plan.read_sources(&f.workspace, manifest);
+        assert!(
+            matches!(&read, Err(ChanError::Io(said)) if said.contains(why)),
+            "a manifest that declares a rename in the store is refused for it ({why}): {:?}",
+            read.as_ref().map(|_| "read")
+        );
+        let looked = reached_at(&log.entries(), Point::SourceLook, |_| true);
+        assert_eq!(looked, None, "nothing is read for a refused manifest");
+        assert_eq!(records(&f), Vec::<String>::new(), "no record is written");
+    }
+
+    // Evidence read for another plan of the same move.
+    let f = fixture();
+    let other = stable(&f, FILE, BESIDE);
+    let evidence = other
+        .read_sources(&f.workspace, carrying(FILE, BESIDE, None))
+        .unwrap();
+    let plan = stable(&f, FILE, BESIDE);
+    let before = tree(&f);
+    let sealed = plan.seal(&f.workspace, evidence);
+    assert!(
+        matches!(sealed, Err(MoveFault::Unsealed(_))),
+        "evidence read for another plan is refused: {}",
+        answered(&sealed)
+    );
+    assert_eq!(tree(&f), before, "the refused seal writes nothing");
+}
+
+#[test]
+fn only_a_stored_case_change_is_planned_case_only() {
+    // A plan that takes no record: it is the fallback's, it reads no
+    // source, and the store holds nothing after it.
+    #[track_caller]
+    fn assert_unrecorded(f: &Fixture, to: &str, class: MoveArm, arm: &str) {
+        let plan = planned(f, FILE, to, class, MoveArm::Fallback);
+        assert_eq!(plan.reserved(), Vec::<String>::new(), "{arm}");
+        let read = plan.read_sources(&f.workspace, MoveManifest::default());
+        assert!(read.is_err(), "{arm}: the plan reads no source");
+        assert_eq!(records(f), Vec::<String>::new(), "{arm}: no record");
+    }
+
+    // A hard link to the source.
+    #[cfg(unix)]
+    {
+        let f = fixture();
+        std::fs::hard_link(f.disk().join(FILE), f.disk().join("notes/A.md")).unwrap();
+        assert_unrecorded(
+            &f,
+            "notes/A.md",
+            MoveArm::Stable,
+            "a hard link to the source",
+        );
+    }
+    // The source's folder spelled in another case, the name unchanged.
+    #[cfg(unix)]
+    {
+        let f = fixture();
+        std::os::unix::fs::symlink("notes", f.disk().join("Notes")).unwrap();
+        assert_unrecorded(
+            &f,
+            "Notes/a.md",
+            MoveArm::Fallback,
+            "the folder in another case",
+        );
+    }
+    // The same path.
+    let f = fixture();
+    assert_unrecorded(&f, FILE, MoveArm::Stable, "the same path");
+
+    // A move fed as a change of the stored case, in one folder.
+    let f = fixture();
+    let _fed = move_hooks::feed_case_only(f.root(), FILE);
+    let plan = stable(&f, FILE, "notes/A.md");
+    let reserved = plan.reserved();
+    let private = reserved.first().cloned().unwrap_or_default();
+    let leaf = private.strip_prefix("notes/").unwrap_or("");
+    assert!(
+        fs_ops::is_made_temp_name(leaf),
+        "a change of case reserves its private name in the source's folder: {reserved:?}"
+    );
+    let names = if cfg!(unix) { 3 } else { 1 };
+    assert_eq!(reserved.len(), names, "{reserved:?}");
+}
+
+#[test]
+fn a_source_outside_the_roots_device_is_never_sealed() {
+    let f = fixture();
+    let plan = stable(&f, FILE, BESIDE);
+    let read = plan.read_sources(&f.workspace, carrying(FILE, BESIDE, None));
+    assert!(read.is_ok(), "the file on the root's device is read");
+    drop(read);
+
+    let number = number_at_path(&f.disk().join(FILE));
+    let (volume, id) = parts(number);
+    let volume: u64 = volume.parse().unwrap();
+    #[cfg(unix)]
+    let elsewhere = move_hooks::number_unix(volume + 1, id.parse().unwrap());
+    #[cfg(windows)]
+    let elsewhere = {
+        let mut bytes = [0u8; 16];
+        for (byte, pair) in bytes.iter_mut().zip(id.as_bytes().chunks(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+        move_hooks::number_of_id_info(volume + 1, bytes)
+    };
+    let _fed = move_hooks::feed_number(f.root(), FILE, elsewhere);
+    let read = plan.read_sources(&f.workspace, carrying(FILE, BESIDE, None));
+    assert!(
+        matches!(&read, Err(ChanError::Io(said)) if said.contains("not on the device")),
+        "a represented file on another device is never sealed: {:?}",
+        read.as_ref().map(|_| "read")
+    );
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is written");
+}
+
+/// Where a point, with an item that satisfies `of`, was first reached in
+/// `entries`.
+fn reached_at(
+    entries: &[(Point, String)],
+    point: Point,
+    of: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    entries
+        .iter()
+        .position(|(reached, item)| *reached == point && of(item))
+}
+
+#[test]
+fn a_sealed_move_unwinds_to_nothing() {
+    use crate::sidecar_store::stages::Stage;
+    let source_of = |f: &Fixture| {
+        let source = f.disk().join(FILE);
+        (std::fs::read(&source).unwrap(), number_at_path(&source))
+    };
+    #[track_caller]
+    fn sealed_beside(f: &Fixture) -> SealedMove {
+        let (_, sealed) = seal_beside(f);
+        sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"))
+    }
+
+    // A sealed move is unwound: nothing of it is left.
+    let f = fixture();
+    let source = source_of(&f);
+    let sealed = sealed_beside(&f);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    assert_eq!(records(&f), vec![record.clone()], "the move is sealed");
+    #[cfg(unix)]
+    assert_eq!(
+        names_in(&f.disk().join("notes")).len(),
+        2,
+        "the seal made its placeholder beside the source"
+    );
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let unwound = sealed.unwind(&f.workspace);
+    let reached = log.entries();
+    drop(log);
+    assert!(unwound.is_ok(), "the unwind: {}", answered(&unwound));
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is left");
+    assert_eq!(
+        names_in(&f.disk().join("notes")),
+        vec!["a.md".to_string()],
+        "no placeholder is left"
+    );
+    assert!(no_intents(&f), "the store answers no move");
+    assert_eq!(source_of(&f), source, "the source is as it was");
+    let synced = reached_at(&reached, Point::PlaceholderRemoveSync, |item| {
+        item == "notes"
+    });
+    let removed = reached_at(&reached, Point::Store(Stage::DropReread), |item| {
+        item == record
+    });
+    assert!(
+        matches!((synced, removed), (Some(synced), Some(removed)) if synced < removed),
+        "the source's folder is synced before the record is read to be removed: {reached:?}"
+    );
+
+    // The sync of the source's folder fails: the record stays, and the
+    // same call again ends the move.
+    let f = fixture();
+    let sealed = sealed_beside(&f);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let failed = move_hooks::fail_at(f.root(), "", Point::PlaceholderRemoveSync, 1);
+    let unwound = sealed.unwind(&f.workspace);
+    drop(failed);
+    assert!(
+        matches!(unwound, Err(MoveFault::Uncertain { .. })),
+        "a failed sync leaves the unwind uncertain: {}",
+        answered(&unwound)
+    );
+    assert_eq!(records(&f), vec![record], "the record is still at its name");
+    let Err(MoveFault::Uncertain { sealed, .. }) = unwound else {
+        return;
+    };
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        unwound.is_ok(),
+        "the same call again: {}",
+        answered(&unwound)
+    );
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is left");
+    assert_eq!(
+        names_in(&f.disk().join("notes")),
+        vec!["a.md".to_string()],
+        "no placeholder is left"
+    );
+
+    // A seal whose record's directory sync failed is uncertain: its
+    // unwind removes the record.
+    let f = fixture();
+    let failed = move_hooks::fail_at(&store_root(&f), "moves", Point::Store(Stage::NewDirSync), 1);
+    let (_, sealed) = seal_beside(&f);
+    drop(failed);
+    assert!(
+        matches!(sealed, Err(MoveFault::Uncertain { .. })),
+        "a record whose directory was not synced: {}",
+        answered(&sealed)
+    );
+    assert_eq!(records(&f).len(), 1, "the record may be at its name");
+    let Err(MoveFault::Uncertain { sealed, .. }) = sealed else {
+        return;
+    };
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(unwound.is_ok(), "the unwind: {}", answered(&unwound));
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is left");
+    assert_eq!(
+        names_in(&f.disk().join("notes")),
+        vec!["a.md".to_string()],
+        "nothing is left beside the source"
+    );
+
+    // The source is gone: the entry is at no name the move knows, and
+    // nothing is removed.
+    let f = fixture();
+    let sealed = sealed_beside(&f);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    std::fs::remove_file(f.disk().join(FILE)).unwrap();
+    let left = names_in(&f.disk().join("notes"));
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        matches!(unwound, Err(MoveFault::Uncertain { .. })),
+        "a move whose source is gone is not unwound: {}",
+        answered(&unwound)
+    );
+    assert_eq!(records(&f), vec![record], "the record stays");
+    assert_eq!(
+        names_in(&f.disk().join("notes")),
+        left,
+        "the placeholder stays"
+    );
+    #[cfg(unix)]
+    assert_eq!(left.len(), 1, "the placeholder is what is left: {left:?}");
+
+    // The destination's folder is another directory by the unwind.
+    let f = fixture();
+    std::fs::create_dir(f.disk().join("archive")).unwrap();
+    let (_, sealed) = seal_to(&f, "archive/a.md");
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+    let record = format!("moves/{}.json", sealed.intent_id());
+    std::fs::rename(f.disk().join("archive"), f.disk().join("aside")).unwrap();
+    std::fs::create_dir(f.disk().join("archive")).unwrap();
+    let left = names_in(&f.disk().join("notes"));
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        matches!(unwound, Err(MoveFault::Uncertain { .. })),
+        "a move whose destination folder was replaced is not unwound: {}",
+        answered(&unwound)
+    );
+    assert_eq!(
+        (records(&f), names_in(&f.disk().join("notes"))),
+        (vec![record], left),
+        "the record and the placeholder are as they were"
+    );
+
+    // The same for a folder, whose move seals no probe name in the
+    // destination's folder.
+    let f = fixture();
+    std::fs::create_dir(f.disk().join("archive")).unwrap();
+    let plan = stable(&f, "notes", "archive/notes");
+    let manifest = MoveManifest {
+        sources: carrying(FILE, "archive/notes/a.md", None).sources,
+        ..MoveManifest::default()
+    };
+    let evidence = plan.read_sources(&f.workspace, manifest).unwrap();
+    let sealed = plan.seal(&f.workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the folder was not sealed: {fault:?}"));
+    let record = format!("moves/{}.json", sealed.intent_id());
+    std::fs::rename(f.disk().join("archive"), f.disk().join("aside")).unwrap();
+    std::fs::create_dir(f.disk().join("archive")).unwrap();
+    let standing = |f: &Fixture| {
+        let names = |folder: &str| names_in(&f.disk().join(folder));
+        (records(f), names(""), names("notes"), names("archive"))
+    };
+    let left = standing(&f);
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        matches!(unwound, Err(MoveFault::Uncertain { .. })),
+        "a folder's move whose destination folder was replaced is not unwound: {}",
+        answered(&unwound)
+    );
+    assert_eq!(
+        standing(&f),
+        left,
+        "the record and both folders are as they were"
+    );
+    assert_eq!(left.0, vec![record], "the record is at its name");
+
+    // The source is another file by the unwind's second look at it.
+    let f = fixture();
+    let sealed = sealed_beside(&f);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let swapping = at_reach(f.root(), Point::PlaceholderRemoveSync, 1, {
+        let (source, other) = (f.disk().join(FILE), f.disk().join("other.md"));
+        move || {
+            std::fs::write(&other, "another\n").unwrap();
+            std::fs::rename(&other, &source).unwrap();
+        }
+    });
+    let unwound = sealed.unwind(&f.workspace);
+    drop(swapping);
+    assert!(
+        matches!(unwound, Err(MoveFault::Uncertain { .. })),
+        "a source replaced while its move is unwound: {}",
+        answered(&unwound)
+    );
+    assert_eq!(records(&f), vec![record], "the record is still at its name");
+
+    #[cfg(unix)]
+    {
+        // The sync of the probe name's folder fails: the record stays, and
+        // the same call again ends the move.
+        let f = fixture();
+        let sealed = sealed_beside(&f);
+        let record = format!("moves/{}.json", sealed.intent_id());
+        let failed = move_hooks::fail_at(f.root(), "", Point::ProbeRemoveSync, 1);
+        let unwound = sealed.unwind(&f.workspace);
+        drop(failed);
+        assert!(
+            matches!(unwound, Err(MoveFault::Uncertain { .. })),
+            "a failed sync of the probe name's folder: {}",
+            answered(&unwound)
+        );
+        assert_eq!(records(&f), vec![record], "the record is still at its name");
+        let Err(MoveFault::Uncertain { sealed, .. }) = unwound else {
+            return;
+        };
+        let unwound = sealed.unwind(&f.workspace);
+        assert!(
+            unwound.is_ok(),
+            "the same call again: {}",
+            answered(&unwound)
+        );
+        assert_eq!(records(&f), Vec::<String>::new(), "no record is left");
+
+        // An entry takes the probe name while the folders are synced.
+        let f = fixture();
+        let (reserved, sealed) = seal_beside(&f);
+        let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+        let record = format!("moves/{}.json", sealed.intent_id());
+        let probe = f
+            .disk()
+            .join(reserved.get(1).expect("a probe name is reserved"));
+        let planting = at_reach(f.root(), Point::PlaceholderRemoveSync, 1, {
+            let probe = probe.clone();
+            move || std::fs::write(&probe, b"theirs").unwrap()
+        });
+        let unwound = sealed.unwind(&f.workspace);
+        drop(planting);
+        assert!(
+            matches!(unwound, Err(MoveFault::Uncertain { .. })),
+            "an entry at the probe name after its folder's sync: {}",
+            answered(&unwound)
+        );
+        assert_eq!(
+            (records(&f), std::fs::read(&probe).unwrap()),
+            (vec![record], b"theirs".to_vec()),
+            "the record is still at its name, and the entry is kept"
+        );
+
+        // Another program's file has the placeholder's name.
+        let f = fixture();
+        let (reserved, sealed) = seal_beside(&f);
+        let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+        let record = format!("moves/{}.json", sealed.intent_id());
+        let private = f
+            .disk()
+            .join(reserved.first().expect("a private name is reserved"));
+        let theirs = f.disk().join("theirs.md");
+        std::fs::write(&theirs, b"theirs").unwrap();
+        std::fs::rename(&theirs, &private).unwrap();
+        let number = number_at_path(&private);
+        let unwound = sealed.unwind(&f.workspace);
+        assert!(
+            matches!(unwound, Err(MoveFault::Uncertain { .. })),
+            "a file that is not the placeholder at its name: {}",
+            answered(&unwound)
+        );
+        assert_eq!(
+            (
+                records(&f),
+                std::fs::read(&private).unwrap(),
+                number_at_path(&private)
+            ),
+            (vec![record], b"theirs".to_vec(), number),
+            "the record stays, and the file keeps its bytes and its number"
+        );
+
+        // Another program's file takes the placeholder's name after the
+        // unwind looked at it, before the placeholder is removed.
+        let f = fixture();
+        let (reserved, sealed) = seal_beside(&f);
+        let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+        let record = format!("moves/{}.json", sealed.intent_id());
+        let private = f
+            .disk()
+            .join(reserved.first().expect("a private name is reserved"));
+        let theirs = f.disk().join("theirs.md");
+        std::fs::write(&theirs, b"theirs").unwrap();
+        let number = number_at_path(&theirs);
+        let replacing = at_reach(f.root(), Point::PlaceholderRemove, 1, {
+            let private = private.clone();
+            move || std::fs::rename(&theirs, &private).unwrap()
+        });
+        let unwound = sealed.unwind(&f.workspace);
+        drop(replacing);
+        assert!(
+            matches!(unwound, Err(MoveFault::Uncertain { .. })),
+            "a file that took the placeholder's name before its removal: {}",
+            answered(&unwound)
+        );
+        let held = FileNumber::at_path(&private).ok().flatten();
+        assert_eq!(
+            (
+                records(&f),
+                std::fs::read(&private).ok(),
+                held.map(|(held, _)| held)
+            ),
+            (vec![record], Some(b"theirs".to_vec()), Some(number)),
+            "the record stays, and the file keeps its name, its bytes and its number"
+        );
+    }
+}
+
+#[test]
+fn a_move_is_owned_by_one_value_while_that_value_lives() {
+    // While the sealed value lives its move is given to no other, and once
+    // the value is dropped the move can be owned.
+    let f = fixture();
+    let store = f.workspace.move_store().unwrap();
+    let (_, sealed) = seal_beside(&f);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+    let id = sealed.intent_id().to_string();
+    assert!(
+        store.own(&id).is_none(),
+        "a sealed move is owned by its value"
+    );
+    drop(sealed);
+    assert!(
+        store.own(&id).is_some(),
+        "a move whose value was dropped can be owned"
+    );
+
+    // An unwind that ends the move ends its ownership.
+    let f = fixture();
+    let store = f.workspace.move_store().unwrap();
+    let (_, sealed) = seal_beside(&f);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+    let id = sealed.intent_id().to_string();
+    assert!(
+        store.own(&id).is_none(),
+        "a sealed move is owned by its value"
+    );
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(unwound.is_ok(), "the unwind: {}", answered(&unwound));
+    assert!(store.own(&id).is_some(), "an unwound move can be owned");
+
+    // A seal that ended its own move ends its ownership: the move is the
+    // one whose record the seal wrote.
+    #[cfg(unix)]
+    {
+        use crate::move_hooks::Transition;
+        let f = fixture();
+        let store = f.workspace.move_store().unwrap();
+        let log = move_hooks::log(&[&store_root(&f)]);
+        let failed = move_hooks::fail_at(f.root(), "", Point::PlaceholderCreate, 1);
+        let (_, sealed) = seal_beside(&f);
+        drop(failed);
+        assert!(
+            matches!(sealed, Err(MoveFault::Unsealed(_))),
+            "a seal whose placeholder cannot be made: {}",
+            answered(&sealed)
+        );
+        let written = log.entries().into_iter().find_map(|(point, item)| {
+            (point == Point::Durable(Transition::Sealed)).then_some(item)
+        });
+        let id = written
+            .as_deref()
+            .and_then(|record| record.strip_prefix("moves/"))
+            .and_then(|name| name.strip_suffix(".json"));
+        assert!(
+            id.is_some_and(|id| store.own(id).is_some()),
+            "the move of a seal that ended itself can be owned: {written:?}"
+        );
+    }
+}
+
+#[test]
+fn the_sequence_and_the_pending_names_never_go_back() {
+    let f = fixture();
+    std::fs::write(f.disk().join("notes/c.md"), "gamma\n").unwrap();
+    let store = f.workspace.move_store().unwrap();
+    let early = store.scan();
+
+    let (reserved, sealed) = seal_beside(&f);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+    let order = open_record(&f, sealed.intent_id())["order"].clone();
+    let order: u64 = order.as_str().unwrap().parse().unwrap();
+
+    // A pass that scanned before the seal merges what it read after it.
+    store.merge(&early);
+
+    let private = reserved.first().cloned().unwrap_or_default();
+    let fed = private
+        .strip_prefix("notes/")
+        .map(|leaf| move_hooks::feed_name(f.root(), leaf));
+    let plan = stable(&f, "notes/c.md", "notes/d.md");
+    drop(fed);
+    let next = plan.reserved();
+    if cfg!(unix) {
+        assert!(
+            !private.is_empty() && !next.contains(&private),
+            "a name a sealed move holds is not reserved again: {private} in {next:?}"
+        );
+    }
+    let evidence = plan
+        .read_sources(&f.workspace, carrying("notes/c.md", "notes/d.md", None))
+        .unwrap();
+    let second = plan.seal(&f.workspace, evidence);
+    let second = second.unwrap_or_else(|fault| panic!("the move was not sealed: {fault:?}"));
+    assert_eq!(
+        open_record(&f, second.intent_id())["order"],
+        (order + 1).to_string(),
+        "the next move is sealed one above the last, whatever was merged since"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_witness_amendment_never_strands_the_placeholder() {
+    use crate::sidecar_store::stages::Stage;
+    let swap_sync = Point::Store(Stage::SwapDirSync);
+    let nothing_left = |f: &Fixture, arm: &str| {
+        assert_eq!(records(f), Vec::<String>::new(), "{arm}: no record");
+        assert_eq!(
+            names_in(&f.disk().join("notes")),
+            vec!["a.md".to_string()],
+            "{arm}: no placeholder"
+        );
+    };
+
+    // The amendment's directory sync fails once: the same call again
+    // proves the record, and the move is sealed with its witness.
+    let f = fixture();
+    let failed = move_hooks::fail_at(&store_root(&f), "moves", swap_sync, 1);
+    let (reserved, sealed) = seal_beside(&f);
+    drop(failed);
+    assert!(
+        sealed.is_ok(),
+        "a sync that fails once: {}",
+        answered(&sealed)
+    );
+    let Ok(sealed) = sealed else { return };
+    let private = reserved
+        .first()
+        .cloned()
+        .expect("a private name is reserved");
+    let (_, placeholder) = parts(number_at_path(&f.disk().join(&private)));
+    assert_eq!(
+        open_record(&f, sealed.intent_id())["placeholder"]["id"],
+        placeholder,
+        "the record witnesses the placeholder at {private}"
+    );
+
+    // The amendment can be neither synced nor proved: the seal ends its
+    // own move, and nothing is left.
+    let f = fixture();
+    let prove_sync = Point::Store(Stage::ProveDirSync);
+    let failed = failing(&store_root(&f), &[swap_sync, prove_sync]);
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let (_, sealed) = seal_beside(&f);
+    let reached = log.entries();
+    drop((failed, log));
+    assert!(
+        matches!(sealed, Err(MoveFault::Unsealed(_))),
+        "an amendment that is never proved: {}",
+        answered(&sealed)
+    );
+    let synced = reached_at(&reached, Point::PlaceholderRemoveSync, |item| {
+        item == "notes"
+    });
+    let removed = reached_at(&reached, Point::Store(Stage::DropReread), |item| {
+        item.starts_with("moves/")
+    });
+    assert!(
+        matches!((synced, removed), (Some(synced), Some(removed)) if synced < removed),
+        "the placeholder's folder is synced before the record is read to be removed: {reached:?}"
+    );
+    nothing_left(&f, "the unwind in the same call");
+
+    // The amendment is never written and the placeholder's removal fails:
+    // the value handed back keeps the placeholder's handle, and unwinds.
+    let f = fixture();
+    let rename = failing(&store_root(&f), &[Point::Store(Stage::SwapRename)]);
+    let removal = move_hooks::fail_at(f.root(), "", Point::PlaceholderRemove, 1);
+    let (reserved, sealed) = seal_beside(&f);
+    drop((rename, removal));
+    assert!(
+        matches!(sealed, Err(MoveFault::Uncertain { .. })),
+        "a placeholder that could not be removed: {}",
+        answered(&sealed)
+    );
+    let private = reserved
+        .first()
+        .cloned()
+        .expect("a private name is reserved");
+    assert!(
+        f.disk().join(&private).exists(),
+        "the placeholder is still at {private}"
+    );
+    let Err(MoveFault::Uncertain { sealed, .. }) = sealed else {
+        return;
+    };
+    assert!(
+        open_record(&f, sealed.intent_id())["placeholder"].is_null(),
+        "the record witnesses no placeholder"
+    );
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        unwound.is_ok(),
+        "the value unwinds its own placeholder: {}",
+        answered(&unwound)
+    );
+    nothing_left(&f, "the unwind of the value handed back");
+
+    // The create fails with an error that says nothing of an occupant.
+    let f = fixture();
+    let failed = move_hooks::fail_at(f.root(), "", Point::PlaceholderCreate, 1);
+    let (_, sealed) = seal_beside(&f);
+    drop(failed);
+    assert!(
+        matches!(
+            &sealed,
+            Err(MoveFault::Unsealed(ChanError::Io(said))) if said.contains("PlaceholderCreate")
+        ),
+        "a create that fails: {}",
+        answered(&sealed)
+    );
+    nothing_left(&f, "a create that fails");
+
+    // The placeholder is made and its number cannot be read: it is left
+    // with its record, for the value that holds its handle to remove.
+    let f = fixture();
+    let plan = stable(&f, FILE, BESIDE);
+    let private = plan.reserved().first().cloned().expect("a private name");
+    let unread = move_hooks::observe({
+        let (root, private) = (f.root().to_path_buf(), private.clone());
+        move |reached| {
+            if reached.scope == root
+                && reached.point == Point::NumberRead
+                && reached.item == private
+            {
+                return Err(std::io::Error::other(
+                    "a test fails the placeholder's number",
+                ));
+            }
+            Ok(())
+        }
+    });
+    let evidence = plan
+        .read_sources(&f.workspace, carrying(FILE, BESIDE, None))
+        .unwrap();
+    let sealed = plan.seal(&f.workspace, evidence);
+    drop(unread);
+    assert!(
+        matches!(sealed, Err(MoveFault::Uncertain { .. })),
+        "a placeholder whose number cannot be read: {}",
+        answered(&sealed)
+    );
+    assert!(
+        f.disk().join(&private).exists() && records(&f).len() == 1,
+        "the placeholder and its record are both left: {:?}",
+        records(&f)
+    );
+    let Err(MoveFault::Uncertain { sealed, .. }) = sealed else {
+        return;
+    };
+    let unwound = sealed.unwind(&f.workspace);
+    assert!(
+        unwound.is_ok(),
+        "the value unwinds the placeholder it made: {}",
+        answered(&unwound)
+    );
+    nothing_left(&f, "the unwind after an unread number");
 }

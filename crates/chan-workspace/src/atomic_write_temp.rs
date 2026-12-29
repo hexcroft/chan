@@ -105,6 +105,44 @@ pub(crate) fn claim_hidden(parent: &Dir) -> io::Result<String> {
     Ok(name)
 }
 
+/// A fresh name of the reserved namespace that `taken` does not hold, with
+/// nothing made under it: the names are drawn from the counter every
+/// temporary of this process is named from, in the spelling of a create, so
+/// no temporary of this process is ever given one, and each is asked of
+/// `taken` until one is free. The name is the caller's to make an entry
+/// under later, in a folder of its choosing, by a call that takes it only
+/// while nothing has it.
+pub(crate) fn reserve_name(taken: &dyn Fn(&str) -> bool) -> String {
+    let draw = || {
+        temp_name(
+            AtomicWriteDestination::Create,
+            NEXT_NAME.fetch_add(1, Ordering::Relaxed),
+        )
+    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let mut name = crate::move_hooks::fed_name().unwrap_or_else(draw);
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let mut name = draw();
+    while taken(&name) {
+        name = draw();
+    }
+    name
+}
+
+/// Claim the name `leaf` in `parent` with an empty file made by an exclusive
+/// create, and answer the handle that made it: the proof, for as long as it
+/// is open, of which file the caller made. The file has no permission bits,
+/// so no program can open it by name. A name that holds any entry is
+/// refused with `ErrorKind::AlreadyExists`, and nothing is made.
+#[cfg(unix)]
+pub(crate) fn claim_named(parent: &Dir, leaf: &str) -> io::Result<File> {
+    use cap_std::fs::OpenOptionsExt as _;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0);
+    parent.open_with(leaf, &options)
+}
+
 /// `P` is how the temporary holds its parent: borrowed for a write that
 /// publishes before its caller returns, or owned (a boxed `Dir`) for a
 /// staged one that is published later, on another thread.

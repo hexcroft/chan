@@ -33,8 +33,16 @@
 //! the envelope its owner holds, and that never leaves the name empty
 //! ([`MoveStore::advance_held`], [`MoveStore::release_path`],
 //! [`MoveStore::clear_private_debt`]).
+//!
+//! A move's open record is created with the place the store gives it in
+//! the sequence of its moves, one above every place a record of the store
+//! holds, and changes as a held envelope does, by a replacement over its
+//! owner's bytes ([`MoveStore::seal_open`], [`MoveStore::amend`]). While a
+//! value of this process owns a move, no other takes it
+//! ([`MoveStore::own`]).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,9 +54,9 @@ use sha2::{Digest as _, Sha256};
 use crate::error::{ChanError, Result};
 use crate::file_identity::FileNumber;
 use crate::fs_ops;
-use crate::move_volume::{RootFields, RootVolume};
+use crate::move_volume::{MoveWitness, RootFields, RootVolume};
 use crate::sidecar_store::{Outcome, SidecarStore, StrictRead};
-use crate::workspace::RECOVERY_RECORD_LIMIT;
+use crate::workspace::{MoveManifest, RECOVERY_RECORD_LIMIT};
 
 /// The directory of the editor store that holds each move's record.
 const MOVES: &str = "moves";
@@ -276,18 +284,29 @@ struct SourceWire {
     sha256: String,
 }
 
+/// What kind of file a move represents by one of its sources
+/// ([`MoveSource`](crate::MoveSource)). A record spells it in lowercase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SourceKind {
+pub enum SourceKind {
+    /// A document: the source of a document history the move carries.
     Document,
+    /// A drawing: the source of a scene the move carries.
     Drawing,
 }
 
+/// How the editor held a file a move represents when the move was sealed,
+/// as the caller of the move gives it ([`MoveSource`](crate::MoveSource)).
+/// A record keeps the value, spelled in lowercase; nothing in this crate
+/// decides from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SourceState {
+pub enum SourceState {
+    /// Recorded as `clean`.
     Clean,
+    /// Recorded as `dirty`.
     Dirty,
+    /// Recorded as `conflicted`.
     Conflicted,
 }
 
@@ -301,15 +320,22 @@ struct PartWire {
     old_token: Option<String>,
 }
 
-/// Which file of the editor store a part is. The parts of one path sort in
-/// this sequence.
+/// Which file of the editor store a part of a move is
+/// ([`MovedPart`](crate::MovedPart)). A record spells it in lowercase, and
+/// the parts of one path sort in this sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum PartKind {
+pub enum PartKind {
+    /// The record of a document's history.
     Lineage,
+    /// The tail of a document's history.
     Tail,
+    /// A document's recovery record.
     Document,
+    /// The journal beside a document's recovery record. A move carries one
+    /// only with the record it is beside.
     Journal,
+    /// A drawing's recovery record.
     Scene,
 }
 
@@ -501,6 +527,73 @@ fn sealed_name(open: &IntentWire, role: PrivateRole) -> Option<String> {
     } else {
         format!("{folder}/{leaf}")
     })
+}
+
+/// The private names the open record `open` seals, each as the one path
+/// component it is: the private name, the probe name and the spare.
+fn private_leaves(open: &IntentWire) -> impl Iterator<Item = &str> {
+    let spare = open.case_spare.as_ref().map(|spare| spare.leaf.as_str());
+    let leaves = [
+        open.private_leaf.as_deref(),
+        open.probe_leaf.as_deref(),
+        spare,
+    ];
+    leaves.into_iter().flatten()
+}
+
+/// The identity a record gives the entry `witness` is of, in the shape of
+/// the platform that numbered it, or why it has none: an entry and a root
+/// numbered in two shapes, and a root whose volume is not named as its
+/// numbers' shape names one.
+fn identity_of(witness: &MoveWitness) -> std::result::Result<IdentityWire, &'static str> {
+    const SHAPES: &str = "its entry and its root are not numbered as one platform numbers them";
+    let (root, entry) = (witness.root_number.stamp(), witness.entry.stamp());
+    let fields = &witness.root;
+    let inode = |id: &str| decimal::parse(id).ok_or(SHAPES);
+    match (&fields.volume, root.dev, entry.dev) {
+        (RootVolume::Guid { guid, serial }, None, None) => {
+            Ok(IdentityWire::Windows(WindowsIdentity {
+                fs: fields.fs.clone(),
+                volume_guid: guid.clone(),
+                serial: *serial,
+                root_id: root.id,
+                id: entry.id,
+            }))
+        }
+        (RootVolume::Fsid(_) | RootVolume::Uuid(_), Some(root_dev), Some(dev)) => {
+            let volume = match &fields.volume {
+                RootVolume::Fsid([low, high]) => VolumeWire {
+                    fsid: Some([low.to_string(), high.to_string()]),
+                    uuid: None,
+                },
+                RootVolume::Uuid(uuid) => VolumeWire {
+                    fsid: None,
+                    uuid: Some(uuid.clone()),
+                },
+                RootVolume::Guid { .. } => return Err(SHAPES),
+            };
+            Ok(IdentityWire::Unix(UnixIdentity {
+                fs: fields.fs.clone(),
+                root_dev,
+                root_ino: inode(&root.id)?,
+                dev,
+                ino: inode(&entry.id)?,
+                volume,
+                subvol: fields.subvol,
+            }))
+        }
+        _ => Err(SHAPES),
+    }
+}
+
+/// The record `wire` spells once it carries the digest of its values, as a
+/// reader decodes its bytes, or why a reader would refuse them. A writer
+/// writes only what this answers, so every rule a reader asks of a record
+/// is asked of each one before it is written.
+fn record_of(mut wire: IntentWire) -> std::result::Result<MoveIntent, &'static str> {
+    const ENCODING: &str = "it cannot be encoded";
+    wire.sha256 = digest_of(&IntentValues(&wire)).ok_or(ENCODING)?;
+    intent_of(&encode(&wire).map_err(|_| ENCODING)?)
 }
 
 /// What the bytes of one file of a record directory decode to. A file that
@@ -992,6 +1085,281 @@ impl MoveIntent {
     pub fn is_folder(&self) -> bool {
         self.wire.kind == EntryKind::Dir
     }
+
+    /// The open record of the move `parts` describes, as a reader decodes
+    /// the bytes a writer gives it, or why a reader would refuse them. It
+    /// holds no witness of a placeholder and nothing landed, and its place
+    /// in the store's sequence is zero until the store gives it one
+    /// ([`MoveStore::seal_open`]). Nothing is read or written.
+    pub(crate) fn open(parts: &OpenParts<'_>) -> std::result::Result<Self, &'static str> {
+        let manifest = parts.manifest;
+        if manifest.sources.len() != parts.sources.len() {
+            return Err("its sources are not one for each file its manifest represents");
+        }
+        let sized = |(sha256, len): &([u8; 32], u64)| SizedHash {
+            len: *len,
+            sha256: hex_of(sha256),
+        };
+        let aliases = manifest.aliases.iter().map(|alias| AliasWire {
+            from: alias.from.clone(),
+            to: alias.to.clone(),
+            tmp: alias.tmp.clone(),
+        });
+        let lineages = manifest.lineages.iter().map(|lineage| LineageWire {
+            path: lineage.path.clone(),
+            epoch: lineage.epoch.clone(),
+            new_path: lineage.new_path.clone(),
+            landed: None,
+        });
+        let sources = manifest.sources.iter().zip(parts.sources);
+        let sources = sources.map(|(source, image)| SourceWire {
+            path: source.path.clone(),
+            new_path: source.new_path.clone(),
+            kind: source.kind,
+            state: source.state,
+            dev: image.stamp.dev,
+            id: image.stamp.id.clone(),
+            len: image.len,
+            sha256: hex_of(&image.sha256),
+        });
+        let files = manifest.files.iter().map(|part| PartWire {
+            path: part.path.clone(),
+            new_path: part.new_path.clone(),
+            part: part.part,
+            before: sized(&part.before),
+            after: sized(&part.after),
+            old_token: part.old_token.clone(),
+        });
+        record_of(IntentWire {
+            format: FORMAT,
+            intent_id: parts.intent_id.to_string(),
+            order: 0,
+            src: parts.src.to_string(),
+            dst: parts.dst.to_string(),
+            kind: if parts.folder {
+                EntryKind::Dir
+            } else {
+                EntryKind::File
+            },
+            src_identity: identity_of(parts.witness)?,
+            parents: ParentsWire {
+                src: parts.parents.0.stamp(),
+                dst: parts.parents.1.stamp(),
+            },
+            case_only: parts.case_only,
+            private_leaf: parts.private_leaf.map(str::to_string),
+            probe_leaf: parts.probe_leaf.map(str::to_string),
+            placeholder: None,
+            case_spare: parts.case_spare.map(|leaf| SpareWire {
+                leaf: leaf.to_string(),
+                witness: None,
+            }),
+            beside: None,
+            lineage_tmp: manifest.lineage_tmp.clone(),
+            aliases: aliases.collect(),
+            moved_lineages: lineages.collect(),
+            sources: sources.collect(),
+            files: files.collect(),
+            installed: false,
+            state: IntentState::Open,
+            created_at: parts.created_at,
+            completed_at: None,
+            sha256: String::new(),
+        })
+    }
+
+    /// This open record with the witness of its placeholder, the file
+    /// numbered `placeholder`: at the spare, where the record seals one,
+    /// and at the private name otherwise. Nothing is read or written.
+    #[cfg(unix)]
+    pub(crate) fn witnessed(
+        &self,
+        placeholder: FileNumber,
+    ) -> std::result::Result<Self, &'static str> {
+        let mut wire = self.wire.clone();
+        let witness = Some(placeholder.stamp());
+        match wire.case_spare.as_mut() {
+            Some(spare) => spare.witness = witness,
+            None => wire.placeholder = witness,
+        }
+        record_of(wire)
+    }
+
+    /// The length in bytes of the longest record the steps of this move
+    /// can write, with `sources` as what its represented files are sealed
+    /// as, one for each source of the record in their sequence: the longest
+    /// of its open record with every lineage landed, its done record, and
+    /// a held envelope of that open record that holds every represented
+    /// path with a draft and owes every private name. Each is encoded once
+    /// to be measured. What is not known yet is taken at its widest: the
+    /// place in the sequence, the times, each version and each witness as
+    /// the longest number, each draft named as its path's last component.
+    pub(crate) fn longest_record(
+        &self,
+        sources: &[SourceImage],
+    ) -> std::result::Result<u64, &'static str> {
+        const ENCODING: &str = "it cannot be encoded";
+        const WIDEST: u64 = u64::MAX;
+        let mut full = self.wire.clone();
+        if full.sources.len() != sources.len() {
+            return Err("its sources are not one for each file it represents");
+        }
+        for (source, image) in full.sources.iter_mut().zip(sources) {
+            source.dev = image.stamp.dev;
+            source.id = image.stamp.id.clone();
+            source.len = image.len;
+            source.sha256 = hex_of(&image.sha256);
+        }
+        (full.order, full.created_at, full.installed) = (WIDEST, WIDEST, true);
+        let witness = match &full.src_identity {
+            IdentityWire::Unix(_) => Stamp {
+                dev: Some(WIDEST),
+                id: WIDEST.to_string(),
+            },
+            IdentityWire::Windows(_) => Stamp {
+                dev: None,
+                id: hex_of(&[u8::MAX; 16]),
+            },
+        };
+        match full.case_spare.as_mut() {
+            Some(spare) => spare.witness = Some(witness.clone()),
+            None if full.private_leaf.is_some() => full.placeholder = Some(witness.clone()),
+            None => {}
+        }
+        let IntentWire {
+            sources: sealed,
+            moved_lineages,
+            ..
+        } = &mut full;
+        for lineage in moved_lineages {
+            let found = sealed.binary_search_by(|source| source.path.cmp(&lineage.path));
+            let Some(source) = found.ok().and_then(|at| sealed.get(at)) else {
+                return Err("a moved lineage has no source");
+            };
+            lineage.landed = Some(LandedWire {
+                id: source.id.clone(),
+                len: source.len,
+                sha256: source.sha256.clone(),
+                version: Some(WIDEST),
+            });
+        }
+        let length = |bytes: Vec<u8>| u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let open = length(encode(&full).map_err(|_| ENCODING)?);
+
+        let roles = [
+            PrivateRole::PrivateLeaf,
+            PrivateRole::ProbeLeaf,
+            PrivateRole::CaseSpare,
+        ];
+        let debts = roles.into_iter().filter_map(|role| {
+            Some(DebtWire {
+                path: sealed_name(&full, role)?,
+                role,
+                witness: Some(witness.clone()),
+            })
+        });
+        let paths = full.sources.iter().map(|source| HeldPathWire {
+            path: source.path.clone(),
+            new_path: source.new_path.clone(),
+            phase: HeldPhase::Retiring,
+            draft: Some(DraftWire {
+                name: source.path.rsplit('/').next().unwrap_or("").to_string(),
+                id: hex_of(&[0; 16]),
+                len: WIDEST,
+                sha256: hex_of(&[0; 32]),
+            }),
+        });
+        let held = HeldWire {
+            format: FORMAT,
+            private_pending: debts.collect(),
+            paths: paths.collect(),
+            sha256: hex_of(&[0; 32]),
+            open: full,
+        };
+        let envelope = length(encode(&held).map_err(|_| ENCODING)?);
+
+        let mut done = held.open;
+        (done.state, done.completed_at) = (IntentState::Done, Some(WIDEST));
+        (done.files, done.aliases) = (Vec::new(), Vec::new());
+        (done.private_leaf, done.probe_leaf, done.beside) = (None, None, None);
+        (done.placeholder, done.case_spare) = (None, None);
+        let done = length(encode(&done).map_err(|_| ENCODING)?);
+        Ok(open.max(done).max(envelope))
+    }
+
+    /// The path of the private name this record seals for `role`, relative
+    /// to the workspace root: in the folder of the source, or of the
+    /// destination for the probe. `None` where it seals none.
+    pub(crate) fn sealed(&self, role: PrivateRole) -> Option<String> {
+        sealed_name(&self.wire, role)
+    }
+
+    /// The whole number of the placeholder this record witnesses at the
+    /// name it seals for `role`: at the private name or at the spare.
+    /// `None` where it witnesses none there.
+    pub(crate) fn witness(&self, role: PrivateRole) -> Option<FileNumber> {
+        let spare = self.wire.case_spare.as_ref();
+        let stamp = match role {
+            PrivateRole::PrivateLeaf => self.wire.placeholder.as_ref(),
+            PrivateRole::CaseSpare => spare.and_then(|spare| spare.witness.as_ref()),
+            PrivateRole::ProbeLeaf | PrivateRole::Beside => None,
+        };
+        stamp?.number(&self.wire.src_identity)
+    }
+
+    /// The whole number of the entry this record moves, as the record
+    /// names it at its source.
+    pub(crate) fn entry(&self) -> Option<FileNumber> {
+        match &self.wire.src_identity {
+            IdentityWire::Unix(unix) => Some(FileNumber::unix(unix.dev, unix.ino)),
+            IdentityWire::Windows(windows) => Some(FileNumber::from_id_info(
+                windows.serial,
+                unhex(&windows.id)?,
+            )),
+        }
+    }
+
+    /// The whole numbers of the two folders this record seals: the one
+    /// that holds the source's name, then the one that holds the
+    /// destination's.
+    pub(crate) fn parents(&self) -> Option<(FileNumber, FileNumber)> {
+        let (identity, parents) = (&self.wire.src_identity, &self.wire.parents);
+        Some((parents.src.number(identity)?, parents.dst.number(identity)?))
+    }
+}
+
+/// What a move seals in its open record, for [`MoveIntent::open`]: the
+/// move's id, its two paths relative to the workspace root as they are
+/// stored, whether its entry is a folder and whether it changes only the
+/// stored case of the entry's name, the entry as its plan witnessed it,
+/// the whole numbers of the folder of the source and of the folder of the
+/// destination, the private names reserved for it, the manifest of what it
+/// carries, what each file the manifest represents is sealed as, in the
+/// manifest's sequence, and when it is sealed, in milliseconds since the
+/// Unix epoch.
+pub(crate) struct OpenParts<'a> {
+    pub(crate) intent_id: &'a str,
+    pub(crate) src: &'a str,
+    pub(crate) dst: &'a str,
+    pub(crate) folder: bool,
+    pub(crate) case_only: bool,
+    pub(crate) witness: &'a MoveWitness,
+    pub(crate) parents: (FileNumber, FileNumber),
+    pub(crate) private_leaf: Option<&'a str>,
+    pub(crate) probe_leaf: Option<&'a str>,
+    pub(crate) case_spare: Option<&'a str>,
+    pub(crate) manifest: &'a MoveManifest,
+    pub(crate) sources: &'a [SourceImage],
+    pub(crate) created_at: u64,
+}
+
+/// A file a move represents as its record seals it: the file's number, as
+/// a record spells one, its length in bytes and the SHA-256 of its bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceImage {
+    pub(crate) stamp: Stamp,
+    pub(crate) len: u64,
+    pub(crate) sha256: [u8; 32],
 }
 
 /// A file a move landed, as its record vouches for it: how long it is, what
@@ -1522,6 +1890,71 @@ struct StoreState {
     /// The moves, by intent id, whose records a call of this value is
     /// changing now ([`Claim`]).
     writing: HashSet<String>,
+    /// The largest place in the sequence of the store's moves that this
+    /// value knows to be taken: by a record a scan read, or by a move it
+    /// sealed itself. `None` while it knows of none. A move is sealed one
+    /// above it, and it only ever rises ([`MoveStore::merge`]).
+    issued: Option<u64>,
+    /// Every private name this value knows a move to hold, as the one path
+    /// component it is: those of the records a scan read and those of each
+    /// move it sealed itself. No plan reserves one of them, and none ever
+    /// leaves ([`MoveStore::merge`]).
+    pending: HashSet<String>,
+    /// Whether a scan that read every record of the store was merged into
+    /// `issued` and `pending`.
+    merged: bool,
+}
+
+/// One value's hold on a move, by its intent id, in the store's set of the
+/// moves a value of this process owns ([`MoveStore::own`]): while it lives
+/// no other value is given that move. It is memory alone: dropping it
+/// takes the id out of the set and touches no file.
+#[derive(Debug)]
+pub(crate) struct LiveOwner {
+    live: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for LiveOwner {
+    fn drop(&mut self) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.remove(&self.id);
+    }
+}
+
+/// What the name of a move's record holds, against the records of that
+/// move its owner holds ([`MoveStore::standing`]).
+pub(crate) enum Standing<'a> {
+    /// Nothing.
+    Absent,
+    /// Exactly the bytes of this one of its owner's records.
+    Holds(&'a MoveIntent),
+    /// Anything else: a record of other bytes, or what is no record.
+    Other,
+}
+
+/// A fresh id for a move: 32 lowercase hex digits, the first 16 bytes of
+/// the SHA-256 of the clock in nanoseconds, the process id, a counter of
+/// this process and what two fresh randomly keyed hashers answer. It is no
+/// secret, and nothing but the exclusive create of its record makes it one
+/// move's alone.
+pub(crate) fn mint_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut digest = Sha256::new();
+    digest.update(nanos.to_le_bytes());
+    digest.update(std::process::id().to_le_bytes());
+    digest.update(NEXT_ID.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    for _ in 0..2 {
+        let keyed = std::collections::hash_map::RandomState::new().build_hasher();
+        digest.update(keyed.finish().to_le_bytes());
+    }
+    hex_of(&digest.finalize()[..16])
 }
 
 /// One call's hold on the records of one move, `moves/<intent id>.json` and
@@ -1604,6 +2037,10 @@ impl Drop for Claim<'_> {
 pub struct MoveStore {
     records: Arc<SidecarStore>,
     state: Mutex<StoreState>,
+    /// The moves, by intent id, that a value of this process owns
+    /// ([`LiveOwner`]). Its own mutex guards the set alone and is held for
+    /// one insertion or one removal.
+    live: Arc<Mutex<HashSet<String>>>,
 }
 
 impl MoveStore {
@@ -1613,6 +2050,7 @@ impl MoveStore {
         Self {
             records,
             state: Mutex::default(),
+            live: Arc::default(),
         }
     }
 
@@ -1720,6 +2158,220 @@ impl MoveStore {
         proved
             .map(|(((rel, bytes), was), answer)| self.remembering_since(rel, bytes, was, answer))
             .collect()
+    }
+
+    /// Take what `scan` read into what this value knows of the store's
+    /// sequence and of the private names its moves hold. Nothing known is
+    /// given up for it: the largest place known becomes the larger of
+    /// itself and the largest place of an open record, a done record or
+    /// the open record of a held envelope in `scan`, and the names known
+    /// gain those every open record of `scan` seals, a held envelope's
+    /// included. So a scan made before a move was sealed, and merged after,
+    /// neither lowers the sequence nor frees a name. One hold of the
+    /// store's mutex, with no file touched.
+    pub(crate) fn merge(&self, scan: &Scan) {
+        let held = scan.held.iter().map(|held| &held.open);
+        let records = scan.opens.iter().chain(&scan.dones).chain(held);
+        let (mut largest, mut names) = (None, Vec::new());
+        for record in records {
+            largest = largest.max(Some(record.wire.order));
+            names.extend(private_leaves(&record.wire).map(str::to_string));
+        }
+        let mut state = self.state();
+        state.issued = state.issued.max(largest);
+        state.pending.extend(names);
+    }
+
+    /// Merge one scan of the store into what this value knows
+    /// ([`merge`](Self::merge)), unless one was merged before. A scan that
+    /// could not read every record is merged and is the error: what the
+    /// unread record holds is not known, and the next call scans again.
+    /// The scan is made with the store's mutex released.
+    fn know_the_store(&self) -> Result<()> {
+        if self.state().merged {
+            return Ok(());
+        }
+        let scan = self.scan();
+        self.merge(&scan);
+        if let Some(unread) = scan.unreadable.first() {
+            return Err(ChanError::Io(format!(
+                "the move record {unread} cannot be read, so the store's moves are not all known"
+            )));
+        }
+        self.state().merged = true;
+        Ok(())
+    }
+
+    /// Whether a move of this store holds the private name `leaf`, one
+    /// path component: a name an open record or a held envelope of the
+    /// store seals, or one a move this value sealed took. The first call
+    /// reads the store's records to know ([`scan`](Self::scan)), and a
+    /// store with a record that cannot be read is an error, never "not
+    /// taken". Nothing is written.
+    pub(crate) fn name_taken(&self, leaf: &str) -> Result<bool> {
+        self.know_the_store()?;
+        Ok(self.state().pending.contains(leaf))
+    }
+
+    /// Take the move `intent_id` for one value of this process, until the
+    /// guard answered is dropped: `None` where a value already owns it, at
+    /// once and with no wait. It is memory alone and says nothing of the
+    /// move's records, which a call changes under its own hold
+    /// ([`MoveStore`]).
+    pub(crate) fn own(&self, intent_id: &str) -> Option<LiveOwner> {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.insert(intent_id.to_string()).then(|| LiveOwner {
+            live: Arc::clone(&self.live),
+            id: intent_id.to_string(),
+        })
+    }
+
+    /// Which of a move's records its name, `moves/<intent id>.json`, holds
+    /// now: `open`, `unproved` where one is given, nothing, or anything
+    /// else. One strict read of the name; nothing is written or proved,
+    /// and no hold on the move is taken.
+    pub(crate) fn standing<'a>(
+        &self,
+        open: &'a MoveIntent,
+        unproved: Option<&'a MoveIntent>,
+    ) -> Result<Standing<'a>> {
+        let rel = format!("{MOVES}/{}", record_name(open.intent_id()));
+        Ok(
+            match self.records.read_strict(&rel, RECOVERY_RECORD_LIMIT)? {
+                StrictRead::Absent => Standing::Absent,
+                StrictRead::Bytes(found) => {
+                    let mut own = [Some(open), unproved].into_iter().flatten();
+                    let held = own.find(|record| record.bytes == found);
+                    held.map_or(Standing::Other, Standing::Holds)
+                }
+                _ => Standing::Other,
+            },
+        )
+    }
+
+    /// Create the open record of a move, `open`, at
+    /// `moves/<intent id>.json`, with the place this store gives it in the
+    /// sequence of its moves: `open` is given that place, and holds the
+    /// bytes written, before anything is written.
+    ///
+    /// The place is one above the largest any record of the store holds,
+    /// and above every place this value gave before, and zero in a store
+    /// that never held a move; the first call reads the store's records to
+    /// know ([`scan`](Self::scan)). The place and
+    /// the private names `open` seals are taken in one hold of the store's
+    /// mutex, before the write, and stay taken whatever the write answers.
+    /// A store with a record that cannot be read, and one with a record at
+    /// the last place there is, refuse. So does a move whose
+    /// `moves-held/<intent id>.json` holds anything.
+    ///
+    /// The record is created as [`hold`](Self::hold) creates an envelope:
+    /// the name is read strictly and must hold nothing; `moves/` is made
+    /// where it is absent, and the store's root then synced (on Unix); the
+    /// bytes are synced in a temporary, which takes the name only while
+    /// nothing has it; the directory and the store's root are synced (on
+    /// Unix); and the name is read back.
+    ///
+    /// `Done`: the record is at its name, durably on Unix ([`MoveStore`]
+    /// says what `Done` means elsewhere). `NotDone`: nothing was written.
+    /// `Unknown`: the record may be at its name with nothing saying it
+    /// would survive a crash. A call made while another call has the move
+    /// is `NotDone` with nothing read ([`MoveStore`]).
+    pub(crate) fn seal_open(&self, open: &mut MoveIntent) -> Outcome<()> {
+        let claim = match self.claim(open.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
+        if let Err(error) = self.know_the_store() {
+            return Outcome::NotDone(error);
+        }
+        let name = record_name(open.intent_id());
+        let refused = |why: &str| {
+            Outcome::NotDone(ChanError::Io(format!(
+                "the open record {MOVES}/{name} is not written: {why}"
+            )))
+        };
+        let names: Vec<String> = private_leaves(&open.wire).map(str::to_string).collect();
+        let Some(order) = self.reserve(names) else {
+            return refused("a record of the store holds the last place of its sequence");
+        };
+        let mut wire = open.wire.clone();
+        wire.order = order;
+        match record_of(wire) {
+            Ok(sealed) => *open = sealed,
+            Err(why) => return refused(why),
+        }
+        let held = format!("{MOVES_HELD}/{name}");
+        match self.records.read_strict(&held, RECOVERY_RECORD_LIMIT) {
+            Ok(StrictRead::Absent) => {}
+            Ok(_) => return Outcome::NotDone(ChanError::PathAlreadyExists(held)),
+            Err(error) => return Outcome::NotDone(error),
+        }
+        let rel = format!("{MOVES}/{name}");
+        match self.settle(&claim, &rel, None, &open.bytes) {
+            Outcome::Done(()) => {}
+            other => return other,
+        }
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::Sealed)
+        );
+        settled(reached, &rel, ())
+    }
+
+    /// Take the next place in the sequence of the store's moves, and the
+    /// private names `names` with it, in one hold of the store's mutex.
+    /// `None` where the largest place known is the last there is: nothing
+    /// is taken.
+    fn reserve(&self, names: Vec<String>) -> Option<u64> {
+        let mut state = self.state();
+        let order = match state.issued {
+            None => 0,
+            Some(issued) => issued.checked_add(1)?,
+        };
+        state.issued = Some(order);
+        state.pending.extend(names);
+        Some(order)
+    }
+
+    /// Replace the open record `prior` of a move, at
+    /// `moves/<intent id>.json`, with `next`, the same move's record with
+    /// the witness of its placeholder, only while the name holds exactly
+    /// the bytes of `prior`.
+    ///
+    /// The record is replaced as [`advance_held`](Self::advance_held)
+    /// replaces an envelope: the name is read strictly first; the new
+    /// bytes are synced in a temporary; the name is read once more,
+    /// through one handle, and must still hold `prior`; the temporary is
+    /// renamed over the name, with nothing unlinked; `moves/` and the
+    /// store's root are synced (on Unix); and the name is read back. Where
+    /// the name already holds exactly the bytes of `next`, as after a call
+    /// that answered `Unknown`, those bytes are proved durable afresh in
+    /// this call, and nothing is written.
+    ///
+    /// `Done`: `next` is at the name, durably ([`MoveStore`]). `NotDone`:
+    /// nothing was replaced. `Unknown`: the name may hold either record,
+    /// with nothing saying `next` would survive a crash; the same call
+    /// again, with the same two records, settles it. A call made while
+    /// another call has the move is `NotDone` with nothing read
+    /// ([`MoveStore`]).
+    #[cfg(unix)]
+    pub(crate) fn amend(&self, prior: &MoveIntent, next: &MoveIntent) -> Outcome<()> {
+        let claim = match self.claim(prior.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
+        let rel = format!("{MOVES}/{}", record_name(prior.intent_id()));
+        match self.settle(&claim, &rel, Some(&prior.bytes), &next.bytes) {
+            Outcome::Done(()) => {}
+            other => return other,
+        }
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::Witnessed)
+        );
+        settled(reached, &rel, ())
     }
 
     /// Write the held envelope of the move `open` records, holding `paths`
