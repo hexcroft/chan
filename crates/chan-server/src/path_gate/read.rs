@@ -32,11 +32,13 @@ mod library;
 mod listing;
 mod maintenance;
 mod preflight;
+mod terminal;
 mod warnings;
 
 pub(crate) use drafts::DraftSource;
 pub(crate) use library::MetadataExport;
 pub(crate) use maintenance::ReportScope;
+pub(crate) use terminal::{SpawnDir, TerminalAttach};
 pub(crate) use warnings::WorkspaceWarning;
 
 /// One look at a tenant's cell: the workspace and the indexer it held, and
