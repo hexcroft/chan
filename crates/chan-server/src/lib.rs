@@ -1056,10 +1056,10 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // One registry for the tenant and, in tests, the state's field: a mark
     // taken through either sees every hold taken through the other.
     let provisional_folders = Arc::new(path_gate::ProvisionalFolders::default());
-    // The tenant's workspace, assembled once, before the MCP bridge and the
-    // control socket start: what serves the tenant from here on holds a
-    // clone of this one, and so the one cell, gate, pair of registries and
-    // scope.
+    // The tenant's workspace, assembled once. AppState holds a clone of this
+    // one, and so the one cell, gate, pair of registries and scope; the MCP
+    // bridge and the control socket start after it, so each can be handed
+    // one.
     let tenant_workspace = path_gate::TenantWorkspace::assemble(path_gate::TenantParts {
         cell: workspace_cell.clone(),
         root: workspace_root.clone(),

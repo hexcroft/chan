@@ -25,6 +25,7 @@ use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
 use super::op::OpRefused;
+use super::TenantWorkspace;
 use crate::control_socket::{
     describe_outside_open, parent_rel, queue_open, require_connected_window,
     send_window_command_if_live, OpenTarget, WindowCommand,
@@ -335,7 +336,7 @@ pub(crate) async fn open_for_control(
     let resolved = match probe {
         Probe::Inside(resolved) => resolved,
         Probe::Escapes => {
-            return forward_open(
+            return forward_through_scope(
                 scope,
                 path,
                 window_id,
@@ -451,10 +452,32 @@ pub(in crate::path_gate) async fn probe_open(
     Ok(Probe::Escapes)
 }
 
-/// Route a path its probe found outside the workspace through the host. A
-/// hostless tenant refuses with `chan serve PATH` guidance. `missing`
-/// reaches the tenant that resolves the path.
+/// Route a path its probe found outside `tenant`'s workspace through the
+/// host that serves the tenant. A hostless tenant refuses with `chan serve
+/// PATH` guidance. `missing` reaches the tenant that resolves the path.
 pub(in crate::path_gate) async fn forward_open(
+    tenant: &TenantWorkspace,
+    path: &Path,
+    caller_window_id: &str,
+    focus: bool,
+    missing: chan_library::MissingPath,
+    session_registry: &SessionRegistry,
+    events_tx: &broadcast::Sender<String>,
+) -> Result<RoutedOpen, OpenRoutingError> {
+    forward_through_scope(
+        &tenant.scope,
+        path,
+        caller_window_id,
+        focus,
+        missing,
+        session_registry,
+        events_tx,
+    )
+    .await
+}
+
+/// [`forward_open`] through `unserve`, the scope a tenant is served in.
+async fn forward_through_scope(
     unserve: &UnserveScope,
     path: &Path,
     caller_window_id: &str,
@@ -524,7 +547,7 @@ pub(crate) async fn route_open_if_outside_workspace(
 ) -> Result<Option<RoutedOpen>, OpenRoutingError> {
     match probe_open(workspace_root, path).await? {
         Probe::Inside(_) => Ok(None),
-        Probe::Escapes => forward_open(
+        Probe::Escapes => forward_through_scope(
             unserve,
             path,
             caller_window_id,

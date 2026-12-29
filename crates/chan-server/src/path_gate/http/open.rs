@@ -158,7 +158,7 @@ impl Resolver for PostOpen {
                 }
                 return OpenArms::HostOpen(
                     control::forward_open(
-                        &state.workspace.scope,
+                        &state.workspace,
                         &requested,
                         &window_id,
                         true,
@@ -345,9 +345,9 @@ mod tests {
     /// An open of a missing file in the root takes the Workspace arm on its
     /// row's ticket and makes the file under one admission: a create of the
     /// file's path with the root's key, the folder it is made in, held
-    /// beside it, in the generation the request was minted in. The file is
-    /// queued for the asking window, and the path was resolved against the
-    /// tree once.
+    /// beside it, in the gate's generation at admission, which this fixture
+    /// leaves at the one the request was minted in. The file is queued for
+    /// the asking window, and the path was resolved against the tree once.
     #[tokio::test]
     async fn a_missing_target_in_the_root_is_created_under_one_admission() {
         let (_cfg, root, mut rx, state, _guard) = test_state();
@@ -608,9 +608,9 @@ mod tests {
     /// A request its resolver refuses ahead of the probe was minted and
     /// held its row's ticket when it was refused, and took no arm: no
     /// window named, a window that is not connected, no target, and a path
-    /// that is missing under `must_exist`. Each is answered as it was
-    /// before the row had arms, leaves no branch record, admits nothing,
-    /// queues nothing and resolves no path.
+    /// that is missing under `must_exist`. Each answers its own refusal and
+    /// status, leaves no branch record, admits nothing, queues nothing and
+    /// resolves no path.
     #[tokio::test]
     async fn a_request_refused_before_its_probe_takes_no_branch() {
         let (_cfg, root, mut rx, state, _guard) = test_state();
