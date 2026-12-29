@@ -820,7 +820,7 @@ async fn doc_socket<S>(
             changed = shutdown_rx.changed(), if shutting_down.is_none() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     shutting_down = Some(
-                        Instant::now() + super::editor_socket_shutdown_grace(&state),
+                        Instant::now() + crate::routes::editor_socket_shutdown_grace(&state),
                     );
                 }
             }
@@ -879,7 +879,7 @@ async fn doc_socket<S>(
                         ));
                     }
                     Ok(Message::Close(_)) => {
-                        super::flush_client_close(&mut socket).await;
+                        crate::routes::flush_client_close(&mut socket).await;
                         break;
                     }
                     Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
@@ -927,16 +927,16 @@ async fn doc_socket<S>(
                     // was the final frame, but for the process's exit) or
                     // this attach was evicted.
                     None => {
-                        super::at_editor_socket_end(&state).await;
+                        crate::routes::at_editor_socket_end(&state).await;
                         let stopping = shutting_down.is_some() || *shutdown_rx.borrow();
-                        let close = super::editor_close_frame(&state, stopping, "doc session closed");
+                        let close = crate::routes::editor_close_frame(&state, stopping, "doc session closed");
                         let close = Message::Close(Some(close));
                         let _ = write(&mut socket, close, &mut owed, written).await;
                         break;
                     }
                 }
             }
-            () = super::editor_close_unanswered(shutting_down, &mut tasks_ended),
+            () = crate::routes::editor_close_unanswered(shutting_down, &mut tasks_ended),
                 if shutting_down.is_some() =>
             {
                 if handle.terminated() {
@@ -961,7 +961,7 @@ async fn doc_socket<S>(
                         break;
                     }
                 }
-                let close = Message::Close(Some(super::editor_close_frame(
+                let close = Message::Close(Some(crate::routes::editor_close_frame(
                     &state,
                     true,
                     "doc session closed",
@@ -5138,7 +5138,7 @@ pub(crate) mod tests {
     #[test]
     fn recovery_persistence_stays_off_ack_path_and_never_rejects_mutation() {
         let scene = include_str!("scene.rs");
-        let files = include_str!("../path_gate/http/files.rs");
+        let files = include_str!("../http/files.rs");
         let ack_path_write = ["persist", "recovery"].join("_");
         assert!(!scene.contains("\"recovery-write\""));
         assert!(!scene.contains(&ack_path_write));

@@ -377,7 +377,7 @@ async fn scene_ws(
             changed = shutdown_rx.changed(), if shutting_down.is_none() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     shutting_down = Some(
-                        tokio::time::Instant::now() + super::editor_socket_shutdown_grace(&state),
+                        tokio::time::Instant::now() + crate::routes::editor_socket_shutdown_grace(&state),
                     );
                 }
             }
@@ -425,7 +425,7 @@ async fn scene_ws(
                         break;
                     }
                     Ok(Message::Close(_)) => {
-                        super::flush_client_close(&mut socket).await;
+                        crate::routes::flush_client_close(&mut socket).await;
                         break;
                     }
                     Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
@@ -466,13 +466,13 @@ async fn scene_ws(
                         let stopping = (shutting_down.is_some() || *shutdown_rx.borrow())
                             && !handle.told_closed();
                         let close =
-                            super::editor_close_frame(&state, stopping, "scene session closed");
+                            crate::routes::editor_close_frame(&state, stopping, "scene session closed");
                         let _ = socket.send(Message::Close(Some(close))).await;
                         break;
                     }
                 }
             }
-            () = super::editor_close_unanswered(shutting_down, &mut tasks_ended),
+            () = crate::routes::editor_close_unanswered(shutting_down, &mut tasks_ended),
                 if shutting_down.is_some() =>
             {
                 // The close's frames did not come, as for a document socket.
@@ -490,7 +490,7 @@ async fn scene_ws(
                         .unwrap_or_else(|_| r#"{"type":"closed","reason":"shutdown"}"#.to_string());
                     let _ = socket.send(Message::text(closed)).await;
                 }
-                let close = super::editor_close_frame(&state, !stops, "scene session closed");
+                let close = crate::routes::editor_close_frame(&state, !stops, "scene session closed");
                 let _ = socket.send(Message::Close(Some(close))).await;
                 break;
             }

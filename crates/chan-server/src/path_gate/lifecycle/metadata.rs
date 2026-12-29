@@ -444,7 +444,7 @@ fn discard_sentence(root: &Path) -> String {
 fn shell_word(text: &str) -> String {
     #[cfg(not(windows))]
     {
-        super::team_config::sh_squote(text)
+        crate::routes::team_config::sh_squote(text)
     }
     #[cfg(windows)]
     {

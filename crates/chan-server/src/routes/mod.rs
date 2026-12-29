@@ -19,7 +19,7 @@ mod contacts;
 // pub(crate) so the server-side doc-session authority (registry, flusher,
 // reconciler) fans the exact ServerFrame shapes the `/api/doc/ws` route
 // serves; the frame enums in `doc` are the wire contract's single source.
-pub(crate) mod doc;
+pub(crate) use crate::path_gate::session::doc;
 pub(crate) mod drafts;
 // pub(crate) so the path gate's operation on the excluded names calls the
 // judge of a name that holds a backslash, which stays with the route.
@@ -37,7 +37,7 @@ mod inspector;
 mod library;
 mod managed_window;
 mod mentions;
-mod metadata;
+use crate::path_gate::lifecycle::metadata;
 pub(crate) mod metrics;
 mod open;
 mod preferences;
@@ -52,7 +52,7 @@ mod reports_toggle;
 // flusher, reconciler) fans the exact ServerFrame shapes the
 // `/api/scene/ws` route serves; the frame enums in `scene` are the wire
 // contract's single source.
-pub(crate) mod scene;
+pub(crate) use crate::path_gate::session::scene;
 // pub(crate) so the path gate's screensaver operation names the body its
 // admit binds.
 pub(crate) mod screensaver;
@@ -67,7 +67,7 @@ pub(crate) mod sessions;
 // upload branches into them.
 pub(crate) mod standalone_drafts;
 pub(crate) mod standalone_fs;
-mod storage;
+use crate::path_gate::lifecycle::storage;
 mod survey;
 // pub(crate) so the `cs terminal team` control-socket handler
 // (`crate::control_socket`, a sibling of `routes`) can reuse the team
@@ -97,7 +97,7 @@ use tokio::task::JoinError;
 /// another Close is rejected after the peer's Close; dropping the socket
 /// without flushing loses the echo. A peer that stops reading cannot keep
 /// the route's resources alive indefinitely.
-async fn flush_client_close<S>(socket: &mut S)
+pub(crate) async fn flush_client_close<S>(socket: &mut S)
 where
     S: futures::Sink<axum::extract::ws::Message> + Unpin,
 {

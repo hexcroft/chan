@@ -184,10 +184,12 @@ pub(crate) mod hosted_text;
 mod http;
 #[path = "indexer.rs"]
 pub(crate) mod indexer;
+pub(crate) mod lifecycle;
 pub(crate) mod op;
 pub(crate) mod read;
 #[path = "scene_sessions/mod.rs"]
 pub(crate) mod scene_sessions;
+pub(crate) mod session;
 #[cfg(test)]
 pub(crate) mod witness;
 

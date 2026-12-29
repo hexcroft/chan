@@ -96,7 +96,7 @@ pub async fn api_storage_reset(
     // takes no thread of the pool. It runs as a task of its own, so a request
     // dropped while the workspace is out of its cell leaves the swap to put
     // one back.
-    let swap = super::run_to_end("reset", async move { perform_reset(&state, mode).await });
+    let swap = crate::routes::run_to_end("reset", async move { perform_reset(&state, mode).await });
     match swap.await {
         Ok(Ok(report)) => Json(ResetResponse {
             removed_entries: report.removed_entries,
@@ -433,7 +433,7 @@ async fn kept_drafts(
     let looked = match cell {
         Some(cell) => {
             let (state, workspace) = (Arc::clone(state), Arc::clone(&cell.workspace));
-            super::run_blocking("look at recovered drafts", move || {
+            crate::routes::run_blocking("look at recovered drafts", move || {
                 let mut notices = state.doc_sessions.recovery_notices_on_disk(&workspace);
                 notices.extend(state.scene_sessions.recovery_notices_on_disk(&workspace));
                 notices
@@ -469,13 +469,13 @@ mod tests {
     use tempfile::TempDir;
 
     #[cfg(unix)]
-    use crate::routes::metadata::another_processes_lock;
-    use crate::routes::metadata::inject_test_watch_registration_failure;
+    use super::super::metadata::another_processes_lock;
+    use super::super::metadata::inject_test_watch_registration_failure;
     #[cfg(unix)]
-    use crate::routes::metadata::install_test_session_close_gate;
-    use crate::routes::metadata::on_test_cell_fill;
+    use super::super::metadata::install_test_session_close_gate;
+    use super::super::metadata::on_test_cell_fill;
     #[cfg(unix)]
-    use crate::routes::metadata::LetsGo;
+    use super::super::metadata::LetsGo;
     use crate::state::test_support::workspace_app_state;
 
     struct ResetTestState {
@@ -2062,11 +2062,11 @@ mod tests {
         });
         let started_with = Arc::downgrade(&state.try_workspace().unwrap());
         let route_bound = if import {
-            crate::routes::metadata::IMPORT_DRAIN_DEADLINE
+            super::super::metadata::IMPORT_DRAIN_DEADLINE
         } else {
             RESET_DRAIN_DEADLINE
         };
-        let lengthened = crate::routes::metadata::TestWaitBounds {
+        let lengthened = super::super::metadata::TestWaitBounds {
             drain: Some(PAST_ANY_LOAD),
             owners: Some(PAST_ANY_LOAD),
             lock: Some(PAST_ANY_LOAD),
@@ -2076,17 +2076,17 @@ mod tests {
         // passes for it.
         let bounds = match owner {
             LateOwner::LetsGoSoon | LateOwner::DropHeldUntilLockWait => lengthened,
-            LateOwner::OutlastsTheRoute => crate::routes::metadata::TestWaitBounds {
+            LateOwner::OutlastsTheRoute => super::super::metadata::TestWaitBounds {
                 owners: None,
                 ..lengthened
             },
-            LateOwner::DropHeldUntilReopenRefused => crate::routes::metadata::TestWaitBounds {
+            LateOwner::DropHeldUntilReopenRefused => super::super::metadata::TestWaitBounds {
                 lock: None,
                 ..lengthened
             },
         };
         let lock_dir = started_with.upgrade().unwrap().paths().lock.clone();
-        crate::routes::metadata::set_test_wait_bounds(&lock_dir, bounds);
+        super::super::metadata::set_test_wait_bounds(&lock_dir, bounds);
         // The session close runs between the route's count and its drop.
         let (counted, at_the_close) = tokio::sync::oneshot::channel();
         let (go_on, gone_on) = std::sync::mpsc::channel();
@@ -2125,10 +2125,10 @@ mod tests {
                     release.send(()).expect("slow-drop release receiver");
                 };
                 let released_at = if matches!(owner, LateOwner::DropHeldUntilLockWait) {
-                    crate::routes::metadata::on_test_lock_wait(&late.paths().lock, hook);
+                    super::super::metadata::on_test_lock_wait(&late.paths().lock, hook);
                     "its wait for the held lock"
                 } else {
-                    crate::routes::metadata::on_test_reopen_refused(&late.paths().lock, hook);
+                    super::super::metadata::on_test_reopen_refused(&late.paths().lock, hook);
                     "its reopen refused over the held lock"
                 };
                 lock_observed = Some((wait_for_observation, released_at));
@@ -2231,10 +2231,10 @@ mod tests {
         // The route's own bound stays under test for the waits this fixture
         // lengthens: each wait it made was passed that bound.
         let operation = if import { "import" } else { "reset" };
-        let passed = crate::routes::metadata::test_waits_passed(&lock_dir);
+        let passed = super::super::metadata::test_waits_passed(&lock_dir);
         let waits: Vec<_> = passed.iter().map(|(wait, _)| *wait).collect();
         let expected = {
-            use crate::routes::metadata::RouteWait::{Drain, Lock, Owners, Reopen};
+            use super::super::metadata::RouteWait::{Drain, Lock, Owners, Reopen};
             match owner {
                 LateOwner::OutlastsTheRoute => vec![Drain, Owners, Lock],
                 _ => vec![Drain, Owners, Lock, Reopen],
