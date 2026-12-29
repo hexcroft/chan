@@ -2152,13 +2152,10 @@ mod tests {
 
         /// An import whose body holds `parts` passed the row's mint, which
         /// issued it a ticket, and is refused 400 by the handler with
-        /// `sentence` once its body is read to the end: the row's admit is
-        /// never made, so the cell holds the workspace it held and the gate
-        /// is open in the generation it was in with nothing admitted.
-        async fn assert_refused_before_its_admit(
-            parts: &[(&str, Option<&str>, &str)],
-            sentence: &str,
-        ) {
+        /// `sentence` once its body is read to the end, with no swap run: the
+        /// gate admitted nothing, stays open and does not leave the
+        /// generation it was in, and the cell holds the workspace it held.
+        async fn assert_refused_with_no_swap(parts: &[(&str, Option<&str>, &str)], sentence: &str) {
             let (_config, _root, state) = served(false);
             let generation = state.gate.test_generation();
             let workspace = state.try_workspace().expect("the cell holds a workspace");
@@ -2182,10 +2179,10 @@ mod tests {
         }
 
         /// An import whose body holds a flag and no `file` part is refused
-        /// once its body is read to the end, with its admit never made.
+        /// once its body is read to the end, and no swap runs on it.
         #[tokio::test]
         async fn an_import_with_no_file_part_admits_nothing() {
-            assert_refused_before_its_admit(
+            assert_refused_with_no_swap(
                 &[("rescan", None, "false")],
                 "missing `file` part in multipart body",
             )
@@ -2193,10 +2190,10 @@ mod tests {
         }
 
         /// An import whose `file` part holds no byte is refused once its
-        /// body is read to the end, with its admit never made.
+        /// body is read to the end, and no swap runs on it.
         #[tokio::test]
         async fn an_import_of_an_empty_archive_admits_nothing() {
-            assert_refused_before_its_admit(
+            assert_refused_with_no_swap(
                 &[("file", Some("metadata.tar.zst"), "")],
                 "empty metadata archive",
             )

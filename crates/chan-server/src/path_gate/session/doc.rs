@@ -7160,6 +7160,10 @@ pub(crate) mod tests {
         /// for none, in its own words.
         const NO_UPGRADE: &str = "Connection header did not include 'upgrade'";
 
+        /// What the query's extractor answers a query its row's type cannot
+        /// be read from, in the refusal envelope's words.
+        const BAD_QUERY: &str = "the query string does not match what this route accepts";
+
         /// The tenant's admission log.
         fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
             state.gate.test_witness().admissions()
@@ -7352,6 +7356,49 @@ pub(crate) mod tests {
                         "{uri}"
                     );
                 }
+            }
+            assert_eq!(admissions(&state), [], "a rejected request admits nothing");
+            assert!(state.doc_sessions.get("a.md").is_none());
+            assert!(state.scene_sessions.get("b.excalidraw").is_none());
+        }
+
+        /// A GET of a socket row whose query names a path and no window,
+        /// and that asks for no upgrade, passed the row's mint, which issued
+        /// it a ticket, and is refused 400 in the query's sentence and not
+        /// the upgrade's: the row's handler reads its query before its
+        /// upgrade. It admits nothing and loads no session. So it is for the
+        /// document's row and the drawing's.
+        #[tokio::test]
+        async fn a_socket_row_refuses_a_bad_query_before_it_reads_the_upgrade() {
+            let (_cfg, _root, state) = note_state();
+            let router = crate::router(Arc::clone(&state));
+            for (row, query) in [
+                ("/api/doc/ws", "path=a.md"),
+                ("/api/scene/ws", "path=b.excalidraw"),
+            ] {
+                let uri = format!("{row}?{query}");
+                let response = router
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::get(uri.as_str())
+                            .body(axum::body::Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("infallible router");
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+                let Some(witness) = response.extensions().get::<MintWitness>() else {
+                    panic!("{uri} passed no mint");
+                };
+                assert_eq!((witness.verb, witness.path), (Verb::Get, row), "{uri}");
+                assert!(issued(&response).ticket, "{uri}: the row holds a ticket");
+                let body = body_of(response).await;
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).ok(),
+                    Some(json!({"error": BAD_QUERY})),
+                    "{uri}: {}",
+                    String::from_utf8_lossy(&body)
+                );
             }
             assert_eq!(admissions(&state), [], "a rejected request admits nothing");
             assert!(state.doc_sessions.get("a.md").is_none());
