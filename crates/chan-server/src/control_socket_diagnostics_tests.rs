@@ -1,7 +1,8 @@
 use super::*;
 use crate::terminal_sessions::{CloseReason, CreateOptions, SessionEvent};
+use chan_workspace::Library;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tower::ServiceExt;
 

@@ -1,4 +1,9 @@
-//! The tenant's router: the one place a tenant's routes are registered.
+//! The tenant's assembly and its router. The children build the tenant
+//! (`tenant`), hold the host's handle on its workspace cell (`cell`) and
+//! make its MCP server factory ([`McpServerFactory`]); this file holds the
+//! router.
+//!
+//! The tenant's router is the one place a tenant's routes are registered.
 //!
 //! [`tenant_router`] picks the route table and the builder of the tenant's
 //! kind and runs the builder over a fresh assembly
@@ -9,7 +14,11 @@
 //! outermost, a lane's guard around its routes, a route's own layers, and
 //! the mint innermost.
 
+mod cell;
+#[cfg(test)]
+mod cell_tests;
 mod mcp;
+mod tenant;
 
 use std::sync::Arc;
 
@@ -20,7 +29,14 @@ use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
 pub(crate) use self::mcp::McpServerFactory;
+pub use self::tenant::serve;
+#[cfg(test)]
+pub(crate) use self::tenant::{
+    build_app, build_tenant_app, into_tenant_artifacts, standalone_files_supported, TenantBuild,
+};
+pub(crate) use self::tenant::{AppArtifacts, TenantKind};
 use super::control::ControlAdapter;
+pub use super::doc_sessions::recovery::settle_recovery_records;
 use super::http::Assembly;
 use super::TenantWorkspace;
 use crate::auth::auth_middleware;
@@ -55,9 +71,7 @@ use crate::routes::{
 };
 use crate::state::AppState;
 use crate::static_assets::serve_static;
-use crate::{
-    redacted_request_span, tunnel_guard, TenantKind, DOC_SYNC_BODY_LIMIT, FS_CREATE_BODY_LIMIT,
-};
+use crate::{redacted_request_span, tunnel_guard, DOC_SYNC_BODY_LIMIT, FS_CREATE_BODY_LIMIT};
 
 /// The control adapter of `tenant`, for the control socket the tenant's
 /// builder starts: the socket's context holds the tenant through it and
