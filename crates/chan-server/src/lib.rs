@@ -1005,31 +1005,12 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                     tracing::warn!("filesystem watcher registration task panicked: {join_err}");
                 }
             }
-            let bridge_workspace_cell = state_for_bridge.clone();
-            // The bridge's sessions wait for the hosted text adapter, sent
-            // below once the recovery records are loaded and the gate is
-            // open; the sender drops when this function returns, and a
-            // session that connects later reads the adapter it holds.
+            // The bridge's sessions wait for the tenant's server factory,
+            // sent below once the recovery records are loaded and the gate
+            // is open; the sender drops when this function returns, and a
+            // session that connects later reads the factory it holds.
             let (mcp_ready, ready) = watch::channel(None);
-            // A tool waits for a cell a reset or an import holds, in async
-            // code, before its body takes a thread of the blocking pool.
-            let bridge = mcp_bridge::start(
-                socket_path.clone(),
-                move || {
-                    let cell = Arc::clone(&bridge_workspace_cell);
-                    async move {
-                        let cell = cell.read().await;
-                        let Some(cell) = cell.as_ref() else {
-                            tracing::warn!(
-                                "mcp bridge cannot snapshot workspace: workspace_cell missing"
-                            );
-                            return None;
-                        };
-                        Some(cell.workspace.clone())
-                    }
-                },
-                ready,
-            );
+            let bridge = mcp_bridge::start(socket_path.clone(), ready);
             let (mcp_socket_path, mcp_bridge) = match bridge {
                 Ok(handle) => {
                     if handle.socket_path().to_str().is_none() {
@@ -1340,14 +1321,11 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             state: Arc::downgrade(&state),
         }));
     }
-    // The MCP bridge's sessions serve from here on, each of them through
-    // the hosted text adapter: no request of any tool was read before the
-    // records above were loaded.
+    // The MCP bridge's sessions serve from here on, each of them a server
+    // built from the tenant's factory: no request of any tool was read
+    // before the records above were loaded.
     if let Some(ready) = &mcp_ready {
-        let text: Arc<dyn chan_llm::mcp::HostedText> = Arc::new(
-            crate::path_gate::hosted_text::HostedAdapter::new(Arc::downgrade(&state)),
-        );
-        ready.send_replace(Some(text));
+        ready.send_replace(Some(path_gate::host::McpServerFactory::for_tenant(&state)));
     }
     if matches!(tenant, TenantKind::Workspace { .. }) {
         let _ = control_state.set(Arc::downgrade(&state));

@@ -9,6 +9,8 @@
 //! outermost, a lane's guard around its routes, a route's own layers, and
 //! the mint innermost.
 
+mod mcp;
+
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
@@ -17,6 +19,7 @@ use axum::Router;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
+pub(crate) use self::mcp::McpServerFactory;
 use super::http::Assembly;
 use crate::auth::auth_middleware;
 use crate::extensions;

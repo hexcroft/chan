@@ -3,12 +3,14 @@
 //! External agents connect through `chan __mcp-proxy`, which pipes stdio
 //! through the bridge endpoint. A session reads no request until the tenant
 //! has loaded the recovery records a previous process left and sent its
-//! hosted text adapter ([`crate::path_gate::hosted_text`]), so no tool touches the
-//! workspace while a path whose text its file lacks could still read as
-//! free. `read_file` and `write_file` answer through that adapter, never
-//! through the workspace resolver: it takes the cell without waiting for it,
-//! so a reset or an import that holds the cell answers them busy. The other
-//! tools borrow the tenant's workspace through its cell resolver. Each reads
+//! server factory ([`McpServerFactory`]), so no tool touches the workspace
+//! while a path whose text its file lacks could still read as free. Each
+//! session serves a server of its own, built from that factory. `read_file`
+//! and `write_file` answer through the factory's hosted text adapter
+//! ([`crate::path_gate::hosted_text`]), never through its workspace
+//! resolver: the adapter takes the cell without waiting for it, so a reset
+//! or an import that holds the cell answers them busy. The other tools
+//! borrow the tenant's workspace through the factory's resolver. Each reads
 //! the cell as it runs, waiting in async code for any reset or import to
 //! install its replacement, and only then takes a thread of the blocking
 //! pool for its body: no thread of the pool waits for the cell. Requests
@@ -37,14 +39,13 @@
 //! describes those cancellation boundaries.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use chan_llm::mcp::HostedText;
 use rand::RngCore;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::control_socket::transport;
+use crate::path_gate::host::McpServerFactory;
 
 /// Pick a unique IPC endpoint path in a validated Unix runtime directory or `/tmp/chan-control-<uid>`, or a named pipe on Windows.
 pub fn pick_socket_path() -> PathBuf {
@@ -309,7 +310,7 @@ pub struct BridgeHandle {
     socket_path: PathBuf,
     accept_loop: Option<JoinHandle<()>>,
     #[cfg(all(test, unix))]
-    accepted: Arc<tokio::sync::Semaphore>,
+    accepted: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl BridgeHandle {
@@ -335,21 +336,17 @@ impl Drop for BridgeHandle {
 /// Bind the endpoint and spawn an accept loop. Each accepted connection is
 /// a session of its own at once, so the loop never waits for the tenant and
 /// a Windows pipe instance is renewed at each accept. A session reads
-/// nothing of its connection until `ready` holds the tenant's hosted text
-/// adapter ([`ready_text`]), then serves a hosted `chan_llm::mcp::Server`:
-/// `read_file` and `write_file` through that adapter, and the other tools
-/// through the tenant workspace resolver. Only a running tool invokes the
-/// resolver, so session admission does not wait on a workspace swap or
-/// retain a workspace snapshot.
-pub fn start<DF, Resolved>(
+/// nothing of its connection until `ready` holds the tenant's server
+/// factory ([`ready_server`]), then serves the hosted
+/// `chan_llm::mcp::Server` it built from it: `read_file` and `write_file`
+/// through the factory's hosted text adapter, and the other tools through
+/// its workspace resolver. Only a running tool invokes the resolver, so
+/// session admission does not wait on a workspace swap or retain a
+/// workspace snapshot.
+pub fn start(
     socket_path: PathBuf,
-    workspace_for: DF,
-    ready: watch::Receiver<Option<Arc<dyn HostedText>>>,
-) -> std::io::Result<BridgeHandle>
-where
-    DF: Fn() -> Resolved + Send + Sync + 'static,
-    Resolved: std::future::Future<Output = Option<Arc<chan_workspace::Workspace>>> + Send + 'static,
-{
+    ready: watch::Receiver<Option<McpServerFactory>>,
+) -> std::io::Result<BridgeHandle> {
     #[cfg(unix)]
     {
         let dir = socket_path
@@ -364,9 +361,8 @@ where
         chan_shell::validate_control_socket_dir(dir)?;
     }
     let mut listener = transport::bind(&socket_path)?;
-    let workspace_for = Arc::new(workspace_for);
     #[cfg(all(test, unix))]
-    let accepted = Arc::new(tokio::sync::Semaphore::new(0));
+    let accepted = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     #[cfg(all(test, unix))]
     let acceptance = accepted.clone();
     #[cfg(test)]
@@ -389,19 +385,17 @@ where
                     continue;
                 }
             };
-            let resolver = workspace_for.clone();
             let ready = ready.clone();
             #[cfg(test)]
             let record = record.clone();
             sessions.spawn(async move {
                 #[cfg(test)]
                 let waiting = readiness::first_look(&record, ready.borrow().is_some());
-                let text = ready_text(ready).await;
+                let server = ready_server(ready).await;
                 #[cfg(test)]
                 drop(waiting);
-                let server = match text {
-                    Some(text) => chan_llm::mcp::Server::hosted(move || resolver(), text),
-                    None => return,
+                let Some(server) = server else {
+                    return;
                 };
                 let (read, write) = conn.into_split();
                 if let Err(e) = server.serve_io(read, write).await {
@@ -421,18 +415,18 @@ where
     })
 }
 
-/// The tenant's hosted text adapter for a session, read from `ready`: the
-/// value it holds now where that is an adapter, whether or not its sender
-/// is still there, else the adapter it holds when the session first wakes
-/// to find one, the latest sent by then. The tenant sends one adapter, once
-/// the recovery records a previous process left are loaded, so no session
-/// reads a request of any tool before then. `None` where the sender dropped
-/// while it held none: the session ends with nothing read.
-async fn ready_text(
-    mut ready: watch::Receiver<Option<Arc<dyn HostedText>>>,
-) -> Option<Arc<dyn HostedText>> {
-    let text = ready.wait_for(Option::is_some).await.ok()?;
-    text.clone()
+/// A session's server, built from the tenant's factory as `ready` holds it:
+/// the value it holds now where that is a factory, whether or not its
+/// sender is still there, else the factory it holds when the session first
+/// wakes to find one, the latest sent by then. The tenant sends one
+/// factory, once the recovery records a previous process left are loaded,
+/// so no session reads a request of any tool before then. `None` where the
+/// sender dropped while it held none: the session ends with nothing read.
+async fn ready_server(
+    mut ready: watch::Receiver<Option<McpServerFactory>>,
+) -> Option<chan_llm::mcp::Server> {
+    let factory = ready.wait_for(Option::is_some).await.ok()?;
+    factory.as_ref().map(McpServerFactory::build)
 }
 
 /// What a test reads of a bridge's sessions, keyed by the bridge's socket
@@ -453,9 +447,9 @@ pub(crate) mod readiness {
     /// How an accepted session found `ready` at its first look.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum FirstLook {
-        /// It held no adapter: the session waited.
+        /// It held no factory: the session waited.
         Waited,
-        /// It held the adapter: the session served at once.
+        /// It held the factory: the session served at once.
         Immediate,
     }
 
@@ -502,7 +496,7 @@ pub(crate) mod readiness {
         }
     }
 
-    /// Note a session's first look at `ready`, which found the adapter
+    /// Note a session's first look at `ready`, which found the factory
     /// where `found` is true. A session that waits is counted as waiting
     /// until the answer drops.
     pub(super) fn first_look(record: &watch::Sender<Sessions>, found: bool) -> Option<Waiting> {
@@ -631,6 +625,7 @@ mod hosted_tests;
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -667,18 +662,22 @@ mod tests {
     }
 
     /// `ready` as a tenant leaves it once its recovery records are loaded:
-    /// holding `text`, its sender gone, which a session reads as it is.
-    fn ready_with(text: Arc<dyn HostedText>) -> watch::Receiver<Option<Arc<dyn HostedText>>> {
-        watch::channel(Some(text)).1
+    /// holding `factory`, its sender gone, which a session reads as it is.
+    fn ready_with(factory: McpServerFactory) -> watch::Receiver<Option<McpServerFactory>> {
+        watch::channel(Some(factory)).1
     }
 
-    /// The hosted text adapter of a tenant whose state is gone, which
-    /// answers every call closed: a test that reads no text through the
-    /// adapter still serves its sessions through one.
-    fn gone_tenant() -> Arc<dyn HostedText> {
-        Arc::new(crate::path_gate::hosted_text::HostedAdapter::new(
-            std::sync::Weak::new(),
-        ))
+    /// A factory over `workspace_for` and the hosted text adapter of a
+    /// tenant whose state is gone, which answers every call closed: a test
+    /// that reads no text through the adapter still serves its sessions
+    /// through one.
+    fn gone_tenant<F, Resolved>(workspace_for: F) -> McpServerFactory
+    where
+        F: Fn() -> Resolved + Send + Sync + 'static,
+        Resolved:
+            std::future::Future<Output = Option<Arc<chan_workspace::Workspace>>> + Send + 'static,
+    {
+        McpServerFactory::test_hosted(workspace_for, std::sync::Weak::new())
     }
 
     #[tokio::test]
@@ -694,7 +693,7 @@ mod tests {
         assert_eq!(selected, fallback);
         assert_eq!(rejected.len(), 1, "{rejected:?}");
         let socket = selected.join("chan-mcp-refused.sock");
-        let error = match start(socket.clone(), || async { None }, ready_with(gone_tenant())) {
+        let error = match start(socket.clone(), ready_with(gone_tenant(|| async { None }))) {
             Ok(_) => panic!("bound an MCP endpoint in an unsafe fallback"),
             Err(error) => error,
         };
@@ -712,7 +711,7 @@ mod tests {
         );
         assert!(!chan_shell::control_socket_fallback_dir_at(root.path()).exists());
         let path = xdg.path().join("chan-control-systemd.sock");
-        let _listener = start(path.clone(), || async { None }, ready_with(gone_tenant())).unwrap();
+        let _listener = start(path.clone(), ready_with(gone_tenant(|| async { None }))).unwrap();
         assert!(path.exists());
     }
 
@@ -766,15 +765,15 @@ mod tests {
             let resolver_cell = state.workspace_cell.clone();
             let probe = Arc::new(std::sync::Mutex::new(None));
             let resolver_probe = probe.clone();
-            let adapter = Arc::new(crate::path_gate::hosted_text::HostedAdapter::new(Arc::downgrade(&state)));
-            let bridge = start(pick_socket_path(), move || {
+            let factory = McpServerFactory::test_hosted(move || {
                 if let Some(entered) = resolver_probe.lock().unwrap().take() {
                     let entered: tokio::sync::oneshot::Sender<()> = entered;
                     entered.send(()).unwrap();
                 }
                 let cell = Arc::clone(&resolver_cell);
                 async move { cell.read().await.as_ref().map(|cell| cell.workspace.clone()) }
-            }, ready_with(adapter)).unwrap();
+            }, Arc::downgrade(&state));
+            let bridge = start(pick_socket_path(), ready_with(factory)).unwrap();
             let client = tokio::net::UnixStream::connect(bridge.socket_path()).await.unwrap();
             let (read, mut write) = client.into_split();
             let mut read = BufReader::new(read);
@@ -1037,8 +1036,9 @@ mod tests {
             let bridge_cell = cell.clone();
             let handle = start(
                 pick_socket_path(),
-                move || std::future::ready(bridge_cell.lock().unwrap().clone()),
-                ready_with(gone_tenant()),
+                ready_with(gone_tenant(move || {
+                    std::future::ready(bridge_cell.lock().unwrap().clone())
+                })),
             )
             .unwrap();
             let mut released = Vec::new();
@@ -1120,8 +1120,9 @@ mod tests {
                 let lock_dir = unreached.paths().lock.clone();
                 let handle = start(
                     pick_socket_path(),
-                    move || std::future::ready(Some(unreached.clone())),
-                    ready_with(gone_tenant()),
+                    ready_with(gone_tenant(move || {
+                        std::future::ready(Some(unreached.clone()))
+                    })),
                 )
                 .unwrap();
                 let unmounted = std::time::Instant::now();
@@ -1135,8 +1136,9 @@ mod tests {
                 let lock_dir = workspace.paths().lock.clone();
                 let handle = start(
                     pick_socket_path(),
-                    move || std::future::ready(Some(workspace.clone())),
-                    ready_with(gone_tenant()),
+                    ready_with(gone_tenant(move || {
+                        std::future::ready(Some(workspace.clone()))
+                    })),
                 )
                 .unwrap();
                 let client = tokio::net::UnixStream::connect(handle.socket_path())
@@ -1192,8 +1194,7 @@ mod tests {
             let resolver = weak.clone();
             let handle = start(
                 pick_socket_path(),
-                move || std::future::ready(resolver.upgrade()),
-                ready_with(gone_tenant()),
+                ready_with(gone_tenant(move || std::future::ready(resolver.upgrade()))),
             )
             .unwrap();
             let client = tokio::net::UnixStream::connect(handle.socket_path())
