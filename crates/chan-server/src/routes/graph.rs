@@ -46,8 +46,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Path as AxumPath, Query};
+use crate::path_gate::read::build_fs_graph;
 use crate::routes::blocking_response;
-use crate::routes::fs_graph::{build_fs_graph, FsGraphScope};
+use crate::routes::fs_graph::FsGraphScope;
 use crate::state::AppState;
 
 #[derive(Deserialize)]

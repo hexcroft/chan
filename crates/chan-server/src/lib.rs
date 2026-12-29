@@ -143,6 +143,7 @@ pub use error::{mount_timed_out, Error, WORKSPACE_OPEN_ELSEWHERE, WORKSPACE_STIL
 pub use extensions::{ExtensionRuntime, EXTENSION_HANDSHAKE_MARKER};
 pub use mcp_bridge::run_stdio_proxy as run_mcp_stdio_proxy;
 pub use path_gate::doc_sessions::recovery::settle_recovery_records;
+pub use path_gate::read::build_fs_graph;
 pub use preferences::{
     BrowserSidePanes, EditorPrefs, EditorTheme, GraphColorMode, GraphColorPrefs, GraphPalette,
     HybridSurfaceThemes, LineSpacing, PaneWidths, ShortcutOverride, SurfaceThemeChoice,
@@ -152,11 +153,11 @@ pub use preferences::{
 pub use routes::{
     answers_unsaved_text, removal_refusal_sentence, unsaved_text_words, unwritten_text_sentence,
 };
-pub use routes::{build_fs_graph, FsGraphResponse, FsGraphScope};
 /// Build identity for the process. chan-server is a library, so the id belongs
 /// to the binary that links it: that binary's build script stamps it and
 /// declares it here at startup, and every health surface reports it.
 pub use routes::{build_id, set_build_id};
+pub use routes::{FsGraphResponse, FsGraphScope};
 
 use crate::terminal_sessions::{
     ControlSocketEnv, Registry as TerminalRegistry, RegistryConfig as TerminalRegistryConfig,

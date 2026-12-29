@@ -27,6 +27,7 @@ use super::TenantWorkspace;
 use crate::state::StateAccessError;
 
 mod drafts;
+mod fs_graph;
 mod indexing;
 mod library;
 mod listing;
@@ -36,6 +37,7 @@ mod terminal;
 mod warnings;
 
 pub(crate) use drafts::DraftSource;
+pub use fs_graph::build_fs_graph;
 pub(crate) use library::MetadataExport;
 pub(crate) use maintenance::ReportScope;
 pub(crate) use terminal::{SpawnDir, TerminalAttach};
