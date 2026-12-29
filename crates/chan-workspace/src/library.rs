@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ChanError, Result};
 use crate::file_identity;
 use crate::fs_ops::WalkFilter;
-use crate::lock::{WorkspaceLock, LOCK_DIR};
+use crate::lock::WorkspaceLock;
 use crate::paths;
 use crate::registry::{
     canonical_form, config_declares_index_excluded_dirs, current_default_index_excluded_dirs,
@@ -1607,14 +1607,20 @@ impl Library {
     /// of it is removed:
     ///
     /// - Its name holds a real directory, and so does `locks` inside it
-    ///   where that exists, and each of the lock's own files that exists
-    ///   in `locks` is a regular file. A link at any of those names is not
-    ///   followed, and nothing is created or written through one.
+    ///   where that exists, and the lock's admission file and lock file,
+    ///   where they exist in `locks`, are each a regular file with no
+    ///   second name. A link at any of those names is not followed, the
+    ///   lock's record file is replaced whatever its name holds, and
+    ///   nothing outside the key is created, written or truncated: the
+    ///   lock is taken through a handle of the key's directory.
     /// - Its writer lock is free, and is taken with the key's directory
     ///   recorded as the holder. An open workspace, a reset and an
-    ///   unregister hold that lock, so a key in use is skipped.
+    ///   unregister hold that lock, so a key in use is skipped. The lock
+    ///   is tried once: one that is held, for however short a moment,
+    ///   skips the key.
     /// - Under the lock, the name still holds the directory the sweep
-    ///   opened, the lock held is the one inside that directory, and the
+    ///   opened, `locks` in it still holds the directory the lock was
+    ///   taken in, the lock file there is still the file locked, and the
     ///   registry, read again, still has no row for the key.
     /// - None of `editor-sessions`, `Drafts` and `drafts-trash` is there,
     ///   each of which holds text that may be in no file. An entry at one
@@ -1638,12 +1644,12 @@ impl Library {
     /// finds the same lock file free once the sweep has moved on. The
     /// removals are not synced: what is removed can be rebuilt.
     ///
-    /// Every look and removal goes through a handle of the key's directory
-    /// and follows no link. A removal that fails is the sweep's error, and
-    /// children removed before it stay removed. The call blocks for the
-    /// removals, for the write and the two syncs of each holder record, for
-    /// up to 100 ms per key on a lock held with no holder record, and for
-    /// 200 ms more on a child that another writer keeps filling.
+    /// Every look, the lock and every removal go through a handle of the
+    /// key's directory and follow no link. A removal that fails is the
+    /// sweep's error, and children removed before it stay removed. The call
+    /// blocks for the removals, for the write and the two syncs of each
+    /// holder record, and for 200 ms more on a child that another writer
+    /// keeps filling.
     ///
     /// The registry read is this process's copy. A workspace another
     /// process registers and opens on the key holds the lock; one it
@@ -1721,23 +1727,21 @@ fn sweep_orphans_in(
             let Ok(Some(key_dir)) = file_identity::open_dir_at(&workspaces, &name, node) else {
                 continue;
             };
-            // The lock is acquired by path, which follows a link at the
-            // lock directory's name and at the name of a file in it.
-            if !WorkspaceLock::acquires_within(&key_dir) {
-                continue;
-            }
             if move_point!(&path, "", SweepBeforeLock).is_err() {
                 continue;
             }
             // Held by an open workspace or a wipe, or not to be had: the
-            // key is somebody's, or nothing about it is known.
-            let Ok(lock) = WorkspaceLock::acquire(&path.join(LOCK_DIR), &path) else {
+            // key is somebody's, or nothing about it is known. The lock is
+            // taken through the key's handle, in the directory opened: a
+            // link put at a name inside the key leads it nowhere else.
+            let Ok(lock) = WorkspaceLock::acquire_in(&key_dir, &path) else {
                 continue;
             };
-            // The path the lock was taken by may have led elsewhere since
-            // the key was opened. The lock covers what is removed below
-            // only if the name still holds the directory opened and the
-            // lock file locked is the one inside it.
+            // The directory opened may have left the key's name since, and
+            // the lock's directory or file its name in the key. The lock
+            // covers what is removed below only while each name still
+            // holds what the lock was taken in: an open of a workspace on
+            // the key takes the lock by those names.
             let in_place = matches!(
                 file_identity::dir_at(&workspaces, &name),
                 Ok(Some(now)) if now == node
@@ -1942,6 +1946,7 @@ fn wipe_dir(dir: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::LOCK_DIR;
     use crate::move_hooks::{self, Point};
     use tempfile::TempDir;
 
@@ -2664,7 +2669,6 @@ mod tests {
     }
 
     /// The names `dir` holds, sorted.
-    #[cfg(unix)]
     fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -2734,10 +2738,15 @@ mod tests {
         a_sweep_keeps_a_key_with_unsaved_state_or_a_look_that_failed();
         a_sweep_tries_no_lock_of_a_registered_key();
         a_lock_is_held_only_in_the_directory_its_lock_file_is_in();
+        #[cfg(unix)]
+        a_lock_taken_through_a_keys_handle_makes_its_files_as_one_taken_by_path_does();
+        a_sweep_skips_a_key_whose_admission_lock_is_held();
         a_sweep_skips_a_key_whose_lock_is_held();
         a_sweep_skips_a_key_registered_since_it_was_picked();
         #[cfg(unix)]
         a_sweep_skips_a_key_whose_lock_it_took_elsewhere();
+        #[cfg(unix)]
+        a_lock_file_that_changes_under_an_acquires_look_is_not_locked();
         an_open_beside_a_sweep_of_its_key_is_refused_until_the_sweep_ends();
         a_sweep_retries_a_child_that_will_not_empty_and_passes_one_gone();
     }
@@ -3217,7 +3226,7 @@ mod tests {
             cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority()).unwrap()
         };
         // The directory an open and a wipe take a key's lock in is the one
-        // the sweep takes it in and looks at.
+        // the sweep takes it in.
         let of_key = paths::workspace_paths_for_metadata_key_in(home.path(), "key");
         assert_eq!(
             of_key.lock,
@@ -3225,49 +3234,121 @@ mod tests {
             "the lock directory of a metadata key"
         );
 
+        // A lock taken through a key's handle is held in that key's lock
+        // directory: an acquire by that directory's path meets it there
+        // and reads this process as its holder, from the lock and from the
+        // record file beside it.
         let key = home.path().join("key");
         std::fs::create_dir_all(&key).unwrap();
-        let lock = WorkspaceLock::acquire(&key.join(LOCK_DIR), &key).unwrap();
+        let through = WorkspaceLock::acquire_in(&handle(&key), &key);
         assert!(
-            lock.held_in(&handle(&key)),
-            "a lock taken by its key's path is not held in that key"
+            through.is_ok(),
+            "a free key's lock, through the key's handle, answered {:?}",
+            through.as_ref().err()
+        );
+        let by_path = WorkspaceLock::acquire(&key.join(LOCK_DIR), &key).map(|_| ());
+        assert!(
+            matches!(by_path, Err(ChanError::WorkspaceAlreadyOpen)),
+            "an acquire by the path of a key whose lock is held through its handle answered \
+             {by_path:?}"
+        );
+        let holder = (
+            std::process::id(),
+            paths::canonicalize_normalized(&key)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let read = crate::lock::read_lock_record(&key.join(LOCK_DIR));
+        assert_eq!(
+            read.map(|record| (record.pid, record.path)),
+            Some(holder.clone()),
+            "the holder read by path of a lock held through its key's handle"
+        );
+        let beside = std::fs::read(key.join(LOCK_DIR).join("writer.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<crate::lock::LockRecord>(&bytes).ok());
+        assert_eq!(
+            beside.map(|record| (record.pid, record.path)),
+            Some(holder),
+            "the record file of a lock held through its key's handle"
+        );
+        // Where a held lock's body can be read, it is the record file's
+        // bytes.
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read(key.join(LOCK_DIR).join("writer.lock")).ok(),
+            std::fs::read(key.join(LOCK_DIR).join("writer.json")).ok(),
+            "the body of a lock held through its key's handle, and its record file"
         );
 
+        // It is held in no other key: that key's lock is free to take by
+        // path, and once it is taken there, an acquire through that key's
+        // handle is refused at once.
         let other = home.path().join("other");
         std::fs::create_dir_all(&other).unwrap();
+        let elsewhere = WorkspaceLock::acquire(&other.join(LOCK_DIR), &other);
         assert!(
-            !lock.held_in(&handle(&other)),
-            "a lock is held in a key with no lock directory"
+            elsewhere.is_ok(),
+            "an acquire by the path of another key answered {:?}",
+            elsewhere.as_ref().err()
         );
-        let file = other.join(LOCK_DIR).join("writer.lock");
-        std::fs::create_dir_all(&file).unwrap();
+        let refused = WorkspaceLock::acquire_in(&handle(&other), &other).map(|_| ());
         assert!(
-            !lock.held_in(&handle(&other)),
-            "a lock is held in a key whose lock file is a folder"
+            matches!(refused, Err(ChanError::WorkspaceLocked)),
+            "an acquire through the handle of a key whose lock is held by path answered \
+             {refused:?}"
         );
-        std::fs::remove_dir(&file).unwrap();
-        assert!(
-            !lock.held_in(&handle(&other)),
-            "a lock is held in a key with no lock file"
-        );
-        std::fs::write(&file, b"").unwrap();
-        assert!(
-            !lock.held_in(&handle(&other)),
-            "a lock is held in a key that holds another lock file"
+        // Asked itself, the lock taken through a key's handle is that
+        // key's, and one taken by path answers for no key.
+        assert_eq!(
+            (
+                through
+                    .as_ref()
+                    .is_ok_and(|lock| lock.held_in(&handle(&key))),
+                elsewhere
+                    .as_ref()
+                    .is_ok_and(|lock| lock.held_in(&handle(&other))),
+            ),
+            (true, false),
+            "whether a lock taken through its key's handle is held in that key, and whether a \
+             lock taken by path is held in its own"
         );
 
-        // The lock file itself, reached through a link at a lock
-        // directory's name, is still not that key's.
+        // Nor in a key whose lock directory is a link to its own: the
+        // acquire through that key's handle fails, and not as one that met
+        // a held lock.
         #[cfg(unix)]
         {
             let linked = home.path().join("linked");
             std::fs::create_dir_all(&linked).unwrap();
             std::os::unix::fs::symlink(key.join(LOCK_DIR), linked.join(LOCK_DIR)).unwrap();
+            let through_link = WorkspaceLock::acquire_in(&handle(&linked), &linked).map(|_| ());
             assert!(
-                !lock.held_in(&handle(&linked)),
-                "a lock is held in a key whose lock directory is a link to its own"
+                matches!(&through_link, Err(error) if !matches!(error, ChanError::WorkspaceLocked)),
+                "an acquire through the handle of a key whose lock directory is a link to a \
+                 held lock's answered {through_link:?}"
             );
         }
+
+        // Released, it leaves no holder behind in its directory, and the
+        // lock there is free to take by path.
+        drop(through);
+        assert_eq!(
+            (
+                std::fs::read(key.join(LOCK_DIR).join("writer.lock")).ok(),
+                key.join(LOCK_DIR).join("writer.json").exists(),
+            ),
+            (Some(Vec::new()), false),
+            "the lock's body and whether its record file is there, once a lock held through \
+             its key's handle is released"
+        );
+        let again = WorkspaceLock::acquire(&key.join(LOCK_DIR), &key);
+        assert!(
+            again.is_ok(),
+            "an acquire by path once the lock held through the key's handle is released \
+             answered {:?}",
+            again.as_ref().err()
+        );
     }
 
     fn a_sweep_tries_no_lock_of_a_registered_key() {
@@ -3431,56 +3512,17 @@ mod tests {
 
     #[cfg(unix)]
     fn a_sweep_skips_a_key_whose_lock_it_took_elsewhere() {
-        // The lock directory becomes a link between the sweep's look at it
-        // and its lock, so the lock is taken in the folder the link names.
-        let elsewhere = TempDir::new().unwrap();
-        let (lib, _cfg, workspaces) = sweep_home();
-        let key_dir = workspaces.join(ORPHAN);
-        put(&key_dir.join("sessions/x"), b"x");
-        let linked: Arc<Mutex<Option<std::io::Result<()>>>> = Arc::default();
-        let observing = {
-            let (target, key_dir) = (elsewhere.path().to_path_buf(), key_dir.clone());
-            let linked = Arc::clone(&linked);
-            move_hooks::observe(move |reached| {
-                if reached.scope == key_dir && reached.point == Point::SweepBeforeLock {
-                    *linked.lock().unwrap() =
-                        Some(std::os::unix::fs::symlink(&target, key_dir.join("locks")));
-                }
-                Ok(())
-            })
-        };
-        let swept = lib.sweep_orphans();
-        drop(observing);
-        let linked = linked.lock().unwrap().take();
-        assert!(
-            matches!(linked, Some(Ok(()))),
-            "linking the lock directory before the sweep's lock answered {linked:?}"
-        );
-        assert!(
-            elsewhere.path().join("writer.lock").is_file(),
-            "the sweep's lock was not taken through the link, which this case needs"
-        );
-        assert_swept(
-            &swept,
-            &[],
-            0,
-            "an orphan whose lock was taken in a folder its lock directory links to",
-        );
-        assert_holds(
-            &key_dir.join("sessions/x"),
-            b"x",
-            "the sessions of a key whose lock was taken outside it",
-        );
-
+        use crate::lock::AcquireMoment;
+        use std::cell::RefCell;
+        use std::rc::Rc;
         // The key is renamed aside and another directory put at its name
-        // between the sweep's open of it and its lock, the two holding one
-        // lock file: the lock held is found in the directory opened, and
-        // that directory is not the one at the key's name.
+        // between the sweep's open of it and its lock: the lock is taken
+        // in the directory opened, and that directory is not the one at
+        // the key's name.
         let (lib, cfg, workspaces) = sweep_home();
         let key_dir = workspaces.join(ORPHAN);
         let aside = cfg.path().join("aside");
         put(&key_dir.join("sessions/x"), b"x");
-        put(&key_dir.join("locks/writer.lock"), b"");
         let swapped: Arc<Mutex<Option<std::io::Result<()>>>> = Arc::default();
         let observing = {
             let (key_dir, aside, swapped) = (key_dir.clone(), aside.clone(), Arc::clone(&swapped));
@@ -3488,11 +3530,6 @@ mod tests {
                 if reached.scope == key_dir && reached.point == Point::SweepBeforeLock {
                     let swap = || {
                         std::fs::rename(&key_dir, &aside)?;
-                        std::fs::create_dir_all(key_dir.join("locks"))?;
-                        std::fs::hard_link(
-                            aside.join("locks/writer.lock"),
-                            key_dir.join("locks/writer.lock"),
-                        )?;
                         std::fs::create_dir_all(key_dir.join("sessions"))?;
                         std::fs::write(key_dir.join("sessions/y"), b"y")
                     };
@@ -3507,6 +3544,15 @@ mod tests {
         assert!(
             matches!(swapped, Some(Ok(()))),
             "replacing the key before the sweep's lock answered {swapped:?}"
+        );
+        assert_eq!(
+            (
+                aside.join("locks/writer.lock").is_file(),
+                key_dir.join("locks").exists(),
+            ),
+            (true, false),
+            "whether the sweep's lock file is in the directory it opened, which this case \
+             needs, and whether a lock directory was made in the one put at the key's name"
         );
         assert_swept(
             &swept,
@@ -3524,6 +3570,432 @@ mod tests {
             b"y",
             "the sessions of the directory put at the key's name",
         );
+
+        // The lock the sweep holds stops being the key's once the sweep
+        // has it: the lock file is removed and another made at its name,
+        // or the lock directory is moved aside and another made at its
+        // name. An open of a workspace on the key would then take a lock
+        // the sweep's does not meet, so the key is left as it is.
+        type Replace = fn(&Path) -> std::io::Result<()>;
+        let replacements: [(&str, Replace); 2] = [
+            ("its lock file removed and made again", |locks| {
+                std::fs::remove_file(locks.join("writer.lock"))?;
+                std::fs::write(locks.join("writer.lock"), b"")
+            }),
+            ("its lock directory moved aside and made again", |locks| {
+                std::fs::rename(locks, locks.with_file_name("locks-aside"))?;
+                std::fs::create_dir(locks)
+            }),
+        ];
+        for (what, replace) in replacements {
+            let (lib, _cfg, workspaces) = sweep_home();
+            let key_dir = workspaces.join(ORPHAN);
+            put(&key_dir.join("sessions/x"), b"x");
+            let replaced: Rc<RefCell<Option<std::io::Result<()>>>> = Rc::default();
+            let swept = crate::lock::with_acquire_moments(
+                {
+                    let (locks, replaced) = (key_dir.join("locks"), Rc::clone(&replaced));
+                    move |moment| {
+                        if moment == AcquireMoment::Acquired {
+                            *replaced.borrow_mut() = Some(replace(&locks));
+                        }
+                    }
+                },
+                || lib.sweep_orphans(),
+            );
+            let replaced = replaced.borrow_mut().take();
+            assert!(
+                matches!(replaced, Some(Ok(()))),
+                "an orphan with {what} under the sweep's lock: that answered {replaced:?}"
+            );
+            assert_swept(
+                &swept,
+                &[],
+                0,
+                &format!("an orphan with {what} under the sweep's lock"),
+            );
+            assert_holds(
+                &key_dir.join("sessions/x"),
+                b"x",
+                &format!("the sessions of an orphan with {what} under the sweep's lock"),
+            );
+        }
+    }
+
+    /// A sweep of the home `lib` is on, during which `plant` is called with
+    /// the path of the lock directory of the orphan key at `key_dir`, after
+    /// the sweep has opened that key and before it tries the key's lock:
+    /// what the sweep answered, and what `plant` answered if it was called.
+    fn swept_with_planted(
+        lib: &Library,
+        key_dir: &Path,
+        plant: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> (Result<SweepReport>, Option<std::io::Result<()>>) {
+        let planted: Arc<Mutex<Option<std::io::Result<()>>>> = Arc::default();
+        let observing = {
+            let (key_dir, planted) = (key_dir.to_path_buf(), Arc::clone(&planted));
+            move_hooks::observe(move |reached| {
+                if reached.scope == key_dir && reached.point == Point::SweepBeforeLock {
+                    *planted.lock().unwrap() = Some(plant(&key_dir.join("locks")));
+                }
+                Ok(())
+            })
+        };
+        let swept = lib.sweep_orphans();
+        drop(observing);
+        let planted = planted.lock().unwrap().take();
+        (swept, planted)
+    }
+
+    /// A link put at an orphan key's lock directory name once the sweep has
+    /// opened the key leads the sweep's lock nowhere: a lock file in the
+    /// folder the link names keeps its bytes, nothing is made beside it,
+    /// and the key is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_takes_no_lock_through_a_link_put_at_its_lock_directory() {
+        const BYTES: &[u8] = b"not this key's";
+        let elsewhere = TempDir::new().unwrap();
+        let named = elsewhere.path().join("writer.lock");
+        put(&named, BYTES);
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key_dir = workspaces.join(ORPHAN);
+        put(&key_dir.join("sessions/x"), b"x");
+        let (swept, planted) = swept_with_planted(&lib, &key_dir, {
+            let target = elsewhere.path().to_path_buf();
+            move |locks| std::os::unix::fs::symlink(&target, locks)
+        });
+        assert!(
+            matches!(planted, Some(Ok(()))),
+            "linking the lock directory before the sweep's lock answered {planted:?}"
+        );
+        assert_holds(
+            &named,
+            BYTES,
+            "a lock file in the folder a link at the lock directory's name names",
+        );
+        assert_eq!(
+            names_in(elsewhere.path()),
+            ["writer.lock"],
+            "the sweep made something in the folder a link at the lock directory's name names"
+        );
+        assert_swept(
+            &swept,
+            &[],
+            0,
+            "an orphan whose lock directory became a link before the sweep's lock",
+        );
+        assert_holds(
+            &key_dir.join("sessions/x"),
+            b"x",
+            "the sessions of an orphan whose lock directory became a link",
+        );
+    }
+
+    /// The sweep locks and writes a lock file only where it is the lock
+    /// directory's own: a regular file with no other name, reached without
+    /// following a link. With anything else put at the name of one of the
+    /// lock's files once the sweep has opened the key, a file outside the
+    /// key keeps its bytes, nothing is made beside it, and the key is left
+    /// as it is.
+    #[test]
+    fn a_sweep_takes_no_lock_in_a_file_that_is_not_its_lock_directorys_own() {
+        const BYTES: &[u8] = b"not the lock's";
+
+        // An orphan key with sessions to lose and a lock directory that
+        // holds nothing yet.
+        let orphan = || {
+            let (lib, cfg, workspaces) = sweep_home();
+            let key_dir = workspaces.join(ORPHAN);
+            put(&key_dir.join("sessions/x"), b"x");
+            std::fs::create_dir_all(key_dir.join("locks")).unwrap();
+            (lib, cfg, key_dir)
+        };
+
+        // What is put in the lock directory, given that directory and a
+        // folder outside the home that holds `file`. A lock taken by
+        // following a link would empty the file the link names, and one
+        // taken in a file that has a name outside the key would empty it
+        // under that name too.
+        type Plant = fn(&Path, &Path) -> std::io::Result<()>;
+        let second_name: (&str, Plant) = (
+            "a second name of an outside file at the lock file's name",
+            |locks, outside| std::fs::hard_link(outside.join("file"), locks.join("writer.lock")),
+        );
+        #[cfg(unix)]
+        let cases: Vec<(&str, Plant)> = {
+            use std::os::unix::fs::symlink;
+            let links: [(&str, Plant); 4] = [
+                (
+                    "a link at the lock file's name to a file",
+                    |locks, outside| symlink(outside.join("file"), locks.join("writer.lock")),
+                ),
+                (
+                    "a link at the lock file's name to nothing",
+                    |locks, outside| symlink(outside.join("missing"), locks.join("writer.lock")),
+                ),
+                (
+                    "a link at the admission file's name to a file",
+                    |locks, outside| symlink(outside.join("file"), locks.join("writer.admission")),
+                ),
+                (
+                    "a link at the admission file's name to nothing",
+                    |locks, outside| {
+                        symlink(outside.join("missing"), locks.join("writer.admission"))
+                    },
+                ),
+            ];
+            links.into_iter().chain([second_name]).collect()
+        };
+        #[cfg(not(unix))]
+        let cases = vec![second_name];
+        for (what, plant) in cases {
+            let outside = TempDir::new().unwrap();
+            let named = outside.path().join("file");
+            put(&named, BYTES);
+            let (lib, _cfg, key_dir) = orphan();
+            let (swept, planted) = swept_with_planted(&lib, &key_dir, {
+                let outside = outside.path().to_path_buf();
+                move |locks| plant(locks, &outside)
+            });
+            assert!(
+                matches!(planted, Some(Ok(()))),
+                "{what}: putting it there before the sweep's lock answered {planted:?}"
+            );
+            assert_holds(&named, BYTES, &format!("{what}: the file outside the key"));
+            assert_eq!(
+                names_in(outside.path()),
+                ["file"],
+                "{what}: the sweep made something outside the key"
+            );
+            assert_swept(&swept, &[], 0, &format!("{what}: the orphan's sweep"));
+            assert_holds(
+                &key_dir.join("sessions/x"),
+                b"x",
+                &format!("{what}: the orphan's sessions"),
+            );
+        }
+    }
+
+    /// A lock taken through a key's handle makes the lock directory and the
+    /// lock's files with the permission bits an acquire by path gives each,
+    /// whether or not a record file was left behind for it to replace.
+    #[cfg(unix)]
+    fn a_lock_taken_through_a_keys_handle_makes_its_files_as_one_taken_by_path_does() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = TempDir::new().unwrap();
+        // The permission bits of a key's lock directory and of the three
+        // files a held lock has in it.
+        let bits = |key: &Path| {
+            let locks = key.join(LOCK_DIR);
+            [
+                locks.clone(),
+                locks.join("writer.admission"),
+                locks.join("writer.lock"),
+                locks.join("writer.json"),
+            ]
+            .map(|path| {
+                std::fs::symlink_metadata(path)
+                    .map(|meta| meta.permissions().mode() & 0o7777)
+                    .map_err(|error| error.kind())
+            })
+        };
+        for (left, what) in [
+            (None, "no record file left behind"),
+            (
+                Some(0o640),
+                "a record file left behind with bits of its own",
+            ),
+        ] {
+            let by_path = home.path().join(format!("by-path-{}", left.is_some()));
+            let through = home.path().join(format!("through-{}", left.is_some()));
+            for key in [&by_path, &through] {
+                std::fs::create_dir_all(key).unwrap();
+                if let Some(mode) = left {
+                    let record = key.join(LOCK_DIR).join("writer.json");
+                    put(&record, b"{}");
+                    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(mode))
+                        .unwrap();
+                }
+            }
+            let key =
+                cap_std::fs::Dir::open_ambient_dir(&through, cap_std::ambient_authority()).unwrap();
+            let held = (
+                WorkspaceLock::acquire(&by_path.join(LOCK_DIR), &by_path),
+                WorkspaceLock::acquire_in(&key, &through),
+            );
+            assert!(
+                held.0.is_ok() && held.1.is_ok(),
+                "{what}: the lock by path answered {:?} and the one through a handle {:?}",
+                held.0.as_ref().err(),
+                held.1.as_ref().err()
+            );
+            assert_eq!(
+                bits(&through),
+                bits(&by_path),
+                "{what}: the permission bits of the lock directory, the admission file, the \
+                 lock file and the record file, taken through a handle and taken by path"
+            );
+        }
+    }
+
+    /// The admission lock of a key, which an acquire holds while it takes
+    /// the writer lock and publishes its record, keeps the sweep off the
+    /// key as the writer lock does: the sweep waits for neither.
+    fn a_sweep_skips_a_key_whose_admission_lock_is_held() {
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key_dir = workspaces.join(ORPHAN);
+        put(&key_dir.join("sessions/x"), b"x");
+        let admission = key_dir.join(LOCK_DIR).join("writer.admission");
+        put(&admission, b"");
+        let held = crate::lock::open_lock_file(&admission)
+            .map_err(|error| error.to_string())
+            .and_then(|file| {
+                crate::lock::FileLock::try_exclusive(file).map_err(|error| error.to_string())
+            });
+        assert!(
+            held.is_ok(),
+            "taking a key's admission lock by hand answered {:?}",
+            held.as_ref().err()
+        );
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "an orphan whose admission lock is held",
+        );
+        assert_holds(
+            &key_dir.join("sessions/x"),
+            b"x",
+            "the sessions of an orphan whose admission lock is held",
+        );
+        drop(held);
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[ORPHAN],
+            1,
+            "that orphan once its admission lock is free",
+        );
+    }
+
+    /// What an acquire through a key's handle does with a lock file's name
+    /// that changes between its look at the name and its open, and with a
+    /// name its look refuses. A link, or a second name of a file outside
+    /// the key, put at the name in between is neither locked nor written:
+    /// the open follows no link, and what it opened is judged again from
+    /// its handle. A FIFO at the name is refused by the look, so the
+    /// acquire never comes to open it.
+    #[cfg(unix)]
+    fn a_lock_file_that_changes_under_an_acquires_look_is_not_locked() {
+        use crate::lock::AcquireMoment;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        const BYTES: &[u8] = b"not the lock's";
+
+        // What is put at the lock file's name, given the lock directory
+        // and a folder outside the home that holds `file`.
+        type Plant = fn(&Path, &Path) -> std::io::Result<()>;
+        let cases: [(&str, Plant); 2] = [
+            (
+                "a link to a file put at the lock file's name after its look",
+                |locks, outside| {
+                    std::os::unix::fs::symlink(outside.join("file"), locks.join("writer.lock"))
+                },
+            ),
+            (
+                "a second name of an outside file put at the lock file's name after its look",
+                |locks, outside| {
+                    std::fs::hard_link(outside.join("file"), locks.join("writer.lock"))
+                },
+            ),
+        ];
+        for (what, plant) in cases {
+            let outside = TempDir::new().unwrap();
+            let named = outside.path().join("file");
+            put(&named, BYTES);
+            let (lib, _cfg, workspaces) = sweep_home();
+            let key_dir = workspaces.join(ORPHAN);
+            put(&key_dir.join("sessions/x"), b"x");
+            let planted: Rc<RefCell<Option<std::io::Result<()>>>> = Rc::default();
+            let swept = crate::lock::with_acquire_moments(
+                {
+                    let (locks, outside) = (key_dir.join("locks"), outside.path().to_path_buf());
+                    let planted = Rc::clone(&planted);
+                    move |moment| {
+                        if moment == AcquireMoment::BeforeOpen("writer.lock") {
+                            *planted.borrow_mut() = Some(plant(&locks, &outside));
+                        }
+                    }
+                },
+                || lib.sweep_orphans(),
+            );
+            let planted = planted.borrow_mut().take();
+            assert!(
+                matches!(planted, Some(Ok(()))),
+                "{what}: putting it there answered {planted:?}"
+            );
+            assert_holds(&named, BYTES, &format!("{what}: the file outside the key"));
+            assert_eq!(
+                names_in(outside.path()),
+                ["file"],
+                "{what}: the sweep made something outside the key"
+            );
+            assert_swept(&swept, &[], 0, &format!("{what}: the orphan's sweep"));
+            assert_holds(
+                &key_dir.join("sessions/x"),
+                b"x",
+                &format!("{what}: the orphan's sessions"),
+            );
+        }
+
+        // A FIFO at the admission file's name: the acquire stops at its
+        // look, before the moment that precedes the file's open.
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let (lib, _cfg, workspaces) = sweep_home();
+            let key_dir = workspaces.join(ORPHAN);
+            put(&key_dir.join("sessions/x"), b"x");
+            std::fs::create_dir_all(key_dir.join("locks")).unwrap();
+            let locks = cap_std::fs::Dir::open_ambient_dir(
+                key_dir.join("locks"),
+                cap_std::ambient_authority(),
+            )
+            .unwrap();
+            let made = rustix::fs::mkfifoat(
+                &locks,
+                "writer.admission",
+                rustix::fs::Mode::from_raw_mode(0o600),
+            );
+            assert!(
+                made.is_ok(),
+                "making a FIFO at the admission file's name answered {made:?}"
+            );
+            let reached: Rc<RefCell<Vec<String>>> = Rc::default();
+            let swept = crate::lock::with_acquire_moments(
+                {
+                    let reached = Rc::clone(&reached);
+                    move |moment| reached.borrow_mut().push(format!("{moment:?}"))
+                },
+                || lib.sweep_orphans(),
+            );
+            assert_eq!(
+                *reached.borrow(),
+                Vec::<String>::new(),
+                "the moments an acquire reached with a FIFO at its admission file's name: the \
+                 one before that file's open is among them"
+            );
+            assert_swept(
+                &swept,
+                &[],
+                0,
+                "an orphan with a FIFO at its admission file's name",
+            );
+            assert_holds(
+                &key_dir.join("sessions/x"),
+                b"x",
+                "the sessions of an orphan with a FIFO at its admission file's name",
+            );
+        }
     }
 
     fn an_open_beside_a_sweep_of_its_key_is_refused_until_the_sweep_ends() {
