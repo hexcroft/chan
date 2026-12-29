@@ -13,6 +13,10 @@
 //! before it answers. A view kept across a reset or an import so answers as
 //! the check does, never with what it read of a workspace the cell has let
 //! go.
+//!
+//! A binary file's body ([`BinaryBody`]), a folder's download archive and a
+//! draft file's reads live here too. They read the workspace or the draft
+//! pin their caller hands them and run no final check of their own.
 
 use std::sync::Arc;
 
@@ -26,6 +30,8 @@ use super::indexer::{IndexStatus, Indexer, IndexerHealth};
 use super::TenantWorkspace;
 use crate::state::StateAccessError;
 
+mod archive;
+mod binary;
 mod drafts;
 mod fs_graph;
 mod graph;
@@ -37,7 +43,15 @@ mod preflight;
 mod terminal;
 mod warnings;
 
+#[cfg(test)]
+pub(in crate::path_gate) use archive::name_preflight_path;
+pub(in crate::path_gate) use archive::{
+    append_workspace_to_archive, verify_readable_workspace_tree,
+};
+pub(crate) use binary::BinaryBody;
+pub(in crate::path_gate) use binary::{binary_plan_sync, strong_file_etag, BinaryPlan};
 pub(crate) use drafts::DraftSource;
+pub(in crate::path_gate) use drafts::{draft_binary_body, read_draft_text, stream_draft_text};
 pub use fs_graph::build_fs_graph;
 #[cfg(test)]
 pub(crate) use graph::{path_reads, test_directory_walk_limit, test_walk_directories, tree_walks};

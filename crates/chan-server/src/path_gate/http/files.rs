@@ -28,6 +28,12 @@ use crate::path_gate::hosted_text::IssueTurn;
 use crate::path_gate::op::{
     Admit, CreatePath, DeletePath, MovePaths, ResolveConflict, TransferPaths,
 };
+#[cfg(test)]
+use crate::path_gate::read::name_preflight_path;
+use crate::path_gate::read::{
+    append_workspace_to_archive, binary_plan_sync, draft_binary_body, read_draft_text,
+    stream_draft_text, strong_file_etag, verify_readable_workspace_tree, BinaryBody, BinaryPlan,
+};
 use crate::path_gate::scene_sessions::scene::SceneError;
 use crate::path_gate::scene_sessions::{
     flush_session_under as flush_scene_session_under, SceneSession,
@@ -40,18 +46,18 @@ use crate::routes::files::{
     content_disposition_archive, content_disposition_attachment, download_filename,
     feed_body_until_consumed, feed_request_body, incomplete_body, is_active_content_path, join_rel,
     ndjson_bytes, ndjson_error_bytes, normalize_dir_query, parent_dir, parse_optional_mtime_ns,
-    query_flag, render_upload, resolve_range, session_path, stalled_body, upload_feed,
-    upload_incomplete, upload_leaf_filename, upload_write_conflict, window_from_query,
+    query_flag, render_upload, session_path, stalled_body, upload_feed, upload_incomplete,
+    upload_leaf_filename, upload_write_conflict, window_from_query,
     with_upload_destination_checked, workspace_post_tag_refusal, write_precondition_response,
     write_refusal, CreateBody, FileIdentity, FileResponse, FileRoot, FileStreamEvent,
-    FileStreamMessage, MoveResponse, RangeOutcome, RequestBodyMessage, TransferBody, TransferItem,
-    TransferOp, TransferResponse, UploadAdmission, UploadDestination, UploadDestinationParts,
+    FileStreamMessage, MoveResponse, RequestBodyMessage, TransferBody, TransferItem, TransferOp,
+    TransferResponse, UploadAdmission, UploadDestination, UploadDestinationParts,
     UploadFileResponse, WriteResponse,
 };
 #[cfg(test)]
 use crate::routes::files::{
-    api_list_files, list_dir_entries, list_files_sync, project_kind, ListFilesQuery, MoveBody,
-    MutationWindowQuery, TreeEntryView,
+    api_list_files, list_dir_entries, list_files_sync, project_kind, resolve_range, ListFilesQuery,
+    MoveBody, MutationWindowQuery, RangeOutcome, TreeEntryView,
 };
 use crate::routes::{run_blocking, BlockingTaskFailed};
 use crate::self_writes::{
@@ -61,7 +67,7 @@ use crate::self_writes::{
 use crate::state::{AppState, MutationPaths};
 use crate::static_assets::content_type_for;
 
-enum ReadFileResult {
+pub(in crate::path_gate) enum ReadFileResult {
     Text {
         content: String,
         mtime: Option<i64>,
@@ -171,38 +177,6 @@ fn read_file_sync(
     }
 }
 
-fn draft_read_file_sync(pin: &DraftPin, path: &str) -> chan_workspace::Result<ReadFileResult> {
-    let files = pin.workspace().draft_files()?;
-    match chan_workspace::fs_ops::classify(path) {
-        chan_workspace::fs_ops::FileClass::Image | chan_workspace::fs_ops::FileClass::Pdf => {
-            return Ok(ReadFileResult::Binary);
-        }
-        chan_workspace::fs_ops::FileClass::Other if !files.sniff_is_text(path, pin.id()) => {
-            return Ok(ReadFileResult::Binary);
-        }
-        _ => {}
-    }
-    let stat = files.stat(path, pin.id())?;
-    if stat.size > chan_workspace::TEXT_WRITE_LIMIT {
-        return Ok(ReadFileResult::TooLarge {
-            size: stat.size,
-            limit: chan_workspace::TEXT_WRITE_LIMIT,
-        });
-    }
-    match files.read_text_with_stat(path, pin.id()) {
-        Ok((content, stat)) => Ok(ReadFileResult::Text {
-            content,
-            mtime: stat.mtime,
-            mtime_ns: stat.mtime_ns,
-            authority: None,
-            writable: files.ensure_writable(path, pin.id()).is_ok(),
-            path_class: None,
-        }),
-        Err(chan_workspace::ChanError::NotEditableText(_)) => Ok(ReadFileResult::Binary),
-        Err(error) => Err(error),
-    }
-}
-
 fn stream_read_file_sync<F>(
     workspace: &chan_workspace::Workspace,
     path: &str,
@@ -269,62 +243,6 @@ where
         Some(error) => Err(error),
         None => Ok(()),
     }
-}
-
-fn draft_stream_read_file_sync<F>(
-    pin: &DraftPin,
-    path: &str,
-    mut emit: F,
-) -> chan_workspace::Result<()>
-where
-    F: FnMut(Bytes) -> bool,
-{
-    let files = pin.workspace().draft_files()?;
-    let mut encode_error = None;
-    files.read_text_with_stat_chunked(
-        path,
-        pin.id(),
-        chan_workspace::TEXT_READ_CHUNK_SIZE,
-        |event| {
-            let event = match event {
-                chan_workspace::TextReadEvent::Meta(stat) => FileStreamEvent::Meta {
-                    path,
-                    size: stat.size,
-                    mtime: stat.mtime,
-                    mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
-                    authority_version: None,
-                    authority_epoch: None,
-                    disk_conflicted: false,
-                    conflict_disk_mtime_ns: None,
-                    conflict_disk_side: None,
-                    path_class: None,
-                    writable: files.ensure_writable(path, pin.id()).is_ok(),
-                    max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
-                },
-                chan_workspace::TextReadEvent::Chunk(content) => FileStreamEvent::Chunk {
-                    content,
-                    bytes: content.len(),
-                },
-                chan_workspace::TextReadEvent::Done => FileStreamEvent::Done,
-            };
-            match ndjson_bytes(&event) {
-                Ok(bytes) => emit(bytes),
-                Err(error) => {
-                    encode_error = Some(chan_workspace::ChanError::Io(format!(
-                        "failed to encode draft stream event: {error}"
-                    )));
-                    false
-                }
-            }
-        },
-    )?;
-    encode_error.map_or(Ok(()), Err)
-}
-
-pub(crate) enum BinaryPlan {
-    Full(BoundedFileReader),
-    Partial(BoundedFileReader),
-    Unsatisfiable(FileStat),
 }
 
 /// What a workspace download resolves to: a bounded file plan, or a directory
@@ -672,12 +590,10 @@ fn planned_workspace_download_response(
 /// production caller.
 #[cfg(test)]
 fn stream_binary_download(path: &str, plan: BinaryPlan) -> Response {
-    stream_binary_plan(
+    BinaryBody::from(plan).into_response(
         crate::bulk_transfer::test_support::uncancelled(),
         path,
-        plan,
         true,
-        None,
     )
 }
 
@@ -688,410 +604,14 @@ fn stream_binary_download_with_completion(
 ) -> (Response, tokio::sync::oneshot::Receiver<()>) {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     (
-        stream_binary_plan(
+        BinaryBody::from(BinaryPlan::Full(reader)).test_into_response(
             crate::bulk_transfer::test_support::uncancelled(),
             path,
-            BinaryPlan::Full(reader),
             true,
             Some(done_tx),
         ),
         done_rx,
     )
-}
-
-pub(crate) fn stream_binary_plan(
-    signal: crate::bulk_transfer::BulkCancel,
-    path: &str,
-    plan: BinaryPlan,
-    attachment: bool,
-    completion: Option<tokio::sync::oneshot::Sender<()>>,
-) -> Response {
-    stream_binary_plan_with_pin(signal, path, plan, attachment, completion, None)
-}
-
-fn stream_binary_plan_with_pin(
-    signal: crate::bulk_transfer::BulkCancel,
-    path: &str,
-    plan: BinaryPlan,
-    attachment: bool,
-    completion: Option<tokio::sync::oneshot::Sender<()>>,
-    mut pin: Option<DraftPin>,
-) -> Response {
-    let mut response = match plan {
-        BinaryPlan::Full(reader) => {
-            let len = reader.slice().1;
-            let etag = strong_file_etag(reader.stat());
-            let mut response =
-                Response::new(bounded_reader_body(signal, reader, completion, pin.take()));
-            response.headers_mut().insert(
-                header::CONTENT_LENGTH,
-                len.to_string()
-                    .parse()
-                    .expect("file size is a valid header"),
-            );
-            response
-                .headers_mut()
-                .insert(header::ETAG, etag.parse().expect("etag is header-safe"));
-            response
-        }
-        BinaryPlan::Partial(reader) => {
-            let total = reader.stat().size;
-            let etag = strong_file_etag(reader.stat());
-            let (start, len) = reader.slice();
-            let mut response =
-                Response::new(bounded_reader_body(signal, reader, completion, pin.take()));
-            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
-            response.headers_mut().insert(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{}/{total}", start + len - 1)
-                    .parse()
-                    .expect("content range is header-safe"),
-            );
-            response.headers_mut().insert(
-                header::CONTENT_LENGTH,
-                len.to_string()
-                    .parse()
-                    .expect("file size is a valid header"),
-            );
-            response
-                .headers_mut()
-                .insert(header::ETAG, etag.parse().expect("etag is header-safe"));
-            response
-        }
-        BinaryPlan::Unsatisfiable(stat) => {
-            let etag = strong_file_etag(&stat);
-            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            response.headers_mut().insert(
-                header::CONTENT_RANGE,
-                format!("bytes */{}", stat.size)
-                    .parse()
-                    .expect("content range is header-safe"),
-            );
-            response
-                .headers_mut()
-                .insert(header::ETAG, etag.parse().expect("etag is header-safe"));
-            response
-        }
-    };
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        content_type_for(path)
-            .parse()
-            .expect("known content type is header-safe"),
-    );
-    response
-        .headers_mut()
-        .insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-    if attachment || is_active_content_path(path) {
-        response.headers_mut().insert(
-            header::CONTENT_DISPOSITION,
-            content_disposition_attachment(path)
-                .parse()
-                .expect("download filename is header-safe"),
-        );
-    }
-    if is_active_content_path(path) {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            "sandbox".parse().expect("static header value"),
-        );
-    }
-    if attachment || is_active_content_path(path) {
-        response.headers_mut().insert(
-            "x-content-type-options",
-            "nosniff".parse().expect("static header value"),
-        );
-    }
-    response
-}
-
-fn strong_file_etag(stat: &FileStat) -> String {
-    let modified = stat
-        .mtime_ns
-        .or_else(|| stat.mtime.map(|secs| secs.saturating_mul(1_000_000_000)));
-    format!("\"{:x}-{}\"", stat.size, modified.unwrap_or_default())
-}
-
-/// Bridge a synchronous bounded reader onto a response body. The blocking
-/// task reads chunks on its own pool thread under the stall bound; dropping
-/// the response closes the channel so the next send stops the bridge and
-/// releases the reader's file handle.
-fn bounded_reader_body(
-    signal: crate::bulk_transfer::BulkCancel,
-    mut reader: BoundedFileReader,
-    completion: Option<tokio::sync::oneshot::Sender<()>>,
-    pin: Option<DraftPin>,
-) -> Body {
-    crate::stream_bridge::StreamBridge::spawn(signal, move |chunks| {
-        let _pin = pin;
-        for next in reader.by_ref() {
-            let message = next
-                .map(Bytes::from)
-                .map_err(|error| std::io::Error::other(error.to_string()));
-            let terminal = message.is_err();
-            if !chunks.send(message) || terminal {
-                break;
-            }
-        }
-        // Close the reader's file handle before signaling test completion.
-        drop(reader);
-        if let Some(completion) = completion {
-            let _ = completion.send(());
-        }
-    })
-    .into_raw_body()
-}
-
-/// Pre-flight for a directory download: confirm every file in the tree is
-/// readable and return the encoded archive size before any response body
-/// starts. Walks via `Workspace::list` with the same archive paths and filter as
-/// `append_workspace_to_archive`, and includes headers, long-name and long-link
-/// extensions, content padding, and termination blocks.
-///
-/// Regular files are opened through the same bounded reader as the archive
-/// walk. Symlinks remain inert and contribute their header and stored target.
-fn verify_readable_workspace_tree(
-    workspace: &chan_workspace::Workspace,
-    rel: &str,
-) -> chan_workspace::Result<u64> {
-    let archive_name = download_filename(rel);
-    verify_readable_workspace_entry(workspace, rel, &archive_name)
-        .map(|size| size.saturating_add(crate::routes::transfer::TAR_END_OF_ARCHIVE_BYTES))
-}
-
-fn verify_readable_workspace_entry(
-    workspace: &chan_workspace::Workspace,
-    rel: &str,
-    archive_rel: &str,
-) -> chan_workspace::Result<u64> {
-    match workspace
-        .classify_workspace_path(rel)
-        .map_err(|e| name_preflight_path(rel, e))?
-    {
-        chan_workspace::WorkspacePath::Special(chan_workspace::PathKind::Symlink) => {
-            let target = workspace
-                .read_link_contents(rel)
-                .map_err(|e| name_preflight_path(rel, e))?;
-            Ok(crate::routes::transfer::tar_entry_encoded_size(
-                std::path::Path::new(archive_rel),
-                Some(&target),
-                0,
-            ))
-        }
-        chan_workspace::WorkspacePath::Directory(_) => {
-            let mut encoded_bytes = crate::routes::transfer::tar_entry_encoded_size(
-                std::path::Path::new(archive_rel),
-                None,
-                0,
-            );
-            for child in workspace
-                .list(rel)
-                .map_err(|e| name_preflight_path(rel, e))?
-            {
-                let child_rel = join_rel(rel.trim_matches('/'), &child.name);
-                let child_archive = join_rel(archive_rel, &child.name);
-                encoded_bytes = encoded_bytes.saturating_add(verify_readable_workspace_entry(
-                    workspace,
-                    &child_rel,
-                    &child_archive,
-                )?);
-            }
-            Ok(encoded_bytes)
-        }
-        _ => {
-            let size = workspace
-                .read_bytes_bounded(rel)
-                .map_err(|e| name_preflight_path(rel, e))?
-                .stat()
-                .size;
-            Ok(crate::routes::transfer::tar_entry_encoded_size(
-                std::path::Path::new(archive_rel),
-                None,
-                size,
-            ))
-        }
-    }
-}
-
-/// Name the offending path in a preflight failure. The typed refusals carry
-/// their own path; a bare `Io` error is an errno with nothing in it, and a
-/// download that fails has to say which entry stopped it.
-fn name_preflight_path(rel: &str, error: chan_workspace::ChanError) -> chan_workspace::ChanError {
-    match error {
-        chan_workspace::ChanError::NotFound(message) => {
-            chan_workspace::ChanError::NotFound(format!("cannot read {rel}: {message}"))
-        }
-        chan_workspace::ChanError::Io(message) => {
-            chan_workspace::ChanError::Io(format!("cannot read {rel}: {message}"))
-        }
-        other => other,
-    }
-}
-
-/// Append a workspace file, directory tree, or inert symlink to a tar builder. Generic over the writer
-/// so the same walk feeds both the on-the-fly download stream (a channel-backed
-/// writer) and tests (a `Vec`). Walks via `Workspace::list` to honor the
-/// workspace's `.chan`/`.git` filter.
-pub(crate) fn append_workspace_to_archive<W: std::io::Write>(
-    builder: &mut tar::Builder<W>,
-    workspace: &chan_workspace::Workspace,
-    source_rel: &str,
-    archive_rel: &str,
-) -> chan_workspace::Result<()> {
-    match workspace.classify_workspace_path(source_rel)? {
-        chan_workspace::WorkspacePath::Special(chan_workspace::PathKind::Symlink) => {
-            let target = workspace.read_link_contents(source_rel)?;
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Symlink);
-            header.set_size(0);
-            header.set_mode(0o777);
-            builder.append_link(&mut header, archive_rel, target)?;
-        }
-        chan_workspace::WorkspacePath::Directory(_) => {
-            append_archive_dir(builder, archive_rel)?;
-            for child in workspace.list(source_rel)? {
-                let child_source = join_rel(source_rel.trim_matches('/'), &child.name);
-                let child_archive = join_rel(archive_rel, &child.name);
-                append_workspace_to_archive(builder, workspace, &child_source, &child_archive)?;
-            }
-        }
-        _ => append_archive_file(
-            builder,
-            archive_rel,
-            workspace.read_bytes_bounded(source_rel)?,
-        )?,
-    }
-    Ok(())
-}
-
-fn append_archive_dir<W: std::io::Write>(
-    builder: &mut tar::Builder<W>,
-    archive_rel: &str,
-) -> chan_workspace::Result<()> {
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Directory);
-    header.set_size(0);
-    header.set_mode(0o755);
-    header.set_cksum();
-    builder.append_data(&mut header, archive_rel, std::io::empty())?;
-    Ok(())
-}
-
-fn append_archive_file<W: std::io::Write>(
-    builder: &mut tar::Builder<W>,
-    archive_rel: &str,
-    reader: BoundedFileReader,
-) -> chan_workspace::Result<()> {
-    let size = reader.stat().size;
-    let mut header = tar::Header::new_gnu();
-    header.set_size(size);
-    header.set_mode(0o644);
-    header.set_cksum();
-    builder.append_data(&mut header, archive_rel, BoundedReaderIo::new(reader))?;
-    Ok(())
-}
-
-struct BoundedReaderIo {
-    reader: BoundedFileReader,
-    chunk: Vec<u8>,
-    offset: usize,
-}
-
-impl BoundedReaderIo {
-    fn new(reader: BoundedFileReader) -> Self {
-        Self {
-            reader,
-            chunk: Vec::new(),
-            offset: 0,
-        }
-    }
-}
-
-impl std::io::Read for BoundedReaderIo {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.offset < self.chunk.len() {
-                let count = buf.len().min(self.chunk.len() - self.offset);
-                buf[..count].copy_from_slice(&self.chunk[self.offset..self.offset + count]);
-                self.offset += count;
-                return Ok(count);
-            }
-            match self.reader.next() {
-                Some(Ok(chunk)) => {
-                    self.chunk = chunk;
-                    self.offset = 0;
-                }
-                Some(Err(error)) => return Err(std::io::Error::other(error.to_string())),
-                None => return Ok(0),
-            }
-        }
-    }
-}
-
-/// Resolve one file into a bounded whole/slice reader. A second stat from the
-/// opened handle remains authoritative for response framing when the file
-/// changes between range planning and open.
-fn binary_plan_sync(
-    workspace: &chan_workspace::Workspace,
-    path: &str,
-    range_header: Option<&str>,
-) -> chan_workspace::Result<BinaryPlan> {
-    let stat = workspace.stat(path)?;
-    // A directory reaches the whole-file open so it fails with the canonical
-    // not-a-regular-file error instead of resolving a range against a
-    // directory size.
-    let outcome = if stat.is_dir {
-        RangeOutcome::Full
-    } else {
-        resolve_range(range_header, stat.size)
-    };
-    match outcome {
-        RangeOutcome::Full => workspace.read_bytes_bounded(path).map(BinaryPlan::Full),
-        RangeOutcome::Slice { start, len } => workspace
-            .read_bytes_bounded_slice(path, start, len)
-            .map(|reader| {
-                // The handle's own window is authoritative; a file truncated
-                // between stat and open can empty it, and an empty 206 is a lie.
-                if reader.slice().1 == 0 {
-                    BinaryPlan::Unsatisfiable(reader.stat().clone())
-                } else {
-                    BinaryPlan::Partial(reader)
-                }
-            }),
-        RangeOutcome::Unsatisfiable => Ok(BinaryPlan::Unsatisfiable(stat)),
-    }
-}
-
-fn draft_binary_plan_sync(
-    pin: &DraftPin,
-    path: &str,
-    range_header: Option<&str>,
-) -> chan_workspace::Result<BinaryPlan> {
-    let files = pin.workspace().draft_files()?;
-    let stat = files.stat(path, pin.id())?;
-    let outcome = if stat.is_dir {
-        RangeOutcome::Full
-    } else {
-        resolve_range(range_header, stat.size)
-    };
-    match outcome {
-        RangeOutcome::Full => files
-            .read_bytes_bounded(path, pin.id())
-            .map(BinaryPlan::Full),
-        RangeOutcome::Slice { start, len } => files
-            .read_bytes_bounded_slice(path, pin.id(), start, len)
-            .map(|reader| {
-                if reader.slice().1 == 0 {
-                    BinaryPlan::Unsatisfiable(reader.stat().clone())
-                } else {
-                    BinaryPlan::Partial(reader)
-                }
-            }),
-        RangeOutcome::Unsatisfiable => Ok(BinaryPlan::Unsatisfiable(stat)),
-    }
 }
 
 async fn draft_binary_stream_response(
@@ -1103,14 +623,11 @@ async fn draft_binary_stream_response(
 ) -> Response {
     let plan_path = path.clone();
     let result = run_blocking("draft binary read", move || {
-        let plan = draft_binary_plan_sync(&pin, &plan_path, range_header.as_deref())?;
-        Ok::<_, chan_workspace::ChanError>((plan, pin))
+        draft_binary_body(pin, &plan_path, range_header.as_deref())
     })
     .await;
     match result {
-        Ok(Ok((plan, pin))) => {
-            stream_binary_plan_with_pin(signal, &path, plan, attachment, None, Some(pin))
-        }
+        Ok(Ok(body)) => body.into_response(signal, &path, attachment),
         Ok(Err(error)) => err_from(&error),
         Err(failed) => failed.into_response(),
     }
@@ -1138,7 +655,7 @@ async fn binary_stream_response(
         Ok(Err(e)) => return err_from(&e),
         Err(failed) => return failed.into_response(),
     };
-    stream_binary_plan(signal, &path, plan, attachment, None)
+    BinaryBody::from(plan).into_response(signal, &path, attachment)
 }
 
 #[cfg(test)]
@@ -1390,7 +907,7 @@ async fn read_draft_file(
     }
     let read_path = path.clone();
     let result = run_blocking("read draft file", move || {
-        let result = draft_read_file_sync(&pin, &read_path)?;
+        let result = read_draft_text(&pin, &read_path)?;
         Ok::<_, chan_workspace::ChanError>((result, pin))
     })
     .await;
@@ -1437,7 +954,7 @@ async fn stream_read_draft_response(
     path: String,
 ) -> Response {
     let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
-        let result = draft_stream_read_file_sync(&pin, &path, |bytes| {
+        let result = stream_draft_text(&pin, &path, |bytes| {
             frames.send(FileStreamMessage::Data(bytes))
         });
         if let Err(error) = result {
@@ -10556,6 +10073,8 @@ mod write_tests {
     #[test]
     fn plain_binary_read_plan_never_owns_a_whole_file_vec() {
         let source = include_str!("files.rs");
+        let plan = include_str!("../read/binary.rs");
+        let drafts = include_str!("../read/drafts.rs");
         let binary_vec = concat!("Binary(Vec", "<u8>)");
         let unbounded_fallback = concat!("workspace.read(path).map(", "ReadFileResult::Binary)");
         assert!(
@@ -10566,12 +10085,32 @@ mod write_tests {
             !source.contains(unbounded_fallback),
             "plain binary fallbacks must not call the unbounded read primitive"
         );
+        assert!(
+            plan.contains(concat!("enum Binary", "Plan")),
+            "the pin must read the file that declares the binary plan"
+        );
+        assert!(
+            !plan.contains(binary_vec),
+            "the binary plan must carry a bounded reader, not whole-file bytes"
+        );
+        assert!(
+            drafts.contains(concat!("fn read_draft", "_text")),
+            "the pin must read the file that declares the draft reads"
+        );
+        assert!(
+            !drafts.contains(binary_vec),
+            "draft binary reads must carry a bounded plan, not whole-file bytes"
+        );
     }
 
     #[test]
     fn workspace_archive_walk_never_owns_a_whole_member_vec() {
-        let source = include_str!("files.rs");
+        let source = include_str!("../read/archive.rs");
         let unbounded_member = concat!("let bytes = workspace.", "read(&child_source)?");
+        assert!(
+            source.contains(concat!("fn append_workspace", "_to_archive")),
+            "the pin must read the file that declares the archive walk"
+        );
         assert!(
             !source.contains(unbounded_member),
             "workspace tar members must stream from a bounded reader"
@@ -12215,7 +11754,9 @@ mod write_tests {
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
         let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
             "raw byte stream",
-            || async { stream_binary_plan(bulk.stall_signal(), "big.bin", plan, false, None) },
+            || async {
+                BinaryBody::from(plan).into_response(bulk.stall_signal(), "big.bin", false)
+            },
         );
         assert!(
             body.is_err(),
@@ -21362,8 +20903,8 @@ mod doc_divert_tests {
     /// sandbox CSP conditional on `is_active_content_path`. HTML bytes under a
     /// non-active extension are not sandboxed but are still never sniffed.
     ///
-    /// `attachment = true` reaches `stream_binary_plan` only from the
-    /// `#[cfg(test)]` helpers `stream_binary_download` and
+    /// `attachment = true` reaches the stream of a body with no draft pin
+    /// only from the `#[cfg(test)]` helpers `stream_binary_download` and
     /// `stream_binary_download_with_completion`; `standalone_read_file` passes
     /// `false`, and `binary_stream_response` forwards its own `attachment`
     /// parameter, which its two callers, `api_read_file` and the

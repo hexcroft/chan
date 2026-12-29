@@ -30,9 +30,9 @@ use crate::state::AppState;
 pub(crate) use crate::path_gate::files::{
     admit_create, create_folder_keys, document_writer, draft_event, editors_closing,
     editors_frozen_response, held_preconditions, look_at_folders, make_folders, replace_held,
-    replace_held_validated, stream_binary_plan, take_back_folders, write_hosted_text,
-    write_session_under, BinaryPlan, DiskWrite, DiskWriteError, FolderLookFailed, HeldReplace,
-    HostedIssue, SessionWrite, WriteLease, SESSION_WRITE_DISPATCHES,
+    replace_held_validated, take_back_folders, write_hosted_text, write_session_under, DiskWrite,
+    DiskWriteError, FolderLookFailed, HeldReplace, HostedIssue, SessionWrite, WriteLease,
+    SESSION_WRITE_DISPATCHES,
 };
 #[cfg(test)]
 pub(crate) use crate::path_gate::files::{

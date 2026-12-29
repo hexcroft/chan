@@ -40,6 +40,7 @@ use chan_workspace::{
 use crate::bulk_transfer::{BulkCancel, BulkOutcome};
 use crate::error::{err, err_code, err_from};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
+use crate::path_gate::read::BinaryBody;
 use crate::routes::run_blocking;
 use crate::self_writes::{check_write_preconditions, WritePreconditionError, WritePreconditions};
 use crate::signal::now_unix_secs;
@@ -50,11 +51,11 @@ use crate::util::{slugify_for_filename, split_filename};
 use super::files::{
     accumulate_text_body, basename, consume_transfer_body, join_rel, ndjson_bytes,
     ndjson_error_bytes, normalize_dir_query, parent_dir, parse_optional_mtime_ns, project_kind,
-    resolve_range, stream_binary_plan, stream_upload_tracked, upload_leaf_filename,
-    with_upload_destination, write_precondition_response, BinaryPlan, CreateBody, FileResponse,
-    FileStreamEvent, FileStreamMessage, ListFilesQuery, MoveBody, MoveResponse, RangeOutcome,
-    RequestBodyMessage, TransferBody, TransferItem, TransferOp, TransferResponse, TreeEntryView,
-    UploadDestination, UploadDestinationParts, UploadFileResponse, WriteResponse,
+    stream_upload_tracked, upload_leaf_filename, with_upload_destination,
+    write_precondition_response, CreateBody, FileResponse, FileStreamEvent, FileStreamMessage,
+    ListFilesQuery, MoveBody, MoveResponse, RequestBodyMessage, TransferBody, TransferItem,
+    TransferOp, TransferResponse, TreeEntryView, UploadDestination, UploadDestinationParts,
+    UploadFileResponse, WriteResponse,
 };
 use super::transfer::TransferTracking;
 
@@ -382,38 +383,6 @@ fn standalone_read_sync(
     }
 }
 
-fn standalone_binary_plan_sync(
-    fs: &MiniWorkspace,
-    path: &str,
-    range_header: Option<&str>,
-) -> chan_workspace::Result<BinaryPlan> {
-    let stat = fs.stat(path)?;
-    // A directory reaches the whole-file open so it fails with the
-    // canonical not-a-regular-file error instead of resolving a range
-    // against a directory size.
-    let outcome = if stat.is_dir {
-        RangeOutcome::Full
-    } else {
-        resolve_range(range_header, stat.size)
-    };
-    match outcome {
-        RangeOutcome::Full => fs.read_bytes_bounded(path).map(BinaryPlan::Full),
-        RangeOutcome::Slice { start, len } => {
-            fs.read_bytes_bounded_slice(path, start, len).map(|reader| {
-                // The handle's own window is authoritative; a file truncated
-                // between stat and open can empty it, and an empty 206 is a
-                // lie.
-                if reader.slice().1 == 0 {
-                    BinaryPlan::Unsatisfiable(reader.stat().clone())
-                } else {
-                    BinaryPlan::Partial(reader)
-                }
-            })
-        }
-        RangeOutcome::Unsatisfiable => Ok(BinaryPlan::Unsatisfiable(stat)),
-    }
-}
-
 /// The bare-GET read the transfer route dispatches to when this tenant
 /// serves Files. Mirrors the workspace `api_read_file` minus the doc and
 /// scene session diverts: editable text answers `FileResponse` JSON,
@@ -462,11 +431,11 @@ pub(crate) async fn standalone_read_file(
             let fs = files.fs.clone();
             let plan_path = path.clone();
             let plan = run_blocking("binary read", move || {
-                standalone_binary_plan_sync(&fs, &plan_path, range_header.as_deref())
+                BinaryBody::standalone(&fs, &plan_path, range_header.as_deref())
             })
             .await;
             match plan {
-                Ok(Ok(plan)) => stream_binary_plan(signal, &path, plan, false, None),
+                Ok(Ok(body)) => body.into_response(signal, &path, false),
                 Ok(Err(e)) => standalone_err(&e),
                 Err(failed) => failed.into_response(),
             }

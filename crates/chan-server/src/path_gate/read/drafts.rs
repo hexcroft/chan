@@ -1,17 +1,26 @@
 //! Draft reads: the rows of the drafts list, the shape of one draft and the
 //! paths a terminal is handed. Each pins its draft by name and lifetime id
 //! here and reads under the pin, so a draft that is closing is told from one
-//! that is gone. No pin leaves this module, and a draft's place on disk
-//! leaves it only as a display string.
+//! that is gone. No pin they take leaves this module, and a draft's place
+//! on disk leaves it only as a display string.
+//!
+//! A draft file's text, its text stream and its bytes are read under the
+//! pin the request already holds. The bytes leave in a [`BinaryBody`],
+//! which holds that pin until its stream ends.
 
 use std::sync::Arc;
 
-use chan_workspace::{ChanError, DraftInspection, Workspace};
+use axum::body::Bytes;
+use chan_workspace::{ChanError, DraftInspection, DraftPin, Workspace};
 use serde::Serialize;
 
+use super::binary::{BinaryBody, BinaryPlan};
 use super::warnings::{workspace_warnings, WorkspaceWarning};
 use super::{ReadRefused, WorkspaceReadView};
-use crate::routes::files::{FileIdentity, FileRoot};
+use crate::path_gate::files::ReadFileResult;
+use crate::routes::files::{
+    ndjson_bytes, resolve_range, FileIdentity, FileRoot, FileStreamEvent, RangeOutcome,
+};
 
 #[derive(Serialize)]
 struct DraftListRow {
@@ -239,6 +248,130 @@ fn draft_row_warning(
         source,
         draft_name: Some(draft.name.clone()),
     }
+}
+
+/// The text of the draft file at `path` for the editor, read under `pin`:
+/// its content and stat, `Binary` for a file that is not editable text
+/// and `TooLarge` past the editor's limit. Blocking.
+pub(in crate::path_gate) fn read_draft_text(
+    pin: &DraftPin,
+    path: &str,
+) -> chan_workspace::Result<ReadFileResult> {
+    let files = pin.workspace().draft_files()?;
+    match chan_workspace::fs_ops::classify(path) {
+        chan_workspace::fs_ops::FileClass::Image | chan_workspace::fs_ops::FileClass::Pdf => {
+            return Ok(ReadFileResult::Binary);
+        }
+        chan_workspace::fs_ops::FileClass::Other if !files.sniff_is_text(path, pin.id()) => {
+            return Ok(ReadFileResult::Binary);
+        }
+        _ => {}
+    }
+    let stat = files.stat(path, pin.id())?;
+    if stat.size > chan_workspace::TEXT_WRITE_LIMIT {
+        return Ok(ReadFileResult::TooLarge {
+            size: stat.size,
+            limit: chan_workspace::TEXT_WRITE_LIMIT,
+        });
+    }
+    match files.read_text_with_stat(path, pin.id()) {
+        Ok((content, stat)) => Ok(ReadFileResult::Text {
+            content,
+            mtime: stat.mtime,
+            mtime_ns: stat.mtime_ns,
+            authority: None,
+            writable: files.ensure_writable(path, pin.id()).is_ok(),
+            path_class: None,
+        }),
+        Err(chan_workspace::ChanError::NotEditableText(_)) => Ok(ReadFileResult::Binary),
+        Err(error) => Err(error),
+    }
+}
+
+/// The text of the draft file at `path` as NDJSON frames (its metadata,
+/// the chunks, the end), each handed to `emit`, read under `pin`.
+/// Blocking.
+pub(in crate::path_gate) fn stream_draft_text<F>(
+    pin: &DraftPin,
+    path: &str,
+    mut emit: F,
+) -> chan_workspace::Result<()>
+where
+    F: FnMut(Bytes) -> bool,
+{
+    let files = pin.workspace().draft_files()?;
+    let mut encode_error = None;
+    files.read_text_with_stat_chunked(
+        path,
+        pin.id(),
+        chan_workspace::TEXT_READ_CHUNK_SIZE,
+        |event| {
+            let event = match event {
+                chan_workspace::TextReadEvent::Meta(stat) => FileStreamEvent::Meta {
+                    path,
+                    size: stat.size,
+                    mtime: stat.mtime,
+                    mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
+                    authority_version: None,
+                    authority_epoch: None,
+                    disk_conflicted: false,
+                    conflict_disk_mtime_ns: None,
+                    conflict_disk_side: None,
+                    path_class: None,
+                    writable: files.ensure_writable(path, pin.id()).is_ok(),
+                    max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
+                },
+                chan_workspace::TextReadEvent::Chunk(content) => FileStreamEvent::Chunk {
+                    content,
+                    bytes: content.len(),
+                },
+                chan_workspace::TextReadEvent::Done => FileStreamEvent::Done,
+            };
+            match ndjson_bytes(&event) {
+                Ok(bytes) => emit(bytes),
+                Err(error) => {
+                    encode_error = Some(chan_workspace::ChanError::Io(format!(
+                        "failed to encode draft stream event: {error}"
+                    )));
+                    false
+                }
+            }
+        },
+    )?;
+    encode_error.map_or(Ok(()), Err)
+}
+
+/// The bytes of the draft file at `path`, the whole of it or the range
+/// `range_header` asks for, read under `pin`, which the body holds until
+/// its stream ends. Blocking.
+pub(in crate::path_gate) fn draft_binary_body(
+    pin: DraftPin,
+    path: &str,
+    range_header: Option<&str>,
+) -> chan_workspace::Result<BinaryBody> {
+    let files = pin.workspace().draft_files()?;
+    let stat = files.stat(path, pin.id())?;
+    let outcome = if stat.is_dir {
+        RangeOutcome::Full
+    } else {
+        resolve_range(range_header, stat.size)
+    };
+    let plan = match outcome {
+        RangeOutcome::Full => files
+            .read_bytes_bounded(path, pin.id())
+            .map(BinaryPlan::Full),
+        RangeOutcome::Slice { start, len } => files
+            .read_bytes_bounded_slice(path, pin.id(), start, len)
+            .map(|reader| {
+                if reader.slice().1 == 0 {
+                    BinaryPlan::Unsatisfiable(reader.stat().clone())
+                } else {
+                    BinaryPlan::Partial(reader)
+                }
+            }),
+        RangeOutcome::Unsatisfiable => Ok(BinaryPlan::Unsatisfiable(stat)),
+    }?;
+    Ok(BinaryBody::pinned(plan, pin))
 }
 
 #[cfg(test)]
