@@ -3320,9 +3320,10 @@ export class SceneSession {
   /// buffer lacks (below). Conflict and cursor frames are dropped. The list
   /// is emptied.
   ///
-  /// `leavesSave`: a later snapshot that the board is handed follows the
-  /// read in the same task, so a flush error among the frames fails no Save
-  /// waiting on the board's flush (`onFlush`).
+  /// `leavesSave`: a later snapshot on the socket follows the read in the
+  /// same task. A bound board is handed that snapshot where it is laid
+  /// (`onSnapshot`), if the session takes it, and a flush error among the
+  /// frames fails no Save waiting on the board's flush (`onFlush`).
   private takeHeldFramesWord(leavesSave = false): void {
     const held = this.noFileDeferred;
     this.noFileDeferred = [];
@@ -3599,11 +3600,12 @@ export class SceneSession {
     // once, so the wait for it is bounded as a dead channel's is: an
     // authority that has not said it by then let no file go (it holds one
     // whose time no token carries), and this snapshot is taken as the
-    // socket's first then.
+    // socket's first then, on a socket still open.
     if (!later && holdsNoFile(f) && this.noFileSnapshot !== f) {
       // Kept for the bound below: an authority that has said no `removed` by
-      // then let no file go, and its snapshot is the socket's first. Frames
-      // held behind an earlier one on this socket are never taken over it:
+      // then let no file go, and on a socket still open its snapshot is the
+      // socket's first. Frames held behind an earlier one on this socket are
+      // never taken over it:
       // what they say of the file is read first (`takeHeldFramesWord`).
       this.takeHeldFramesWord();
       this.endNoFileWait();
@@ -3637,8 +3639,9 @@ export class SceneSession {
     // A snapshot that ends the wait for one kept for its file takes its
     // place: the frames held behind that one are never taken over it, so
     // what they say of the file is read first (`takeHeldFramesWord`), and
-    // this snapshot's file time, version and dirtiness go over theirs. The
-    // board is handed this snapshot below, in this task, so a Save waiting
+    // where the session takes this snapshot, its file time, version and
+    // dirtiness go over theirs. A bound board is handed it where it is laid
+    // below, in this task, and mirrors it at a later render, so a Save waiting
     // on its flush is not failed by the read: it would name this snapshot's
     // file time and version over a buffer the board has not mirrored the
     // snapshot into yet.
@@ -3827,24 +3830,30 @@ export class SceneSession {
   /// file time and ends neither that change's hold on the buffer
   /// (`handedUnwritten`) nor the tab's unsaved mark.
   ///
-  /// `leavesSave`: the flush is read in a task that hands the board a change
-  /// after it (`takeHeldFramesWord`), as frames replayed over the snapshot
-  /// they were held behind are (`replayingHeldFrames`). The board mirrors a
-  /// change into the buffer only at a render it schedules for a later task,
-  /// and a Save failed here would write that buffer at once, naming the file
-  /// time and version of the change it lacks. So an error sets its line and
-  /// mark and leaves a Save waiting on the board's flush to a later frame,
-  /// to the snapshot's own reading of the waits, or to the Save's bound.
+  /// `leavesSave`: the flush was held behind a snapshot kept for its file,
+  /// and is read as a later snapshot on the socket takes that one's place
+  /// (`takeHeldFramesWord`); a flush replayed over the kept one is read
+  /// alike (`replayingHeldFrames`). A bound board is handed the later
+  /// snapshot where it is laid, after the flush, if the session takes it,
+  /// and the kept one where it is laid, before the promotion and so before
+  /// the flush, with each replayed update in its order; with no board bound
+  /// nothing is handed. A board mirrors a change into the buffer only at a
+  /// render it schedules for a later task, and a Save failed here would
+  /// write that buffer at once, naming the file time and version of a
+  /// change it lacks. So an error fails no Save waiting on the board's flush
+  /// here: it is answered later, by the snapshot's own reading of the waits,
+  /// a later frame, a change of the session's state or the Save's bound.
   private onFlush(f: Extract<ServerFrame, { type: "flush" }>, overUnhanded = false, leavesSave = false): void {
     if (f.error !== undefined) {
       // Repeated flush failure server-side, or a close of the session over a
       // scene its file does not hold (`closed` follows); a session that stays
       // alive keeps the content in memory and on every client, so the board
       // stays and the save line says the file lacks it. A pending save falls
-      // back through the degrade path, here, or later where the board is
-      // handed a change after the flush in the same task (`leavesSave`). The
-      // server holds changes it could not write, whatever the page last
-      // heard of its dirty flag.
+      // back through the degrade path, here, or is answered later where the
+      // flush was held behind a snapshot kept for its file and is read as a
+      // later snapshot takes that one's place, or is replayed over it
+      // (`leavesSave`, `replayingHeldFrames`). The server holds changes it
+      // could not write, whatever the page last heard of its dirty flag.
       // Where a board has adopted this session's scene the tab's buffer
       // mirrors them and reads saved at each ack, so the tab is marked
       // unsaved, whether or not a save waits, as a document's is: it keeps
