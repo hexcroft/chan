@@ -1246,9 +1246,9 @@ export class SceneSession {
   private noFileDeferred: ServerFrame[] = [];
   /// True from the promotion of the snapshot those frames are held behind
   /// until the last of them is taken over it (`onSnapshot`): a Save waiting
-  /// on the board's flush has the board offer nothing in between
-  /// (`checkFlushWaiters`), only once over the last, and a flush error among
-  /// them fails no Save (`onFlush`).
+  /// on the board's flush is not answered and has the board offer nothing in
+  /// between (`checkFlushWaiters`), only once over the last, and a flush
+  /// error among them fails no Save (`onFlush`).
   private replayingHeldFrames = false;
   private get haveSnapshot(): boolean {
     return this.ws !== null && this.snapshotSocket === this.ws;
@@ -3954,10 +3954,13 @@ export class SceneSession {
       return;
     }
     if (this.status !== "attached") return;
+    // Frames held behind a snapshot kept for its file are taken as one: the
+    // waits are read once the last is in (`onSnapshot`), not over each. Until
+    // then the board offers nothing and no Save is answered: the snapshot is
+    // clean at its promotion, and a held update, dirty flush or flush error
+    // read after it says the scene is not written.
+    if (this.replayingHeldFrames) return;
     if (!this.allLocalConfirmed() || this.serverDirty) {
-      // Frames held behind a snapshot kept for its file are taken as one:
-      // the board offers once the last is in (`onSnapshot`), not over each.
-      if (this.replayingHeldFrames) return;
       this.binding?.flushPendingLocal();
       this.offerAppStateClaim();
       return;

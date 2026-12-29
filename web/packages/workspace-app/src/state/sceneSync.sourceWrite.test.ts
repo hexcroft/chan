@@ -2593,6 +2593,72 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
   });
 });
 
+describe("a Save that waits on a board's flush as the no-file bound takes the next socket's first snapshot and the frames held behind it", () => {
+  /// A peer's update naming a new element at version 3.
+  const HELD_UPDATE = { type: "update", version: 3, elements: [sceneElement("peer")] };
+  /// A flush that says the server could not write the scene.
+  const HELD_ERROR = { type: "flush", dirty: true, error: "disk full" };
+  /// A clean flush naming a file time.
+  const HELD_CLEAN = { type: "flush", dirty: false, mtime_ns: "123000" };
+  /// A dirty flush naming a file time.
+  const HELD_DIRTY = { type: "flush", dirty: true, mtime_ns: "124000" };
+
+  /// A live board's socket lost and the next one's echoed first snapshot with no file time held for the removal at version 2; half a second on, with nothing of this window's unconfirmed, the board's flush asked for and a Cmd+S of the tab sent, both waiting while the session reconnects; then `held` on that socket and the no-file bound passing, before the waits' own bound: the files route, the tab, the next socket, and how each wait was answered so far (`waiting` while it is not).
+  async function waitedAcrossBound(held: readonly Record<string, unknown>[]) {
+    const route = filesRoute(WRITTEN);
+    const tab = installBoard();
+    const { session, sock } = liveBoard(tab);
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: WHITE, mtime_ns: null, version: 2 }));
+    await vi.advanceTimersByTimeAsync(500);
+    const answers: { flush: boolean | "waiting"; save: "waiting" | "ended" } = { flush: "waiting", save: "waiting" };
+    void session.flush().then((ok) => { answers.flush = ok; });
+    void saveTabByPerson(readTab(tab.id)!).then(() => { answers.save = "ended"; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect({ ...answers }, "fixture: the flush and the Save wait while the session reconnects").toEqual({ flush: "waiting", save: "waiting" });
+    for (const f of held) next.frame(f);
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS - 500 + 50);
+    return { route, tab, next, answers };
+  }
+
+  /// The tab's save line and whether it reads unsaved.
+  const lineAndMark = (tab: FileTab) => ({ line: readTab(tab.id)?.saveError ?? null, unsaved: markedUnsaved(tab) });
+
+  test.each([
+    ["a peer's update naming a new element at a later version and a flush that says the server could not write the scene", [HELD_UPDATE, HELD_ERROR]],
+    ["a clean flush naming a file time and a flush that says the server could not write the scene", [HELD_CLEAN, HELD_ERROR]],
+    ["a flush that says the server could not write the scene", [HELD_ERROR]],
+  ] as const)("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal; with nothing of this window's unconfirmed, the board's flush asked for and a Cmd+S sent, both waiting while the session reconnects; then %s on that socket: past the no-file bound, before the waits' own bound, neither wait is answered, nothing is written, and the tab reads unsaved with the line that says the server could not write it", async (_held, held) => {
+    const { route, tab, answers } = await waitedAcrossBound(held);
+
+    expect({ ...answers, puts: route.puts.length, ...lineAndMark(tab) })
+      .toEqual({ flush: "waiting", save: "waiting", puts: 0, line: "the server could not write it (disk full)", unsaved: true });
+  });
+
+  test("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal; with nothing of this window's unconfirmed, the board's flush asked for and a Cmd+S sent, both waiting while the session reconnects; then a peer's update naming a new element at a later version and a dirty flush naming a file time on that socket: past the no-file bound, before the waits' own bound, neither wait is answered and nothing is written, and a clean flush then answers the flush yes and ends the Save", async () => {
+    const { route, tab, next, answers } = await waitedAcrossBound([HELD_UPDATE, HELD_DIRTY]);
+    const pastBound = { ...answers };
+    next.frame({ type: "flush", dirty: false, mtime_ns: "125000" });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ pastBound, afterFlush: { ...answers }, puts: route.puts.length, ...lineAndMark(tab) })
+      .toEqual({ pastBound: { flush: "waiting", save: "waiting" }, afterFlush: { flush: true, save: "ended" }, puts: 0, line: null, unsaved: false });
+  });
+
+  test.each([
+    ["a clean flush naming a file time", [HELD_CLEAN]],
+    ["a peer's update naming a new element at a later version and a clean flush naming a file time", [HELD_UPDATE, HELD_CLEAN]],
+  ] as const)("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal; with nothing of this window's unconfirmed, the board's flush asked for and a Cmd+S sent, both waiting while the session reconnects; then %s on that socket: past the no-file bound the flush is answered yes and the Save ends, nothing is written, and the tab is not marked unsaved and has no save line (control)", async (_held, held) => {
+    const { route, tab, answers } = await waitedAcrossBound(held);
+
+    expect({ ...answers, puts: route.puts.length, ...lineAndMark(tab) })
+      .toEqual({ flush: true, save: "ended", puts: 0, line: null, unsaved: false });
+  });
+});
+
 describe("a board's claims when a write of its text from Source lands nowhere", () => {
   test.each([
     ["refused as the conflict, its question left unanswered", conflict(false)],
