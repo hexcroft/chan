@@ -2034,8 +2034,8 @@ mod tests {
         /// gate into a new generation the request's sample is stale, and it
         /// is told so, 503 `path_busy`, the held cell notwithstanding.
         /// Where it has not, the request meets the held cell in its own
-        /// generation and is answered by the cell, as it was before its row
-        /// held a ticket. Neither pins the draft or writes in it.
+        /// generation and is answered by the cell. Neither pins the draft
+        /// or writes in it.
         #[tokio::test]
         async fn a_held_cell_never_hides_a_draft_attachments_stale_generation() {
             for (at, fenced) in [
