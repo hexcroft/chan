@@ -737,6 +737,24 @@ impl SingleOp for PostDraftsPromote {
     type Op = PromoteDraft;
 }
 
+/// `POST /api/attachments` on a workspace tenant. Both of its arms run a
+/// typed operation, so its row holds a ticket.
+pub(crate) struct PostAttachments(());
+
+impl sealed::Bound for PostAttachments {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/attachments",
+        },
+    )];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostAttachments {}
+
 /// `POST /api/index/semantic/enable` on a workspace tenant.
 #[cfg(feature = "embeddings")]
 pub(crate) struct PostSemanticEnable(());
@@ -1333,6 +1351,7 @@ mod tests {
             claim::<PostDiagramsNew>("PostDiagramsNew"),
             claim::<PostDraftsDiscard>("PostDraftsDiscard"),
             claim::<PostDraftsPromote>("PostDraftsPromote"),
+            resolving::<PostAttachments>("PostAttachments"),
         ];
         declared.extend(declared_with_embeddings());
         declared

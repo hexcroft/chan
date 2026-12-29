@@ -516,6 +516,36 @@ impl sealed::Http for PromoteDraft {}
 
 impl HttpOp for PromoteDraft {}
 
+/// Write an uploaded file beside a document of the workspace, on the
+/// attachment the request's form named.
+pub(crate) struct AttachFile(());
+
+impl sealed::Sealed for AttachFile {}
+
+impl TypedOp for AttachFile {
+    const ID: OpId = OpId::AttachFile;
+    type Input = crate::path_gate::attachments::Attachment;
+}
+
+impl sealed::Http for AttachFile {}
+
+impl HttpOp for AttachFile {}
+
+/// Write an uploaded file into a draft under a pin of the draft, on the
+/// attachment the request's form named.
+pub(crate) struct DraftAttach(());
+
+impl sealed::Sealed for DraftAttach {}
+
+impl TypedOp for DraftAttach {
+    const ID: OpId = OpId::DraftAttach;
+    type Input = crate::path_gate::attachments::Attachment;
+}
+
+impl sealed::Http for DraftAttach {}
+
+impl HttpOp for DraftAttach {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {

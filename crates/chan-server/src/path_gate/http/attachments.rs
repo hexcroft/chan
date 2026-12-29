@@ -12,19 +12,39 @@
 //! carries the window alone: a query `root` other than `workspace`, or any
 //! query `draft_id`, is refused. Missing document context has no implicit
 //! target.
+//!
+//! The row's resolver reads the form to its end, judges it and sends the
+//! request down one of two arms, each with the admit of its operation bound
+//! to what the form named ([`Attachment`]): the upload beside a document of
+//! the workspace ([`TenantWorkspace::op_attach_file`]) or the upload into a
+//! draft ([`TenantWorkspace::op_draft_attach`]). The upload into a draft
+//! admits no path at the gate: it reads the cell once for its workspace, in
+//! the generation its admit was minted in
+//! ([`TenantWorkspace::with_cell_in`]), lets the cell go, and judges the
+//! gate's life once more immediately before each write to the draft store,
+//! in the job that writes. A gate that closed or left the admit's
+//! generation refuses it as busy at either point, with nothing written.
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chan_workspace::{AtomicWriteKind, ChanError, Workspace};
 
+use super::row::resolver::Resolver;
 use crate::error::{err, err_from, err_state};
-use crate::extract::{Multipart, Query};
+use crate::extract::Multipart;
 use crate::path_gate::doc_sessions::Destination;
+use crate::path_gate::endpoint::PostAttachments;
+use crate::path_gate::op::{Admit, AttachFile, DraftAttach};
+#[cfg(test)]
+use crate::path_gate::op::{Source, TypedOp};
+#[cfg(test)]
+use crate::path_gate::witness::{Effect, EffectRecord, Step};
+use crate::path_gate::{Row, TenantWorkspace};
+use crate::route_authority::Branch;
 use crate::routes::files::{
     admit_create, draft_event, editors_closing, editors_frozen_response, make_folders,
     session_path, take_back_folders, FileIdentity, FileRoot, MutationWindowQuery,
@@ -34,171 +54,494 @@ use crate::signal::now_unix_secs;
 use crate::state::AppState;
 use crate::util::{slugify_for_filename, split_filename};
 
-pub async fn api_post_attachment(
-    State(state): State<Arc<AppState>>,
-    Query(window): Query<MutationWindowQuery>,
-    mut multipart: Multipart,
-) -> Response {
-    // The parts carry an attachment's identity. A tag in the query would be
-    // ignored below and the file written into the same-named user-root
-    // directory, so it is refused before the body is read.
-    if window.refuses_workspace_identity() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "an attachment's root and draft_id belong in its multipart form, not the query".into(),
-        );
-    }
-    // Walk every multipart field once: we want both the file and
-    // its destination, and a streaming multipart parser
-    // doesn't let us re-read parts. Order on the wire is up to the
-    // client; pick the first `file` field we see and take the last
-    // destination field (so a duplicate doesn't silently win the wrong way).
-    let mut chosen: Option<(String, Bytes)> = None;
-    let mut dir_override: Option<String> = None;
-    let mut root_value: Option<String> = None;
-    let mut draft_id: Option<String> = None;
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) => {
-                let name = field.name().unwrap_or("").to_owned();
-                match name.as_str() {
-                    "file" if chosen.is_none() => {
-                        let filename = field.file_name().unwrap_or("").to_owned();
-                        let bytes = match field.bytes().await {
-                            Ok(b) => b,
+/// One attachment as its request's form named it, read to its end and
+/// judged: what each arm of the upload runs on. Only the row's resolver
+/// builds one, so an operation is handed the target the resolver judged and
+/// no other.
+pub(crate) struct Attachment {
+    /// The request's query, which names the window the upload is for.
+    window: MutationWindowQuery,
+    /// The directory the form names: the parent of the document in the
+    /// workspace, empty for the root, or the name of the draft.
+    dir: String,
+    /// The draft's lifetime id: one that is not empty for an attachment of
+    /// a draft, and none for an attachment of the workspace.
+    draft_id: Option<String>,
+    /// The slug of the uploaded name's stem, `file` where the slug is empty.
+    stem: String,
+    /// The uploaded name's extension in lower case, empty where the name
+    /// has none.
+    ext: String,
+    /// The uploaded bytes, which are not empty.
+    bytes: Bytes,
+}
+
+/// The arms of `POST /api/attachments` on a workspace tenant.
+pub(crate) enum PostAttachmentsArms {
+    /// A file beside a document of the workspace: the admit of its upload,
+    /// which holds the attachment.
+    Workspace(Admit<AttachFile>),
+    /// A file of a draft: the admit of its upload, which holds the
+    /// attachment.
+    Draft(Admit<DraftAttach>),
+    /// The request was refused before it took an arm, or the row refused
+    /// the way out the resolver took: the answer.
+    Refused(Response),
+}
+
+impl Resolver for PostAttachments {
+    type Input = (MutationWindowQuery, Multipart);
+    type Arms = PostAttachmentsArms;
+
+    /// The form's `root` part picks the arm: the upload into a draft for
+    /// `draft`, and the upload beside a document of the workspace for
+    /// `workspace` or no such part. The form is read to its end first, in
+    /// one walk, and judged, and what it named is bound to the arm's admit
+    /// as one [`Attachment`], so the operation reads no form and writes at
+    /// the target judged here.
+    ///
+    /// A request is refused here, with no arm taken and its row's ticket
+    /// dropped unspent: where its query names a root other than the
+    /// workspace's or holds a `draft_id`, before the body is read; where
+    /// the body cannot be read as a form; where the form holds no `file`
+    /// part or an empty one, an unknown `root`, or no `dir`; where an
+    /// attachment of a draft names a `dir` that is not one draft's name, or
+    /// holds no `draft_id` or an empty one; and where an attachment of the
+    /// workspace holds a `draft_id`.
+    async fn resolve(
+        row: Row<Self>,
+        (window, mut multipart): (MutationWindowQuery, Multipart),
+    ) -> PostAttachmentsArms {
+        // The parts carry an attachment's identity. A tag in the query would be
+        // ignored below and the file written into the same-named user-root
+        // directory, so it is refused before the body is read.
+        if window.refuses_workspace_identity() {
+            return PostAttachmentsArms::Refused(err(
+                StatusCode::BAD_REQUEST,
+                "an attachment's root and draft_id belong in its multipart form, not the query"
+                    .into(),
+            ));
+        }
+        // Walk every multipart field once: we want both the file and
+        // its destination, and a streaming multipart parser
+        // doesn't let us re-read parts. Order on the wire is up to the
+        // client; pick the first `file` field we see and take the last
+        // destination field (so a duplicate doesn't silently win the wrong way).
+        let mut chosen: Option<(String, Bytes)> = None;
+        let mut dir_override: Option<String> = None;
+        let mut root_value: Option<String> = None;
+        let mut draft_id: Option<String> = None;
+        loop {
+            match multipart.next_field().await {
+                Ok(Some(field)) => {
+                    let name = field.name().unwrap_or("").to_owned();
+                    match name.as_str() {
+                        "file" if chosen.is_none() => {
+                            let filename = field.file_name().unwrap_or("").to_owned();
+                            let bytes = match field.bytes().await {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    return PostAttachmentsArms::Refused(err(
+                                        StatusCode::BAD_REQUEST,
+                                        format!("multipart read: {e}"),
+                                    ));
+                                }
+                            };
+                            chosen = Some((filename, bytes));
+                        }
+                        "dir" => match field.text().await {
+                            Ok(s) => dir_override = Some(s),
                             Err(e) => {
-                                return err(
+                                return PostAttachmentsArms::Refused(err(
                                     StatusCode::BAD_REQUEST,
                                     format!("multipart read: {e}"),
-                                );
+                                ));
                             }
-                        };
-                        chosen = Some((filename, bytes));
+                        },
+                        "root" => match field.text().await {
+                            Ok(s) => root_value = Some(s),
+                            Err(e) => {
+                                return PostAttachmentsArms::Refused(err(
+                                    StatusCode::BAD_REQUEST,
+                                    format!("multipart read: {e}"),
+                                ));
+                            }
+                        },
+                        "draft_id" => match field.text().await {
+                            Ok(s) => draft_id = Some(s),
+                            Err(e) => {
+                                return PostAttachmentsArms::Refused(err(
+                                    StatusCode::BAD_REQUEST,
+                                    format!("multipart read: {e}"),
+                                ));
+                            }
+                        },
+                        _ => {}
                     }
-                    "dir" => match field.text().await {
-                        Ok(s) => dir_override = Some(s),
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    "root" => match field.text().await {
-                        Ok(s) => root_value = Some(s),
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    "draft_id" => match field.text().await {
-                        Ok(s) => draft_id = Some(s),
-                        Err(e) => {
-                            return err(StatusCode::BAD_REQUEST, format!("multipart read: {e}"));
-                        }
-                    },
-                    _ => {}
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return PostAttachmentsArms::Refused(err(
+                        StatusCode::BAD_REQUEST,
+                        format!("multipart parse: {e}"),
+                    ));
                 }
             }
-            Ok(None) => break,
-            Err(e) => {
-                return err(StatusCode::BAD_REQUEST, format!("multipart parse: {e}"));
-            }
         }
-    }
 
-    let Some((original, bytes)) = chosen else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "missing `file` part in multipart body".into(),
-        );
-    };
-
-    if bytes.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "empty file".into());
-    }
-
-    let root = match root_value.as_deref() {
-        None | Some("workspace") => FileRoot::Workspace,
-        Some("draft") => FileRoot::Draft,
-        Some(_) => return err(StatusCode::BAD_REQUEST, "unknown attachment root".into()),
-    };
-    let Some(dir) = dir_override else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "open or create a document before uploading an attachment".into(),
-        );
-    };
-    if root == FileRoot::Draft
-        && (dir.is_empty() || dir.contains('/') || dir.contains('\\') || dir == "." || dir == "..")
-    {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "invalid draft attachment directory".into(),
-        );
-    }
-    if root == FileRoot::Draft && draft_id.as_deref().is_none_or(str::is_empty) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "draft_id is required for a draft attachment".into(),
-        );
-    }
-    if root == FileRoot::Workspace && draft_id.is_some() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "draft_id requires root=draft".into(),
-        );
-    }
-
-    // Filename: <slugified-stem>.<ext>, kept close to what the user
-    // pasted / uploaded so the markdown source reads naturally. On
-    // collision in the target dir, append `-1`, `-2`, ... until we
-    // find a free slot. The slug step strips path separators and
-    // disallowed characters so a hostile filename can't escape the
-    // chosen dir. Extension is lowercased so the browser's
-    // content-type sniffer agrees with the editor's render.
-    let (stem, ext) = split_filename(&original);
-    let stem_slug = slugify_for_filename(stem);
-    let stem_or_default = if stem_slug.is_empty() {
-        "file".to_string()
-    } else {
-        stem_slug
-    };
-    let ext = ext.map(|e| e.to_ascii_lowercase()).unwrap_or_default();
-
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    const LAST_ATTEMPT: u32 = 1001;
-    let candidate = move |dir: &str, attempt: u32| {
-        let mut name = match attempt {
-            0 => stem_or_default.clone(),
-            LAST_ATTEMPT => format!("{stem_or_default}-{}", now_unix_secs()),
-            n => format!("{stem_or_default}-{n}"),
+        let Some((original, bytes)) = chosen else {
+            return PostAttachmentsArms::Refused(err(
+                StatusCode::BAD_REQUEST,
+                "missing `file` part in multipart body".into(),
+            ));
         };
-        if !ext.is_empty() {
-            name.push('.');
-            name.push_str(&ext);
-        }
-        if dir.is_empty() {
-            name
-        } else {
-            format!("{dir}/{name}")
-        }
-    };
 
-    if root == FileRoot::Draft {
+        if bytes.is_empty() {
+            return PostAttachmentsArms::Refused(err(StatusCode::BAD_REQUEST, "empty file".into()));
+        }
+
+        let root = match root_value.as_deref() {
+            None | Some("workspace") => FileRoot::Workspace,
+            Some("draft") => FileRoot::Draft,
+            Some(_) => {
+                return PostAttachmentsArms::Refused(err(
+                    StatusCode::BAD_REQUEST,
+                    "unknown attachment root".into(),
+                ))
+            }
+        };
+        let Some(dir) = dir_override else {
+            return PostAttachmentsArms::Refused(err(
+                StatusCode::BAD_REQUEST,
+                "open or create a document before uploading an attachment".into(),
+            ));
+        };
+        if root == FileRoot::Draft
+            && (dir.is_empty()
+                || dir.contains('/')
+                || dir.contains('\\')
+                || dir == "."
+                || dir == "..")
+        {
+            return PostAttachmentsArms::Refused(err(
+                StatusCode::BAD_REQUEST,
+                "invalid draft attachment directory".into(),
+            ));
+        }
+        if root == FileRoot::Draft && draft_id.as_deref().is_none_or(str::is_empty) {
+            return PostAttachmentsArms::Refused(err(
+                StatusCode::BAD_REQUEST,
+                "draft_id is required for a draft attachment".into(),
+            ));
+        }
+        if root == FileRoot::Workspace && draft_id.is_some() {
+            return PostAttachmentsArms::Refused(err(
+                StatusCode::BAD_REQUEST,
+                "draft_id requires root=draft".into(),
+            ));
+        }
+
+        // Filename: <slugified-stem>.<ext>, kept close to what the user
+        // pasted / uploaded so the markdown source reads naturally. On
+        // collision in the target dir, append `-1`, `-2`, ... until we
+        // find a free slot. The slug step strips path separators and
+        // disallowed characters so a hostile filename can't escape the
+        // chosen dir. Extension is lowercased so the browser's
+        // content-type sniffer agrees with the editor's render.
+        let (stem, ext) = split_filename(&original);
+        let stem_slug = slugify_for_filename(stem);
+        let stem_or_default = if stem_slug.is_empty() {
+            "file".to_string()
+        } else {
+            stem_slug
+        };
+        let ext = ext.map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+
+        let attachment = Attachment {
+            window,
+            dir,
+            draft_id,
+            stem: stem_or_default,
+            ext,
+            bytes,
+        };
+        if root == FileRoot::Draft {
+            return match row.admit_arm::<DraftAttach>(Branch::Draft, attachment) {
+                Ok(admit) => PostAttachmentsArms::Draft(admit),
+                Err(refused) => PostAttachmentsArms::Refused(*refused),
+            };
+        }
+        match row.admit_arm::<AttachFile>(Branch::Workspace, attachment) {
+            Ok(admit) => PostAttachmentsArms::Workspace(admit),
+            Err(refused) => PostAttachmentsArms::Refused(*refused),
+        }
+    }
+}
+
+/// The last attempt at a name for an attachment. Every attempt before it
+/// tries the uploaded name's slug, bare and then with the attempt's number;
+/// this one tries the slug with the time.
+const LAST_ATTEMPT: u32 = 1001;
+
+/// The path attempt `attempt` tries for an attachment in `dir`: the slug
+/// `stem`, suffixed as the attempt says, with the extension `ext` where
+/// there is one.
+fn candidate(stem: &str, ext: &str, dir: &str, attempt: u32) -> String {
+    let mut name = match attempt {
+        0 => stem.to_owned(),
+        LAST_ATTEMPT => format!("{stem}-{}", now_unix_secs()),
+        n => format!("{stem}-{n}"),
+    };
+    if !ext.is_empty() {
+        name.push('.');
+        name.push_str(ext);
+    }
+    if dir.is_empty() {
+        name
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+#[cfg(test)]
+impl TenantWorkspace {
+    /// Note in the tenant's witness log that the draft attachment whose
+    /// admit was minted at `source`, in `generation`, holds `pin`.
+    fn record_attach_pin(&self, source: Source, generation: u64, pin: &chan_workspace::DraftPin) {
+        let record = EffectRecord {
+            nonce: source.nonce(),
+            generation,
+            effect: Effect::DraftPin {
+                name: pin.name().to_owned(),
+                id: pin.id().to_owned(),
+            },
+        };
+        self.gate.test_witness().effect(record);
+    }
+
+    /// Note in the tenant's witness log that the draft attachment whose
+    /// admit was minted at `source`, in `generation`, wrote a file of the
+    /// draft `pin` holds.
+    fn record_attach_write(&self, source: Source, generation: u64, pin: &chan_workspace::DraftPin) {
+        let record = EffectRecord {
+            nonce: source.nonce(),
+            generation,
+            effect: Effect::Sidecar {
+                op: DraftAttach::ID,
+                draft: pin.name().to_owned(),
+                id: pin.id().to_owned(),
+            },
+        };
+        self.gate.test_witness().effect(record);
+    }
+}
+
+impl TenantWorkspace {
+    /// Write the attachment bound to the admit as a new file beside a
+    /// document of the workspace, in the directory the form named, under
+    /// the first name that is free: the uploaded name's slug, then the slug
+    /// with a numbered suffix, and last the slug with the time. Each name
+    /// is tried under an admission of its own ([`admit_create`]), with the
+    /// folders it lacks held and made, is noted for the request's window
+    /// before it is published, and is published only where nothing has it.
+    /// A name found taken at its preparation or at its publication lets its
+    /// admission go, and the next is tried. The work runs to its end as a
+    /// task of its own, whatever becomes of the request.
+    ///
+    /// Refused with nothing written: an admit that is not this tenant's own
+    /// for this operation; a cell that is held or empty; a directory the
+    /// workspace refuses; what an admission refuses, 503 `path_busy` where
+    /// the gate does not grant it; a close of the editors under way; a name
+    /// a live session holds with edits its file lacks; and a publication
+    /// the workspace refuses for another reason than a taken name, the
+    /// folders made for it taken back.
+    pub(crate) async fn op_attach_file(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<AttachFile>,
+    ) -> Response {
+        let Attachment {
+            window,
+            dir,
+            draft_id: _,
+            stem,
+            ext,
+            bytes,
+        } = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The work below outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(e) => return err_state(&e),
+        };
+        run_to_end("attachment write", async move {
+            for attempt in 0..=LAST_ATTEMPT {
+                let rel = match session_path(&candidate(&stem, &ext, &dir, attempt)) {
+                    Ok(rel) => rel,
+                    Err(error) => return err_from(&error),
+                };
+                #[cfg(test)]
+                if let Err(failed) = run_blocking("attachment pause", {
+                    let workspace = Arc::clone(&workspace);
+                    let marker = bytes[0];
+                    move || tests::pause_before_publish(workspace.root(), marker)
+                })
+                .await
+                {
+                    return failed.into_response();
+                }
+                let (paths, folders) = match admit_create(&state, &workspace, &rel).await {
+                    Ok(admitted) => admitted,
+                    Err(refusal) => return refusal,
+                };
+                if editors_closing(&state) {
+                    return editors_frozen_response("attachment");
+                }
+                // The name can be taken already or lost at publication. A taken
+                // ancestor, on the other hand, defeats every suffix.
+                let retry = |error: &ChanError| {
+                    attempt < LAST_ATTEMPT
+                        && matches!(error, ChanError::PathAlreadyExists(at) if at == &rel)
+                };
+                match state
+                    .doc_sessions
+                    .prepare_destination(&rel, &workspace, &paths.lease)
+                    .await
+                {
+                    Ok(Destination::Ready) => {}
+                    Ok(Destination::Occupied) => {
+                        return err_from(
+                            &crate::path_gate::doc_sessions::DocRegistry::removal_unsettled(),
+                        );
+                    }
+                    Ok(Destination::Frozen) => return editors_frozen_response("attachment"),
+                    Err(error) => {
+                        if retry(&error) {
+                            continue;
+                        }
+                        return err_from(&error);
+                    }
+                }
+                let reservation = state.self_writes.reserve_from(&rel, window.window());
+                let result = run_blocking("attachment write", {
+                    let state = Arc::clone(&state);
+                    let workspace = Arc::clone(&workspace);
+                    let cover = paths.lease.share();
+                    let rel = rel.clone();
+                    let bytes = bytes.clone();
+                    move || {
+                        let _cover = cover;
+                        #[cfg(test)]
+                        tests::in_publish_job(workspace.root(), &rel);
+                        if editors_closing(&state) {
+                            return None;
+                        }
+                        Some(create_attachment(
+                            &workspace,
+                            &rel,
+                            &folders.missing,
+                            &bytes,
+                        ))
+                    }
+                })
+                .await;
+                if !matches!(result, Ok(Some(Ok(())))) {
+                    state.self_writes.cancel(reservation);
+                }
+                match result {
+                    Ok(Some(Ok(()))) => return Json(FileIdentity::workspace(rel)).into_response(),
+                    Ok(Some(Err(error))) if retry(&error) => continue,
+                    Ok(Some(Err(error))) => return err_from(&error),
+                    Ok(None) => return editors_frozen_response("attachment"),
+                    Err(failed) => return failed.into_response(),
+                }
+            }
+            unreachable!("the final exclusive publication returns success or an error")
+        })
+        .await
+        .into_response()
+    }
+
+    /// Write the attachment bound to the admit as a new file of the draft
+    /// the form named, under one pin of the draft, by its name and the
+    /// lifetime id the form held, and announce the write for the request's
+    /// window. One job on the blocking pool pins the draft and tries the
+    /// names in their order, the uploaded name's slug, then the slug with a
+    /// numbered suffix, and last the slug with the time, each by an
+    /// exclusive create, until one is free.
+    ///
+    /// The write admits no path at the gate, so the operation looks at the
+    /// gate itself. It takes its workspace out of the cell in the
+    /// generation its admit was minted in ([`Self::with_cell_in`]), and the
+    /// job judges the gate again ([`Self::open_in`]) immediately before
+    /// each create, the pin taken and the name picked.
+    ///
+    /// Refused with nothing written: an admit that is not this tenant's own
+    /// for this operation; a gate that is closed or has left the admit's
+    /// generation, at either look (503 `path_busy` with `Retry-After: 1`);
+    /// a cell that is held or empty in that generation; a draft the
+    /// workspace does not pin under that id, one whose lifetime is
+    /// another's or retired, or that is closing; and a create the draft
+    /// store refuses for another reason than a taken name.
+    pub(crate) async fn op_draft_attach(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<DraftAttach>,
+    ) -> Response {
+        let admitted = match admit.verify(self) {
+            Ok(admitted) => admitted,
+            Err(refused) => return refused.into_response(),
+        };
+        let expected = admitted.expected;
+        #[cfg(test)]
+        let minted = admitted.source;
+        let Attachment {
+            window,
+            dir,
+            draft_id,
+            stem,
+            ext,
+            bytes,
+        } = admitted.input;
+        let workspace = match self.with_cell_in(expected, |cell| Arc::clone(&cell.workspace)) {
+            Ok(workspace) => workspace,
+            Err(refused) => return refused.into_response(),
+        };
         let events_tx = state.events_tx.clone();
         let source_w = window.window().map(str::to_string);
+        // The job judges the gate itself, where it is about to write.
+        let tenant = self.clone();
         let result = run_blocking("attachment write", move || {
-            let pin = workspace.pin_draft(&dir, draft_id.as_deref().expect("checked above"))?;
+            let pin = workspace.pin_draft(
+                &dir,
+                draft_id
+                    .as_deref()
+                    .expect("the resolver binds a lifetime id to an attachment of a draft"),
+            )?;
+            #[cfg(test)]
+            tenant.record_attach_pin(minted, expected, &pin);
             for attempt in 0..=LAST_ATTEMPT {
-                let rel = candidate(&dir, attempt);
+                let rel = candidate(&stem, &ext, &dir, attempt);
                 #[cfg(test)]
                 tests::pause_before_publish(workspace.root(), bytes[0]);
-                match pin
-                    .workspace()
+                // The draft is pinned and the name is picked: what is left is
+                // the create itself. The gate is judged here, the last point
+                // this job has before the draft store writes.
+                #[cfg(test)]
+                tenant.gate.test_witness().step(Step::Released);
+                if let Err(moved_on) = tenant.open_in(expected) {
+                    return Ok(Err(moved_on));
+                }
+                match workspace
                     .draft_files()?
                     .create_bytes(&rel, pin.id(), &bytes)
                 {
                     Ok(()) => {
+                        #[cfg(test)]
+                        tenant.record_attach_write(minted, expected, &pin);
                         let identity = FileIdentity::draft(rel, pin.id().to_string());
                         // Drafts have no watcher, so the worker announces the write.
                         #[cfg(test)]
@@ -206,7 +549,7 @@ pub async fn api_post_attachment(
                         let event =
                             draft_event("modified", identity.clone(), None, source_w.as_deref());
                         let _ = events_tx.send(event);
-                        return Ok(identity);
+                        return Ok(Ok(identity));
                     }
                     Err(ChanError::PathAlreadyExists(_)) if attempt < LAST_ATTEMPT => continue,
                     Err(error) => return Err(error),
@@ -215,99 +558,13 @@ pub async fn api_post_attachment(
             unreachable!("the final exclusive publication returns success or an error")
         })
         .await;
-        return match result {
-            Ok(Ok(identity)) => Json(identity).into_response(),
+        match result {
+            Ok(Ok(Ok(identity))) => Json(identity).into_response(),
+            Ok(Ok(Err(refused))) => refused.into_response(),
             Ok(Err(error)) => err_from(&error),
             Err(failed) => failed.into_response(),
-        };
-    }
-
-    run_to_end("attachment write", async move {
-        for attempt in 0..=LAST_ATTEMPT {
-            let rel = match session_path(&candidate(&dir, attempt)) {
-                Ok(rel) => rel,
-                Err(error) => return err_from(&error),
-            };
-            #[cfg(test)]
-            if let Err(failed) = run_blocking("attachment pause", {
-                let workspace = Arc::clone(&workspace);
-                let marker = bytes[0];
-                move || tests::pause_before_publish(workspace.root(), marker)
-            })
-            .await
-            {
-                return failed.into_response();
-            }
-            let (paths, folders) = match admit_create(&state, &workspace, &rel).await {
-                Ok(admitted) => admitted,
-                Err(refusal) => return refusal,
-            };
-            if editors_closing(&state) {
-                return editors_frozen_response("attachment");
-            }
-            // The name can be taken already or lost at publication. A taken
-            // ancestor, on the other hand, defeats every suffix.
-            let retry = |error: &ChanError| {
-                attempt < LAST_ATTEMPT
-                    && matches!(error, ChanError::PathAlreadyExists(at) if at == &rel)
-            };
-            match state
-                .doc_sessions
-                .prepare_destination(&rel, &workspace, &paths.lease)
-                .await
-            {
-                Ok(Destination::Ready) => {}
-                Ok(Destination::Occupied) => {
-                    return err_from(
-                        &crate::path_gate::doc_sessions::DocRegistry::removal_unsettled(),
-                    );
-                }
-                Ok(Destination::Frozen) => return editors_frozen_response("attachment"),
-                Err(error) => {
-                    if retry(&error) {
-                        continue;
-                    }
-                    return err_from(&error);
-                }
-            }
-            let reservation = state.self_writes.reserve_from(&rel, window.window());
-            let result = run_blocking("attachment write", {
-                let state = Arc::clone(&state);
-                let workspace = Arc::clone(&workspace);
-                let cover = paths.lease.share();
-                let rel = rel.clone();
-                let bytes = bytes.clone();
-                move || {
-                    let _cover = cover;
-                    #[cfg(test)]
-                    tests::in_publish_job(workspace.root(), &rel);
-                    if editors_closing(&state) {
-                        return None;
-                    }
-                    Some(create_attachment(
-                        &workspace,
-                        &rel,
-                        &folders.missing,
-                        &bytes,
-                    ))
-                }
-            })
-            .await;
-            if !matches!(result, Ok(Some(Ok(())))) {
-                state.self_writes.cancel(reservation);
-            }
-            match result {
-                Ok(Some(Ok(()))) => return Json(FileIdentity::workspace(rel)).into_response(),
-                Ok(Some(Err(error))) if retry(&error) => continue,
-                Ok(Some(Err(error))) => return err_from(&error),
-                Ok(None) => return editors_frozen_response("attachment"),
-                Err(failed) => return failed.into_response(),
-            }
         }
-        unreachable!("the final exclusive publication returns success or an error")
-    })
-    .await
-    .into_response()
+    }
 }
 
 /// The body is buffered before admission. Stage it in the existing
@@ -408,9 +665,7 @@ mod tests {
         filename: &str,
         bytes: &[u8],
     ) -> (StatusCode, Option<String>, serde_json::Value) {
-        let app = axum::Router::new()
-            .route("/api/attachments", axum::routing::post(api_post_attachment))
-            .with_state(Arc::clone(state));
+        let app = crate::router(Arc::clone(state));
         let mut body = format!(
             "--upload\r\nContent-Disposition: form-data; name=\"dir\"\r\n\r\n{dir}\r\n\
              --upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n"
@@ -815,9 +1070,7 @@ mod tests {
             workspace.clone(),
         ));
         let mut events = state.events_tx.subscribe();
-        let app = axum::Router::new()
-            .route("/api/attachments", axum::routing::post(api_post_attachment))
-            .with_state(state);
+        let app = crate::router(state);
         let body = format!(
             "--upload\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\ndraft\r\n\
              --upload\r\nContent-Disposition: form-data; name=\"draft_id\"\r\n\r\n{id}\r\n\
@@ -875,9 +1128,7 @@ mod tests {
             root.path().to_path_buf(),
             workspace.clone(),
         ));
-        let app = axum::Router::new()
-            .route("/api/attachments", axum::routing::post(api_post_attachment))
-            .with_state(state);
+        let app = crate::router(state);
         let names = |dir: &Path| {
             let mut names: Vec<String> = std::fs::read_dir(dir)
                 .unwrap()
@@ -1101,9 +1352,7 @@ mod tests {
             root.path().to_path_buf(),
             workspace,
         ));
-        let app = axum::Router::new()
-            .route("/api/attachments", axum::routing::post(api_post_attachment))
-            .with_state(state);
+        let app = crate::router(state);
         let body = "--upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.png\"\r\n\r\nbytes\r\n--upload--\r\n";
         let response = app
             .oneshot(
@@ -1115,5 +1364,854 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The attachment row, whose resolver sends each upload down one of two
+    /// arms, through the tenant's own router over a real workspace: what a
+    /// request leaves in the gate's records, what an admit another tenant
+    /// minted is answered, what a request refused before it took an arm
+    /// leaves behind, and what a gate that moved on after the mint refuses
+    /// an upload into a draft. No flusher, reconciler or reaper runs on
+    /// these tenants, so a tenant's logs hold what its requests did and
+    /// nothing else.
+    mod typed_ops {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::extract::FromRequest;
+        use serde_json::{json, Value};
+
+        use super::*;
+        use crate::path_gate::http::test_support::{issued, minted_row};
+        use crate::path_gate::http::Issued;
+        use crate::path_gate::witness::{AdmissionRecord, BranchRecord};
+        use crate::path_gate::{top_level, Op, PathGate};
+        use crate::route_authority::{OpId, TenantTable, Verb};
+        use crate::self_writes::SelfWriteOrigin;
+
+        const ATTACH: &str = "/api/attachments";
+        const BOUNDARY: &str = "attach-row";
+
+        /// One part of an attachment's form: its name, the file name it
+        /// carries, if it carries one, and its bytes.
+        type Part<'a> = (&'a str, Option<&'a str>, &'a [u8]);
+
+        /// The body of a form that holds `parts`, in their order.
+        fn form(parts: &[Part<'_>]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for &(name, filename, bytes) in parts {
+                let filename = filename
+                    .map(|filename| format!("; filename=\"{filename}\""))
+                    .unwrap_or_default();
+                let head = format!(
+                    "--{BOUNDARY}\r\n\
+                     Content-Disposition: form-data; name=\"{name}\"{filename}\r\n\r\n"
+                );
+                body.extend_from_slice(head.as_bytes());
+                body.extend_from_slice(bytes);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+            body
+        }
+
+        /// The form of an upload of `image.png`, holding `bytes`, beside a
+        /// document in the directory `dir` of the workspace.
+        fn file_form(dir: &str, bytes: &[u8]) -> Vec<u8> {
+            form(&[
+                ("dir", None, dir.as_bytes()),
+                ("file", Some("image.png"), bytes),
+            ])
+        }
+
+        /// The form of an upload of `image.png`, holding `bytes`, into the
+        /// draft `b` under the lifetime id `id`.
+        fn draft_form(id: &str, bytes: &[u8]) -> Vec<u8> {
+            form(&[
+                ("root", None, &b"draft"[..]),
+                ("draft_id", None, id.as_bytes()),
+                ("dir", None, &b"b"[..]),
+                ("file", Some("image.png"), bytes),
+            ])
+        }
+
+        /// An upload to `uri` whose body is `body`, declared as a form with
+        /// the boundary [`form`] writes.
+        fn attach_request(uri: &str, body: Vec<u8>) -> Request<Body> {
+            Request::post(uri)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from(body))
+                .expect("request")
+        }
+
+        /// The answer of `state`'s own router to `request`.
+        async fn send(state: &Arc<AppState>, request: Request<Body>) -> Response {
+            crate::router(Arc::clone(state))
+                .oneshot(request)
+                .await
+                .expect("infallible router")
+        }
+
+        /// The status, the `Retry-After` and the JSON body of `response`.
+        async fn answer(response: Response) -> (StatusCode, Option<String>, Value) {
+            let status = response.status();
+            let retry = response
+                .headers()
+                .get("retry-after")
+                .map(|value| value.to_str().unwrap().to_owned());
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            (status, retry, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        /// The names in the folder `dir`, sorted; none where it is absent.
+        fn names_in(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// The record of the request `issued` names taking `branch` of the
+        /// attachment row.
+        fn took(branch: Branch, issued: Issued) -> BranchRecord {
+            BranchRecord {
+                table: TenantTable::Workspace,
+                verb: Verb::Post,
+                path: ATTACH,
+                branch,
+                nonce: issued.nonce,
+            }
+        }
+
+        /// The record of the request `issued` names pinning the draft `b`
+        /// under `id`, in `generation`.
+        fn pin_record(issued: Issued, generation: u64, id: &str) -> EffectRecord {
+            EffectRecord {
+                nonce: issued.nonce,
+                generation,
+                effect: Effect::DraftPin {
+                    name: "b".to_owned(),
+                    id: id.to_owned(),
+                },
+            }
+        }
+
+        /// The record of the request `issued` names writing a file of the
+        /// draft `b` under `id`, in `generation`.
+        fn write_record(issued: Issued, generation: u64, id: &str) -> EffectRecord {
+            EffectRecord {
+                nonce: issued.nonce,
+                generation,
+                effect: Effect::Sidecar {
+                    op: OpId::DraftAttach,
+                    draft: "b".to_owned(),
+                    id: id.to_owned(),
+                },
+            }
+        }
+
+        /// One admission the gate granted: a create over `keys`, in
+        /// `generation`.
+        fn created(keys: &[&str], generation: u64) -> AdmissionRecord {
+            AdmissionRecord {
+                op: Op::Create,
+                keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                generation,
+            }
+        }
+
+        /// A tenant whose workspace holds the draft `b` with one file,
+        /// `draft.md`.
+        struct Drafted {
+            _cfg: tempfile::TempDir,
+            root: tempfile::TempDir,
+            state: Arc<AppState>,
+            workspace: Arc<Workspace>,
+            /// The draft's lifetime id.
+            id: String,
+            /// The draft's folder in the workspace's draft store.
+            folder: PathBuf,
+        }
+
+        fn drafted() -> Drafted {
+            let (cfg, root, state) = attachment_state();
+            let workspace = state.try_workspace().unwrap();
+            let id = workspace.create_draft("b", "draft.md", "# seed\n").unwrap();
+            let folder = workspace.drafts_dir().join("b");
+            Drafted {
+                _cfg: cfg,
+                root,
+                state,
+                workspace,
+                id,
+                folder,
+            }
+        }
+
+        impl Drafted {
+            /// The answer of the tenant's own router to an upload of
+            /// `image.png`, holding `bytes`, into the draft under its
+            /// lifetime id.
+            async fn attach(&self, bytes: &[u8]) -> Response {
+                let body = draft_form(&self.id, bytes);
+                send(&self.state, attach_request(ATTACH, body)).await
+            }
+
+            /// The bytes of `image.png` in the draft, where it holds one.
+            fn attached(&self) -> Option<Vec<u8>> {
+                std::fs::read(self.folder.join("image.png")).ok()
+            }
+        }
+
+        /// What a reset or an import that came after a request's mint did
+        /// to the gate.
+        #[derive(Clone, Copy, Debug)]
+        enum Moved {
+            NewGeneration,
+            Closed,
+        }
+
+        impl Moved {
+            fn on(self, gate: &PathGate) {
+                match self {
+                    Self::NewGeneration => gate.test_advance_generation(),
+                    Self::Closed => gate.test_close(),
+                }
+            }
+        }
+
+        /// Move `state`'s gate as `moved` says each time an operation of
+        /// that tenant that admits no path reaches `at`, and count the
+        /// times.
+        fn move_gate_at(state: &Arc<AppState>, at: Step, moved: Moved) -> Arc<AtomicUsize> {
+            let count = Arc::new(AtomicUsize::new(0));
+            state.gate.test_witness().on_step({
+                let gate = Arc::downgrade(&state.gate);
+                let count = Arc::clone(&count);
+                move |step: Step| {
+                    if step == at {
+                        moved.on(&gate.upgrade().expect("the tenant's gate"));
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            count
+        }
+
+        /// What an upload into a draft is answered where the gate has moved
+        /// on from the generation the request was minted in: 503
+        /// `path_busy` with `Retry-After: 1`, to a request that held its
+        /// row's ticket. The request's mint is handed back.
+        async fn assert_path_busy(response: Response, name: &str) -> Issued {
+            let minted = issued(&response);
+            let (status, retry, body) = answer(response).await;
+            assert_eq!(
+                (status, retry.as_deref(), &body["code"]),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1"),
+                    &json!("path_busy")
+                ),
+                "{name}: {body}"
+            );
+            assert!(minted.ticket, "{name}: the request was minted");
+            minted
+        }
+
+        /// What an operation answers an admit that is not its tenant's own.
+        async fn assert_identity_refused(response: Response) {
+            let (status, _, body) = answer(response).await;
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "operation identity mismatch"})
+                )
+            );
+        }
+
+        /// An upload that names no root takes the Workspace arm on its
+        /// row's ticket and admits once: a create over the name it claims
+        /// and, by their exact keys, the folder the missing one is made in,
+        /// here the root, whose key is the empty string, and the missing
+        /// folder. The file holds the uploaded bytes under the name
+        /// answered, the write is noted for the window the query names, and
+        /// no effect is recorded.
+        #[tokio::test]
+        async fn a_workspace_attachment_takes_the_workspace_branch_and_admits_its_name() {
+            let (_cfg, root, state) = attachment_state();
+            let generation = state.gate.test_generation();
+            let log = state.gate.test_witness();
+            let request = attach_request("/api/attachments?w=w-1", file_form("made", b"mine"));
+            let response = send(&state, request).await;
+            let minted = issued(&response);
+            let (status, _, body) = answer(response).await;
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::OK,
+                    json!({"root": "workspace", "path": "made/image.png"})
+                )
+            );
+            assert!(minted.ticket, "the row holds a ticket");
+            assert_eq!(
+                std::fs::read(root.path().join("made/image.png")).ok(),
+                Some(b"mine".to_vec())
+            );
+            assert_eq!(log.branches(), [took(Branch::Workspace, minted)]);
+            assert_eq!(
+                log.admissions(),
+                [created(&["", "made", "made/image.png"], generation)]
+            );
+            assert_eq!(
+                log.effects(),
+                [],
+                "an attachment of the workspace pins no draft"
+            );
+            assert_eq!(
+                state.self_writes.origin("made/image.png"),
+                SelfWriteOrigin::Window("w-1".into())
+            );
+        }
+
+        /// An upload whose form names the draft root takes the Draft arm on
+        /// its row's ticket, pins the draft once and writes the file, each
+        /// recorded under the request's nonce in the generation the request
+        /// was minted in, the pin first, and admits nothing at the gate. The
+        /// draft holds the uploaded bytes under the name answered, and the
+        /// user root holds nothing.
+        #[tokio::test]
+        async fn a_draft_attachment_takes_the_draft_branch_pins_and_admits_nothing() {
+            let fx = drafted();
+            let generation = fx.state.gate.test_generation();
+            let log = fx.state.gate.test_witness();
+            let response = fx.attach(b"draft bytes").await;
+            let minted = issued(&response);
+            let (status, _, body) = answer(response).await;
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::OK,
+                    json!({"root": "draft", "path": "b/image.png", "draft_id": fx.id})
+                )
+            );
+            assert!(minted.ticket, "the row holds a ticket");
+            assert_eq!(
+                fx.workspace
+                    .draft_files()
+                    .unwrap()
+                    .read("b/image.png", &fx.id)
+                    .unwrap(),
+                b"draft bytes"
+            );
+            assert_eq!(log.branches(), [took(Branch::Draft, minted)]);
+            assert_eq!(
+                log.effects_of(minted.nonce),
+                [
+                    pin_record(minted, generation, &fx.id),
+                    write_record(minted, generation, &fx.id)
+                ],
+                "the pin, then the write"
+            );
+            assert_eq!(log.effects().len(), 2, "no effect of another request");
+            assert_eq!(
+                log.admissions(),
+                [],
+                "an attachment of a draft admits no path"
+            );
+            assert_eq!(
+                names_in(fx.root.path()),
+                Vec::<String>::new(),
+                "the user root is left alone"
+            );
+        }
+
+        /// An upload refused before it took an arm was minted and held its
+        /// row's ticket when it was refused. The first two are refused by
+        /// the route's extractors, before the handler runs: a query that
+        /// names a file root that is none, and a body that declares no
+        /// boundary. The others are refused by the row's resolver, in its
+        /// order: a query that names the draft root, before the body is
+        /// read; a body that never carries its boundary; a form with no
+        /// `file` part; an empty file; an unknown root; a form with no
+        /// document directory; a draft directory that is a path; a draft
+        /// attachment with no lifetime id; and a lifetime id with no draft
+        /// root. Each answers 400 in the words of what refused it, leaves
+        /// no branch record, admits nothing, pins nothing and writes
+        /// nothing, in the user root or in the draft.
+        #[tokio::test]
+        async fn an_attachment_refused_before_its_arm_takes_no_branch_and_writes_nothing() {
+            let fx = drafted();
+            let log = fx.state.gate.test_witness();
+            let before = names_in(&fx.folder);
+            let id = fx.id.as_bytes();
+            let file: Part<'_> = ("file", Some("image.png"), &b"mine"[..]);
+            let root_dir: Part<'_> = ("dir", None, &b""[..]);
+            let draft_root: Part<'_> = ("root", None, &b"draft"[..]);
+            let with_boundary = format!("multipart/form-data; boundary={BOUNDARY}");
+            let with_boundary = with_boundary.as_str();
+            let tagged = format!("/api/attachments?root=draft&draft_id={}", fx.id);
+            let tagged = tagged.as_str();
+            for (name, uri, content_type, body, refusal) in [
+                (
+                    "a query that names no file root",
+                    "/api/attachments?root=nowhere",
+                    with_boundary,
+                    form(&[root_dir, file]),
+                    "the query string does not match what this route accepts",
+                ),
+                (
+                    "a body that declares no boundary",
+                    ATTACH,
+                    "multipart/form-data",
+                    form(&[root_dir, file]),
+                    "the multipart request has no valid boundary",
+                ),
+                (
+                    "a query that names the draft root",
+                    tagged,
+                    with_boundary,
+                    form(&[root_dir, file]),
+                    "an attachment's root and draft_id belong in its multipart form, not the query",
+                ),
+                (
+                    "a body that never carries its boundary",
+                    ATTACH,
+                    with_boundary,
+                    b"not a form".to_vec(),
+                    "multipart parse: Error parsing `multipart/form-data` request",
+                ),
+                (
+                    "a form with no file",
+                    ATTACH,
+                    with_boundary,
+                    form(&[root_dir]),
+                    "missing `file` part in multipart body",
+                ),
+                (
+                    "an empty file",
+                    ATTACH,
+                    with_boundary,
+                    form(&[root_dir, ("file", Some("image.png"), &b""[..])]),
+                    "empty file",
+                ),
+                (
+                    "an unknown root",
+                    ATTACH,
+                    with_boundary,
+                    form(&[("root", None, &b"filesystem"[..]), root_dir, file]),
+                    "unknown attachment root",
+                ),
+                (
+                    "a form with no document directory",
+                    ATTACH,
+                    with_boundary,
+                    form(&[file]),
+                    "open or create a document before uploading an attachment",
+                ),
+                (
+                    "a draft directory that is a path",
+                    ATTACH,
+                    with_boundary,
+                    form(&[
+                        draft_root,
+                        ("draft_id", None, id),
+                        ("dir", None, &b"b/sub"[..]),
+                        file,
+                    ]),
+                    "invalid draft attachment directory",
+                ),
+                (
+                    "a draft attachment with no lifetime id",
+                    ATTACH,
+                    with_boundary,
+                    form(&[draft_root, ("dir", None, &b"b"[..]), file]),
+                    "draft_id is required for a draft attachment",
+                ),
+                (
+                    "a lifetime id with no draft root",
+                    ATTACH,
+                    with_boundary,
+                    form(&[("draft_id", None, id), root_dir, file]),
+                    "draft_id requires root=draft",
+                ),
+            ] {
+                let request = Request::post(uri)
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .expect("request");
+                let response = send(&fx.state, request).await;
+                let minted = issued(&response);
+                let (status, _, body) = answer(response).await;
+                assert_eq!(
+                    (status, body),
+                    (StatusCode::BAD_REQUEST, json!({"error": refusal})),
+                    "{name}"
+                );
+                assert!(
+                    minted.ticket,
+                    "{name}: the request held its row's ticket when it was refused"
+                );
+                assert_eq!(log.branches_of(minted.nonce), [], "{name}");
+            }
+            assert_eq!(log.branches(), [], "a refused upload takes no arm");
+            assert_eq!(log.admissions(), [], "a refused upload admits nothing");
+            assert_eq!(log.effects(), [], "a refused upload pins nothing");
+            assert_eq!(
+                names_in(fx.root.path()),
+                Vec::<String>::new(),
+                "nothing is written in the user root"
+            );
+            assert_eq!(
+                names_in(&fx.folder),
+                before,
+                "nothing is written in the draft"
+            );
+        }
+
+        /// The admit of an upload of `image.png`, holding `bytes`, beside a
+        /// document of the root, that a real request to `state`'s
+        /// attachment row yields through the row's own resolver, on a
+        /// multipart body read as the route's handler reads one.
+        async fn file_admit(state: &Arc<AppState>, bytes: &[u8]) -> Admit<AttachFile> {
+            let row = minted_row::<PostAttachments>(state, ATTACH).await;
+            let request = attach_request(ATTACH, file_form("", bytes));
+            let multipart = Multipart::from_request(request, &())
+                .await
+                .expect("a multipart body");
+            match row
+                .resolve((MutationWindowQuery::default(), multipart))
+                .await
+            {
+                PostAttachmentsArms::Workspace(admit) => admit,
+                _ => panic!("a form that names no root takes the Workspace arm"),
+            }
+        }
+
+        /// The admit of an upload of `image.png`, holding `bytes`, into the
+        /// draft `b` under `id`, that a real request to `state`'s attachment
+        /// row yields through the row's own resolver, on a multipart body
+        /// read as the route's handler reads one.
+        async fn draft_admit(state: &Arc<AppState>, id: &str, bytes: &[u8]) -> Admit<DraftAttach> {
+            let row = minted_row::<PostAttachments>(state, ATTACH).await;
+            let request = attach_request(ATTACH, draft_form(id, bytes));
+            let multipart = Multipart::from_request(request, &())
+                .await
+                .expect("a multipart body");
+            match row
+                .resolve((MutationWindowQuery::default(), multipart))
+                .await
+            {
+                PostAttachmentsArms::Draft(admit) => admit,
+                _ => panic!("a form that names the draft root takes the Draft arm"),
+            }
+        }
+
+        /// Two tenants in one generation: the admit of an upload beside a
+        /// document one minted, handed to the other's operation, is refused
+        /// as an invariant broken, with nothing admitted and nothing written
+        /// in either workspace. The tenant's own admit, minted the same way,
+        /// writes the file under its one admission.
+        #[tokio::test]
+        async fn another_tenants_attach_admit_writes_nothing() {
+            let (_cfg, root, ours) = attachment_state();
+            let (_their_cfg, their_root, theirs) = attachment_state();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let foreign = file_admit(&theirs, b"theirs").await;
+            let response = top_level(ours.workspace.op_attach_file(&ours, foreign)).await;
+            assert_identity_refused(response).await;
+            assert_eq!(names_in(root.path()), Vec::<String>::new());
+            assert_eq!(names_in(their_root.path()), Vec::<String>::new());
+            assert_eq!(ours.gate.test_witness().admissions(), []);
+            assert_eq!(theirs.gate.test_witness().admissions(), []);
+
+            let own = file_admit(&ours, b"mine").await;
+            let response = top_level(ours.workspace.op_attach_file(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                std::fs::read(root.path().join("image.png")).ok(),
+                Some(b"mine".to_vec())
+            );
+            assert_eq!(
+                ours.gate.test_witness().admissions(),
+                [created(&["", "image.png"], generation)]
+            );
+        }
+
+        /// The admit of an upload into a draft that another tenant minted,
+        /// naming this tenant's draft by its lifetime id, is refused with
+        /// the draft not pinned and nothing written in it; the tenant's own
+        /// pins the draft once and writes the file.
+        #[tokio::test]
+        async fn another_tenants_draft_attach_admit_writes_nothing() {
+            let fx = drafted();
+            let ours = &fx.state;
+            let (_their_cfg, _their_root, theirs) = attachment_state();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let before = names_in(&fx.folder);
+            let foreign = draft_admit(&theirs, &fx.id, b"theirs").await;
+            let response = top_level(ours.workspace.op_draft_attach(ours, foreign)).await;
+            assert_identity_refused(response).await;
+            assert_eq!(names_in(&fx.folder), before);
+            assert_eq!(ours.gate.test_witness().effects(), []);
+            assert_eq!(theirs.gate.test_witness().effects(), []);
+
+            let own = draft_admit(ours, &fx.id, b"mine").await;
+            let response = top_level(ours.workspace.op_draft_attach(ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(fx.attached(), Some(b"mine".to_vec()));
+            let effects: Vec<_> = ours
+                .gate
+                .test_witness()
+                .effects()
+                .into_iter()
+                .map(|record| (record.generation, record.effect))
+                .collect();
+            assert_eq!(
+                effects,
+                [
+                    (
+                        generation,
+                        Effect::DraftPin {
+                            name: "b".to_owned(),
+                            id: fx.id.clone(),
+                        }
+                    ),
+                    (
+                        generation,
+                        Effect::Sidecar {
+                            op: OpId::DraftAttach,
+                            draft: "b".to_owned(),
+                            id: fx.id.clone(),
+                        }
+                    ),
+                ]
+            );
+            assert_eq!(
+                ours.gate.test_witness().admissions(),
+                [],
+                "an attachment of a draft admits no path"
+            );
+        }
+
+        /// A gate that leaves the request's generation, or closes, between
+        /// the mint and the operation's first look at it, before the
+        /// operation reads the cell: 503 `path_busy` with `Retry-After: 1`.
+        /// The request took its arm, and that is all it left: the draft is
+        /// not pinned, nothing is written in it and nothing is admitted.
+        #[tokio::test]
+        async fn a_gate_that_moved_before_the_cell_is_read_refuses_a_draft_attachment() {
+            for moved in [Moved::NewGeneration, Moved::Closed] {
+                let name = format!("{moved:?}");
+                let fx = drafted();
+                let before = names_in(&fx.folder);
+                // After the mint, the resolver and the admit's verification,
+                // before the operation looks at the gate.
+                let count = move_gate_at(&fx.state, Step::Verified, moved);
+                let response = fx.attach(b"draft bytes").await;
+                assert_eq!(count.load(Ordering::SeqCst), 1, "{name}");
+                let minted = assert_path_busy(response, &name).await;
+                let log = fx.state.gate.test_witness();
+                assert_eq!(log.branches(), [took(Branch::Draft, minted)], "{name}");
+                assert_eq!(log.effects(), [], "{name}: no pin and no write");
+                assert_eq!(log.admissions(), [], "{name}");
+                assert_eq!(names_in(&fx.folder), before, "{name}");
+            }
+        }
+
+        /// A request minted before a reset's first fence, whose operation
+        /// looks at the cell once the reset holds it, the reset having come
+        /// before the operation's first look at the gate or between that
+        /// look and its read of the cell. Where the reset has closed the
+        /// gate into a new generation the request's sample is stale, and it
+        /// is told so, 503 `path_busy`, the held cell notwithstanding.
+        /// Where it has not, the request meets the held cell in its own
+        /// generation and is answered by the cell, as it was before its row
+        /// held a ticket. Neither pins the draft or writes in it.
+        #[tokio::test]
+        async fn a_held_cell_never_hides_a_draft_attachments_stale_generation() {
+            for (at, fenced) in [
+                (Step::Verified, true),
+                (Step::Judged, true),
+                (Step::Verified, false),
+                (Step::Judged, false),
+            ] {
+                let name = format!("at {at:?}, fenced {fenced}");
+                let fx = drafted();
+                let before = names_in(&fx.folder);
+                let held = Arc::new(Mutex::new(None));
+                fx.state.gate.test_witness().on_step({
+                    let cell = Arc::clone(&fx.state.workspace_cell);
+                    let gate = Arc::downgrade(&fx.state.gate);
+                    let held = Arc::clone(&held);
+                    move |step: Step| {
+                        if step != at {
+                            return;
+                        }
+                        // What a reset does first: the cell's write guard,
+                        // then its first fence, which closes the gate into a
+                        // new generation.
+                        let guard = Arc::clone(&cell)
+                            .try_write_owned()
+                            .expect("the cell is free");
+                        if fenced {
+                            let gate = gate.upgrade().expect("the tenant's gate");
+                            gate.test_close();
+                            gate.test_advance_generation();
+                        }
+                        *held.lock().unwrap() = Some(guard);
+                    }
+                });
+                let response = fx.attach(b"draft bytes").await;
+                assert!(
+                    held.lock().unwrap().is_some(),
+                    "{name}: the reset took the cell after the mint"
+                );
+                let minted = if fenced {
+                    assert_path_busy(response, &name).await
+                } else {
+                    let minted = issued(&response);
+                    let (status, retry, body) = answer(response).await;
+                    assert_eq!(
+                        (status, retry.as_deref(), body),
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Some("1"),
+                            json!({"error": crate::error::WORKSPACE_BUSY})
+                        ),
+                        "{name}: a held cell in the request's own generation"
+                    );
+                    assert!(minted.ticket, "{name}: the request was minted");
+                    minted
+                };
+                let log = fx.state.gate.test_witness();
+                assert_eq!(log.branches(), [took(Branch::Draft, minted)], "{name}");
+                assert_eq!(log.effects(), [], "{name}: no pin and no write");
+                assert_eq!(log.admissions(), [], "{name}");
+                assert_eq!(names_in(&fx.folder), before, "{name}");
+            }
+        }
+
+        /// A gate that leaves the request's generation, or closes, once the
+        /// upload into a draft has read the cell, pinned its draft and
+        /// picked its name, before it writes: the job's own judge refuses
+        /// it, 503 `path_busy` with `Retry-After: 1`. The pin was taken, and
+        /// is recorded; nothing is written in the draft, no write is
+        /// recorded and nothing is admitted.
+        #[tokio::test]
+        async fn a_gate_that_moved_before_the_write_refuses_a_draft_attachment() {
+            for moved in [Moved::NewGeneration, Moved::Closed] {
+                let name = format!("{moved:?}");
+                let fx = drafted();
+                let generation = fx.state.gate.test_generation();
+                let before = names_in(&fx.folder);
+                // In the upload's job, the draft pinned and the name picked,
+                // before the job's own look at the gate.
+                let count = move_gate_at(&fx.state, Step::Released, moved);
+                let response = fx.attach(b"draft bytes").await;
+                assert_eq!(
+                    count.load(Ordering::SeqCst),
+                    1,
+                    "{name}: the upload came to its write once"
+                );
+                let minted = assert_path_busy(response, &name).await;
+                let log = fx.state.gate.test_witness();
+                assert_eq!(log.branches(), [took(Branch::Draft, minted)], "{name}");
+                assert_eq!(
+                    log.effects(),
+                    [pin_record(minted, generation, &fx.id)],
+                    "{name}: the pin, and no write"
+                );
+                assert_eq!(log.admissions(), [], "{name}");
+                assert_eq!(names_in(&fx.folder), before, "{name}");
+                assert_eq!(fx.attached(), None, "{name}");
+            }
+        }
+
+        /// An upload into a draft whose name is taken tries the next name,
+        /// and its job judges the gate again before that create. With the
+        /// gate left alone the second name is written, under the one pin. A
+        /// gate that leaves the request's generation, or closes, once the
+        /// first name was found taken refuses the second try, 503
+        /// `path_busy` with `Retry-After: 1`: the pin is recorded, no write
+        /// is, and the draft holds what it held.
+        #[tokio::test]
+        async fn a_draft_attachment_judges_the_gate_again_before_each_name_it_tries() {
+            for moved in [None, Some(Moved::NewGeneration), Some(Moved::Closed)] {
+                let name = format!("{moved:?}");
+                let fx = drafted();
+                let generation = fx.state.gate.test_generation();
+                fx.workspace
+                    .draft_files()
+                    .unwrap()
+                    .create_bytes("b/image.png", &fx.id, b"theirs")
+                    .unwrap();
+                let before = names_in(&fx.folder);
+                let tries = Arc::new(AtomicUsize::new(0));
+                fx.state.gate.test_witness().on_step({
+                    let gate = Arc::downgrade(&fx.state.gate);
+                    let tries = Arc::clone(&tries);
+                    move |step: Step| {
+                        if step != Step::Released {
+                            return;
+                        }
+                        // The first name was found taken, and the second
+                        // try's own look at the gate is next.
+                        if let (1, Some(moved)) = (tries.fetch_add(1, Ordering::SeqCst), moved) {
+                            moved.on(&gate.upgrade().expect("the tenant's gate"));
+                        }
+                    }
+                });
+                let response = fx.attach(b"mine").await;
+                assert_eq!(
+                    tries.load(Ordering::SeqCst),
+                    2,
+                    "{name}: the upload came to a write twice"
+                );
+                let second = std::fs::read(fx.folder.join("image-1.png")).ok();
+                let log = fx.state.gate.test_witness();
+                if moved.is_some() {
+                    let minted = assert_path_busy(response, &name).await;
+                    assert_eq!(
+                        log.effects(),
+                        [pin_record(minted, generation, &fx.id)],
+                        "{name}: the pin, and no write"
+                    );
+                    assert_eq!(second, None, "{name}");
+                    assert_eq!(names_in(&fx.folder), before, "{name}");
+                } else {
+                    let minted = issued(&response);
+                    let (status, _, body) = answer(response).await;
+                    assert_eq!(
+                        (status, &body["path"]),
+                        (StatusCode::OK, &json!("b/image-1.png")),
+                        "{name}: {body}"
+                    );
+                    assert_eq!(
+                        log.effects(),
+                        [
+                            pin_record(minted, generation, &fx.id),
+                            write_record(minted, generation, &fx.id)
+                        ],
+                        "{name}: the pin, then the one write"
+                    );
+                    assert_eq!(second, Some(b"mine".to_vec()), "{name}");
+                }
+                assert_eq!(
+                    fx.attached(),
+                    Some(b"theirs".to_vec()),
+                    "{name}: the taken name holds what it held"
+                );
+                assert_eq!(log.admissions(), [], "{name}");
+            }
+        }
     }
 }
