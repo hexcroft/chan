@@ -1965,11 +1965,19 @@ impl MoveStore {
     /// is refused as one of other bytes is, with nothing read
     /// ([`MoveStore`]).
     ///
-    /// `Done`: every record that was due is gone, durably on Unix
+    /// A call that finds no record due removes nothing and still syncs
+    /// `moves/` (on Unix), where that directory is there, before it
+    /// answers: a record that an earlier call unlinked before its own sync
+    /// failed, or that a process unlinked and died before syncing, is
+    /// durably gone only then.
+    ///
+    /// `Done`: every record that was due is gone, durably on Unix, and so
+    /// is every record a prune unlinked before this call
     /// ([`MoveStore`] says what `Done` means elsewhere). `NotDone`:
     /// nothing was removed, and the error is the first refusal. `Unknown`:
     /// a removal failed once its unlink was issued, or one was refused
-    /// after another succeeded; the same call again settles it.
+    /// after another succeeded, or nothing was due and the sync of
+    /// `moves/` failed; the same call again settles it.
     pub fn prune_done(&self, now: SystemTime) -> Outcome<usize> {
         // A clock before the epoch is before every completion.
         let now = now
@@ -2018,6 +2026,12 @@ impl MoveStore {
             (Some(error), _) => Outcome::Unknown(error),
             (None, Some(error)) if pruned == 0 => Outcome::NotDone(error),
             (None, Some(error)) => Outcome::Unknown(error),
+            // No removal of this call synced the directory, and one before
+            // it may have unlinked there without a sync that succeeded.
+            (None, None) if pruned == 0 => match self.records.sync_removals(MOVES) {
+                Outcome::Done(()) => Outcome::Done(pruned),
+                Outcome::NotDone(error) | Outcome::Unknown(error) => Outcome::Unknown(error),
+            },
             (None, None) => Outcome::Done(pruned),
         }
     }

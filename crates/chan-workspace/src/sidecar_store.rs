@@ -2553,6 +2553,41 @@ impl SidecarStore {
         Outcome::Done(())
     }
 
+    /// Make durable every removal made in the store's directory `dir`,
+    /// removing nothing: what a caller does that cannot tell whether a
+    /// removal's own sync of that directory succeeded, as after a call that
+    /// unlinked and then failed, or a process that died between the two.
+    ///
+    /// The walk that follows no link reaches the directory, which is synced
+    /// as a removal syncs it (on Unix; off Unix a directory sync is no
+    /// call), and the store's root and the directory must still be at
+    /// their names afterwards.
+    ///
+    /// `Done`: the sync returned success, in a directory still at its name
+    /// in a store still at its path; or the directory is absent, and so
+    /// nothing was ever removed in it. `NotDone`: the walk refused a
+    /// component that is not a directory; nothing was synced. `Unknown`:
+    /// the sync failed, or the directory or the store's root is no longer
+    /// at its name.
+    pub(crate) fn sync_removals(&self, dir: &str) -> Outcome<()> {
+        let path = match fs_ops::validate_rel(dir) {
+            Ok(path) => path,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let dirs: Vec<&OsStr> = path.iter().collect();
+        let (folder, dir_rel) = match self.walk_existing(&dirs) {
+            Ok(Reach::Whole { dir, rel }) => (dir, rel),
+            Ok(Reach::Short { .. }) => return Outcome::Done(()),
+            Err(error) => return Outcome::NotDone(error),
+        };
+        match self.sync_removal(&folder, &dir_rel) {
+            Outcome::Done(()) if !self.stands(&dirs, &folder) => Outcome::Unknown(ChanError::Io(
+                format!("the store directory {dir} is no longer at its name"),
+            )),
+            synced => synced,
+        }
+    }
+
     /// Replace the record `rel` names, which must hold exactly `prior`,
     /// with exactly `next`, and make all of it durable. Nothing is unlinked:
     /// the name holds a whole record at every instant, `prior` until one

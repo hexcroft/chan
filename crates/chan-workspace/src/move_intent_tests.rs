@@ -2355,7 +2355,11 @@ fn a_done_is_pruned_seven_days_after_it_completed_and_never_before() {
             Some(DONE.as_bytes()),
             "{when}"
         );
-        assert_eq!(kept(&log, &REMOVAL), [], "{when}");
+        assert_eq!(
+            kept(&log, &REMOVAL),
+            [stage(Stage::UnlinkDirSync, "moves")],
+            "{when}: nothing is removed, and the directory is synced"
+        );
     }
 
     let log = logged(&fixture);
@@ -4464,4 +4468,69 @@ fn a_file_of_the_same_bytes_renamed_over_a_proved_record_is_proved_afresh() {
         None,
         "it goes once the file is proved"
     );
+}
+
+/// A prune is done only once the absence of every record it unlinked, in
+/// that call or in one before it, is on stable storage. A call that unlinks
+/// a record and fails at its directory's sync is not done. The next call
+/// finds nothing due and syncs the directory all the same: it is not done
+/// while that sync fails, and done, with nothing removed, once it succeeds.
+/// Where the directory is not there, nothing was ever removed in it, and
+/// nothing is synced or made.
+#[test]
+fn a_prune_with_nothing_due_syncs_what_an_earlier_one_unlinked() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let done = open_rel(DONE_ID);
+    let fixture = fixture(&[(&done, DONE.as_bytes())]);
+    let completed = record(DONE).wire.completed_at;
+    let due = UNIX_EPOCH
+        + Duration::from_millis(completed.expect("a done record says when it completed"))
+        + Duration::from_secs(7 * 24 * 60 * 60);
+
+    let failing = Arc::new(AtomicBool::new(true));
+    let _sync_fails = move_hooks::observe({
+        let (root, failing) = (fixture.records.root().to_path_buf(), Arc::clone(&failing));
+        move |reached| {
+            let sync = reached.point == Point::Store(Stage::UnlinkDirSync);
+            let ours = reached.scope == root && reached.item == "moves" && sync;
+            if ours && failing.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected failure"));
+            }
+            Ok(())
+        }
+    });
+
+    let first = fixture.store.prune_done(due);
+    let unlinked = bytes_at(&fixture, &done).is_none();
+    let log = logged(&fixture);
+    let second = fixture.store.prune_done(due);
+    let second_reached = kept(&log, &REMOVAL);
+    drop(log);
+    failing.store(false, Ordering::SeqCst);
+    let log = logged(&fixture);
+    let third = fixture.store.prune_done(due);
+    let third_reached = kept(&log, &REMOVAL);
+
+    assert_eq!(
+        (answer(&first), answer(&second), answer(&third)),
+        ("unknown", "unknown", "done"),
+        "(the call that unlinked and failed at the sync, the next while the sync fails, the \
+         one after): {first:?}, {second:?}, {third:?}"
+    );
+    assert!(unlinked, "the first call unlinked the record");
+    let synced = [stage(Stage::UnlinkDirSync, "moves")];
+    assert_eq!(second_reached, synced, "nothing due, and the sync is tried");
+    assert_eq!(
+        third_reached, synced,
+        "nothing due, and the directory synced"
+    );
+    assert!(matches!(third, Outcome::Done(0)), "{third:?}");
+
+    let unused = self::fixture(&[]);
+    let log = logged(&unused);
+    let outcome = unused.store.prune_done(due);
+    assert!(matches!(outcome, Outcome::Done(0)), "{outcome:?}");
+    assert_eq!(log.entries(), [], "no directory to sync");
+    assert!(!unused.records.root().join("moves").exists());
 }
