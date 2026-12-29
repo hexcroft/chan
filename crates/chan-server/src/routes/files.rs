@@ -5,8 +5,11 @@
 //! [`crate::path_gate::files`]. A route whose row runs one typed operation
 //! has its handler here: it takes the row's context and what the request
 //! carries, binds the latter to the row's admit and hands the admit to the
-//! tenant's operation. This module re-exports the other handlers, and the
-//! items other routes call there, under the names the routes use.
+//! tenant's operation. So has the read of `/api/fs/{*path}`, whose row has
+//! several arms: its handler hands what the request carries to the row's
+//! resolver and runs the arm the resolver picked. This module re-exports
+//! the other handlers, and the items other routes call there, under the
+//! names the routes use.
 
 use std::{convert::Infallible, sync::Arc};
 
@@ -20,7 +23,9 @@ use tokio::sync::mpsc;
 
 use crate::error::{err, err_code, err_from, err_state, refused_read};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
-use crate::path_gate::files::{ConflictResolutionBody, DeleteFileQuery};
+use crate::path_gate::files::{
+    ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput, ReadFileQuery,
+};
 use crate::path_gate::read::{ReadRefused, WorkspaceReadView};
 use crate::path_gate::{endpoint, Row, TenantWorkspace};
 use crate::routes::run_blocking;
@@ -39,7 +44,7 @@ pub(crate) use crate::path_gate::files::{
     after_preflight_hold, commit_answers, commit_handover_hold, create_plan_hold, issue_point_hold,
     judged_again_hold, move_exclusive_hold, move_gap_hold, take_back_hold, write_end_hold,
 };
-pub use crate::path_gate::files::{api_read_file, api_upload_file, api_write_file};
+pub use crate::path_gate::files::{api_upload_file, api_write_file};
 
 /// File capability named by a workspace window. Omission on existing file
 /// routes selects the user-root workspace capability.
@@ -1580,6 +1585,35 @@ pub async fn api_create_file(
         .workspace
         .op_create_path(&state, row.admit((window, body)))
         .await
+}
+
+/// `GET /api/fs/{*path}`, and the HEAD the same route answers: the path the
+/// request names, its query and its headers go to the row's resolver, and
+/// this runs the arm the resolver picked. A file of the workspace is read by
+/// [`TenantWorkspace::op_read_file`] and a file of a draft by
+/// [`TenantWorkspace::op_read_draft`], each on the admit that holds what the
+/// request carried; `root=filesystem` with `download` is the filesystem's
+/// download of the path, which runs no operation of the workspace.
+pub async fn api_read_file(
+    row: Row<endpoint::GetFsPath>,
+    State(state): State<Arc<AppState>>,
+    AxumPath(path): AxumPath<String>,
+    Query(query): Query<ReadFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let input = GetFsPathInput {
+        path,
+        query,
+        headers,
+    };
+    match row.resolve(input).await {
+        GetFsPathArms::Workspace(admit) => state.workspace.op_read_file(&state, admit).await,
+        GetFsPathArms::Draft(admit) => state.workspace.op_read_draft(&state, admit).await,
+        GetFsPathArms::Filesystem { path, headers } => {
+            crate::routes::transfer::filesystem_download_response(&state, &path, &headers).await
+        }
+        GetFsPathArms::Refused(refusal) => refusal,
+    }
 }
 
 /// `DELETE /api/fs/{*path}`: the request's query and the path it names, bound

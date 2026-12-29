@@ -5,8 +5,9 @@
 //! on disk leaves it only as a display string.
 //!
 //! A draft file's text, its text stream and its bytes are read under the
-//! pin the request already holds. The bytes leave in a [`BinaryBody`],
-//! which holds that pin until its stream ends.
+//! pin the request already holds, in the workspace the pin was taken in,
+//! which the caller hands over beside it. The bytes leave in a
+//! [`BinaryBody`], which holds that pin until its stream ends.
 
 use std::sync::Arc;
 
@@ -250,14 +251,16 @@ fn draft_row_warning(
     }
 }
 
-/// The text of the draft file at `path` for the editor, read under `pin`:
-/// its content and stat, `Binary` for a file that is not editable text
-/// and `TooLarge` past the editor's limit. Blocking.
+/// The text of the draft file at `path` for the editor, read under `pin`
+/// in `workspace`, the workspace the pin was taken in: its content and
+/// stat, `Binary` for a file that is not editable text and `TooLarge` past
+/// the editor's limit. Blocking.
 pub(in crate::path_gate) fn read_draft_text(
+    workspace: &Workspace,
     pin: &DraftPin,
     path: &str,
 ) -> chan_workspace::Result<ReadFileResult> {
-    let files = pin.workspace().draft_files()?;
+    let files = workspace.draft_files()?;
     match chan_workspace::fs_ops::classify(path) {
         chan_workspace::fs_ops::FileClass::Image | chan_workspace::fs_ops::FileClass::Pdf => {
             return Ok(ReadFileResult::Binary);
@@ -289,9 +292,10 @@ pub(in crate::path_gate) fn read_draft_text(
 }
 
 /// The text of the draft file at `path` as NDJSON frames (its metadata,
-/// the chunks, the end), each handed to `emit`, read under `pin`.
-/// Blocking.
+/// the chunks, the end), each handed to `emit`, read under `pin` in
+/// `workspace`, the workspace the pin was taken in. Blocking.
 pub(in crate::path_gate) fn stream_draft_text<F>(
+    workspace: &Workspace,
     pin: &DraftPin,
     path: &str,
     mut emit: F,
@@ -299,7 +303,7 @@ pub(in crate::path_gate) fn stream_draft_text<F>(
 where
     F: FnMut(Bytes) -> bool,
 {
-    let files = pin.workspace().draft_files()?;
+    let files = workspace.draft_files()?;
     let mut encode_error = None;
     files.read_text_with_stat_chunked(
         path,
@@ -342,14 +346,16 @@ where
 }
 
 /// The bytes of the draft file at `path`, the whole of it or the range
-/// `range_header` asks for, read under `pin`, which the body holds until
-/// its stream ends. Blocking.
+/// `range_header` asks for, read in `workspace`, the workspace `pin` was
+/// taken in, under `pin`, which the body holds until its stream ends.
+/// Blocking.
 pub(in crate::path_gate) fn draft_binary_body(
+    workspace: &Workspace,
     pin: DraftPin,
     path: &str,
     range_header: Option<&str>,
 ) -> chan_workspace::Result<BinaryBody> {
-    let files = pin.workspace().draft_files()?;
+    let files = workspace.draft_files()?;
     let stat = files.stat(path, pin.id())?;
     let outcome = if stat.is_dir {
         RangeOutcome::Full

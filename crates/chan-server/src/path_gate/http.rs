@@ -51,9 +51,10 @@ use crate::state::AppState;
 /// The endpoint markers a handler names in its [`Row`].
 pub(crate) mod endpoint {
     pub(crate) use super::row::{
-        DeleteFsPath, DeleteScreensaverPin, GetTerminalFsPath, PatchScreensaverState, PostFs,
-        PostFsTransfer, PostIndexRebuild, PostMove, PostPreflightDecision, PostReportsDisable,
-        PostReportsEnable, PostScreensaverPin, PostSessionConflictsResolve, PutExcludedDirs,
+        DeleteFsPath, DeleteScreensaverPin, GetFsPath, GetTerminalFsPath, PatchScreensaverState,
+        PostFs, PostFsTransfer, PostIndexRebuild, PostMove, PostPreflightDecision,
+        PostReportsDisable, PostReportsEnable, PostScreensaverPin, PostSessionConflictsResolve,
+        PutExcludedDirs,
     };
     #[cfg(feature = "embeddings")]
     pub(crate) use super::row::{

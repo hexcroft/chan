@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 
+use super::row::resolver::Resolver;
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
 use crate::path_gate::collab_sessions::{
@@ -24,9 +25,12 @@ use crate::path_gate::doc_sessions::{
     NotOverwritten, ProofJob, ReenterWhole, RehashWhole, ResolveAdmission, SavedDraft, StageJob,
     StageWhole, StagedSide, Unflushed,
 };
+use crate::path_gate::endpoint::GetFsPath;
 use crate::path_gate::hosted_text::IssueTurn;
+#[cfg(test)]
+use crate::path_gate::op::Source;
 use crate::path_gate::op::{
-    Admit, CreatePath, DeletePath, MovePaths, ResolveConflict, TransferPaths,
+    Admit, CreatePath, DeletePath, MovePaths, ReadDraft, ReadFile, ResolveConflict, TransferPaths,
 };
 #[cfg(test)]
 use crate::path_gate::read::name_preflight_path;
@@ -39,8 +43,9 @@ use crate::path_gate::scene_sessions::{
     flush_session_under as flush_scene_session_under, SceneSession,
 };
 #[cfg(test)]
-use crate::path_gate::Row;
-use crate::path_gate::TenantWorkspace;
+use crate::path_gate::witness::{Effect, EffectRecord};
+use crate::path_gate::{Row, TenantWorkspace};
+use crate::route_authority::Branch;
 use crate::routes::files::{
     accumulate_text_body, admit_upload_job, basename, consume_transfer_body,
     content_disposition_archive, content_disposition_attachment, download_filename,
@@ -614,8 +619,11 @@ fn stream_binary_download_with_completion(
     )
 }
 
+/// The bytes of the draft file at `path` as a response, read under `pin` in
+/// `workspace`, the workspace the pin was taken in.
 async fn draft_binary_stream_response(
     signal: crate::bulk_transfer::BulkCancel,
+    workspace: Arc<chan_workspace::Workspace>,
     pin: DraftPin,
     path: String,
     range_header: Option<String>,
@@ -623,7 +631,7 @@ async fn draft_binary_stream_response(
 ) -> Response {
     let plan_path = path.clone();
     let result = run_blocking("draft binary read", move || {
-        draft_binary_body(pin, &plan_path, range_header.as_deref())
+        draft_binary_body(&workspace, pin, &plan_path, range_header.as_deref())
     })
     .await;
     match result {
@@ -686,109 +694,205 @@ pub struct ReadFileQuery {
     draft_id: Option<String>,
 }
 
-pub async fn api_read_file(
-    State(state): State<Arc<AppState>>,
-    AxumPath(path): AxumPath<String>,
-    Query(query): Query<ReadFileQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if path.contains('\0') {
-        return err_from(&chan_workspace::ChanError::PathEscape);
-    }
-    if query.root == Some(FileRoot::Filesystem) {
-        if !query_flag(&query.download) {
-            return err(
-                StatusCode::BAD_REQUEST,
-                "filesystem root is available only for transfers".into(),
-            );
+/// What of a read of `/api/fs/{*path}` on a workspace tenant picks its arm,
+/// and what the arm's operation runs on: the path the request names, its
+/// query and its headers.
+pub(crate) struct GetFsPathInput {
+    pub(crate) path: String,
+    pub(crate) query: ReadFileQuery,
+    pub(crate) headers: HeaderMap,
+}
+
+/// The arms of `GET /api/fs/{*path}` on a workspace tenant.
+pub(crate) enum GetFsPathArms {
+    /// A file of the workspace: the admit of its read, which holds what the
+    /// request carried.
+    Workspace(Admit<ReadFile>),
+    /// A file of a draft: the admit of its read, which holds what the
+    /// request carried.
+    Draft(Admit<ReadDraft>),
+    /// The download of the path as the filesystem holds it: the path, and
+    /// the request's headers for the transfer that streams it.
+    Filesystem { path: String, headers: HeaderMap },
+    /// The request was refused before it took an arm, or the row refused
+    /// the way out the resolver took: the answer.
+    Refused(Response),
+}
+
+impl Resolver for GetFsPath {
+    type Input = GetFsPathInput;
+    type Arms = GetFsPathArms;
+
+    /// The root the query names picks the arm: the filesystem's download
+    /// for `root=filesystem`, whatever the path and wherever it lies, the
+    /// read of a draft's file for `root=draft`, and the read of a file of
+    /// the workspace for every other request. A request is refused here,
+    /// with no arm taken and its row's ticket dropped unspent, where its
+    /// path holds a NUL, where it names the filesystem root without asking
+    /// for the download, the one read that root serves, and where it holds
+    /// a `draft_id` without naming the draft root.
+    async fn resolve(row: Row<Self>, input: GetFsPathInput) -> GetFsPathArms {
+        if input.path.contains('\0') {
+            return GetFsPathArms::Refused(err_from(&chan_workspace::ChanError::PathEscape));
         }
-        return crate::routes::transfer::filesystem_download_response(&state, &path, &headers)
-            .await;
+        if input.query.root == Some(FileRoot::Filesystem) {
+            if !query_flag(&input.query.download) {
+                return GetFsPathArms::Refused(err(
+                    StatusCode::BAD_REQUEST,
+                    "filesystem root is available only for transfers".into(),
+                ));
+            }
+            return match row.leave(Branch::Filesystem) {
+                Ok(()) => GetFsPathArms::Filesystem {
+                    path: input.path,
+                    headers: input.headers,
+                },
+                Err(refused) => GetFsPathArms::Refused(*refused),
+            };
+        }
+        if input.query.root == Some(FileRoot::Draft) {
+            return match row.admit_arm::<ReadDraft>(Branch::Draft, input) {
+                Ok(admit) => GetFsPathArms::Draft(admit),
+                Err(refused) => GetFsPathArms::Refused(*refused),
+            };
+        }
+        if input.query.draft_id.is_some() {
+            return GetFsPathArms::Refused(err(
+                StatusCode::BAD_REQUEST,
+                "draft_id requires root=draft".into(),
+            ));
+        }
+        match row.admit_arm::<ReadFile>(Branch::Workspace, input) {
+            Ok(admit) => GetFsPathArms::Workspace(admit),
+            Err(refused) => GetFsPathArms::Refused(*refused),
+        }
     }
-    if query.root == Some(FileRoot::Draft) {
-        return read_draft_file(&state, path, query, headers).await;
-    }
-    if query.draft_id.is_some() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "draft_id requires root=draft".into(),
-        );
-    }
-    let path = match session_path(&path) {
-        Ok(path) => path,
-        Err(error) => return err_from(&error),
-    };
-    // Editable-text files (.md / .txt) come back as FileResponse
-    // JSON since the frontend's editor wants the content as a
-    // string. Anything else (images, attachments) comes back as
-    // raw bytes with a sniffed Content-Type so `<img src=...>`
-    // pointing at /api/fs/<path> resolves correctly.
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return err_state(&e),
-    };
-    // Copy a live view atomically. A cold lookup carries the path's lease
-    // and the pin only as far as the disk read, never into the response body.
-    let held = match state.doc_sessions.http_read(&path, None, None).await {
-        Ok(crate::path_gate::doc_sessions::DocRead::Live(view, _)) => {
+}
+
+impl TenantWorkspace {
+    /// Read the file of the workspace the request names, in the mode its
+    /// query asks: an editable text file's text and its tokens as JSON, the
+    /// same as NDJSON frames (`stream`), any other file's bytes, or the
+    /// download of the file, or of a folder as an archive, on the tenant's
+    /// transfer lane (`download`). The read is admitted to its path once. A
+    /// path a live document or drawing session serves is answered from the
+    /// session; any other is read from the disk, with the admission held no
+    /// further than that read and never into the answer's body.
+    ///
+    /// Refused with nothing read: an admit that is not this tenant's own
+    /// for this operation; a path the workspace refuses; a cell that is
+    /// held or empty; and a path whose admission the gate refuses (503
+    /// `path_busy`).
+    pub(crate) async fn op_read_file(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<ReadFile>,
+    ) -> Response {
+        let GetFsPathInput {
+            path,
+            query,
+            headers,
+        } = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        let path = match session_path(&path) {
+            Ok(path) => path,
+            Err(error) => return err_from(&error),
+        };
+        // Editable-text files (.md / .txt) come back as FileResponse
+        // JSON since the frontend's editor wants the content as a
+        // string. Anything else (images, attachments) comes back as
+        // raw bytes with a sniffed Content-Type so `<img src=...>`
+        // pointing at /api/fs/<path> resolves correctly.
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(e) => return err_state(&e),
+        };
+        // Copy a live view atomically. A cold lookup carries the path's lease
+        // and the pin only as far as the disk read, never into the response body.
+        let held = match state.doc_sessions.http_read(&path, None, None).await {
+            Ok(crate::path_gate::doc_sessions::DocRead::Live(view, _)) => {
+                return read_via_session(&workspace, view, &path, &query, None).await;
+            }
+            Ok(crate::path_gate::doc_sessions::DocRead::Cold { hold, may_label }) => {
+                (hold, may_label)
+            }
+            Err(crate::path_gate::Busy) => return crate::error::path_busy_response(),
+        };
+        if let Some(session) = state.scene_sessions.get(&path).filter(|s| !s.is_removed()) {
+            let view = session.http_read_view();
+            drop(held);
             return read_via_session(&workspace, view, &path, &query, None).await;
         }
-        Ok(crate::path_gate::doc_sessions::DocRead::Cold { hold, may_label }) => (hold, may_label),
-        Err(crate::path_gate::Busy) => return crate::error::path_busy_response(),
-    };
-    if let Some(session) = state.scene_sessions.get(&path).filter(|s| !s.is_removed()) {
-        let view = session.http_read_view();
-        drop(held);
-        return read_via_session(&workspace, view, &path, &query, None).await;
-    }
-    let range_header = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    if query_flag(&query.download) {
-        drop(held);
-        let tracking =
-            match crate::routes::transfer::TransferTracking::noncancellable(&headers, &state) {
-                Ok(tracking) => tracking,
-                Err(response) => return *response,
-            };
-        // Plan and stream ride one admission on the transfer lane. Planning
-        // opens a file or walks a tree, so it belongs on the lane rather than
-        // the ambient pool that serves editor saves and terminal spawns. The
-        // tree is still pre-flighted readable inside the
-        // plan, and the tar streams on the fly, so a cancel stages nothing.
-        return stream_planned_workspace_download_tracked(
-            &state.bulk_transfer,
-            Some(state.events_tx.clone()),
-            tracking,
-            workspace,
-            path,
-            range_header,
-        )
-        .await;
-    }
+        let range_header = headers
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        if query_flag(&query.download) {
+            drop(held);
+            let tracking =
+                match crate::routes::transfer::TransferTracking::noncancellable(&headers, state) {
+                    Ok(tracking) => tracking,
+                    Err(response) => return *response,
+                };
+            // Plan and stream ride one admission on the transfer lane. Planning
+            // opens a file or walks a tree, so it belongs on the lane rather than
+            // the ambient pool that serves editor saves and terminal spawns. The
+            // tree is still pre-flighted readable inside the
+            // plan, and the tar streams on the fly, so a cancel stages nothing.
+            return stream_planned_workspace_download_tracked(
+                &state.bulk_transfer,
+                Some(state.events_tx.clone()),
+                tracking,
+                workspace,
+                path,
+                range_header,
+            )
+            .await;
+        }
 
-    if query_flag(&query.stream) {
-        let ws = Arc::clone(&workspace);
-        let rel = path.clone();
-        let disk = match run_blocking("read file stream", move || {
-            read_disk_text(&ws, &rel, Some(held))
-        })
-        .await
-        {
-            Ok(Ok(disk)) => disk,
-            Ok(Err(error)) => return err_from(&error),
-            Err(failed) => return failed.into_response(),
-        };
-        return stream_read_file_response(
-            state.bulk_transfer.stall_signal(),
-            workspace,
-            path,
-            disk,
-        )
-        .await;
+        if query_flag(&query.stream) {
+            let ws = Arc::clone(&workspace);
+            let rel = path.clone();
+            let disk = match run_blocking("read file stream", move || {
+                read_disk_text(&ws, &rel, Some(held))
+            })
+            .await
+            {
+                Ok(Ok(disk)) => disk,
+                Ok(Err(error)) => return err_from(&error),
+                Err(failed) => return failed.into_response(),
+            };
+            return stream_read_file_response(
+                state.bulk_transfer.stall_signal(),
+                workspace,
+                path,
+                disk,
+            )
+            .await;
+        }
+        disk_read_response(state, workspace, path, range_header, Some(held)).await
     }
-    disk_read_response(&state, workspace, path, range_header, Some(held)).await
+}
+
+/// The handler of `GET /api/fs/{*path}` as a test calls it, a plain
+/// function: the route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_read_file(
+    State(state): State<Arc<AppState>>,
+    path: AxumPath<String>,
+    query: Query<ReadFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    crate::routes::files::api_read_file(
+        Row::test_minted(&state),
+        State(state),
+        path,
+        query,
+        headers,
+    )
+    .await
 }
 
 /// A read of `path` from the disk in the default mode, as `GET` answers it
@@ -853,11 +957,16 @@ async fn disk_read_response(
     }
 }
 
+/// The pin of the draft whose file `path` names, its first component being
+/// the draft's name, under the lifetime id `id`, with the workspace the pin
+/// was taken in. Refused: a request that holds no id or names no draft
+/// (400), a cell that is held or empty, and a draft the workspace does not
+/// pin under that id.
 async fn pin_draft_file(
     state: &Arc<AppState>,
     path: &str,
     id: Option<&str>,
-) -> Result<DraftPin, Response> {
+) -> Result<(Arc<chan_workspace::Workspace>, DraftPin), Response> {
     let Some(id) = id.filter(|id| !id.is_empty()) else {
         return Err(err(StatusCode::BAD_REQUEST, "draft_id is required".into()));
     };
@@ -870,91 +979,147 @@ async fn pin_draft_file(
     let workspace = state.try_workspace().map_err(|error| err_state(&error))?;
     let name = name.to_string();
     let id = id.to_string();
-    let result = run_blocking("pin draft file", move || workspace.pin_draft(&name, &id)).await;
+    let pinning = Arc::clone(&workspace);
+    let result = run_blocking("pin draft file", move || pinning.pin_draft(&name, &id)).await;
     match result {
-        Ok(Ok(pin)) => Ok(pin),
+        Ok(Ok(pin)) => Ok((workspace, pin)),
         Ok(Err(error)) => Err(err_from(&error)),
         Err(failed) => Err(failed.into_response()),
     }
 }
 
-async fn read_draft_file(
-    state: &Arc<AppState>,
-    path: String,
-    query: ReadFileQuery,
-    headers: HeaderMap,
-) -> Response {
-    let pin = match pin_draft_file(state, &path, query.draft_id.as_deref()).await {
-        Ok(pin) => pin,
-        Err(response) => return response,
-    };
-    let range_header = headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    if query_flag(&query.download) {
-        return draft_binary_stream_response(
-            state.bulk_transfer.stall_signal(),
-            pin,
-            path,
-            range_header,
-            true,
-        )
-        .await;
-    }
-    if query_flag(&query.stream) {
-        return stream_read_draft_response(state.bulk_transfer.stall_signal(), pin, path).await;
-    }
-    let read_path = path.clone();
-    let result = run_blocking("read draft file", move || {
-        let result = read_draft_text(&pin, &read_path)?;
-        Ok::<_, chan_workspace::ChanError>((result, pin))
-    })
-    .await;
-    match result {
-        Ok(Ok((ReadFileResult::Text { content, mtime, mtime_ns, writable, path_class, .. }, _pin))) => {
-            Json(FileResponse {
-                path_class,
-                path,
-                content,
-                mtime,
-                mtime_ns: mtime_ns.map(|ns| ns.to_string()),
-                authority_version: None,
-                authority_epoch: None,
-                disk_conflicted: false,
-                conflict_disk_mtime_ns: None,
-                conflict_disk_side: None,
-                writable,
-                max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
-            })
-            .into_response()
-        }
-        Ok(Ok((ReadFileResult::Binary, pin))) => {
-            draft_binary_stream_response(
-                state.bulk_transfer.stall_signal(),
-                pin,
-                path,
-                range_header,
-                false,
-            )
-            .await
-        }
-        Ok(Ok((ReadFileResult::TooLarge { size, limit }, _pin))) => err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("file is {size} bytes; buffered editor reads are limited to {limit} bytes; use ?stream=1"),
-        ),
-        Ok(Err(error)) => err_from(&error),
-        Err(failed) => failed.into_response(),
+#[cfg(test)]
+impl TenantWorkspace {
+    /// Note in the tenant's witness log that the operation whose admit was
+    /// minted at `source`, in `generation`, holds `pin`.
+    fn record_draft_pin(&self, source: Source, generation: u64, pin: &DraftPin) {
+        let record = EffectRecord {
+            nonce: source.nonce(),
+            generation,
+            effect: Effect::DraftPin {
+                name: pin.name().to_owned(),
+                id: pin.id().to_owned(),
+            },
+        };
+        self.gate.test_witness().effect(record);
     }
 }
 
+impl TenantWorkspace {
+    /// Read the file of a draft the request names, under one pin of the
+    /// draft, by the name that is the path's first component and the
+    /// lifetime id the query holds, in the mode the query asks: the file's
+    /// text and its tokens as JSON, the same as NDJSON frames (`stream`),
+    /// the bytes of a file that is not editable text, or the file as an
+    /// attachment (`download`). The pin is held for as long as the draft's
+    /// files are read, to the end of a streamed answer, and nothing is
+    /// admitted at the gate.
+    ///
+    /// Refused with nothing read: an admit that is not this tenant's own
+    /// for this operation; a request that holds no `draft_id` or names no
+    /// draft (400); a cell that is held or empty; and a draft the workspace
+    /// does not pin under that id, one whose lifetime is another's or
+    /// retired, or that is closing.
+    pub(crate) async fn op_read_draft(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<ReadDraft>,
+    ) -> Response {
+        let admitted = match admit.verify(self) {
+            Ok(admitted) => admitted,
+            Err(refused) => return refused.into_response(),
+        };
+        let GetFsPathInput {
+            path,
+            query,
+            headers,
+        } = admitted.input;
+        let (workspace, pin) = match pin_draft_file(state, &path, query.draft_id.as_deref()).await {
+            Ok(pinned) => pinned,
+            Err(response) => return response,
+        };
+        #[cfg(test)]
+        self.record_draft_pin(admitted.source, admitted.expected, &pin);
+        let range_header = headers
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        if query_flag(&query.download) {
+            return draft_binary_stream_response(
+                state.bulk_transfer.stall_signal(),
+                workspace,
+                pin,
+                path,
+                range_header,
+                true,
+            )
+            .await;
+        }
+        if query_flag(&query.stream) {
+            return stream_read_draft_response(
+                state.bulk_transfer.stall_signal(),
+                workspace,
+                pin,
+                path,
+            )
+            .await;
+        }
+        let read_path = path.clone();
+        let read_workspace = Arc::clone(&workspace);
+        let result = run_blocking("read draft file", move || {
+            let result = read_draft_text(&read_workspace, &pin, &read_path)?;
+            Ok::<_, chan_workspace::ChanError>((result, pin))
+        })
+        .await;
+        match result {
+            Ok(Ok((ReadFileResult::Text { content, mtime, mtime_ns, writable, path_class, .. }, _pin))) => {
+                Json(FileResponse {
+                    path_class,
+                    path,
+                    content,
+                    mtime,
+                    mtime_ns: mtime_ns.map(|ns| ns.to_string()),
+                    authority_version: None,
+                    authority_epoch: None,
+                    disk_conflicted: false,
+                    conflict_disk_mtime_ns: None,
+                    conflict_disk_side: None,
+                    writable,
+                    max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
+                })
+                .into_response()
+            }
+            Ok(Ok((ReadFileResult::Binary, pin))) => {
+                draft_binary_stream_response(
+                    state.bulk_transfer.stall_signal(),
+                    workspace,
+                    pin,
+                    path,
+                    range_header,
+                    false,
+                )
+                .await
+            }
+            Ok(Ok((ReadFileResult::TooLarge { size, limit }, _pin))) => err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("file is {size} bytes; buffered editor reads are limited to {limit} bytes; use ?stream=1"),
+            ),
+            Ok(Err(error)) => err_from(&error),
+            Err(failed) => failed.into_response(),
+        }
+    }
+}
+
+/// The text of the draft file at `path` as a response of NDJSON frames,
+/// read under `pin` in `workspace`, the workspace the pin was taken in.
 async fn stream_read_draft_response(
     signal: crate::bulk_transfer::BulkCancel,
+    workspace: Arc<chan_workspace::Workspace>,
     pin: DraftPin,
     path: String,
 ) -> Response {
     let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
-        let result = stream_draft_text(&pin, &path, |bytes| {
+        let result = stream_draft_text(&workspace, &pin, &path, |bytes| {
             frames.send(FileStreamMessage::Data(bytes))
         });
         if let Err(error) = result {
@@ -5288,7 +5453,7 @@ async fn write_draft_file(
     body: Body,
 ) -> Response {
     let pin = match pin_draft_file(state, &path, draft_id).await {
-        Ok(pin) => pin,
+        Ok((_, pin)) => pin,
         Err(response) => return response,
     };
     let source = FileIdentity::draft(path.clone(), pin.id().to_string());
@@ -65846,7 +66011,8 @@ mod workspace_copy_tests {
 /// admit another tenant minted is answered, and what a request its extractor
 /// rejects leaves behind. No flusher, reconciler or reaper runs on these
 /// tenants, so a tenant's admission log holds what its requests admitted and
-/// nothing else.
+/// nothing else. The read row, whose resolver picks one of several arms,
+/// has a module of its own here, `read_row`.
 #[cfg(test)]
 mod typed_op_tests {
     use std::sync::Arc;
@@ -65924,6 +66090,490 @@ mod typed_op_tests {
             body_json(response).await,
             json!({"error": "operation identity mismatch"})
         );
+    }
+
+    /// `GET /api/fs/{*path}`, whose resolver sends each request down one of
+    /// three arms: the read of a file of the workspace, admitted at the
+    /// gate; the read of a file of a draft, under a pin and with no
+    /// admission; and the filesystem's download, which runs no operation of
+    /// the workspace.
+    mod read_row {
+        use std::sync::Mutex;
+
+        use super::*;
+        use crate::path_gate::endpoint::GetFsPath;
+        use crate::path_gate::files::{GetFsPathArms, GetFsPathInput, ReadFileQuery};
+        use crate::path_gate::http::{Assembly, Issued};
+        use crate::path_gate::op::{Admit, ReadDraft, ReadFile};
+        use crate::path_gate::witness::{BranchRecord, Effect, EffectRecord};
+        use crate::path_gate::Row;
+        use crate::route_authority::{Branch, TenantTable, Verb};
+        use crate::routes::files::FileRoot;
+
+        const READ: &str = "/api/fs/{*path}";
+
+        /// The whole body of `response`.
+        async fn body_of(response: Response) -> Vec<u8> {
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body")
+                .to_vec()
+        }
+
+        /// The file's text out of the JSON a read answers by default.
+        fn json_content(body: &[u8]) -> String {
+            let answer: Value = serde_json::from_slice(body).expect("a JSON answer");
+            answer["content"].as_str().expect("content").to_owned()
+        }
+
+        /// The file's text out of the frames of a streamed read.
+        fn framed_content(body: &[u8]) -> String {
+            std::str::from_utf8(body)
+                .expect("frames of text")
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("a JSON frame"))
+                .filter(|frame| frame["type"] == "chunk")
+                .map(|frame| frame["content"].as_str().expect("content").to_owned())
+                .collect()
+        }
+
+        /// The file's text out of a download, which is the file.
+        fn downloaded_content(body: &[u8]) -> String {
+            String::from_utf8(body.to_vec()).expect("a text file")
+        }
+
+        /// How the file's text is read out of the answer of one mode.
+        type Content = fn(&[u8]) -> String;
+
+        /// The modes of a read: what each adds to the query, and how the
+        /// file's text is read out of its answer.
+        fn modes() -> [(&'static str, &'static str, Content); 3] {
+            [
+                ("the default mode", "", json_content),
+                ("stream", "stream=1", framed_content),
+                ("download", "download=1", downloaded_content),
+            ]
+        }
+
+        /// `uri` with `mode` added to its query, where the mode adds
+        /// anything.
+        fn in_mode(uri: &str, mode: &str) -> String {
+            if mode.is_empty() {
+                uri.to_owned()
+            } else if uri.contains('?') {
+                format!("{uri}&{mode}")
+            } else {
+                format!("{uri}?{mode}")
+            }
+        }
+
+        /// The record of the request `issued` names taking `branch` of the
+        /// workspace's read row.
+        fn took(branch: Branch, issued: Issued) -> BranchRecord {
+            BranchRecord {
+                table: TenantTable::Workspace,
+                verb: Verb::Get,
+                path: READ,
+                branch,
+                nonce: issued.nonce,
+            }
+        }
+
+        /// The record of the request `issued` names pinning the draft
+        /// `name` under `id`, in `generation`.
+        fn pin_record(issued: Issued, generation: u64, name: &str, id: &str) -> EffectRecord {
+            EffectRecord {
+                nonce: issued.nonce,
+                generation,
+                effect: Effect::DraftPin {
+                    name: name.to_owned(),
+                    id: id.to_owned(),
+                },
+            }
+        }
+
+        /// A read of a file of the workspace, in each mode, takes the
+        /// Workspace arm on its row's ticket and admits once: a read over
+        /// the file's own key, in the generation the request was minted
+        /// in. It writes no effect record.
+        #[tokio::test]
+        async fn a_workspace_read_admits_its_path_once_in_every_mode() {
+            let (_cfg, root, state) = divert_app();
+            std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
+            let generation = state.gate.test_generation();
+            let log = state.gate.test_witness();
+            let mut admitted = Vec::new();
+            for (name, mode, content) in modes() {
+                let response = send(&state, "GET", &in_mode("/api/fs/note.md", mode), None).await;
+                assert_eq!(response.status(), StatusCode::OK, "{name}");
+                let issued = issued(&response);
+                assert!(issued.ticket, "{name}: the row holds a ticket");
+                assert_eq!(content(&body_of(response).await), "hello\n", "{name}");
+                assert_eq!(
+                    log.branches_of(issued.nonce),
+                    [took(Branch::Workspace, issued)],
+                    "{name}"
+                );
+                admitted.push(admission(Op::Read, &["note.md"], generation));
+                assert_eq!(
+                    admissions(&state),
+                    admitted,
+                    "{name}: one read of the file's key for each request"
+                );
+            }
+            assert_eq!(log.branches().len(), admitted.len());
+            assert_eq!(log.effects(), [], "a read of the workspace pins no draft");
+        }
+
+        /// A read of a file of a draft, in each mode, takes the Draft arm on
+        /// its row's ticket, pins the draft once, which it records under the
+        /// request's nonce in the generation the request was minted in, and
+        /// admits nothing at the gate. A file of the draft that is not text
+        /// is answered as its bytes under that same one pin.
+        #[tokio::test]
+        async fn a_draft_read_pins_its_draft_once_and_admits_nothing() {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let id = workspace.create_draft("d", "draft.md", "hello\n").unwrap();
+            let generation = state.gate.test_generation();
+            let log = state.gate.test_witness();
+            let uri = format!("/api/fs/d/draft.md?root=draft&draft_id={id}");
+            for (name, mode, content) in modes() {
+                let response = send(&state, "GET", &in_mode(&uri, mode), None).await;
+                assert_eq!(response.status(), StatusCode::OK, "{name}");
+                let issued = issued(&response);
+                assert!(issued.ticket, "{name}: the row holds a ticket");
+                assert_eq!(content(&body_of(response).await), "hello\n", "{name}");
+                assert_eq!(
+                    log.branches_of(issued.nonce),
+                    [took(Branch::Draft, issued)],
+                    "{name}"
+                );
+                assert_eq!(
+                    log.effects_of(issued.nonce),
+                    [pin_record(issued, generation, "d", &id)],
+                    "{name}: one pin of the draft, under the request's nonce"
+                );
+            }
+
+            let blob: [u8; 4] = [0, 159, 146, 150];
+            workspace
+                .draft_files()
+                .unwrap()
+                .create_bytes("d/blob.bin", &id, &blob)
+                .unwrap();
+            let uri = format!("/api/fs/d/blob.bin?root=draft&draft_id={id}");
+            let response = send(&state, "GET", &uri, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let issued = issued(&response);
+            assert_eq!(body_of(response).await, blob);
+            assert_eq!(
+                log.effects_of(issued.nonce),
+                [pin_record(issued, generation, "d", &id)],
+                "the read that found no text and the bytes it answered share one pin"
+            );
+
+            assert_eq!(log.branches().len(), 4);
+            assert_eq!(log.effects().len(), 4, "one pin for each request");
+            assert_eq!(admissions(&state), [], "a draft read admits no path");
+        }
+
+        /// A download of the filesystem takes the Filesystem arm and streams
+        /// the file from where the filesystem holds it, wherever that is:
+        /// inside the served workspace, inside another registered workspace
+        /// or outside both. It admits nothing at the tenant's gate and
+        /// writes no effect record.
+        #[tokio::test]
+        async fn a_filesystem_download_admits_nothing_wherever_its_path_lies() {
+            let (_cfg, root, state) = divert_app();
+            let other = TempDir::new().unwrap();
+            state.library.register_workspace(other.path()).unwrap();
+            let outside = TempDir::new().unwrap();
+            let log = state.gate.test_witness();
+            let mut taken = Vec::new();
+            for (place, dir) in [
+                ("inside the served workspace", root.path()),
+                ("inside another registered workspace", other.path()),
+                ("outside every workspace", outside.path()),
+            ] {
+                let file = dir.join("probe.bin");
+                std::fs::write(&file, place).unwrap();
+                let uri = format!("/api/fs{}?root=filesystem&download=1", file.display());
+                let response = send(&state, "GET", &uri, None).await;
+                assert_eq!(response.status(), StatusCode::OK, "{place}");
+                let issued = issued(&response);
+                assert!(
+                    issued.ticket,
+                    "{place}: the row holds a ticket, which this arm leaves unspent"
+                );
+                assert_eq!(body_of(response).await, place.as_bytes(), "{place}");
+                taken.push(took(Branch::Filesystem, issued));
+                assert_eq!(log.branches(), taken, "{place}");
+            }
+            assert_eq!(admissions(&state), [], "the download admits no path");
+            assert_eq!(log.effects(), []);
+        }
+
+        /// A HEAD of each arm is minted, resolved and run as its GET is: it
+        /// takes the same arm on a ticket of its own and leaves the same
+        /// records, one read admitted on the Workspace arm, one pin and no
+        /// admission on the Draft arm and nothing on the Filesystem arm, and
+        /// it is answered its GET's status with no body.
+        #[tokio::test]
+        async fn a_head_of_each_arm_admits_and_records_as_its_get_does() {
+            let (_cfg, root, state) = divert_app();
+            std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
+            let workspace = state.try_workspace().unwrap();
+            let id = workspace.create_draft("d", "draft.md", "hello\n").unwrap();
+            let outside = TempDir::new().unwrap();
+            let file = outside.path().join("probe.bin");
+            std::fs::write(&file, "probe").unwrap();
+            let generation = state.gate.test_generation();
+            let log = state.gate.test_witness();
+            for (branch, uri) in [
+                (Branch::Workspace, "/api/fs/note.md".to_owned()),
+                (
+                    Branch::Draft,
+                    format!("/api/fs/d/draft.md?root=draft&draft_id={id}"),
+                ),
+                (
+                    Branch::Filesystem,
+                    format!("/api/fs{}?root=filesystem&download=1", file.display()),
+                ),
+            ] {
+                let mut seen = Vec::new();
+                for method in ["GET", "HEAD"] {
+                    let before = admissions(&state).len();
+                    let response = send(&state, method, &uri, None).await;
+                    let status = response.status();
+                    let issued = issued(&response);
+                    let body = body_of(response).await;
+                    assert_eq!(
+                        body.is_empty(),
+                        method == "HEAD",
+                        "{method} of {branch:?}: a GET is answered a body and a HEAD none"
+                    );
+                    assert_eq!(
+                        log.branches_of(issued.nonce),
+                        [took(branch, issued)],
+                        "{method} of {branch:?}"
+                    );
+                    let effects: Vec<Effect> = log
+                        .effects_of(issued.nonce)
+                        .into_iter()
+                        .map(|record| {
+                            assert_eq!(record.generation, generation, "{method} of {branch:?}");
+                            record.effect
+                        })
+                        .collect();
+                    seen.push((
+                        status,
+                        issued.ticket,
+                        admissions(&state)[before..].to_vec(),
+                        effects,
+                    ));
+                }
+                let (admitted, effects) = match branch {
+                    Branch::Workspace => (
+                        vec![admission(Op::Read, &["note.md"], generation)],
+                        Vec::new(),
+                    ),
+                    Branch::Draft => (
+                        Vec::new(),
+                        vec![Effect::DraftPin {
+                            name: "d".to_owned(),
+                            id: id.clone(),
+                        }],
+                    ),
+                    _ => (Vec::new(), Vec::new()),
+                };
+                let expected = (StatusCode::OK, true, admitted, effects);
+                assert_eq!(
+                    seen,
+                    [expected.clone(), expected],
+                    "{branch:?}: (the status, a ticket held, the admissions, the effects) of the \
+                     GET and of the HEAD"
+                );
+            }
+        }
+
+        /// A read its resolver refuses was minted and held its row's ticket
+        /// when it was refused, and took no arm: a path that holds a NUL,
+        /// the filesystem root with no download asked, and a `draft_id`
+        /// with no draft root. Each leaves no branch record, admits nothing
+        /// and pins nothing.
+        #[tokio::test]
+        async fn a_read_refused_before_its_arm_records_no_branch_and_admits_nothing() {
+            let (_cfg, root, state) = divert_app();
+            std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
+            let log = state.gate.test_witness();
+            for (uri, refusal) in [
+                (
+                    "/api/fs/no%00te.md",
+                    chan_workspace::ChanError::PathEscape.to_string(),
+                ),
+                (
+                    "/api/fs/note.md?root=filesystem",
+                    "filesystem root is available only for transfers".to_owned(),
+                ),
+                (
+                    "/api/fs/note.md?draft_id=d-1",
+                    "draft_id requires root=draft".to_owned(),
+                ),
+            ] {
+                let response = send(&state, "GET", uri, None).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+                let issued = issued(&response);
+                assert!(
+                    issued.ticket,
+                    "{uri}: the request held its row's ticket when it was refused"
+                );
+                assert_eq!(body_json(response).await["error"], refusal, "{uri}");
+                assert_eq!(log.branches_of(issued.nonce), [], "{uri}");
+            }
+            assert_eq!(log.branches(), [], "a refused read takes no arm");
+            assert_eq!(admissions(&state), [], "a refused read admits nothing");
+            assert_eq!(log.effects(), [], "a refused read pins nothing");
+        }
+
+        /// The row a real GET of `uri` to `state`'s own read row yields:
+        /// minted by the row's mint and taken by the row's extractor, in a
+        /// handler registered at the row through a real assembly, which
+        /// hands its row out in place of resolving it.
+        async fn minted_row(state: &Arc<AppState>, uri: &str) -> Row<GetFsPath> {
+            let (handed, row) = tokio::sync::oneshot::channel();
+            let handed = Arc::new(Mutex::new(Some(handed)));
+            let capture = move |row: Row<GetFsPath>| {
+                let handed = Arc::clone(&handed);
+                async move {
+                    let handed = handed.lock().unwrap().take().expect("one request");
+                    let _ = handed.send(row);
+                }
+            };
+            let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+            let response = assembly
+                .get(READ, capture)
+                .with_state(Arc::clone(state))
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("infallible router");
+            assert_eq!(response.status(), StatusCode::OK);
+            row.await.expect("the handler took the row")
+        }
+
+        /// What the read row's handler binds of a request for `path` with
+        /// `query`.
+        fn read_input(path: &str, query: ReadFileQuery) -> GetFsPathInput {
+            GetFsPathInput {
+                path: path.to_owned(),
+                query,
+                headers: HeaderMap::new(),
+            }
+        }
+
+        /// The admit of a read of `note.md` that a real request to `state`'s
+        /// read row yields through the row's own resolver.
+        async fn file_admit(state: &Arc<AppState>) -> Admit<ReadFile> {
+            let row = minted_row(state, "/api/fs/note.md").await;
+            let input = read_input("note.md", ReadFileQuery::default());
+            match row.resolve(input).await {
+                GetFsPathArms::Workspace(admit) => admit,
+                _ => panic!("a read that names no root takes the Workspace arm"),
+            }
+        }
+
+        /// The admit of a read of the draft `d`'s primary file under `id`
+        /// that a real request to `state`'s read row yields through the
+        /// row's own resolver.
+        async fn draft_admit(state: &Arc<AppState>, id: &str) -> Admit<ReadDraft> {
+            let uri = format!("/api/fs/d/draft.md?root=draft&draft_id={id}");
+            let row = minted_row(state, &uri).await;
+            let query = ReadFileQuery {
+                root: Some(FileRoot::Draft),
+                draft_id: Some(id.to_owned()),
+                ..Default::default()
+            };
+            match row.resolve(read_input("d/draft.md", query)).await {
+                GetFsPathArms::Draft(admit) => admit,
+                _ => panic!("a read that names the draft root takes the Draft arm"),
+            }
+        }
+
+        /// Two tenants in one generation: a file read's admit one minted,
+        /// handed to the other's operation, is refused as an invariant
+        /// broken, with nothing admitted. The tenant's own admit, minted
+        /// the same way, reads the file under one admission.
+        #[tokio::test]
+        async fn a_file_read_refuses_an_admit_another_tenant_minted() {
+            let (_cfg, root, ours) = divert_app();
+            let (_their_cfg, _their_root, theirs) = divert_app();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            std::fs::write(root.path().join("note.md"), "ours\n").unwrap();
+            let foreign = file_admit(&theirs).await;
+            let response = top_level(ours.workspace.op_read_file(&ours, foreign)).await;
+            assert_identity_refused(response).await;
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+
+            let own = file_admit(&ours).await;
+            let response = top_level(ours.workspace.op_read_file(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_json(response).await["content"], "ours\n");
+            assert_eq!(
+                admissions(&ours),
+                [admission(Op::Read, &["note.md"], generation)]
+            );
+        }
+
+        /// A draft read's admit another tenant minted is refused with the
+        /// draft not pinned; the tenant's own pins the draft once and reads
+        /// its file.
+        #[tokio::test]
+        async fn a_draft_read_refuses_an_admit_another_tenant_minted() {
+            let (_cfg, _root, ours) = divert_app();
+            let (_their_cfg, _their_root, theirs) = divert_app();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let id = ours
+                .try_workspace()
+                .unwrap()
+                .create_draft("d", "draft.md", "ours\n")
+                .unwrap();
+            let foreign = draft_admit(&theirs, &id).await;
+            let response = top_level(ours.workspace.op_read_draft(&ours, foreign)).await;
+            assert_identity_refused(response).await;
+            assert_eq!(ours.gate.test_witness().effects(), []);
+            assert_eq!(theirs.gate.test_witness().effects(), []);
+
+            let own = draft_admit(&ours, &id).await;
+            let response = top_level(ours.workspace.op_read_draft(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_json(response).await["content"], "ours\n");
+            let effects: Vec<_> = ours
+                .gate
+                .test_witness()
+                .effects()
+                .into_iter()
+                .map(|record| (record.generation, record.effect))
+                .collect();
+            assert_eq!(
+                effects,
+                [(
+                    generation,
+                    Effect::DraftPin {
+                        name: "d".to_owned(),
+                        id,
+                    }
+                )]
+            );
+            assert_eq!(admissions(&ours), [], "a draft read admits no path");
+        }
     }
 
     /// A delete of a file moves it to the trash and admits once: a delete

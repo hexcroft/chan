@@ -10,16 +10,19 @@
 //! [`Row<E>`]: extraction refuses a context minted for any other row, or by
 //! any other tenant's mint, so the handler's signature, not the request,
 //! picks the operation its admit is for. The marker also says what the row
-//! holds of its context's ticket, and a row of one operation holds the
-//! ticket itself: consuming the row ([`Row::admit`]) is the one way to an
-//! admit of an HTTP request.
+//! holds of its context's ticket, and a row that may run a typed operation
+//! holds the ticket itself: consuming the row for an operation
+//! ([`Row::admit`], [`Row::admit_arm`]) is the one way to an admit of an
+//! HTTP request.
 //!
 //! A row whose effect has several arms is consumed by its endpoint's
 //! resolver ([`Row::resolve`]): the one implementation of
 //! [`resolver::Resolver`] for the marker, which only the HTTP side of the
 //! path gate can write. The resolver picks the arm from what the handler
 //! extracted of the request, and the row lets it out only through an arm
-//! its table states ([`Row::leave`]).
+//! its table states: with the admit of the arm's operation, for which the
+//! row's ticket is spent ([`Row::admit_arm`]), or, for an arm that runs
+//! none, with nothing ([`Row::leave`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -189,6 +192,24 @@ impl sealed::Bound for GetTerminalFsPath {
 }
 
 impl Endpoint for GetTerminalFsPath {}
+
+/// `GET /api/fs/{*path}` on a workspace tenant. Two of its arms run a typed
+/// operation, so its row holds a ticket.
+pub(crate) struct GetFsPath(());
+
+impl sealed::Bound for GetFsPath {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Get,
+            path: "/api/fs/{*path}",
+        },
+    )];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for GetFsPath {}
 
 /// `POST /api/index/rebuild` on a workspace tenant.
 pub(crate) struct PostIndexRebuild(());
@@ -691,21 +712,7 @@ impl<E: Resolves> Row<E> {
             )));
         }
         #[cfg(test)]
-        {
-            use super::super::witness::BranchRecord;
-
-            self.state
-                .workspace
-                .gate
-                .test_witness()
-                .branch(BranchRecord {
-                    table: self.table,
-                    verb: self.row.verb,
-                    path: self.row.path,
-                    branch,
-                    nonce: self.nonce,
-                });
-        }
+        self.record_branch(branch);
         Ok(())
     }
 }
@@ -727,11 +734,11 @@ fn unclassified_branch(table: TenantTable, row: RowKey, branch: Branch, nonce: N
     )
 }
 
-/// A row, consumed: what [`Row::admit`] hands over for the admit, with
-/// what the row's ticket held, which is consumed for it. Only this module
-/// builds one, its last field being private to it, and only from a row it
-/// extracted, so an admit of an HTTP request is always made from the ticket
-/// that request's mint issued.
+/// A row, consumed: what [`Row::admit`] and [`Row::admit_arm`] hand over
+/// for the admit, with what the row's ticket held, which is consumed for
+/// it. Only this module builds one, its last field being private to it,
+/// and only from a row it extracted, so an admit of an HTTP request is
+/// always made from the ticket that request's mint issued.
 pub(in crate::path_gate) struct Spent {
     pub(in crate::path_gate) table: TenantTable,
     /// The branch the row's resolver took; none for a row of one operation.
@@ -767,8 +774,79 @@ impl<E: SingleOp> Row<E> {
     }
 }
 
+impl<E: Resolves + sealed::Bound<Ticket = GateTicket>> Row<E> {
+    /// The admit of the operation `O` on `input`, for `branch`, an arm of
+    /// the row that runs `O`: the admit names the branch, and `input` is
+    /// what of the request the operation runs on. The row and its ticket
+    /// are consumed: a request admits once, down one arm.
+    ///
+    /// Refused, 500 `unclassified branch`, where the row's effect states no
+    /// arm for `branch`, states one that runs no typed operation, or states
+    /// one that runs another operation than `O`: the resolver took a way
+    /// out its row does not have, and the ticket is dropped unspent.
+    pub(in crate::path_gate) fn admit_arm<O: HttpOp>(
+        self,
+        branch: Branch,
+        input: O::Input,
+    ) -> Result<Admit<O>, Box<Response>> {
+        let admits = match self.effect.arm(branch) {
+            Some(ArmEffect::Gated(op) | ArmEffect::Pinned(op)) => op == O::ID,
+            Some(
+                ArmEffect::External(_)
+                | ArmEffect::Control
+                | ArmEffect::Forward
+                | ArmEffect::Refuse,
+            )
+            | None => false,
+        };
+        if !admits {
+            return Err(Box::new(unclassified_branch(
+                self.table, self.row, branch, self.nonce,
+            )));
+        }
+        #[cfg(test)]
+        self.record_branch(branch);
+        let GateTicket { binding, row } = self.ticket;
+        Ok(Admit::from_row(
+            Spent {
+                table: self.table,
+                branch: Some(branch),
+                nonce: self.nonce,
+                row,
+                gate: binding.gate,
+                generation: binding.generation,
+                _built_here: (),
+            },
+            input,
+        ))
+    }
+}
+
 #[cfg(test)]
-impl<E: SingleOp> Row<E> {
+impl<E: Endpoint> Row<E> {
+    /// Note in the tenant's witness log that the row is consumed for
+    /// `branch`. Both ways out of a row with several arms write it, each
+    /// once the row's table has said the branch is an arm that goes that
+    /// way.
+    fn record_branch(&self, branch: Branch) {
+        use super::super::witness::BranchRecord;
+
+        self.state
+            .workspace
+            .gate
+            .test_witness()
+            .branch(BranchRecord {
+                table: self.table,
+                verb: self.row.verb,
+                path: self.row.path,
+                branch,
+                nonce: self.nonce,
+            });
+    }
+}
+
+#[cfg(test)]
+impl<E: Endpoint + sealed::Bound<Ticket = GateTicket>> Row<E> {
     /// The row of `E` as a request to `state`'s tenant holds it once the
     /// row's mint has issued its context and the extractor has taken it: the
     /// endpoint's one row with the effect its table states, a fresh nonce,
@@ -800,12 +878,14 @@ mod tests {
     use std::any::TypeId;
 
     use axum::body::Body;
-    use axum::extract::Request;
-    use axum::http::Extensions;
+    use axum::extract::{Request, State};
+    use axum::http::{Extensions, HeaderMap};
     use axum::response::IntoResponse;
     use tower::ServiceExt;
 
+    use super::super::super::op::{ReadDraft, ReadFile, Source};
     use super::super::super::witness::BranchRecord;
+    use super::super::files::{GetFsPathInput, ReadFileQuery};
     use super::super::test_support::issued;
     use super::super::Assembly;
     use super::*;
@@ -853,6 +933,7 @@ mod tests {
             claim::<PostFsTransfer>("PostFsTransfer"),
             claim::<PostSessionConflictsResolve>("PostSessionConflictsResolve"),
             resolving::<GetTerminalFsPath>("GetTerminalFsPath"),
+            resolving::<GetFsPath>("GetFsPath"),
             claim::<PostReportsEnable>("PostReportsEnable"),
             claim::<PostReportsDisable>("PostReportsDisable"),
             claim::<PatchScreensaverState>("PatchScreensaverState"),
@@ -1327,6 +1408,243 @@ mod tests {
             );
         }
         assert_eq!(recorded.len(), 4);
+        assert_eq!(log.admissions(), [], "no way out of a row admits a path");
+    }
+
+    const READ: &str = "/api/fs/{*path}";
+
+    /// `GET /api/fs/{*path}` on a workspace tenant, whose arms are the read
+    /// of a file, which is gated, the read of a draft, which holds a pin,
+    /// and the filesystem's download. The marker is declared here, for one
+    /// test alone: its row holds its ticket, and its resolver takes the way
+    /// out of its row it is handed, for the branch it is handed.
+    struct ReadRow(());
+
+    impl sealed::Bound for ReadRow {
+        const ROWS: &'static [(TenantTable, RowKey)] = &[(
+            TenantTable::Workspace,
+            RowKey {
+                verb: Verb::Get,
+                path: READ,
+            },
+        )];
+        const SINGLE: Option<OpId> = None;
+        type Ticket = GateTicket;
+    }
+
+    impl Endpoint for ReadRow {}
+
+    /// A way out of a row.
+    #[derive(Clone, Copy, Debug)]
+    enum Exit {
+        /// With nothing, as an arm that runs no operation is taken.
+        Leave,
+        /// With the admit of a file's read.
+        ReadFile,
+        /// With the admit of a draft's read.
+        ReadDraft,
+    }
+
+    /// What a row let its resolver out with.
+    enum Out {
+        Left,
+        File(Admit<ReadFile>),
+        Draft(Admit<ReadDraft>),
+    }
+
+    /// What both reads run on, as a request that names nothing binds it.
+    fn read_input() -> GetFsPathInput {
+        GetFsPathInput {
+            path: String::new(),
+            query: ReadFileQuery::default(),
+            headers: HeaderMap::new(),
+        }
+    }
+
+    impl resolver::Resolver for ReadRow {
+        type Input = (Exit, Branch);
+        type Arms = Result<Out, Box<Response>>;
+
+        async fn resolve(row: Row<Self>, (exit, branch): (Exit, Branch)) -> Self::Arms {
+            match exit {
+                Exit::Leave => row.leave(branch).map(|()| Out::Left),
+                Exit::ReadFile => row
+                    .admit_arm::<ReadFile>(branch, read_input())
+                    .map(Out::File),
+                Exit::ReadDraft => row
+                    .admit_arm::<ReadDraft>(branch, read_input())
+                    .map(Out::Draft),
+            }
+        }
+    }
+
+    /// What an admit says of where it was minted, as its own tenant's
+    /// check of it hands that over: the admit's source and the generation
+    /// it was minted in.
+    #[derive(Clone)]
+    struct Minted {
+        source: Source,
+        expected: u64,
+    }
+
+    /// The answer for an admit a row let out: 200 carrying what the admit
+    /// says of its mint where `state`'s tenant takes it as its own for the
+    /// operation, and the tenant's refusal where it does not.
+    fn verified<O: TypedOp>(admit: Admit<O>, state: &AppState) -> Response {
+        match admit.verify(&state.workspace) {
+            Ok(admitted) => {
+                let mut response = StatusCode::OK.into_response();
+                response.extensions_mut().insert(Minted {
+                    source: admitted.source,
+                    expected: admitted.expected,
+                });
+                response
+            }
+            Err(refused) => refused.into_response(),
+        }
+    }
+
+    /// The answer to a read of the workspace's file row whose resolver
+    /// takes `exit` for `branch`: 204 where the row was left, 200 with the
+    /// admit's mint where the row let an admit out, and the row's refusal
+    /// where it let nothing out. The route is registered through a real
+    /// assembly, so the request passes the row's own mint.
+    async fn taken_through(state: &Arc<AppState>, exit: Exit, branch: Branch) -> Response {
+        let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+        let router = assembly.get(
+            READ,
+            move |row: Row<ReadRow>, State(tenant): State<Arc<AppState>>| async move {
+                match row.resolve((exit, branch)).await {
+                    Ok(Out::Left) => StatusCode::NO_CONTENT.into_response(),
+                    Ok(Out::File(admit)) => verified(admit, &tenant),
+                    Ok(Out::Draft(admit)) => verified(admit, &tenant),
+                    Err(refused) => *refused,
+                }
+            },
+        );
+        router
+            .with_state(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/fs/note.md")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible router")
+    }
+
+    /// A resolver comes out of its row with an admit only down an arm the
+    /// row's table states that runs the operation the admit is for, gated
+    /// or under a pin. The admit names the row, the branch and the
+    /// request's nonce, in the generation of the row's ticket, its tenant
+    /// takes it as its own for that operation, and the branch is recorded
+    /// under the nonce. An arm that runs another operation, an arm that
+    /// runs none and a branch the row has no arm for are answered 500
+    /// `unclassified branch` with no record, as is leaving the row through
+    /// an arm that runs an operation.
+    #[tokio::test]
+    async fn a_row_admits_only_down_an_arm_that_runs_the_operation_asked() {
+        let state = make_test_state(false);
+        let log = state.gate.test_witness();
+        let generation = state.gate.test_generation();
+        let mut recorded = Vec::new();
+        for (exit, branch, out) in [
+            // Each read down its own arm.
+            (Exit::ReadFile, Branch::Workspace, true),
+            (Exit::ReadDraft, Branch::Draft, true),
+            // Each read down the other's arm, which runs an operation, and
+            // not the one asked.
+            (Exit::ReadDraft, Branch::Workspace, false),
+            (Exit::ReadFile, Branch::Draft, false),
+            // The download's arm runs no operation: no admit comes out of
+            // it, and the row is left through it.
+            (Exit::ReadFile, Branch::Filesystem, false),
+            (Exit::ReadDraft, Branch::Filesystem, false),
+            (Exit::Leave, Branch::Filesystem, true),
+            // The arms that run an operation are not left.
+            (Exit::Leave, Branch::Workspace, false),
+            (Exit::Leave, Branch::Draft, false),
+            // An arm of the upload row, and none of this one.
+            (Exit::ReadFile, Branch::FsInside, false),
+        ] {
+            let name = format!("{exit:?} for {branch:?}");
+            let response = taken_through(&state, exit, branch).await;
+            let issued = issued(&response);
+            assert!(issued.ticket, "{name}: the row holds a ticket");
+            let status = response.status();
+            let minted = response.extensions().get::<Minted>().cloned();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .expect("body");
+            if out {
+                match exit {
+                    Exit::Leave => {
+                        assert_eq!(status, StatusCode::NO_CONTENT, "{name}");
+                        assert!(
+                            minted.is_none(),
+                            "{name}: a row that was left let an admit out"
+                        );
+                    }
+                    Exit::ReadFile | Exit::ReadDraft => {
+                        assert_eq!(status, StatusCode::OK, "{name}");
+                        let Some(Minted { source, expected }) = minted else {
+                            panic!("{name}: the row let no admit out");
+                        };
+                        let named = match source {
+                            Source::Http {
+                                table,
+                                row,
+                                branch,
+                                nonce,
+                            } => (table, row, branch, nonce, expected),
+                        };
+                        assert_eq!(
+                            named,
+                            (
+                                TenantTable::Workspace,
+                                RowKey {
+                                    verb: Verb::Get,
+                                    path: READ,
+                                },
+                                Some(branch),
+                                issued.nonce,
+                                generation,
+                            ),
+                            "{name}: (the table, the row, the branch, the nonce, the generation) \
+                             the admit names"
+                        );
+                    }
+                }
+                let record = BranchRecord {
+                    table: TenantTable::Workspace,
+                    verb: Verb::Get,
+                    path: READ,
+                    branch,
+                    nonce: issued.nonce,
+                };
+                assert_eq!(
+                    log.branches_of(issued.nonce),
+                    std::slice::from_ref(&record),
+                    "{name}"
+                );
+                recorded.push(record);
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+                assert_eq!(
+                    String::from_utf8_lossy(&body),
+                    r#"{"error":"unclassified branch"}"#,
+                    "{name}"
+                );
+                assert_eq!(log.branches_of(issued.nonce), [], "{name}");
+            }
+            assert_eq!(
+                log.branches(),
+                recorded,
+                "{name}: a record of a branch no row let out, or one lost"
+            );
+        }
+        assert_eq!(recorded.len(), 3);
         assert_eq!(log.admissions(), [], "no way out of a row admits a path");
     }
 }

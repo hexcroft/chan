@@ -23,9 +23,11 @@ use crate::route_authority::{Branch, OpId, TenantTable, Verb};
 
 /// One branch a row's resolver took: the row, by its table and key, and
 /// the branch. It is written where the row is consumed for the branch
-/// ([`Row::leave`](super::Row::leave)), once the row's table has said the
-/// branch is an arm the resolver may take that way. A row that refuses the
-/// branch, and a request refused before its resolver took one, leave none.
+/// ([`Row::leave`](super::Row::leave),
+/// [`Row::admit_arm`](super::Row::admit_arm)), once the row's table has
+/// said the branch is an arm the resolver may take that way. A row that
+/// refuses the branch, and a request refused before its resolver took one,
+/// leave none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BranchRecord {
     pub(crate) table: TenantTable,
@@ -65,6 +67,9 @@ pub(crate) enum Effect {
         setting: &'static str,
         value: String,
     },
+    /// A pin of a draft, by its name and the lifetime id it was pinned
+    /// under: what an operation reads the draft's files under.
+    DraftPin { name: String, id: String },
 }
 
 /// Where an operation that admits no path is: between its checks

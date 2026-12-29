@@ -14,7 +14,7 @@ use std::sync::{Arc, Weak};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use super::http::files::{ConflictResolutionBody, DeleteFileQuery};
+use super::http::files::{ConflictResolutionBody, DeleteFileQuery, GetFsPathInput};
 use super::http::{Nonce, RowKey, Spent};
 #[cfg(test)]
 use super::witness::Step;
@@ -290,6 +290,36 @@ impl sealed::Http for DownloadSemanticModel {}
 
 #[cfg(feature = "embeddings")]
 impl HttpOp for DownloadSemanticModel {}
+
+/// Read a file of the workspace, on the path the request names, its query
+/// and its headers.
+pub(crate) struct ReadFile(());
+
+impl sealed::Sealed for ReadFile {}
+
+impl TypedOp for ReadFile {
+    const ID: OpId = OpId::ReadFile;
+    type Input = GetFsPathInput;
+}
+
+impl sealed::Http for ReadFile {}
+
+impl HttpOp for ReadFile {}
+
+/// Read a file of a draft under a pin of the draft, on the path the request
+/// names, its query and its headers.
+pub(crate) struct ReadDraft(());
+
+impl sealed::Sealed for ReadDraft {}
+
+impl TypedOp for ReadDraft {
+    const ID: OpId = OpId::ReadDraft;
+    type Input = GetFsPathInput;
+}
+
+impl sealed::Http for ReadDraft {}
+
+impl HttpOp for ReadDraft {}
 
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
