@@ -46,6 +46,7 @@ import {
   conflictDialog,
   DOC_SAVE_SENTENCES,
   forceReloadFromDisk,
+  isDirty,
   isLocalUnflushed,
   reloadConflictedTab,
   reloadTabFromDisk,
@@ -816,6 +817,164 @@ describe("the background a board shows once a write of its text covers a pick th
   });
 });
 
+describe("the background a board shows once a write of its text that names the authority's own background covers a pick that waited behind a stroke", () => {
+  /// The tab turned read only and writable again, as its host reports it.
+  function turnReadOnlyAndBack(tab: FileTab, session: SceneSession): void {
+    applyFsWritable(tab.id, false);
+    session.tabTurnedReadOnly();
+    applyFsWritable(tab.id, true);
+  }
+
+  /// A stroke's push on the wire of a live board, red picked to wait behind it, then the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held by a files route that answers it as taken by a session that cannot write the file, naming version 7. The tab turns read only and writable again, the authority's snapshot at `healAt` (6 unless named) naming `held` (white unless named) heals the session and hands the board red over it, and the grid is picked where `grid`. The board, its socket, and the write's answer let in, which ends the save.
+  async function whiteHeldOverQueuedRed(tab: FileTab, how: { grid: boolean; held?: WireAppState; healAt?: number }): Promise<{ canvas: FakeCanvas; sock: FakeSceneSocket; answer(): Promise<void> }> {
+    const route = filesRoute(UNFLUSHED, true);
+    const { session, canvas, sock } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    pick(canvas, RED);
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: the stroke's push is on the wire and red waits behind it")
+      .toEqual({ pushed: [undefined], queued: true });
+    session.degrade();
+    pick(canvas, WHITE);
+    readTab(tab.id)!.content = DISK_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: DISK_TEXT }]);
+    turnReadOnlyAndBack(tab, session);
+    sock.frame(sceneSnapshot([], { path: A, appState: how.held ?? WHITE, version: how.healAt ?? 6 }));
+    expect(canvas.snapshots.at(-1)?.appState, "fixture: the snapshot hands the board red").toEqual({ ...(how.held ?? WHITE), ...RED });
+    if (how.grid) pick(canvas, GRID);
+    return {
+      canvas,
+      sock,
+      async answer() {
+        route.release();
+        await vi.advanceTimersByTimeAsync(0);
+        await saving;
+        expect(readTab(tab.id)!.saved, "fixture: the write is taken").toBe(DISK_TEXT);
+      },
+    };
+  }
+
+  /// The write's own update at version 7: the stroke it changed, and no appState, since its text named the background the authority held.
+  const ownUpdate = { type: "update", version: 7, elements: [sceneElement("stroke")] };
+
+  /// The stroke's push challenged and acked, the push that waited acked where `grid` (it sends the grid), and a clean flush; then a peer's stroke.
+  function drainThenPeer(sock: FakeSceneSocket, grid: boolean): void {
+    sock.frame({ type: "retry-push", replace: "7" });
+    sock.frame({ type: "push-ok", changed: true, version: 8 });
+    if (grid) sock.frame({ type: "push-ok", changed: true, version: 9 });
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "11000" });
+    sock.frame({ type: "update", version: grid ? 10 : 9, elements: [sceneElement("peer")] });
+  }
+
+  /// The appState of each update the board was handed from the `from`th on, what was pushed, and what the tab holds.
+  const endFrom = (tab: FileTab, canvas: FakeCanvas, sock: FakeSceneSocket, from: number) => ({
+    handed: canvas.updates.slice(from).map((u) => u.appState),
+    sent: pushedOn(sock),
+    redPushes: redPushes(),
+    red: readTab(tab.id)!.content.includes(RED.viewBackgroundColor),
+    savedRed: readTab(tab.id)!.saved.includes(RED.viewBackgroundColor),
+    dirty: isDirty(readTab(tab.id)!),
+  });
+
+  test.each([
+    ["", "", false, WHITE, [undefined, undefined]],
+    [" and the grid picked", " with the grid", true, { ...WHITE, ...GRID }, [undefined, undefined, { ...WHITE, ...GRID }]],
+  ] as const)("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again and the authority's snapshot healing the session%s; the write taken by a session that cannot write the file, naming the version it holds, before its own update, which names no appState, then the pushes acked and flushed and a peer's stroke: the board is handed nothing until that update, white%s at it and no appState at the peer's stroke, no push carries red, and the tab reads saved with no red in its text or its saved text", async (_picked, _shown, grid, shown, sent) => {
+    const tab = installBoard();
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid });
+    const from = canvas.updates.length;
+    await answer();
+    const beforeUpdate = canvas.updates.slice(from).map((u) => u.appState);
+    sock.frame(ownUpdate);
+    drainThenPeer(sock, grid);
+
+    expect({ beforeUpdate, ...endFrom(tab, canvas, sock, from) }).toEqual({
+      beforeUpdate: [],
+      handed: [shown, undefined],
+      sent,
+      redPushes: 0,
+      red: false,
+      savedRed: false,
+      dirty: false,
+    });
+  });
+
+  test.each([
+    ["", "", false, WHITE, [undefined, undefined]],
+    [" and the grid picked", " with the grid", true, { ...WHITE, ...GRID }, [undefined, undefined, { ...WHITE, ...GRID }]],
+  ] as const)("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again and the authority's snapshot healing the session%s; the write's own update, which names no appState, before the write is taken by a session that cannot write the file, naming the version it holds, then the pushes acked and flushed and a peer's stroke: the board is handed no appState at that update, white%s at the answer and no appState at the peer's stroke, no push carries red, and the tab reads saved with no red in its text or its saved text (control)", async (_picked, _shown, grid, shown, sent) => {
+    const tab = installBoard();
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid });
+    const from = canvas.updates.length;
+    sock.frame(ownUpdate);
+    await answer();
+    drainThenPeer(sock, grid);
+
+    expect(endFrom(tab, canvas, sock, from)).toEqual({
+      handed: [undefined, shown, undefined],
+      sent,
+      redPushes: 0,
+      red: false,
+      savedRed: false,
+      dirty: false,
+    });
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again and the authority's snapshot healing the session names a peer's green; the write taken by a session that cannot write the file, naming the version it holds, before a peer's stroke and the write's own update, which names white: the board is handed no appState at the peer's stroke and white at the write's update, and never green (control)", async () => {
+    const tab = installBoard();
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid: false, held: GREEN, healAt: 5 });
+    const from = canvas.updates.length;
+    await answer();
+    sock.frame({ type: "update", version: 6, elements: [sceneElement("peer")] });
+    sock.frame({ type: "update", version: 7, elements: [sceneElement("stroke")], appState: WHITE });
+
+    expect(canvas.updates.slice(from).map((u) => u.appState)).toEqual([undefined, WHITE]);
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again and the authority's snapshot healing the session; the write taken by a session that cannot write the file, naming the version it holds, before another snapshot of the authority's below that version, as a resolution in any window sends one, and the write's own update, which names no appState: the board is handed white by that snapshot and no appState by the update (control)", async () => {
+    const tab = installBoard();
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid: false, healAt: 5 });
+    const snapshots = canvas.snapshots.length;
+    const updates = canvas.updates.length;
+    await answer();
+    sock.frame(sceneSnapshot([], { path: A, appState: WHITE, version: 6 }));
+    sock.frame(ownUpdate);
+
+    expect({ snapshots: canvas.snapshots.slice(snapshots).map((s) => s.appState), updates: canvas.updates.slice(updates).map((u) => u.appState) })
+      .toEqual({ snapshots: [WHITE], updates: [undefined] });
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again and the authority's snapshot healing the session; the write taken by a session that cannot write the file, naming the version it holds, before the stroke's ack; then green picked, whose push is on the wire as the write's own update, which names no appState, comes, and green acked: a peer's later stroke hands the board no appState (control)", async () => {
+    const tab = installBoard();
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid: false, healAt: 5 });
+    await answer();
+    sock.frame({ type: "push-ok", changed: true, version: 6 });
+    pick(canvas, GREEN);
+    expect(pushedOn(sock).at(-1), "fixture: green's push is on the wire").toEqual(GREEN);
+    const from = canvas.updates.length;
+    sock.frame(ownUpdate);
+    sock.frame({ type: "push-ok", changed: true, version: 8 });
+    sock.frame({ type: "update", version: 9, elements: [sceneElement("peer")] });
+
+    expect(canvas.updates.slice(from).map((u) => u.appState)).toEqual([undefined, undefined]);
+  });
+
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again and the authority's snapshot healing the session; the write taken by a session that cannot write the file, naming the version it holds, then Reload from disk taking the disk's green scene through the session before the write's own update, which names no appState: the board is handed no appState by that update (control)", async () => {
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue({ ...TOOK_DISK, content: drawing(GREEN), authority_version: 8 });
+    const tab = installBoard();
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid: false });
+    await answer();
+    await reloadFromDisk(tab);
+    const from = canvas.updates.length;
+    sock.frame(ownUpdate);
+
+    expect({ resolved: resolve.mock.calls.map((c) => c[1]), handed: canvas.updates.slice(from).map((u) => u.appState) })
+      .toEqual({ resolved: ["reload"], handed: [undefined] });
+  });
+});
+
 describe("a pick that waited behind a stroke as the tab turned read only and writable again, once the board's socket is lost or a move on its way is heard", () => {
   /// The tab turned read only and writable again, as its host reports it.
   function turnReadOnlyAndBack(tab: FileTab, session: SceneSession): void {
@@ -1419,6 +1578,19 @@ describe("a board's background pick acked after the board left for Source", () =
     await failReload();
 
     expect(handed).toEqual(GREEN);
+  });
+
+  test("a pick whose push is out as the board leaves for Source, the board back on its canvas with a Reload from disk out, so that the new session offers nothing, and its first snapshot naming the authority's white from before that push landed; the kept socket's ack and flush, then the new socket's update for a peer's red and the update for that push, which names no appState since the authority already held red: from the ack on the board is handed red and never white (control)", async () => {
+    const tab = installBoard();
+    const { canvas, sock, back, updates, failReload } = await backWithOfferHeld(tab);
+    ackedAndFlushed(sock);
+    back.frame({ type: "update", version: 1, elements: [], appState: RED });
+    back.frame({ type: "update", version: 2, elements: [sceneElement("picked")] });
+    const handed = canvas.updates.slice(updates).map((u) => u.appState).filter((appState) => appState !== undefined);
+    await failReload();
+
+    expect({ shown: handed.at(-1), other: handed.filter((appState) => appState.viewBackgroundColor !== RED.viewBackgroundColor) })
+      .toEqual({ shown: RED, other: [] });
   });
 
   test("a pick whose push is out as the board leaves for Source, the board back on its canvas offering it again and the grid picked to wait behind that offer; a Reload from disk through the session still out as the session degrades and another key is picked; the kept socket's ack and flush, then the offer's ack, which holds the push that waited for the Reload's answer, and a peer's newer background: once the Reload fails, the push that waited carries the peer's background with the grid and nothing of the acked pick", async () => {

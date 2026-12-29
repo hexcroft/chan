@@ -1215,6 +1215,13 @@ export class SceneSession {
   /// shows such a key at a value the authority may never take, until a
   /// retirement ends it there (`reconcileRetiredOverlay`).
   private maskedAppStateKeys = new Set<string>();
+  /// The scene version at whose frame the board is owed the scene's
+  /// appState: a retirement ended a masked key while the appState held was
+  /// older than the version the retirement is judged by, and left the hand
+  /// to the frame of that version (`reconcileRetiredOverlay`), which makes
+  /// it whether or not it names an appState (`onUpdate`). Null with no hand
+  /// owed.
+  private owedAppStateVersion: number | null = null;
   /// The socket the last snapshot came on. Every dial answers with a
   /// snapshot taken when that socket attached, so until the current socket's
   /// own has landed, a push would be applied after it and handed back by it
@@ -1528,6 +1535,7 @@ export class SceneSession {
   endAppStateClaim(): void {
     this.narrowAppStateClaim(null);
     this.maskedAppStateKeys.clear();
+    this.owedAppStateVersion = null;
     if (this.queued !== null) {
       this.queued.appState = null;
       this.queued.claim = null;
@@ -2642,8 +2650,13 @@ export class SceneSession {
   /// appState again, what is left of the overlay laid over the authority's.
   /// That is the authority's only when the frame that set it is at or past
   /// the version the write's answer named; otherwise the frame of that
-  /// version is still on its way and hands the scene's appState itself, and
-  /// handing the older one now would show a value the authority has left.
+  /// version is still on its way, and handing the older one now would show
+  /// a value the authority has left. The hand is then owed to that frame
+  /// (`owedAppStateVersion`), which makes it whether or not it names an
+  /// appState: the server names none where the write named the appState it
+  /// already held, and the key the board shows at this window's value would
+  /// stay there. A hand made at once pays one owed to a frame at or before
+  /// the version of the appState held.
   ///
   /// A retirement at the ack of a push an earlier session of the life kept
   /// on its socket is judged by the version that ack names (`ackVersion`)
@@ -2651,8 +2664,8 @@ export class SceneSession {
   /// one this session's own frames left, which that ack does not move. A
   /// frame older than the ack predates the acked push, and handing its
   /// appState would show a value that push replaced until this session's
-  /// socket brings the update for it, which hands the scene's appState
-  /// itself.
+  /// socket brings the update for it, to which the hand is owed in the same
+  /// way.
   private reconcileRetiredOverlay(before: WireAppState, ackVersion: number | undefined): void {
     const after: WireAppState = { ...this.queued?.claim, ...this.appStateClaim };
     let masked = false;
@@ -2663,7 +2676,14 @@ export class SceneSession {
     if (!masked || !this.canvasAdopted || !this.haveSnapshot) return;
     const current = this.tab.authorityVersion == null || this.shadowAppStateVersion == null || this.shadowAppStateVersion >= this.tab.authorityVersion;
     const currentAtAck = ackVersion !== undefined && this.shadowAppStateVersion !== null && this.shadowAppStateVersion >= ackVersion;
-    if (ackVersion === undefined ? !current : !currentAtAck) return;
+    if (ackVersion === undefined ? !current : !currentAtAck) {
+      const target = ackVersion ?? this.tab.authorityVersion!;
+      this.owedAppStateVersion = Math.max(this.owedAppStateVersion ?? target, target);
+      return;
+    }
+    if (this.owedAppStateVersion !== null && this.shadowAppStateVersion !== null && this.owedAppStateVersion <= this.shadowAppStateVersion) {
+      this.owedAppStateVersion = null;
+    }
     // The board takes it in place of its own (`noteOffer`).
     this.offeredAppState = null;
     this.binding?.applyUpdate({ elements: [], appState: this.sceneAppState() });
@@ -3156,6 +3176,7 @@ export class SceneSession {
     this.echoedOnSocket = false;
     this.shadowAppStateVersion = null;
     this.maskedAppStateKeys.clear();
+    this.owedAppStateVersion = null;
     const optIn = this.boardDial();
     // A board that follows a move dials its current phase.
     const path = this.record.follow?.target ?? this.path;
@@ -3236,6 +3257,7 @@ export class SceneSession {
     this.clearAttachTimer();
     this.shadowAppStateVersion = null;
     this.maskedAppStateKeys.clear();
+    this.owedAppStateVersion = null;
     this.ws = null;
     this.releaseUnaccepted();
     this.clearPushInFlight("unresolved");
@@ -3403,10 +3425,12 @@ export class SceneSession {
         this.pushInFlight = false;
         // The authority holds the appState its push sent, and the ack is its
         // answer for the claim that appState carried. A claim that a key
-        // joined since is another and stands.
+        // joined since is another and stands. The board shows that appState,
+        // so a hand owed to a frame at or before the ack's version is paid.
         if (this.unacked?.appState != null) {
           this.shadowAppState = this.unacked.appState;
           this.shadowAppStateVersion = f.version;
+          if (this.owedAppStateVersion !== null && f.version >= this.owedAppStateVersion) this.owedAppStateVersion = null;
         }
         // The keys it carried show on the board at the authority's values.
         for (const key of Object.keys(this.unacked?.claim ?? {})) this.maskedAppStateKeys.delete(key);
@@ -3670,6 +3694,10 @@ export class SceneSession {
       this.cursors.set(c.id, { w: c.w, x: c.x, y: c.y, tool: c.tool, selected: c.selected });
     }
     this.mirror();
+    // The scene's appState laid here pays a hand owed to a frame past it
+    // (`reconcileRetiredOverlay`): a later frame that moves the authority's
+    // appState names the new one, which is read as any update's is.
+    if (this.wireAppState() === null) this.owedAppStateVersion = null;
     if (this.binding) {
       this.replayToBinding(
         this.binding,
@@ -3743,19 +3771,26 @@ export class SceneSession {
     // With none of this window's on the wire, the appState held is the
     // authority's at this version, an update that names none included.
     if (this.wireAppState() === null) this.shadowAppStateVersion = f.version;
+    // A retirement left the board the scene's appState owed to the frame at
+    // its version (`reconcileRetiredOverlay`): the first update at or past
+    // that version hands it, whether or not it names an appState.
+    const owed = this.wireAppState() === null && this.owedAppStateVersion !== null && f.version >= this.owedAppStateVersion;
+    if (owed) this.owedAppStateVersion = null;
     for (const el of f.elements) this.foldIntoShadow(el);
     if (taken) {
       this.shadowAppState = f.appState!;
       // The board takes it in place of its own (`noteOffer`).
       this.offeredAppState = null;
       this.maskOverlay();
+    } else if (owed) {
+      this.offeredAppState = null;
     }
     if (f.files !== undefined) this.shadowFiles = { ...this.shadowFiles, ...f.files };
     this.serverDirty = true;
     this.handedUnwritten = true;
     this.binding?.applyUpdate({
       elements: f.elements,
-      appState: taken ? this.sceneAppState() : undefined,
+      appState: taken || owed ? this.sceneAppState() : undefined,
       files: f.files,
     });
     this.checkFlushWaiters();
