@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use chan_workspace::{Position, TeamConfig, Workspace};
 use portable_pty::PtySize;
@@ -20,6 +19,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::desktop_window_ops::{CloseOpPolicy, CloseOutcome, DesktopWindowOp};
 use crate::handover_bus::{HandoverBus, HandoverReply};
+use crate::path_gate::control::abs_to_workspace_rel;
+use crate::path_gate::control::WorkspaceRelError;
 use crate::session_presence::{HandoverError, ParticipantState, SessionRegistry};
 use crate::state::{AppState, StateAccessError, WorkspaceCell};
 use crate::terminal_sessions::Registry as TerminalRegistry;
@@ -54,7 +55,7 @@ use chan_shell::{
 // command string the SPA's `handleWindowCommand` matches on.
 #[derive(Debug, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
-enum WindowCommand {
+pub(crate) enum WindowCommand {
     SessionIdentify {
         request_id: String,
     },
@@ -299,7 +300,7 @@ enum WindowCommand {
 /// `open_survey` pushed it: the spec under `survey`, and `tabName` when the
 /// survey targets one terminal (absent for a group survey's window-wide slot).
 #[derive(Debug, Serialize)]
-struct SurveySyncEntry {
+pub(crate) struct SurveySyncEntry {
     survey: SurveySpec,
     #[serde(rename = "tabName", skip_serializing_if = "Option::is_none")]
     tab_name: Option<String>,
@@ -307,7 +308,7 @@ struct SurveySyncEntry {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum SurveyCloseReason {
+pub(crate) enum SurveyCloseReason {
     Cancelled,
     TimedOut,
     AnsweredElsewhere,
@@ -320,7 +321,7 @@ enum SurveyCloseReason {
 /// config grid coordinate when the spawn honors the config layout (absent in
 /// tabs mode, where every member stacks in one pane).
 #[derive(Debug, Clone, Serialize)]
-struct SpawnedMember {
+pub(crate) struct SpawnedMember {
     tab_name: String,
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1425,53 +1426,20 @@ where
                 Ok(workspace) => workspace,
                 Err(message) => return ControlResponse::Error { message },
             };
-            // A path that leaves this workspace is not an error, it is a
-            // routing fact: the machine that owns it is already serving a
-            // surface that can show it. Probed BEFORE the connected-window
-            // check, because the escape goes to a different window than the
-            // caller's, and before any resolution, which is the standalone
-            // tenant's job -- a workspace tenant never learns what a machine
-            // path means.
-            match route_open_if_outside_workspace(
-                unserve,
-                workspace.root(),
-                &path,
-                &window_id,
-                focus,
-                chan_library::MissingPath::Create,
-                session_registry,
-                events_tx,
+            into_response(
+                crate::path_gate::control::open_for_control(
+                    &workspace,
+                    unserve,
+                    || app_state.get()?.upgrade(),
+                    &window_id,
+                    &path,
+                    destination,
+                    focus,
+                    session_registry,
+                    events_tx,
+                )
+                .await,
             )
-            .await
-            {
-                Ok(Some(routed)) => {
-                    return ControlResponse::Ok {
-                        message: routed.message,
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return ControlResponse::Error {
-                        message: error.to_string(),
-                    }
-                }
-            }
-            if let Err(message) = require_connected_window(session_registry, &window_id) {
-                return ControlResponse::Error { message };
-            }
-            let result = open_path(
-                &workspace,
-                || app_state.get()?.upgrade(),
-                &window_id,
-                &path,
-                destination,
-                focus,
-                chan_library::MissingPath::Create,
-                session_registry,
-                events_tx,
-            )
-            .await;
-            into_response(result.map_err(|error| error.message))
         }
         ControlRequest::OpenGraphLink {
             window_id,
@@ -5110,7 +5078,7 @@ pub(crate) fn session_identify_sync_frame(
 /// The `terminal_broadcast` frame for `POST /api/terminals/{session}/broadcast`,
 /// the one chan-server route that sends a window command on `events_tx`
 /// itself (`POST /api/open` also produces window commands, but it hands
-/// the build and the send to `open_path` and `open_graph_link` here). Going
+/// the build and the send to `queue_open` and `open_graph_link` here). Going
 /// through the typed frame keeps it on the `type, window_id` prefix the `/ws`
 /// pump scans, so it reaches the owning window's socket and no other.
 pub(crate) fn terminal_broadcast_frame(
@@ -5134,7 +5102,7 @@ pub(crate) fn terminal_broadcast_frame(
 /// (`resolveWindowCommandDestination` in store.svelte.ts) but not in the CLI's
 /// exit code, since the opener has already returned; making it CLI-visible
 /// would take a blocking round-trip like `pane_round_trip`.
-fn send_window_command_if_live(
+pub(crate) fn send_window_command_if_live(
     session_registry: &SessionRegistry,
     window_id: &str,
     command: WindowCommand,
@@ -5205,7 +5173,8 @@ fn open_graph(
 /// Category 1: open a graph tab from a serialized `chan://graph?...` link.
 /// The SPA owns the graph-link parser already, so the control socket forwards
 /// the exact link instead of duplicating query decoding server-side.
-/// pub(crate): shared with `routes::open` like [`open_path`].
+/// pub(crate): shared with `routes::open`, as [`queue_open`] is with the
+/// workspace's open of a path ([`crate::path_gate::control`]).
 pub(crate) fn open_graph_link(
     window_id: &str,
     link: &str,
@@ -5829,243 +5798,6 @@ fn term_list(registry: &TerminalRegistry, windows: &[WindowRecord]) -> Result<St
     serde_json::to_string(&payload).map_err(|e| format!("encode terminal list: {e}"))
 }
 
-/// The control socket reports a sentence. HTTP also carries the file route's
-/// exact refusal, including its retry hint and error code.
-#[derive(Debug)]
-pub(crate) struct OpenError {
-    message: String,
-    response: Box<Response>,
-}
-
-impl OpenError {
-    fn with_response(message: impl Into<String>, response: Response) -> Self {
-        Self {
-            message: message.into(),
-            response: Box::new(response),
-        }
-    }
-
-    /// The socket reports the route's own sentence, so the gate's busy
-    /// answer, descriptor pressure and a failed look at the folders stay
-    /// apart. The body is the small JSON error a file route builds.
-    async fn admission(response: Response) -> Self {
-        let (parts, body) = response.into_parts();
-        let bytes = axum::body::to_bytes(body, usize::MAX)
-            .await
-            .unwrap_or_default();
-        let message = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|body| Some(body.get("error")?.as_str()?.to_owned()))
-            .unwrap_or_else(|| format!("cannot admit file creation: {}", parts.status));
-        let response = Response::from_parts(parts, axum::body::Body::from(bytes));
-        Self::with_response(message, response)
-    }
-
-    fn frozen() -> Self {
-        Self::with_response(
-            crate::error::WORKSPACE_BUSY,
-            crate::routes::editors_frozen_response("create"),
-        )
-    }
-
-    fn create(rel: &str, error: chan_workspace::ChanError) -> Self {
-        let message = format!("create {rel}: {error}");
-        match error {
-            // The launcher's Open refuses a binary name with a 400.
-            chan_workspace::ChanError::NotEditableText(_) => message.into(),
-            _ => Self::with_response(message, crate::error::err_from(&error)),
-        }
-    }
-}
-
-impl From<String> for OpenError {
-    fn from(message: String) -> Self {
-        let response = crate::error::err(axum::http::StatusCode::BAD_REQUEST, message.clone());
-        Self::with_response(message, response)
-    }
-}
-
-impl From<crate::routes::BlockingTaskFailed> for OpenError {
-    fn from(failed: crate::routes::BlockingTaskFailed) -> Self {
-        Self::with_response("open task failed", failed.into_response())
-    }
-}
-
-impl IntoResponse for OpenError {
-    fn into_response(self) -> Response {
-        *self.response
-    }
-}
-
-/// The same content sniff as the editor's read route, both at first look
-/// and when someone else has created the file we were about to create.
-fn existing_open_target(workspace: &Workspace, rel: &str) -> chan_workspace::Result<OpenTarget> {
-    if workspace.stat(rel)?.is_dir {
-        Ok(OpenTarget::Browser(rel.to_owned()))
-    } else if chan_workspace::fs_ops::is_editable_text(rel) || workspace.sniff_is_text(rel) {
-        Ok(OpenTarget::Editor(rel.to_owned()))
-    } else {
-        Ok(OpenTarget::Reveal {
-            dir: parent_rel(rel),
-            select: rel.to_owned(),
-        })
-    }
-}
-
-/// Shared by `POST /api/open` and `cs open`. Only a missing file that the
-/// caller wants created needs a live tenant and a path admission.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_path(
-    workspace: &Arc<Workspace>,
-    state: impl FnOnce() -> Option<Arc<AppState>>,
-    window_id: &str,
-    requested: &Path,
-    destination: Option<TabDestination>,
-    focus: bool,
-    missing: chan_library::MissingPath,
-    session_registry: &Arc<SessionRegistry>,
-    events_tx: &broadcast::Sender<String>,
-) -> Result<String, OpenError> {
-    enum Plan {
-        Open(OpenTarget),
-        Create(String),
-    }
-    let plan = crate::routes::run_blocking("open", {
-        let workspace = Arc::clone(workspace);
-        let requested = requested.to_owned();
-        move || {
-            let rel =
-                abs_to_workspace_rel(workspace.root(), &requested).map_err(|e| e.to_string())?;
-            if rel.is_empty() {
-                return Ok(Plan::Open(OpenTarget::Root));
-            }
-            let rel = crate::routes::session_path(&rel).map_err(|e| e.to_string())?;
-            match existing_open_target(&workspace, &rel) {
-                Ok(target) => Ok(Plan::Open(target)),
-                Err(chan_workspace::ChanError::NotFound(_))
-                    if missing == chan_library::MissingPath::Create =>
-                {
-                    Ok(Plan::Create(rel))
-                }
-                Err(error) => Err(format!("cannot open {rel}: {error}")),
-            }
-        }
-    })
-    .await??;
-    match plan {
-        Plan::Open(target) => queue_open(
-            target,
-            window_id,
-            destination,
-            focus,
-            session_registry,
-            events_tx,
-        )
-        .map_err(OpenError::from),
-        Plan::Create(rel) => {
-            let state = state().ok_or_else(|| crate::error::WORKSPACE_BUSY.to_owned())?;
-            let workspace = Arc::clone(workspace);
-            let window_id = window_id.to_owned();
-            let session_registry = Arc::clone(session_registry);
-            let events_tx = events_tx.clone();
-            // Once we start creating a file, a disconnect must not leave
-            // the command that opens it behind.
-            crate::routes::run_to_end("open", async move {
-                let target = create_for_open(&state, workspace, rel, &window_id).await?;
-                queue_open(
-                    target,
-                    &window_id,
-                    destination,
-                    focus,
-                    &session_registry,
-                    &events_tx,
-                )
-                .map_err(OpenError::from)
-            })
-            .await?
-        }
-    }
-}
-
-async fn create_for_open(
-    state: &Arc<AppState>,
-    workspace: Arc<Workspace>,
-    rel: String,
-    window_id: &str,
-) -> Result<OpenTarget, OpenError> {
-    use crate::path_gate::doc_sessions::Destination;
-    use chan_workspace::ChanError;
-
-    let (paths, folders) = match crate::routes::admit_create(state, &workspace, &rel).await {
-        Ok(admitted) => admitted,
-        Err(response) => return Err(OpenError::admission(response).await),
-    };
-    if crate::routes::editors_closing(state) {
-        return Err(OpenError::frozen());
-    }
-    // Open resolved the parent. If it has gone away, leave its history
-    // alone and do not recreate it.
-    if !folders.missing.is_empty() {
-        return Err(OpenError::create(
-            &rel,
-            ChanError::NotFound(format!("not found: {}", parent_rel(&rel))),
-        ));
-    }
-    match state
-        .doc_sessions
-        .prepare_destination(&rel, &workspace, &paths.lease)
-        .await
-    {
-        Err(ChanError::PathAlreadyExists(_)) => {}
-        Err(error) => return Err(OpenError::create(&rel, error)),
-        Ok(Destination::Occupied) => {
-            return Err(OpenError::create(
-                &rel,
-                crate::path_gate::doc_sessions::DocRegistry::removal_unsettled(),
-            ));
-        }
-        Ok(Destination::Frozen) => return Err(OpenError::frozen()),
-        Ok(Destination::Ready) => {
-            let reservation = state.self_writes.reserve_from(&rel, Some(window_id));
-            let created = crate::routes::run_blocking("open", {
-                let state = Arc::clone(state);
-                let workspace = Arc::clone(&workspace);
-                let rel = rel.clone();
-                let cover = paths.lease.share();
-                move || {
-                    let _cover = cover;
-                    #[cfg(test)]
-                    open_tests::open_path_before_create(workspace.root(), &rel);
-                    if crate::routes::editors_closing(&state) {
-                        return None;
-                    }
-                    Some(workspace.create_file_in_existing(&rel, ""))
-                }
-            })
-            .await;
-            if !matches!(created, Ok(Some(Ok(())))) {
-                state.self_writes.cancel(reservation);
-            }
-            match created? {
-                Some(Ok(())) => return Ok(OpenTarget::Editor(rel)),
-                Some(Err(ChanError::PathAlreadyExists(_))) => {}
-                Some(Err(error)) => return Err(OpenError::create(&rel, error)),
-                None => return Err(OpenError::frozen()),
-            }
-        }
-    }
-    // A competing create can win before preparation or at publication.
-    // Re-stat the winner as it is, never replace it or claim its event.
-    let cover = paths.lease.share();
-    let target = crate::routes::run_blocking("open", move || {
-        let _cover = cover;
-        existing_open_target(&workspace, &rel)
-            .map_err(|error| format!("cannot open {rel}: {error}"))
-    })
-    .await??;
-    Ok(target)
-}
-
 /// Where to open a path, relative to the root of the surface that resolved it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpenTarget {
@@ -6204,9 +5936,10 @@ fn open_command(
     }
 }
 
-/// [`open_path`] over the standalone filesystem surface: the same decision
-/// tree, resolved through the `/`-rooted capability instead of a workspace
-/// root, then sent to the calling window.
+/// The workspace's open of a path ([`crate::path_gate::control`]) over the
+/// standalone filesystem surface: the same decision tree, resolved through
+/// the `/`-rooted capability instead of a workspace root, then sent to the
+/// calling window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_path_standalone(
     files: &crate::state::StandaloneFilesState,
@@ -6229,7 +5962,7 @@ pub(crate) fn open_path_standalone(
     )
 }
 
-fn queue_open(
+pub(crate) fn queue_open(
     target: OpenTarget,
     window_id: &str,
     destination: Option<TabDestination>,
@@ -6242,91 +5975,10 @@ fn queue_open(
     Ok(format!("open request queued for {summary}"))
 }
 
-/// A host-routed open's acknowledgment and destination.
-#[derive(Debug)]
-pub(crate) struct RoutedOpen {
-    pub(crate) message: String,
-    pub(crate) window: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum OpenRoutingError {
-    #[error("{0}")]
-    Refused(String),
-    #[error("open task panicked: {0}")]
-    ProbeFailed(tokio::task::JoinError),
-}
-
-/// Probe on the blocking pool, then route an escaping path through the host.
-/// `None` leaves resolution to the workspace opener, including errors other
-/// than an escape. A hostless tenant refuses with `chan serve PATH` guidance.
-/// `missing` reaches the tenant that resolves the path.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn route_open_if_outside_workspace(
-    unserve: &UnserveScope,
-    workspace_root: &Path,
-    path: &Path,
-    caller_window_id: &str,
-    focus: bool,
-    missing: chan_library::MissingPath,
-    session_registry: &SessionRegistry,
-    events_tx: &broadcast::Sender<String>,
-) -> Result<Option<RoutedOpen>, OpenRoutingError> {
-    let root = workspace_root.to_path_buf();
-    let requested = path.to_path_buf();
-    let probe = tokio::task::spawn_blocking(move || abs_to_workspace_rel(&root, &requested))
-        .await
-        .map_err(OpenRoutingError::ProbeFailed)?;
-    if probe != Err(WorkspaceRelError::Escape) {
-        return Ok(None);
-    }
-    let host = match unserve {
-        UnserveScope::Host(weak) => weak.upgrade(),
-        UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
-    };
-    let Some(host) = host else {
-        return Err(OpenRoutingError::Refused(escape_guidance(path)));
-    };
-    match host
-        .open_outside_workspace(path, caller_window_id, missing, focus)
-        .await
-    {
-        Ok(ack) => {
-            // A browser-origin window without a live page is offered by the
-            // page that asked for it: a tab is the browser surface, and only the
-            // page knows its own origin (behind a gateway the server does
-            // not). Best effort -- the ack already names the window, and the
-            // launcher lists it either way.
-            if let Some(target) = &ack.open_in_browser {
-                let _ = send_window_command_if_live(
-                    session_registry,
-                    caller_window_id,
-                    WindowCommand::OpenWindow {
-                        focus,
-                        window: ack.window_id.clone(),
-                        prefix: target.prefix.clone(),
-                        token: target.token.clone(),
-                        path: ack.path.clone(),
-                    },
-                    events_tx,
-                );
-            }
-            Ok(Some(RoutedOpen {
-                message: describe_outside_open(&ack),
-                window: ack.window_id,
-            }))
-        }
-        Err(chan_library::Error::Config(_)) => {
-            Err(OpenRoutingError::Refused(escape_guidance(path)))
-        }
-        Err(error) => Err(OpenRoutingError::Refused(error.to_string())),
-    }
-}
-
 /// What `cs` prints for a routed open. It names the window, because the file
 /// did NOT land where the command was typed, and says when that window is
 /// still opening, because the user is about to look for it.
-fn describe_outside_open(ack: &chan_library::OpenOutsideAck) -> String {
+pub(crate) fn describe_outside_open(ack: &chan_library::OpenOutsideAck) -> String {
     let mut message = format!(
         "open request queued for {} in standalone window {}",
         ack.path, ack.window_id
@@ -6374,15 +6026,6 @@ pub(crate) async fn open_path_for_handoff(
     }
 }
 
-/// The refusal for an escaping path with no surface to route it to.
-fn escape_guidance(path: &Path) -> String {
-    format!(
-        "path escapes workspace root, and this host serves no filesystem to open it in. \
-         Run 'chan serve {}' to load it as a workspace window.",
-        path.display()
-    )
-}
-
 /// The tenant's standalone filesystem surface, as chan-library reaches it.
 /// Resolving stays HERE, on the tenant that mounted the capability; the host
 /// only routes, and never learns what a machine path means.
@@ -6423,81 +6066,7 @@ impl chan_library::StandaloneFiles for StandaloneFilesResolver {
     }
 }
 
-/// Why an absolute path could not be expressed relative to a workspace root.
-///
-/// [`Escape`](Self::Escape) is separated from the rest because it is the one
-/// failure that is not a failure: the path is fine, it just belongs to another
-/// surface. Workspace Open over HTTP and the control socket routes it there;
-/// other resolution failures stay with the workspace opener.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum WorkspaceRelError {
-    /// The CLI absolutizes before sending; a relative path is a caller error.
-    NotAbsolute,
-    /// The path (or its parent, for a name that does not exist yet) is real
-    /// and canonical, and sits outside this workspace root.
-    Escape,
-    /// The path, its parent, or the root itself could not be canonicalized.
-    Unresolvable(String),
-}
-
-impl std::fmt::Display for WorkspaceRelError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotAbsolute => formatter.write_str("control path must be absolute"),
-            Self::Escape => formatter.write_str("path escapes workspace root"),
-            Self::Unresolvable(message) => formatter.write_str(message),
-        }
-    }
-}
-
-fn abs_to_workspace_rel(root: &Path, requested: &Path) -> Result<String, WorkspaceRelError> {
-    if !requested.is_absolute() {
-        return Err(WorkspaceRelError::NotAbsolute);
-    }
-    let root_canon = root.canonicalize().map_err(|e| {
-        WorkspaceRelError::Unresolvable(format!("canonicalize workspace root: {e}"))
-    })?;
-    // A file that appears while we resolve its parent must still be
-    // opened by its own name.
-    let exists = requested.exists();
-    let existing_or_parent = if exists {
-        requested
-    } else {
-        requested
-            .parent()
-            .ok_or_else(|| WorkspaceRelError::Unresolvable("path has no parent".to_string()))?
-    };
-    let canon = existing_or_parent
-        .canonicalize()
-        .map_err(|e| WorkspaceRelError::Unresolvable(format!("canonicalize path: {e}")))?;
-    if !canon.starts_with(&root_canon) {
-        return Err(WorkspaceRelError::Escape);
-    }
-    let candidate =
-        if exists {
-            canon
-        } else {
-            canon.join(requested.file_name().ok_or_else(|| {
-                WorkspaceRelError::Unresolvable("path has no file name".to_string())
-            })?)
-        };
-    let rel = candidate
-        .strip_prefix(&root_canon)
-        .map_err(|_| WorkspaceRelError::Escape)?;
-    Ok(path_to_posix(rel))
-}
-
-fn path_to_posix(path: &Path) -> String {
-    path.components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn parent_rel(rel: &str) -> String {
+pub(crate) fn parent_rel(rel: &str) -> String {
     rel.rsplit_once('/')
         .map(|(parent, _)| parent.to_string())
         .unwrap_or_default()
@@ -6515,7 +6084,7 @@ mod request_status_tests;
 pub(crate) use tests::{machine_path, standalone_host, standalone_windows, FakeHost};
 
 #[cfg(test)]
-mod open_tests {
+pub(crate) mod open_tests {
     use super::*;
 
     type CreateHooks = std::collections::HashMap<(PathBuf, String), Box<dyn FnOnce() + Send>>;
@@ -6534,7 +6103,7 @@ mod open_tests {
             .insert((root.to_owned(), rel.to_owned()), Box::new(step));
     }
 
-    pub(super) fn open_path_before_create(root: &Path, rel: &str) {
+    pub(crate) fn open_path_before_create(root: &Path, rel: &str) {
         let step = BEFORE_CREATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -6960,6 +6529,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use serde_json::Value;
+
+    use crate::path_gate::control::{
+        escape_guidance, route_open_if_outside_workspace, test_open_path, OpenRoutingError,
+        RoutedOpen,
+    };
 
     #[test]
     fn creator_window_commands_serialize_background_focus_default() {
@@ -10377,9 +9951,8 @@ mod tests {
         missing: chan_library::MissingPath,
     ) -> Result<String, String> {
         let _guard = state.session_registry.join("window-a", true, None).guard;
-        let workspace = state.try_workspace().unwrap();
-        crate::path_gate::top_level(open_path(
-            &workspace,
+        crate::path_gate::top_level(test_open_path(
+            state,
             || {
                 assert_eq!(missing, chan_library::MissingPath::Create);
                 Some(Arc::clone(state))
@@ -10389,11 +9962,8 @@ mod tests {
             destination,
             focus,
             missing,
-            &state.session_registry,
-            &state.events_tx,
         ))
         .await
-        .map_err(|error| error.message)
     }
 
     #[tokio::test]

@@ -627,6 +627,23 @@ impl sealed::Http for MetadataImport {}
 
 impl HttpOp for MetadataImport {}
 
+/// Open a path of the workspace in a window: queue an entry that exists for
+/// the window as what it is, or create a missing file and queue that. It
+/// runs on the window, what the request's probe found of the path, and the
+/// workspace the probe judged it against.
+pub(crate) struct OpenPath(());
+
+impl sealed::Sealed for OpenPath {}
+
+impl TypedOp for OpenPath {
+    const ID: OpId = OpId::OpenPath;
+    type Input = super::control::OpenInput;
+}
+
+impl sealed::Http for OpenPath {}
+
+impl HttpOp for OpenPath {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {

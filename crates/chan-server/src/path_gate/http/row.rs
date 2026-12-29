@@ -338,6 +338,24 @@ impl sealed::Bound for DeleteSession {
 
 impl Endpoint for DeleteSession {}
 
+/// `POST /api/open` on a workspace tenant. One of its arms runs a typed
+/// operation, so its row holds a ticket.
+pub(crate) struct PostOpen(());
+
+impl sealed::Bound for PostOpen {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/open",
+        },
+    )];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostOpen {}
+
 /// `POST /api/index/rebuild` on a workspace tenant.
 pub(crate) struct PostIndexRebuild(());
 
@@ -1445,6 +1463,7 @@ mod tests {
             resolving::<PostTerminalFsUpload>("PostTerminalFsUpload"),
             resolving::<PutSession>("PutSession"),
             resolving::<DeleteSession>("DeleteSession"),
+            resolving::<PostOpen>("PostOpen"),
             claim::<PostReportsEnable>("PostReportsEnable"),
             claim::<PostReportsDisable>("PostReportsDisable"),
             claim::<PatchScreensaverState>("PatchScreensaverState"),

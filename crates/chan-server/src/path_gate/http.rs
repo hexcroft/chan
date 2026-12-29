@@ -21,6 +21,7 @@ pub(crate) mod attachments;
 mod contacts;
 pub(crate) mod drafts;
 pub(crate) mod files;
+pub(crate) mod open;
 mod row;
 pub(crate) mod sessions;
 pub(crate) mod team_config;
@@ -55,7 +56,7 @@ pub(crate) mod endpoint {
         DeleteFsPath, DeleteScreensaverPin, DeleteSession, GetDocWs, GetFsPath, GetSceneWs,
         GetTerminalFsPath, PatchScreensaverState, PostAttachments, PostContactsImport,
         PostDiagramsNew, PostDocSync, PostDraftsDiscard, PostDraftsNew, PostDraftsPromote, PostFs,
-        PostFsTransfer, PostFsUpload, PostIndexRebuild, PostMetadataImport, PostMove,
+        PostFsTransfer, PostFsUpload, PostIndexRebuild, PostMetadataImport, PostMove, PostOpen,
         PostPreflightDecision, PostReportsDisable, PostReportsEnable, PostScreensaverPin,
         PostSessionConflictsResolve, PostStorageReset, PostTeamConfigWrite, PostTerminalFsUpload,
         PutExcludedDirs, PutFsPath, PutSession,

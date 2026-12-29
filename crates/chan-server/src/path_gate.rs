@@ -176,6 +176,7 @@ use crate::state::StateAccessError;
 
 #[path = "collab_sessions/mod.rs"]
 pub(crate) mod collab_sessions;
+pub(crate) mod control;
 #[path = "doc_sessions/mod.rs"]
 pub(crate) mod doc_sessions;
 pub(crate) mod host;
@@ -194,7 +195,9 @@ pub(crate) mod session;
 pub(crate) mod witness;
 
 pub(crate) use http::GateTicket;
-pub(crate) use http::{attachments, endpoint, files, sessions, team_config, terminal_files, Row};
+pub(crate) use http::{
+    attachments, endpoint, files, open, sessions, team_config, terminal_files, Row,
+};
 pub(crate) use lifecycle::metadata::ImportArchive;
 pub(crate) use lifecycle::storage::ResetBody;
 pub(crate) use session::doc::{DocQuery, SyncBody};
@@ -1506,10 +1509,11 @@ impl MutationPaths {
 /// One tenant's workspace as the path gate's own code holds it: the cell
 /// that carries the live workspace and its indexer, the tenant's gate, both
 /// editor registries, the registry of provisional folders and the flag an
-/// owed reopen raises, and beside them the tenant's root and the library's
-/// registry handle. Clones share every part. The fields are private to this
-/// module tree, so code outside it reaches the workspace only through what
-/// this type offers.
+/// owed reopen raises, and beside them the tenant's root, the library's
+/// registry handle and the tenant's scope. Clones share every part. The
+/// fields are private to this module tree, so code outside it reaches the
+/// workspace, and the host behind the scope, only through what this type
+/// offers.
 #[derive(Clone)]
 pub(crate) struct TenantWorkspace {
     cell: Arc<WorkspaceCellLock>,
@@ -1534,7 +1538,18 @@ pub(crate) struct TenantWorkspace {
     /// Set while the tenant owes its cell a workspace, which tells an empty
     /// cell that is being filled again from one that is missing.
     reopen_owed: Arc<AtomicBool>,
+    /// What serves the tenant: the host that mounted it, a standalone
+    /// serve whose one workspace it is, or neither. A caller outside this
+    /// module tree is given one answer of the host's at a time
+    /// ([`Self::managed_window_membership`]), never the scope or the host.
+    scope: chan_library::UnserveScope,
 }
+
+/// A tenant's host could not say whether a window is one of its own
+/// ([`TenantWorkspace::managed_window_membership`]): there is no host to
+/// ask, or its answer failed. The question can be asked again.
+#[derive(Debug)]
+pub(crate) struct MembershipUnavailable;
 
 /// The parts a tenant's workspace is assembled from
 /// ([`TenantWorkspace::assemble`]), each the one its state holds.
@@ -1555,6 +1570,8 @@ pub(crate) struct TenantParts {
     pub(crate) provisional: Arc<ProvisionalFolders>,
     /// The flag the tenant's reopen asks set and clear.
     pub(crate) reopen_owed: Arc<AtomicBool>,
+    /// The scope the tenant is served in.
+    pub(crate) scope: chan_library::UnserveScope,
 }
 
 impl TenantWorkspace {
@@ -1570,6 +1587,7 @@ impl TenantWorkspace {
             scenes,
             provisional,
             reopen_owed,
+            scope,
         } = parts;
         Self {
             cell,
@@ -1580,7 +1598,32 @@ impl TenantWorkspace {
             scenes,
             provisional,
             reopen_owed,
+            scope,
         }
+    }
+
+    /// Whether the host that serves the tenant lists `window_id` as a
+    /// window of `library_id` on the tenant mounted at `tenant_prefix`: what
+    /// a managed page's layout write and event attach are held to.
+    ///
+    /// [`MembershipUnavailable`] where there is no host to ask, the tenant
+    /// being served standalone or by a host that is gone, and where the
+    /// host could not read its windows.
+    pub(crate) fn managed_window_membership(
+        &self,
+        library_id: &str,
+        tenant_prefix: &str,
+        window_id: &str,
+    ) -> Result<bool, MembershipUnavailable> {
+        let chan_library::UnserveScope::Host(host) = &self.scope else {
+            return Err(MembershipUnavailable);
+        };
+        let host = host.upgrade().ok_or(MembershipUnavailable)?;
+        host.managed_window_exists(library_id, tenant_prefix, window_id)
+            .map_err(|error| {
+                tracing::warn!(%error, "checking managed window membership");
+                MembershipUnavailable
+            })
     }
 
     /// Snapshot the cell's workspace and indexer together without waiting
@@ -1724,13 +1767,48 @@ impl TenantWorkspace {
         }
     }
 
+    /// This tenant in `scope` in place of its own, every other part shared:
+    /// what a test state takes when it gives itself a host, so the routes
+    /// that read the scope through the state and those that ask the tenant
+    /// meet that one.
+    pub(crate) fn test_with_scope(&self, scope: chan_library::UnserveScope) -> Self {
+        Self {
+            scope,
+            ..self.clone()
+        }
+    }
+
     /// Whether each part this tenant holds is the very one `state` holds
     /// beside it: the cell, the gate, the document and the drawing
-    /// registries, the registry of provisional folders and the owed reopen's
-    /// flag, in that order. A route that reads a part through the state and
-    /// one that reads it through the tenant then meet one registry, which the
-    /// types alone do not ensure.
-    pub(crate) fn test_shares(&self, state: &crate::state::AppState) -> [bool; 6] {
+    /// registries, the registry of provisional folders, the owed reopen's
+    /// flag and the scope, in that order. A route that reads a part through
+    /// the state and one that reads it through the tenant then meet one
+    /// registry, and one host, which the types alone do not ensure.
+    pub(crate) fn test_shares(&self, state: &crate::state::AppState) -> [bool; 7] {
+        use chan_library::UnserveScope;
+
+        // Two scopes are one where they name the same host, hold the same
+        // standalone serve's shutdown and editors, or are both none.
+        let one_scope = match (&self.scope, &state.unserve) {
+            (UnserveScope::Host(ours), UnserveScope::Host(theirs)) => ours.ptr_eq(theirs),
+            (
+                UnserveScope::Standalone {
+                    shutdown_tx: ours,
+                    editors: our_editors,
+                    ..
+                },
+                UnserveScope::Standalone {
+                    shutdown_tx: theirs,
+                    editors: their_editors,
+                    ..
+                },
+            ) => Arc::ptr_eq(ours, theirs) && Arc::ptr_eq(our_editors, their_editors),
+            (UnserveScope::Unsupported, UnserveScope::Unsupported) => true,
+            (
+                UnserveScope::Host(_) | UnserveScope::Standalone { .. } | UnserveScope::Unsupported,
+                _,
+            ) => false,
+        };
         [
             Arc::ptr_eq(&self.cell, &state.workspace_cell),
             Arc::ptr_eq(&self.gate, &state.gate),
@@ -1738,6 +1816,7 @@ impl TenantWorkspace {
             Arc::ptr_eq(&self.scenes, &state.scene_sessions),
             Arc::ptr_eq(&self.provisional, &state.provisional_folders),
             Arc::ptr_eq(&self.reopen_owed, &state.reopen_owed),
+            one_scope,
         ]
     }
 }

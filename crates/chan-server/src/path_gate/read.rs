@@ -380,8 +380,8 @@ impl WorkspaceReadView {
 impl TenantWorkspace {
     /// A tenant of its own over `workspace`, a row of `library`, for a test
     /// that holds a bare workspace and reads it through a view: a filled
-    /// cell, the workspace's root, an open gate, registries of its own and
-    /// an indexer that does nothing ([`Indexer::test_inert`]).
+    /// cell, the workspace's root, an open gate, registries of its own, an
+    /// indexer that does nothing ([`Indexer::test_inert`]) and no host.
     pub(crate) fn test_over(library: chan_workspace::Library, workspace: Arc<Workspace>) -> Self {
         let gate = super::PathGate::enabled();
         let root = workspace.root().to_path_buf();
@@ -403,6 +403,7 @@ impl TenantWorkspace {
             ))),
             provisional: Arc::default(),
             reopen_owed: Arc::default(),
+            scope: chan_library::UnserveScope::Unsupported,
         })
     }
 }

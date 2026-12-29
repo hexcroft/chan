@@ -308,6 +308,7 @@ impl AppState {
     /// returned Arc keeps the workspace alive even if a reset swaps
     /// the cell out a moment later, so callers don't need to hold
     /// the lock through their I/O.
+    #[cfg(test)]
     pub fn try_workspace(&self) -> Result<Arc<Workspace>, StateAccessError> {
         Ok(self.workspace.snapshot()?.0)
     }
@@ -557,6 +558,7 @@ pub(crate) mod test_support {
                 scenes: Arc::clone(&scene_sessions),
                 provisional: Arc::clone(&provisional_folders),
                 reopen_owed: Arc::clone(&reopen_owed),
+                scope: chan_library::UnserveScope::Unsupported,
             }),
             library,
             workspace_cell,

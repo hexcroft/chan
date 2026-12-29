@@ -953,11 +953,11 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     let startup_workspace = workspace_setup
         .as_ref()
         .map(|(workspace, ..)| Arc::clone(workspace));
-    let (workspace_root, workspace_cell, mcp_socket_path, mcp_bridge, mcp_ready) =
+    let (workspace_root, workspace_cell, mcp_socket) =
         if let Some((workspace, workspace_root, bridge, indexer)) = workspace_setup {
-            // Try to bring up the MCP socket bridge before building
-            // AppState, so the resolved socket path (or `None` on failure)
-            // is part of the immutable state every handler observes.
+            // The MCP socket bridge comes up below, before AppState is
+            // built, so the resolved socket path (or `None` on failure) is
+            // part of the immutable state every handler observes.
             let socket_path = mcp_bridge::pick_socket_path();
             // Clone the workspace handle for the watcher registration before the cell
             // takes ownership of the original below.
@@ -1005,6 +1005,77 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
                     tracing::warn!("filesystem watcher registration task panicked: {join_err}");
                 }
             }
+            (workspace_root, state_for_bridge, Some(socket_path))
+        } else {
+            // Standalone terminals start in the tenant root (the mount's cwd,
+            // else the user's home directory) and expose no workspace or MCP
+            // bridge. The empty cell makes `try_workspace` report `Missing` on
+            // any path that reaches it; the control socket refuses workspace
+            // commands before that, by tenant kind.
+            (
+                chan_library::terminal_tenant_root(match &tenant {
+                    TenantKind::Terminal { cwd, .. } => cwd.as_deref(),
+                    TenantKind::Workspace { .. } => None,
+                }),
+                Arc::new(tokio::sync::RwLock::new(None)),
+                None,
+            )
+        };
+    // A standalone workspace unserves by exiting the process (its shutdown
+    // signal); a hosted tenant asks the host to unmount the workspace tenant
+    // serving the named root. A terminal has no workspace to unserve, so a
+    // standalone terminal refuses, while a hosted terminal still carries the
+    // host handle so a close that lands on its socket can unmount the right
+    // workspace tenant by root.
+    // The tenant's stop, shared by its task owner, its editor sockets, its
+    // flushers' close and a standalone serve's close, which marks it a close.
+    let tenant_stop = Arc::new(chan_library::TenantStop::default());
+    let unserve_scope = match unserve {
+        chan_library::UnserveMode::Standalone if matches!(tenant, TenantKind::Workspace { .. }) => {
+            chan_library::UnserveScope::Standalone {
+                root: workspace_root.clone(),
+                shutdown_tx: shutdown_tx.clone(),
+                editors: Arc::new(chan_library::StandaloneEditors::with_stop(Arc::clone(
+                    &tenant_stop,
+                ))),
+            }
+        }
+        chan_library::UnserveMode::Host(weak) => chan_library::UnserveScope::Host(weak),
+        chan_library::UnserveMode::Standalone | chan_library::UnserveMode::Unsupported => {
+            chan_library::UnserveScope::Unsupported
+        }
+    };
+    // One gate, shared by both editor registries and the routes.
+    let doc_sessions = Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
+        Arc::clone(&gate),
+    ));
+    let scene_sessions = Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
+        Arc::clone(&gate),
+    ));
+    let reopen_owed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // One registry for the tenant and, in tests, the state's field: a mark
+    // taken through either sees every hold taken through the other.
+    let provisional_folders = Arc::new(path_gate::ProvisionalFolders::default());
+    // The tenant's workspace, assembled once, before the MCP bridge and the
+    // control socket start: what serves the tenant from here on holds a
+    // clone of this one, and so the one cell, gate, pair of registries and
+    // scope.
+    let tenant_workspace = path_gate::TenantWorkspace::assemble(path_gate::TenantParts {
+        cell: workspace_cell.clone(),
+        root: workspace_root.clone(),
+        // The host's live registry handle, shared by every tenant: a terminal
+        // has no workspace of its own, but `/api/config` still joins the
+        // library's workspace list and transfer cap into the global view.
+        library: library.clone(),
+        gate: Arc::clone(&gate),
+        docs: Arc::clone(&doc_sessions),
+        scenes: Arc::clone(&scene_sessions),
+        provisional: Arc::clone(&provisional_folders),
+        reopen_owed: Arc::clone(&reopen_owed),
+        scope: unserve_scope.clone(),
+    });
+    let (mcp_socket_path, mcp_bridge, mcp_ready) = match mcp_socket {
+        Some(socket_path) => {
             // The bridge's sessions wait for the tenant's server factory,
             // sent below once the recovery records are loaded and the gate
             // is open; the sender drops when this function returns, and a
@@ -1030,30 +1101,10 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             };
             #[cfg(test)]
             mcp_bridge::readiness::note_endpoint(&workspace_root, mcp_socket_path.as_deref());
-            (
-                workspace_root,
-                state_for_bridge,
-                mcp_socket_path,
-                mcp_bridge,
-                Some(mcp_ready),
-            )
-        } else {
-            // Standalone terminals start in the tenant root (the mount's cwd,
-            // else the user's home directory) and expose no workspace or MCP
-            // bridge. The empty cell makes `try_workspace` report `Missing` on
-            // any path that reaches it; the control socket refuses workspace
-            // commands before that, by tenant kind.
-            (
-                chan_library::terminal_tenant_root(match &tenant {
-                    TenantKind::Terminal { cwd, .. } => cwd.as_deref(),
-                    TenantKind::Workspace { .. } => None,
-                }),
-                Arc::new(tokio::sync::RwLock::new(None)),
-                None,
-                None,
-                None,
-            )
-        };
+            (mcp_socket_path, mcp_bridge, Some(mcp_ready))
+        }
+        None => (None, None, None),
+    };
     // The terminal registry is built below (it needs the resolved control
     // socket path for $CHAN_CONTROL_SOCKET), so the control socket gets an
     // empty cell now and we fill it once the registry exists. Category-2
@@ -1094,30 +1145,6 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         events_tx.clone(),
         shutdown_rx.clone(),
     );
-    // A standalone workspace unserves by exiting the process (its shutdown
-    // signal); a hosted tenant asks the host to unmount the workspace tenant
-    // serving the named root. A terminal has no workspace to unserve, so a
-    // standalone terminal refuses, while a hosted terminal still carries the
-    // host handle so a close that lands on its socket can unmount the right
-    // workspace tenant by root.
-    // The tenant's stop, shared by its task owner, its editor sockets, its
-    // flushers' close and a standalone serve's close, which marks it a close.
-    let tenant_stop = Arc::new(chan_library::TenantStop::default());
-    let unserve_scope = match unserve {
-        chan_library::UnserveMode::Standalone if matches!(tenant, TenantKind::Workspace { .. }) => {
-            chan_library::UnserveScope::Standalone {
-                root: workspace_root.clone(),
-                shutdown_tx: shutdown_tx.clone(),
-                editors: Arc::new(chan_library::StandaloneEditors::with_stop(Arc::clone(
-                    &tenant_stop,
-                ))),
-            }
-        }
-        chan_library::UnserveMode::Host(weak) => chan_library::UnserveScope::Host(weak),
-        chan_library::UnserveMode::Standalone | chan_library::UnserveMode::Unsupported => {
-            chan_library::UnserveScope::Unsupported
-        }
-    };
     // The socket must start before the terminal registry can name it.
     // Only its workspace creates need the state built from that registry.
     let control_state = Arc::new(std::sync::OnceLock::new());
@@ -1222,32 +1249,8 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         shutdown_rx.clone(),
     );
 
-    // One gate, shared by both editor registries and the routes.
-    let doc_sessions = Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
-        Arc::clone(&gate),
-    ));
-    let scene_sessions = Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
-        Arc::clone(&gate),
-    ));
-    let reopen_owed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // One registry for the tenant and, in tests, the state's field: a mark
-    // taken through either sees every hold taken through the other.
-    let provisional_folders = Arc::new(path_gate::ProvisionalFolders::default());
     let state = Arc::new(AppState {
-        workspace: path_gate::TenantWorkspace::assemble(path_gate::TenantParts {
-            cell: workspace_cell.clone(),
-            root: workspace_root.clone(),
-            // The host's live registry handle, shared by every tenant: a
-            // terminal has no workspace of its own, but `/api/config` still
-            // joins the library's workspace list and transfer cap into the
-            // global view.
-            library: library.clone(),
-            gate: Arc::clone(&gate),
-            docs: Arc::clone(&doc_sessions),
-            scenes: Arc::clone(&scene_sessions),
-            provisional: Arc::clone(&provisional_folders),
-            reopen_owed: Arc::clone(&reopen_owed),
-        }),
+        workspace: tenant_workspace.clone(),
         // The state's own handle and root, which tests read.
         #[cfg(test)]
         library,
@@ -2736,8 +2739,8 @@ mod tenant_builder_tests {
     }
 
     /// The test fixture's state and its tenant hold one cell, one gate, one
-    /// registry of each editor, one registry of provisional folders and one
-    /// reopen flag.
+    /// registry of each editor, one registry of provisional folders, one
+    /// reopen flag and one scope.
     #[tokio::test]
     async fn a_test_state_shares_every_part_with_its_tenant() {
         let config = tempfile::tempdir().unwrap();
@@ -2752,17 +2755,20 @@ mod tenant_builder_tests {
         );
         assert_eq!(
             state.workspace.test_shares(&state),
-            [true; 6],
-            "cell, gate, documents, drawings, provisional folders, reopen flag"
+            [true; 7],
+            "cell, gate, documents, drawings, provisional folders, reopen flag, scope"
         );
     }
 
     /// A tenant as the builder makes it holds the very parts its state
-    /// holds, as the test fixture's does.
+    /// holds, as the test fixture's does. It is built under a host, so its
+    /// scope names one: two scopes with no host would pass for one.
     #[tokio::test]
     async fn a_built_tenant_shares_every_part_with_its_state() {
         let home = tempfile::tempdir().unwrap();
         let library = Library::open_at(home.path().join("library.toml")).unwrap();
+        let host: Arc<dyn chan_library::HostControl> =
+            Arc::new(WorkspaceHost::new(library.clone(), route_builder()));
         let config = ServeConfig {
             addr: "127.0.0.1:0".parse().unwrap(),
             no_token: true,
@@ -2783,7 +2789,7 @@ mod tenant_builder_tests {
                     token_file: None,
                 },
                 desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Unsupported,
+                unserve: chan_library::UnserveMode::Host(Arc::downgrade(&host)),
                 control_identity: None,
                 bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
                 client_sessions: chan_library::client_sessions::ClientSessions::new(),
@@ -2795,8 +2801,8 @@ mod tenant_builder_tests {
         let shares = artifacts.state.workspace.test_shares(&artifacts.state);
         artifacts.tasks.shutdown().await;
         assert_eq!(
-            shares, [true; 6],
-            "cell, gate, documents, drawings, provisional folders, reopen flag"
+            shares, [true; 7],
+            "cell, gate, documents, drawings, provisional folders, reopen flag, scope"
         );
     }
 

@@ -40,7 +40,7 @@ mod managed_window;
 mod mentions;
 pub(crate) mod metadata;
 pub(crate) mod metrics;
-mod open;
+pub(crate) mod open;
 mod preferences;
 // pub(crate) so the path gate's boot-decision operation names the body its
 // admit binds.
