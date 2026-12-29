@@ -3782,3 +3782,53 @@ fn what_is_proved_at_a_name_does_not_outlive_its_replacement() {
     ];
     assert_eq!(kept(&log, &stages), proved_afresh);
 }
+
+/// An open record goes past a held envelope only where that envelope holds
+/// the record's very bytes. An envelope written and proved beside one
+/// revision of the record does not free another revision that has the name
+/// since: the removal is refused with nothing removed, and the name keeps
+/// the revision it holds. A done record is not removed as an open one: it
+/// is refused before anything is read.
+#[test]
+fn an_open_goes_only_past_a_decision_that_embeds_its_very_bytes() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let first = record(OPEN_FILE);
+    let second = record_of(&amended_open());
+    assert_eq!(
+        (first.intent_id(), first.is_done(), second.is_done()),
+        (second.intent_id(), false, false),
+        "two open revisions of one move's record"
+    );
+
+    let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    let written = assert_done(fixture.store.hold(&first, &[], &[debt()]));
+    assert_eq!(written.open(), &first, "the envelope embeds the first");
+    assert_eq!(bytes_at(&fixture, &held).as_ref(), Some(&written.bytes));
+    seed(&fixture.records, &open, &second.bytes);
+    let log = logged(&fixture);
+    let past_another = fixture.store.remove_open(&second);
+
+    let done = done_of_open();
+    let finished = self::fixture(&[(&open, &done)]);
+    let finished_log = logged(&finished);
+    let as_open = finished.store.remove_open(&record_of(&done));
+
+    assert_eq!(
+        (answer(&past_another), answer(&as_open)),
+        ("not done", "not done"),
+        "(past an envelope that embeds another revision, a done record): {past_another:?}, \
+         {as_open:?}"
+    );
+    assert_eq!(
+        bytes_at(&fixture, &open).as_ref(),
+        Some(&second.bytes),
+        "the revision at the name stays"
+    );
+    assert_eq!(kept(&log, &REMOVAL), [], "nothing is removed or synced");
+    assert_eq!(
+        bytes_at(&finished, &open),
+        Some(done),
+        "the done record stays"
+    );
+    assert_eq!(finished_log.entries(), [], "nothing is read or removed");
+}

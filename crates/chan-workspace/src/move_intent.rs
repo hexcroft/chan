@@ -1715,29 +1715,51 @@ impl MoveStore {
 
     /// Remove the open record of a move, `moves/<intent id>.json`, only
     /// while that name holds exactly the bytes of `open`, and make its
-    /// absence durable.
+    /// absence durable. A done record is not removed here, whatever its
+    /// name holds: `open` that is done is refused before anything is read
+    /// ([`prune_done`](Self::prune_done) removes a done record).
     ///
-    /// A held envelope of the same move must first be known durable: where
-    /// `moves-held/<intent id>.json` holds anything, this value must have
-    /// brought those exact bytes to `Done` or proved them
-    /// ([`hold`](Self::hold), [`open_intents`](Self::open_intents)). The
-    /// call proves nothing of it itself and otherwise refuses, the open
-    /// record left. Then the record's name is read strictly: a done record,
-    /// an open one of other bytes or anything else there is refused
-    /// (`ChanError::WriteConflict`) and left. A name that holds `open`'s
-    /// bytes is unlinked, and `moves/` is synced (on Unix), also where the
-    /// name was already absent. `moves-held/` is not synced.
+    /// A held envelope of the same move must first be known durable, and
+    /// must hold this very record: where `moves-held/<intent id>.json`
+    /// holds anything, this value must have brought those exact bytes to
+    /// `Done` or proved them ([`hold`](Self::hold),
+    /// [`open_intents`](Self::open_intents)), and they must be an envelope
+    /// whose open record is, byte for byte, `open`. The call proves nothing
+    /// of the envelope itself and otherwise refuses, the open record left:
+    /// an envelope written beside another revision of the record decides
+    /// nothing for this one. Then the record's name is read strictly: a
+    /// done record, an open one of other bytes or anything else there is
+    /// refused (`ChanError::WriteConflict`) and left. A name that holds
+    /// `open`'s bytes is unlinked, and `moves/` is synced (on Unix), also
+    /// where the name was already absent. `moves-held/` is not synced.
     ///
     /// `Done`: the name holds nothing, durably on Unix ([`MoveStore`] says
     /// what `Done` means elsewhere). `NotDone`: nothing was removed.
     /// `Unknown`: the unlink was issued and it, or the sync, failed; the
     /// same call again settles it.
     pub fn remove_open(&self, open: &MoveIntent) -> Outcome<()> {
+        if open.is_done() {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "the record of move {} is done, and is not removed as an open record",
+                open.intent_id()
+            )));
+        }
         let name = record_name(open.intent_id());
         let held = format!("{MOVES_HELD}/{name}");
         match self.records.read_strict(&held, RECOVERY_RECORD_LIMIT) {
             Ok(StrictRead::Absent) => {}
-            Ok(StrictRead::Bytes(envelope)) if self.remembers(&held, &envelope) => {}
+            Ok(StrictRead::Bytes(envelope)) if self.remembers(&held, &envelope) => {
+                let embedded = matches!(
+                    decode_held(&envelope),
+                    Decoded::Record(found) if found.open.bytes == open.bytes
+                );
+                if !embedded {
+                    return Outcome::NotDone(ChanError::Io(format!(
+                        "the move record {held} is not a held envelope of this very open \
+                         record, so the open record beside it stays"
+                    )));
+                }
+            }
             Ok(_) => {
                 return Outcome::NotDone(ChanError::Io(format!(
                     "the move record {held} is not proved durable, so the open record beside it \
