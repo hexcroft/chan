@@ -29,8 +29,10 @@ pub(crate) mod files;
 pub(crate) mod fs_graph;
 mod graph;
 mod health;
+// pub(crate) so the path gate's semantic operation answers a model that is
+// not on disk in the route's own words.
 #[cfg(feature = "embeddings")]
-mod index;
+pub(crate) mod index;
 mod inspector;
 mod library;
 mod managed_window;

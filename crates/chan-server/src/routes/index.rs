@@ -36,7 +36,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::Json;
+use crate::path_gate::op::{Admit, SetSemantic};
 use crate::path_gate::read::WorkspaceReadView;
+use crate::path_gate::{endpoint, Row};
 use crate::routes::{blocking_response, run_blocking};
 use crate::state::AppState;
 
@@ -213,6 +215,7 @@ pub async fn api_semantic_models(State(state): State<Arc<AppState>>) -> Response
 
 /// `PATCH /api/index/semantic/model`. Persist the per-workspace model.
 pub async fn api_semantic_model_patch(
+    row: Row<endpoint::PatchSemanticModel>,
     State(state): State<Arc<AppState>>,
     Json(req): Json<PatchSemanticModel>,
 ) -> Response {
@@ -223,18 +226,12 @@ pub async fn api_semantic_model_patch(
             format!("unknown embedding model: {model}"),
         );
     }
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(error) => return err_state(&error),
-    };
+    let admit = row.admit(model);
     blocking_response("semantic model patch", move || {
-        if let Err(e) = workspace.set_semantic_model(&model) {
-            return err_from(&e);
-        }
+        let view = match state.workspace.op_set_semantic_model(admit) {
+            Ok(view) => view,
+            Err(refused) => return refused.into_response(),
+        };
         match build_state(&view) {
             Ok(s) => Json(s).into_response(),
             Err(e) => err_from(&e),
@@ -243,7 +240,7 @@ pub async fn api_semantic_model_patch(
     .await
 }
 
-fn model_not_downloaded_response(model_name: String, error: &EmbedError) -> Response {
+pub(crate) fn model_not_downloaded_response(model_name: String, error: &EmbedError) -> Response {
     let expected_dir = match error {
         EmbedError::ModelNotDownloaded { expected_dir, .. } => {
             expected_dir.to_string_lossy().into_owned()
@@ -269,61 +266,37 @@ fn model_not_downloaded_response(model_name: String, error: &EmbedError) -> Resp
 /// Refuses with 409 if the model isn't on disk; payload carries
 /// the structured `ModelNotDownloaded` hint pointing the caller at
 /// the `/download` endpoint.
-pub async fn api_semantic_enable(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(error) => return err_state(&error),
-    };
-    // Enabling opts in, so kick a from-scratch rebuild: the reindex now embeds
-    // (semantic_enabled is true) and bypasses the file cap, so the whole tree
-    // gets vectors. If the indexer handle is unavailable (a rare reset/shutdown
-    // window) the flag is still persisted; vectors then fill in on the next
-    // explicit rebuild or as files are saved. The cold-boot trigger keys on an
-    // empty index, not on this flag.
-    let indexer = state.try_indexer().ok();
-    blocking_response("semantic enable", move || {
-        let model_name = match workspace.semantic_model() {
-            Ok(m) => m,
-            Err(e) => return err_from(&e),
-        };
-        if let Err(e) = resolve_model(&model_name) {
-            return model_not_downloaded_response(model_name, &e);
-        }
-        if let Err(e) = workspace.set_semantic_enabled(true) {
-            return err_from(&e);
-        }
-        if let Some(indexer) = &indexer {
-            indexer.request_rebuild();
-        }
-        match build_state(&view) {
-            Ok(s) => Json(s).into_response(),
-            Err(e) => err_from(&e),
-        }
-    })
-    .await
+pub async fn api_semantic_enable(
+    row: Row<endpoint::PostSemanticEnable>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_semantic("semantic enable", state, row.admit(())).await
 }
 
 /// `POST /api/index/semantic/disable`. Flips the workspace to BM25 and bins the
 /// vector store (via `set_semantic_enabled(false)`), so a later enable rebuilds
 /// from scratch. Always succeeds; idempotent (a wipe of an already-off
 /// workspace is a no-op).
-pub async fn api_semantic_disable(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(error) => return err_state(&error),
-    };
-    blocking_response("semantic disable", move || {
-        if let Err(e) = workspace.set_semantic_enabled(false) {
-            return err_from(&e);
-        }
+pub async fn api_semantic_disable(
+    row: Row<endpoint::PostSemanticDisable>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_semantic("semantic disable", state, row.admit(())).await
+}
+
+/// Run the toggle `admit` is for, as the blocking task `label` names, and
+/// answer the state it left: on or off is the admit's row's to say, not
+/// this function's.
+async fn set_semantic(
+    label: &'static str,
+    state: Arc<AppState>,
+    admit: Admit<SetSemantic>,
+) -> Response {
+    blocking_response(label, move || {
+        let view = match state.workspace.op_set_semantic(admit) {
+            Ok(view) => view,
+            Err(refused) => return refused.into_response(),
+        };
         match build_state(&view) {
             Ok(s) => Json(s).into_response(),
             Err(e) => err_from(&e),
@@ -338,17 +311,20 @@ pub async fn api_semantic_disable(State(state): State<Arc<AppState>>) -> Respons
 ///
 /// The response arrives when the download completes or fails. The work
 /// runs on a Tokio blocking thread so it doesn't tie up the async runtime.
-pub async fn api_semantic_download(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let view = match state.workspace.read_view() {
-        Ok(view) => view,
-        Err(error) => return err_state(&error),
-    };
+/// The row's operation admits the fetch and hands back the view the model's
+/// name and the answer are read from; the fetch writes the machine's model
+/// cache and nothing of the workspace.
+pub async fn api_semantic_download(
+    row: Row<endpoint::PostSemanticDownload>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let admit = row.admit(());
     blocking_response("download", move || {
-        let model_name = match workspace.semantic_model() {
+        let view = match state.workspace.op_download_semantic_model(admit) {
+            Ok(view) => view,
+            Err(refused) => return refused.into_response(),
+        };
+        let model_name = match view.semantic_model() {
             Ok(m) => m,
             Err(e) => return err_from(&e),
         };

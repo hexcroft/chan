@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+#[cfg(feature = "embeddings")]
+use chan_workspace::index::embeddings::{resolve_model, EmbedError};
 use chan_workspace::{ChanError, DashboardConfig};
 
 #[cfg(test)]
@@ -28,6 +30,8 @@ use super::super::op::{
     Admit, Admitted, ClearScreensaverPin, OpRefused, PreflightDecision, RequestRebuild,
     SetExcludedDirs, SetReports, SetScreensaver, SetScreensaverPin, Source,
 };
+#[cfg(feature = "embeddings")]
+use super::super::op::{DownloadSemanticModel, SetSemantic, SetSemanticModel};
 use super::super::read::WorkspaceReadView;
 #[cfg(test)]
 use super::super::witness::{Effect, EffectRecord, Step};
@@ -181,9 +185,55 @@ impl IntoResponse for DecisionRefused {
     }
 }
 
+/// Why the workspace's semantic search was not turned on or off.
+#[cfg(feature = "embeddings")]
+#[derive(Debug)]
+pub(crate) enum SemanticRefused {
+    /// Refused, with nothing applied.
+    Op(OpRefused),
+    /// The workspace's embedding model is not on disk, so semantic search
+    /// is not turned on: nothing was written.
+    ModelNotDownloaded { model: String, error: EmbedError },
+    /// The workspace's own error.
+    Failed(ChanError),
+}
+
+#[cfg(feature = "embeddings")]
+impl From<OpRefused> for SemanticRefused {
+    fn from(refused: OpRefused) -> Self {
+        Self::Op(refused)
+    }
+}
+
+#[cfg(feature = "embeddings")]
+impl From<ChanError> for SemanticRefused {
+    fn from(error: ChanError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+#[cfg(feature = "embeddings")]
+impl IntoResponse for SemanticRefused {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Op(refused) => refused.into_response(),
+            Self::ModelNotDownloaded { model, error } => {
+                crate::routes::index::model_not_downloaded_response(model, &error)
+            }
+            Self::Failed(error) => err_from(&error),
+        }
+    }
+}
+
 /// The row that turns the code report on, and the row that turns it off.
 const REPORTS_ENABLE: &str = "/api/index/reports/enable";
 const REPORTS_DISABLE: &str = "/api/index/reports/disable";
+
+/// The row that turns semantic search on, and the row that turns it off.
+#[cfg(feature = "embeddings")]
+const SEMANTIC_ENABLE: &str = "/api/index/semantic/enable";
+#[cfg(feature = "embeddings")]
+const SEMANTIC_DISABLE: &str = "/api/index/semantic/disable";
 
 /// On or off, as the row of an admit of a toggle says: `on` and `off` are
 /// the paths of the two `POST` rows that run the toggle, and the row the
@@ -548,6 +598,155 @@ impl TenantWorkspace {
             _ => Err(DecisionRefused::UnknownStep(step)),
         }
     }
+
+    /// Whether the embedding model `model` is on disk, as the resolver
+    /// every reader of the machine's model cache asks answers. A test that
+    /// said what this look answers at the tenant's own gate is answered
+    /// that instead, so no test's outcome hangs on what the machine holds.
+    #[cfg(feature = "embeddings")]
+    fn model_on_disk(&self, model: &str) -> Result<(), EmbedError> {
+        #[cfg(test)]
+        {
+            use chan_workspace::index::embeddings::{global_models_dir, repo_dir_name};
+
+            match self.gate.test_witness().model_look() {
+                Some(true) => return Ok(()),
+                Some(false) => {
+                    return Err(EmbedError::ModelNotDownloaded {
+                        model_id: model.to_owned(),
+                        expected_dir: global_models_dir().join(repo_dir_name(model)),
+                    })
+                }
+                None => {}
+            }
+        }
+        resolve_model(model).map(|_| ())
+    }
+
+    /// Turn the workspace's semantic search on or off, as the row the admit
+    /// was minted for says, and answer the view of the cell it was written
+    /// in.
+    ///
+    /// Turning it on has a look first, which writes nothing: the
+    /// workspace's embedding model must be on disk, and one that is not
+    /// refuses the request with the flag as it was. Once the flag is on,
+    /// the indexer of the same cell is asked for a rebuild from scratch:
+    /// that reindex embeds and passes the file cap, so the whole tree gets
+    /// vectors. The flag and the rebuild are of the one cell the operation
+    /// read, with no other look at the cell between them. Turning it off
+    /// bins the vector store, a write that can be long, and asks no
+    /// rebuild.
+    ///
+    /// Refused with nothing written and no rebuild asked: an admit that is
+    /// not this tenant's own for this operation, a gate that is closed or
+    /// has left the admit's generation, before the cell is read or before
+    /// the write, a cell that is held or empty in that generation, and a
+    /// model that is not on disk.
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn op_set_semantic(
+        &self,
+        admit: Admit<SetSemantic>,
+    ) -> Result<WorkspaceReadView, SemanticRefused> {
+        let Admitted {
+            input: (),
+            expected,
+            source,
+        } = admit.verify(self)?;
+        let enabled = toggle_of(source, SEMANTIC_ENABLE, SEMANTIC_DISABLE)?;
+        let (workspace, indexer, view) = self.with_cell_in(expected, |cell| {
+            (
+                Arc::clone(&cell.workspace),
+                Arc::clone(&cell.indexer),
+                self.view_in(cell, expected),
+            )
+        })?;
+        if enabled {
+            let model = workspace.semantic_model()?;
+            if let Err(error) = self.model_on_disk(&model) {
+                return Err(SemanticRefused::ModelNotDownloaded { model, error });
+            }
+        }
+        self.open_before_write(expected)?;
+        workspace.set_semantic_enabled(enabled)?;
+        if enabled {
+            indexer.request_rebuild();
+        }
+        #[cfg(test)]
+        self.wrote(
+            source,
+            expected,
+            SetSemantic::ID,
+            "semantic_enabled",
+            enabled.to_string(),
+        );
+        Ok(view)
+    }
+
+    /// Store `model`, the admit's input, as the workspace's embedding model
+    /// and answer the view of the cell it was stored in.
+    ///
+    /// Refused with nothing written: an admit that is not this tenant's own
+    /// for this operation, a gate that is closed or has left the admit's
+    /// generation, before the cell is read or before the write, and a cell
+    /// that is held or empty in that generation.
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn op_set_semantic_model(
+        &self,
+        admit: Admit<SetSemanticModel>,
+    ) -> Result<WorkspaceReadView, AdminRefused> {
+        let Admitted {
+            input: model,
+            expected,
+            #[cfg(test)]
+            source,
+            ..
+        } = admit.verify(self)?;
+        let (workspace, view) = self.with_cell_in(expected, |cell| {
+            (Arc::clone(&cell.workspace), self.view_in(cell, expected))
+        })?;
+        self.open_before_write(expected)?;
+        workspace.set_semantic_model(&model)?;
+        #[cfg(test)]
+        self.wrote(
+            source,
+            expected,
+            SetSemanticModel::ID,
+            "semantic_model",
+            model,
+        );
+        Ok(view)
+    }
+
+    /// Admit a fetch of the workspace's embedding model and answer the view
+    /// of the cell as it is, which names the model. The operation writes
+    /// nothing: the fetch is the route's, into the machine's model cache.
+    ///
+    /// Refused: an admit that is not this tenant's own for this operation,
+    /// a gate that is closed or has left the admit's generation, and a
+    /// cell that is held or empty in that generation.
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn op_download_semantic_model(
+        &self,
+        admit: Admit<DownloadSemanticModel>,
+    ) -> Result<WorkspaceReadView, OpRefused> {
+        let Admitted {
+            input: (),
+            expected,
+            #[cfg(test)]
+            source,
+            ..
+        } = admit.verify(self)?;
+        let view = self.with_cell_in(expected, |cell| self.view_in(cell, expected))?;
+        #[cfg(test)]
+        self.wrote(
+            source,
+            expected,
+            DownloadSemanticModel::ID,
+            "semantic_model",
+            "download",
+        );
+        Ok(view)
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +769,10 @@ mod tests {
         DeleteScreensaverPin, PatchScreensaverState, PostIndexRebuild, PostPreflightDecision,
         PostReportsDisable, PostReportsEnable, PostScreensaverPin, PutExcludedDirs,
     };
+    #[cfg(feature = "embeddings")]
+    use super::super::super::endpoint::{
+        PatchSemanticModel, PostSemanticDisable, PostSemanticDownload, PostSemanticEnable,
+    };
     use super::super::super::witness::{Effect, EffectRecord, Step};
     use super::super::super::{PathGate, WorkspaceCell, WorkspaceCellLock};
     use super::super::row::SingleOp;
@@ -586,6 +789,13 @@ mod tests {
     const PIN: &str = "/api/screensaver/pin";
     const EXCLUDED: &str = "/api/index/excluded-dirs";
     const DECISION: &str = "/api/preflight/decision";
+    #[cfg(feature = "embeddings")]
+    const SEMANTIC_MODEL: &str = "/api/index/semantic/model";
+    #[cfg(feature = "embeddings")]
+    const SEMANTIC_DOWNLOAD: &str = "/api/index/semantic/download";
+    /// A model on offer that a fresh workspace does not name.
+    #[cfg(feature = "embeddings")]
+    const OTHER_MODEL: &str = "BAAI/bge-base-en-v1.5";
 
     /// A tenant over a real workspace with its indexer, as a served tenant
     /// holds them once its records are loaded: the gate is open.
@@ -1281,39 +1491,123 @@ mod tests {
         ]
     }
 
+    /// The row that turns semantic search on. Its operation writes only
+    /// where the workspace's embedding model is on disk, which the case
+    /// says of its tenant in place of the machine's model cache.
+    #[cfg(feature = "embeddings")]
+    fn semantic_enable_case() -> Case {
+        Case {
+            name: "semantic enable",
+            method: "POST",
+            uri: SEMANTIC_ENABLE,
+            body: None,
+            guarded: true,
+            arrange: |tenant| tenant.state.gate.test_witness().say_model_look(true),
+            reads: |workspace| workspace.semantic_enabled().expect("the flag").to_string(),
+            written: Some("true"),
+            rebuilds: true,
+            releases: true,
+            answer: ("/semantic_enabled", serde_json::json!(true)),
+            effect: (OpId::SetSemantic, "semantic_enabled", "true"),
+            handed: |runs, mints| {
+                handed::<PostSemanticEnable, _, _>(
+                    runs,
+                    mints,
+                    SEMANTIC_ENABLE,
+                    (),
+                    TenantWorkspace::op_set_semantic,
+                )
+            },
+        }
+    }
+
     /// The settings rows that exist only with the `embeddings` feature, but
     /// for those whose route fetches the embedding model from the network,
     /// which no test sends.
     #[cfg(feature = "embeddings")]
     fn embeddings_cases() -> Vec<Case> {
-        vec![Case {
-            name: "boot decision: skip the model",
-            method: "POST",
-            uri: DECISION,
-            body: Some(r#"{"step":"model","choice":"skip"}"#),
-            guarded: false,
-            arrange: |tenant| {
-                tenant
-                    .workspace
-                    .set_semantic_enabled(true)
-                    .expect("semantic on")
+        vec![
+            semantic_enable_case(),
+            Case {
+                name: "boot decision: skip the model",
+                method: "POST",
+                uri: DECISION,
+                body: Some(r#"{"step":"model","choice":"skip"}"#),
+                guarded: false,
+                arrange: |tenant| {
+                    tenant
+                        .workspace
+                        .set_semantic_enabled(true)
+                        .expect("semantic on")
+                },
+                reads: |workspace| workspace.semantic_enabled().expect("the flag").to_string(),
+                written: Some("false"),
+                rebuilds: false,
+                releases: true,
+                answer: ("/steps/0/id", serde_json::json!("index")),
+                effect: (OpId::PreflightDecision, "model", "skip"),
+                handed: |runs, mints| {
+                    handed::<PostPreflightDecision, _, _>(
+                        runs,
+                        mints,
+                        DECISION,
+                        decision("model", "skip"),
+                        TenantWorkspace::op_preflight_decision,
+                    )
+                },
             },
-            reads: |workspace| workspace.semantic_enabled().expect("the flag").to_string(),
-            written: Some("false"),
-            rebuilds: false,
-            releases: true,
-            answer: ("/steps/0/id", serde_json::json!("index")),
-            effect: (OpId::PreflightDecision, "model", "skip"),
-            handed: |runs, mints| {
-                handed::<PostPreflightDecision, _, _>(
-                    runs,
-                    mints,
-                    DECISION,
-                    decision("model", "skip"),
-                    TenantWorkspace::op_preflight_decision,
-                )
+            Case {
+                name: "semantic disable",
+                method: "POST",
+                uri: SEMANTIC_DISABLE,
+                body: None,
+                guarded: true,
+                arrange: |tenant| {
+                    tenant
+                        .workspace
+                        .set_semantic_enabled(true)
+                        .expect("semantic on")
+                },
+                reads: |workspace| workspace.semantic_enabled().expect("the flag").to_string(),
+                written: Some("false"),
+                rebuilds: false,
+                releases: true,
+                answer: ("/semantic_enabled", serde_json::json!(false)),
+                effect: (OpId::SetSemantic, "semantic_enabled", "false"),
+                handed: |runs, mints| {
+                    handed::<PostSemanticDisable, _, _>(
+                        runs,
+                        mints,
+                        SEMANTIC_DISABLE,
+                        (),
+                        TenantWorkspace::op_set_semantic,
+                    )
+                },
             },
-        }]
+            Case {
+                name: "semantic model",
+                method: "PATCH",
+                uri: SEMANTIC_MODEL,
+                body: Some(r#"{"model":"BAAI/bge-base-en-v1.5"}"#),
+                guarded: true,
+                arrange: |_| {},
+                reads: |workspace| workspace.semantic_model().expect("the model"),
+                written: Some(OTHER_MODEL),
+                rebuilds: false,
+                releases: true,
+                answer: ("/model_name", serde_json::json!(OTHER_MODEL)),
+                effect: (OpId::SetSemanticModel, "semantic_model", OTHER_MODEL),
+                handed: |runs, mints| {
+                    handed::<PatchSemanticModel, _, _>(
+                        runs,
+                        mints,
+                        SEMANTIC_MODEL,
+                        OTHER_MODEL.to_owned(),
+                        TenantWorkspace::op_set_semantic_model,
+                    )
+                },
+            },
+        ]
     }
 
     /// Every settings row a test can send.
@@ -1551,7 +1845,13 @@ mod tests {
 
     /// The toggles two rows share, each with its row for on and for off.
     fn toggles() -> Vec<(OpId, &'static str, &'static str)> {
-        vec![(OpId::SetReports, REPORTS_ENABLE, REPORTS_DISABLE)]
+        #[cfg(not(feature = "embeddings"))]
+        let semantic = None;
+        #[cfg(feature = "embeddings")]
+        let semantic = Some((OpId::SetSemantic, SEMANTIC_ENABLE, SEMANTIC_DISABLE));
+        std::iter::once((OpId::SetReports, REPORTS_ENABLE, REPORTS_DISABLE))
+            .chain(semantic)
+            .collect()
     }
 
     /// Every row of the workspace's table that runs a toggle two rows share
@@ -2163,5 +2463,176 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Semantic search is not turned on for a workspace whose embedding
+    /// model is not on disk: 409 `model_not_downloaded`, naming the model
+    /// and where to ask for it, with the flag as it was, no rebuild asked,
+    /// no record, and the operation never at its write.
+    #[cfg(feature = "embeddings")]
+    #[tokio::test]
+    async fn a_semantic_enable_with_no_model_on_disk_writes_nothing() {
+        let case = semantic_enable_case();
+        let tenant = tenant(false);
+        tenant.state.gate.test_witness().say_model_look(false);
+        let before = standing(&tenant, &case).await;
+        let at_its_write = disturb_at(&tenant, Step::Released, advance);
+        let response = send(&tenant.state, case.method, case.uri, case.body).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(issued(&response).ticket, "the request was minted");
+        let answer = json(response).await;
+        assert_eq!(answer["code"], "model_not_downloaded", "{answer}");
+        assert_eq!(
+            answer["model_id"],
+            chan_workspace::DEFAULT_MODEL,
+            "{answer}"
+        );
+        assert_eq!(answer["download_endpoint"], SEMANTIC_DOWNLOAD, "{answer}");
+        assert_eq!(
+            at_its_write.load(Ordering::SeqCst),
+            0,
+            "the operation came to its write"
+        );
+        let log = tenant.state.gate.test_witness();
+        assert_eq!(log.effects(), []);
+        assert_eq!(log.admissions(), []);
+        assert_eq!(stands(&tenant, &case), before);
+    }
+
+    /// The flag that turns semantic search on and the rebuild it asks are
+    /// of the one cell the operation read. With the cell held from the
+    /// moment the operation let it go, by a hold that begins no generation,
+    /// the flag is written, the rebuild is asked of the indexer the
+    /// operation took with the workspace, and the view handed back is of
+    /// that cell. A rebuild asked through another look at the cell would
+    /// be skipped behind the hold, with the flag written.
+    ///
+    /// The operation runs on the test's own thread and the workspace's
+    /// recovery is read before the test yields, so the pass it finds
+    /// pending is the one the operation left.
+    #[cfg(feature = "embeddings")]
+    #[tokio::test]
+    async fn the_semantic_flag_and_its_rebuild_are_of_the_one_cell_the_operation_read() {
+        let tenant = tenant(false);
+        tenant.state.gate.test_witness().say_model_look(true);
+        let before = asked(&tenant.workspace).await;
+        let admit = minted_admit::<PostSemanticEnable>(&tenant.state, SEMANTIC_ENABLE, ()).await;
+        let held = hold_cell_at(&tenant, Step::Released, false);
+        let view = tenant
+            .state
+            .workspace
+            .op_set_semantic(admit)
+            .expect("semantic search is turned on");
+        let recovery = tenant.workspace.recovery_status();
+        assert!(tenant.workspace.semantic_enabled().expect("the flag"));
+        assert!(recovery.generation > before, "{recovery:?}");
+        assert_eq!(
+            recovery.pending.map(|pass| pass.action),
+            Some(RecoveryAction::FullRebuild),
+            "the rebuild was asked of the indexer of the cell the flag was written in: \
+             {recovery:?}"
+        );
+        assert_view_of_the_held_cell(&tenant, &held, &view, "semantic enable");
+    }
+
+    /// The other operations of the semantic rows that hand back a view hand
+    /// back the view of the cell they wrote in, with the cell held from the
+    /// moment they let it go.
+    #[cfg(feature = "embeddings")]
+    #[tokio::test]
+    async fn the_view_a_semantic_operation_hands_back_is_of_the_cell_it_wrote() {
+        let tenant = tenant(false);
+        tenant
+            .workspace
+            .set_semantic_enabled(true)
+            .expect("semantic on");
+        let held = hold_cell_at(&tenant, Step::Released, false);
+        let admit = minted_admit::<PostSemanticDisable>(&tenant.state, SEMANTIC_DISABLE, ()).await;
+        let view = tenant
+            .state
+            .workspace
+            .op_set_semantic(admit)
+            .expect("semantic search is turned off");
+        assert!(!tenant.workspace.semantic_enabled().expect("the flag"));
+        assert_view_of_the_held_cell(&tenant, &held, &view, "semantic disable");
+
+        let held = hold_cell_at(&tenant, Step::Released, false);
+        let admit = minted_admit::<PatchSemanticModel>(
+            &tenant.state,
+            SEMANTIC_MODEL,
+            OTHER_MODEL.to_owned(),
+        )
+        .await;
+        let view = tenant
+            .state
+            .workspace
+            .op_set_semantic_model(admit)
+            .expect("the model is stored");
+        assert_eq!(
+            tenant.workspace.semantic_model().expect("the model"),
+            OTHER_MODEL
+        );
+        assert_view_of_the_held_cell(&tenant, &held, &view, "semantic model");
+    }
+
+    #[cfg(feature = "embeddings")]
+    fn hand_download<'a>(runs: &'a Tenant, mints: &'a Tenant) -> Handed<'a> {
+        handed::<PostSemanticDownload, _, _>(
+            runs,
+            mints,
+            SEMANTIC_DOWNLOAD,
+            (),
+            TenantWorkspace::op_download_semantic_model,
+        )
+    }
+
+    /// A model download is admitted in the generation its request was
+    /// minted in and writes nothing of the workspace: the operation hands
+    /// back a view of the cell as it is and records the admission. The
+    /// fetch reaches the network, so no test sends the request: the
+    /// operation is handed an admit the row's own mint and extractor made,
+    /// and the row's handler does not run.
+    #[cfg(feature = "embeddings")]
+    #[tokio::test]
+    async fn a_model_download_is_admitted_in_its_generation() {
+        let tenant = tenant(false);
+        let before = asked(&tenant.workspace).await;
+        let admit =
+            minted_admit::<PostSemanticDownload>(&tenant.state, SEMANTIC_DOWNLOAD, ()).await;
+        let view = tenant
+            .state
+            .workspace
+            .op_download_semantic_model(admit)
+            .expect("the download is admitted");
+        assert!(view.test_same_workspace(&tenant.workspace));
+        assert!(view.still_current().is_ok());
+        let effects = tenant.state.gate.test_witness().effects();
+        let [record] = effects.as_slice() else {
+            panic!("one record of the admission: {effects:?}");
+        };
+        assert_eq!(
+            (record.generation, &record.effect),
+            (
+                tenant.state.gate.test_generation(),
+                &Effect::Admin {
+                    op: OpId::DownloadSemanticModel,
+                    setting: "semantic_model",
+                    value: "download".into(),
+                }
+            )
+        );
+        assert_eq!(tenant.state.gate.test_witness().admissions(), []);
+        assert_eq!(tenant.workspace.recovery_status().generation, before);
+
+        assert_refusals_off_the_route("model download", hand_download).await;
+
+        // The settings guard sits outside the row's mint. The request is
+        // sent to a tenant with an empty cell, which the operation refuses
+        // ahead of any fetch whatever the guard does.
+        let guarded = make_test_state(true);
+        let response = send(&guarded, "POST", SEMANTIC_DOWNLOAD, None).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.extensions().get::<MintWitness>(), None);
+        assert_eq!(guarded.gate.test_witness().effects(), []);
     }
 }

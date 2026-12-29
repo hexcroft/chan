@@ -34,6 +34,8 @@ use super::super::op::{
     RequestRebuild, ResolveConflict, SetExcludedDirs, SetReports, SetScreensaver,
     SetScreensaverPin, TransferPaths, TypedOp,
 };
+#[cfg(feature = "embeddings")]
+use super::super::op::{DownloadSemanticModel, SetSemantic, SetSemanticModel};
 use super::super::{GateTicket, PathGate};
 use crate::route_authority::{ArmEffect, Branch, OpId, RouteEffect, TenantTable, Verb};
 use crate::state::AppState;
@@ -461,6 +463,106 @@ impl SingleOp for PostPreflightDecision {
     type Op = PreflightDecision;
 }
 
+/// `POST /api/index/semantic/enable` on a workspace tenant.
+#[cfg(feature = "embeddings")]
+pub(crate) struct PostSemanticEnable(());
+
+#[cfg(feature = "embeddings")]
+impl sealed::Bound for PostSemanticEnable {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/index/semantic/enable",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<SetSemantic as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+#[cfg(feature = "embeddings")]
+impl Endpoint for PostSemanticEnable {}
+
+#[cfg(feature = "embeddings")]
+impl SingleOp for PostSemanticEnable {
+    type Op = SetSemantic;
+}
+
+/// `POST /api/index/semantic/disable` on a workspace tenant.
+#[cfg(feature = "embeddings")]
+pub(crate) struct PostSemanticDisable(());
+
+#[cfg(feature = "embeddings")]
+impl sealed::Bound for PostSemanticDisable {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/index/semantic/disable",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<SetSemantic as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+#[cfg(feature = "embeddings")]
+impl Endpoint for PostSemanticDisable {}
+
+#[cfg(feature = "embeddings")]
+impl SingleOp for PostSemanticDisable {
+    type Op = SetSemantic;
+}
+
+/// `POST /api/index/semantic/download` on a workspace tenant.
+#[cfg(feature = "embeddings")]
+pub(crate) struct PostSemanticDownload(());
+
+#[cfg(feature = "embeddings")]
+impl sealed::Bound for PostSemanticDownload {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/index/semantic/download",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<DownloadSemanticModel as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+#[cfg(feature = "embeddings")]
+impl Endpoint for PostSemanticDownload {}
+
+#[cfg(feature = "embeddings")]
+impl SingleOp for PostSemanticDownload {
+    type Op = DownloadSemanticModel;
+}
+
+/// `PATCH /api/index/semantic/model` on a workspace tenant.
+#[cfg(feature = "embeddings")]
+pub(crate) struct PatchSemanticModel(());
+
+#[cfg(feature = "embeddings")]
+impl sealed::Bound for PatchSemanticModel {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Patch,
+            path: "/api/index/semantic/model",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<SetSemanticModel as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+#[cfg(feature = "embeddings")]
+impl Endpoint for PatchSemanticModel {}
+
+#[cfg(feature = "embeddings")]
+impl SingleOp for PatchSemanticModel {
+    type Op = SetSemanticModel;
+}
+
 /// The context of the request, taken from its slot: what a handler of the
 /// endpoint `E` extracts first and consumes to act on its row. It keeps the
 /// context's ticket as `E`'s rows hold it, the row's key and effect, and
@@ -740,9 +842,10 @@ mod tests {
     }
 
     /// Every endpoint marker this module declares. A new marker is added
-    /// here.
+    /// here, or to the list below for the rows its table holds only with
+    /// the `embeddings` feature.
     fn declared() -> Vec<Claim> {
-        vec![
+        let mut declared = vec![
             claim::<PostIndexRebuild>("PostIndexRebuild"),
             claim::<DeleteFsPath>("DeleteFsPath"),
             claim::<PostFs>("PostFs"),
@@ -757,7 +860,24 @@ mod tests {
             claim::<DeleteScreensaverPin>("DeleteScreensaverPin"),
             claim::<PutExcludedDirs>("PutExcludedDirs"),
             claim::<PostPreflightDecision>("PostPreflightDecision"),
-        ]
+        ];
+        declared.extend(declared_with_embeddings());
+        declared
+    }
+
+    /// The markers of the rows the table holds only with the `embeddings`
+    /// feature: none in a build without it.
+    fn declared_with_embeddings() -> Vec<Claim> {
+        #[cfg(not(feature = "embeddings"))]
+        let declared = Vec::new();
+        #[cfg(feature = "embeddings")]
+        let declared = vec![
+            claim::<PostSemanticEnable>("PostSemanticEnable"),
+            claim::<PostSemanticDisable>("PostSemanticDisable"),
+            claim::<PostSemanticDownload>("PostSemanticDownload"),
+            claim::<PatchSemanticModel>("PatchSemanticModel"),
+        ];
+        declared
     }
 
     fn table_row(table: TenantTable, key: RowKey) -> Option<&'static RouteRow> {

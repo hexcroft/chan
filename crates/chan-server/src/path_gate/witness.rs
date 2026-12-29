@@ -11,7 +11,9 @@
 //! A test can also step into an operation that admits no path ([`Step`]):
 //! the hook it sets on the gate's log runs between the operation's checks,
 //! and between its read of the cell and its write, where a reset or an
-//! import of another request would have to come in.
+//! import of another request would have to come in. And it can say what a
+//! look outside the workspace answers at this gate, where the look would
+//! otherwise read the machine the test runs on.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -92,6 +94,11 @@ type StepHook = Box<dyn FnMut(Step) + Send>;
 pub(crate) struct Log {
     records: Mutex<Records>,
     hook: Mutex<Option<StepHook>>,
+    /// What a test said the look for an embedding model answers at this
+    /// gate: whether the model is on disk. None leaves the look to the
+    /// machine's model cache.
+    #[cfg(feature = "embeddings")]
+    model_look: Mutex<Option<bool>>,
 }
 
 #[derive(Default)]
@@ -115,6 +122,27 @@ impl Log {
     /// holds it weakly.
     pub(crate) fn on_step(&self, hook: impl FnMut(Step) + Send + 'static) {
         *self.hook() = Some(Box::new(hook));
+    }
+
+    /// Answer every look for an embedding model at this gate, from now on,
+    /// as though the model were on disk (`on_disk`) or were not, whatever
+    /// the machine's model cache holds.
+    #[cfg(feature = "embeddings")]
+    pub(crate) fn say_model_look(&self, on_disk: bool) {
+        *self
+            .model_look
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(on_disk);
+    }
+
+    /// What a test said the look for an embedding model answers at this
+    /// gate, where it said so.
+    #[cfg(feature = "embeddings")]
+    pub(in crate::path_gate) fn model_look(&self) -> Option<bool> {
+        *self
+            .model_look
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// An operation is at `step`: run the test's hook, where it set one. The

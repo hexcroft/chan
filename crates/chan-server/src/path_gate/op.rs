@@ -230,6 +230,67 @@ impl sealed::Http for PreflightDecision {}
 
 impl HttpOp for PreflightDecision {}
 
+/// Turn the workspace's semantic search on or off. Two rows run it and
+/// neither binds a value: the row an admit was minted for says which.
+#[cfg(feature = "embeddings")]
+pub(crate) struct SetSemantic(());
+
+#[cfg(feature = "embeddings")]
+impl sealed::Sealed for SetSemantic {}
+
+#[cfg(feature = "embeddings")]
+impl TypedOp for SetSemantic {
+    const ID: OpId = OpId::SetSemantic;
+    type Input = ();
+}
+
+#[cfg(feature = "embeddings")]
+impl sealed::Http for SetSemantic {}
+
+#[cfg(feature = "embeddings")]
+impl HttpOp for SetSemantic {}
+
+/// Set the workspace's embedding model, on the id the request named:
+/// trimmed, and one of the models on offer.
+#[cfg(feature = "embeddings")]
+pub(crate) struct SetSemanticModel(());
+
+#[cfg(feature = "embeddings")]
+impl sealed::Sealed for SetSemanticModel {}
+
+#[cfg(feature = "embeddings")]
+impl TypedOp for SetSemanticModel {
+    const ID: OpId = OpId::SetSemanticModel;
+    type Input = String;
+}
+
+#[cfg(feature = "embeddings")]
+impl sealed::Http for SetSemanticModel {}
+
+#[cfg(feature = "embeddings")]
+impl HttpOp for SetSemanticModel {}
+
+/// Admit a fetch of the workspace's embedding model into the machine's
+/// model cache. The fetch itself is the route's and writes nothing of the
+/// workspace.
+#[cfg(feature = "embeddings")]
+pub(crate) struct DownloadSemanticModel(());
+
+#[cfg(feature = "embeddings")]
+impl sealed::Sealed for DownloadSemanticModel {}
+
+#[cfg(feature = "embeddings")]
+impl TypedOp for DownloadSemanticModel {
+    const ID: OpId = OpId::DownloadSemanticModel;
+    type Input = ();
+}
+
+#[cfg(feature = "embeddings")]
+impl sealed::Http for DownloadSemanticModel {}
+
+#[cfg(feature = "embeddings")]
+impl HttpOp for DownloadSemanticModel {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {

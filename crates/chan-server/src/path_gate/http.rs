@@ -55,6 +55,10 @@ pub(crate) mod endpoint {
         PostFsTransfer, PostIndexRebuild, PostMove, PostPreflightDecision, PostReportsDisable,
         PostReportsEnable, PostScreensaverPin, PostSessionConflictsResolve, PutExcludedDirs,
     };
+    #[cfg(feature = "embeddings")]
+    pub(crate) use super::row::{
+        PatchSemanticModel, PostSemanticDisable, PostSemanticDownload, PostSemanticEnable,
+    };
 }
 
 /// The routes of one tenant's router as they are registered: the table they
