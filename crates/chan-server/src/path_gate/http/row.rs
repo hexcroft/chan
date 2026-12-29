@@ -40,9 +40,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use super::super::op::{
-    Admit, ClearScreensaverPin, CreatePath, DeletePath, HttpOp, MovePaths, PreflightDecision,
-    RequestRebuild, ResolveConflict, SetExcludedDirs, SetReports, SetScreensaver,
-    SetScreensaverPin, TransferPaths, TypedOp,
+    Admit, ClearScreensaverPin, CreatePath, DeletePath, DiagramCreate, DraftCreate, DraftDiscard,
+    HttpOp, MovePaths, PreflightDecision, RequestRebuild, ResolveConflict, SetExcludedDirs,
+    SetReports, SetScreensaver, SetScreensaverPin, TransferPaths, TypedOp,
 };
 #[cfg(feature = "embeddings")]
 use super::super::op::{DownloadSemanticModel, SetSemantic, SetSemanticModel};
@@ -608,6 +608,69 @@ impl Endpoint for PostPreflightDecision {}
 
 impl SingleOp for PostPreflightDecision {
     type Op = PreflightDecision;
+}
+
+/// `POST /api/drafts/new` on a workspace tenant.
+pub(crate) struct PostDraftsNew(());
+
+impl sealed::Bound for PostDraftsNew {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/drafts/new",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<DraftCreate as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostDraftsNew {}
+
+impl SingleOp for PostDraftsNew {
+    type Op = DraftCreate;
+}
+
+/// `POST /api/diagrams/new` on a workspace tenant.
+pub(crate) struct PostDiagramsNew(());
+
+impl sealed::Bound for PostDiagramsNew {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/diagrams/new",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<DiagramCreate as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostDiagramsNew {}
+
+impl SingleOp for PostDiagramsNew {
+    type Op = DiagramCreate;
+}
+
+/// `POST /api/drafts/discard` on a workspace tenant.
+pub(crate) struct PostDraftsDiscard(());
+
+impl sealed::Bound for PostDraftsDiscard {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/drafts/discard",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<DraftDiscard as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostDraftsDiscard {}
+
+impl SingleOp for PostDraftsDiscard {
+    type Op = DraftDiscard;
 }
 
 /// `POST /api/index/semantic/enable` on a workspace tenant.
@@ -1200,6 +1263,9 @@ mod tests {
             claim::<DeleteScreensaverPin>("DeleteScreensaverPin"),
             claim::<PutExcludedDirs>("PutExcludedDirs"),
             claim::<PostPreflightDecision>("PostPreflightDecision"),
+            claim::<PostDraftsNew>("PostDraftsNew"),
+            claim::<PostDiagramsNew>("PostDiagramsNew"),
+            claim::<PostDraftsDiscard>("PostDraftsDiscard"),
         ];
         declared.extend(declared_with_embeddings());
         declared

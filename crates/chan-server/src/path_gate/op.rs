@@ -418,6 +418,54 @@ impl sealed::Http for SessionDelete {}
 
 impl HttpOp for SessionDelete {}
 
+/// Create a draft with its seeded `draft.md`, on the request's query and its
+/// body, which names the seed or is empty.
+pub(crate) struct DraftCreate(());
+
+impl sealed::Sealed for DraftCreate {}
+
+impl TypedOp for DraftCreate {
+    const ID: OpId = OpId::DraftCreate;
+    type Input = (MutationWindowQuery, crate::extract::Bytes);
+}
+
+impl sealed::Http for DraftCreate {}
+
+impl HttpOp for DraftCreate {}
+
+/// Create a draft whose primary file is a seeded drawing, on the request's
+/// query.
+pub(crate) struct DiagramCreate(());
+
+impl sealed::Sealed for DiagramCreate {}
+
+impl TypedOp for DiagramCreate {
+    const ID: OpId = OpId::DiagramCreate;
+    type Input = MutationWindowQuery;
+}
+
+impl sealed::Http for DiagramCreate {}
+
+impl HttpOp for DiagramCreate {}
+
+/// Discard a draft, on the request's query and its body, which names the
+/// draft by a file of it or, for a broken draft, by its bare name.
+pub(crate) struct DraftDiscard(());
+
+impl sealed::Sealed for DraftDiscard {}
+
+impl TypedOp for DraftDiscard {
+    const ID: OpId = OpId::DraftDiscard;
+    type Input = (
+        MutationWindowQuery,
+        crate::routes::drafts::TaggedDraftSourcePayload,
+    );
+}
+
+impl sealed::Http for DraftDiscard {}
+
+impl HttpOp for DraftDiscard {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {

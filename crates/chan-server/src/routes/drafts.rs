@@ -1,6 +1,6 @@
 //! Drafts route: the workspace draft routes' wire types and seeds, the identity checks they share, and the routes that read drafts (the list, the terminal paths and the inspection).
 //!
-//! The handlers that create, discard and promote a draft live in [`crate::path_gate::drafts`]; this module re-exports them under the names the routes use.
+//! The routes that create and discard a draft bind their request to their row's admit and hand it to their operation in [`crate::path_gate::drafts`]. The handler that promotes a draft lives there; this module re-exports it under the name the routes use.
 
 use std::sync::Arc;
 
@@ -9,15 +9,14 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{err_state, refused_read};
-use crate::extract::Json;
+use crate::extract::{Json, Query};
 use crate::path_gate::read::{DraftSource, ReadRefused, WorkspaceReadView};
-use crate::routes::files::{FileIdentity, FileRoot};
+use crate::path_gate::{endpoint, Row};
+use crate::routes::files::{FileIdentity, FileRoot, MutationWindowQuery};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
-pub use crate::path_gate::drafts::{
-    api_create_diagram, api_create_draft, api_discard_draft, api_promote_draft,
-};
+pub use crate::path_gate::drafts::api_promote_draft;
 
 pub(crate) const NEW_DRAFT_CONTENT: &str = "# Draft\n";
 
@@ -197,6 +196,47 @@ pub(crate) fn draft_seed_for_body(body: &[u8]) -> Result<&'static str, String> {
             "unknown draft kind {other:?} (expected \"slides\")"
         )),
     }
+}
+
+/// `POST /api/drafts/new`: the request's query and body, bound to the row's
+/// admit, for [`crate::path_gate::TenantWorkspace::op_draft_create`].
+pub async fn api_create_draft(
+    row: Row<endpoint::PostDraftsNew>,
+    State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
+    body: crate::extract::Bytes,
+) -> Response {
+    state
+        .workspace
+        .op_draft_create(&state, row.admit((window, body)))
+        .await
+}
+
+/// `POST /api/diagrams/new`: the request's query, bound to the row's admit,
+/// for [`crate::path_gate::TenantWorkspace::op_diagram_create`].
+pub async fn api_create_diagram(
+    row: Row<endpoint::PostDiagramsNew>,
+    State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
+) -> Response {
+    state
+        .workspace
+        .op_diagram_create(&state, row.admit(window))
+        .await
+}
+
+/// `POST /api/drafts/discard`: the request's query and body, bound to the
+/// row's admit, for [`crate::path_gate::TenantWorkspace::op_draft_discard`].
+pub async fn api_discard_draft(
+    row: Row<endpoint::PostDraftsDiscard>,
+    State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
+    Json(payload): Json<TaggedDraftSourcePayload>,
+) -> Response {
+    state
+        .workspace
+        .op_draft_discard(&state, row.admit((window, payload)))
+        .await
 }
 
 /// List healthy sidecar drafts and their non-fatal preflight warnings in one read.

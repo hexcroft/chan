@@ -3,6 +3,15 @@
 //! Workspace draft routes serve the sidecar Drafts capability. Their file
 //! identities carry a root and lifetime ID so a path in the user's root
 //! cannot alias a draft of the same name.
+//!
+//! The operations that create and discard a draft admit no path at the
+//! gate. Each checks its admit, reads the cell once for its workspace, in
+//! the generation the admit was minted in
+//! ([`TenantWorkspace::with_cell_in`]), lets the cell go, and does its work
+//! on the blocking pool, where it judges the gate's life once more
+//! immediately before each write to the draft store ([`LastJudge`]). A gate
+//! that closed or left the admit's generation refuses the operation as busy
+//! at either point, with nothing written.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -21,12 +30,22 @@ use crate::bulk_transfer::{
 use crate::error::{err, err_code, err_from, err_state, path_busy_response};
 use crate::extract::{Json, Query};
 use crate::path_gate::doc_sessions::Destination;
-use crate::path_gate::{Busy, ExclusiveLease, Lease, Op, Refused, ADMISSION_WAIT};
+#[cfg(test)]
+use crate::path_gate::http::Nonce;
+use crate::path_gate::op::{Admit, DiagramCreate, DraftCreate, DraftDiscard, OpRefused};
+#[cfg(test)]
+use crate::path_gate::op::{Source, TypedOp};
+#[cfg(test)]
+use crate::path_gate::witness::{Effect, EffectRecord};
+#[cfg(test)]
+use crate::path_gate::PathGate;
+use crate::path_gate::{Busy, ExclusiveLease, Lease, Op, Refused, TenantWorkspace, ADMISSION_WAIT};
+#[cfg(test)]
+use crate::route_authority::OpId;
 use crate::routes::drafts::{
     draft_id_from_identity, draft_name_from_identity, draft_seed_for_body, promote_mode_label,
     DraftCreateResponse, DraftPromoteResponse, TaggedDraftCreateResponse,
-    TaggedDraftPromotePayload, TaggedDraftPromoteResponse, TaggedDraftSourcePayload,
-    NEW_DIAGRAM_CONTENT,
+    TaggedDraftPromotePayload, TaggedDraftPromoteResponse, NEW_DIAGRAM_CONTENT,
 };
 #[cfg(test)]
 use crate::routes::drafts::{inspect_draft_sync, NEW_DRAFT_CONTENT, NEW_SLIDES_CONTENT};
@@ -36,104 +55,303 @@ use crate::routes::{run_blocking, run_to_end, DropOnPool, PoolJobFailed};
 use crate::self_writes::SelfWriteReservation;
 use crate::state::{AppState, FencedPaths, MutationPaths};
 
-/// Create a fresh draft directory with a seeded `draft.md`, published whole.
-///
-/// A name being created in this process is reserved, so concurrent creators
-/// here never pick the same one. A name taken meanwhile by a trash restore or
-/// another process makes the create answer `PathAlreadyExists`, and the
-/// route retries once with a re-resolved name.
-pub async fn api_create_draft(
-    State(state): State<Arc<AppState>>,
-    Query(window): Query<MutationWindowQuery>,
-    body: crate::extract::Bytes,
-) -> Response {
-    let seed = match draft_seed_for_body(&body) {
-        Ok(seed) => seed,
-        Err(message) => return err(StatusCode::BAD_REQUEST, message),
-    };
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let source_w = window.window().map(str::to_string);
-    let events_tx = state.events_tx.clone();
-    let result = run_blocking("create draft", move || {
-        let (name, id) = create_draft_sync(&workspace, seed)?;
-        let primary = FileIdentity::draft(format!("{name}/draft.md"), id);
-        #[cfg(test)]
-        crate::routes::announce_hold::after_store(source_w.as_deref());
-        let event = draft_event("created", primary.clone(), None, source_w.as_deref());
-        let _ = events_tx.send(event);
-        Ok::<_, chan_workspace::ChanError>((name, primary))
-    })
-    .await;
-
-    let (name, primary) = match result {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => return err_from(&e),
-        Err(failed) => return failed.into_response(),
-    };
-
-    Json(TaggedDraftCreateResponse {
-        base: DraftCreateResponse {
-            path: primary.path.clone(),
-            name,
-        },
-        primary,
-    })
-    .into_response()
+/// Why the work of a draft operation on the blocking pool did not end well.
+#[derive(Debug)]
+enum DraftRefused {
+    /// The gate's last judge refused the write, with nothing written.
+    Op(OpRefused),
+    /// The workspace's own error.
+    Failed(ChanError),
 }
 
-/// Create a fresh draft directory + a seeded `<name>.excalidraw` board
-/// inside, mirroring `api_create_draft`. The diagram is a real draft
-/// (promotable + discardable) whose primary file is the Excalidraw
-/// scene rather than `draft.md`.
-pub async fn api_create_diagram(
-    State(state): State<Arc<AppState>>,
-    Query(window): Query<MutationWindowQuery>,
-) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let source_w = window.window().map(str::to_string);
-    let events_tx = state.events_tx.clone();
-    let result = run_blocking("create diagram", move || {
-        let (name, path, id) = create_diagram_sync(&workspace)?;
-        let primary = FileIdentity::draft(path, id);
+impl From<OpRefused> for DraftRefused {
+    fn from(refused: OpRefused) -> Self {
+        Self::Op(refused)
+    }
+}
+
+impl From<ChanError> for DraftRefused {
+    fn from(error: ChanError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl IntoResponse for DraftRefused {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Op(refused) => refused.into_response(),
+            Self::Failed(error) => err_from(&error),
+        }
+    }
+}
+
+/// The last judge of a draft operation that let the cell go to do its work:
+/// whether the tenant's gate is still open in the generation the operation's
+/// admit was minted in. The work asks it immediately before each write to
+/// the draft store, on the thread that writes, so a reset or an import that
+/// closed the gate, or began another generation, since the cell was read
+/// refuses the write.
+struct LastJudge {
+    tenant: TenantWorkspace,
+    expected: u64,
+}
+
+impl LastJudge {
+    /// The judge of `tenant`'s gate for an admit minted in `expected`.
+    fn of(tenant: &TenantWorkspace, expected: u64) -> Self {
+        Self {
+            tenant: tenant.clone(),
+            expected,
+        }
+    }
+
+    fn open(&self) -> Result<(), OpRefused> {
         #[cfg(test)]
-        crate::routes::announce_hold::after_store(source_w.as_deref());
-        let event = draft_event("created", primary.clone(), None, source_w.as_deref());
-        let _ = events_tx.send(event);
-        Ok::<_, chan_workspace::ChanError>((name, primary))
-    })
-    .await;
+        self.tenant
+            .gate
+            .test_witness()
+            .step(crate::path_gate::witness::Step::Released);
+        self.tenant.open_in(self.expected)
+    }
+}
 
-    let (name, primary) = match result {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => return err_from(&e),
-        Err(failed) => return failed.into_response(),
-    };
+/// Where a draft operation's records are written, in tests: its tenant's
+/// gate, under the nonce of the request its admit was minted for and in the
+/// generation the admit was minted in.
+#[cfg(test)]
+#[derive(Clone)]
+struct Records {
+    gate: Arc<PathGate>,
+    nonce: Nonce,
+    generation: u64,
+}
 
-    Json(TaggedDraftCreateResponse {
-        base: DraftCreateResponse {
-            path: primary.path.clone(),
-            name,
-        },
-        primary,
-    })
-    .into_response()
+#[cfg(test)]
+impl Records {
+    /// The records of an operation of `tenant` whose admit was minted at
+    /// `source`, in `generation`.
+    fn of(tenant: &TenantWorkspace, source: Source, generation: u64) -> Self {
+        Self {
+            gate: Arc::clone(&tenant.gate),
+            nonce: source.nonce(),
+            generation,
+        }
+    }
+
+    fn effect(&self, effect: Effect) {
+        self.gate.test_witness().effect(EffectRecord {
+            nonce: self.nonce,
+            generation: self.generation,
+            effect,
+        });
+    }
+
+    /// Note a change `op` made to the draft store: the draft `draft` of the
+    /// lifetime `id`, made or discarded.
+    fn sidecar(&self, op: OpId, draft: &str, id: &str) {
+        self.effect(Effect::Sidecar {
+            op,
+            draft: draft.to_owned(),
+            id: id.to_owned(),
+        });
+    }
+}
+
+impl TenantWorkspace {
+    /// Create a fresh draft directory with a seeded `draft.md`, published
+    /// whole, and announce it for the request's window.
+    ///
+    /// A name being created in this process is reserved, so concurrent
+    /// creators here never pick the same one. A name taken meanwhile by a
+    /// trash restore or another process makes the create answer
+    /// `PathAlreadyExists`, and the operation tries once more with a
+    /// re-resolved name.
+    ///
+    /// Refused with nothing made: an admit that is not this tenant's own for
+    /// this operation; a body that names an unknown seed (400); a gate that
+    /// is closed or has left the admit's generation, before the cell is read
+    /// or before a try of the create (503 `path_busy`); and a cell that is
+    /// held or empty in that generation.
+    pub(crate) async fn op_draft_create(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<DraftCreate>,
+    ) -> Response {
+        let admitted = match admit.verify(self) {
+            Ok(admitted) => admitted,
+            Err(refused) => return refused.into_response(),
+        };
+        #[cfg(test)]
+        let records = Records::of(self, admitted.source, admitted.expected);
+        let expected = admitted.expected;
+        let (window, body) = admitted.input;
+        let seed = match draft_seed_for_body(&body) {
+            Ok(seed) => seed,
+            Err(message) => return err(StatusCode::BAD_REQUEST, message),
+        };
+        let workspace = match self.with_cell_in(expected, |cell| Arc::clone(&cell.workspace)) {
+            Ok(workspace) => workspace,
+            Err(refused) => return refused.into_response(),
+        };
+        let judge = LastJudge::of(self, expected);
+        let source_w = window.window().map(str::to_string);
+        let events_tx = state.events_tx.clone();
+        let result = run_blocking("create draft", move || {
+            let (name, id) = create_draft_sync(&workspace, seed, || judge.open())?;
+            #[cfg(test)]
+            records.sidecar(DraftCreate::ID, &name, &id);
+            let primary = FileIdentity::draft(format!("{name}/draft.md"), id);
+            #[cfg(test)]
+            crate::routes::announce_hold::after_store(source_w.as_deref());
+            let event = draft_event("created", primary.clone(), None, source_w.as_deref());
+            let _ = events_tx.send(event);
+            Ok::<_, DraftRefused>((name, primary))
+        })
+        .await;
+
+        let (name, primary) = match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(refused)) => return refused.into_response(),
+            Err(failed) => return failed.into_response(),
+        };
+
+        Json(TaggedDraftCreateResponse {
+            base: DraftCreateResponse {
+                path: primary.path.clone(),
+                name,
+            },
+            primary,
+        })
+        .into_response()
+    }
+
+    /// Create a fresh draft directory with a seeded `<name>.excalidraw`
+    /// board inside, as [`Self::op_draft_create`] creates a note. The
+    /// diagram is a real draft, promotable and discardable, whose primary
+    /// file is the Excalidraw scene rather than `draft.md`.
+    ///
+    /// Refused with nothing made: an admit that is not this tenant's own for
+    /// this operation; a gate that is closed or has left the admit's
+    /// generation, before the cell is read or before a try of the create
+    /// (503 `path_busy`); and a cell that is held or empty in that
+    /// generation.
+    pub(crate) async fn op_diagram_create(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<DiagramCreate>,
+    ) -> Response {
+        let admitted = match admit.verify(self) {
+            Ok(admitted) => admitted,
+            Err(refused) => return refused.into_response(),
+        };
+        #[cfg(test)]
+        let records = Records::of(self, admitted.source, admitted.expected);
+        let expected = admitted.expected;
+        let window = admitted.input;
+        let workspace = match self.with_cell_in(expected, |cell| Arc::clone(&cell.workspace)) {
+            Ok(workspace) => workspace,
+            Err(refused) => return refused.into_response(),
+        };
+        let judge = LastJudge::of(self, expected);
+        let source_w = window.window().map(str::to_string);
+        let events_tx = state.events_tx.clone();
+        let result = run_blocking("create diagram", move || {
+            let (name, path, id) = create_diagram_sync(&workspace, || judge.open())?;
+            #[cfg(test)]
+            records.sidecar(DiagramCreate::ID, &name, &id);
+            let primary = FileIdentity::draft(path, id);
+            #[cfg(test)]
+            crate::routes::announce_hold::after_store(source_w.as_deref());
+            let event = draft_event("created", primary.clone(), None, source_w.as_deref());
+            let _ = events_tx.send(event);
+            Ok::<_, DraftRefused>((name, primary))
+        })
+        .await;
+
+        let (name, primary) = match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(refused)) => return refused.into_response(),
+            Err(failed) => return failed.into_response(),
+        };
+
+        Json(TaggedDraftCreateResponse {
+            base: DraftCreateResponse {
+                path: primary.path.clone(),
+                name,
+            },
+            primary,
+        })
+        .into_response()
+    }
+
+    /// Discard the draft the request's body names and announce it for the
+    /// request's window. A draft named by a file of it and its lifetime id
+    /// is closed to new pins first, which waits for the pins it has; a
+    /// broken draft named by its bare name alone is discarded as it is.
+    ///
+    /// Refused with nothing discarded: an admit that is not this tenant's
+    /// own for this operation; a gate that is closed or has left the admit's
+    /// generation, before the cell is read or, once the draft is closed and
+    /// its file checked, before the discard (503 `path_busy`), the draft
+    /// then open again; a cell that is held or empty in that generation;
+    /// and a source the workspace refuses.
+    pub(crate) async fn op_draft_discard(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<DraftDiscard>,
+    ) -> Response {
+        let admitted = match admit.verify(self) {
+            Ok(admitted) => admitted,
+            Err(refused) => return refused.into_response(),
+        };
+        #[cfg(test)]
+        let records = Records::of(self, admitted.source, admitted.expected);
+        let expected = admitted.expected;
+        let (window, payload) = admitted.input;
+        let workspace = match self.with_cell_in(expected, |cell| Arc::clone(&cell.workspace)) {
+            Ok(workspace) => workspace,
+            Err(refused) => return refused.into_response(),
+        };
+        let judge = LastJudge::of(self, expected);
+        let source_w = window.window().map(str::to_string);
+        let events_tx = state.events_tx.clone();
+        let result = run_blocking("discard draft", move || {
+            discard_draft_sync(&workspace, &payload.source, || judge.open())?;
+            #[cfg(test)]
+            records.sidecar(
+                DraftDiscard::ID,
+                draft_name_from_identity(&payload.source).expect("a discarded draft was named"),
+                payload.source.draft_id.as_deref().unwrap_or_default(),
+            );
+            #[cfg(test)]
+            crate::routes::announce_hold::after_store(source_w.as_deref());
+            let event = draft_event("discarded", payload.source, None, source_w.as_deref());
+            let _ = events_tx.send(event);
+            Ok::<_, DraftRefused>(())
+        })
+        .await;
+
+        match result {
+            Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+            Ok(Err(refused)) => refused.into_response(),
+            Err(failed) => failed.into_response(),
+        }
+    }
 }
 
 /// Returns the draft's name, its primary's path and its lifetime ID.
+/// `before_write` is asked immediately before each try of the create, and
+/// its refusal ends the work with nothing made.
 fn create_diagram_sync(
     workspace: &chan_workspace::Workspace,
-) -> Result<(String, String, String), chan_workspace::ChanError> {
+    before_write: impl Fn() -> Result<(), OpRefused>,
+) -> Result<(String, String, String), DraftRefused> {
     for _ in 0..2 {
         let name = workspace.next_untitled_draft_name()?;
         #[cfg(test)]
         tests::collide_next_name(workspace, &name);
         let leaf = format!("{name}.excalidraw");
+        before_write()?;
         match workspace.create_draft(&name, &leaf, NEW_DIAGRAM_CONTENT) {
             Ok(id) => {
                 let path = format!("{name}/{leaf}");
@@ -142,62 +360,40 @@ fn create_diagram_sync(
             Err(chan_workspace::ChanError::PathAlreadyExists(_)) => {
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
     Err(chan_workspace::ChanError::Io(
         "race condition picking next untitled diagram name (retried 2x)".to_string(),
-    ))
+    )
+    .into())
 }
 
-/// Returns the draft's name and its lifetime ID.
+/// Returns the draft's name and its lifetime ID. `before_write` is asked
+/// immediately before each try of the create, and its refusal ends the work
+/// with nothing made.
 fn create_draft_sync(
     workspace: &chan_workspace::Workspace,
     seed: &str,
-) -> Result<(String, String), chan_workspace::ChanError> {
+    before_write: impl Fn() -> Result<(), OpRefused>,
+) -> Result<(String, String), DraftRefused> {
     for _ in 0..2 {
         let name = workspace.next_untitled_draft_name()?;
         #[cfg(test)]
         tests::collide_next_name(workspace, &name);
+        before_write()?;
         match workspace.create_draft(&name, "draft.md", seed) {
             Ok(id) => return Ok((name, id)),
             Err(chan_workspace::ChanError::PathAlreadyExists(_)) => {
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
     Err(chan_workspace::ChanError::Io(
         "race condition picking next untitled draft name (retried 2x)".to_string(),
-    ))
-}
-
-pub async fn api_discard_draft(
-    State(state): State<Arc<AppState>>,
-    Query(window): Query<MutationWindowQuery>,
-    Json(payload): Json<TaggedDraftSourcePayload>,
-) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let source_w = window.window().map(str::to_string);
-    let events_tx = state.events_tx.clone();
-    let result = run_blocking("discard draft", move || {
-        discard_draft_sync(&workspace, &payload.source)?;
-        #[cfg(test)]
-        crate::routes::announce_hold::after_store(source_w.as_deref());
-        let event = draft_event("discarded", payload.source, None, source_w.as_deref());
-        let _ = events_tx.send(event);
-        Ok::<_, chan_workspace::ChanError>(())
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(e)) => err_from(&e),
-        Err(failed) => failed.into_response(),
-    }
+    )
+    .into())
 }
 
 /// Promote a draft into the workspace, as one task that runs to its end
@@ -237,36 +433,45 @@ pub async fn api_promote_draft(
     promoted.unwrap_or_else(IntoResponse::into_response)
 }
 
+/// Discard the draft `source` names in `workspace`. `before_write` is asked
+/// immediately before each of the two discards: a broken draft's, named by
+/// no lifetime id, and a draft's once its lifecycle is had, which can wait
+/// for the draft's pins, and its source is checked. Its refusal ends the
+/// work with nothing discarded, and a lifecycle that was had is let go
+/// unretired, which opens the draft again.
 fn discard_draft_sync(
     workspace: &Arc<chan_workspace::Workspace>,
     source: &FileIdentity,
-) -> Result<(), chan_workspace::ChanError> {
+    before_write: impl Fn() -> Result<(), OpRefused>,
+) -> Result<(), DraftRefused> {
     let name = draft_name_from_identity(source)?;
     let Some(id) = source.draft_id.as_deref() else {
-        return workspace.discard_broken_draft(name);
+        before_write()?;
+        workspace.discard_broken_draft(name)?;
+        return Ok(());
     };
     if id.is_empty() {
         return Err(chan_workspace::ChanError::Io(
             "a draft source requires a nonempty draft_id".into(),
-        ));
+        )
+        .into());
     }
     let mut lifecycle = workspace.begin_draft_lifecycle(name, id)?;
     if source.path == name {
         if !matches!(
-            lifecycle.workspace().inspect_draft(name),
+            workspace.inspect_draft(name),
             Err(chan_workspace::ChanError::DraftBroken { .. })
         ) {
             return Err(chan_workspace::ChanError::Io(
                 "a bare draft name may discard only a broken draft".into(),
-            ));
+            )
+            .into());
         }
     } else {
-        lifecycle
-            .workspace()
-            .draft_files()?
-            .check_file(&source.path, id)?;
+        workspace.draft_files()?.check_file(&source.path, id)?;
     }
-    lifecycle.workspace().discard_draft(name)?;
+    before_write()?;
+    workspace.discard_draft(name)?;
     lifecycle.retire();
     Ok(())
 }
@@ -1724,6 +1929,12 @@ mod tests {
         (cfg, root, workspace)
     }
 
+    /// The judge of work a test runs with no operation around it: no gate
+    /// stands before its writes.
+    fn unjudged() -> Result<(), OpRefused> {
+        Ok(())
+    }
+
     static COLLIDE_NEXT_NAME: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
     pub(super) fn collide_next_name(workspace: &chan_workspace::Workspace, name: &str) {
@@ -1805,7 +2016,7 @@ mod tests {
     fn create_draft_sync_seeds_title() {
         let (_cfg, _root, workspace) = make_workspace();
 
-        let (name, _) = create_draft_sync(&workspace, NEW_DRAFT_CONTENT).unwrap();
+        let (name, _) = create_draft_sync(&workspace, NEW_DRAFT_CONTENT, unjudged).unwrap();
         let path = format!("{name}/draft.md");
         let id = workspace.draft_id(&name).unwrap();
 
@@ -1825,7 +2036,7 @@ mod tests {
     fn workspace_draft_create_seeds_only_the_sidecar() {
         let (_cfg, root, workspace) = make_workspace();
 
-        let (name, _) = create_draft_sync(&workspace, NEW_DRAFT_CONTENT).unwrap();
+        let (name, _) = create_draft_sync(&workspace, NEW_DRAFT_CONTENT, unjudged).unwrap();
 
         assert_eq!(name, "untitled");
         assert_eq!(
@@ -1896,7 +2107,7 @@ mod tests {
     fn create_diagram_sync_seeds_a_valid_board_that_inspects_and_promotes() {
         let (_cfg, root, workspace) = make_workspace();
 
-        let (name, path, _) = create_diagram_sync(&workspace).unwrap();
+        let (name, path, _) = create_diagram_sync(&workspace, unjudged).unwrap();
 
         assert_eq!(name, "untitled");
         assert_eq!(path, "untitled/untitled.excalidraw");
@@ -2002,7 +2213,7 @@ mod tests {
             .unwrap();
 
         let source = FileIdentity::draft("untitled-1/draft.md".into(), id);
-        discard_draft_sync(&workspace, &source).unwrap();
+        discard_draft_sync(&workspace, &source, unjudged).unwrap();
 
         assert!(!workspace.drafts_dir().join("untitled-1").exists());
     }
@@ -2015,13 +2226,17 @@ mod tests {
         let mut source = FileIdentity::draft("untitled/draft.md".into(), current_id.clone());
         source.draft_id = None;
         assert!(matches!(
-            discard_draft_sync(&workspace, &source),
-            Err(chan_workspace::ChanError::StaleDraft { .. })
+            discard_draft_sync(&workspace, &source, unjudged),
+            Err(DraftRefused::Failed(
+                chan_workspace::ChanError::StaleDraft { .. }
+            ))
         ));
         source.draft_id = Some("v1:wrong".into());
         assert!(matches!(
-            discard_draft_sync(&workspace, &source),
-            Err(chan_workspace::ChanError::StaleDraft { .. })
+            discard_draft_sync(&workspace, &source, unjudged),
+            Err(DraftRefused::Failed(
+                chan_workspace::ChanError::StaleDraft { .. }
+            ))
         ));
         assert_eq!(workspace.draft_id("untitled").unwrap(), current_id);
     }
@@ -2033,7 +2248,7 @@ mod tests {
         workspace
             .write_text("untitled/draft.md", "# user file\n")
             .unwrap();
-        let (name, _) = create_draft_sync(&workspace, NEW_DRAFT_CONTENT).unwrap();
+        let (name, _) = create_draft_sync(&workspace, NEW_DRAFT_CONTENT, unjudged).unwrap();
         let path = format!("{name}/draft.md");
         let id = workspace.draft_id(&name).unwrap();
         let files = workspace.draft_files().unwrap();
@@ -6124,5 +6339,629 @@ mod tests {
              tree free and no key in use: {record:?}, (no stage, no fence, the lane's active \
              jobs), the draft pinnable)"
         );
+    }
+
+    /// The rows of the draft routes that run one typed operation each,
+    /// through the tenant's own router over a real workspace: what a request
+    /// leaves in the gate's records, what an admit another tenant minted is
+    /// answered, what a request its extractor rejects leaves behind, and
+    /// what a gate that moved on after the mint refuses. No flusher,
+    /// reconciler or reaper runs on these tenants, so a tenant's logs hold
+    /// what its requests did and nothing else.
+    mod typed_ops {
+        use std::sync::atomic::AtomicUsize;
+
+        use super::*;
+        use crate::path_gate::endpoint::{PostDiagramsNew, PostDraftsDiscard, PostDraftsNew};
+        use crate::path_gate::http::test_support::{issued, minted_admit};
+        use crate::path_gate::top_level;
+        use crate::path_gate::witness::Step;
+        use crate::routes::drafts::TaggedDraftSourcePayload;
+
+        /// One change to the draft store a request asks for, at a row that
+        /// admits no path.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Change {
+            /// `POST /api/drafts/new`.
+            Note,
+            /// `POST /api/diagrams/new`.
+            Diagram,
+            /// `POST /api/drafts/discard` of a draft named by a file of it
+            /// and its lifetime id.
+            Discard,
+            /// `POST /api/drafts/discard` of a broken draft named by its
+            /// bare name alone.
+            DiscardBroken,
+        }
+
+        const EVERY_CHANGE: [Change; 4] = [
+            Change::Note,
+            Change::Diagram,
+            Change::Discard,
+            Change::DiscardBroken,
+        ];
+
+        /// What a reset or an import that came after a request's mint did
+        /// to the gate.
+        #[derive(Clone, Copy, Debug)]
+        enum Moved {
+            NewGeneration,
+            Closed,
+        }
+
+        impl Moved {
+            fn on(self, gate: &PathGate) {
+                match self {
+                    Self::NewGeneration => gate.test_advance_generation(),
+                    Self::Closed => gate.test_close(),
+                }
+            }
+        }
+
+        /// The names in the folder `dir`, sorted; none where it is absent.
+        fn names_in(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// One `POST` through the tenant's own router, with `body` as its
+        /// JSON where one is given.
+        async fn post(state: &Arc<AppState>, uri: &str, body: Option<String>) -> Response {
+            let request = Request::post(uri).header(header::AUTHORIZATION, "Bearer secret");
+            let request = match body {
+                Some(body) => request
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body)),
+                None => request.body(Body::empty()),
+            };
+            crate::router(Arc::clone(state))
+                .oneshot(request.unwrap())
+                .await
+                .unwrap()
+        }
+
+        /// A served workspace as a change meets it: empty for a create, and
+        /// holding the draft `untitled` for a discard, without its marker
+        /// where the discard is of a broken draft.
+        struct Store {
+            app: RouteTestApp,
+            workspace: Arc<chan_workspace::Workspace>,
+            change: Change,
+            /// The lifetime id the store's draft was made with.
+            id: Option<String>,
+        }
+
+        impl Store {
+            fn meeting(change: Change) -> Self {
+                let app = route_test_app();
+                let workspace = app.state.try_workspace().unwrap();
+                let id = match change {
+                    Change::Note | Change::Diagram => None,
+                    Change::Discard | Change::DiscardBroken => Some(
+                        workspace
+                            .create_draft("untitled", "draft.md", "# draft\n")
+                            .unwrap(),
+                    ),
+                };
+                if change == Change::DiscardBroken {
+                    std::fs::remove_file(workspace.drafts_dir().join("untitled/.chan-draft-id"))
+                        .unwrap();
+                }
+                Self {
+                    app,
+                    workspace,
+                    change,
+                    id,
+                }
+            }
+
+            /// The change's route, and its JSON body where it has one.
+            fn request(&self) -> (&'static str, Option<Value>) {
+                match self.change {
+                    Change::Note => ("/api/drafts/new", None),
+                    Change::Diagram => ("/api/diagrams/new", None),
+                    Change::Discard => (
+                        "/api/drafts/discard",
+                        Some(json!({"source": {
+                            "root": "draft",
+                            "path": "untitled/draft.md",
+                            "draft_id": self.id,
+                        }})),
+                    ),
+                    Change::DiscardBroken => (
+                        "/api/drafts/discard",
+                        Some(json!({"source": {"root": "draft", "path": "untitled"}})),
+                    ),
+                }
+            }
+
+            /// The change, asked for by one request through the tenant's
+            /// own router.
+            async fn ask(&self) -> Response {
+                let (uri, body) = self.request();
+                post(&self.app.state, uri, body.map(|body| body.to_string())).await
+            }
+
+            /// The names in the drafts directory, and how many entries the
+            /// drafts trash holds.
+            fn holds(&self) -> (Vec<String>, usize) {
+                (
+                    names_in(self.workspace.drafts_dir()),
+                    names_in(&self.workspace.paths().drafts_trash).len(),
+                )
+            }
+
+            /// What the store holds as its change meets it.
+            fn as_met(&self) -> (Vec<String>, usize) {
+                match self.change {
+                    Change::Note | Change::Diagram => (Vec::new(), 0),
+                    Change::Discard | Change::DiscardBroken => (vec!["untitled".to_owned()], 0),
+                }
+            }
+
+            /// What the store holds once its change is applied.
+            fn as_changed(&self) -> (Vec<String>, usize) {
+                match self.change {
+                    Change::Note | Change::Diagram => (vec!["untitled".to_owned()], 0),
+                    Change::Discard | Change::DiscardBroken => (Vec::new(), 1),
+                }
+            }
+
+            /// Move the gate as `moved` says each time an operation of this
+            /// tenant reaches `at`, and count the times.
+            fn move_gate_at(&self, at: Step, moved: Moved) -> Arc<AtomicUsize> {
+                let count = Arc::new(AtomicUsize::new(0));
+                self.app.state.gate.test_witness().on_step({
+                    let gate = Arc::downgrade(&self.app.state.gate);
+                    let count = Arc::clone(&count);
+                    move |step: Step| {
+                        if step == at {
+                            moved.on(&gate.upgrade().expect("the tenant's gate"));
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+                count
+            }
+
+            /// The store is as its change met it, a draft the change named
+            /// by its lifetime keeps that lifetime and takes a pin, and
+            /// the gate's records hold nothing.
+            fn assert_untouched(&self, name: &str) {
+                assert_eq!(self.holds(), self.as_met(), "{name}");
+                if self.change == Change::Discard {
+                    let id = self.id.as_deref().expect("the store's draft");
+                    assert_eq!(
+                        self.workspace.draft_id("untitled").ok().as_deref(),
+                        Some(id),
+                        "{name}: the draft's lifetime"
+                    );
+                    assert!(
+                        self.workspace.pin_draft("untitled", id).is_ok(),
+                        "{name}: the draft takes a pin"
+                    );
+                }
+                let log = self.app.state.gate.test_witness();
+                assert_eq!(log.effects(), [], "{name}");
+                assert_eq!(log.admissions(), [], "{name}");
+            }
+
+            /// `response` is the gate's refusal of a request that was
+            /// minted, 503 `path_busy` with `Retry-After: 1`, and the store
+            /// is untouched ([`Self::assert_untouched`]).
+            async fn assert_refused_as_busy(&self, response: Response, name: &str) {
+                let minted = issued(&response);
+                let (status, retry, body) = parts(response).await;
+                assert_eq!(
+                    (status, retry.as_deref(), &body["code"]),
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some("1"),
+                        &json!("path_busy")
+                    ),
+                    "{name}: {body}"
+                );
+                assert!(minted.ticket, "{name}: the request was minted");
+                self.assert_untouched(name);
+            }
+        }
+
+        /// The tenant's records hold `effect` alone, under `nonce` and in
+        /// `generation`, and no admission of a path.
+        fn assert_one_record(state: &AppState, nonce: Nonce, generation: u64, effect: Effect) {
+            let log = state.gate.test_witness();
+            let record = EffectRecord {
+                nonce,
+                generation,
+                effect,
+            };
+            assert_eq!(log.effects_of(nonce), std::slice::from_ref(&record));
+            assert_eq!(log.effects(), [record], "no effect of another request");
+            assert_eq!(log.admissions(), [], "the operation admits no path");
+        }
+
+        /// What an operation answers an admit that is not its tenant's own.
+        async fn assert_identity_refused(response: Response) {
+            let (status, _, body) = parts(response).await;
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "operation identity mismatch"})
+                )
+            );
+        }
+
+        /// A note or a diagram made through the tenant's own router: its
+        /// answer, the draft on disk under the lifetime answered with its
+        /// seed, the request's one record under its nonce in the generation
+        /// it was minted in, and no path admitted.
+        async fn a_create_is_witnessed(change: Change, leaf: &str, seed: &str, op: OpId) {
+            let store = Store::meeting(change);
+            let generation = store.app.state.gate.test_generation();
+            let response = store.ask().await;
+            let minted = issued(&response);
+            let (status, _, body) = parts(response).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(minted.ticket, "the row holds a ticket");
+            let id = store.workspace.draft_id("untitled").unwrap();
+            let path = format!("untitled/{leaf}");
+            assert_eq!(
+                body,
+                json!({
+                    "path": path,
+                    "name": "untitled",
+                    "primary": {"root": "draft", "path": path, "draft_id": id},
+                })
+            );
+            assert_eq!(
+                store
+                    .workspace
+                    .draft_files()
+                    .unwrap()
+                    .read_text_with_stat(&path, &id)
+                    .unwrap()
+                    .0,
+                seed
+            );
+            assert_eq!(store.holds(), store.as_changed());
+            assert_one_record(
+                &store.app.state,
+                minted.nonce,
+                generation,
+                Effect::Sidecar {
+                    op,
+                    draft: "untitled".to_owned(),
+                    id,
+                },
+            );
+        }
+
+        #[tokio::test]
+        async fn a_draft_create_writes_its_one_sidecar_record_and_admits_no_path() {
+            a_create_is_witnessed(
+                Change::Note,
+                "draft.md",
+                NEW_DRAFT_CONTENT,
+                OpId::DraftCreate,
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_diagram_create_writes_its_one_sidecar_record_and_admits_no_path() {
+            a_create_is_witnessed(
+                Change::Diagram,
+                "untitled.excalidraw",
+                NEW_DIAGRAM_CONTENT,
+                OpId::DiagramCreate,
+            )
+            .await;
+        }
+
+        /// A draft discarded through the tenant's own router, by a file of
+        /// it and its lifetime id and, broken, by its bare name: 204, the
+        /// draft in the drafts trash, the request's one record under its
+        /// nonce, naming the lifetime the request named or none, and no
+        /// path admitted. A lifetime the request named is retired.
+        #[tokio::test]
+        async fn a_draft_discard_writes_its_one_sidecar_record_and_admits_no_path() {
+            for change in [Change::Discard, Change::DiscardBroken] {
+                let store = Store::meeting(change);
+                let generation = store.app.state.gate.test_generation();
+                let response = store.ask().await;
+                let minted = issued(&response);
+                assert_eq!(response.status(), StatusCode::NO_CONTENT, "{change:?}");
+                assert!(minted.ticket, "{change:?}: the row holds a ticket");
+                assert_eq!(store.holds(), store.as_changed(), "{change:?}");
+                let named = match change {
+                    Change::Discard => store.id.clone().expect("the store's draft"),
+                    _ => String::new(),
+                };
+                if change == Change::Discard {
+                    assert!(
+                        matches!(
+                            store.workspace.pin_draft("untitled", &named),
+                            Err(ChanError::StaleDraft { .. })
+                        ),
+                        "the discarded lifetime takes no pin"
+                    );
+                }
+                assert_one_record(
+                    &store.app.state,
+                    minted.nonce,
+                    generation,
+                    Effect::Sidecar {
+                        op: OpId::DraftDiscard,
+                        draft: "untitled".to_owned(),
+                        id: named,
+                    },
+                );
+            }
+        }
+
+        /// Two tenants in one generation: a create's admit one minted,
+        /// handed to the other's operation, is refused as an invariant
+        /// broken, with no draft made by either and nothing recorded. The
+        /// tenant's own admit, minted the same way, makes the draft.
+        #[tokio::test]
+        async fn a_draft_create_refuses_an_admit_another_tenant_minted() {
+            const NEW: &str = "/api/drafts/new";
+            let (ours, theirs) = (Store::meeting(Change::Note), Store::meeting(Change::Note));
+            let (state, their_state) = (&ours.app.state, &theirs.app.state);
+            assert_eq!(
+                state.gate.test_generation(),
+                their_state.gate.test_generation()
+            );
+            let input = || {
+                (
+                    MutationWindowQuery::default(),
+                    crate::extract::Bytes::default(),
+                )
+            };
+            let foreign = minted_admit::<PostDraftsNew>(their_state, NEW, input()).await;
+            let response = top_level(state.workspace.op_draft_create(state, foreign)).await;
+            assert_identity_refused(response).await;
+            ours.assert_untouched("ours");
+            theirs.assert_untouched("theirs");
+
+            let own = minted_admit::<PostDraftsNew>(state, NEW, input()).await;
+            let response = top_level(state.workspace.op_draft_create(state, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(ours.holds(), ours.as_changed());
+        }
+
+        /// A diagram's admit another tenant minted is refused with no draft
+        /// made; the tenant's own makes it.
+        #[tokio::test]
+        async fn a_diagram_create_refuses_an_admit_another_tenant_minted() {
+            const NEW: &str = "/api/diagrams/new";
+            let (ours, theirs) = (
+                Store::meeting(Change::Diagram),
+                Store::meeting(Change::Diagram),
+            );
+            let (state, their_state) = (&ours.app.state, &theirs.app.state);
+            assert_eq!(
+                state.gate.test_generation(),
+                their_state.gate.test_generation()
+            );
+            let foreign =
+                minted_admit::<PostDiagramsNew>(their_state, NEW, MutationWindowQuery::default())
+                    .await;
+            let response = top_level(state.workspace.op_diagram_create(state, foreign)).await;
+            assert_identity_refused(response).await;
+            ours.assert_untouched("ours");
+            theirs.assert_untouched("theirs");
+
+            let own =
+                minted_admit::<PostDiagramsNew>(state, NEW, MutationWindowQuery::default()).await;
+            let response = top_level(state.workspace.op_diagram_create(state, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(ours.holds(), ours.as_changed());
+        }
+
+        /// A discard's admit another tenant minted, naming this tenant's
+        /// draft, is refused: the draft stays, with its lifetime, and takes
+        /// a pin. The tenant's own admit discards it.
+        #[tokio::test]
+        async fn a_draft_discard_refuses_an_admit_another_tenant_minted() {
+            const DISCARD: &str = "/api/drafts/discard";
+            let (ours, theirs) = (
+                Store::meeting(Change::Discard),
+                Store::meeting(Change::Discard),
+            );
+            let (state, their_state) = (&ours.app.state, &theirs.app.state);
+            assert_eq!(
+                state.gate.test_generation(),
+                their_state.gate.test_generation()
+            );
+            let id = ours.id.clone().expect("the store's draft");
+            let input = || {
+                (
+                    MutationWindowQuery::default(),
+                    TaggedDraftSourcePayload {
+                        source: FileIdentity::draft("untitled/draft.md".to_owned(), id.clone()),
+                    },
+                )
+            };
+            let foreign = minted_admit::<PostDraftsDiscard>(their_state, DISCARD, input()).await;
+            let response = top_level(state.workspace.op_draft_discard(state, foreign)).await;
+            assert_identity_refused(response).await;
+            ours.assert_untouched("ours");
+            theirs.assert_untouched("theirs");
+
+            let own = minted_admit::<PostDraftsDiscard>(state, DISCARD, input()).await;
+            let response = top_level(state.workspace.op_draft_discard(state, own)).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert_eq!(ours.holds(), ours.as_changed());
+        }
+
+        /// A discard whose body is not JSON passed its row's mint and is
+        /// refused by the body's extractor: the context it was issued is
+        /// dropped unused, so nothing is discarded, recorded or admitted.
+        #[tokio::test]
+        async fn a_discard_with_a_malformed_body_is_minted_and_does_nothing() {
+            let store = Store::meeting(Change::Discard);
+            let state = &store.app.state;
+            let response = post(state, "/api/drafts/discard", Some("{".to_owned())).await;
+            let minted = issued(&response);
+            let (status, _, body) = parts(response).await;
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "the request body is not valid JSON"})
+                )
+            );
+            assert!(
+                minted.ticket,
+                "the request held its row's ticket when its body was refused"
+            );
+            store.assert_untouched("a malformed body");
+        }
+
+        /// A create whose query names a file root that is none passed its
+        /// row's mint and is refused by the query's extractor: no draft is
+        /// made, and nothing is recorded or admitted.
+        #[tokio::test]
+        async fn a_create_with_a_malformed_query_is_minted_and_does_nothing() {
+            for change in [Change::Note, Change::Diagram] {
+                let store = Store::meeting(change);
+                let (uri, _) = store.request();
+                let uri = format!("{uri}?root=nowhere");
+                let response = post(&store.app.state, &uri, None).await;
+                let minted = issued(&response);
+                let (status, _, body) = parts(response).await;
+                assert_eq!(
+                    (status, body),
+                    (
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "the query string does not match what this route accepts"})
+                    ),
+                    "{change:?}"
+                );
+                assert!(minted.ticket, "{change:?}: the request was minted");
+                store.assert_untouched(&format!("{change:?}"));
+            }
+        }
+
+        /// A gate that left the request's generation, or closed, between
+        /// the mint and the operation's first look at it: each row answers
+        /// 503 `path_busy` with `Retry-After: 1`, changes nothing in the
+        /// draft store and writes no record.
+        #[tokio::test]
+        async fn a_gate_that_moved_before_the_cell_is_read_refuses_each_draft_row() {
+            for change in EVERY_CHANGE {
+                for moved in [Moved::NewGeneration, Moved::Closed] {
+                    let name = format!("{change:?}, {moved:?}");
+                    let store = Store::meeting(change);
+                    // After the mint, the row's extraction and the admit's
+                    // verification, before the operation looks at the gate.
+                    let count = store.move_gate_at(Step::Verified, moved);
+                    let response = store.ask().await;
+                    assert_eq!(count.load(Ordering::SeqCst), 1, "{name}");
+                    store.assert_refused_as_busy(response, &name).await;
+                }
+            }
+        }
+
+        /// A request minted before a reset's first fence, whose operation
+        /// looks at the cell once the reset holds it, the reset having come
+        /// before the operation's first look at the gate or between that
+        /// look and its read of the cell. Where the reset has closed the
+        /// gate into a new generation the request's sample is stale, and it
+        /// is told so, 503 `path_busy`, the held cell notwithstanding.
+        /// Where it has not, the request meets the held cell in its own
+        /// generation and is answered by the cell, as it was before its row
+        /// held a ticket. Neither changes the draft store.
+        #[tokio::test]
+        async fn a_held_cell_never_hides_a_draft_rows_stale_generation() {
+            for change in EVERY_CHANGE {
+                for (at, fenced) in [
+                    (Step::Verified, true),
+                    (Step::Judged, true),
+                    (Step::Verified, false),
+                    (Step::Judged, false),
+                ] {
+                    let name = format!("{change:?}, at {at:?}, fenced {fenced}");
+                    let store = Store::meeting(change);
+                    let held = Arc::new(Mutex::new(None));
+                    store.app.state.gate.test_witness().on_step({
+                        let cell = Arc::clone(&store.app.state.workspace_cell);
+                        let gate = Arc::downgrade(&store.app.state.gate);
+                        let held = Arc::clone(&held);
+                        move |step: Step| {
+                            if step != at {
+                                return;
+                            }
+                            // What a reset does first: the cell's write
+                            // guard, then its first fence, which closes the
+                            // gate into a new generation.
+                            let guard = Arc::clone(&cell)
+                                .try_write_owned()
+                                .expect("the cell is free");
+                            if fenced {
+                                let gate = gate.upgrade().expect("the tenant's gate");
+                                gate.test_close();
+                                gate.test_advance_generation();
+                            }
+                            *held.lock().unwrap() = Some(guard);
+                        }
+                    });
+                    let response = store.ask().await;
+                    assert!(
+                        held.lock().unwrap().is_some(),
+                        "{name}: the reset took the cell after the mint"
+                    );
+                    if fenced {
+                        store.assert_refused_as_busy(response, &name).await;
+                        continue;
+                    }
+                    let minted = issued(&response);
+                    let (status, retry, body) = parts(response).await;
+                    assert_eq!(
+                        (status, retry.as_deref(), body),
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Some("1"),
+                            json!({"error": crate::error::WORKSPACE_BUSY})
+                        ),
+                        "{name}: a held cell in the request's own generation"
+                    );
+                    assert!(minted.ticket, "{name}: the request was minted");
+                    store.assert_untouched(&name);
+                }
+            }
+        }
+
+        /// A gate that left the request's generation, or closed, between
+        /// the operation's read of the cell and its write: the work's last
+        /// judge refuses it, 503 `path_busy` with `Retry-After: 1`, with
+        /// no draft made and none discarded. A discard that had closed its
+        /// draft lets it go unretired: the draft keeps its lifetime and
+        /// takes a pin again.
+        #[tokio::test]
+        async fn a_gate_that_moved_between_the_cell_and_the_write_refuses_each_draft_row() {
+            for change in EVERY_CHANGE {
+                for moved in [Moved::NewGeneration, Moved::Closed] {
+                    let name = format!("{change:?}, {moved:?}");
+                    let store = Store::meeting(change);
+                    let count = store.move_gate_at(Step::Released, moved);
+                    let response = store.ask().await;
+                    assert_eq!(
+                        count.load(Ordering::SeqCst),
+                        1,
+                        "{name}: the work came to its write once"
+                    );
+                    store.assert_refused_as_busy(response, &name).await;
+                }
+            }
+        }
     }
 }

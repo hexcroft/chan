@@ -92,11 +92,13 @@ fn inspect_pinned(
     workspace: &Arc<Workspace>,
     source: DraftSource<'_>,
 ) -> Result<DraftInspection, ChanError> {
-    let pin = workspace.pin_draft(source.name, source.id)?;
-    pin.workspace()
+    // Held to the end, so the draft cannot close while it is checked and
+    // inspected.
+    let _pin = workspace.pin_draft(source.name, source.id)?;
+    workspace
         .draft_files()?
         .check_file(source.path, source.id)?;
-    pin.workspace().inspect_draft(source.name)
+    workspace.inspect_draft(source.name)
 }
 
 fn terminal_paths(
@@ -106,8 +108,7 @@ fn terminal_paths(
     let mut paths = Vec::with_capacity(sources.len());
     for source in sources {
         let pin = workspace.pin_draft(source.name, source.id)?;
-        let absolute = pin
-            .workspace()
+        let absolute = workspace
             .draft_files()?
             .terminal_path(source.path, pin.id())?;
         paths.push(absolute.to_string_lossy().into_owned());
@@ -144,7 +145,9 @@ fn list_drafts_sync(
                 continue;
             }
         };
-        let pin = match workspace.pin_draft(&draft.name, &id) {
+        // Held until the row is read, so the draft cannot close under its
+        // inspection.
+        let _pin = match workspace.pin_draft(&draft.name, &id) {
             Ok(pin) => pin,
             Err(
                 chan_workspace::ChanError::StaleDraft { .. }
@@ -167,7 +170,7 @@ fn list_drafts_sync(
                 continue;
             }
         };
-        let info = match pin.workspace().inspect_draft(&draft.name) {
+        let info = match workspace.inspect_draft(&draft.name) {
             Ok(info) => info,
             Err(chan_workspace::ChanError::NotFound(_)) => continue,
             Err(error) => {

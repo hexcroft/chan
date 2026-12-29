@@ -70,8 +70,9 @@ pub(crate) enum Effect {
     /// A pin of a draft, by its name and the lifetime id it was pinned
     /// under: what an operation reads or writes the draft's files under.
     DraftPin { name: String, id: String },
-    /// A write to the draft store: the operation that wrote, and the draft
-    /// it wrote in, by its name and the lifetime id it was pinned under.
+    /// A change to the draft store: the operation that made it, and the
+    /// draft it wrote in, made or discarded, by its name and its lifetime
+    /// id. The id is empty where a discard named a broken draft by none.
     Sidecar { op: OpId, draft: String, id: String },
     /// A window's layout blob written to the workspace's session store, or
     /// deleted from it: the operation, and the window's key.
