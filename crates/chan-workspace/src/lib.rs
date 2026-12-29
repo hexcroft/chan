@@ -215,6 +215,7 @@ pub use workspace::{
     TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath, WorkspaceReadiness, WritableFile,
     WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
+pub use workspace::{ComposedPlan, RetainedLinks};
 pub use workspace::{Observed, Proof, PublishedFile};
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,

@@ -439,9 +439,213 @@ fn found(why: Unproved) -> &'static str {
 mod tests;
 
 // The link rewrite of a move that issues its items one at a time: planning
-// again the items it has not renamed yet.
+// again the items it has not renamed yet, keeping the notes of the items it
+// has, and composing what those items recorded with the rename log as it
+// stands when the notes are visited.
+
+/// The notes of the items of a move that have renamed, taken out of the
+/// move's [`RewritePreview`](super::RewritePreview) item by item
+/// ([`retain`](super::RewritePreview::retain)) and kept until the move's
+/// link rewrite visits them: each item's pairs with the count of the rename
+/// log's changes its record answered, and each note with its path at
+/// planning, the planned pairs the graph knew it to link to, and the
+/// identity planning took of it. A pinned note's handle stays open in it,
+/// and a note recorded on the Windows folder path stays a record, holding
+/// no handle. Nothing in it changes once it is retained.
+///
+/// A move makes one with [`new`](Self::new), retains into it after each
+/// item's record, marks its release with
+/// [`mark_released`](Self::mark_released) while its fences still cover every
+/// endpoint, and then either composes it with the log
+/// ([`RewritePlan::compose`](super::RewritePlan::compose)) or, where its
+/// cutoff has passed, names every note as a conflict
+/// ([`into_conflicts`](Self::into_conflicts)). Dropping it lets every pin
+/// go.
+#[derive(Debug, Default)]
+pub struct RetainedLinks {
+    /// Each retained item, in the order they were retained.
+    items: Vec<RetainedItem>,
+    /// Each retained note, no two at one path at planning.
+    candidates: Vec<RetainedCandidate>,
+    /// The count of the log's changes at the move's release, once marked.
+    released_at: Option<u64>,
+}
+
+/// A retained item: the pairs its rename recorded, those of them that moved
+/// a file, and the count of the rename log's changes its record answered.
+#[derive(Debug)]
+struct RetainedItem {
+    pairs: Vec<(String, String)>,
+    moved: Vec<(String, String)>,
+    recorded_at: u64,
+}
+
+/// A retained note, as planning listed it: its path then, the old paths of
+/// the planned pairs the graph knew it to link to, whether that list can be
+/// relied on to name every pair of the move it links to, whether the
+/// caller's live check took its path, and its identity.
+#[derive(Debug)]
+struct RetainedCandidate {
+    now: String,
+    links_to: std::collections::BTreeSet<String>,
+    vouched: bool,
+    had_live: bool,
+    identity: super::Identity,
+}
+
+impl RetainedLinks {
+    /// A prefix that holds no item and no note, and is not marked released.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark the move's release: keep the count of the rename log's changes
+    /// as it stands now, read under the log's mutex. The caller runs it
+    /// while the move's fences still cover every retained endpoint, so that
+    /// a change of the log counted by then cannot have touched one of them:
+    /// a composition takes such a change, erased by a later clear, as no
+    /// cause of doubt. Only the first call samples; a later one changes
+    /// nothing, so a call made after the fences went cannot count a foreign
+    /// change as fenced. A prefix never marked is composed counting from
+    /// each item's own record.
+    ///
+    /// It takes the log's mutex for that one read, with nothing else held,
+    /// and so can wait behind another thread's record, which persists the
+    /// log under that mutex. It touches no file.
+    pub fn mark_released(&mut self, workspace: &super::Workspace) {
+        let _log = workspace
+            .rename_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.released_at.is_none() {
+            self.released_at = Some(
+                workspace
+                    .rename_log_changes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+    }
+
+    /// Give the prefix up, and answer every retained note as a conflict:
+    /// each note's last known path, sorted, each path once. A file a
+    /// retained item moved is named by the path the move last gave it, and
+    /// any other note by its path at planning. It is what a link rewrite
+    /// that visits nothing counts, where its cutoff passed before it could
+    /// compose. Every pin is let go, its handle closed; nothing else is
+    /// touched, and no lock is taken.
+    pub fn into_conflicts(self) -> Vec<String> {
+        let moved_to = destinations(&self.items);
+        let paths: std::collections::BTreeSet<String> = self
+            .candidates
+            .iter()
+            .map(|candidate| {
+                moved_to
+                    .get(candidate.now.as_str())
+                    .map_or(candidate.now.as_str(), String::as_str)
+                    .to_owned()
+            })
+            .collect();
+        paths.into_iter().collect()
+    }
+}
 
 impl super::RewritePreview {
+    /// Move the notes of an item that has renamed out of the preview into
+    /// `into`, once the item's [`record_renames`](super::Workspace::record_renames)
+    /// has returned: `renamed` is the plan that renamed, matched to its
+    /// planned item by its source and destination, and `recorded` the plan
+    /// that record answered. It answers whether it retained an item now:
+    /// `false`, with nothing changed, where the preview plans no item with
+    /// that source and destination, or the one it plans was retained
+    /// before.
+    ///
+    /// What leaves, with its identity as it stands (a pin stays open, a
+    /// record of the Windows folder path stays a record): every candidate
+    /// the item moves, and every candidate planning reached as a backlink
+    /// or as a destination, whichever item or log entry it reached them
+    /// through, so all of those leave with the first item retained. What
+    /// stays is what planning reached only as the moved file of items not
+    /// yet retained. The preview keeps the count of the pins and records
+    /// that left and the paths now held outside it, each note's path at
+    /// planning and each moved file's new path, for
+    /// [`replan_suffix`](Self::replan_suffix), which lists none of those
+    /// paths again and plans within what is left of the allowance; and
+    /// from the first item retained, whether or not it left a path, the
+    /// graph is taken to vouch for no note a later planning lists. So
+    /// `retain` runs before any `replan_suffix` that follows the item's
+    /// record: a replan lets go what the preview still holds, a recorded
+    /// item's unretained notes included, and a `retain` after it answers
+    /// `false`.
+    ///
+    /// `recorded` must be the answer of the record that recorded `renamed`:
+    /// the item keeps that answer's count of the log's changes, by which a
+    /// composition tells whether a clear of the log followed the item's
+    /// record. With any other plan (one no record answered, or another
+    /// record's) that is told wrongly, and the item's pairs can be taken as
+    /// uncertain, its notes refused, or left untranslated. One record may
+    /// record several plans, each then retained with that one answer.
+    ///
+    /// A move that retains never calls
+    /// [`reopen_after_record`](Self::reopen_after_record), which reopens
+    /// every record still in the preview, a later folder item's included.
+    /// `retain` reads nothing of a reservation, so it may run before or
+    /// after the item's reservation is finished. It takes no lock and
+    /// touches no file.
+    pub fn retain(
+        &mut self,
+        into: &mut RetainedLinks,
+        renamed: &super::RenamePlan,
+        recorded: &super::RewritePlan,
+    ) -> bool {
+        let Some(index) = self.items.iter().position(|item| {
+            !item.retained && item.from == renamed.from_path() && item.to == renamed.to_path()
+        }) else {
+            return false;
+        };
+        // The item stays, marked, so the item indices the candidates left
+        // in the preview hold stay good.
+        self.items[index].retained = true;
+        let moved: Vec<(String, String)> = renamed
+            .moved_files()
+            .map(|(old, new)| (old.clone(), new.clone()))
+            .collect();
+        // From here on an item is retained, whether or not it leaves a path.
+        let held = self
+            .retained_paths
+            .get_or_insert_with(std::collections::HashSet::new);
+        for candidate in std::mem::take(&mut self.candidates) {
+            if !(candidate.backlink || candidate.destination || candidate.moved.contains(&index)) {
+                self.candidates.push(candidate);
+                continue;
+            }
+            if matches!(
+                candidate.identity,
+                super::Identity::Pinned(_) | super::Identity::Recorded(_)
+            ) {
+                self.retained_pins += 1;
+            }
+            held.insert(candidate.now.clone());
+            into.candidates.push(RetainedCandidate {
+                now: candidate.now,
+                links_to: candidate.links_to,
+                vouched: candidate.vouched,
+                had_live: candidate.had_live,
+                identity: candidate.identity,
+            });
+        }
+        // A file met later at a moved file's new path is that moved file:
+        // no later planning takes it as a candidate of its own.
+        for (_, new) in &moved {
+            held.insert(new.clone());
+        }
+        into.items.push(RetainedItem {
+            pairs: renamed.renamed().to_vec(),
+            moved,
+            recorded_at: recorded.recorded_at,
+        });
+        true
+    }
+
     /// Plan again the link rewrite of the items of the move not yet renamed,
     /// once [`stands`](Self::stands) has answered `None`. `suffix` holds
     /// those items' plans, in the order they will be renamed; `live` and
@@ -458,10 +662,17 @@ impl super::RewritePreview {
     /// record's persistence; then `suffix` is planned as `preview_rewrite`
     /// plans from its read of the log on: the log and its revision read
     /// again under the log's mutex, one graph snapshot, and one look per
-    /// candidate that is not live. The allowance of identity pins is the one
-    /// `preview_rewrite` read for this preview: the descriptor table is not
-    /// read again, and the earlier pins are let go before any is taken, so
-    /// the preview never holds more than that one allowance.
+    /// candidate that is not live. No candidate is listed at a path
+    /// [`retain`](Self::retain) holds outside the preview, a retained note's
+    /// path at planning or a retained moved file's new path: such a path is
+    /// not asked of `live`, looked at or pinned again, so what was retained
+    /// of it is its only capture, a suffix item's own file included where
+    /// it left as a backlink. The allowance of identity pins is the one
+    /// `preview_rewrite` read for this preview, less the pins and records
+    /// `retain` moved out: the descriptor table is not read again, and the
+    /// preview's own pins are let go before any is taken, so the move never
+    /// holds more than that one allowance, on a second replan as on the
+    /// first.
     ///
     /// On `Ok` the preview holds the new planning and expects the revision
     /// it read. A reservation an earlier planning of this preview answered
@@ -469,8 +680,9 @@ impl super::RewritePreview {
     /// revision read is odd, and the preview does not stand, also once that
     /// reservation is finished. On `Err` (a cancel, or a graph that cannot
     /// be read) the preview holds no item, no candidate and no pin, and does
-    /// not stand until a later call answers `Ok`. It changes no file, no
-    /// graph row, and neither the log nor its revision.
+    /// not stand until a later call answers `Ok`; what was retained is
+    /// untouched. It changes no file, no graph row, and neither the log nor
+    /// its revision.
     pub fn replan_suffix(
         &mut self,
         workspace: &super::Workspace,
@@ -486,11 +698,515 @@ impl super::RewritePreview {
         if cancelled() {
             return Err(crate::error::ChanError::Cancelled);
         }
-        let planned = workspace.plan_rewrite(suffix, self.allowance, live, cancelled)?;
+        let planned = workspace.plan_rewrite(
+            suffix,
+            self.allowance.saturating_sub(self.retained_pins),
+            self.retained_paths.as_ref(),
+            live,
+            cancelled,
+        )?;
         self.expected = planned.expected;
         self.items = planned.items;
         self.candidates = planned.candidates;
         Ok(())
+    }
+}
+
+/// One read of the rename log under its mutex: the map, its revision, and
+/// the two counts of its changes.
+struct LogRead {
+    map: std::collections::HashMap<String, String>,
+    revision: u64,
+    changes: u64,
+    cleared_at: u64,
+}
+
+/// Read the rename log of `workspace` under one hold of its mutex, a
+/// poisoned one taken as it is, with nothing else held.
+fn read_log(workspace: &super::Workspace) -> LogRead {
+    let log = workspace
+        .rename_log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    LogRead {
+        map: log.clone(),
+        revision: workspace
+            .rename_log_revision
+            .load(std::sync::atomic::Ordering::Acquire),
+        changes: workspace
+            .rename_log_changes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        cleared_at: workspace
+            .rename_log_cleared_at
+            .load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Each file the retained items moved, by its first old path, mapped to the
+/// last path the items gave it: a later pair that moves a file again from
+/// where an earlier one left it is the same file's entry.
+fn destinations(items: &[RetainedItem]) -> std::collections::HashMap<String, String> {
+    // Where a file the items moved is now, mapped to its first old path.
+    let mut at: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (old, new) in items.iter().flat_map(|item| &item.moved) {
+        let first = at.remove(old).unwrap_or_else(|| old.clone());
+        map.insert(first.clone(), new.clone());
+        at.insert(new.clone(), first);
+    }
+    map
+}
+
+/// What the retained items' records and a read of the rename log compose
+/// to: the link rewrite to visit the retained notes with, and the old paths
+/// whose translation cannot be told.
+struct Composition {
+    plan: super::RewritePlan,
+    uncertain: std::collections::BTreeSet<String>,
+}
+
+/// The map the pairs of `pairs` leave once each, in order, is redirected
+/// into an empty map: every value equal to a pair's old path is made that
+/// pair's new path, then the old path is set to the new one. It is made in
+/// one pass from the last pair, linear in the pairs: `onward` holds where
+/// the pairs after the one at hand take a path, so a pair's old path ends
+/// at its new path taken through `onward`, and the first pair the walk
+/// meets for an old path is that path's last.
+fn closed(pairs: &[(&String, &String)]) -> std::collections::HashMap<String, String> {
+    let mut onward: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (old, new) in pairs.iter().rev() {
+        let last = onward.get(new.as_str()).copied().unwrap_or(new.as_str());
+        onward.insert(old.as_str(), last);
+        map.entry((*old).clone()).or_insert_with(|| last.to_owned());
+    }
+    map
+}
+
+/// Compose the pairs of `items` with `log`, the rename log as read, in the
+/// order the events happened: the retained items' records first, among
+/// themselves, then what the log has recorded since its last clear. Nothing
+/// a retained pair says is applied to a value the log holds now. Its cost
+/// is linear in the log's entries and the items' pairs, and one pass over
+/// the items' distinct records for each item.
+///
+/// An item's record is still in the log exactly where no clear followed it,
+/// which the counts say: `cleared_at` is then below the item's count. Its
+/// pairs are left as the log maps them, since the log has folded every later
+/// rename into them. Whether the log holds a pair's key is never that test.
+///
+/// For an item a clear took, the changes of the log that clear erased are
+/// counted from the later of the item's record and the release mark
+/// (`released_at`; a release never marked counts from the record), less the
+/// retained items' own records in that span, counted as records, since one
+/// record advances the count once however many plans it recorded. Where any
+/// is left, a rename this move did not make and did not fence may have
+/// moved the pair's file on unseen: each of the item's pairs is uncertain.
+/// A pair is uncertain too where the log now holds an entry at its old
+/// path, made since the clear by a rename from that name, which the one key
+/// cannot tell from the pair's own file. The log's entry is left as it is.
+///
+/// Every other pair a clear took is closed among the items' own pairs, in
+/// record order, and entered with its new path taken once through the log
+/// as read. The log's own entries are never rewritten, so a newer mapping
+/// whose destination reuses a pair's old path keeps its destination.
+///
+/// The plan's moved files are each file the items moved, taken once by its
+/// first old path, at the path the composed map gives that old path. A file
+/// whose old path is uncertain is left out. Where two of them come to one
+/// path, two files are said to be at one name: both old paths are
+/// uncertain and the path is no moved file's.
+///
+/// The pairs a clear took are certain together or not at all. A pair closed
+/// onto an uncertain pair, or one an uncertain pair was closed onto, would
+/// be taken through the log at a name that is another file's. So where any
+/// old path is uncertain after all that, by any of those causes, every pair
+/// entered for a clear is taken out again: its old path is uncertain, and
+/// its file is no moved file of the plan. The composed map is then the log
+/// as read, and a pair the log still holds applies as the log maps it.
+fn composed(
+    log: &std::collections::HashMap<String, String>,
+    cleared_at: u64,
+    released_at: Option<u64>,
+    items: &[RetainedItem],
+) -> Composition {
+    let records: std::collections::BTreeSet<u64> =
+        items.iter().map(|item| item.recorded_at).collect();
+    let mut uncertain = std::collections::BTreeSet::new();
+    // The pairs a clear took that nothing of their own makes uncertain, in
+    // record order.
+    let mut certain: Vec<(&String, &String)> = Vec::new();
+    for item in items {
+        if cleared_at < item.recorded_at {
+            continue;
+        }
+        let base = item.recorded_at.max(released_at.unwrap_or(0));
+        let own = records
+            .iter()
+            .filter(|&&at| base < at && at <= cleared_at)
+            .count() as u64;
+        let foreign = cleared_at.saturating_sub(base).saturating_sub(own);
+        for (old, new) in &item.pairs {
+            if foreign > 0 || log.contains_key(old) {
+                uncertain.insert(old.clone());
+            } else {
+                certain.push((old, new));
+            }
+        }
+    }
+    let cleared = closed(&certain);
+    let mut effective = log.clone();
+    for (old, value) in &cleared {
+        let onward = log.get(value).unwrap_or(value).clone();
+        effective.insert(old.clone(), onward);
+    }
+    let heads = destinations(items);
+    // Each path a moved file comes to, with the old paths that come to it.
+    let mut reached: std::collections::HashMap<&String, Vec<&String>> =
+        std::collections::HashMap::new();
+    for old in heads.keys() {
+        if uncertain.contains(old) {
+            continue;
+        }
+        if let Some(projected) = effective.get(old) {
+            reached.entry(projected).or_default().push(old);
+        }
+    }
+    let mut view: Vec<(String, String)> = Vec::new();
+    for (projected, olds) in reached {
+        if olds.len() == 1 {
+            view.push((olds[0].clone(), projected.clone()));
+        } else {
+            uncertain.extend(olds.into_iter().cloned());
+        }
+    }
+    // Certain together or not at all: no pair entered for a clear has a key
+    // the log holds, so taking each out leaves the log as read.
+    if !uncertain.is_empty() {
+        for old in cleared.into_keys() {
+            effective.remove(&old);
+            uncertain.insert(old);
+        }
+        view.retain(|(old, _)| !uncertain.contains(old));
+    }
+    let plan = super::RewritePlan::new(
+        effective,
+        view.iter().map(|(old, projected)| (old, projected)),
+    );
+    Composition { plan, uncertain }
+}
+
+impl super::RewritePlan {
+    /// Compose what a move's retained items recorded with the rename log as
+    /// it stands now, and answer the plan its link rewrite visits the
+    /// retained notes with ([`ComposedPlan`]). `retained` is taken by
+    /// value, since the pass that composes is the one that ends its pins.
+    ///
+    /// The log, its revision and its two counts of changes are read
+    /// together under one hold of the log's mutex. An odd revision (a
+    /// record is outstanding) cannot be composed with: `retained` is handed
+    /// back unchanged as the `Err`, its pins still open, for the caller to
+    /// try again within its cutoff or to give up
+    /// ([`RetainedLinks::into_conflicts`]).
+    ///
+    /// The composition follows the order the events happened in, never the
+    /// plan a record answered: an item whose record the log still holds is
+    /// taken as the log maps it now; an item whose record a clear of the
+    /// log took is entered again, its new path taken once through what the
+    /// log has recorded since, where nothing says its file may have moved
+    /// unseen. Where a change of the log that was neither this move's nor
+    /// made before its release mark was erased by that clear, where another
+    /// rename took the item's old name after the clear, or where two files
+    /// the items moved come to one path, the pair is uncertain: nothing is
+    /// composed from it, and the notes it concerns are refused
+    /// ([`ComposedPlan::targets`], [`ComposedPlan::path_of`]).
+    ///
+    /// The pairs a clear took are certain together or not at all: where any
+    /// pair is uncertain, by any of those causes, every pair a clear took is
+    /// uncertain with it and none of them is entered, since a pair entered
+    /// beside an uncertain one of the same move can be taken through the
+    /// log at a name that is another file's. The composed map is then the
+    /// log as it stands, and an item whose record the log still holds
+    /// applies as the log maps it.
+    ///
+    /// One limit is the log's own, the one
+    /// [`rewrite`](super::RewritePlan::rewrite) documents: where another
+    /// file took the old name of a pair the log still holds and was renamed
+    /// from it, that rename overwrote the pair's entry, the pair maps to
+    /// that file's destination, and nothing here can tell. It reaches back
+    /// through a chain: a pair a clear took follows what the log holds at
+    /// its new path, so where a later item of the move renamed its file on
+    /// after the clear and another file then took that middle name and was
+    /// renamed from it, the earlier pair maps to that other file's
+    /// destination too, with nothing uncertain.
+    ///
+    /// It takes the log's mutex for that one read, with nothing else held,
+    /// and so can wait behind another thread's record, which persists the
+    /// log under that mutex; a caller runs it under a share or an
+    /// admission, never under an exclusive hold. It touches no file.
+    pub fn compose(
+        workspace: &super::Workspace,
+        retained: RetainedLinks,
+    ) -> std::result::Result<ComposedPlan, RetainedLinks> {
+        let read = read_log(workspace);
+        if !read.revision.is_multiple_of(2) {
+            return Err(retained);
+        }
+        let RetainedLinks {
+            items,
+            candidates,
+            released_at,
+        } = retained;
+        let composition = composed(&read.map, read.cleared_at, released_at, &items);
+        let moved_to = destinations(&items);
+        let notes = candidates
+            .into_iter()
+            .map(|candidate| {
+                (
+                    candidate.now,
+                    ComposedNote {
+                        links_to: candidate.links_to,
+                        vouched: candidate.vouched,
+                        had_live: candidate.had_live,
+                        identity: candidate.identity,
+                    },
+                )
+            })
+            .collect();
+        Ok(ComposedPlan {
+            items,
+            released_at,
+            destinations: moved_to,
+            notes,
+            plan: composition.plan,
+            uncertain: composition.uncertain,
+            revision: read.revision,
+            changes: read.changes,
+            handed: false,
+            refused: Vec::new(),
+        })
+    }
+}
+
+/// The link rewrite of a move's retained items, composed with the rename
+/// log ([`RewritePlan::compose`](super::RewritePlan::compose)): the plan to
+/// rewrite each note with, the notes to visit, and which of them cannot be
+/// translated. It holds every retained note for its life, each pinned
+/// note's handle until the note is handed out or refused.
+///
+/// The caller takes the notes once ([`targets`](Self::targets)), reads what
+/// that refused ([`conflicts`](Self::conflicts)), and then, before each
+/// note's visit and under that visit's admission, composes again where the
+/// log moved ([`revalidate`](Self::revalidate)), asks where the note is now
+/// ([`path_of`](Self::path_of)) and rewrites it with the current plan
+/// ([`plan`](Self::plan)). A note whose `path_of` answers `None` is not
+/// visited, and counting it is the caller's, as counting a pin that does
+/// not match is.
+#[derive(Debug)]
+pub struct ComposedPlan {
+    /// The retained items, for a later composition.
+    items: Vec<RetainedItem>,
+    /// The release mark of the retained prefix.
+    released_at: Option<u64>,
+    /// Each file the items moved, by its first old path, mapped to the last
+    /// path the items gave it.
+    destinations: std::collections::HashMap<String, String>,
+    /// Every retained note, by its path at planning.
+    notes: std::collections::BTreeMap<String, ComposedNote>,
+    /// The last composition's link rewrite.
+    plan: super::RewritePlan,
+    /// The old paths the last composition could not translate.
+    uncertain: std::collections::BTreeSet<String>,
+    /// The log's revision the last composition read.
+    revision: u64,
+    /// The count of the log's changes the last composition read.
+    changes: u64,
+    /// The notes were handed out.
+    handed: bool,
+    /// What the hand-out refused, each by its last known path.
+    refused: Vec<String>,
+}
+
+/// A note of a [`ComposedPlan`]: what its retained note kept, its path at
+/// planning being its key.
+#[derive(Debug)]
+struct ComposedNote {
+    links_to: std::collections::BTreeSet<String>,
+    vouched: bool,
+    had_live: bool,
+    identity: super::Identity,
+}
+
+/// Whether the translation of the note planned at `now` is uncertain under
+/// `uncertain`, the old paths that cannot be translated: its own old path
+/// is one of them; or the graph vouches for what it links to and that list
+/// names one of them; or the graph does not, and there is any, since a link
+/// the graph never answered for may name it.
+fn is_uncertain(
+    uncertain: &std::collections::BTreeSet<String>,
+    now: &str,
+    note: &ComposedNote,
+) -> bool {
+    uncertain.contains(now)
+        || if note.vouched {
+            note.links_to.iter().any(|old| uncertain.contains(old))
+        } else {
+            !uncertain.is_empty()
+        }
+}
+
+impl ComposedPlan {
+    /// Compose again where the rename log moved since the last composition,
+    /// before a note's visit and under that visit's admission. The log is
+    /// read as [`RewritePlan::compose`](super::RewritePlan::compose) reads
+    /// it. `None`: the revision is odd (a record is outstanding), nothing
+    /// is changed, and the plan as it stands is not to be written from.
+    /// `Some(false)`: the revision and the count of changes are those the
+    /// last composition read, and nothing is changed. `Some(true)`: the
+    /// plan and the set of uncertain pairs are replaced by a composition
+    /// with the log as it stands now, so [`plan`](Self::plan) and
+    /// [`path_of`](Self::path_of) answer by it from then on;
+    /// [`conflicts`](Self::conflicts) and the targets handed out are not
+    /// changed.
+    ///
+    /// It takes the log's mutex for one read, with nothing else held, and
+    /// so can wait behind another thread's record, which persists the log
+    /// under that mutex. It touches no file.
+    pub fn revalidate(&mut self, workspace: &super::Workspace) -> Option<bool> {
+        let read = read_log(workspace);
+        if !read.revision.is_multiple_of(2) {
+            return None;
+        }
+        if read.revision == self.revision && read.changes == self.changes {
+            return Some(false);
+        }
+        let composition = composed(&read.map, read.cleared_at, self.released_at, &self.items);
+        self.plan = composition.plan;
+        self.uncertain = composition.uncertain;
+        self.revision = read.revision;
+        self.changes = read.changes;
+        Some(true)
+    }
+
+    /// The link rewrite of the last composition: each note's new text is
+    /// its [`rewrite`](super::RewritePlan::rewrite) at the path
+    /// [`path_of`](Self::path_of) answers for it. The borrow ends at the
+    /// next [`revalidate`](Self::revalidate), which may replace the plan.
+    pub fn plan(&self) -> &super::RewritePlan {
+        &self.plan
+    }
+
+    /// Hand the retained notes out, once, in the order of their paths at
+    /// planning; a second call answers nothing and changes nothing. For
+    /// each note:
+    ///
+    /// - one that is no file the retained items moved, planned at a path
+    ///   that is such a file's last destination, is dropped and is no
+    ///   conflict: the moved file is the note at that path;
+    /// - one nothing proves (not live, and holding no pin: planning found
+    ///   no regular file or had no allowance left, or it is still a record
+    ///   of the Windows folder path), and one whose translation is
+    ///   uncertain under this composition, is refused: its identity is let
+    ///   go and its last known path joins [`conflicts`](Self::conflicts);
+    /// - any other gets a target. A file the retained items moved is never
+    ///   live and takes its pin. Any other note is live where the caller's
+    ///   live check took it at planning, a pin planning took of it let go,
+    ///   and takes its pin otherwise.
+    ///
+    /// A note's translation is uncertain where its own old path is
+    /// uncertain; where the graph was asked about every pair of the move
+    /// for it and knows it to link to an uncertain pair; and, for a note
+    /// the graph cannot vouch for (reached only as a destination of the
+    /// log, or first listed by a planning made after an item was retained),
+    /// where any pair is uncertain.
+    ///
+    /// A target's [`path`](super::RewriteTarget::path) is the note's last
+    /// known path at this hand-out, by which the caller names it: a moved
+    /// file's path under this composition, any other note's path at
+    /// planning. It is not the visit's path once the log moves, which
+    /// [`path_of`](Self::path_of) answers. No path is left out for not
+    /// being a note the graph indexes: the visit answers that.
+    ///
+    /// It closes the handles of the notes it refuses and of the live notes
+    /// it hands out, takes no lock, and reads no file.
+    pub fn targets(&mut self) -> Vec<super::RewriteTarget> {
+        if self.handed {
+            return Vec::new();
+        }
+        self.handed = true;
+        let taken: std::collections::HashSet<&String> = self.destinations.values().collect();
+        let mut targets = Vec::new();
+        for (now, note) in &mut self.notes {
+            let moved = self.destinations.contains_key(now);
+            if !moved && taken.contains(now) {
+                continue;
+            }
+            let live = !moved && note.had_live;
+            let certain = !self.uncertain.contains(now);
+            let path = match self.destinations.get(now) {
+                Some(destination) => self
+                    .plan
+                    .effective
+                    .get(now)
+                    .filter(|_| certain)
+                    .unwrap_or(destination)
+                    .clone(),
+                None => now.clone(),
+            };
+            if !(live || matches!(note.identity, super::Identity::Pinned(_)))
+                || is_uncertain(&self.uncertain, now, note)
+            {
+                note.identity = super::Identity::Unpinned;
+                self.refused.push(path);
+                continue;
+            }
+            let identity = if live {
+                super::Identity::Live
+            } else {
+                std::mem::take(&mut note.identity)
+            };
+            note.identity = super::Identity::Unpinned;
+            targets.push(super::RewriteTarget {
+                path,
+                planned_at: now.clone(),
+                live,
+                identity,
+            });
+        }
+        targets
+    }
+
+    /// Where the note of `target` is under the current composition: a file
+    /// the retained items moved at the path the composed map gives its old
+    /// path, any other note at its path at planning. A note another rename
+    /// moved since is not followed: its visit finds no file of its pin
+    /// there, and the caller counts it. `None` where the note's translation
+    /// is uncertain now, which the caller counts as a conflict by
+    /// [`path`](super::RewriteTarget::path), and where this plan holds no
+    /// note at the target's path at planning. The note is found by
+    /// [`planned_at`](super::RewriteTarget::planned_at) alone. It takes no
+    /// lock and reads no file.
+    pub fn path_of(&self, target: &super::RewriteTarget) -> Option<String> {
+        let now = target.planned_at();
+        let note = self.notes.get(now)?;
+        if is_uncertain(&self.uncertain, now, note) {
+            return None;
+        }
+        let moved = self
+            .plan
+            .effective
+            .get(now)
+            .filter(|_| self.destinations.contains_key(now));
+        Some(moved.map_or(now, String::as_str).to_owned())
+    }
+
+    /// What the hand-out refused, each note by its last known path then, in
+    /// the order of the notes' paths at planning: empty before
+    /// [`targets`](Self::targets), fixed by it, and never changed by a
+    /// later composition. A note refused at its visit is the caller's to
+    /// count. It takes no lock and reads no file.
+    pub fn conflicts(&self) -> Vec<String> {
+        self.refused.clone()
     }
 }
 
