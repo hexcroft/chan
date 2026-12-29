@@ -1287,3 +1287,376 @@ fn a_read_tells_an_unanswered_identity_from_a_failed_one() {
         );
     }
 }
+
+/// Observe the fixture's source file with `fed` standing in for the reads of
+/// the root, of the file's folder and of the file. Every read the
+/// observation makes must be one of them, so that what it judges is the fed
+/// volume and never the one the test happens to run on.
+#[track_caller]
+fn observe_fed(f: &Fixture, fed: &[(&'static str, RawDomain)]) -> crate::Observed {
+    let _fed = feed(f, fed);
+    let log = move_hooks::log(&[f.root()]);
+    let observed = crate::Landed::observe(&f.workspace, FROM);
+    for read in domain_reads(&log) {
+        assert!(
+            fed.iter().any(|(rel, _)| *rel == read),
+            "the read of {read:?} was not fed (observing {FROM})"
+        );
+    }
+    observed
+}
+
+#[test]
+fn a_replayed_record_enforces_its_subvolume_where_it_holds_one() {
+    use crate::{Proof, Unproved};
+
+    let f = fixture();
+    // The reads of the root, of the file's folder and of the file on one
+    // btrfs volume, each with the subvolume id the kernel answered there.
+    let answering = |root: Option<u64>, folder: Option<u64>, file: Option<u64>| {
+        let fed = reads(&btrfs(), &["", "notes", FROM]);
+        let fed = but(fed, "", subvol(root));
+        let fed = but(fed, "notes", subvol(folder));
+        but(fed, FROM, subvol(file))
+    };
+    let throughout = |id: Option<u64>| answering(id, id, id);
+
+    // What the record holds, what the live reads answer, and whether the
+    // live file proves the record's image.
+    let rows = [
+        (
+            "the recorded subvolume at every live read",
+            Some(256),
+            throughout(Some(256)),
+            Proof::Proved,
+        ),
+        (
+            "another subvolume than the recorded one at every live read",
+            Some(256),
+            throughout(Some(257)),
+            Proof::Unproved(Unproved::Identity),
+        ),
+        (
+            "a recorded subvolume and none at any live read",
+            Some(256),
+            throughout(None),
+            Proof::Unproved(Unproved::Identity),
+        ),
+        (
+            "no subvolume recorded and none at any live read",
+            None,
+            throughout(None),
+            Proof::Proved,
+        ),
+        (
+            "no subvolume recorded and one subvolume at every live read",
+            None,
+            throughout(Some(256)),
+            Proof::Proved,
+        ),
+        (
+            "no subvolume recorded and the file in another subvolume than the root",
+            None,
+            answering(Some(256), Some(256), Some(257)),
+            Proof::Unproved(Unproved::Domain),
+        ),
+        (
+            "no subvolume recorded and the folder in another subvolume than the root",
+            None,
+            answering(Some(256), Some(257), Some(256)),
+            Proof::Unproved(Unproved::Domain),
+        ),
+        (
+            "no subvolume recorded, one at the root and none at the file",
+            None,
+            answering(Some(256), Some(256), None),
+            Proof::Unproved(Unproved::Domain),
+        ),
+    ];
+    for (name, recorded, live, expected) in &rows {
+        // The image a record holds of the file: what an observation read
+        // while every read answered the recorded subvolume, or none.
+        let image = observe_fed(&f, &throughout(*recorded)).evidence();
+        let image = image.unwrap_or_else(|| panic!("{name}: no file was read for the record"));
+        assert_eq!(
+            image.root.as_ref().map(|root| root.subvol),
+            Some(*recorded),
+            "{name}: the subvolume the record holds"
+        );
+        let found = observe_fed(&f, live).against(&image);
+        assert_eq!(
+            found, *expected,
+            "{name}: recorded {recorded:?}, live reads {live:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stable_volume_answers_every_inode_on_the_roots_device() {
+    let f = fixture();
+
+    // Linux: an inode is an answer only where the mask the kernel returned
+    // says so. The fixture's root gives a real `statx` answer, read as an
+    // ext4 volume with a mount id.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{statx, AtFlags, StatxFlags};
+
+        const INO: u32 = 0x100;
+        const MNT_ID: u32 = 0x1000;
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(f.disk(), cap_std::ambient_authority()).unwrap();
+        let mut entry = statx(&dir, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS).unwrap();
+        let unasked = || -> rustix::io::Result<(u64, u64)> { panic!("fstat was asked") };
+        let folded = 0x1122_3344_5566_7788;
+        entry.stx_mask |= MNT_ID;
+        entry.stx_mnt_id = 77;
+        assert!(
+            entry.stx_mask & INO != 0 && entry.stx_ino != 0,
+            "the fixture's root answers an inode: mask {:#x}, inode {}",
+            entry.stx_mask,
+            entry.stx_ino
+        );
+        let answered = linux::domain(0xEF53, folded, Ok(entry), unasked).unwrap();
+        entry.stx_mask &= !INO;
+        let unanswered = linux::domain(0xEF53, folded, Ok(entry), unasked).unwrap();
+
+        let everywhere: Reads = MOVE.iter().map(|rel| (*rel, answered.clone())).collect();
+        let found = classify_fed(&f, &everywhere, FROM, TO);
+        assert_arm(
+            &found,
+            MoveArm::Stable,
+            "an inode the returned mask says was answered, at every read",
+        );
+        // The same answer with the inode's bit not returned, at one read:
+        // what the field holds is not an answer.
+        for rel in MOVE {
+            let fed = but(everywhere.clone(), rel, |read| *read = unanswered.clone());
+            let found = classify_fed(&f, &fed, FROM, TO);
+            assert_arm(
+                &found,
+                MoveArm::Fallback,
+                &format!("an inode the returned mask does not say was answered, at {rel:?}"),
+            );
+        }
+    }
+
+    // Linux: every read is on the root's device. One read on another
+    // device, every other identity the root's, is another subvolume or
+    // mount than the root's, whatever else it answers.
+    let off_device = |read: &mut RawDomain| match read {
+        RawDomain::Linux { dev, .. } => *dev += 1,
+        other => panic!("{other:?} has no device of this kind"),
+    };
+    for (name, volume) in [("ext4", ext4()), ("btrfs", btrfs())] {
+        let found = classify_fed(&f, &reads(&volume, &MOVE), FROM, TO);
+        assert_arm(
+            &found,
+            MoveArm::Stable,
+            &format!("{name}, every read on the root's device"),
+        );
+        for rel in MOVE {
+            let fed = but(reads(&volume, &MOVE), rel, off_device);
+            let found = classify_fed(&f, &fed, FROM, TO);
+            assert_arm(
+                &found,
+                MoveArm::Fallback,
+                &format!("{name}, another device at {rel:?} than at every other read"),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_volume_uuid_is_asked_of_a_local_apfs_handle_alone() {
+    use std::cell::Cell;
+
+    type Answer = fn() -> std::io::Result<Option<[u8; 16]>>;
+    let answering: Answer = || Ok(Some(UUID));
+    let holding_none: Answer = || Ok(None);
+    let invalid: Answer = || Err(std::io::Error::from_raw_os_error(22));
+    let unsupported: Answer = || Err(std::io::Error::from_raw_os_error(45));
+    let failing: Answer = || Err(std::io::Error::from_raw_os_error(5));
+    let denied: Answer = || Err(std::io::Error::from_raw_os_error(13));
+
+    let f = fixture();
+    // The UUID of one handle's read, and how many times the system was
+    // asked for it.
+    let decide = |fs_type: &str, local: bool, answer: Answer| {
+        let asks = Cell::new(0_u32);
+        let found = apfs_uuid(fs_type, local, || {
+            asks.set(asks.get() + 1);
+            answer()
+        });
+        (found, asks.get())
+    };
+    // The class of a move whose every read is of a volume of this type,
+    // the UUID as it was decided.
+    let class = |fs_type: &str, local: bool, decided: Option<[u8; 16]>| {
+        let fed = every(reads(&mac(fs_type, local), &MOVE), uuid(decided));
+        classify_fed(&f, &fed, FROM, TO)
+    };
+
+    // A handle that is not on local APFS is never asked, whatever the ask
+    // would answer, an error included: it has no UUID, its read does not
+    // fail, and its move is the fallback's.
+    let others = [
+        ("hfs", "hfs", true),
+        ("apfs that is not local", "apfs", false),
+        ("smbfs", "smbfs", false),
+        ("a type that only begins like apfs", "apfsx", true),
+    ];
+    let would = [
+        ("answer a UUID", answering),
+        ("fail", failing),
+        ("be refused", denied),
+        ("not answer", invalid),
+    ];
+    for (name, fs_type, local) in others {
+        for (how, answer) in would {
+            let (found, asks) = decide(fs_type, local, answer);
+            assert_eq!(
+                asks, 0,
+                "{name}, where the ask would {how}: the times the UUID was asked"
+            );
+            assert!(
+                matches!(found, Ok(None)),
+                "{name}, where the ask would {how}: {found:?}"
+            );
+            assert_arm(
+                &class(fs_type, local, None),
+                MoveArm::Fallback,
+                &format!("{name}, where the ask would {how}"),
+            );
+        }
+    }
+
+    // A handle on local APFS is asked once. A volume that answers no UUID
+    // is not a failure, and its move is the fallback's.
+    let asked = [
+        ("a UUID answered", answering, Some(UUID), MoveArm::Stable),
+        (
+            "an answer that holds no UUID",
+            holding_none,
+            None,
+            MoveArm::Fallback,
+        ),
+        (
+            "an attribute the volume refuses as invalid",
+            invalid,
+            None,
+            MoveArm::Fallback,
+        ),
+        (
+            "an attribute the volume does not support",
+            unsupported,
+            None,
+            MoveArm::Fallback,
+        ),
+    ];
+    for (name, answer, expected, arm) in asked {
+        let (found, asks) = decide("apfs", true, answer);
+        assert_eq!(asks, 1, "local apfs, {name}: the times the UUID was asked");
+        assert_eq!(
+            found.as_ref().ok(),
+            Some(&expected),
+            "local apfs, {name}: {found:?}"
+        );
+        assert_arm(
+            &class("apfs", true, expected),
+            arm,
+            &format!("local apfs, {name}"),
+        );
+    }
+    // Any other failure of the ask is the read's failure, named for the
+    // call.
+    for (name, answer) in [("an I/O error", failing), ("a refusal", denied)] {
+        let (found, asks) = decide("apfs", true, answer);
+        assert_eq!(asks, 1, "local apfs, {name}: the times the UUID was asked");
+        assert!(
+            matches!(&found, Err(error) if error.to_string().starts_with("fgetattrlist: ")),
+            "local apfs, {name}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_volume_guid_is_read_from_the_whole_volume_name_alone() {
+    let upper = GUID.to_ascii_uppercase();
+    let accepted = [
+        format!(r"\\?\Volume{{{GUID}}}\"),
+        format!(r"\\?\Volume{{{GUID}}}\notes\a.md"),
+        format!(r"\\?\Volume{{{upper}}}\notes"),
+        // A folder named like a volume, below the volume's own name.
+        format!(r"\\?\Volume{{{GUID}}}\Volume{{{OTHER_GUID}}}\a.md"),
+    ];
+    for path in &accepted {
+        assert_eq!(
+            volume_path_guid(path).as_deref(),
+            Some(GUID),
+            "the volume of {path}"
+        );
+    }
+
+    let refused = [
+        ("nothing", String::new()),
+        (
+            "no separator after the closing brace",
+            format!(r"\\?\Volume{{{GUID}}}"),
+        ),
+        (
+            "a name that goes on after the closing brace",
+            format!(r"\\?\Volume{{{GUID}}}notes\a.md"),
+        ),
+        (
+            "another separator after the closing brace",
+            format!(r"\\?\Volume{{{GUID}}}/notes/a.md"),
+        ),
+        ("no prefix", format!(r"Volume{{{GUID}}}\")),
+        ("another prefix", format!(r"\\.\Volume{{{GUID}}}\")),
+        (
+            "the prefix in another case",
+            format!(r"\\?\volume{{{GUID}}}\"),
+        ),
+        (
+            "a share with a folder named like a volume",
+            format!(r"\\?\UNC\server\share\Volume{{{GUID}}}\a.md"),
+        ),
+        (
+            "a drive with a folder named like a volume",
+            format!(r"\\?\C:\Volume{{{GUID}}}\a.md"),
+        ),
+        ("no braces", format!(r"\\?\Volume{GUID}\")),
+        ("no closing brace", format!(r"\\?\Volume{{{GUID}\")),
+        ("no opening brace", format!(r"\\?\Volume{GUID}}}\")),
+        ("nothing between the braces", r"\\?\Volume{}\".to_string()),
+        (
+            "a GUID one digit short",
+            format!(r"\\?\Volume{{{}}}\", &GUID[..35]),
+        ),
+        ("a GUID one digit long", format!(r"\\?\Volume{{{GUID}0}}\")),
+        (
+            "a GUID with no hyphens",
+            format!(r"\\?\Volume{{{}}}\", GUID.replace('-', "")),
+        ),
+        (
+            "digits where the hyphens are",
+            format!(r"\\?\Volume{{{}}}\", GUID.replace('-', "0")),
+        ),
+        (
+            "a hyphen one place early",
+            r"\\?\Volume{8e1d7f2-a3b4c-4d5e-9f60-718293a4b5c6}\".to_string(),
+        ),
+        (
+            "a digit that is not hex",
+            format!(r"\\?\Volume{{{}}}\", GUID.replacen('8', "g", 1)),
+        ),
+        (
+            "text that is no GUID",
+            r"\\?\Volume{the volume of the notes}\".to_string(),
+        ),
+    ];
+    for (name, path) in &refused {
+        assert_eq!(volume_path_guid(path), None, "{name}: {path}");
+    }
+}

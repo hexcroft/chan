@@ -241,7 +241,8 @@ impl Observed {
     ///
     /// [`Proof::Proved`] asks all of: the root `vouched` was recorded under
     /// is the live root (its filesystem's name, the root directory's inode
-    /// or file id, the volume's own identity and its subvolume); the record
+    /// or file id, the volume's own identity, and its subvolume where the
+    /// record holds one); the record
     /// put the file on its own root's device; the file read is on the live
     /// root's device or volume and has the recorded inode, or the recorded
     /// file id in all its 128 bits; and it holds the recorded length and

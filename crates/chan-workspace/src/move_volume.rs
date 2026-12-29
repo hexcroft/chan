@@ -70,7 +70,7 @@ pub enum RawDomain {
         subvol: Option<u64>,
         /// The device of the entry.
         dev: u64,
-        /// The inode of the entry.
+        /// The inode of the entry, zero where the kernel returned none.
         ino: u64,
     },
     /// macOS: `fstatfs`, `fstat` and the volume's UUID attribute.
@@ -83,8 +83,8 @@ pub enum RawDomain {
         dev: u64,
         /// The inode of the entry.
         ino: u64,
-        /// The volume's UUID, where its mount point answered one and is
-        /// still this entry's device.
+        /// The volume's UUID, where the entry is on local APFS and its
+        /// volume answered one.
         volume_uuid: Option<[u8; 16]>,
     },
     /// Windows: the volume information, the final path's volume name and
@@ -120,11 +120,10 @@ pub(crate) enum Classified {
 /// Read where the entry `handle` is open on lives: its filesystem, its
 /// mount or volume, and its own device and number. The handle may be open
 /// on a directory or a file and may be one opened for metadata alone. The
-/// read asks the system about the handle, with no ioctl and no sync, and
-/// looks at no name under the root; on macOS alone it asks one thing more,
-/// of the directory the handle's volume is mounted on, named by its path:
-/// the volume's UUID. An identity the system does not answer is absent from
-/// the value; a call that fails otherwise is the error, named for the call.
+/// read asks the system about the handle alone, with no ioctl and no sync:
+/// it looks at no name, under the root or anywhere else, and opens nothing.
+/// An identity the system does not answer is absent from the value; a call
+/// that fails otherwise is the error, named for the call.
 pub(crate) fn read_domain(handle: &impl Opened) -> io::Result<RawDomain> {
     #[cfg(target_os = "linux")]
     {
@@ -274,7 +273,8 @@ pub(crate) fn label(root: &RawDomain) -> Option<&'static str> {
 /// The move is `Stable` where every read lies in the root's domain
 /// ([`same_domain`]), the root's filesystem has a [`label`], and what that
 /// platform's records need beside it was answered: on Linux and macOS an
-/// inode that is not zero at every read, and on macOS the root's volume
+/// inode that is not zero at every read, on Linux the device of the root
+/// at every read as well, and on macOS the root's volume
 /// UUID. Where a read leaves the root's domain, the move is `CrossDevice`
 /// if its two ends, the last read of each walk, are on two mounts for
 /// certain, and `Fallback` if that cannot be said: both ends behind one
@@ -300,6 +300,12 @@ pub(crate) fn classify_walks(root: &RawDomain, from: &[RawDomain], to: &[RawDoma
 
 /// Whether a record could name the entries of a move whose reads all lie in
 /// the domain of `root`.
+///
+/// On Linux every read must be on the root's device as well. A record puts
+/// each entry it names on the device of its root, and an entry on another
+/// device under one root lies in another subvolume, or behind another
+/// mount, than the root does, whatever its other identities answer: such a
+/// move takes the fallback.
 fn witnessable(root: &RawDomain, from: &[RawDomain], to: &[RawDomain]) -> bool {
     if label(root).is_none() {
         return false;
@@ -311,7 +317,11 @@ fn witnessable(root: &RawDomain, from: &[RawDomain], to: &[RawDomain]) -> bool {
         })
     };
     match root {
-        RawDomain::Linux { .. } => numbered(),
+        RawDomain::Linux { dev: root_dev, .. } => {
+            let rooted =
+                |read: &RawDomain| matches!(read, RawDomain::Linux { dev, .. } if dev == root_dev);
+            numbered() && from.iter().chain(to).all(rooted)
+        }
         RawDomain::Mac { volume_uuid, .. } => volume_uuid.is_some() && numbered(),
         RawDomain::Windows { .. } => true,
         RawDomain::Other => false,
@@ -398,16 +408,32 @@ fn uuid_text(uuid: &[u8; 16]) -> String {
 
 /// Whether the live root is the one a record was written under: `recorded`
 /// is the record's root half, `root` the read of the live root's domain and
-/// `root_number` the live root directory's number. Every recorded field
-/// must be the live root's: the filesystem's name, the root's inode or file
-/// id, the volume's filesystem id, UUID, or GUID and serial number, and the
-/// subvolume, present on both sides or on neither. No device is compared.
+/// `root_number` the live root directory's number. The filesystem's name,
+/// the root's inode or file id, and the volume's filesystem id, UUID, or
+/// GUID and serial number must each be the live root's. A subvolume the
+/// record holds must be the live root's too, so a live root that answers
+/// none does not match it. A record that holds none was written where the
+/// system answered none and says nothing of the live root's subvolume:
+/// that the live reads of one walk agree with one another is
+/// [`same_domain`]'s to say, of each of them against the root's. No device
+/// is compared.
 pub(crate) fn root_matches(
     recorded: &RootFields,
     root: &RawDomain,
     root_number: &FileNumber,
 ) -> bool {
-    RootFields::live(root, root_number).is_some_and(|live| live == *recorded)
+    let RootFields {
+        fs,
+        root_id,
+        volume,
+        subvol,
+    } = recorded;
+    RootFields::live(root, root_number).is_some_and(|live| {
+        live.fs == *fs
+            && live.root_id == *root_id
+            && live.volume == *volume
+            && subvol.is_none_or(|recorded| live.subvol == Some(recorded))
+    })
 }
 
 /// Whether the live entry numbered `live` is the one a record stamped as
@@ -428,7 +454,7 @@ pub(crate) fn stamp_proves(
 }
 
 /// The failure of one call to the system, named for the call.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn failed(call: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{call}: {error}"))
 }
@@ -471,6 +497,69 @@ fn refused(code: Option<i32>) -> Refused {
         Some(PATH_NOT_FOUND) => Refused::NoSuchPath,
         _ => Refused::Failed,
     }
+}
+
+/// The macOS error codes of a volume that does not answer an attribute
+/// asked of it: `EINVAL`, `ENOTSUP`.
+#[cfg(any(target_os = "macos", test))]
+const MAC_INVALID: i32 = 22;
+#[cfg(any(target_os = "macos", test))]
+const MAC_NOT_SUPPORTED: i32 = 45;
+
+/// The UUID of the volume a macOS handle is open on, for the read of that
+/// handle: `fs_type` and `local` are what `fstatfs` of the handle said of
+/// its filesystem, and `ask` asks the system for the volume's UUID through
+/// that same handle, answering none where the system's answer holds none.
+///
+/// Only a handle on local APFS is asked. For any other filesystem, and for
+/// APFS that is not local, there is no UUID and `ask` is not called: nothing
+/// about such a volume can fail here, and it is classified by what `fstatfs`
+/// said of it. No path is resolved and nothing is opened for any handle:
+/// macOS answers a volume's attributes through any handle open on the
+/// volume, the volume's root or not, from release 10.15 on. An older
+/// release answers them for the volume's root directory alone and refuses
+/// every other handle with `EINVAL`.
+///
+/// Asked, a volume that does not answer the attribute (`EINVAL`, `ENOTSUP`)
+/// has no UUID; any other failure is the read's, named for the call.
+#[cfg(any(target_os = "macos", test))]
+fn apfs_uuid(
+    fs_type: &str,
+    local: bool,
+    ask: impl FnOnce() -> io::Result<Option<[u8; 16]>>,
+) -> io::Result<Option<[u8; 16]>> {
+    if fs_type != "apfs" || !local {
+        return Ok(None);
+    }
+    match ask() {
+        Ok(uuid) => Ok(uuid),
+        Err(error) => match error.raw_os_error() {
+            Some(MAC_INVALID | MAC_NOT_SUPPORTED) => Ok(None),
+            _ => Err(failed("fgetattrlist", error)),
+        },
+    }
+}
+
+/// The GUID of the volume a path names in its volume GUID form,
+/// `\\?\Volume{<guid>}\` and whatever follows: that prefix as the system
+/// writes it, both braces, a GUID of 32 hex digits in groups of 8, 4, 4, 4
+/// and 12 with a hyphen between two groups, and the separator after the
+/// closing brace. The GUID is answered in lowercase, as
+/// [`RawDomain::Windows`] spells it. A path of any other form names no
+/// volume's GUID.
+#[cfg(any(windows, test))]
+fn volume_path_guid(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\Volume{")?;
+    let (guid, rest) = rest.split_once('}')?;
+    if !rest.starts_with('\\') {
+        return None;
+    }
+    let shaped = guid.len() == 36
+        && guid.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        });
+    shaped.then(|| guid.to_ascii_lowercase())
 }
 
 #[cfg(target_os = "linux")]
@@ -519,10 +608,14 @@ mod linux {
     /// filesystem's magic number, the filesystem id folded into one number
     /// with its first word low, and what `statx` said. A mount id and a
     /// subvolume id are in the read only where the returned mask holds
-    /// their bits. Where the system has no `statx` at all, an old kernel or
-    /// a filter that refuses the call, no mount id is answered and the
-    /// entry's device and inode are the ones `numbered` reads; any other
-    /// failure of `statx` is the read's failure.
+    /// their bits, and the inode is the entry's only where the mask holds
+    /// its bit: the kernel fills a field it marks unanswered with a
+    /// stand-in, which the read answers as zero, no inode. The device has
+    /// no bit, since the kernel answers it always. Where the system has no
+    /// `statx` at all, an old kernel or a filter that refuses the call, no
+    /// mount id is answered and the entry's device and inode are the ones
+    /// `numbered` reads; any other failure of `statx` is the read's
+    /// failure.
     pub(super) fn domain(
         magic: i64,
         folded: u64,
@@ -533,13 +626,18 @@ mod linux {
         match answered {
             Ok(entry) => {
                 let returned = |bit: u32| entry.stx_mask & bit != 0;
+                let ino = if returned(StatxFlags::INO.bits()) {
+                    entry.stx_ino
+                } else {
+                    0
+                };
                 Ok(RawDomain::Linux {
                     magic,
                     fsid,
                     mount_id: returned(StatxFlags::MNT_ID.bits()).then_some(entry.stx_mnt_id),
                     subvol: returned(STATX_SUBVOL).then_some(entry.stx_subvol),
                     dev: makedev(entry.stx_dev_major, entry.stx_dev_minor),
-                    ino: entry.stx_ino,
+                    ino,
                 })
             }
             Err(Errno::NOSYS) => {
@@ -560,9 +658,14 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{failed, Opened, RawDomain};
+    use super::{apfs_uuid, failed, Opened, RawDomain};
     use std::io;
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsRawFd as _, RawFd};
+
+    // The codes `apfs_uuid` reads as a volume that does not answer are the
+    // system's own.
+    const _: () =
+        assert!(super::MAC_INVALID == libc::EINVAL && super::MAC_NOT_SUPPORTED == libc::ENOTSUP);
 
     pub(super) fn read(handle: &impl Opened) -> io::Result<RawDomain> {
         let fd = handle.as_fd().as_raw_fd();
@@ -575,15 +678,17 @@ mod mac {
             return Err(failed("fstatfs", io::Error::last_os_error()));
         }
         let entry = rustix::fs::fstat(handle).map_err(|errno| failed("fstat", errno.into()))?;
-        let fs_type = text(&volume.f_fstypename);
+        let fs_type = String::from_utf8_lossy(&text(&volume.f_fstypename)).into_owned();
+        let local = volume.f_flags & libc::MNT_LOCAL.cast_unsigned() != 0;
+        let volume_uuid = apfs_uuid(&fs_type, local, || volume_uuid(fd))?;
         Ok(RawDomain::Mac {
-            fs_type: String::from_utf8_lossy(&fs_type).into_owned(),
-            local: volume.f_flags & libc::MNT_LOCAL.cast_unsigned() != 0,
+            fs_type,
+            local,
             // Widened as `std` widens a device for its metadata, so the two
             // spell one device alike.
             dev: entry.st_dev as u64,
             ino: entry.st_ino,
-            volume_uuid: volume_uuid(&volume.f_mntonname, entry.st_dev)?,
+            volume_uuid,
         })
     }
 
@@ -596,32 +701,26 @@ mod mac {
             .collect()
     }
 
-    /// The UUID of the volume whose device is `dev`, asked of the directory
-    /// it is mounted on, `mount_point`: the system answers a volume's
-    /// attributes for the volume's root directory alone. The mount point is
-    /// named by its path with no link followed at its last component and is
-    /// not opened, so it needs no permission of its own. The same call
-    /// answers the device of what the path names, and the UUID is taken only
-    /// where that is `dev`: another volume mounted there since is no UUID.
-    /// A volume that does not answer the query (`EINVAL`, `ENOTSUP`) has no
-    /// UUID; any other failure is the read's.
-    fn volume_uuid(mount_point: &[libc::c_char], dev: libc::dev_t) -> io::Result<Option<[u8; 16]>> {
-        /// What the call writes for the two attributes asked for: the length
-        /// of the whole answer, the device, then the UUID.
+    /// The UUID of the volume the descriptor `fd` is open on, asked of that
+    /// descriptor itself, whatever entry of the volume it is open on. An
+    /// answer shorter than the one asked for holds no UUID; a call the
+    /// system refuses is its error, as the system gave it.
+    fn volume_uuid(fd: RawFd) -> io::Result<Option<[u8; 16]>> {
+        /// What the call writes for the one attribute asked for: a length,
+        /// then the UUID. The length is the size the system needed or the
+        /// buffer's, whichever is smaller, and for this request the system
+        /// needs exactly this size: a smaller length is an answer that
+        /// holds no UUID.
         #[repr(C)]
         struct Answer {
             length: u32,
-            dev: libc::dev_t,
             uuid: [u8; 16],
         }
 
-        let Ok(path) = std::ffi::CString::new(text(mount_point)) else {
-            return Ok(None);
-        };
         let mut asked = libc::attrlist {
             bitmapcount: libc::ATTR_BIT_MAP_COUNT,
             reserved: 0,
-            commonattr: libc::ATTR_CMN_DEVID,
+            commonattr: 0,
             volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
             dirattr: 0,
             fileattr: 0,
@@ -629,40 +728,32 @@ mod mac {
         };
         let mut answer = Answer {
             length: 0,
-            dev: 0,
             uuid: [0; 16],
         };
         let size = std::mem::size_of::<Answer>();
-        // SAFETY: `path` is a NUL-terminated string that outlives the call,
-        // `asked` is a whole attribute list, and `answer` is writable for
-        // `size` bytes, the size passed.
+        // SAFETY: the descriptor stays open for the caller's borrow of its
+        // handle, `asked` is a whole attribute list, and `answer` is
+        // writable for `size` bytes, the size passed.
         let read = unsafe {
-            libc::getattrlist(
-                path.as_ptr(),
+            libc::fgetattrlist(
+                fd,
                 std::ptr::from_mut(&mut asked).cast(),
                 std::ptr::from_mut(&mut answer).cast(),
                 size,
-                libc::FSOPT_NOFOLLOW,
+                0,
             )
         };
         if read != 0 {
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(libc::EINVAL | libc::ENOTSUP) => Ok(None),
-                _ => {
-                    let call = format!("getattrlist of the mount point {}", path.to_string_lossy());
-                    Err(failed(&call, error))
-                }
-            };
+            return Err(io::Error::last_os_error());
         }
         let whole = usize::try_from(answer.length) == Ok(size);
-        Ok((whole && answer.dev == dev).then_some(answer.uuid))
+        Ok(whole.then_some(answer.uuid))
     }
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::{failed, refused, Opened, RawDomain, Refused};
+    use super::{failed, refused, volume_path_guid, Opened, RawDomain, Refused};
     use std::io;
     use std::os::windows::io::RawHandle;
     use windows_sys::Win32::Foundation::{
@@ -749,9 +840,9 @@ mod windows {
     }
 
     /// The GUID of the volume `raw` is open on, from the handle's final path
-    /// in its volume GUID form, `\\?\Volume{<guid>}\..`. A volume that has
-    /// no such path, and a path of another form, is no GUID; any other
-    /// failure is the read's.
+    /// in its volume GUID form, `\\?\Volume{<guid>}\..`, which
+    /// `volume_path_guid` reads. A volume that has no such path, and a path
+    /// of another form, is no GUID; any other failure is the read's.
     fn volume_guid(raw: RawHandle) -> io::Result<Option<String>> {
         let mut path = vec![0u16; 512];
         let len = loop {
@@ -781,11 +872,7 @@ mod windows {
             path.resize(len, 0);
         };
         let text = String::from_utf16_lossy(&path[..len]);
-        let guid = text
-            .split_once("Volume{")
-            .and_then(|(_, rest)| rest.split_once('}'))
-            .map(|(guid, _)| guid.to_ascii_lowercase());
-        Ok(guid)
+        Ok(volume_path_guid(&text))
     }
 }
 
