@@ -7,6 +7,8 @@ use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::{protocol::CloseFrame, Message};
 
 use super::*;
+use crate::path_gate::session::doc::api_doc_ws;
+use crate::path_gate::session::scene::api_scene_ws;
 
 const BOUND: Duration = Duration::from_secs(5);
 

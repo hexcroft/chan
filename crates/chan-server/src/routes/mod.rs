@@ -16,10 +16,11 @@ mod attachments;
 mod backslash_name_tests;
 mod build_info;
 mod contacts;
-// pub(crate) so the server-side doc-session authority (registry, flusher,
-// reconciler) fans the exact ServerFrame shapes the `/api/doc/ws` route
-// serves; the frame enums in `doc` are the wire contract's single source.
-pub(crate) use crate::path_gate::session::doc;
+// pub(crate) so the document registry, the conflict resolution and their
+// tests name the document socket's frames and request types here: `doc`
+// re-exports them from `crate::path_gate::session::doc`, the wire
+// contract's single source.
+pub(crate) mod doc;
 pub(crate) mod drafts;
 // pub(crate) so the path gate's operation on the excluded names calls the
 // judge of a name that holds a backslash, which stays with the route.
@@ -48,11 +49,10 @@ pub(crate) mod preflight;
 pub(crate) mod refusal_tests;
 mod report;
 mod reports_toggle;
-// pub(crate) so the server-side scene-session authority (registry,
-// flusher, reconciler) fans the exact ServerFrame shapes the
-// `/api/scene/ws` route serves; the frame enums in `scene` are the wire
-// contract's single source.
-pub(crate) use crate::path_gate::session::scene;
+// pub(crate) so the drawing registry names the drawing socket's frames
+// here: `scene` re-exports them from `crate::path_gate::session::scene`,
+// the wire contract's single source.
+pub(crate) mod scene;
 // pub(crate) so the path gate's screensaver operation names the body its
 // admit binds.
 pub(crate) mod screensaver;

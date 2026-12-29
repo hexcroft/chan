@@ -755,6 +755,69 @@ impl sealed::Bound for PostAttachments {
 
 impl Endpoint for PostAttachments {}
 
+/// `GET /api/doc/ws` on a workspace tenant.
+pub(crate) struct GetDocWs(());
+
+impl sealed::Bound for GetDocWs {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Get,
+            path: "/api/doc/ws",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<super::super::op::DocSocket as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for GetDocWs {}
+
+impl SingleOp for GetDocWs {
+    type Op = super::super::op::DocSocket;
+}
+
+/// `GET /api/scene/ws` on a workspace tenant.
+pub(crate) struct GetSceneWs(());
+
+impl sealed::Bound for GetSceneWs {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Get,
+            path: "/api/scene/ws",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<super::super::op::SceneSocket as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for GetSceneWs {}
+
+impl SingleOp for GetSceneWs {
+    type Op = super::super::op::SceneSocket;
+}
+
+/// `POST /api/doc/sync` on a workspace tenant.
+pub(crate) struct PostDocSync(());
+
+impl sealed::Bound for PostDocSync {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/doc/sync",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<super::super::op::DocSync as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostDocSync {}
+
+impl SingleOp for PostDocSync {
+    type Op = super::super::op::DocSync;
+}
+
 /// `POST /api/index/semantic/enable` on a workspace tenant.
 #[cfg(feature = "embeddings")]
 pub(crate) struct PostSemanticEnable(());
@@ -1352,6 +1415,9 @@ mod tests {
             claim::<PostDraftsDiscard>("PostDraftsDiscard"),
             claim::<PostDraftsPromote>("PostDraftsPromote"),
             resolving::<PostAttachments>("PostAttachments"),
+            claim::<GetDocWs>("GetDocWs"),
+            claim::<GetSceneWs>("GetSceneWs"),
+            claim::<PostDocSync>("PostDocSync"),
         ];
         declared.extend(declared_with_embeddings());
         declared

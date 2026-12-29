@@ -23,15 +23,23 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+#[cfg(test)]
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+#[cfg(test)]
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(test)]
 use crate::extract::Query;
+use crate::path_gate::op::{Admit, Admitted, SceneSocket};
 use crate::path_gate::scene_sessions::scene::SceneError;
 use crate::path_gate::scene_sessions::{AttachError, PushError};
+#[cfg(test)]
+use crate::path_gate::Row;
+use crate::path_gate::TenantWorkspace;
 use crate::routes::doc::names_another_root;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
@@ -268,57 +276,89 @@ pub(crate) enum ServerFrame {
 /// only a legacy scene over 16 MiB rewritten in one push meets the cap.
 const SCENE_WS_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
 
-pub async fn api_scene_ws(
+impl TenantWorkspace {
+    /// Upgrade a dial of `GET /api/scene/ws` to a drawing's socket, on the
+    /// dial's query and the upgrade its admit binds. The workspace is looked
+    /// for here, before the upgrade, and the socket's task takes what the
+    /// look answered with the query and the state: a dial that finds the
+    /// workspace held, missing or being reopened still upgrades, and hears
+    /// its `hello` and then the error frame that says so.
+    ///
+    /// An admit that is not this tenant's own for this operation is refused
+    /// before the upgrade, with no socket opened.
+    pub(crate) fn op_scene_socket(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<SceneSocket>,
+    ) -> Response {
+        let (query, ws) = match admit.verify(self) {
+            Ok(Admitted { input, .. }) => input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The socket's task outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        // A missing workspace still upgrades and answers an error FRAME
+        // before closing, symmetric with attach failures: the frame's reason
+        // tells the page that a redial can succeed.
+        let workspace = state.try_workspace();
+        let clients = state.client_sessions.clone();
+        let holder = query.h.clone();
+        let window = query.w.clone();
+        ws.max_message_size(SCENE_WS_MESSAGE_LIMIT)
+            .max_frame_size(SCENE_WS_MESSAGE_LIMIT)
+            .on_upgrade(move |socket| {
+                crate::client_connections::serve(
+                    socket,
+                    clients,
+                    holder,
+                    window,
+                    "scene",
+                    move |mut socket, client| async move {
+                        let _client = client;
+                        // The hello is the first frame of every accepted upgrade:
+                        // nothing that can take time or fail runs between the upgrade
+                        // and it. The look for the workspace ran before the upgrade
+                        // and its answer is read after the hello. A peer that is
+                        // already gone gets no session.
+                        if !send_hello(&mut socket).await {
+                            return;
+                        }
+                        // Ahead of the workspace's answer: a tenant with no workspace
+                        // tells a dial to come back, and no redial of this one can
+                        // attach. The reason is the one a page stops redialing on.
+                        if names_another_root(query.root, query.draft_id.as_deref()) {
+                            error_close(&mut socket, WORKSPACE_FILES_ONLY, "attach-failed").await;
+                            return;
+                        }
+                        match workspace {
+                            // The socket is a top-level operation of the path
+                            // gate's checks.
+                            Ok(workspace) => {
+                                crate::path_gate::top_level(scene_ws(
+                                    socket, state, workspace, query,
+                                ))
+                                .await
+                            }
+                            Err(e) => {
+                                error_close(&mut socket, &e.to_string(), "no-workspace").await
+                            }
+                        }
+                    },
+                )
+            })
+            .into_response()
+    }
+}
+
+/// The handler of `GET /api/scene/ws` as a test mounts it on a bare route:
+/// the route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_scene_ws(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<SceneQuery>,
+    query: Query<SceneQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // A missing workspace still upgrades and answers an error FRAME
-    // before closing, symmetric with attach failures: the frame's reason
-    // tells the page that a redial can succeed.
-    let workspace = state.try_workspace();
-    let clients = state.client_sessions.clone();
-    let holder = query.h.clone();
-    let window = query.w.clone();
-    ws.max_message_size(SCENE_WS_MESSAGE_LIMIT)
-        .max_frame_size(SCENE_WS_MESSAGE_LIMIT)
-        .on_upgrade(move |socket| {
-            crate::client_connections::serve(
-                socket,
-                clients,
-                holder,
-                window,
-                "scene",
-                move |mut socket, client| async move {
-                    let _client = client;
-                    // The hello is the first frame of every accepted upgrade:
-                    // nothing that can take time or fail runs between the upgrade
-                    // and it. The look for the workspace ran before the upgrade
-                    // and its answer is read after the hello. A peer that is
-                    // already gone gets no session.
-                    if !send_hello(&mut socket).await {
-                        return;
-                    }
-                    // Ahead of the workspace's answer: a tenant with no workspace
-                    // tells a dial to come back, and no redial of this one can
-                    // attach. The reason is the one a page stops redialing on.
-                    if names_another_root(query.root, query.draft_id.as_deref()) {
-                        error_close(&mut socket, WORKSPACE_FILES_ONLY, "attach-failed").await;
-                        return;
-                    }
-                    match workspace {
-                        // The socket is a top-level operation of the path
-                        // gate's checks.
-                        Ok(workspace) => {
-                            crate::path_gate::top_level(scene_ws(socket, state, workspace, query))
-                                .await
-                        }
-                        Err(e) => error_close(&mut socket, &e.to_string(), "no-workspace").await,
-                    }
-                },
-            )
-        })
-        .into_response()
+    crate::routes::api_scene_ws(Row::test_minted(&state), State(state), query, ws).await
 }
 
 async fn scene_ws(
@@ -2724,5 +2764,197 @@ mod tests {
         let (text_b, _) = b.session().authority_view();
         assert_eq!(text_a, text_b, "one authority");
         assert!(text_a.contains("\"angle\": 45"));
+    }
+
+    /// The drawing socket's row, a row of one typed operation, through the
+    /// tenant's own router over a real workspace: what a dial admits at the
+    /// gate, and what an admit another tenant minted is answered. No
+    /// flusher, reconciler or reaper runs on these tenants, so a tenant's
+    /// admission log holds what its requests admitted and nothing else.
+    mod typed_ops {
+        use super::*;
+
+        use crate::path_gate::endpoint::GetSceneWs;
+        use crate::path_gate::http::Assembly;
+        use crate::path_gate::scene_sessions::SceneSession;
+        use crate::path_gate::witness::AdmissionRecord;
+        use crate::path_gate::Op;
+        use crate::route_authority::TenantTable;
+
+        /// The board of [`board_state`].
+        const BOARD: &str = "b.excalidraw";
+
+        /// The tenant's admission log.
+        fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
+            state.gate.test_witness().admissions()
+        }
+
+        /// One admission the gate granted: `op` over the key `path`, in
+        /// `generation`.
+        fn admission(op: Op, path: &str, generation: u64) -> AdmissionRecord {
+            AdmissionRecord {
+                op,
+                keys: vec![path.to_owned()],
+                generation,
+            }
+        }
+
+        /// Whether `session` comes to hold no attachment within ten seconds:
+        /// a socket's detach tells nobody.
+        async fn detached(session: &SceneSession) -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while session.attach_count() != 0 {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            true
+        }
+
+        /// Serve `app` on a loopback port.
+        async fn serve_app(
+            app: axum::Router,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            (address, server)
+        }
+
+        /// A dial of the board, past its hello and its opening snapshot.
+        async fn attach_board(address: std::net::SocketAddr) -> Client {
+            let mut client = dial(address, BOARD).await;
+            let hello = next_frame(&mut client).await;
+            assert_eq!(hello["type"], "hello", "{hello}");
+            let snapshot = next_frame(&mut client).await;
+            assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+            client
+        }
+
+        /// A dial of the board through the tenant's own router, served on a
+        /// loopback port, hears its hello and its snapshot and admits once:
+        /// an attach over the board's own key, in the generation the gate
+        /// was in. Closing the socket ends its attachment and admits
+        /// nothing.
+        #[tokio::test]
+        async fn a_drawing_socket_dialled_through_the_tenants_router_attaches_once() {
+            let (_cfg, _root, state) = board_state();
+            let generation = state.gate.test_generation();
+            let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
+            let mut client = attach_board(address).await;
+            let session = state
+                .scene_sessions
+                .get(BOARD)
+                .expect("the dial loads the board");
+            assert_eq!(session.attach_count(), 1, "the socket holds its attachment");
+            let attached = [admission(Op::Attach, BOARD, generation)];
+            assert_eq!(admissions(&state), attached);
+            client.close(None).await.expect("close the socket");
+            assert!(
+                detached(&session).await,
+                "the socket's close ends its attachment"
+            );
+            assert_eq!(admissions(&state), attached, "a detach admits nothing");
+            server.abort();
+        }
+
+        /// What each operation a route of [`serve_socket_admits`] ran
+        /// answered: its status and, for a refusal, its body.
+        type Answers = tokio::sync::mpsc::UnboundedReceiver<(StatusCode, Vec<u8>)>;
+
+        /// Serve, on a loopback port, a route registered at the drawing
+        /// socket's row through a real assembly of `minting`'s routes. Its
+        /// handler binds a dial to the row's admit as the row's own handler
+        /// does and hands the admit to `running`'s operation; what the
+        /// operation answered, its status and the body of a refusal, is told
+        /// on the channel and answered to the dial. The upgrade of the dial
+        /// exists only on a served connection, so the admit is minted here
+        /// and not by a request the test builds.
+        async fn serve_socket_admits(
+            minting: &Arc<AppState>,
+            running: &Arc<AppState>,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>, Answers) {
+            let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
+            let running = Arc::clone(running);
+            let hand_over = move |row: Row<GetSceneWs>,
+                                  Query(query): Query<SceneQuery>,
+                                  ws: WebSocketUpgrade| {
+                let running = Arc::clone(&running);
+                let answered = answered.clone();
+                async move {
+                    let response = running
+                        .workspace
+                        .op_scene_socket(&running, row.admit((query, ws)));
+                    let status = response.status();
+                    if status == StatusCode::SWITCHING_PROTOCOLS {
+                        let _ = answered.send((status, Vec::new()));
+                        return response;
+                    }
+                    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .expect("body")
+                        .to_vec();
+                    let _ = answered.send((status, body.clone()));
+                    (status, body).into_response()
+                }
+            };
+            let mut assembly = Assembly::new(&minting.workspace, TenantTable::Workspace);
+            let app = assembly
+                .get("/api/scene/ws", hand_over)
+                .with_state(Arc::clone(minting));
+            let (address, server) = serve_app(app).await;
+            (address, server, answers)
+        }
+
+        /// Two tenants in one generation: the admit of a dial one tenant's
+        /// mint issued, handed to the other's operation, is refused as an
+        /// invariant broken before any upgrade: the dial's handshake fails
+        /// with that answer, no session is loaded and nothing is admitted at
+        /// either gate. The tenant's own admit, minted the same way,
+        /// upgrades and attaches.
+        #[tokio::test]
+        async fn a_drawing_socket_admit_minted_by_another_tenant_is_refused() {
+            let (_cfg, _root, ours) = board_state();
+            let (_their_cfg, _their_root, theirs) = board_state();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let (address, server, mut answers) = serve_socket_admits(&theirs, &ours).await;
+            let dial = tokio_tungstenite::connect_async(format!(
+                "ws://{address}/api/scene/ws?path={BOARD}&w=win-1"
+            ))
+            .await;
+            match dial {
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    assert_eq!(response.status().as_u16(), 500);
+                }
+                Ok(_) => panic!("a dial whose admit another tenant minted upgraded"),
+                Err(other) => panic!("expected the handshake refused with a status, got {other:?}"),
+            }
+            let (status, body) = answers.recv().await.expect("the operation answered");
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).expect("a JSON answer"),
+                json!({"error": "operation identity mismatch"})
+            );
+            assert!(ours.scene_sessions.get(BOARD).is_none());
+            assert!(theirs.scene_sessions.get(BOARD).is_none());
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+            server.abort();
+
+            let (address, server, mut answers) = serve_socket_admits(&ours, &ours).await;
+            let _client = attach_board(address).await;
+            let (status, _) = answers.recv().await.expect("the operation answered");
+            assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS);
+            assert_eq!(
+                admissions(&ours),
+                [admission(Op::Attach, BOARD, generation)]
+            );
+            assert_eq!(admissions(&theirs), []);
+            server.abort();
+        }
     }
 }

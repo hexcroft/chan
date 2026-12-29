@@ -546,6 +546,57 @@ impl sealed::Http for DraftAttach {}
 
 impl HttpOp for DraftAttach {}
 
+/// Open a document's socket, on the dial's query and the upgrade of its
+/// connection.
+pub(crate) struct DocSocket(());
+
+impl sealed::Sealed for DocSocket {}
+
+impl TypedOp for DocSocket {
+    const ID: OpId = OpId::DocSocket;
+    type Input = (
+        super::session::doc::DocQuery,
+        axum::extract::ws::WebSocketUpgrade,
+    );
+}
+
+impl sealed::Http for DocSocket {}
+
+impl HttpOp for DocSocket {}
+
+/// Open a drawing's socket, on the dial's query and the upgrade of its
+/// connection.
+pub(crate) struct SceneSocket(());
+
+impl sealed::Sealed for SceneSocket {}
+
+impl TypedOp for SceneSocket {
+    const ID: OpId = OpId::SceneSocket;
+    type Input = (
+        super::session::scene::SceneQuery,
+        axum::extract::ws::WebSocketUpgrade,
+    );
+}
+
+impl sealed::Http for SceneSocket {}
+
+impl HttpOp for SceneSocket {}
+
+/// Run one exchange of a document's socket over HTTP, on the request's
+/// body.
+pub(crate) struct DocSync(());
+
+impl sealed::Sealed for DocSync {}
+
+impl TypedOp for DocSync {
+    const ID: OpId = OpId::DocSync;
+    type Input = super::session::doc::SyncBody;
+}
+
+impl sealed::Http for DocSync {}
+
+impl HttpOp for DocSync {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {

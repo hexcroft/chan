@@ -3819,7 +3819,10 @@ mod tests {
             .write_text("live.md", "one")
             .unwrap();
         let app = axum::Router::new()
-            .route("/api/doc/ws", axum::routing::get(crate::routes::api_doc_ws))
+            .route(
+                "/api/doc/ws",
+                axum::routing::get(crate::path_gate::session::doc::api_doc_ws),
+            )
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3867,7 +3870,7 @@ mod tests {
         let app = axum::Router::new()
             .route(
                 "/api/scene/ws",
-                axum::routing::get(crate::routes::api_scene_ws),
+                axum::routing::get(crate::path_gate::session::scene::api_scene_ws),
             )
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

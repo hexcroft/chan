@@ -34,7 +34,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
+#[cfg(test)]
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::{CloseFrame, Message};
+#[cfg(test)]
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -45,11 +48,16 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use crate::error::{err, err_state};
-use crate::extract::{Json, Query};
+#[cfg(test)]
+use crate::extract::Query;
 use crate::path_gate::doc_sessions::changes::{ApplyError, ChangeSetJson};
 use crate::path_gate::doc_sessions::{
     AttachError, AttachRequest, DocAttachHandle, Ended, OutItem, PushError, RefusedPush, Resume,
 };
+use crate::path_gate::op::{Admit, Admitted, DocSocket, DocSync};
+#[cfg(test)]
+use crate::path_gate::Row;
+use crate::path_gate::TenantWorkspace;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
 use crate::state::{AppState, StateAccessError};
@@ -323,33 +331,57 @@ pub(crate) enum ServerFrame {
     Closed { reason: &'static str },
 }
 
-pub async fn api_doc_ws(
+impl TenantWorkspace {
+    /// Upgrade a dial of `GET /api/doc/ws` to a document's socket, on the
+    /// dial's query and the upgrade its admit binds. The workspace is looked
+    /// for here, before the upgrade, and the socket's task takes what the
+    /// look answered with the query and the state: a dial that finds the
+    /// workspace held, missing or being reopened still upgrades, and hears
+    /// its `hello` and then the error frame that says so.
+    ///
+    /// An admit that is not this tenant's own for this operation is refused
+    /// before the upgrade, with no socket opened.
+    pub(crate) fn op_doc_socket(&self, state: &Arc<AppState>, admit: Admit<DocSocket>) -> Response {
+        let (query, ws) = match admit.verify(self) {
+            Ok(Admitted { input, .. }) => input,
+            Err(refused) => return refused.into_response(),
+        };
+        // The socket's task outlives this call's borrow of the state.
+        let state = Arc::clone(state);
+        // A missing workspace (e.g. a dial racing a storage reset's cell
+        // swap) still upgrades and answers an error FRAME before closing,
+        // symmetric with attach failures: the frame's reason tells the page
+        // that a redial can succeed.
+        let workspace = state.try_workspace();
+        let clients = state.client_sessions.clone();
+        let holder = query.h.clone();
+        let window = query.w.clone();
+        ws.on_upgrade(move |socket| {
+            crate::client_connections::serve(
+                socket,
+                clients,
+                holder,
+                window,
+                "document",
+                move |socket, client| async move {
+                    let _client = client;
+                    upgraded_ws(socket, state, workspace, query).await;
+                },
+            )
+        })
+        .into_response()
+    }
+}
+
+/// The handler of `GET /api/doc/ws` as a test mounts it on a bare route: the
+/// route's own handler over a row minted for the test.
+#[cfg(test)]
+pub(crate) async fn api_doc_ws(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<DocQuery>,
+    query: Query<DocQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // A missing workspace (e.g. a dial racing a storage reset's cell
-    // swap) still upgrades and answers an error FRAME before closing,
-    // symmetric with attach failures: the frame's reason tells the page
-    // that a redial can succeed.
-    let workspace = state.try_workspace();
-    let clients = state.client_sessions.clone();
-    let holder = query.h.clone();
-    let window = query.w.clone();
-    ws.on_upgrade(move |socket| {
-        crate::client_connections::serve(
-            socket,
-            clients,
-            holder,
-            window,
-            "document",
-            move |socket, client| async move {
-                let _client = client;
-                upgraded_ws(socket, state, workspace, query).await;
-            },
-        )
-    })
-    .into_response()
+    crate::routes::api_doc_ws(Row::test_minted(&state), State(state), query, ws).await
 }
 
 async fn upgraded_ws<S>(
@@ -1094,23 +1126,34 @@ const SYNC_UNANSWERED: &str = "the document sync did not answer in time; what it
 const SYNC_CLOSED_AT_EXIT: &str = "the document session closed as the server stopped; what the \
      sync did is not known, and an attach of the same client at the same base tells it";
 
-/// One exchange of a document socket over HTTP: `POST /api/doc/sync`. A body
-/// no exchange can start from is refused 400 before the registry is asked
-/// for anything ([`SyncBody::refusal`]). The exchange itself runs in a task
-/// of its own ([`sync_exchange`]), so a request its client drops, or whose
-/// answer is late, cancels nothing the exchange began: its attach, its push
-/// and its flush settle, and its attachment ends. The answer is owed within
-/// [`PUSH_ANSWER_LIMIT`] of the instant the body was read, as a socket owes a
-/// push's from the read of its frame; past it, and for a task that did not
-/// return, the route answers 503.
-pub async fn api_doc_sync(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<SyncBody>,
-) -> Response {
-    doc_sync(state, body, PUSH_ANSWER_LIMIT).await
+impl TenantWorkspace {
+    /// One exchange of a document socket over HTTP, `POST /api/doc/sync`, on
+    /// the body its admit binds. A body no exchange can start from is
+    /// refused 400 before the registry is asked for anything
+    /// ([`SyncBody::refusal`]). The exchange itself runs in a task of its own
+    /// ([`sync_exchange`]), so a request its client drops, or whose answer is
+    /// late, cancels nothing the exchange began: its attach, its push and its
+    /// flush settle, and its attachment ends. The answer is owed within
+    /// [`PUSH_ANSWER_LIMIT`] of the instant the operation is called, the body
+    /// read by then, as a socket owes a push's from the read of its frame;
+    /// past it, and for a task that did not return, the route answers 503.
+    ///
+    /// An admit that is not this tenant's own for this operation is refused
+    /// before the body is looked at, with no exchange begun.
+    pub(crate) async fn op_doc_sync(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<DocSync>,
+    ) -> Response {
+        let body = match admit.verify(self) {
+            Ok(Admitted { input, .. }) => input,
+            Err(refused) => return refused.into_response(),
+        };
+        doc_sync(Arc::clone(state), body, PUSH_ANSWER_LIMIT).await
+    }
 }
 
-/// The sync route of [`api_doc_sync`], which owes its answer within
+/// The sync of [`TenantWorkspace::op_doc_sync`], which owes its answer within
 /// `answer_limit` of the instant it is called, the body read by then, so a
 /// test can choose a bound.
 async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) -> Response {
@@ -1134,14 +1177,14 @@ async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) 
     }
 }
 
-/// The exchange of [`api_doc_sync`], in a socket's order: the `hello`, a dial
-/// the attach can never take refused before the workspace is looked at, the
-/// named attach and its answer, the push after a resume, the attachment
-/// ended and its frames taken, then the forced flush. A refusal a socket
-/// hears as an `error` frame is the answer's last frame; a missing workspace
-/// and a rotation a later attach of the same request can take are 503, and
-/// so is a session that a close at the process's exit took before the
-/// attachment ended, which tells the attachment nothing, neither `closed`
+/// The exchange of [`TenantWorkspace::op_doc_sync`], in a socket's order: the
+/// `hello`, a dial the attach can never take refused before the workspace is
+/// looked at, the named attach and its answer, the push after a resume, the
+/// attachment ended and its frames taken, then the forced flush. A refusal a
+/// socket hears as an `error` frame is the answer's last frame; a missing
+/// workspace and a rotation a later attach of the same request can take are
+/// 503, and so is a session that a close at the process's exit took before
+/// the attachment ended, which tells the attachment nothing, neither `closed`
 /// nor an `error` ([`SYNC_CLOSED_AT_EXIT`]): the frames would stop short
 /// with nothing saying why.
 async fn sync_exchange(
@@ -7084,6 +7127,390 @@ pub(crate) mod tests {
                 ),
                 "{body}"
             );
+        }
+    }
+
+    /// The document socket's row and the sync's row, each a row of one typed
+    /// operation, through the tenant's own router over a real workspace:
+    /// what a dial and an exchange admit at the gate, what a request its
+    /// extractor or its body's check rejects leaves behind, and what an
+    /// admit another tenant minted is answered. No flusher, reconciler or
+    /// reaper runs on these tenants, so a tenant's admission log holds what
+    /// its requests admitted and nothing else.
+    mod typed_ops {
+        use super::*;
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        use crate::path_gate::doc_sessions::DocSession;
+        use crate::path_gate::endpoint::{GetDocWs, PostDocSync};
+        use crate::path_gate::http::test_support::{issued, minted_admit};
+        use crate::path_gate::http::{Assembly, MintWitness};
+        use crate::path_gate::witness::AdmissionRecord;
+        use crate::path_gate::{top_level, Op};
+        use crate::route_authority::{TenantTable, Verb};
+
+        /// What the upgrade answers a request whose `Connection` header asks
+        /// for none, in its own words.
+        const NO_UPGRADE: &str = "Connection header did not include 'upgrade'";
+
+        /// The tenant's admission log.
+        fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
+            state.gate.test_witness().admissions()
+        }
+
+        /// One admission the gate granted: `op` over the key `path`, in
+        /// `generation`.
+        fn admission(op: Op, path: &str, generation: u64) -> AdmissionRecord {
+            AdmissionRecord {
+                op,
+                keys: vec![path.to_owned()],
+                generation,
+            }
+        }
+
+        /// The whole body of `response`.
+        async fn body_of(response: Response) -> Vec<u8> {
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body")
+                .to_vec()
+        }
+
+        /// The whole body of `response`, which is JSON.
+        async fn body_json(response: Response) -> Value {
+            serde_json::from_slice(&body_of(response).await).expect("a JSON answer")
+        }
+
+        /// What an operation answers an admit that is not its tenant's own,
+        /// as a status and a body.
+        fn assert_identity_refused(status: StatusCode, body: &[u8]) {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                serde_json::from_slice::<Value>(body).expect("a JSON answer"),
+                json!({"error": "operation identity mismatch"})
+            );
+        }
+
+        /// The types of the frames of a sync's answer, in order.
+        fn kinds(answer: &Value) -> Vec<&str> {
+            answer["frames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|frame| frame["type"].as_str().unwrap_or_default())
+                .collect()
+        }
+
+        /// Whether `session` comes to hold no attachment within ten seconds:
+        /// a socket's detach tells nobody.
+        async fn detached(session: &DocSession) -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while session.attach_count() != 0 {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            true
+        }
+
+        /// Serve `app` on a loopback port.
+        async fn serve_app(
+            app: axum::Router,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            (address, server)
+        }
+
+        /// Post `body` as JSON to `/api/doc/sync` through the tenant's whole
+        /// router: the answer as the router gave it, with what the row's
+        /// mint left on it.
+        async fn sync_response(state: &Arc<AppState>, body: Value) -> Response {
+            crate::router(Arc::clone(state))
+                .oneshot(
+                    axum::http::Request::post("/api/doc/sync")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("infallible router")
+        }
+
+        /// A dial of the note through the tenant's own router, served on a
+        /// loopback port, hears its hello and its snapshot and admits once:
+        /// an attach over the note's own key, in the generation the gate was
+        /// in. Closing the socket ends its attachment and admits nothing.
+        #[tokio::test]
+        async fn a_document_socket_dialled_through_the_tenants_router_attaches_once() {
+            let (_cfg, _root, state) = note_state();
+            let generation = state.gate.test_generation();
+            let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
+            let (mut client, snapshot) = attach_note(address).await;
+            assert_eq!(snapshot["doc"], "one note\n", "{snapshot}");
+            let session = state
+                .doc_sessions
+                .get("a.md")
+                .expect("the dial loads the note");
+            assert_eq!(session.attach_count(), 1, "the socket holds its attachment");
+            let attached = [admission(Op::Attach, "a.md", generation)];
+            assert_eq!(admissions(&state), attached);
+            client.close(None).await.expect("close the socket");
+            assert!(
+                detached(&session).await,
+                "the socket's close ends its attachment"
+            );
+            assert_eq!(admissions(&state), attached, "a detach admits nothing");
+            server.abort();
+        }
+
+        /// One exchange through the tenant's own router that asks for a
+        /// flush runs on its row's one ticket and admits twice, each over
+        /// the note's own key in the generation the request was minted in:
+        /// the attach, whose admission went with its answer, then the forced
+        /// flush. The exchange's attachment is gone by its answer.
+        #[tokio::test]
+        async fn a_sync_exchange_through_the_tenants_router_attaches_and_flushes_under_one_ticket()
+        {
+            let (_cfg, _root, state) = note_state();
+            let generation = state.gate.test_generation();
+            let body = json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true});
+            let response = sync_response(&state, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(issued(&response).ticket, "the row holds a ticket");
+            let answer = body_json(response).await;
+            assert_eq!(kinds(&answer), ["hello", "snapshot", "flush"], "{answer}");
+            assert_eq!(
+                admissions(&state),
+                [
+                    admission(Op::Attach, "a.md", generation),
+                    admission(Op::Flush, "a.md", generation),
+                ]
+            );
+            let session = state
+                .doc_sessions
+                .get("a.md")
+                .expect("the sync loads the note");
+            assert_eq!(
+                session.attach_count(),
+                0,
+                "the exchange's attachment ended with it"
+            );
+        }
+
+        /// A GET of a socket row that asks for no upgrade passed the row's
+        /// mint, which issued it a ticket, and is refused by the upgrade's
+        /// extractor in the upgrade's own words: the context it was issued is
+        /// dropped unused, so it admits nothing and loads no session. So it
+        /// is for the document's row and the drawing's, and for each under a
+        /// prefix the tenant's router is nested at.
+        #[tokio::test]
+        async fn a_get_with_no_upgrade_on_a_socket_row_admits_nothing() {
+            let (_cfg, _root, state) = note_state();
+            let routers = [
+                ("", crate::router(Arc::clone(&state))),
+                (
+                    "/workspace",
+                    axum::Router::new().nest("/workspace", crate::router(Arc::clone(&state))),
+                ),
+            ];
+            for (prefix, router) in routers {
+                for (row, query) in [
+                    ("/api/doc/ws", "path=a.md&w=win-1"),
+                    ("/api/scene/ws", "path=b.excalidraw&w=win-1"),
+                ] {
+                    let uri = format!("{prefix}{row}?{query}");
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::get(uri.as_str())
+                                .body(axum::body::Body::empty())
+                                .expect("request"),
+                        )
+                        .await
+                        .expect("infallible router");
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+                    let Some(witness) = response.extensions().get::<MintWitness>() else {
+                        panic!("{uri} passed no mint");
+                    };
+                    assert_eq!((witness.verb, witness.path), (Verb::Get, row), "{uri}");
+                    assert!(issued(&response).ticket, "{uri}: the row holds a ticket");
+                    assert_eq!(
+                        String::from_utf8_lossy(&body_of(response).await),
+                        NO_UPGRADE,
+                        "{uri}"
+                    );
+                }
+            }
+            assert_eq!(admissions(&state), [], "a rejected request admits nothing");
+            assert!(state.doc_sessions.get("a.md").is_none());
+            assert!(state.scene_sessions.get("b.excalidraw").is_none());
+        }
+
+        /// A sync whose body no exchange can start from, here a push beside
+        /// a forced snapshot, passed the row's mint and its body's extractor
+        /// and is refused 400 by the operation, in the sentence of the
+        /// body's check, before the registry is asked for anything: it
+        /// admits nothing and loads no session.
+        #[tokio::test]
+        async fn a_sync_body_no_exchange_can_start_from_admits_nothing() {
+            let (_cfg, _root, state) = note_state();
+            let body = json!({
+                "path": "a.md", "w": "win-1", "client": "c1",
+                "epoch": ANOTHER_EPOCH, "version": 0, "snapshot": 1,
+                "push": {
+                    "type": "push", "version": 0, "epoch": ANOTHER_EPOCH, "updates": [],
+                },
+            });
+            let response = sync_response(&state, body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                issued(&response).ticket,
+                "the request held its row's ticket when its body was refused"
+            );
+            assert_eq!(
+                body_json(response).await,
+                json!({"error": "a push cannot go with a forced snapshot"})
+            );
+            assert_eq!(admissions(&state), [], "a refused body admits nothing");
+            assert!(state.doc_sessions.get("a.md").is_none());
+        }
+
+        /// The body of a first sync of client `c1` on the note that asks for
+        /// a flush, as the row's handler binds it.
+        fn sync_input() -> SyncBody {
+            serde_json::from_value(
+                json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+            )
+            .expect("fixture: a sync body")
+        }
+
+        /// Two tenants in one generation: a sync's admit one minted, handed
+        /// to the other's operation, is refused as an invariant broken, with
+        /// no session loaded and nothing admitted at either gate. The
+        /// tenant's own admit, minted the same way, runs the exchange.
+        #[tokio::test]
+        async fn a_sync_admit_minted_by_another_tenant_is_refused() {
+            let (_cfg, _root, ours) = note_state();
+            let (_their_cfg, _their_root, theirs) = note_state();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let foreign = minted_admit::<PostDocSync>(&theirs, "/api/doc/sync", sync_input()).await;
+            let response = top_level(ours.workspace.op_doc_sync(&ours, foreign)).await;
+            let status = response.status();
+            assert_identity_refused(status, &body_of(response).await);
+            assert!(ours.doc_sessions.get("a.md").is_none());
+            assert!(theirs.doc_sessions.get("a.md").is_none());
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+
+            let own = minted_admit::<PostDocSync>(&ours, "/api/doc/sync", sync_input()).await;
+            let response = top_level(ours.workspace.op_doc_sync(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let answer = body_json(response).await;
+            assert_eq!(kinds(&answer), ["hello", "snapshot", "flush"], "{answer}");
+            assert_eq!(
+                admissions(&ours),
+                [
+                    admission(Op::Attach, "a.md", generation),
+                    admission(Op::Flush, "a.md", generation),
+                ]
+            );
+            assert_eq!(admissions(&theirs), []);
+        }
+
+        /// What each operation a route of [`serve_socket_admits`] ran
+        /// answered: its status and, for a refusal, its body.
+        type Answers = mpsc::UnboundedReceiver<(StatusCode, Vec<u8>)>;
+
+        /// Serve, on a loopback port, a route registered at the document
+        /// socket's row through a real assembly of `minting`'s routes. Its
+        /// handler binds a dial to the row's admit as the row's own handler
+        /// does and hands the admit to `running`'s operation; what the
+        /// operation answered, its status and the body of a refusal, is told
+        /// on the channel and answered to the dial. The upgrade of the dial
+        /// exists only on a served connection, so the admit is minted here
+        /// and not by a request the test builds.
+        async fn serve_socket_admits(
+            minting: &Arc<AppState>,
+            running: &Arc<AppState>,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>, Answers) {
+            let (answered, answers) = mpsc::unbounded_channel();
+            let running = Arc::clone(running);
+            let hand_over =
+                move |row: Row<GetDocWs>, Query(query): Query<DocQuery>, ws: WebSocketUpgrade| {
+                    let running = Arc::clone(&running);
+                    let answered = answered.clone();
+                    async move {
+                        let response = running
+                            .workspace
+                            .op_doc_socket(&running, row.admit((query, ws)));
+                        let status = response.status();
+                        if status == StatusCode::SWITCHING_PROTOCOLS {
+                            let _ = answered.send((status, Vec::new()));
+                            return response;
+                        }
+                        let body = body_of(response).await;
+                        let _ = answered.send((status, body.clone()));
+                        (status, body).into_response()
+                    }
+                };
+            let mut assembly = Assembly::new(&minting.workspace, TenantTable::Workspace);
+            let app = assembly
+                .get("/api/doc/ws", hand_over)
+                .with_state(Arc::clone(minting));
+            let (address, server) = serve_app(app).await;
+            (address, server, answers)
+        }
+
+        /// Two tenants in one generation: the admit of a dial one tenant's
+        /// mint issued, handed to the other's operation, is refused as an
+        /// invariant broken before any upgrade: the dial's handshake fails
+        /// with that answer, no session is loaded and nothing is admitted at
+        /// either gate. The tenant's own admit, minted the same way,
+        /// upgrades and attaches.
+        #[tokio::test]
+        async fn a_document_socket_admit_minted_by_another_tenant_is_refused() {
+            let (_cfg, _root, ours) = note_state();
+            let (_their_cfg, _their_root, theirs) = note_state();
+            let generation = ours.gate.test_generation();
+            assert_eq!(generation, theirs.gate.test_generation());
+            let (address, server, mut answers) = serve_socket_admits(&theirs, &ours).await;
+            let dial = tokio_tungstenite::connect_async(format!(
+                "ws://{address}/api/doc/ws?path=a.md&w=win-1"
+            ))
+            .await;
+            match dial {
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    assert_eq!(response.status().as_u16(), 500);
+                }
+                Ok(_) => panic!("a dial whose admit another tenant minted upgraded"),
+                Err(other) => panic!("expected the handshake refused with a status, got {other:?}"),
+            }
+            let (status, body) = answers.recv().await.expect("the operation answered");
+            assert_identity_refused(status, &body);
+            assert!(ours.doc_sessions.get("a.md").is_none());
+            assert!(theirs.doc_sessions.get("a.md").is_none());
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+            server.abort();
+
+            let (address, server, mut answers) = serve_socket_admits(&ours, &ours).await;
+            let (_client, snapshot) = attach_note(address).await;
+            assert_eq!(snapshot["doc"], "one note\n", "{snapshot}");
+            let (status, _) = answers.recv().await.expect("the operation answered");
+            assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS);
+            assert_eq!(
+                admissions(&ours),
+                [admission(Op::Attach, "a.md", generation)]
+            );
+            assert_eq!(admissions(&theirs), []);
+            server.abort();
         }
     }
 }

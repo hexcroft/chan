@@ -26,7 +26,7 @@ pub(crate) mod sessions;
 pub(crate) mod team_config;
 pub(crate) mod terminal_files;
 #[cfg(test)]
-mod test_support;
+pub(in crate::path_gate) mod test_support;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
@@ -52,12 +52,12 @@ use crate::state::AppState;
 /// The endpoint markers a handler names in its [`Row`].
 pub(crate) mod endpoint {
     pub(crate) use super::row::{
-        DeleteFsPath, DeleteScreensaverPin, DeleteSession, GetFsPath, GetTerminalFsPath,
-        PatchScreensaverState, PostAttachments, PostContactsImport, PostDiagramsNew,
-        PostDraftsDiscard, PostDraftsNew, PostDraftsPromote, PostFs, PostFsTransfer, PostFsUpload,
-        PostIndexRebuild, PostMove, PostPreflightDecision, PostReportsDisable, PostReportsEnable,
-        PostScreensaverPin, PostSessionConflictsResolve, PostTeamConfigWrite, PostTerminalFsUpload,
-        PutExcludedDirs, PutFsPath, PutSession,
+        DeleteFsPath, DeleteScreensaverPin, DeleteSession, GetDocWs, GetFsPath, GetSceneWs,
+        GetTerminalFsPath, PatchScreensaverState, PostAttachments, PostContactsImport,
+        PostDiagramsNew, PostDocSync, PostDraftsDiscard, PostDraftsNew, PostDraftsPromote, PostFs,
+        PostFsTransfer, PostFsUpload, PostIndexRebuild, PostMove, PostPreflightDecision,
+        PostReportsDisable, PostReportsEnable, PostScreensaverPin, PostSessionConflictsResolve,
+        PostTeamConfigWrite, PostTerminalFsUpload, PutExcludedDirs, PutFsPath, PutSession,
     };
     #[cfg(feature = "embeddings")]
     pub(crate) use super::row::{
