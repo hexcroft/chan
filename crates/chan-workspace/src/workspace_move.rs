@@ -437,3 +437,63 @@ fn found(why: Unproved) -> &'static str {
 #[cfg(test)]
 #[path = "workspace_move_tests.rs"]
 mod tests;
+
+// The link rewrite of a move that issues its items one at a time: planning
+// again the items it has not renamed yet.
+
+impl super::RewritePreview {
+    /// Plan again the link rewrite of the items of the move not yet renamed,
+    /// once [`stands`](Self::stands) has answered `None`. `suffix` holds
+    /// those items' plans, in the order they will be renamed; `live` and
+    /// `cancelled` are as
+    /// [`preview_rewrite`](super::Workspace::preview_rewrite) takes them.
+    /// `workspace` must be the workspace that planned this preview, which
+    /// keeps its own handle of that workspace's revision.
+    ///
+    /// In this order: the preview lets go all it holds, each planned item
+    /// and each candidate with its identity pin; `cancelled` is asked once,
+    /// before the rename log's mutex is taken, a yes being
+    /// [`ChanError::Cancelled`], so a
+    /// replan asked past its cutoff reads no log and waits behind no
+    /// record's persistence; then `suffix` is planned as `preview_rewrite`
+    /// plans from its read of the log on: the log and its revision read
+    /// again under the log's mutex, one graph snapshot, and one look per
+    /// candidate that is not live. The allowance of identity pins is the one
+    /// `preview_rewrite` read for this preview: the descriptor table is not
+    /// read again, and the earlier pins are let go before any is taken, so
+    /// the preview never holds more than that one allowance.
+    ///
+    /// On `Ok` the preview holds the new planning and expects the revision
+    /// it read. A reservation an earlier planning of this preview answered
+    /// advances nothing this planning expects: while one is held the
+    /// revision read is odd, and the preview does not stand, also once that
+    /// reservation is finished. On `Err` (a cancel, or a graph that cannot
+    /// be read) the preview holds no item, no candidate and no pin, and does
+    /// not stand until a later call answers `Ok`. It changes no file, no
+    /// graph row, and neither the log nor its revision.
+    pub fn replan_suffix(
+        &mut self,
+        workspace: &super::Workspace,
+        suffix: &[super::RenamePlan],
+        live: &dyn Fn(&str) -> bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> crate::error::Result<()> {
+        self.candidates.clear();
+        self.items.clear();
+        // An odd expectation never stands: it is what the preview keeps
+        // where the planning below fails.
+        self.expected = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        if cancelled() {
+            return Err(crate::error::ChanError::Cancelled);
+        }
+        let planned = workspace.plan_rewrite(suffix, self.allowance, live, cancelled)?;
+        self.expected = planned.expected;
+        self.items = planned.items;
+        self.candidates = planned.candidates;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "workspace_rename_log_tests.rs"]
+mod rename_log_tests;

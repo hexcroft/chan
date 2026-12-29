@@ -593,18 +593,28 @@ const REWRITE_KEYS_PER_QUERY: usize = 500;
 const REDIRECT_PAIRS_PER_POLL: usize = 1024;
 
 /// The link rewrite of a move, planned before any of its renames
-/// ([`Workspace::preview_rewrite`]): the rename log's revision as planning
-/// read it with the log, each planned item, and the notes to visit, each
-/// with its path at planning, how planning reached it, whether the caller's
-/// live check took it and its identity. [`stands`](Self::stands) reserves
-/// the publication of the move's record where nothing changed the log since
-/// planning read it, and [`project`](Self::project) answers the notes to
-/// visit once the renames that answered true are recorded, each with its
-/// identity; on the Windows folder path
-/// [`reopen_after_record`](Self::reopen_after_record) runs once the renames
-/// are recorded, before the projection. It takes no lock. It holds the open handles of its identity pins until
-/// it is dropped, or projected, which hands each kept note's pin to its
-/// target and lets the others go.
+/// ([`Workspace::preview_rewrite`]): the revision of the rename log the move
+/// expects, the allowance of identity pins planning read, each planned item,
+/// and the notes to visit, each with its path at planning, how planning
+/// reached it, whether the caller's live check took it and its identity.
+/// [`stands`](Self::stands) reserves the publication of the move's record
+/// where the log's revision is the one expected, and
+/// [`project`](Self::project) answers the notes to visit once the renames
+/// that answered true are recorded, each with its identity; on the Windows
+/// folder path [`reopen_after_record`](Self::reopen_after_record) runs once
+/// the renames are recorded, before the projection. It takes no lock. It
+/// holds the open handles of its identity pins until it is dropped, planned
+/// again, which lets them all go, or projected, which hands each kept note's
+/// pin to its target and lets the others go.
+///
+/// The revision expected is the one planning read with the log, until a
+/// reservation this preview answered is finished by
+/// [`RenameReservation::finish`] and its swap is made: from then on it is
+/// the revision that swap left, so the preview stands again for the move's
+/// next item with no planning in between. A reservation dropped unfinished
+/// and a `finish` whose swap fails leave it as it was, and the preview then
+/// stands no more until [`replan_suffix`](Self::replan_suffix) plans the
+/// items not yet renamed again, within the allowance this preview read.
 ///
 /// A candidate keeps its path at planning, `now`: a backlink's source taken
 /// through the log as planning read it, a moved file's old path, or a
@@ -640,14 +650,21 @@ const REDIRECT_PAIRS_PER_POLL: usize = 1024;
 /// file recorded, holding the bytes recorded.
 #[derive(Debug)]
 pub struct RewritePreview {
-    /// The rename log's revision, read with the log under its mutex.
-    revision: u64,
+    /// The revision of the rename log the move expects: the one planning
+    /// read with the log under its mutex, then the one each reservation of
+    /// this planning left where its `finish` made its swap. Each planning
+    /// makes its own cell, so a reservation of an earlier planning advances
+    /// nothing this preview reads.
+    expected: Arc<std::sync::atomic::AtomicU64>,
     /// The rename log's revision itself, shared with its workspace.
     log_revision: Arc<std::sync::atomic::AtomicU64>,
     /// Each planned item, in the order the plans were given.
     items: Vec<PlannedItem>,
     /// The candidates, by planned path, ties by path at planning.
     candidates: Vec<PlannedCandidate>,
+    /// The allowance of identity pins [`Workspace::preview_rewrite`] read,
+    /// which every later planning of this preview stays within.
+    allowance: usize,
 }
 
 /// A planned item of a [`RewritePreview`]: its plan's source and
@@ -787,29 +804,32 @@ fn renamed_moves<'a>(
 
 impl RewritePreview {
     /// Reserve the publication of the move's record where nothing changed
-    /// the rename log since planning read it: one compare-and-swap of the
-    /// log's revision from the even revision planning read to the next, odd
-    /// one, answering the reservation that finishes it
-    /// ([`RenameReservation`]). It answers `None` at once where the revision
-    /// read is odd (a publication was reserved when planning read it), and
-    /// `None` where the revision is no longer the one read: a reservation
-    /// held now or finished since, a change of the log, or a rebuild's
-    /// clear. It takes no lock and never waits, so it never waits behind a
-    /// record's persistence or a clear made under the log's mutex.
+    /// the rename log since the revision this preview expects: one
+    /// compare-and-swap of the log's revision from that even revision to the
+    /// next, odd one, answering the reservation that finishes it
+    /// ([`RenameReservation`]). The revision expected is the one planning
+    /// read, or the one the last reservation of this preview left where its
+    /// [`finish`](RenameReservation::finish) made its swap. It answers
+    /// `None` at once where the revision expected is odd (a publication was
+    /// reserved when planning read it, or a replan failed), and `None` where
+    /// the log's revision is no longer the one expected: a reservation held
+    /// now, one dropped or finished since that this preview's expectation
+    /// did not follow, a change of the log, or a rebuild's clear. It takes
+    /// no lock and never waits, so it never waits behind a record's
+    /// persistence or a clear made under the log's mutex.
     pub fn stands(&self) -> Option<RenameReservation> {
-        if !self.revision.is_multiple_of(2) {
+        let expected = self.expected.load(Ordering::Acquire);
+        if !expected.is_multiple_of(2) {
             return None;
         }
         self.log_revision
-            .compare_exchange(
-                self.revision,
-                self.revision + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(expected, expected + 1, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
         Some(RenameReservation {
             log_revision: Arc::clone(&self.log_revision),
+            reserved: expected + 1,
+            expected: Arc::clone(&self.expected),
+            finished: false,
         })
     }
 
@@ -966,16 +986,68 @@ impl RewritePreview {
 /// finishes the reservation, moving the revision to the next even one. The
 /// caller drops it once [`Workspace::record_renames`] has returned for the
 /// move, or once the move has renamed nothing; a refusal, a rollback or a
-/// panic that drops it finishes it as well, so none leaves it held. It
-/// takes no lock.
+/// panic that drops it finishes it as well, so none leaves it held. A drop
+/// tells the preview that answered it nothing, so that preview stands no
+/// more: a move that goes on to another item on the same preview ends the
+/// reservation with [`finish`](Self::finish) instead. It takes no lock.
 #[derive(Debug)]
 #[must_use]
 pub struct RenameReservation {
     log_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// The odd revision [`RewritePreview::stands`] swapped in.
+    reserved: u64,
+    /// The revision the preview that answered this reservation expects.
+    expected: Arc<std::sync::atomic::AtomicU64>,
+    /// [`finish`](Self::finish) ended the reservation: the drop moves
+    /// nothing.
+    finished: bool,
+}
+
+impl RenameReservation {
+    /// Finish the reservation, and answer the revision it left where that is
+    /// the one its own swap made: one compare-and-swap of the log's revision
+    /// from the odd one [`RewritePreview::stands`] reserved to the next, even
+    /// one. Where the swap is made, the preview that answered this
+    /// reservation expects that even revision from then on, so its next
+    /// `stands` succeeds with no planning in between while nothing else
+    /// moves the revision, and the answer is that revision. Where it is not
+    /// (a one-call rename changed the log while the reservation was held,
+    /// each one moving the revision by two), the revision is moved by one as
+    /// a drop moves it, which leaves it even, the preview's expectation
+    /// stays a revision the log has passed, so that preview stands no more,
+    /// and the answer is `None`: the rest of the move is planned again
+    /// ([`RewritePreview::replan_suffix`]). The swap is its only read of the
+    /// revision. It takes no lock and touches no file.
+    pub fn finish(mut self) -> Option<u64> {
+        self.finished = true;
+        let reserved = self.reserved;
+        match self.log_revision.compare_exchange(
+            reserved,
+            reserved + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                self.expected.store(reserved + 1, Ordering::Release);
+                Some(reserved + 1)
+            }
+            Err(found) => {
+                debug_assert!(
+                    !found.is_multiple_of(2),
+                    "a rename reservation was finished at the even revision {found}"
+                );
+                self.log_revision.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+        }
+    }
 }
 
 impl Drop for RenameReservation {
     fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
         let found = self.log_revision.fetch_add(1, Ordering::AcqRel);
         debug_assert!(
             !found.is_multiple_of(2),
@@ -5722,6 +5794,24 @@ impl Workspace {
             .unwrap_or_else(crate::fd_budget::rewrite_pin_allowance);
         #[cfg(not(any(test, feature = "test-hooks")))]
         let allowance = crate::fd_budget::rewrite_pin_allowance();
+        self.plan_rewrite(plans, allowance, live, cancelled)
+    }
+
+    /// The planning of [`preview_rewrite`](Self::preview_rewrite) from its
+    /// read of the rename log on, for `plans`, within `allowance` identity
+    /// pins and records: every step of that list after the allowance's, in
+    /// its order. It asks `cancelled` only once it has read the log (its
+    /// first statement takes the log's mutex), and never where there is no
+    /// pair and no log entry, so a caller that must not wait past its cutoff
+    /// asks first. The preview it answers expects the revision read, in a
+    /// cell of its own, and keeps `allowance`.
+    fn plan_rewrite(
+        &self,
+        plans: &[RenamePlan],
+        allowance: usize,
+        live: &dyn Fn(&str) -> bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RewritePreview> {
         let (log, revision) = {
             let log = self
                 .rename_log
@@ -5858,10 +5948,11 @@ impl Workspace {
             candidates.push(candidate);
         }
         Ok(RewritePreview {
-            revision,
+            expected: Arc::new(std::sync::atomic::AtomicU64::new(revision)),
             log_revision: Arc::clone(&self.rename_log_revision),
             items,
             candidates,
+            allowance,
         })
     }
 
