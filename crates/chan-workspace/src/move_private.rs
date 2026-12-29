@@ -91,8 +91,9 @@ pub(crate) fn remove_own(at: &NameAt<'_>, expect: FileNumber) -> io::Result<bool
 }
 
 /// Unlink the name `at` while it holds `link`, the whole number and the
-/// kind of an entry its caller linked there and found at another name:
-/// that entry keeps its other name. `Ok(true)`: the name was unlinked.
+/// kind of an entry its caller also found at another name, one it linked
+/// there itself or one it found at both names: that entry keeps its other
+/// name. `Ok(true)`: the name was unlinked.
 /// `Ok(false)`: the name already held nothing. A name that holds an entry
 /// of another number or of another kind is an error of kind
 /// `AlreadyExists`, and that entry is left; so is a look or an unlink that
@@ -109,7 +110,7 @@ fn remove_link(at: &NameAt<'_>, link: (FileNumber, EntryKind3)) -> io::Result<bo
         Some(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
-                "the private name {} holds an entry that is not the one linked there",
+                "the private name {} holds an entry that is not the one found at its other name",
                 at.rel
             ),
         )),
