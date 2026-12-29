@@ -1552,6 +1552,47 @@ pub(crate) fn open_entry_at(parent: &Dir, leaf: &OsStr) -> io::Result<EntryAt> {
     }
 }
 
+/// A regular file held by a handle that reads and writes nothing of it,
+/// with the whole number that handle answered when it was opened
+/// ([`pin_at`]). While the value lives the file's number is given to no
+/// other file, whatever becomes of its names: a name that answers the same
+/// number holds this file.
+pub(crate) struct FilePin {
+    number: FileNumber,
+    _handle: std::fs::File,
+}
+
+impl FilePin {
+    /// The pinned file's whole number, as its handle answered it.
+    pub(crate) fn number(&self) -> FileNumber {
+        self.number
+    }
+}
+
+/// Pin the regular file `leaf` names in `parent`: the name is opened for
+/// its metadata alone with no link followed ([`open_entry_at`]), and the
+/// handle is kept only where the number read from the handle itself is
+/// `expect`. Everything else is an error that pins nothing: a name that
+/// holds no regular file, a handle that answers another number, and an open
+/// or a read that fails. Nothing is written or synced.
+pub(crate) fn pin_at(parent: &Dir, leaf: &OsStr, expect: FileNumber) -> io::Result<FilePin> {
+    move_point!(PinOpen)?;
+    let EntryAt::File(handle) = open_entry_at(parent, leaf)? else {
+        return Err(io::Error::other("the name to pin holds no regular file"));
+    };
+    move_point!(PinNumber)?;
+    let number = FileNumber::of_handle(&handle)?;
+    if number != expect {
+        return Err(io::Error::other(
+            "the name to pin holds another file than the one expected",
+        ));
+    }
+    Ok(FilePin {
+        number,
+        _handle: handle,
+    })
+}
+
 #[cfg(not(any(unix, windows)))]
 fn unsupported() -> io::Error {
     io::Error::new(

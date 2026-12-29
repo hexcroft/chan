@@ -1100,6 +1100,26 @@ impl RootedFs {
         self.publish_text_judged(staged, judgment, text, durability)
     }
 
+    /// [`publish_staged_text_judged`](Self::publish_staged_text_judged),
+    /// answering beside the file's stat the whole number of the file the
+    /// name holds once the publication and its syncs are done, where that
+    /// file is proved to be the one this call published
+    /// ([`publish_text_judged_numbered`](Self::publish_text_judged_numbered)).
+    pub(crate) fn publish_staged_text_judged_numbered(
+        &self,
+        staged: StagedWrite,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<(FileStat, Option<FileNumber>), fs_ops::WriteFailure> {
+        self.judged_text_gates(&staged.rel, &judgment, text)?;
+        self.publish_text_judged_numbered(
+            staged,
+            judgment,
+            text,
+            fs_ops::Durability::ToTop(self.climb_top()),
+        )
+    }
+
     /// The answer of a staged write's commit, `committed` being whether its
     /// root and folder were still named and it published: a commit that
     /// published nothing answers the root's loss first, where the root is
@@ -1164,7 +1184,7 @@ impl RootedFs {
     ) -> std::result::Result<fs_ops::Committed, fs_ops::WriteFailure> {
         use fs_ops::{Committed, PublishFailure, StagedCommit};
         let written = match committed {
-            Ok(StagedCommit::Published { written }) => written,
+            Ok(StagedCommit::Published { written, .. }) => written,
             Ok(StagedCommit::Unnamed) => return Err(self.unpublished(rel)),
             Err(PublishFailure::Call(failure)) => return Err(self.root_loss_first(failure)),
             Err(PublishFailure::AfterCall(error)) => {
@@ -1307,6 +1327,52 @@ impl RootedFs {
             &self.publish_point(&rel),
         );
         self.settle_reported(&rel, published)
+    }
+
+    /// [`publish_text_judged`](Self::publish_text_judged), answering beside
+    /// the stat the whole number of the file the name holds after the
+    /// publication, where that file is proved to be the temporary
+    /// ([`fs_ops::StagedStream::commit_text_judged_numbered_in`]): the
+    /// temporary is pinned before its writable handle closes, the pin is
+    /// held through the rename, the folder's sync and the syncs above it,
+    /// and the name is then looked at once with no link followed. `None`
+    /// is a pin that could not be taken, and a name that by that look holds
+    /// anything but the pinned file; neither fails the write, which
+    /// publishes, syncs and settles exactly as
+    /// [`publish_text_judged`](Self::publish_text_judged) does.
+    ///
+    /// Every number read of the write (the pin's, the look after the
+    /// publication, and the two of a judged read's last comparison) is made
+    /// under one key, this root and the file's path as a validated path is
+    /// spelled, which is the key an observation of the file reads by: a
+    /// test build answers all of them alike (`move_hooks`).
+    fn publish_text_judged_numbered(
+        &self,
+        staged: StagedWrite,
+        judgment: FileJudgment,
+        text: &str,
+        durability: fs_ops::Durability,
+    ) -> std::result::Result<(FileStat, Option<FileNumber>), fs_ops::WriteFailure> {
+        use fs_ops::StagedCommit;
+        let StagedWrite { rel, stream } = staged;
+        let (dir, rel_path) = self.resolve_io(&rel).map_err(fs_ops::WriteFailure::none)?;
+        let rel = fs_ops::rel_path_text(&rel_path);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let _scope = crate::move_hooks::scoped(self.root(), &rel);
+        let committed = stream.commit_text_judged_numbered_in(
+            &dir,
+            judgment,
+            text.as_bytes(),
+            durability,
+            &self.publish_point(&rel),
+        );
+        let (published, number) = match committed {
+            Ok(StagedCommit::Published { number, .. }) => (Ok(true), number),
+            Ok(StagedCommit::Unnamed) => (Ok(false), None),
+            Err(failure) => (Err(failure), None),
+        };
+        let stat = self.settle_reported(&rel, published)?;
+        Ok((stat, number))
     }
 
     /// Judge the regular file at `rel` for a replace that publishes later
@@ -3321,6 +3387,29 @@ impl RootedFs {
             .stage_atomic_stream(rel, AtomicWriteKind::Text, |_| Ok(()))
             .map_err(fs_ops::WriteFailure::none)?;
         self.publish_text_judged(
+            staged,
+            judgment,
+            text,
+            fs_ops::Durability::ToTop(self.climb_top()),
+        )
+    }
+
+    /// [`write_text_judged_reported`](Self::write_text_judged_reported),
+    /// answering beside the file's stat the whole number of the file the
+    /// name holds once the publication and its syncs are done, where that
+    /// file is proved to be the one this call published
+    /// ([`publish_text_judged_numbered`](Self::publish_text_judged_numbered)).
+    pub(crate) fn write_text_judged_numbered(
+        &self,
+        rel: &str,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<(FileStat, Option<FileNumber>), fs_ops::WriteFailure> {
+        self.judged_text_gates(rel, &judgment, text)?;
+        let staged = self
+            .stage_atomic_stream(rel, AtomicWriteKind::Text, |_| Ok(()))
+            .map_err(fs_ops::WriteFailure::none)?;
+        self.publish_text_judged_numbered(
             staged,
             judgment,
             text,

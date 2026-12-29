@@ -1127,17 +1127,15 @@ fn arm_recorded_roots_and_stamps() {
     );
 }
 
-/// A judgment of an observed file refuses a write once the file was
-/// rewritten in place, its length and its time put back.
-fn arm_judgment_of_a_rewritten_file() {
-    let f = fixture();
+/// Rewrite the fixture's file in place with `omega` and a newline, the
+/// length it has, and put its modification time back: of the marks a look
+/// compares, only its change time moves.
+fn rewrite_in_place(f: &Fixture) {
     let path = f.disk().join(FILE);
     let folder =
         cap_std::fs::Dir::open_ambient_dir(f.disk().join("notes"), cap_std::ambient_authority())
             .unwrap();
     let leaf = std::ffi::OsStr::new("a.md");
-    let observed = f.observe(FILE);
-    assert_saw(&observed, Saw::Read, "before the rewrite");
     let judged = file_at(&folder, leaf).unwrap().unwrap();
     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
     // A coarse clock can stamp a write with the change time the file had,
@@ -1156,6 +1154,15 @@ fn arm_judgment_of_a_rewritten_file() {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+/// A judgment of an observed file refuses a write once the file was
+/// rewritten in place, its length and its time put back.
+fn arm_judgment_of_a_rewritten_file() {
+    let f = fixture();
+    let observed = f.observe(FILE);
+    assert_saw(&observed, Saw::Read, "before the rewrite");
+    rewrite_in_place(&f);
     assert_both_writers_conflict(&f, &observed, "omega\n", "rewritten in place");
 }
 
@@ -1602,4 +1609,659 @@ fn a_number_read_is_answered_for_the_scope_open_on_its_thread() {
         "another root"
     );
     assert_eq!(move_hooks::relabelled(&root, windows.clone()), windows);
+}
+
+/// One numbered write of `rel` by `writer`, guarded by `judgment`. The
+/// staged writer stages another body first, which the publication replaces.
+fn write_numbered(
+    workspace: &Workspace,
+    writer: Writer,
+    rel: &str,
+    judgment: FileJudgment,
+    text: &str,
+) -> std::result::Result<PublishedFile, WriteFailure> {
+    match writer {
+        Writer::Whole => Landed::write_judged(workspace, rel, judgment, text),
+        Writer::Staged => {
+            let staged = workspace
+                .stage_atomic_stream(rel, AtomicWriteKind::Text, |sink| {
+                    sink.write_chunk(b"staged\n")
+                })
+                .unwrap();
+            Landed::publish_staged(workspace, staged, judgment, text)
+        }
+    }
+}
+
+/// The judgment of the fixture's file as an observation made now read it.
+/// The observation is dropped, so the judgment alone still holds the file.
+fn judged(f: &Fixture, arm: &str) -> FileJudgment {
+    let observed = f.observe(FILE);
+    assert_saw(&observed, Saw::Read, arm);
+    observed.judgment().unwrap()
+}
+
+/// What a numbered write that must have published answered.
+#[track_caller]
+fn assert_published(
+    wrote: std::result::Result<PublishedFile, WriteFailure>,
+    arm: &str,
+) -> PublishedFile {
+    match wrote {
+        Ok(published) => published,
+        Err(failure) => panic!("{arm}: the write failed: {failure:?}"),
+    }
+}
+
+/// A numbered write that must have refused as a conflict that published
+/// nothing.
+#[track_caller]
+fn assert_conflict(wrote: std::result::Result<PublishedFile, WriteFailure>, arm: &str) {
+    assert!(
+        matches!(
+            wrote,
+            Err(WriteFailure {
+                error: ChanError::WriteConflict { .. },
+                published: Published::No,
+            })
+        ),
+        "{arm}: {wrote:?}"
+    );
+}
+
+/// The points of a numbered publication `log` recorded, in sequence.
+fn pin_points(log: &move_hooks::Log) -> Vec<(Point, String)> {
+    let mut entries = log.entries();
+    entries.retain(|(point, _)| {
+        matches!(
+            point,
+            Point::PinOpen | Point::PinNumber | Point::NumberedCompare
+        )
+    });
+    entries
+}
+
+/// `points`, each reached for the fixture's file.
+fn for_the_file(points: &[Point]) -> Vec<(Point, String)> {
+    points
+        .iter()
+        .map(|point| (*point, FILE.to_string()))
+        .collect()
+}
+
+/// The names `folder` lists that a writer's temporary has.
+fn temporaries(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| fs_ops::is_atomic_write_temp_name(name))
+        .collect();
+    names.sort();
+    names
+}
+
+/// A numbered write answers the number of the file it published and the
+/// stat its writer answers, and reaches each of its points once, for the
+/// file's path. A number is answered only by a publication whose pin was
+/// taken and whose rename went through with the pin held, so this is also
+/// what shows, where no descriptor can be listed, that the held pin refuses
+/// no rename.
+fn arm_numbered_writes_answer_their_file() {
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("{writer:?}");
+        let f = fixture();
+        let path = f.disk().join(FILE);
+        let replaced = number_at_path(&path);
+        let judgment = judged(&f, &arm);
+        let log = move_hooks::log(&[f.root()]);
+        let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+        let reached = pin_points(&log);
+        drop(log);
+        let published = assert_published(wrote, &arm);
+        assert_eq!(
+            published.number(),
+            Some(number_at_path(&path)),
+            "{arm}: the number of the file at the name"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(
+                published.number(),
+                Some(move_hooks::number_unix(meta.dev(), meta.ino())),
+                "{arm}: the device and inode a plain look at the name reads"
+            );
+        }
+        assert_ne!(
+            published.number(),
+            Some(replaced),
+            "{arm}: not the replaced file's number"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n", "{arm}");
+        assert_eq!(
+            published.stat(),
+            &f.workspace.stat(FILE).unwrap(),
+            "{arm}: the stat by the name after the write"
+        );
+        assert_eq!(published.stat().size, "fresh\n".len() as u64, "{arm}");
+        assert_eq!(
+            reached,
+            for_the_file(&[Point::PinOpen, Point::PinNumber, Point::NumberedCompare]),
+            "{arm}: the points of the pin"
+        );
+        assert_eq!(
+            temporaries(&f.disk().join("notes")),
+            Vec::<String>::new(),
+            "{arm}"
+        );
+    }
+}
+
+/// How a descriptor of this process is open.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HeldAs {
+    /// For metadata alone (`O_PATH`): it reads and writes nothing.
+    Metadata,
+    /// For reading and writing.
+    ReadWrite,
+    /// Any other way.
+    Other,
+}
+
+/// How this process holds each of its descriptors that `picked` picks, by
+/// the flags `/proc/self/fdinfo` shows; `picked` is given the descriptor's
+/// entry under `/proc/self/fd`. A descriptor that closes while it is looked
+/// at is one of another thread's and is skipped.
+#[cfg(target_os = "linux")]
+fn held_as(picked: impl Fn(&Path) -> bool) -> Vec<HeldAs> {
+    // The access mode of the open flags, and reading with writing in it.
+    const ACCESS: u32 = 0o3;
+    const READ_WRITE: u32 = 0o2;
+    let mut held = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return held;
+    };
+    for entry in entries.flatten() {
+        if !picked(&entry.path()) {
+            continue;
+        }
+        let info = Path::new("/proc/self/fdinfo").join(entry.file_name());
+        let Ok(info) = std::fs::read_to_string(info) else {
+            continue;
+        };
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok());
+        held.push(match flags {
+            Some(flags) if flags & rustix::fs::OFlags::PATH.bits() != 0 => HeldAs::Metadata,
+            Some(flags) if flags & ACCESS == READ_WRITE => HeldAs::ReadWrite,
+            _ => HeldAs::Other,
+        });
+    }
+    held.sort();
+    held
+}
+
+/// Whether the descriptor at `fd`, an entry under `/proc/self/fd`, is open
+/// on a writer's temporary in `folder`.
+#[cfg(target_os = "linux")]
+fn on_a_temporary_in(folder: &Path, fd: &Path) -> bool {
+    std::fs::read_link(fd).is_ok_and(|target| {
+        target.parent() == Some(folder)
+            && target
+                .file_name()
+                .is_some_and(|name| fs_ops::is_atomic_write_temp_name(&name.to_string_lossy()))
+    })
+}
+
+/// Whether the descriptor at `fd`, an entry under `/proc/self/fd`, is open
+/// on the file `path` names now.
+#[cfg(target_os = "linux")]
+fn on_the_file_at(path: &Path, fd: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let node = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    match (std::fs::symlink_metadata(path), std::fs::metadata(fd)) {
+        (Ok(named), Ok(held)) => node(named) == node(held),
+        _ => false,
+    }
+}
+
+/// What the process holds of a publication's file, and in what sequence
+/// the publication goes, on Linux where both can be seen.
+///
+/// A numbered publication: at its publish step, before its last looks and
+/// its rename, the temporary is held twice, by the handle that wrote it and
+/// by the pin, which reads and writes nothing; and at the look after the
+/// rename, the folder's sync and the sync of the root above it, the pin
+/// alone holds the published file and no temporary is held. The pin is
+/// opened after the temporary's last sync.
+///
+/// A judged publication that answers no number holds its temporary by the
+/// writing handle alone, reaches none of the pin's points, and syncs as the
+/// numbered one does.
+#[cfg(target_os = "linux")]
+fn arm_handles_through_a_publication() {
+    use crate::fs_ops::durability_hooks::{self, Op};
+    use crate::judged_publish_hooks;
+    use std::sync::PoisonError;
+
+    /// One thing a publication did, as its seams saw it.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Did {
+        Reached(Point),
+        Made(Op),
+    }
+
+    /// What a step of the publication saw, once it ran.
+    type Seen<T> = Arc<Mutex<Option<T>>>;
+
+    for (writer, numbered) in [
+        (Writer::Whole, true),
+        (Writer::Staged, true),
+        (Writer::Whole, false),
+        (Writer::Staged, false),
+    ] {
+        let arm = format!("{writer:?}, numbered {numbered}");
+        let f = fixture();
+        let canonical = f.disk().canonicalize().unwrap();
+        let (folder, path) = (canonical.join("notes"), canonical.join(FILE));
+        let judgment = judged(&f, &arm);
+
+        let did: Arc<Mutex<Vec<Did>>> = Arc::default();
+        let at_publish: Seen<Vec<HeldAs>> = Arc::default();
+        let at_compare: Seen<(Vec<HeldAs>, Vec<HeldAs>)> = Arc::default();
+
+        let _step = judged_publish_hooks::set(&f.root().join(FILE), {
+            let (seen, folder) = (Arc::clone(&at_publish), folder.clone());
+            move || {
+                let held = held_as(|fd| on_a_temporary_in(&folder, fd));
+                *seen.lock().unwrap() = Some(held);
+            }
+        });
+        let _points = move_hooks::observe({
+            let root = f.root().to_path_buf();
+            let (did, seen) = (Arc::clone(&did), Arc::clone(&at_compare));
+            let (folder, path) = (folder.clone(), path.clone());
+            move |reached| {
+                if reached.scope != root {
+                    return Ok(());
+                }
+                match reached.point {
+                    Point::PinOpen | Point::PinNumber => {}
+                    Point::NumberedCompare => {
+                        let file = held_as(|fd| on_the_file_at(&path, fd));
+                        let temporary = held_as(|fd| on_a_temporary_in(&folder, fd));
+                        *seen.lock().unwrap() = Some((file, temporary));
+                    }
+                    _ => return Ok(()),
+                }
+                did.lock().unwrap().push(Did::Reached(reached.point));
+                Ok(())
+            }
+        });
+        // Every test's syncs come by here, on its own thread: a lock this
+        // test poisoned must not fail them.
+        let _ops = durability_hooks::observe({
+            let did = Arc::clone(&did);
+            move |op| {
+                did.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Did::Made(op.clone()));
+                Ok(())
+            }
+        });
+
+        let wrote = if numbered {
+            write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n").map(|_| ())
+        } else {
+            write_judged(&f.workspace, writer, judgment, "fresh\n").map(|_| ())
+        };
+        assert!(wrote.is_ok(), "{arm}: {wrote:?}");
+
+        let node = |path: &Path| durability_hooks::node(path).unwrap();
+        let (file, notes, root) = (node(&path), node(&folder), node(&canonical));
+        let mut did = did.lock().unwrap().clone();
+        did.retain(|did| match did {
+            Did::Reached(_) => true,
+            Did::Made(Op::SyncFile(of)) => *of == file,
+            Did::Made(Op::SyncDir(of)) => *of == notes || *of == root,
+            Did::Made(Op::Publish { dir, .. }) => *dir == notes,
+        });
+        let synced = Did::Made(Op::SyncFile(file));
+        let renamed_and_synced = [
+            Did::Made(Op::Publish {
+                dir: notes,
+                leaf: "a.md".into(),
+            }),
+            Did::Made(Op::SyncDir(notes)),
+            Did::Made(Op::SyncDir(root)),
+        ];
+        let (held_at_publish, held_at_compare) = (
+            at_publish.lock().unwrap().clone(),
+            at_compare.lock().unwrap().clone(),
+        );
+        if numbered {
+            let mut sequence = vec![
+                synced,
+                Did::Reached(Point::PinOpen),
+                Did::Reached(Point::PinNumber),
+            ];
+            sequence.extend(renamed_and_synced);
+            sequence.push(Did::Reached(Point::NumberedCompare));
+            assert!(
+                did.ends_with(&sequence),
+                "{arm}: the pin opens after the last sync of the temporary, and the name is \
+                 looked at after the rename and its syncs: {did:?}"
+            );
+            assert_eq!(
+                held_at_publish,
+                Some(vec![HeldAs::Metadata, HeldAs::ReadWrite]),
+                "{arm}: the temporary's descriptors before the rename"
+            );
+            assert_eq!(
+                held_at_compare,
+                Some((vec![HeldAs::Metadata], Vec::new())),
+                "{arm}: after the rename and its syncs, the descriptors of the published file \
+                 and of any temporary"
+            );
+        } else {
+            let mut sequence = vec![synced];
+            sequence.extend(renamed_and_synced);
+            assert!(did.ends_with(&sequence), "{arm}: {did:?}");
+            assert!(
+                !did.iter().any(|did| matches!(did, Did::Reached(_))),
+                "{arm}: no point of a pin: {did:?}"
+            );
+            assert_eq!(
+                held_at_publish,
+                Some(vec![HeldAs::ReadWrite]),
+                "{arm}: the temporary's descriptors before the rename"
+            );
+            assert_eq!(held_at_compare, None, "{arm}: no look after the rename");
+        }
+    }
+}
+
+/// Another program's entry at the name by the publication's look after its
+/// syncs: the write stands as published, and no number is answered for a
+/// file the write did not make.
+fn arm_name_taken_after_the_publication() {
+    type Take = fn(&Path);
+    let takes: [(&str, Take); 2] = [
+        ("another file renamed over the name", |path| {
+            let other = path.with_extension("other");
+            std::fs::write(&other, "other\n")
+                .expect("writing another file beside the published one");
+            std::fs::rename(&other, path)
+                .expect("renaming another file over the published file while its pin is open");
+        }),
+        ("the name unlinked and made anew", |path| {
+            std::fs::remove_file(path).expect("removing the published file while its pin is open");
+            std::fs::write(path, "other\n")
+                .expect("making a new file at the removed file's name while its pin is open");
+        }),
+    ];
+    for writer in [Writer::Whole, Writer::Staged] {
+        for (how, take) in takes {
+            let arm = format!("{how}, {writer:?}");
+            let f = fixture();
+            let path = f.disk().join(FILE);
+            let judgment = judged(&f, &arm);
+            let taken = path.clone();
+            let observing = at_reach(f.root(), Point::NumberedCompare, 1, move || take(&taken));
+            let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+            drop(observing);
+            let published = assert_published(wrote, &arm);
+            assert_eq!(
+                published.number(),
+                None,
+                "{arm}: no number for a file the write did not make"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "other\n",
+                "{arm}: the other program's file has the name"
+            );
+        }
+    }
+}
+
+/// A pin that cannot be taken fails nothing: the write is published as it
+/// is without one, answers no number, and does not look at the name again.
+fn arm_pin_not_taken() {
+    for writer in [Writer::Whole, Writer::Staged] {
+        for (point, reaches) in [
+            (Point::PinOpen, &[Point::PinOpen][..]),
+            (Point::PinNumber, &[Point::PinOpen, Point::PinNumber][..]),
+        ] {
+            let arm = format!("an error at {point:?}, {writer:?}");
+            let f = fixture();
+            let path = f.disk().join(FILE);
+            let judgment = judged(&f, &arm);
+            let failing = move_hooks::fail_at(f.root(), FILE, point, 1);
+            let log = move_hooks::log(&[f.root()]);
+            let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+            let reached = pin_points(&log);
+            drop((log, failing));
+            let published = assert_published(wrote, &arm);
+            assert_eq!(published.number(), None, "{arm}: no pin, no number");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "fresh\n",
+                "{arm}: the file is published"
+            );
+            assert_eq!(
+                published.stat(),
+                &f.workspace.stat(FILE).unwrap(),
+                "{arm}: the stat by the name after the write"
+            );
+            assert_eq!(reached, for_the_file(reaches), "{arm}: the points reached");
+        }
+    }
+}
+
+/// Another file at the temporary's name by the time the pin opens it is not
+/// the file the writing handle holds: nothing is pinned, and no number is
+/// answered for whatever the rename then gives the name.
+#[cfg(unix)]
+fn arm_temporary_name_taken_before_the_pin() {
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("{writer:?}");
+        let f = fixture();
+        let folder = f.disk().join("notes");
+        let judgment = judged(&f, &arm);
+        let took = Arc::new(AtomicUsize::new(0));
+        let observing = at_reach(f.root(), Point::PinOpen, 1, {
+            let (folder, took) = (folder.clone(), Arc::clone(&took));
+            move || {
+                for name in temporaries(&folder) {
+                    let other = folder.join("other.md");
+                    std::fs::write(&other, "other\n").unwrap();
+                    std::fs::rename(&other, folder.join(name)).unwrap();
+                    took.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+        drop(observing);
+        assert_eq!(
+            took.load(Ordering::SeqCst),
+            1,
+            "{arm}: the one temporary's name was taken"
+        );
+        let published = assert_published(wrote, &arm);
+        assert_eq!(
+            published.number(),
+            None,
+            "{arm}: no number by a pin of another file"
+        );
+    }
+}
+
+/// A changed stamp refuses both numbered writers as it refuses the writers
+/// that answer no number: the file rewritten in place since it was
+/// observed, its length and its time put back, keeps the name, and the
+/// refused temporary is removed though the pin held it.
+fn arm_changed_stamp_refuses_numbered_writes() {
+    let f = fixture();
+    let observed = f.observe(FILE);
+    assert_saw(&observed, Saw::Read, "before the rewrite");
+    rewrite_in_place(&f);
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("rewritten in place, {writer:?}");
+        let judgment = observed.judgment().unwrap();
+        let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+        assert_conflict(wrote, &arm);
+        let now = std::fs::read_to_string(f.disk().join(FILE)).unwrap();
+        assert_eq!(now, "omega\n", "{arm}: what the name holds");
+        assert_eq!(
+            temporaries(&f.disk().join("notes")),
+            Vec::<String>::new(),
+            "{arm}"
+        );
+    }
+}
+
+/// The numbered writers hold their text to the checks of the writers that
+/// answer no number, ahead of everything else: a text over the budget
+/// publishes nothing.
+fn arm_numbered_writes_check_their_text() {
+    let over = "a".repeat(usize::try_from(crate::workspace::TEXT_WRITE_LIMIT).unwrap() + 1);
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("{writer:?}");
+        let f = fixture();
+        let judgment = judged(&f, &arm);
+        let wrote = write_numbered(&f.workspace, writer, FILE, judgment, &over);
+        assert!(
+            matches!(
+                wrote,
+                Err(WriteFailure {
+                    error: ChanError::WriteTooLarge { .. },
+                    published: Published::No,
+                })
+            ),
+            "{arm}: {wrote:?}"
+        );
+        let now = std::fs::read_to_string(f.disk().join(FILE)).unwrap();
+        assert_eq!(now, TEXT, "{arm}: what the name holds");
+        assert_eq!(
+            temporaries(&f.disk().join("notes")),
+            Vec::<String>::new(),
+            "{arm}"
+        );
+    }
+}
+
+/// A folder renamed aside, with another made at its path, between the pin
+/// and the publication's last looks: nothing is published in either folder,
+/// as for the writers that answer no number, and the temporary is removed
+/// though the pin held it.
+#[cfg(unix)]
+fn arm_numbered_write_into_a_folder_renamed_aside() {
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("{writer:?}");
+        let f = fixture();
+        let (notes, aside) = (f.disk().join("notes"), f.disk().join("aside"));
+        let judgment = judged(&f, &arm);
+        let _step = crate::judged_publish_hooks::set(&f.root().join(FILE), {
+            let (notes, aside) = (notes.clone(), aside.clone());
+            move || {
+                std::fs::rename(&notes, &aside).unwrap();
+                std::fs::create_dir(&notes).unwrap();
+            }
+        });
+        let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+        assert_conflict(wrote, &arm);
+        let kept = std::fs::read_to_string(aside.join("a.md")).unwrap();
+        assert_eq!(kept, TEXT, "{arm}: the judged file, where it went");
+        let listed = |folder: &Path| -> Vec<String> {
+            let names = std::fs::read_dir(folder).unwrap();
+            names
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            (listed(&aside), listed(&notes)),
+            (vec!["a.md".to_string()], Vec::new()),
+            "{arm}: the two folders"
+        );
+    }
+}
+
+/// With device numbers moved before the workspace opened, the number a
+/// publication answers is the one an observation of the published file
+/// reads, the device moved alike.
+fn arm_numbered_under_a_renumbering() {
+    const DELTA: u64 = 0x1000;
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("{writer:?}");
+        let (f, _renumbered) = fixture().reopen(|root| move_hooks::renumber(root, DELTA));
+        let judgment = judged(&f, &arm);
+        let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+        let published = assert_published(wrote, &arm);
+        let observed = f.observe(FILE);
+        assert_saw(&observed, Saw::Read, &arm);
+        assert_eq!(observed.bytes(), Some("fresh\n".as_bytes()), "{arm}");
+        assert!(published.number().is_some(), "{arm}: a number is answered");
+        assert_eq!(
+            published.number(),
+            observed.number(),
+            "{arm}: the publication's number and an observation's"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::symlink_metadata(f.disk().join(FILE)).unwrap();
+            assert_eq!(
+                published.number(),
+                Some(move_hooks::number_unix(meta.dev() + DELTA, meta.ino())),
+                "{arm}: the device carries the renumbering"
+            );
+        }
+    }
+}
+
+/// The number reads of a numbered write are keyed by the file's path as an
+/// observation spells it, however the writer was given the path: each of
+/// its points is reached for that spelling.
+fn arm_numbered_writes_read_under_the_observed_path() {
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("{writer:?}");
+        let f = fixture();
+        let judgment = judged(&f, &arm);
+        let log = move_hooks::log(&[f.root()]);
+        let wrote = write_numbered(&f.workspace, writer, "/notes/./a.md", judgment, "fresh\n");
+        let reached = pin_points(&log);
+        drop(log);
+        assert_published(wrote, &arm);
+        assert_eq!(
+            reached,
+            for_the_file(&[Point::PinOpen, Point::PinNumber, Point::NumberedCompare]),
+            "{arm}: the points, for the path as an observation spells it"
+        );
+    }
+}
+
+/// A publication answers a file number only for the file it made: the
+/// temporary is pinned before its writing handle closes, the pin is held
+/// through the rename and its syncs, and only a name that then holds the
+/// pinned file is given its number.
+#[test]
+fn numbered_publications_answer_only_the_pinned_temporarys_number() {
+    arm_numbered_writes_answer_their_file();
+    #[cfg(target_os = "linux")]
+    arm_handles_through_a_publication();
+    arm_name_taken_after_the_publication();
+    arm_pin_not_taken();
+    #[cfg(unix)]
+    arm_temporary_name_taken_before_the_pin();
+    arm_changed_stamp_refuses_numbered_writes();
+    arm_numbered_writes_check_their_text();
+    #[cfg(unix)]
+    arm_numbered_write_into_a_folder_renamed_aside();
+    arm_numbered_under_a_renumbering();
+    arm_numbered_writes_read_under_the_observed_path();
 }

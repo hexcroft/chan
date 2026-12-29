@@ -172,6 +172,29 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         &self.parent
     }
 
+    /// Pin the file this temporary made, for a caller that must tell after
+    /// the publication whether a name holds it: the file's whole number is
+    /// read from the writable handle, and the temporary's own name is pinned
+    /// against that number ([`file_identity::pin_at`]). The pin is a second
+    /// handle of the file, so it outlives the writable one, which a
+    /// publication closes before its rename. An error pins nothing and
+    /// changes nothing of the temporary; a temporary whose handle is closed
+    /// or whose name a publication took has nothing to pin, which is an
+    /// error like any other.
+    pub(super) fn pin(&self) -> io::Result<file_identity::FilePin> {
+        let file = self.file.as_ref().ok_or_else(|| {
+            io::Error::other("atomic write temporary's handle was already closed")
+        })?;
+        let name = self.name.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "atomic write temporary was already published",
+            )
+        })?;
+        let number = file_identity::FileNumber::of_handle(file)?;
+        file_identity::pin_at(&self.parent, OsStr::new(name), number)
+    }
+
     pub(super) fn replace(mut self, leaf: &OsStr) -> io::Result<()> {
         // Closing before the rename keeps close notifications on the reserved name.
         drop(self.file.take());

@@ -76,6 +76,19 @@ pub enum Point {
     /// An observation's second walk from the root to its file, reached
     /// after the file was read. Its item is the file's root-relative path.
     ObserveRewalk,
+    /// A numbered publication's open of its temporary by name, for the pin
+    /// it holds through the rename, reached before the temporary's writable
+    /// handle closes. Its item is the root-relative path of the file being
+    /// published.
+    PinOpen,
+    /// The read of the file number of the handle a pin just opened. Its
+    /// item is the root-relative path of the file being published.
+    PinNumber,
+    /// A numbered publication's look at the name it published, to compare
+    /// the name's file number with its pin's, reached after the rename and
+    /// every sync of the publication, the pin still held. Its item is the
+    /// root-relative path of the file published.
+    NumberedCompare,
 }
 
 /// One reach of a point: the root it is under, as that root was given to
@@ -413,6 +426,19 @@ pub(crate) fn reach_at(scope: &Path, item: &str, point: Point) -> io::Result<()>
         }
     }
     answer
+}
+
+/// Reach `point` for the scope open on this thread ([`scoped`]): its root
+/// is the reach's scope and its path the item, and the reach is
+/// [`reach_at`]'s. Code that holds neither a root nor a path names its
+/// points so, under the scope the rooted layer above it opened. With no
+/// scope open the point reaches nobody and answers success.
+pub(crate) fn reach(point: Point) -> io::Result<()> {
+    let open = SCOPES.with(|scopes| scopes.borrow().last().cloned());
+    match open {
+        Some((root, item)) => reach_at(&root, &item, point),
+        None => Ok(()),
+    }
 }
 
 /// The arm forced for the move whose source is `item` under `root`, the

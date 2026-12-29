@@ -39,7 +39,7 @@ use walkdir::{DirEntry, WalkDir};
 pub use chan_report::rel_path_text;
 
 use crate::error::{ChanError, Result};
-use crate::file_identity::{FileId, FileJudgment, WrittenFile};
+use crate::file_identity::{EntryKind3, FileId, FileJudgment, FileNumber, FilePin, WrittenFile};
 use crate::vcs::is_vcs_control_path;
 use crate::workspace::{FileStat, WorkspaceGeneration};
 
@@ -2903,9 +2903,44 @@ impl StagedStream {
         durability: Durability,
         point: &PublishPoint<'_>,
     ) -> std::result::Result<bool, WriteFailure> {
-        self.commit_reported(dir, Ending::Judged(judgment), Some(text), durability, point)
-            .map(|committed| committed.published())
-            .map_err(WriteFailure::from)
+        self.commit_reported(
+            dir,
+            Ending::Judged(judgment),
+            Some(text),
+            durability,
+            point,
+            false,
+        )
+        .map(|committed| committed.published())
+        .map_err(WriteFailure::from)
+    }
+
+    /// [`commit_text_judged_in`](Self::commit_text_judged_in), answering
+    /// what it published ([`StagedCommit`]) with the whole number of the
+    /// file at the name, where that file is proved to be the temporary.
+    /// For that proof the temporary is pinned after its last sync, by a
+    /// second handle that reads and writes nothing, and the pin is held
+    /// through the rename and every sync after it; then the name is looked
+    /// at once, with no link followed, and the pin is dropped
+    /// ([`commit_reported`](Self::commit_reported)). The publication itself
+    /// is the same in every step, failure and sync.
+    pub(crate) fn commit_text_judged_numbered_in(
+        self,
+        dir: &cap_std::fs::Dir,
+        judgment: FileJudgment,
+        text: &[u8],
+        durability: Durability,
+        point: &PublishPoint<'_>,
+    ) -> std::result::Result<StagedCommit, WriteFailure> {
+        self.commit_reported(
+            dir,
+            Ending::Judged(judgment),
+            Some(text),
+            durability,
+            point,
+            true,
+        )
+        .map_err(WriteFailure::from)
     }
 
     /// [`commit_in`](Self::commit_in), answering what it published and,
@@ -2925,6 +2960,7 @@ impl StagedStream {
             None,
             Durability::Folder,
             point,
+            false,
         )
     }
 
@@ -2972,7 +3008,7 @@ impl StagedStream {
         ending: Ending,
         point: &PublishPoint<'_>,
     ) -> Result<bool> {
-        self.commit_reported(dir, ending, None, Durability::Folder, point)
+        self.commit_reported(dir, ending, None, Durability::Folder, point, false)
             .map(|committed| committed.published())
             .map_err(|failure| WriteFailure::from(failure).error)
     }
@@ -3012,6 +3048,16 @@ impl StagedStream {
     /// named. A stage a sync of whose temporary failed is spent: its commit,
     /// with a body or not, syncs nothing, meets no publish point, removes
     /// the temporary and answers [`spent_stage`], [`Published::No`].
+    ///
+    /// With `pinned`, the temporary is pinned once it is synced for the
+    /// last time ([`AtomicWriteTemp::pin`]), before the publication closes
+    /// its writable handle, and the pin is held until the publication and
+    /// its syncs returned success and the name was looked at once more
+    /// ([`numbered`]): the commit then answers the name's whole number,
+    /// only where the name holds the pinned file. A pin that cannot be
+    /// taken fails nothing: the commit publishes as it does without one
+    /// and answers no number. Without `pinned` nothing is pinned, the name
+    /// is not looked at, and no number is answered.
     fn commit_reported(
         self,
         dir: &cap_std::fs::Dir,
@@ -3019,6 +3065,7 @@ impl StagedStream {
         body: Option<&[u8]>,
         durability: Durability,
         point: &PublishPoint<'_>,
+        pinned: bool,
     ) -> std::result::Result<StagedCommit, PublishFailure> {
         if self.spent {
             return Err(WriteFailure::none(spent_stage()).into());
@@ -3069,13 +3116,33 @@ impl StagedStream {
             .parent()
             .try_clone()
             .map_err(|e| WriteFailure::none(map_cap_err(e, &rel)))?;
+        let pin = if pinned { tmp.pin().ok() } else { None };
         let published =
             publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, durability, point)?;
         Ok(if published {
-            StagedCommit::Published { written }
+            let number = pin.and_then(|pin| numbered(&parent, &leaf, &pin));
+            StagedCommit::Published { written, number }
         } else {
             StagedCommit::Unnamed
         })
+    }
+}
+
+/// The whole number of the file `leaf` names in `parent` now, looked at
+/// with no link followed, where that file is the one `pin` holds: a regular
+/// file that answers the pin's number. The pin keeps its file's number from
+/// being given to another file, so an equal number is the pinned file
+/// itself. Any other entry at the name, no entry, and a look that fails
+/// answer `None`.
+fn numbered(
+    parent: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+    pin: &FilePin,
+) -> Option<FileNumber> {
+    move_point!(NumberedCompare).ok()?;
+    match FileNumber::at(parent, leaf) {
+        Ok(Some((number, EntryKind3::File))) if number == pin.number() => Some(number),
+        _ => None,
     }
 }
 
@@ -3090,8 +3157,15 @@ pub(crate) enum StagedCommit {
     /// publication call passed. `written` is the identity the temporary's
     /// own handle read after its last sync, before the handle closed for the
     /// publication: what the name holds while nothing else took it. `None`
-    /// where that read failed.
-    Published { written: Option<FileId> },
+    /// where that read failed. `number` is the whole number of the file at
+    /// the name, read after those syncs, where a pin of the temporary held
+    /// since before the publication proves the name holds the temporary
+    /// ([`numbered`]); `None` for a commit that pins nothing, for a pin that
+    /// could not be taken, and for a name that holds anything else by then.
+    Published {
+        written: Option<FileId>,
+        number: Option<FileNumber>,
+    },
 }
 
 impl StagedCommit {

@@ -4,16 +4,16 @@
 
 use std::sync::Arc;
 
-use super::Workspace;
+use super::{FileStat, Workspace};
 use crate::error::{ChanError, Result};
 use crate::file_identity::{open_entry_at, EntryAt, FileJudgment, FileNumber, Opened};
-use crate::fs_ops::{self, map_cap_err};
+use crate::fs_ops::{self, map_cap_err, WriteFailure};
 use crate::move_intent::{Landed, MoveStore};
 use crate::move_volume::{
     classify_walks, root_matches, stamp_proves, Classified, MoveArm, MoveClass, RawDomain,
     RootFields,
 };
-use crate::rooted_fs::{Observation, RootedFs, Unobserved, Unproved, Way, WayEnd};
+use crate::rooted_fs::{Observation, RootedFs, StagedWrite, Unobserved, Unproved, Way, WayEnd};
 
 impl Workspace {
     /// The records of this workspace's moves, kept in its editor store
@@ -335,6 +335,89 @@ impl Observed {
             Observation::Read(read) => Some(&read.bytes),
             _ => None,
         }
+    }
+}
+
+impl Landed {
+    /// Replace the file `judgment` judged at `rel`, a root-relative path of
+    /// `workspace`, with `text`, and answer which file the name holds
+    /// after.
+    ///
+    /// The write is [`Workspace::write_text_judged_reported`]'s in every
+    /// check, step, sync and failure: `text` is held to an editable-text
+    /// name and the text budget, staged in a temporary beside the file,
+    /// synced, and renamed over the file only while the root and the folder
+    /// are the ones the path names and the path still names the judged
+    /// file; the folder and every directory above it up to the root are
+    /// synced after. A judgment of an observation
+    /// ([`Observed::judgment`]) is strict and compares whole file numbers
+    /// at that last look. A failure carries its error and whether the name
+    /// may hold `text`, as that write's does.
+    ///
+    /// Beside that write, the temporary is pinned before its writable
+    /// handle closes, by a second handle that reads and writes nothing and
+    /// is held through the rename and its syncs; then the name is looked at
+    /// once with no link followed, and the pin is dropped.
+    /// [`PublishedFile::number`] is that look's file number only where the
+    /// name then holds the pinned temporary. A pin that cannot be taken,
+    /// and a name another program gave another entry by that look, fail
+    /// nothing: the write is published and the number is `None`.
+    pub fn write_judged(
+        workspace: &Workspace,
+        rel: &str,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<PublishedFile, WriteFailure> {
+        let (stat, number) = workspace
+            .fs
+            .write_text_judged_numbered(rel, judgment, text)?;
+        Ok(PublishedFile { stat, number })
+    }
+
+    /// [`write_judged`](Self::write_judged) from the temporary `staged`
+    /// made ([`Workspace::stage_atomic_stream`]), which may hold another
+    /// body: the temporary then holds `text` alone. The write is
+    /// [`Workspace::publish_staged_text_judged`]'s in every check, step,
+    /// sync and failure, with the same pin and the same answer beside it.
+    pub fn publish_staged(
+        workspace: &Workspace,
+        staged: StagedWrite,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<PublishedFile, WriteFailure> {
+        let (stat, number) = workspace
+            .fs
+            .publish_staged_text_judged_numbered(staged, judgment, text)?;
+        Ok(PublishedFile { stat, number })
+    }
+}
+
+/// What a numbered publication left at its file's name
+/// ([`Landed::write_judged`], [`Landed::publish_staged`]).
+#[derive(Debug)]
+pub struct PublishedFile {
+    stat: FileStat,
+    number: Option<FileNumber>,
+}
+
+impl PublishedFile {
+    /// The stat of the file at the name, taken by the name after the
+    /// publication and its syncs, as the write without a number answers
+    /// it. It is of whatever file the name holds by then:
+    /// [`number`](Self::number) tells whether that is the file this call
+    /// wrote.
+    pub fn stat(&self) -> &FileStat {
+        &self.stat
+    }
+
+    /// The whole number of the file the name held at the publication's one
+    /// look after its syncs, where that file was the temporary this
+    /// publication pinned before the rename: the file this call wrote, and
+    /// no file another program put at the name. `None` where the temporary
+    /// could not be pinned, and where the name held anything else by that
+    /// look; the write was published all the same.
+    pub fn number(&self) -> Option<FileNumber> {
+        self.number
     }
 }
 
