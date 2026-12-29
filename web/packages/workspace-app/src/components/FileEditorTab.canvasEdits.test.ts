@@ -3700,6 +3700,84 @@ describe("a live drawing", () => {
         });
       },
     );
+
+    /// `turnedWithWriteHeld` with no snapshot of the authority's to heal the
+    /// session: the write's own update at version 7, naming the stroke and
+    /// no appState, comes `before` or `after` the write is taken; then the
+    /// stroke's push is challenged and acked and the scene flushed clean,
+    /// `first`, before the canvas serializes the board, or `later`, after
+    /// it has. What the board shows then; once the canvas has serialized,
+    /// what the tab holds; and what a Cmd+S of the tab then writes.
+    async function unhealedTurn(how: { update: "before" | "after"; ack: "first" | "later" }) {
+      try {
+        const { tab, board, socket, wait, puts, answer } = await turnedWithWriteHeld();
+        const own = { type: "update", version: 7, elements: [STROKE] };
+        if (how.update === "before") socket.frame(own);
+        await answer();
+        if (how.update === "after") socket.frame(own);
+        await wait(0);
+        if (how.ack === "later") await wait();
+        socket.frame({ type: "retry-push", replace: "7" });
+        socket.frame({ type: "push-ok", changed: true, version: 8 });
+        socket.frame({ type: "flush", dirty: false, mtime_ns: "8000000000" });
+        // The board shows a handed appState at its next render.
+        await wait(0);
+        const background = board.appState.viewBackgroundColor;
+        // The canvas serializes the board into the tab's buffer after its
+        // debounce.
+        await wait(500);
+        const held = { red: tab.content.includes(RED), savedRed: tab.saved.includes(RED), dirty: isDirty(tab) };
+        const written = puts.length;
+        const saving = saveTabByPerson(tab);
+        await wait(0);
+        await saving;
+        return {
+          putWhite: puts[0]?.includes(WHITE) === true && puts[0]?.includes(RED) === false,
+          background,
+          ...held,
+          cmdS: puts.slice(written).map((put) => ({ red: put.includes(RED), white: put.includes(WHITE) })),
+          pushes: socket.pushes().map((p) => p.appState),
+        };
+      } finally {
+        setFetchImpl(null);
+      }
+    }
+
+    test.each([
+      [
+        "the write taken by a session that cannot write the file, naming the version it holds, before its own update, which names no appState",
+        "after the canvas has serialized the red the turn showed", "saved",
+        { update: "after", ack: "later" }, false,
+      ],
+      [
+        "the write taken by a session that cannot write the file, naming the version it holds, before its own update, which names no appState",
+        "before the canvas has serialized the board", "unsaved",
+        { update: "after", ack: "first" }, true,
+      ],
+      [
+        "the write's own update, which names no appState, before the write is taken by a session that cannot write the file, naming the version it holds",
+        "after the canvas has serialized the red the turn showed", "saved",
+        { update: "before", ack: "later" }, false,
+      ],
+      [
+        "the write's own update, which names no appState, before the write is taken by a session that cannot write the file, naming the version it holds",
+        "before the canvas has serialized the board", "unsaved",
+        { update: "before", ack: "first" }, true,
+      ],
+    ] as const)(
+      "the tab turned read only and writable again, which shows red, and no snapshot of the authority's healing the session; %s; the stroke's push challenged and acked and the scene flushed clean %s: the board shows white, neither the tab's text nor its saved text names red once the canvas has serialized, the tab reads %s, its Cmd+S then writes white and no red, and no push sends an appState",
+      async (_steps, _ack, _saved, how, dirty) => {
+        expect(await unhealedTurn(how)).toEqual({
+          putWhite: true,
+          background: WHITE,
+          red: false,
+          savedRed: false,
+          dirty,
+          cmdS: [{ red: false, white: true }],
+          pushes: [undefined, undefined],
+        });
+      },
+    );
   });
 
   describe("a board whose session's echoed first snapshot with no file time is held for the removal on a socket the server is closing", () => {

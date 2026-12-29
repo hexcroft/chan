@@ -1210,10 +1210,10 @@ export class SceneSession {
   /// snapshot's, the update's or the ack's of the push that sent it, and
   /// null until the socket's snapshot is in.
   private shadowAppStateVersion: number | null = null;
-  /// The appState keys a snapshot or an update handed the board at this
-  /// window's values, laid over the authority's (`maskOverlay`). The board
-  /// shows such a key at a value the authority may never take, until a
-  /// retirement ends it there (`reconcileRetiredOverlay`).
+  /// The appState keys a snapshot, an update or a read-only turn handed the
+  /// board at this window's values, laid over the authority's own
+  /// (`maskOverlay`). The board shows such a key at a value the authority
+  /// may never take, until a retirement ends it (`reconcileRetiredOverlay`).
   private maskedAppStateKeys = new Set<string>();
   /// The scene version at whose frame the board is owed the scene's
   /// appState: a retirement ended a masked key while the appState held was
@@ -1520,11 +1520,18 @@ export class SceneSession {
   /// claim is dropped, and a board that shows it takes the scene's appState
   /// without it. A key that a push on the wire or queued carries is still
   /// in that appState and stays on the board: its push goes out whatever
-  /// the tab's mode, and the authority then holds the key.
+  /// the tab's mode, and the authority then holds the key. Until then the
+  /// board shows a queued push's key at this window's value over the
+  /// authority's (`maskOverlay`), so a write's answer that drops the key
+  /// from that push hands the board the authority's value
+  /// (`reconcileRetiredOverlay`).
   tabTurnedReadOnly(): void {
     if (this.appStateClaim === null || !this.isReadOnlyAttach()) return;
     this.narrowAppStateClaim(null);
-    if (this.canvasAdopted) this.binding?.applyUpdate({ elements: [], appState: this.sceneAppState() });
+    if (this.canvasAdopted) {
+      this.binding?.applyUpdate({ elements: [], appState: this.sceneAppState() });
+      this.maskOverlay();
+    }
   }
 
   /// A conflict resolution can take the disk without loading a new tab

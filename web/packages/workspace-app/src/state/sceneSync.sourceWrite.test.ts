@@ -1006,6 +1006,105 @@ describe("the background a board shows once a write of its text that names the a
     expect({ resolved: resolve.mock.calls.map((c) => c[1]), handed: canvas.updates.slice(from).map((u) => u.appState) })
       .toEqual({ resolved: ["reload"], handed: [undefined] });
   });
+
+  test.each([
+    ["before its own update, which names no appState: the board is handed nothing at the answer and white at that update", true, [], [WHITE]],
+    ["after its own update, which names no appState: the board is handed no appState at that update and white at the answer", false, [WHITE], [undefined]],
+  ] as const)("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again, which hands the board red, and no snapshot of the authority's heals the session; the write taken by a session that cannot write the file, naming the version it holds, %s; the stroke's push challenged, acked and flushed then hands it nothing, and no push carries red", async (_order, late, answerHands, updateHands) => {
+    const route = filesRoute(UNFLUSHED, true);
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    canvas.pending = [sceneElement("stroke")];
+    canvas.flushPendingLocal();
+    pick(canvas, RED);
+    session.degrade();
+    pick(canvas, WHITE);
+    readTab(tab.id)!.content = DISK_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: DISK_TEXT }]);
+    // What the board is handed while `step` runs.
+    const handedBy = async (step: () => unknown) => {
+      const from = canvas.updates.length;
+      await step();
+      return canvas.updates.slice(from).map((u) => u.appState);
+    };
+    expect(await handedBy(() => turnReadOnlyAndBack(tab, session)), "fixture: the turn hands the board red").toEqual([RED]);
+    const answer = () => handedBy(async () => {
+      route.release();
+      await vi.advanceTimersByTimeAsync(0);
+      await saving;
+    });
+    const update = () => handedBy(() => sock.frame(ownUpdate));
+    let atAnswer: (WireAppState | undefined)[];
+    let atUpdate: (WireAppState | undefined)[];
+    if (late) {
+      atAnswer = await answer();
+      atUpdate = await update();
+    } else {
+      atUpdate = await update();
+      atAnswer = await answer();
+    }
+    const drained = await handedBy(() => {
+      sock.frame({ type: "retry-push", replace: "7" });
+      sock.frame({ type: "push-ok", changed: true, version: 8 });
+      sock.frame({ type: "flush", dirty: false, mtime_ns: "11000" });
+    });
+
+    expect({ atAnswer, atUpdate, drained, redPushes: redPushes() }).toEqual({ atAnswer: answerHands, atUpdate: updateHands, drained: [], redPushes: 0 });
+  });
+
+  test("a stroke drawn and red picked on a live board whose authority holds a disk conflict, their push on the wire, then blue picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again, which hands the board blue, and Reload from disk sent and held out; the write's own update, which names no appState, then red's push acked, so that blue still waits for the Reload, and another snapshot of the authority's naming red, as a resolution in any window sends one, which hands the board blue: the write taken by a session that cannot write the file, naming the version it holds, hands the board red, and no push carries blue (control)", async () => {
+    let failReload: () => void = () => {};
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((_, reject) => {
+      failReload = () => reject(new ApiError(500, "disk on fire"));
+    }));
+    const route = filesRoute(UNFLUSHED, true);
+    const tab = installBoard();
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted: true }));
+    canvas.pending = [sceneElement("stroke")];
+    pick(canvas, RED);
+    pick(canvas, BLUE);
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: red's push is on the wire and blue waits behind it")
+      .toEqual({ pushed: [RED], queued: true });
+    session.degrade();
+    pick(canvas, WHITE);
+    readTab(tab.id)!.content = DISK_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts, "fixture: the write went out").toEqual([{ path: A, text: DISK_TEXT }]);
+    const turned = canvas.updates.length;
+    turnReadOnlyAndBack(tab, session);
+    expect(canvas.updates.slice(turned).map((u) => u.appState), "fixture: the turn hands the board blue").toEqual([BLUE]);
+    const reloading = forceReloadFromDisk(tab.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirmState.open, "fixture: Reload from disk asks first").toBe(true);
+    resolveConfirm(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolve.mock.calls.length, "fixture: the Reload's resolution is out").toBe(1);
+    sock.frame(ownUpdate);
+    sock.frame({ type: "push-ok", changed: true, version: 8 });
+    expect({ pushed: pushedOn(sock), queued: session.closeReading().queued }, "fixture: blue still waits behind the acked push")
+      .toEqual({ pushed: [RED], queued: true });
+    sock.frame(sceneSnapshot([sceneElement("stroke")], { path: A, appState: RED, version: 8 }));
+    expect(canvas.snapshots.at(-1)?.appState, "fixture: the snapshot hands the board blue").toEqual(BLUE);
+    const from = canvas.updates.length;
+    route.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await saving;
+    expect(readTab(tab.id)!.saved, "fixture: the write is taken").toBe(DISK_TEXT);
+    const handed = canvas.updates.slice(from).map((u) => u.appState);
+    failReload();
+    await reloading.catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ handed, sent: pushedOn(sock) }).toEqual({ handed: [RED], sent: [RED] });
+  });
 });
 
 describe("a pick that waited behind a stroke as the tab turned read only and writable again, once the board's socket is lost or a move on its way is heard", () => {
