@@ -3634,18 +3634,19 @@ describe("a live drawing", () => {
       };
     }
 
-    /// `turnedWithWriteHeld`, then the authority's snapshot at version 5
+    /// `turnedWithWriteHeld`, then the authority's snapshot at version 6
     /// heals the session, the write is taken and the stroke's push acked at
-    /// version 6, the grid switched on before the write is taken (`queued`)
-    /// or after that ack, so that a push of white with the grid is on the
-    /// wire as the write's own update at version 7 comes, naming the stroke
-    /// and no appState; then that push is acked and the scene flushed clean.
-    /// What the board shows then, and, once the canvas's serializer has run,
-    /// what the tab holds and what was pushed.
+    /// version 6 as changing nothing, the grid switched on before the write
+    /// is taken (`queued`) or after that ack, so that a push of white with
+    /// the grid is on the wire as the write's own update at version 7 comes,
+    /// naming the stroke and no appState; then that push is challenged by
+    /// the write, sent again and acked, and the scene flushed clean. What the
+    /// board shows then, and, once the canvas's serializer has run, what the
+    /// tab holds and what was pushed.
     async function composedPushOverRed(queued: boolean) {
       try {
         const { tab, board, socket, snapshot, wait, puts, answer } = await turnedWithWriteHeld();
-        socket.frame({ ...snapshot, version: 5 });
+        socket.frame({ ...snapshot, version: 6 });
         await wait();
         expect(board.appState.viewBackgroundColor, "fixture: the snapshot shows red").toBe(RED);
         if (queued) {
@@ -3653,7 +3654,7 @@ describe("a live drawing", () => {
           await wait();
         }
         await answer();
-        socket.frame({ type: "push-ok", changed: true, version: 6 });
+        socket.frame({ type: "push-ok", changed: false, version: 6 });
         if (!queued) {
           board.switchGrid(true);
           await wait();
@@ -3662,6 +3663,9 @@ describe("a live drawing", () => {
           .toEqual([undefined, { viewBackgroundColor: WHITE, gridModeEnabled: true }]);
         socket.frame({ type: "update", version: 7, elements: [STROKE] });
         await wait();
+        socket.frame({ type: "retry-push", replace: "7" });
+        expect(socket.pushes().map((p) => p.appState), "fixture: white with the grid sent again")
+          .toEqual([undefined, { viewBackgroundColor: WHITE, gridModeEnabled: true }, { viewBackgroundColor: WHITE, gridModeEnabled: true }]);
         socket.frame({ type: "push-ok", changed: true, version: 8 });
         socket.frame({ type: "flush", dirty: false, mtime_ns: "8000000000" });
         // The board shows a handed appState at its next render.
@@ -3687,7 +3691,7 @@ describe("a live drawing", () => {
       ["before the write is taken, waiting behind the stroke's push", true],
       ["once the stroke's push is acked", false],
     ] as const)(
-      "the tab turned read only and writable again and the authority's snapshot healing the session, the grid switched on %s, the write taken by a session that cannot write the file, naming the version it holds, and the stroke's push acked before the write's own update, which names no appState, so that a push of white with the grid is on the wire as that update comes; that push acked and the scene flushed clean: the board shows white with the grid, neither the tab's text nor its saved text names red once the canvas has serialized, and the tab reads saved",
+      "the tab turned read only and writable again and the authority's snapshot healing the session, the grid switched on %s, the write taken by a session that cannot write the file, naming the version it holds, and the stroke's push acked as changing nothing before the write's own update, which names no appState, so that a push of white with the grid is on the wire as that update comes; that push challenged by the write, sent again and acked, and the scene flushed clean: the board shows white with the grid, neither the tab's text nor its saved text names red once the canvas has serialized, and the tab reads saved",
       async (_when, queued) => {
         expect(await composedPushOverRed(queued)).toEqual({
           putWhite: true,
