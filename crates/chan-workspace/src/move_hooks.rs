@@ -107,6 +107,21 @@ pub enum Point {
     /// written or removed. An error answered here makes the step's caller
     /// answer that it does not know the step done.
     Durable(Transition),
+    /// A judged publication's read of the marks of the file at its name
+    /// (its length, its modification time and its change time), for the
+    /// last comparison of a judgment that compares whole numbers: reached
+    /// once the one handle that comparison opened at the name answered the
+    /// judged file's number, and before the marks are read from that same
+    /// handle. Its item is the root-relative path of the file being
+    /// published, under the scope of a numbered publication.
+    JudgedStamp,
+    /// The open of an entry for its metadata alone, by the name a look just
+    /// saw the entry at: reached between that look and the open, on the
+    /// platforms that make the two with two calls. Its scope and its item
+    /// are those of the scope open on the thread that reaches it: the
+    /// root-relative path of the file a numbered publication publishes, or
+    /// of the entry a number is read of.
+    EntryOpen,
 }
 
 /// A step of a move's records in its store, as [`Point::Durable`] names it.

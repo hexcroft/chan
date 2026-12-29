@@ -1330,22 +1330,29 @@ impl RootedFs {
     }
 
     /// [`publish_text_judged`](Self::publish_text_judged), answering beside
-    /// the stat the whole number of the file the name holds after the
-    /// publication, where that file is proved to be the temporary
-    /// ([`fs_ops::StagedStream::commit_text_judged_numbered_in`]): the
-    /// temporary is pinned before its writable handle closes, the pin is
-    /// held through the rename, the folder's sync and the syncs above it,
-    /// and the name is then looked at once with no link followed. `None`
-    /// is a pin that could not be taken, and a name that by that look holds
-    /// anything but the pinned file; neither fails the write, which
-    /// publishes, syncs and settles exactly as
-    /// [`publish_text_judged`](Self::publish_text_judged) does.
+    /// the stat the whole number of the file the path names after the
+    /// publication, where that file is proved to be the one this call
+    /// published. The temporary is pinned before its writable handle closes
+    /// ([`fs_ops::StagedStream::commit_text_judged_numbered_in`]), and the
+    /// pin is held through the rename, the folder's sync and the syncs
+    /// above it, and until the path has been looked at once more from the
+    /// root ([`pinned_at`](Self::pinned_at)). Where that look finds the
+    /// pinned file at the path, the number and the stat answered are both
+    /// read from the one handle the look opened, so a file's stat is never
+    /// answered beside another file's number. `None` is a pin that could
+    /// not be taken, and a path that by that look does not lead to the
+    /// pinned file; the stat is then the one
+    /// [`publish_text_judged`](Self::publish_text_judged) answers, of
+    /// whatever the path holds. Neither fails the write, which publishes,
+    /// syncs and settles exactly as that publication does. Its root check
+    /// comes after the look: a root replaced meanwhile is the write's
+    /// failure, with no number.
     ///
-    /// Every number read of the write (the pin's, the look after the
-    /// publication, and the two of a judged read's last comparison) is made
-    /// under one key, this root and the file's path as a validated path is
-    /// spelled, which is the key an observation of the file reads by: a
-    /// test build answers all of them alike (`move_hooks`).
+    /// Every number read of the write (the pin's, the last look's, and the
+    /// two of a judged read's last comparison) is made under one key, this
+    /// root and the file's path as a validated path is spelled, which is
+    /// the key an observation of the file reads by: a test build answers
+    /// all of them alike (`move_hooks`).
     fn publish_text_judged_numbered(
         &self,
         staged: StagedWrite,
@@ -1366,13 +1373,61 @@ impl RootedFs {
             durability,
             &self.publish_point(&rel),
         );
-        let (published, number) = match committed {
-            Ok(StagedCommit::Published { number, .. }) => (Ok(true), number),
+        let (published, pin) = match committed {
+            Ok(StagedCommit::Published { pin, .. }) => (Ok(true), pin),
             Ok(StagedCommit::Unnamed) => (Ok(false), None),
             Err(failure) => (Err(failure), None),
         };
+        // The pin is dropped only once the path has been looked at: until
+        // then no other file can answer the published file's number.
+        let proved = pin.and_then(|pin| self.pinned_at(&dir, &rel, &pin));
         let stat = self.settle_reported(&rel, published)?;
-        Ok((stat, number))
+        Ok(match proved {
+            Some((stat, number)) => (stat, Some(number)),
+            None => (stat, None),
+        })
+    }
+
+    /// The last look of a numbered publication at the file it published:
+    /// whether `rel`, a root-relative path as [`fs_ops::rel_path_text`]
+    /// spells a validated one, leads from `root`, the root handle the write
+    /// went through, to the file `pin` holds, and that file's stat and whole
+    /// number where it does. The folders of `rel` are walked by their exact
+    /// spelling with no link followed ([`pass_way`](Self::pass_way)), and
+    /// the name is opened once, for its metadata alone
+    /// ([`crate::file_identity::open_entry_at`]). The pin keeps its file's
+    /// number from being given to another file, so a handle that answers
+    /// the pin's number is of the published file itself, and the stat
+    /// answered is read from that same handle. `None` is every other end: a
+    /// folder on the way that is gone, or is a link or anything but a
+    /// folder by now; a name that holds nothing, another kind of entry or
+    /// another file, as where the file's folder was renamed aside inside
+    /// the root and another put at its path; and a step that fails. Nothing
+    /// is written or synced, and every handle the look opened is dropped
+    /// before it answers.
+    fn pinned_at(
+        &self,
+        root: &cap_std::fs::Dir,
+        rel: &str,
+        pin: &crate::file_identity::FilePin,
+    ) -> Option<(FileStat, FileNumber)> {
+        use crate::file_identity::{open_entry_at, EntryAt};
+        move_point!(self.root(), rel, NumberedCompare).ok()?;
+        let (dirs, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let way = self.pass_way(root, dirs).ok()?;
+        if way.end != WayEnd::Whole {
+            return None;
+        }
+        let folder = way.into_last(root).ok()?;
+        let EntryAt::File(named) = open_entry_at(&folder, std::ffi::OsStr::new(leaf)).ok()? else {
+            return None;
+        };
+        let number = self.number_at(rel, || FileNumber::of_handle(&named)).ok()?;
+        if number != pin.number() {
+            return None;
+        }
+        let meta = cap_std::fs::File::from_std(named).metadata().ok()?;
+        Some((file_stat_from_cap(&meta), number))
     }
 
     /// Judge the regular file at `rel` for a replace that publishes later

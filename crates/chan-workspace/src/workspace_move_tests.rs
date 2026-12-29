@@ -2455,3 +2455,402 @@ fn numbered_publications_answer_only_the_pinned_temporarys_number() {
     arm_numbered_under_a_renumbering();
     arm_numbered_writes_read_under_the_observed_path();
 }
+
+/// What one numbered write of the fixture's file by `writer` answers, with
+/// `step` run just before its last look at the file's path, after its
+/// rename and its syncs.
+#[cfg(unix)]
+fn numbered_with_a_step_before_the_last_look(
+    f: &Fixture,
+    writer: Writer,
+    arm: &str,
+    step: impl Fn() + Send + Sync + 'static,
+) -> std::result::Result<PublishedFile, WriteFailure> {
+    let judgment = judged(f, arm);
+    let observing = at_reach(f.root(), Point::NumberedCompare, 1, step);
+    let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+    drop(observing);
+    wrote
+}
+
+/// A numbered publication answers a number, and the stat beside it, only
+/// for the file its path names from the root at its last look: the path is
+/// walked once more with no link followed and the name is opened once, and
+/// both answers are that one handle's. The file's folder renamed aside
+/// inside the root after the rename, with another folder put at its path,
+/// leaves the published file where the path no longer leads: no number is
+/// answered beside the stat of what the path holds by then. The root's
+/// check follows the look, so a root replaced at its path fails the write
+/// and answers no number. A step of the look that fails answers none
+/// either.
+#[test]
+fn numbered_publications_answer_for_the_file_at_their_path() {
+    /// What another program's file holds: another length than the text the
+    /// publications write, so the two files' stats differ whatever the
+    /// clock stamps them with.
+    const OTHER: &str = "another file\n";
+
+    #[cfg(unix)]
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("the folder replaced by one that holds another file, {writer:?}");
+        let f = fixture();
+        let (notes, aside) = (f.disk().join("notes"), f.disk().join("aside"));
+        let wrote = numbered_with_a_step_before_the_last_look(&f, writer, &arm, {
+            let (notes, aside) = (notes.clone(), aside.clone());
+            move || {
+                std::fs::rename(&notes, &aside)
+                    .expect("renaming the published file's folder aside while its pin is open");
+                std::fs::create_dir(&notes).expect("making another folder at the folder's path");
+                std::fs::write(notes.join("a.md"), OTHER)
+                    .expect("writing another file at the published file's path");
+            }
+        });
+        let published = assert_published(wrote, &arm);
+        assert_eq!(
+            (
+                std::fs::read_to_string(aside.join("a.md")).unwrap(),
+                std::fs::read_to_string(notes.join("a.md")).unwrap(),
+            ),
+            ("fresh\n".to_string(), OTHER.to_string()),
+            "{arm}: the published file went aside with its folder, and the path holds another"
+        );
+        assert_eq!(
+            published.number(),
+            None,
+            "{arm}: no number for a file the path does not name"
+        );
+        assert_eq!(
+            published.stat(),
+            &f.workspace.stat(FILE).unwrap(),
+            "{arm}: the stat of what the path holds"
+        );
+        assert_eq!(published.stat().size, OTHER.len() as u64, "{arm}");
+
+        // The folder put at the path holds the published file itself, by a
+        // second name of it: the path names the file the write made.
+        let arm = format!("the folder replaced by one that holds the published file, {writer:?}");
+        let f = fixture();
+        let (notes, aside) = (f.disk().join("notes"), f.disk().join("aside"));
+        let wrote = numbered_with_a_step_before_the_last_look(&f, writer, &arm, {
+            let (notes, aside) = (notes.clone(), aside.clone());
+            move || {
+                std::fs::rename(&notes, &aside)
+                    .expect("renaming the published file's folder aside while its pin is open");
+                std::fs::create_dir(&notes).expect("making another folder at the folder's path");
+                std::fs::hard_link(aside.join("a.md"), notes.join("a.md"))
+                    .expect("linking the published file into the folder at its path");
+            }
+        });
+        let published = assert_published(wrote, &arm);
+        assert_eq!(
+            number_at_path(&notes.join("a.md")),
+            number_at_path(&aside.join("a.md")),
+            "{arm}: one file under both folders"
+        );
+        assert_eq!(
+            published.number(),
+            Some(number_at_path(&notes.join("a.md"))),
+            "{arm}: the number of the file the path names"
+        );
+        assert_eq!(
+            published.stat(),
+            &f.workspace.stat(FILE).unwrap(),
+            "{arm}: the stat of the file the path names"
+        );
+        assert_eq!(published.stat().size, "fresh\n".len() as u64, "{arm}");
+
+        // The root itself renamed aside, with another directory at its
+        // path: the look walks from the handle of the root that went aside
+        // and still finds the file there, and the root's check after it
+        // fails the write.
+        let arm = format!("the root replaced at its path, {writer:?}");
+        let f = fixture();
+        let aside = Arc::new(Mutex::new(None));
+        let wrote = numbered_with_a_step_before_the_last_look(&f, writer, &arm, {
+            let (disk, keep) = (f.disk().to_path_buf(), Arc::clone(&aside));
+            move || *keep.lock().unwrap() = Some(replace_root(&disk))
+        });
+        assert!(
+            aside.lock().unwrap().is_some(),
+            "{arm}: the root was replaced"
+        );
+        assert!(
+            matches!(
+                wrote,
+                Err(WriteFailure {
+                    error: ChanError::WorkspaceRootMissing(_),
+                    published: Published::Unknown,
+                })
+            ),
+            "{arm}: {wrote:?}"
+        );
+    }
+
+    // The name is given to another file once the look has opened it: the
+    // look answers for the file it opened, the published one, with that
+    // file's number and that file's stat, whatever the path holds after.
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("another file renamed over the path once the look opened it, {writer:?}");
+        let f = fixture();
+        let path = f.disk().join(FILE);
+        let judgment = judged(&f, &arm);
+        let opened = Arc::new(Mutex::new(None));
+        let observing = move_hooks::observe({
+            let (root, path) = (f.root().to_path_buf(), path.clone());
+            let opened = Arc::clone(&opened);
+            move |reached| {
+                let mut opened = opened.lock().unwrap();
+                if reached.scope == root
+                    && reached.point == Point::NumberRead
+                    && reached.item == FILE
+                    && opened.is_none()
+                {
+                    *opened = Some(number_at_path(&path));
+                    let other = path.with_extension("other");
+                    std::fs::write(&other, OTHER)
+                        .expect("writing another file beside the published one");
+                    std::fs::rename(&other, &path)
+                        .expect("renaming another file over the published file as it is looked at");
+                }
+                Ok(())
+            }
+        });
+        let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+        drop(observing);
+        let published = assert_published(wrote, &arm);
+        let opened = *opened.lock().unwrap();
+        assert!(
+            opened.is_some(),
+            "{arm}: the look read the number of the file it opened"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            OTHER,
+            "{arm}: the path holds the other file"
+        );
+        assert_eq!(
+            published.number(),
+            opened,
+            "{arm}: the number of the published file, which the look opened"
+        );
+        assert_eq!(
+            published.stat().size,
+            "fresh\n".len() as u64,
+            "{arm}: the stat of the published file, not of what the path holds by then"
+        );
+        assert_eq!(
+            f.workspace.stat(FILE).unwrap().size,
+            OTHER.len() as u64,
+            "{arm}: the stat by the path is the other file's"
+        );
+    }
+
+    for writer in [Writer::Whole, Writer::Staged] {
+        for point in [Point::NumberedCompare, Point::NumberRead] {
+            let arm = format!("an error at {point:?} of the last look, {writer:?}");
+            let f = fixture();
+            let path = f.disk().join(FILE);
+            let judgment = judged(&f, &arm);
+            let failing = move_hooks::fail_at(f.root(), FILE, point, 1);
+            let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+            drop(failing);
+            let published = assert_published(wrote, &arm);
+            assert_eq!(
+                published.number(),
+                None,
+                "{arm}: no number by a look that failed"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "fresh\n",
+                "{arm}: the file is published"
+            );
+            assert_eq!(
+                published.stat(),
+                &f.workspace.stat(FILE).unwrap(),
+                "{arm}: the stat by the name after the write"
+            );
+        }
+    }
+}
+
+/// The last comparison of a judgment of an observed read opens the file's
+/// name once, and that one handle answers the judged file's number first
+/// and the file's length and times last. A write in place made between the
+/// two reads is therefore in what the comparison reads: the publication is
+/// refused and the edit is kept. The edit changes the file's length, so no
+/// clock decides whether it shows.
+#[test]
+fn an_edit_in_place_during_the_last_comparison_refuses_the_write() {
+    for writer in [Writer::Whole, Writer::Staged] {
+        let arm = format!("{writer:?}");
+        let f = fixture();
+        let path = f.disk().join(FILE);
+        let judgment = judged(&f, &arm);
+        let edits = Arc::new(AtomicUsize::new(0));
+        let observing = at_reach(f.root(), Point::JudgedStamp, 1, {
+            let (path, edits) = (path.clone(), Arc::clone(&edits));
+            move || {
+                let mut file = std::fs::File::options()
+                    .append(true)
+                    .open(&path)
+                    .expect("opening the judged file to write in place");
+                std::io::Write::write_all(&mut file, b"more\n")
+                    .expect("writing the judged file in place");
+                edits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+        drop(observing);
+        assert_eq!(
+            edits.load(Ordering::SeqCst),
+            1,
+            "{arm}: the file was written in place once, between the comparison's two reads"
+        );
+        assert_conflict(wrote, &arm);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "alpha\nmore\n",
+            "{arm}: the edit is kept"
+        );
+        assert_eq!(
+            temporaries(&f.disk().join("notes")),
+            Vec::<String>::new(),
+            "{arm}"
+        );
+    }
+
+    // Between the comparison's look at the name and its open of it, another
+    // program gives the name another entry. What the open then finds is not
+    // a file the comparison can prove to be the judged one, whether it
+    // opens as another entry, is a link, or refuses to be opened: each is
+    // the conflict, and the other program's entry keeps the name.
+    #[cfg(unix)]
+    {
+        type Give = fn(&Path);
+        let gives: [(&str, Give); 3] = [
+            ("another file", |path| {
+                let other = path.with_extension("other");
+                std::fs::write(&other, "other\n").expect("writing another file");
+                std::fs::rename(&other, path).expect("renaming another file over the name");
+            }),
+            ("a link to another file", |path| {
+                let (other, link) = (path.with_extension("other"), path.with_extension("link"));
+                std::fs::write(&other, "other\n").expect("writing another file");
+                std::os::unix::fs::symlink("a.other", &link).expect("making a link to it");
+                std::fs::rename(&link, path).expect("renaming the link over the name");
+            }),
+            ("a file that refuses to be opened", |path| {
+                use std::os::unix::fs::PermissionsExt as _;
+                let other = path.with_extension("other");
+                std::fs::write(&other, "other\n").expect("writing another file");
+                std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000))
+                    .expect("taking every permission from it");
+                std::fs::rename(&other, path).expect("renaming it over the name");
+            }),
+        ];
+        let refused = "a conflict that published nothing".to_string();
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for writer in [Writer::Whole, Writer::Staged] {
+            for (what, give) in gives {
+                let arm = format!("the name given {what} before the open, {writer:?}");
+                let f = fixture();
+                let path = f.disk().join(FILE);
+                let judgment = judged(&f, &arm);
+                let given = Arc::new(Mutex::new(Vec::new()));
+                let observing = move_hooks::observe({
+                    let (root, path) = (f.root().to_path_buf(), path.clone());
+                    let given = Arc::clone(&given);
+                    // The pin opens the temporary's name first: the open
+                    // that follows the pin's number is the comparison's.
+                    let pinned = std::sync::atomic::AtomicBool::new(false);
+                    move |reached| {
+                        if reached.scope != root {
+                            return Ok(());
+                        }
+                        match reached.point {
+                            Point::PinNumber => pinned.store(true, Ordering::SeqCst),
+                            Point::EntryOpen if pinned.load(Ordering::SeqCst) => {
+                                let mut given = given.lock().unwrap();
+                                if given.is_empty() {
+                                    give(&path);
+                                }
+                                given.push(number_at_path(&path));
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    }
+                });
+                let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+                drop(observing);
+                let given = given.lock().unwrap().clone();
+                assert_eq!(
+                    given,
+                    [number_at_path(&path)],
+                    "{arm}: the name was given away once, between the look and the open, and the \
+                     entry it was given keeps it"
+                );
+                assert_eq!(
+                    temporaries(&f.disk().join("notes")),
+                    Vec::<String>::new(),
+                    "{arm}"
+                );
+                let answered = match &wrote {
+                    Err(WriteFailure {
+                        error: ChanError::WriteConflict { .. },
+                        published: Published::No,
+                    }) => refused.clone(),
+                    other => format!("{other:?}"),
+                };
+                answers.push((arm.clone(), answered));
+                expected.push((arm, refused.clone()));
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "what each write answered for a name given away before the comparison's open"
+        );
+    }
+
+    // The folder made unsearchable ahead of the comparison: the name cannot
+    // be looked at, which says nothing of what it holds. That failure is
+    // the write's own error, as it is for a judgment that compares no whole
+    // number, and no conflict.
+    #[cfg(unix)]
+    if !rustix::process::geteuid().is_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for writer in [Writer::Whole, Writer::Staged] {
+            let arm = format!("the folder made unsearchable before the look, {writer:?}");
+            let f = fixture();
+            let notes = f.disk().join("notes");
+            let judgment = judged(&f, &arm);
+            let observing = at_reach(f.root(), Point::PinNumber, 1, {
+                let notes = notes.clone();
+                move || {
+                    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o600))
+                        .expect("taking the search permission from the file's folder");
+                }
+            });
+            let wrote = write_numbered(&f.workspace, writer, FILE, judgment, "fresh\n");
+            drop(observing);
+            std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                matches!(
+                    wrote,
+                    Err(WriteFailure {
+                        error: ChanError::Io(_),
+                        published: Published::No,
+                    })
+                ),
+                "{arm}: {wrote:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(notes.join("a.md")).unwrap(),
+                TEXT,
+                "{arm}: the judged file keeps the name"
+            );
+        }
+    }
+}

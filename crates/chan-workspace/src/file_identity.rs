@@ -1504,7 +1504,8 @@ pub(crate) enum EntryAt {
 /// opens a name: the handle reads and writes nothing, asks no permission of
 /// the entry on Linux and Android, and never waits on it. The handle
 /// answered is the entry the look saw: an entry that changed between the
-/// look and the open is an error, never another entry's handle.
+/// look and the open is an error, never another entry's handle, and one
+/// [`changed_at_open`] tells from every other failure.
 pub(crate) fn open_entry_at(parent: &Dir, leaf: &OsStr) -> io::Result<EntryAt> {
     #[cfg(unix)]
     {
@@ -1528,12 +1529,11 @@ pub(crate) fn open_entry_at(parent: &Dir, leaf: &OsStr) -> io::Result<EntryAt> {
         let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        move_point!(EntryOpen)?;
         let handle = std::fs::File::from(openat(parent, leaf, flags, Mode::empty())?);
         let held = handle.metadata()?;
         if (held.dev(), held.ino()) != (node.dev, node.ino) {
-            return Err(io::Error::other(
-                "the entry at the name changed between its look and its open",
-            ));
+            return Err(io::Error::other(ChangedAtOpen));
         }
         Ok(if kind.is_dir() {
             EntryAt::Directory(handle)
@@ -1549,6 +1549,46 @@ pub(crate) fn open_entry_at(parent: &Dir, leaf: &OsStr) -> io::Result<EntryAt> {
     {
         let _ = (parent, leaf);
         Err(unsupported())
+    }
+}
+
+/// The error payload of [`open_entry_at`] for a name whose open found
+/// another entry than the one its look saw.
+#[cfg(unix)]
+#[derive(Debug)]
+struct ChangedAtOpen;
+
+#[cfg(unix)]
+impl std::fmt::Display for ChangedAtOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the entry at the name changed between its look and its open")
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for ChangedAtOpen {}
+
+/// Whether `error`, a failure of [`open_entry_at`], says that the name did
+/// not hold, by the open, the entry the look saw there: the open found
+/// another entry, or refused the name as a link, which the look saw none
+/// of. Either way the look itself succeeded, and the failure tells what
+/// the name holds; every other failure says nothing of it. Where the look
+/// and the open are one call, no failure is of this kind.
+pub(crate) fn changed_at_open(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        let refused_as_a_link = error
+            .raw_os_error()
+            .is_some_and(|code| names_a_symlink(rustix::io::Errno::from_raw_os_error(code)));
+        refused_as_a_link
+            || error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<ChangedAtOpen>())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
     }
 }
 

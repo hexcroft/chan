@@ -356,12 +356,16 @@ impl Landed {
     ///
     /// Beside that write, the temporary is pinned before its writable
     /// handle closes, by a second handle that reads and writes nothing and
-    /// is held through the rename and its syncs; then the name is looked at
-    /// once with no link followed, and the pin is dropped.
-    /// [`PublishedFile::number`] is that look's file number only where the
-    /// name then holds the pinned temporary. A pin that cannot be taken,
-    /// and a name another program gave another entry by that look, fail
-    /// nothing: the write is published and the number is `None`.
+    /// is held through the rename and its syncs. Then `rel` is walked once
+    /// more from the root with no link followed and its name is opened
+    /// once, and the pin is dropped. Where that handle is of the pinned
+    /// temporary, [`PublishedFile::number`] and [`PublishedFile::stat`]
+    /// are both read from it. A pin that cannot be taken, a step of that
+    /// look that fails, and a path that by that look leads to anything
+    /// else (another program's entry at the name, or another folder at the
+    /// path of the file's folder, renamed aside), fail nothing: the write
+    /// is published, the number is `None` and the stat is the one that
+    /// write answers.
     pub fn write_judged(
         workspace: &Workspace,
         rel: &str,
@@ -401,21 +405,23 @@ pub struct PublishedFile {
 }
 
 impl PublishedFile {
-    /// The stat of the file at the name, taken by the name after the
-    /// publication and its syncs, as the write without a number answers
-    /// it. It is of whatever file the name holds by then:
-    /// [`number`](Self::number) tells whether that is the file this call
-    /// wrote.
+    /// The stat of the file at the path after the publication and its
+    /// syncs. With a [`number`](Self::number) it is the stat of the file
+    /// this call wrote, read from the same handle as the number. With none
+    /// it is taken by the path, as the write without a number answers it,
+    /// and is of whatever file the path holds by then.
     pub fn stat(&self) -> &FileStat {
         &self.stat
     }
 
-    /// The whole number of the file the name held at the publication's one
-    /// look after its syncs, where that file was the temporary this
-    /// publication pinned before the rename: the file this call wrote, and
-    /// no file another program put at the name. `None` where the temporary
-    /// could not be pinned, and where the name held anything else by that
-    /// look; the write was published all the same.
+    /// The whole number of the file the path named at the publication's
+    /// last look, made from the root with no link followed after its syncs,
+    /// where that file was the temporary this publication pinned before the
+    /// rename: the file this call wrote, and no file another program put at
+    /// the name or under another folder at the path. `None` where the
+    /// temporary could not be pinned, where a step of that look failed,
+    /// and where the path led to anything else by it; the write was
+    /// published all the same.
     pub fn number(&self) -> Option<FileNumber> {
         self.number
     }
