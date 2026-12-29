@@ -2677,19 +2677,37 @@ impl RootedFs {
     ///    the handle it was read through answers the number its name
     ///    answered; and it lies in the root's volume itself, since a file
     ///    can be a mount point of its own.
-    /// 5. A second walk from the same root handle: every folder listed and
-    ///    numbered again, each number the one kept, and the file's name
-    ///    listed again and answering the number kept.
+    /// 5. A second walk from the same root handle: every folder listed,
+    ///    numbered and placed in the root's volume again, each number the
+    ///    one kept; the file's name listed again, then opened once with no
+    ///    link followed, that one handle answering the number kept and
+    ///    lying in the root's volume; and the root handle's volume read
+    ///    again, the one step 2 read.
     /// 6. The root's check again, and the root handle still the one taken.
+    ///
+    /// The second walk reads each volume from a handle it opened itself,
+    /// through the name as it stands by then. A mount put over a folder or
+    /// over the file since the first walk leaves the entry its number and
+    /// changes the mount its name leads through, and only such a handle
+    /// shows that. The root is another matter: both walks start at the
+    /// root handle, and a walk that starts at a handle never crosses a
+    /// mount put over that handle's own path, so no folder and no file is
+    /// reached through a mount put over the root's own path. What the
+    /// second read of the root handle's volume can find is that volume
+    /// answering differently, or not at all. Whether the root's path still
+    /// holds the directory the handle is, by its number, is the last
+    /// check's rule ([`root_moved`](Self::root_moved)).
     ///
     /// A name listed only in another spelling, a name that holds the wrong
     /// kind of entry, a folder or the file outside the root's volume, and a
     /// file a look cannot read as text are answered as soon as they are
-    /// found. A name that is not there is answered only after the root's
-    /// check passed again. Anything that fails, and two looks at one name
-    /// that disagree before the file is read, are a fault; a difference the
-    /// second walk or the last check finds is a change. No error is ever
-    /// answered as absence, and none as a file.
+    /// found. A name is not there only where its folder does not list it
+    /// and a look at it, made after that listing, finds nothing; that is
+    /// answered only after the root's check passed again. Anything that
+    /// fails, and two looks at one name that disagree before the file is
+    /// read, are a fault; a difference the second walk or the last check
+    /// finds is a change. No error is ever answered as absence, and none as
+    /// a file.
     ///
     /// Every directory handle the walks opened is dropped before the answer:
     /// a file read keeps the one handle it was read through.
@@ -2720,7 +2738,7 @@ impl RootedFs {
         let (dirs, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
         let leaf_name = std::ffi::OsStr::new(leaf);
 
-        let walked = self.walk_proved(&root, dirs, leaf, rel, Some(&root_domain));
+        let walked = self.walk_proved(&root, dirs, leaf, rel, &root_domain);
         let (way, numbers) = match walked {
             Ok(walked) => walked,
             Err(WalkEnd::Unproved(Unproved::Absent)) => {
@@ -2802,7 +2820,7 @@ impl RootedFs {
         if let Err(error) = move_point!(self.root(), rel, ObserveRewalk) {
             return failed(Unobserved::Fault, "walking to it again", error);
         }
-        match self.walk_proved(&root, dirs, leaf, rel, None) {
+        match self.walk_proved(&root, dirs, leaf, rel, &read.root.domain) {
             Ok((way, again)) => {
                 if again != numbers {
                     let how = "a folder on the way to it is another directory";
@@ -2815,11 +2833,33 @@ impl RootedFs {
                         return failed(Unobserved::Fault, doing, error);
                     }
                 };
-                match self.number_at(rel, || FileNumber::at(&folder, leaf_name)) {
-                    Ok(Some((again, EntryKind3::File))) if again == read.number => {}
+                // The name is opened, not only looked at: a mount put over
+                // the file since it was read leaves the name its number,
+                // and only a handle opened through the name tells where the
+                // name leads by now.
+                let closing = self.number_at(rel, || {
+                    use crate::file_identity::{open_entry_at, EntryAt};
+                    Ok(match open_entry_at(&folder, leaf_name)? {
+                        EntryAt::File(opened) => Some((FileNumber::of_handle(&opened)?, opened)),
+                        _ => None,
+                    })
+                });
+                let opened = match closing {
+                    Ok(Some((again, opened))) if again == read.number => opened,
                     Ok(_) => return differs(Unobserved::Changed, "its name holds another entry"),
                     Err(error) => {
                         return failed(Unobserved::Fault, "looking at its name again", error);
+                    }
+                };
+                match self.domain_at(rel, &opened) {
+                    Ok(domain) if same_domain(&read.root.domain, &domain) => {}
+                    Ok(_) => {
+                        let how = "its name leads to another volume than it was read in";
+                        return differs(Unobserved::Changed, how);
+                    }
+                    Err(error) => {
+                        let doing = "reading the volume its name leads to";
+                        return failed(Unobserved::Fault, doing, error);
                     }
                 }
             }
@@ -2827,6 +2867,17 @@ impl RootedFs {
             Err(WalkEnd::Unproved(_) | WalkEnd::Differs(_)) => {
                 let how = "the way to it is not what it was when it was read";
                 return differs(Unobserved::Changed, how);
+            }
+        }
+        match self.domain_at("", &*root) {
+            Ok(domain) if same_domain(&read.root.domain, &domain) => {}
+            Ok(_) => {
+                let how = "the workspace root answers another volume than it did before the read";
+                return differs(Unobserved::Changed, how);
+            }
+            Err(error) => {
+                let doing = "reading the volume that holds the workspace root again";
+                return failed(Unobserved::Fault, doing, error);
             }
         }
 
@@ -2866,18 +2917,20 @@ impl RootedFs {
     /// `dirs` to the name `leaf`, whose root-relative path is `rel`. Each
     /// folder passed has its name listed by exact spelling in its own
     /// folder ([`listed`](Self::listed)), its whole number proved
-    /// ([`passed_number`](Self::passed_number)) and, where `domain` is the
-    /// root's, its volume compared with it; then the name the walk ended
-    /// at, the leaf or a folder that is not there, is listed the same way.
-    /// `Ok` is every folder passed and proved and the leaf listed exactly:
-    /// the way, and each folder's number, nearest the root first.
+    /// ([`passed_number`](Self::passed_number)) and its volume, read from
+    /// the handle this walk passed it through, held to `domain`, the root's
+    /// ([`same_domain`]); then the name the walk ended at, the leaf or a
+    /// folder that is not there, is listed the same way, and a name its
+    /// folder does not list is looked at once more before it is answered
+    /// absent. `Ok` is every folder passed and proved and the leaf listed
+    /// exactly: the way, and each folder's number, nearest the root first.
     fn walk_proved(
         &self,
         root: &cap_std::fs::Dir,
         dirs: &str,
         leaf: &str,
         rel: &str,
-        domain: Option<&RawDomain>,
+        domain: &RawDomain,
     ) -> std::result::Result<(Way, Vec<FileNumber>), WalkEnd> {
         let way = self
             .pass_way(root, dirs)
@@ -2913,13 +2966,11 @@ impl RootedFs {
                     return Err(WalkEnd::Failed(doing, error));
                 }
             }
-            if let Some(root_domain) = domain {
-                let read = self.domain_at(prefix, &passed.dir).map_err(|error| {
-                    WalkEnd::Failed("reading the volume that holds a folder on the way", error)
-                })?;
-                if !same_domain(root_domain, &read) {
-                    return Err(WalkEnd::Unproved(Unproved::Domain));
-                }
+            let read = self.domain_at(prefix, &passed.dir).map_err(|error| {
+                WalkEnd::Failed("reading the volume that holds a folder on the way", error)
+            })?;
+            if !same_domain(domain, &read) {
+                return Err(WalkEnd::Unproved(Unproved::Domain));
             }
             named = Some((at, prefix));
             at = &passed.dir;
@@ -2938,14 +2989,17 @@ impl RootedFs {
         match (way.end, self.listed(at, named, next_rel, next)?) {
             (WayEnd::Whole, Listing::Exact) => Ok((way, numbers)),
             (_, Listing::Respelled) => Err(WalkEnd::Unproved(Unproved::Spelling)),
-            // Nothing has looked at the file's name yet: it is absent only
-            // where a look at the name agrees with the listing.
-            (WayEnd::Whole, Listing::Missing) => {
-                let name = std::ffi::OsStr::new(leaf);
-                match self.number_at(rel, || FileNumber::at(at, name)) {
+            // The listing lacks the name, the file's or a folder's the walk
+            // found nothing at: it is absent only where a look at the name,
+            // made after the listing, finds nothing either. A volume that
+            // holds two spellings equal shows the look an entry its listing
+            // spells another way.
+            (_, Listing::Missing) => {
+                let name = std::ffi::OsStr::new(next);
+                match self.number_at(next_rel, || FileNumber::at(at, name)) {
                     Ok(None) => Err(WalkEnd::Unproved(Unproved::Absent)),
                     Ok(Some(_)) => Err(WalkEnd::Differs(
-                        "its folder does not list its name, and the name holds an entry",
+                        "a name its folder does not list holds an entry",
                     )),
                     Err(error) => {
                         let doing = "looking at a name its folder does not list";
@@ -2953,7 +3007,6 @@ impl RootedFs {
                     }
                 }
             }
-            (_, Listing::Missing) => Err(WalkEnd::Unproved(Unproved::Absent)),
             (_, Listing::Exact) => Err(WalkEnd::Differs(
                 "a folder on the way held nothing and then was listed",
             )),
@@ -7315,9 +7368,11 @@ pub enum Unobserved {
     Fault,
     /// The tree changed while it was observed: after the file was read, a
     /// folder on the way or the file's name held another entry, another
-    /// spelling or nothing, or the workspace root's path held another
-    /// directory. For a first proof this is no observation; for a last
-    /// look at a file already proved it is a difference.
+    /// spelling or nothing, or led through a mount outside the root's
+    /// volume, or the root's volume answered differently, or the workspace
+    /// root's path held another directory. For a first proof this is no
+    /// observation; for a last look at a file already proved it is a
+    /// difference.
     Changed,
 }
 

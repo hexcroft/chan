@@ -925,6 +925,24 @@ fn arm_faults() {
         ),
         ("", Point::ObserveRootCheck, 1, "the root's first check"),
         ("", Point::ObserveRootCheck, 2, "the root's last check"),
+        (
+            "notes",
+            Point::DomainRead,
+            3,
+            "a folder's volume on the second walk",
+        ),
+        (
+            FILE,
+            Point::DomainRead,
+            2,
+            "the file's volume on the second walk",
+        ),
+        (
+            "",
+            Point::DomainRead,
+            6,
+            "the root's volume on the second walk",
+        ),
     ];
     for (item, point, nth, arm) in steps {
         let _failing = move_hooks::fail_at(f.root(), item, point, nth);
@@ -1504,6 +1522,178 @@ fn observations_walk_the_live_domain_and_recheck_the_registered_root() {
     arm_drift_while_observed();
     arm_injected_drift();
     arm_drift_between_observations();
+}
+
+/// What an observation of the fixture's file answers when, from its second
+/// walk on, every read of where `item` lives answers `domain`.
+fn saw_with_a_volume_fed_for_the_second_walk(
+    f: &Fixture,
+    item: &'static str,
+    domain: RawDomain,
+) -> Saw {
+    let root = f.root().to_path_buf();
+    let fed = Arc::new(Mutex::new(None));
+    let keep = Arc::clone(&fed);
+    let observing = at_reach(f.root(), Point::ObserveRewalk, 1, move || {
+        *keep.lock().unwrap() = Some(move_hooks::feed_domain(&root, item, domain.clone()));
+    });
+    let observed = f.observe(FILE);
+    drop(observing);
+    assert!(
+        fed.lock().unwrap().is_some(),
+        "the volume of `{item}` was fed between the walks"
+    );
+    saw(&observed)
+}
+
+/// Both walks of an observation read where each entry on the way lives: the
+/// folders, the file and the root. The second walk reads each again and
+/// holds it to the root's volume as the first walk read it. A mount put
+/// over a folder or over the file between the walks leaves the entry its
+/// device and inode and changes the mount its name leads through; the root
+/// is read through the handle both walks start at, whose volume can only
+/// answer differently. Each is a change.
+#[test]
+fn both_walks_of_an_observation_prove_the_live_domain() {
+    type Own = fn(&Fixture) -> RawDomain;
+    let arms: [(&str, &'static str, Own); 3] = [
+        ("a folder on the way", "notes", |f| {
+            let folder = cap_std::fs::Dir::open_ambient_dir(
+                f.disk().join("notes"),
+                cap_std::ambient_authority(),
+            )
+            .unwrap();
+            f.workspace.fs.domain_at("notes", &folder).unwrap()
+        }),
+        ("the file", FILE, |f| {
+            let file = std::fs::File::open(f.disk().join(FILE)).unwrap();
+            f.workspace.fs.domain_at(FILE, &file).unwrap()
+        }),
+        ("the root", "", root_domain),
+    ];
+    let mut unmoved = Vec::new();
+    let mut moved = Vec::new();
+    for (arm, item, own) in arms {
+        let f = fixture();
+        let own = own(&f);
+        let fed_its_own = saw_with_a_volume_fed_for_the_second_walk(&f, item, own.clone());
+        unmoved.push((arm, fed_its_own));
+        let fed_another_mount =
+            saw_with_a_volume_fed_for_the_second_walk(&f, item, elsewhere(&own));
+        moved.push((arm, fed_another_mount));
+    }
+    assert_eq!(
+        unmoved,
+        [
+            ("a folder on the way", Saw::Read),
+            ("the file", Saw::Read),
+            ("the root", Saw::Read),
+        ],
+        "each entry's own read, answered again on the second walk"
+    );
+    let changed = Saw::Unobserved(Unobserved::Changed);
+    assert_eq!(
+        moved,
+        [
+            ("a folder on the way", changed),
+            ("the file", changed),
+            ("the root", changed),
+        ],
+        "each entry's volume answering another mount on the second walk"
+    );
+}
+
+/// A folder on the way that is not there is answered absent only where its
+/// own folder does not list its name and a look at the name, made after
+/// that listing, finds nothing either: the rule of a file's own name, held
+/// at whichever name the walk ends at. An entry the look finds that the
+/// listing did not show, as a name the volume holds equal to another
+/// spelling of it gives, is two looks that disagree, and a look that fails
+/// is no answer.
+#[test]
+fn a_missing_folder_is_absent_only_where_a_look_agrees_with_its_listing() {
+    const GONE: &str = "notes/gone";
+    const UNDER: &str = "notes/gone/a.md";
+
+    /// What an observation of the file under the missing folder answers,
+    /// and how many times the folder's name was looked at; `step` runs
+    /// just before the first look.
+    fn observed(f: &Fixture, step: impl Fn() + Send + Sync + 'static) -> (Saw, usize) {
+        let root = f.root().to_path_buf();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&looks);
+        let observing = move_hooks::observe(move |reached| {
+            if reached.scope == root
+                && reached.point == Point::NumberRead
+                && reached.item == GONE
+                && count.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                step();
+            }
+            Ok(())
+        });
+        let observed = f.observe(UNDER);
+        drop(observing);
+        (saw(&observed), looks.load(Ordering::SeqCst))
+    }
+
+    let f = fixture();
+    let nothing_there = observed(&f, || {});
+    let look_fails = {
+        let _failing = move_hooks::fail_at(f.root(), GONE, Point::NumberRead, 1);
+        observed(&f, || {})
+    };
+    // The listing is over when the look is reached: a folder made here is
+    // what a look finds and its listing did not show.
+    let made_after_the_listing = {
+        let folder = f.disk().join(GONE);
+        observed(&f, move || std::fs::create_dir(&folder).unwrap())
+    };
+    assert_eq!(
+        [nothing_there, look_fails, made_after_the_listing],
+        [
+            (Saw::Unproved(Unproved::Absent), 1),
+            (Saw::Unobserved(Unobserved::Fault), 1),
+            (Saw::Unobserved(Unobserved::Fault), 1),
+        ],
+        "a folder nothing has, a look at its name that fails, and a folder made after its \
+         name was listed for: each answer, with the looks at the name"
+    );
+    assert!(f.disk().join(GONE).is_dir(), "the folder was made");
+    assert_saw(
+        &f.observe(UNDER),
+        Saw::Unproved(Unproved::Absent),
+        "observed afresh once the folder is there and holds nothing",
+    );
+
+    // Made after the walk found nothing at the name and before the name's
+    // folder is listed: a volume that tells spellings apart lists it.
+    let f = fixture();
+    let (root, folder) = (f.root().to_path_buf(), f.disk().join(GONE));
+    let listings = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&listings);
+    let observing = move_hooks::observe(move |reached| {
+        if reached.scope == root
+            && reached.point == Point::ObserveList
+            && reached.item == GONE
+            && count.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            std::fs::create_dir(&folder).unwrap();
+        }
+        Ok(())
+    });
+    let observed_listed = f.observe(UNDER);
+    drop(observing);
+    assert_saw(
+        &observed_listed,
+        Saw::Unobserved(Unobserved::Fault),
+        "a folder made between the walk and the listing of its name",
+    );
+    assert_eq!(
+        listings.load(Ordering::SeqCst),
+        1,
+        "the missing folder's name was listed for once"
+    );
 }
 
 /// The seam every number read ends in answers for the scope open on its own
