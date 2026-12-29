@@ -335,7 +335,18 @@ fn move_intents_encode_in_declared_key_sequence_with_null_uuid() {
         vec![Some(Landed {
             len: 6,
             sha256: sha(b"hello\n"),
-            version: Some(3)
+            version: Some(3),
+            stamp: Stamp {
+                dev: Some(38),
+                id: "258".to_string(),
+            },
+            rooted: true,
+            root: Some(RootFields {
+                fs: "btrfs".to_string(),
+                root_id: "256".to_string(),
+                volume: RootVolume::Fsid([3_405_691_582, 4_277_009_102]),
+                subvol: Some(256),
+            }),
         })]
     );
     assert_eq!(

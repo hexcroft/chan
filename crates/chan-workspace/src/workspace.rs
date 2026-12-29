@@ -63,6 +63,7 @@ pub use removal::{
 
 #[path = "workspace_move.rs"]
 mod moving;
+pub use moving::{Observed, Proof};
 
 /// Canonical editable-content threshold. It caps new `write_text` content,
 /// buffered editor opens, and incremental indexing; the server reports this

@@ -6,11 +6,14 @@ use std::sync::Arc;
 
 use super::Workspace;
 use crate::error::{ChanError, Result};
-use crate::file_identity::{open_entry_at, EntryAt, Opened};
+use crate::file_identity::{open_entry_at, EntryAt, FileJudgment, FileNumber, Opened};
 use crate::fs_ops::{self, map_cap_err};
-use crate::move_intent::MoveStore;
-use crate::move_volume::{classify_walks, Classified, MoveArm, MoveClass, RawDomain};
-use crate::rooted_fs::{RootedFs, Way, WayEnd};
+use crate::move_intent::{Landed, MoveStore};
+use crate::move_volume::{
+    classify_walks, root_matches, stamp_proves, Classified, MoveArm, MoveClass, RawDomain,
+    RootFields,
+};
+use crate::rooted_fs::{Observation, RootedFs, Unobserved, Unproved, Way, WayEnd};
 
 impl Workspace {
     /// The records of this workspace's moves, kept in its editor store
@@ -154,3 +157,200 @@ fn passed_domains(fs: &RootedFs, dirs: &str, way: &Way) -> Result<Option<Vec<Raw
         .collect::<Result<Vec<_>>>()
         .map(Some)
 }
+
+impl Landed {
+    /// Observe the regular file at `path`, a root-relative path of
+    /// `workspace`: read it whole and prove which file it is.
+    ///
+    /// The observation walks from the workspace root to the file twice, by
+    /// each name's exact spelling and with no link followed, once before the
+    /// file is read and once after. On each walk every folder on the way,
+    /// and then the file's own name, must be listed by its folder byte for
+    /// byte, and must answer the same file number by its name and through
+    /// the handle the walk holds. Every folder and the file itself must lie
+    /// in the root's own volume, and the path the root is registered at
+    /// must hold the directory that was opened, before the first walk and
+    /// after the second. The file is read as [`Workspace::look`] reads one:
+    /// whole, through one handle, within a look's bound, as text.
+    ///
+    /// The call changes nothing and syncs nothing. What it found is the
+    /// value's to tell ([`Observed`]): the file as read, why the path
+    /// vouches for no file, or why nothing could be observed. A path that
+    /// does not validate is not observed. The value keeps the one handle
+    /// the file was read through and no directory handle.
+    pub fn observe(workspace: &Workspace, path: &str) -> Observed {
+        let fs = &workspace.fs;
+        let (rel, observation) = match fs_ops::validate_rel(path) {
+            Ok(validated) => {
+                let rel = fs_ops::rel_path_text(&validated);
+                let observation = fs.observe_named(&rel);
+                (rel, observation)
+            }
+            Err(error) => {
+                let unobserved = Observation::Unobserved(Unobserved::Fault, error);
+                (path.to_string(), unobserved)
+            }
+        };
+        Observed { rel, observation }
+    }
+}
+
+/// What one observation of a file's path found ([`Landed::observe`]): the
+/// file as it was read, or why there is none to vouch for.
+///
+/// A value that read a file keeps the handle the file was read through for
+/// as long as it lives, so the file's number is given to no other file
+/// meanwhile. On Windows that handle may keep a folder above the file from
+/// being renamed: drop the value before renaming one.
+pub struct Observed {
+    /// The path observed: root-relative as a validated path is spelled, or
+    /// as it was given where it does not validate.
+    rel: String,
+    observation: Observation,
+}
+
+/// Whether a live file is the one a vouched image is of
+/// ([`Observed::against`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// The observation read the very entry the image names, under the root
+    /// the image was recorded under, with the image's length and bytes.
+    Proved,
+    /// The observation was made and does not prove the image, and why.
+    Unproved(Unproved),
+    /// No observation was made, and why. [`Unobserved::Changed`] is no
+    /// observation where a first proof is wanted, and a difference where
+    /// the file had been proved before: the caller knows which it asked.
+    Unobserved(Unobserved),
+}
+
+impl Observed {
+    /// Check that the path `workspace`'s root is registered at still holds
+    /// the directory the workspace opened: the root still answers, and the
+    /// path's file number, read now with no link followed at its last
+    /// component, is the one read from the root's handle at its open.
+    /// Another directory at the path, anything else there and nothing
+    /// there are [`ChanError::WorkspaceRootMissing`]; a mount that does not
+    /// answer is [`ChanError::RootUnavailable`]; a read that fails is an
+    /// error too, never `Ok`. Nothing is changed.
+    pub fn root_stands(workspace: &Workspace) -> Result<()> {
+        workspace.fs.root_stands()
+    }
+
+    /// Whether the file this observation read is the one `vouched` is of.
+    ///
+    /// [`Proof::Proved`] asks all of: the root `vouched` was recorded under
+    /// is the live root (its filesystem's name, the root directory's inode
+    /// or file id, the volume's own identity and its subvolume); the record
+    /// put the file on its own root's device; the file read is on the live
+    /// root's device or volume and has the recorded inode, or the recorded
+    /// file id in all its 128 bits; and it holds the recorded length and
+    /// bytes. No device number is compared across the record and the live
+    /// tree, since a device number does not outlive a restart. The same
+    /// entry with another length or other bytes is [`Unproved::Bytes`]; any
+    /// other entry, and an image of another root, is
+    /// [`Unproved::Identity`]. An observation that read no file answers
+    /// what it found instead.
+    pub fn against(&self, vouched: &Landed) -> Proof {
+        let read = match &self.observation {
+            Observation::Read(read) => read,
+            Observation::Unproved(why) => return Proof::Unproved(*why),
+            Observation::Unobserved(why, _) => return Proof::Unobserved(*why),
+        };
+        let root = &read.root;
+        let rooted = vouched
+            .root
+            .as_ref()
+            .is_some_and(|recorded| root_matches(recorded, &root.domain, &root.number));
+        if !rooted || !stamp_proves(&vouched.stamp, vouched.rooted, &read.number, &root.number) {
+            return Proof::Unproved(Unproved::Identity);
+        }
+        if read.stat.size != vouched.size() || read.sha256 != vouched.sha256() {
+            return Proof::Unproved(Unproved::Bytes);
+        }
+        Proof::Proved
+    }
+
+    /// The judgment of the file this observation read, for a write that
+    /// replaces it only while the path still names it: strict, so a rewrite
+    /// in place, a rename and a link since the read all refuse the write,
+    /// and held to the file's whole number at the write's last look, so
+    /// another file at the name refuses it whatever its length, times and
+    /// bytes. It keeps a clone of the handle the file was read through,
+    /// made here. An observation that read no file has none to judge, and
+    /// the error says what it found; a clone that fails is the error.
+    pub fn judgment(&self) -> Result<FileJudgment> {
+        let rel = &self.rel;
+        match &self.observation {
+            Observation::Read(read) => {
+                let handle = read.file.try_clone().map_err(|error| {
+                    let context = format!("cloning the handle {rel} was read through");
+                    ChanError::io_with_context(error, context)
+                })?;
+                Ok(FileJudgment::of_read(handle.into_std(), read.id))
+            }
+            Observation::Unproved(why) => Err(ChanError::Io(format!(
+                "no file to judge at {rel}: its observation found {}",
+                found(*why)
+            ))),
+            Observation::Unobserved(_, error) => Err(ChanError::Io(format!(
+                "no file to judge at {rel}: it was not observed: {error}"
+            ))),
+        }
+    }
+
+    /// The file number of the file this observation read, or `None` where
+    /// it read none.
+    pub fn number(&self) -> Option<FileNumber> {
+        match &self.observation {
+            Observation::Read(read) => Some(read.number),
+            _ => None,
+        }
+    }
+
+    /// The file this observation read as an image no record vouches for:
+    /// its length, its digest, no version, and the entry and the root it
+    /// was read as. A later observation proves that image as it proves a
+    /// recorded one ([`against`](Self::against)). On a volume a move record
+    /// cannot name, the image is of no root and nothing proves it. `None`
+    /// where the observation read no file.
+    pub fn evidence(&self) -> Option<Landed> {
+        let Observation::Read(read) = &self.observation else {
+            return None;
+        };
+        let root = &read.root;
+        Some(Landed::read(
+            read.stat.size,
+            read.sha256,
+            read.number.stamp(),
+            read.number.device() == root.number.device(),
+            RootFields::live(&root.domain, &root.number),
+        ))
+    }
+
+    /// The bytes of the file this observation read, unchanged, or `None`
+    /// where it read none.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match &self.observation {
+            Observation::Read(read) => Some(&read.bytes),
+            _ => None,
+        }
+    }
+}
+
+/// What an observation that vouches for no file found, in words.
+fn found(why: Unproved) -> &'static str {
+    match why {
+        Unproved::Spelling => "the name only in another spelling",
+        Unproved::Kind => "an entry of another kind",
+        Unproved::Domain => "an entry outside the root's volume",
+        Unproved::Identity => "another file",
+        Unproved::Bytes => "other bytes",
+        Unproved::Absent => "nothing",
+        Unproved::CannotBeRead => "a file a look does not read",
+    }
+}
+
+#[cfg(test)]
+#[path = "workspace_move_tests.rs"]
+mod tests;

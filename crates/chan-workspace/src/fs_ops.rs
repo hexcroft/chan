@@ -1848,6 +1848,12 @@ fn current_file_mtime_ns(dir: &cap_std::fs::Dir, name: &Path) -> Option<i64> {
 /// at the name, if one is; the temporary is removed. Those refusals publish
 /// nothing ([`Published::No`]); a failed rename may have
 /// ([`Published::Unknown`]).
+///
+/// A judgment of an observed read ([`FileJudgment::of_read`]) is held to
+/// one thing more at that last look: the name must answer the whole file
+/// number the judgment's own handle answers, both read here with no link
+/// followed. A number that differs, a name that holds nothing and a read
+/// that fails are the same conflict, and publish nothing.
 fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     judgment: FileJudgment,
@@ -1865,6 +1871,18 @@ fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         return Err(WriteFailure::none(ChanError::WriteConflict {
             current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
         }));
+    }
+    // A judgment of an observed read also asks that the name hold the very
+    // entry its handle keeps, by their whole numbers, each read now. The
+    // handle is still open, so that number is no other file's.
+    if let Some(held) = judgment.held_number() {
+        let named = crate::file_identity::FileNumber::at(parent, leaf);
+        if !matches!((held, named), (Ok(held), Ok(Some((named, _)))) if held == named) {
+            drop(tmp);
+            return Err(WriteFailure::none(ChanError::WriteConflict {
+                current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
+            }));
+        }
     }
     drop(judgment);
     #[cfg(all(test, target_os = "linux"))]

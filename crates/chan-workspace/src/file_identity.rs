@@ -321,6 +321,193 @@ impl FileNumber {
     pub(crate) fn from_id_info(serial: u64, id: [u8; 16]) -> Self {
         Self(Number::Windows { serial, id })
     }
+
+    /// The number of the entry the open handle `handle` is, read from the
+    /// handle itself: the entry the handle holds whatever has its name now.
+    /// Unix reads the handle's `fstat`; Windows its `FileIdInfo`, the whole
+    /// 128-bit id.
+    pub(crate) fn of_handle(handle: &impl Opened) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let stat = rustix::fs::fstat(handle)?;
+            Ok(seen_number(Self::unix(
+                widened(stat.st_dev),
+                widened(stat.st_ino),
+            )))
+        }
+        #[cfg(windows)]
+        {
+            Ok(seen_number(windows::number_of(handle)?))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = handle;
+            Err(unsupported())
+        }
+    }
+
+    /// The number and the kind of the entry `leaf` names in `parent` now,
+    /// with no link followed: a link is itself the entry, of the kind
+    /// [`EntryKind3::Other`]. `Ok(None)` is a name that holds nothing; any
+    /// other failure of the look is the error. Unix looks at the name
+    /// (`lstat`); Windows opens it for its metadata alone, sharing
+    /// everything, the reparse point itself.
+    pub(crate) fn at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<(Self, EntryKind3)>> {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            let meta = match parent.symlink_metadata(leaf) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let kind = meta.file_type();
+            Ok(Some((
+                seen_number(Self::unix(meta.dev(), meta.ino())),
+                EntryKind3::of(kind.is_dir(), kind.is_file()),
+            )))
+        }
+        #[cfg(windows)]
+        {
+            let Some(file) = absent_as_none(windows::open(parent, leaf))? else {
+                return Ok(None);
+            };
+            let (number, kind) = windows::numbered(&file)?;
+            Ok(Some((seen_number(number), kind)))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (parent, leaf);
+            Err(unsupported())
+        }
+    }
+
+    /// [`at`](Self::at) for the last component of `path`, a path this
+    /// process resolves from where it stands: the links before the last
+    /// component are followed, a link at it is not.
+    pub(crate) fn at_path(path: &std::path::Path) -> io::Result<Option<(Self, EntryKind3)>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = match std::fs::symlink_metadata(path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let kind = meta.file_type();
+            Ok(Some((
+                seen_number(Self::unix(meta.dev(), meta.ino())),
+                EntryKind3::of(kind.is_dir(), kind.is_file()),
+            )))
+        }
+        #[cfg(windows)]
+        {
+            let Some(file) = absent_as_none(windows::open_path(path))? else {
+                return Ok(None);
+            };
+            let (number, kind) = windows::numbered(&file)?;
+            Ok(Some((seen_number(number), kind)))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Err(unsupported())
+        }
+    }
+
+    /// The number as a move record spells an entry's: the device and the
+    /// inode in decimal for the Unix shape; no device, the volume being the
+    /// record's own, and the id as 32 lowercase hex digits for the Windows
+    /// shape.
+    pub(crate) fn stamp(&self) -> crate::move_intent::Stamp {
+        match self.0 {
+            Number::Unix { dev, ino } => crate::move_intent::Stamp {
+                dev: Some(dev),
+                id: ino.to_string(),
+            },
+            Number::Windows { id, .. } => crate::move_intent::Stamp {
+                dev: None,
+                id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
+            },
+        }
+    }
+
+    /// What says which volume the entry is on: the device of the Unix
+    /// shape, the volume serial number of the Windows shape.
+    pub(crate) fn device(&self) -> u64 {
+        match self.0 {
+            Number::Unix { dev, .. } => dev,
+            Number::Windows { serial, .. } => serial,
+        }
+    }
+
+    /// Test-only: this number with `delta` added to its device, where it is
+    /// of the Unix shape; a number of the Windows shape is itself.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn shifted(self, delta: u64) -> Self {
+        match self.0 {
+            Number::Unix { dev, ino } => Self::unix(dev.wrapping_add(delta), ino),
+            Number::Windows { .. } => self,
+        }
+    }
+}
+
+/// What kind of entry a name holds, as a look that reads its number tells
+/// it ([`FileNumber::at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryKind3 {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// A link, a reparse point or a special file.
+    Other,
+}
+
+#[cfg(any(unix, windows))]
+impl EntryKind3 {
+    fn of(directory: bool, file: bool) -> Self {
+        if directory {
+            Self::Directory
+        } else if file {
+            Self::File
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// A number a reader just read, as the test seam of a move answers it for
+/// the scope open on this thread (`move_hooks`), and the number itself in a
+/// build without the seam. Every reader of a live number ends here, so a
+/// number fed or renumbered for a path is what each of them answers for it.
+#[cfg(any(unix, windows))]
+fn seen_number(read: FileNumber) -> FileNumber {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        crate::move_hooks::seen_number(read)
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        read
+    }
+}
+
+/// A device or an inode number of the platform's `stat`, whatever its width
+/// and sign there, as `std` widens it for its metadata.
+#[cfg(unix)]
+fn widened(number: impl Into<i128>) -> u64 {
+    number.into() as u64
+}
+
+/// An open of a name whose failure to find anything there is no error.
+#[cfg(windows)]
+fn absent_as_none(opened: io::Result<std::fs::File>) -> io::Result<Option<std::fs::File>> {
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 impl std::fmt::Display for FileNumber {
@@ -361,6 +548,9 @@ pub struct FileJudgment {
     id: FileId,
     /// Whether a later look must also find the judged change time.
     strict: bool,
+    /// Whether the last look before a publication must also find, at the
+    /// name, the whole number this judgment's own handle answers then.
+    full: bool,
     _handle: std::fs::File,
 }
 
@@ -373,6 +563,24 @@ impl FileJudgment {
         Self {
             id,
             strict: false,
+            full: false,
+            _handle: handle,
+        }
+    }
+
+    /// The judgment of the file an observation read: `handle` is a clone of
+    /// the handle the bytes were read through and `id` the identity taken
+    /// from that handle before the first byte. It is strict
+    /// ([`strict`](Self::strict)), and a publication it guards also compares
+    /// whole numbers at its last look ([`held_number`](Self::held_number)):
+    /// the name must hold the very entry this handle keeps, by the device
+    /// and inode on Unix and by the volume serial number and all 128 bits of
+    /// the file id on Windows, where the identity alone compares 64.
+    pub(crate) fn of_read(handle: std::fs::File, id: FileId) -> Self {
+        Self {
+            id,
+            strict: true,
+            full: true,
             _handle: handle,
         }
     }
@@ -418,6 +626,15 @@ impl FileJudgment {
         } else {
             self.id.same_file_unwritten(current)
         }
+    }
+
+    /// The whole number of the judged file, read now from the judgment's
+    /// own handle, for a judgment that compares whole numbers
+    /// ([`of_read`](Self::of_read)); `None` for any other. While the handle
+    /// is open its number is given to no other file, so a name that answers
+    /// the same number holds the judged file.
+    pub(crate) fn held_number(&self) -> Option<io::Result<FileNumber>> {
+        self.full.then(|| FileNumber::of_handle(&self._handle))
     }
 
     /// The judged file's metadata now, read from the judgment's own handle
@@ -696,6 +913,7 @@ pub(crate) fn reopen(
             Some(FileJudgment {
                 id,
                 strict: false,
+                full: false,
                 _handle: file,
             })
         }
@@ -751,6 +969,7 @@ pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged
             Some(id) => Ok(FileJudgment {
                 id,
                 strict: false,
+                full: false,
                 _handle: handle,
             }),
             None => Err(Unjudged::Special(crate::fs_ops::describe_file_kind(
@@ -764,6 +983,7 @@ pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged
         Ok(FileJudgment {
             id,
             strict: false,
+            full: false,
             _handle: handle,
         })
     }
@@ -1348,30 +1568,93 @@ mod windows {
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
     const SHARE_ALL: u32 = 7;
 
-    /// Open `leaf` in `parent` for its metadata only. No access right is
-    /// asked for and every sharing mode is granted, so the handle refuses no
-    /// other program's open, write, rename or delete while it is held.
-    /// `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, not its target,
-    /// and `FILE_FLAG_BACKUP_SEMANTICS` lets a directory open, so each can
-    /// be told from a file instead of failing the open.
+    /// Open `leaf` in `parent` for its metadata only, by the path of
+    /// `parent`'s handle and the leaf ([`open_path`]).
     pub(super) fn open(parent: &Dir, leaf: &OsStr) -> io::Result<std::fs::File> {
-        use std::os::windows::fs::OpenOptionsExt as _;
         let mut path = crate::no_replace::handle_path(parent)?;
         path.push(leaf);
+        open_path(&path)
+    }
+
+    /// Open the last component of `path` for its metadata only. No access
+    /// right is asked for and every sharing mode is granted, so the handle
+    /// refuses no other program's open, write, rename or delete while it is
+    /// held. `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, not its
+    /// target, and `FILE_FLAG_BACKUP_SEMANTICS` lets a directory open, so
+    /// each can be told from a file instead of failing the open.
+    pub(super) fn open_path(path: &std::path::Path) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt as _;
         std::fs::OpenOptions::new()
             .access_mode(0)
             .share_mode(SHARE_ALL)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
+    }
+
+    /// The whole number of the entry the handle `file` is: the serial
+    /// number of its volume and its 128-bit file id (`FileIdInfo`).
+    pub(super) fn number_of(file: &impl AsRawHandle) -> io::Result<super::FileNumber> {
+        // SAFETY: an all-zero `FILE_ID_INFO` is a valid value of the
+        // plain-data struct the call fills.
+        let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+        let size =
+            u32::try_from(std::mem::size_of::<FILE_ID_INFO>()).expect("FILE_ID_INFO is 24 bytes");
+        // SAFETY: the handle stays open for the borrow of `file`, and `info`
+        // is writable for `size` bytes, the size of the class asked for.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size,
+            )
+        };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(super::FileNumber::from_id_info(
+            info.VolumeSerialNumber,
+            info.FileId.Identifier,
+        ))
+    }
+
+    /// The whole number of the entry the handle `file` is, and its kind
+    /// from the handle's attributes (`FileBasicInfo`): a reparse point is a
+    /// link of some kind, whatever else its attributes say.
+    pub(super) fn numbered(
+        file: &impl AsRawHandle,
+    ) -> io::Result<(super::FileNumber, super::EntryKind3)> {
+        // SAFETY: an all-zero `FILE_BASIC_INFO` is a valid value of the
+        // plain-data struct the call fills.
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let size = u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>())
+            .expect("FILE_BASIC_INFO is a few dozen bytes");
+        // SAFETY: the handle stays open for the borrow of `file`, and `basic`
+        // is writable for `size` bytes, the size of the class asked for.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::from_mut(&mut basic).cast(),
+                size,
+            )
+        };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let reparse = basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        let directory = basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let kind = super::EntryKind3::of(directory && !reparse, !directory && !reparse);
+        Ok((number_of(file)?, kind))
     }
 
     fn information(file: &impl AsRawHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {

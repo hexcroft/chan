@@ -190,6 +190,7 @@ pub use rooted_fs::{CopyFolder, CopySource, StagedCopy};
 pub use rooted_fs::{
     FolderKept, FolderRemoval, MadeFolder, MissingFolders, OpenStage, OwnedFolder,
 };
+pub use rooted_fs::{Unobserved, Unproved};
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
 pub use trash::{TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
@@ -214,6 +215,7 @@ pub use workspace::{
     TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath, WorkspaceReadiness, WritableFile,
     WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
+pub use workspace::{Observed, Proof};
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,
     WorkspaceEntityMatchClass, WorkspaceGraphFileClass, WorkspaceGraphNode, WorkspaceRelationship,

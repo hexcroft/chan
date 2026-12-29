@@ -30,6 +30,7 @@ use sha2::{Digest as _, Sha256};
 use crate::error::Result;
 use crate::file_identity::FileNumber;
 use crate::fs_ops;
+use crate::move_volume::{RootFields, RootVolume};
 use crate::sidecar_store::{Outcome, SidecarStore, StrictRead};
 use crate::workspace::RECOVERY_RECORD_LIMIT;
 
@@ -191,10 +192,10 @@ struct ParentsWire {
 /// a record of the Unix shape; no device and a 128-bit file id as 32 hex
 /// digits in one of the Windows shape, whose volume is its identity's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Stamp {
+pub(crate) struct Stamp {
     #[serde(with = "decimal_opt")]
-    dev: Option<u64>,
-    id: String,
+    pub(crate) dev: Option<u64>,
+    pub(crate) id: String,
 }
 
 impl Stamp {
@@ -626,20 +627,35 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
         return Err("a name beside or between is not one path component");
     }
 
+    let root = root_of(identity);
     let mut landed = Vec::with_capacity(lineages.len());
     for lineage in lineages {
         landed.push(match &lineage.landed {
             None => None,
             Some(image) => {
-                let sealed =
-                    source_of(&lineage.path).map(|source| (&source.id, source.len, &source.sha256));
+                let source = source_of(&lineage.path);
+                let sealed = source.map(|source| (&source.id, source.len, &source.sha256));
                 if sealed != Some((&image.id, image.len, &image.sha256)) {
                     return Err("a landed image is not what its source entry holds");
                 }
+                // The image is stamped as its source entry is, and the
+                // shape of every source's stamp was asked above.
+                let dev = source.and_then(|source| source.dev);
                 Some(Landed {
                     len: image.len,
                     sha256: unhex(&image.sha256).ok_or(DIGEST)?,
                     version: image.version,
+                    stamp: Stamp {
+                        dev,
+                        id: image.id.clone(),
+                    },
+                    rooted: match identity {
+                        IdentityWire::Unix(unix) => dev == Some(unix.root_dev),
+                        // A stamp of this shape has no volume of its own:
+                        // it is on the one the record's serial number names.
+                        IdentityWire::Windows(_) => true,
+                    },
+                    root: root.clone(),
                 })
             }
         });
@@ -672,6 +688,37 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
         }
     }
     Ok(landed)
+}
+
+/// The root a record's identity names ([`RootFields`]), or `None` for a
+/// record of the Unix shape that names no volume, by neither an fsid nor a
+/// UUID: no live root is ever that record's.
+fn root_of(identity: &IdentityWire) -> Option<RootFields> {
+    match identity {
+        IdentityWire::Unix(unix) => {
+            let word = |word: &String| u32::try_from(decimal::parse(word)?).ok();
+            let volume = match (&unix.volume.fsid, &unix.volume.uuid) {
+                (Some([low, high]), None) => RootVolume::Fsid([word(low)?, word(high)?]),
+                (None, Some(uuid)) => RootVolume::Uuid(uuid.clone()),
+                _ => return None,
+            };
+            Some(RootFields {
+                fs: unix.fs.clone(),
+                root_id: unix.root_ino.to_string(),
+                volume,
+                subvol: unix.subvol,
+            })
+        }
+        IdentityWire::Windows(windows) => Some(RootFields {
+            fs: windows.fs.clone(),
+            root_id: windows.root_id.clone(),
+            volume: RootVolume::Guid {
+                guid: windows.volume_guid.clone(),
+                serial: windows.serial,
+            },
+            subvol: None,
+        }),
+    }
 }
 
 fn held_of(bytes: &[u8]) -> std::result::Result<HeldMove, &'static str> {
@@ -782,11 +829,22 @@ impl MoveIntent {
 
 /// A file a move landed, as its record vouches for it: how long it is, what
 /// it holds, and which version of its document's history those bytes are.
+/// It also keeps which entry of which workspace root the record says the
+/// file was, which an observation of the file's path compares with the live
+/// file ([`Observed::against`](crate::Observed::against)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Landed {
     len: u64,
     sha256: [u8; 32],
     version: Option<u64>,
+    /// The file's number as the record spells it.
+    pub(crate) stamp: Stamp,
+    /// Whether the record puts the file on the device of its own root. An
+    /// image that is not proves no live file.
+    pub(crate) rooted: bool,
+    /// The root the record was written under, or `None` where the record
+    /// names no volume, which no live root matches.
+    pub(crate) root: Option<RootFields>,
 }
 
 impl Landed {
@@ -804,6 +862,26 @@ impl Landed {
     /// where they equal none.
     pub fn version(&self) -> Option<u64> {
         self.version
+    }
+
+    /// A file as an observation just read it, which no record vouches for:
+    /// `len` bytes with the digest `sha256`, of no version, with the number
+    /// and the root the observation found it under.
+    pub(crate) fn read(
+        len: u64,
+        sha256: [u8; 32],
+        stamp: Stamp,
+        rooted: bool,
+        root: Option<RootFields>,
+    ) -> Self {
+        Self {
+            len,
+            sha256,
+            version: None,
+            stamp,
+            rooted,
+            root,
+        }
     }
 }
 

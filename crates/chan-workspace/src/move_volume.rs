@@ -12,7 +12,8 @@
 
 use std::io;
 
-use crate::file_identity::Opened;
+use crate::file_identity::{FileNumber, Opened};
+use crate::move_intent::Stamp;
 
 /// The `f_type` of ext2, ext3 and ext4.
 const EXT4_MAGIC: i64 = 0xEF53;
@@ -315,6 +316,115 @@ fn witnessable(root: &RawDomain, from: &[RawDomain], to: &[RawDomain]) -> bool {
         RawDomain::Windows { .. } => true,
         RawDomain::Other => false,
     }
+}
+
+/// What a move record says of the workspace root it was written under: the
+/// root half of the record's identity, with no device in it, since a device
+/// number does not outlive a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RootFields {
+    /// The record's name for the root's filesystem ([`label`]).
+    pub(crate) fs: String,
+    /// The root directory's inode in decimal, or its 128-bit file id as 32
+    /// lowercase hex digits: as a record's stamp spells an entry.
+    pub(crate) root_id: String,
+    /// What names the root's volume.
+    pub(crate) volume: RootVolume,
+    /// The subvolume that holds the root, where the record has one.
+    pub(crate) subvol: Option<u64>,
+}
+
+/// What names a volume in a move record, by the platform that wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RootVolume {
+    /// Linux: the two words of the filesystem id.
+    Fsid([u32; 2]),
+    /// macOS: the volume's UUID in lowercase, as five groups of hex digits
+    /// with hyphens between.
+    Uuid(String),
+    /// Windows: the volume's GUID, spelled as
+    /// [`RawDomain::Windows`] spells it, and its serial number.
+    Guid { guid: String, serial: u64 },
+}
+
+impl RootFields {
+    /// What a record written now would say of the live root: `root` is the
+    /// read of the root's domain and `root_number` the root directory's
+    /// number. `None` where a record cannot name this root: its filesystem
+    /// has no [`label`], or its volume answered no identity.
+    pub(crate) fn live(root: &RawDomain, root_number: &FileNumber) -> Option<Self> {
+        let (volume, subvol) = match root {
+            RawDomain::Linux { fsid, subvol, .. } => (RootVolume::Fsid(*fsid), *subvol),
+            RawDomain::Mac { volume_uuid, .. } => {
+                (RootVolume::Uuid(uuid_text(volume_uuid.as_ref()?)), None)
+            }
+            RawDomain::Windows {
+                volume_guid,
+                serial,
+                ..
+            } => {
+                let guid = volume_guid.clone()?;
+                (
+                    RootVolume::Guid {
+                        guid,
+                        serial: *serial,
+                    },
+                    None,
+                )
+            }
+            RawDomain::Other => return None,
+        };
+        Some(Self {
+            fs: label(root)?.to_string(),
+            root_id: root_number.stamp().id,
+            volume,
+            subvol,
+        })
+    }
+}
+
+/// A UUID as a move record spells it: lowercase hex digits in groups of 8,
+/// 4, 4, 4 and 12, with hyphens between.
+fn uuid_text(uuid: &[u8; 16]) -> String {
+    let mut text = String::with_capacity(36);
+    for (at, byte) in uuid.iter().enumerate() {
+        if matches!(at, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// Whether the live root is the one a record was written under: `recorded`
+/// is the record's root half, `root` the read of the live root's domain and
+/// `root_number` the live root directory's number. Every recorded field
+/// must be the live root's: the filesystem's name, the root's inode or file
+/// id, the volume's filesystem id, UUID, or GUID and serial number, and the
+/// subvolume, present on both sides or on neither. No device is compared.
+pub(crate) fn root_matches(
+    recorded: &RootFields,
+    root: &RawDomain,
+    root_number: &FileNumber,
+) -> bool {
+    RootFields::live(root, root_number).is_some_and(|live| live == *recorded)
+}
+
+/// Whether the live entry numbered `live` is the one a record stamped as
+/// `recorded`, under a live root numbered `live_root`. The rule is relative
+/// to the root, because a device number does not outlive a restart: the
+/// record must put the entry on the device of its own root (`rooted`), the
+/// live entry must be on the device, or the volume, of the live root, and
+/// the inode, or the whole 128-bit file id, must be the recorded one. A
+/// recorded device is never compared with a live one. Whether the live root
+/// is the record's root is [`root_matches`]'s to say.
+pub(crate) fn stamp_proves(
+    recorded: &Stamp,
+    rooted: bool,
+    live: &FileNumber,
+    live_root: &FileNumber,
+) -> bool {
+    rooted && live.device() == live_root.device() && live.stamp().id == recorded.id
 }
 
 /// The failure of one call to the system, named for the call.

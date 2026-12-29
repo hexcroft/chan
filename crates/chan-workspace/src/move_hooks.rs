@@ -15,6 +15,9 @@
 //!   [`Point::Store`], the store's root their scope.
 //! - A feed replaces one raw observation ahead of the code that judges it:
 //!   [`feed_domain`] is what a read of the volume at one path answers.
+//!   [`feed_number`] is what a read of the file number at one path answers,
+//!   and [`renumber`] moves the device of every read under a root, as a
+//!   restart may.
 //! - [`force_class`] answers in the classifier's place for one root, and
 //!   while it forces the stable arm every read under that root of a
 //!   filesystem the rules do not name answers one they do, every other
@@ -25,11 +28,14 @@
 //! this crate's tests and for downstream builds that enable `test-hooks`; a
 //! build without the feature has none of it, and names none of it.
 
+use std::cell::RefCell;
 use std::io;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
+use crate::file_identity::FileNumber;
 use crate::move_volume::{classify_walks, label, read_domain, same_domain, Classified};
 use crate::sidecar_store::stages::{self, Stage};
 use crate::{MoveArm, RawDomain};
@@ -47,6 +53,29 @@ pub enum Point {
     /// A read of where an entry lives, its scope the workspace root and its
     /// item the entry's root-relative path, the empty string for the root.
     DomainRead,
+    /// A read of an entry's file number, by its name or from a handle of
+    /// it, its scope the workspace root and its item the entry's
+    /// root-relative path, the empty string for the root.
+    NumberRead,
+    /// The check that the path a workspace root is registered at still
+    /// holds the directory that was opened, reached before the path's
+    /// number is read. Its item is the empty string.
+    ObserveRootCheck,
+    /// An observation's open of a folder on the way to its file, to list
+    /// it. Its item is the folder's root-relative path.
+    ObserveOpenDir,
+    /// An observation's listing of a folder for one name's exact spelling.
+    /// Its item is the root-relative path of the name looked for.
+    ObserveList,
+    /// The open of a file a look is about to read. Its item is the file's
+    /// path as the look was given it.
+    ObserveOpen,
+    /// The read of a file a look opened. Its item is the file's path as the
+    /// look was given it.
+    ObserveRead,
+    /// An observation's second walk from the root to its file, reached
+    /// after the file was read. Its item is the file's root-relative path.
+    ObserveRewalk,
 }
 
 /// One reach of a point: the root it is under, as that root was given to
@@ -183,6 +212,14 @@ enum Feed {
         rel: String,
         domain: RawDomain,
     },
+    /// What a read of the file number of `rel` answers under `root`.
+    Number {
+        root: PathBuf,
+        rel: String,
+        number: FileNumber,
+    },
+    /// What is added to the device of every read under `root`.
+    Renumber { root: PathBuf, delta: u64 },
 }
 
 /// Ends what it stands for when dropped: a fed observation or a forced
@@ -237,6 +274,50 @@ pub fn feed_domain(root: &Path, rel: &str, domain: RawDomain) -> Fed {
         rel: rel.to_string(),
         domain,
     })
+}
+
+/// Answer `number` for every read of the file number of `rel` under the
+/// workspace root `root`, the empty `rel` being the root itself, until the
+/// guard drops: a look at the name and a read of a handle of the entry
+/// alike, so two reads of the one entry made while the feed lives agree.
+/// The feed acts from the moment it is armed: a number a workspace kept
+/// before that, its root's at its open among them, stays what was read. The
+/// read's point is reached first, so an observer can still fail it, and the
+/// read is still made, so its own failure is still the answer. A fed number
+/// is answered as fed, whatever [`renumber`] adds under that root.
+pub fn feed_number(root: &Path, rel: &str, number: FileNumber) -> Fed {
+    feed(Feed::Number {
+        root: root.to_path_buf(),
+        rel: rel.to_string(),
+        number,
+    })
+}
+
+/// Add `delta` to the device of every file number and of every volume read
+/// under the workspace root `root`, the root's own included, until the guard
+/// drops: what a restart does to the device numbers of a volume. Only a
+/// device of the Unix shape moves; an inode, a mount id, a filesystem id, a
+/// volume serial number and a 128-bit file id stay. A read fed for its own
+/// path ([`feed_number`], [`feed_domain`]) is answered as fed. Armed before
+/// a workspace is opened on `root`, the number that workspace keeps of its
+/// root carries `delta` as every later read does; armed after, it does not.
+pub fn renumber(root: &Path, delta: u64) -> Fed {
+    feed(Feed::Renumber {
+        root: root.to_path_buf(),
+        delta,
+    })
+}
+
+/// The file number of the entry with the 128-bit file id `id` on the volume
+/// with the serial number `serial`, as Windows numbers an entry.
+pub fn number_of_id_info(serial: u64, id: [u8; 16]) -> FileNumber {
+    FileNumber::from_id_info(serial, id)
+}
+
+/// The file number of the entry with the inode `ino` on the device `dev`,
+/// as Unix numbers an entry.
+pub fn number_unix(dev: u64, ino: u64) -> FileNumber {
+    FileNumber::unix(dev, ino)
 }
 
 /// How a test of a move picks the volume it runs on, for the fixture whose
@@ -363,7 +444,14 @@ pub(crate) fn fed_domain(root: &Path, rel: &str) -> Option<RawDomain> {
 /// answered ([`force_class`]): a filesystem with no name in a move record
 /// becomes one with a name, and nothing else changes. With no such class
 /// forced under `root` it is `read`.
+///
+/// Either way the read's device carries what a renumbering of `root` adds
+/// to it ([`renumber`]).
 pub(crate) fn relabelled(root: &Path, read: RawDomain) -> RawDomain {
+    let mut read = read;
+    if let RawDomain::Linux { dev, .. } | RawDomain::Mac { dev, .. } = &mut read {
+        *dev = dev.wrapping_add(renumbering(&lock(&FEEDS), root));
+    }
     let forced = lock(&FEEDS).iter().any(|(_, feed)| {
         matches!(feed, Feed::Class { root: fed, arm: MoveArm::Stable, .. } if fed == root)
     });
@@ -411,4 +499,76 @@ pub(crate) fn relabelled(root: &Path, read: RawDomain) -> RawDomain {
         },
         RawDomain::Other => RawDomain::Other,
     }
+}
+
+/// What is added to every device read under `root`, the newest
+/// [`renumber`] deciding; zero with none.
+fn renumbering(feeds: &[(u64, Feed)], root: &Path) -> u64 {
+    let newest = feeds.iter().rev().find_map(|(_, feed)| match feed {
+        Feed::Renumber { root: fed, delta } if fed == root => Some(*delta),
+        _ => None,
+    });
+    newest.unwrap_or(0)
+}
+
+thread_local! {
+    /// The root and the root-relative path the number reads of this thread
+    /// are of, the scope opened last at the end.
+    static SCOPES: RefCell<Vec<(PathBuf, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Closes the scope it opened when dropped, on the thread that opened it:
+/// the scope that was open before it is the thread's again. A guard that
+/// outlives one opened before it closes that one's scope with its own.
+#[must_use = "the scope closes when the guard drops"]
+pub(crate) struct Scoped {
+    /// How many scopes were open on the thread when this one was opened.
+    depth: usize,
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for Scoped {
+    fn drop(&mut self) {
+        SCOPES.with(|scopes| scopes.borrow_mut().truncate(self.depth));
+    }
+}
+
+/// Say that the number reads this thread makes until the guard drops are of
+/// the entry at `item` under `root`: that is the key [`seen_number`]
+/// answers them by. A scope opened while another is open replaces it until
+/// its own guard drops.
+pub(crate) fn scoped(root: &Path, item: &str) -> Scoped {
+    let depth = SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        scopes.push((root.to_path_buf(), item.to_string()));
+        scopes.len() - 1
+    });
+    Scoped {
+        depth,
+        _thread: PhantomData,
+    }
+}
+
+/// `read`, a file number a reader just read, as the thread's open scope has
+/// it answered: the number fed for that root and path ([`feed_number`]),
+/// the newest feed deciding, and otherwise `read` with the root's
+/// renumbering added to its device ([`renumber`]). With no scope open it is
+/// `read`.
+pub(crate) fn seen_number(read: FileNumber) -> FileNumber {
+    SCOPES.with(|scopes| {
+        let scopes = scopes.borrow();
+        let Some((root, rel)) = scopes.last() else {
+            return read;
+        };
+        let feeds = lock(&FEEDS);
+        let fed = feeds.iter().rev().find_map(|(_, feed)| match feed {
+            Feed::Number {
+                root: fed,
+                rel: of,
+                number,
+            } if fed == root && of == rel => Some(*number),
+            _ => None,
+        });
+        fed.unwrap_or_else(|| read.shifted(renumbering(&feeds, root)))
+    })
 }
