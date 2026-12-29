@@ -32,7 +32,7 @@ const OPEN_NTFS: &str = r#"{"format":1,"intent_id":"404142434445464748494a4b4c4d
 const DONE: &str = r#"{"format":1,"intent_id":"505152535455565758595a5b5c5d5e5f","order":"12","src":"notes","dst":"archive","kind":"dir","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131072","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"2"},"dst":{"dev":"2049","id":"2"}},"case_only":false,"private_leaf":null,"probe_leaf":null,"placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":{"id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03","version":"7"}},{"path":"notes/c.md","epoch":"ffeeddccbbaa99887766554433221100","new_path":"archive/c.md","landed":{"id":"131075","len":"12","sha256":"d9a4c6676a62cb3b8ca0b8459ab341837cdba8543316c8574b454ccc24d4c690","version":null}}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"clean","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","kind":"drawing","state":"clean","dev":"2049","id":"131074","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"},{"path":"notes/c.md","new_path":"archive/c.md","kind":"document","state":"dirty","dev":"2049","id":"131075","len":"12","sha256":"d9a4c6676a62cb3b8ca0b8459ab341837cdba8543316c8574b454ccc24d4c690"}],"files":[],"installed":true,"state":"Done","created_at":"1798400000000","completed_at":"1798400000500","sha256":"9a7e1ee5deb3f43a740609f17f539d88dbd10ecee794a3d8fe5fb975f23c0bb5"}"#;
 
 /// A held envelope over the ext4 folder's record: a witnessed private name owed, and two paths.
-const HELD_PATHS: &str = r#"{"format":1,"open":{"format":1,"intent_id":"101112131415161718191a1b1c1d1e1f","order":"14","src":"notes","dst":"archive","kind":"dir","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131072","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"2"},"dst":{"dev":"2049","id":"2"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000009","probe_leaf":".chan-write-new-1f-000000000000000a","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","kind":"drawing","state":"clean","dev":"2049","id":"131074","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"}],"files":[{"path":"notes/a.md","new_path":"archive/a.md","part":"lineage","before":{"len":"61","sha256":"bb1420d3a3ebb7082782253989d957b73188ce5ad250c9e1234bdb780d11e12a"},"after":{"len":"63","sha256":"082f0aafe452fd4c8666805f7fb2c0045e2d4f47d2a1e5a376bd1e246f897e74"},"old_token":null},{"path":"notes/a.md","new_path":"archive/a.md","part":"tail","before":{"len":"5","sha256":"72ff6b02949dad95006c343e3db3150090d3afb49f6bbdb92fdc17607997a85c"},"after":{"len":"5","sha256":"72ff6b02949dad95006c343e3db3150090d3afb49f6bbdb92fdc17607997a85c"},"old_token":null},{"path":"notes/a.md","new_path":"archive/a.md","part":"document","before":{"len":"38","sha256":"3a7848ccf9b880e1c0cde3ef9d476d298487b7bb4aefb139efa3e6b2b0e4c019"},"after":{"len":"40","sha256":"98ab54c65ff74a971fdec3ef6593864e8cd59c1f6e2ff6bb27e02ea74b31b7d7"},"old_token":"\"notes/a.md\""},{"path":"notes/a.md","new_path":"archive/a.md","part":"journal","before":{"len":"9","sha256":"9c015ac18bb70481f467bb1fadb4f9e6ee93a1c093f15839bb55b425d7cea994"},"after":{"len":"9","sha256":"9c015ac18bb70481f467bb1fadb4f9e6ee93a1c093f15839bb55b425d7cea994"},"old_token":null},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","part":"scene","before":{"len":"43","sha256":"b154844307a60e0e699cbc26442cf64367ffe6343502d16281894ceb5901cfa2"},"after":{"len":"45","sha256":"583e3a11dbea971e1ab85728ea3608f43ae16cbcdb90f4622c7f43d082b80307"},"old_token":"\"notes/b.excalidraw\""}],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"eca63d01233c525b50737e147b5cc4404e7a73bbe9faba61dd5ba148977ee6c3"},"private_pending":[{"path":"archive/.chan-write-new-1f-000000000000000a","role":"probe_leaf","witness":{"dev":"2049","id":"131200"}}],"paths":[{"path":"notes/a.md","new_path":"archive/a.md","phase":"retiring","draft":{"name":"a (recovered).md","id":"v1:7743ce348d9284d677a185f33295b92266cc435a5b5f775029b300066d26693a","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","phase":"pending","draft":null}],"sha256":"701fc5971ef560e1826246088359e955d942c9c85f1896a5ab60df55fad0de49"}"#;
+const HELD_PATHS: &str = r#"{"format":1,"open":{"format":1,"intent_id":"101112131415161718191a1b1c1d1e1f","order":"14","src":"notes","dst":"archive","kind":"dir","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131072","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"2"},"dst":{"dev":"2049","id":"2"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000009","probe_leaf":".chan-write-new-1f-000000000000000a","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","kind":"drawing","state":"clean","dev":"2049","id":"131074","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"}],"files":[{"path":"notes/a.md","new_path":"archive/a.md","part":"lineage","before":{"len":"61","sha256":"bb1420d3a3ebb7082782253989d957b73188ce5ad250c9e1234bdb780d11e12a"},"after":{"len":"63","sha256":"082f0aafe452fd4c8666805f7fb2c0045e2d4f47d2a1e5a376bd1e246f897e74"},"old_token":null},{"path":"notes/a.md","new_path":"archive/a.md","part":"tail","before":{"len":"5","sha256":"72ff6b02949dad95006c343e3db3150090d3afb49f6bbdb92fdc17607997a85c"},"after":{"len":"5","sha256":"72ff6b02949dad95006c343e3db3150090d3afb49f6bbdb92fdc17607997a85c"},"old_token":null},{"path":"notes/a.md","new_path":"archive/a.md","part":"document","before":{"len":"38","sha256":"3a7848ccf9b880e1c0cde3ef9d476d298487b7bb4aefb139efa3e6b2b0e4c019"},"after":{"len":"40","sha256":"98ab54c65ff74a971fdec3ef6593864e8cd59c1f6e2ff6bb27e02ea74b31b7d7"},"old_token":"\"notes/a.md\""},{"path":"notes/a.md","new_path":"archive/a.md","part":"journal","before":{"len":"9","sha256":"9c015ac18bb70481f467bb1fadb4f9e6ee93a1c093f15839bb55b425d7cea994"},"after":{"len":"9","sha256":"9c015ac18bb70481f467bb1fadb4f9e6ee93a1c093f15839bb55b425d7cea994"},"old_token":null},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","part":"scene","before":{"len":"43","sha256":"b154844307a60e0e699cbc26442cf64367ffe6343502d16281894ceb5901cfa2"},"after":{"len":"45","sha256":"583e3a11dbea971e1ab85728ea3608f43ae16cbcdb90f4622c7f43d082b80307"},"old_token":"\"notes/b.excalidraw\""}],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"eca63d01233c525b50737e147b5cc4404e7a73bbe9faba61dd5ba148977ee6c3"},"private_pending":[{"path":".chan-write-new-1f-000000000000000a","role":"probe_leaf","witness":{"dev":"2049","id":"131200"}}],"paths":[{"path":"notes/a.md","new_path":"archive/a.md","phase":"retiring","draft":{"name":"a (recovered).md","id":"v1:7743ce348d9284d677a185f33295b92266cc435a5b5f775029b300066d26693a","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","phase":"pending","draft":null}],"sha256":"1b5212bf9d72fd891a9408f4bbd5ad70f16aad98093e5f357ba84e81f76809e9"}"#;
 
 /// The one file's record with its digest right and no source for its document.
 const OPEN_UNSOURCED: &str = r#"{"format":1,"intent_id":"a0a1a2a3a4a5a6a7a8a9aaabacadaeaf","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"729ca3f6aa17c7941bf161c3ed4a9b6a327dacf048ebcdf2d1f472644bb8e651"}"#;
@@ -175,19 +175,13 @@ fn resealed(mut wire: IntentWire) -> Vec<u8> {
 /// Why the record `literal` is refused once `change` is made to its values
 /// and its digest taken afresh, or `None` where it still decodes.
 fn refused(literal: &str, change: impl FnOnce(&mut IntentWire)) -> Option<&'static str> {
-    let mut wire = wire_of(literal);
-    change(&mut wire);
-    refusal(decode(&resealed(wire)))
+    refusal(decode(&respelled(literal, change)))
 }
 
 /// The same for the envelope `literal`, its open record's own digest taken
 /// afresh as well.
 fn refused_held(literal: &str, change: impl FnOnce(&mut HeldWire)) -> Option<&'static str> {
-    let mut wire: HeldWire = serde_json::from_str(literal).unwrap();
-    change(&mut wire);
-    wire.open.sha256 = digest_of(&IntentValues(&wire.open)).unwrap();
-    wire.sha256 = digest_of(&HeldValues(&wire)).unwrap();
-    refusal(decode_held(&encode(&wire).unwrap()))
+    refusal(decode_held(&respelled_held(literal, change)))
 }
 
 fn unix(wire: &mut IntentWire) -> &mut UnixIdentity {
@@ -390,7 +384,7 @@ fn move_intents_encode_in_declared_key_sequence_with_null_uuid() {
     assert_eq!(debt.paths(), []);
     let held = envelope(HELD_PATHS);
     assert_eq!((held.intent_id(), held.open()), (OPEN_EXT4_ID, &folder));
-    let probe = "archive/.chan-write-new-1f-000000000000000a";
+    let probe = ".chan-write-new-1f-000000000000000a";
     assert_eq!(
         held.debts(),
         [PrivateDebt {
@@ -583,6 +577,7 @@ fn move_intents_refuse_unknown_duplicate_misplaced_or_rehashed_keys() {
     );
 
     let made = Some(".chan-write-new-1f-0000000000000007".to_string());
+    let unsealed = "a private name is not the one its open record seals for its role";
     let uuid = Some("3f2504e0-4f89-11d3-9a0c-0305e82c3301".to_string());
     let wire_fsid = Some(["1".to_string(), "2".to_string()]);
     let rules: Vec<(&str, Option<&'static str>, &'static str)> = vec![
@@ -897,35 +892,35 @@ fn move_intents_refuse_unknown_duplicate_misplaced_or_rehashed_keys() {
             refused_held(HELD_DEBT, |wire| {
                 wire.private_pending[0].path = format!("notes/./{}", made.as_deref().unwrap());
             }),
-            "a private name's path is not a relative path as it is stored",
+            unsealed,
         ),
         (
             "a private name's path from the top",
             refused_held(HELD_DEBT, |wire| {
                 wire.private_pending[0].path.insert(0, '/')
             }),
-            "a private name's path is not a relative path as it is stored",
+            unsealed,
         ),
         (
             "a private name's path that climbs",
             refused_held(HELD_DEBT, |wire| {
                 wire.private_pending[0].path = format!("notes/../{}", made.as_deref().unwrap());
             }),
-            "a private name's path is not a relative path as it is stored",
+            unsealed,
         ),
         (
             "a private name owed in no writer's shape",
             refused_held(HELD_DEBT, |wire| {
                 wire.private_pending[0].path = "notes/visible.md".to_string();
             }),
-            "a private name is not one the atomic writer makes",
+            unsealed,
         ),
         (
             "a probe name owed in no writer's shape",
             refused_held(HELD_PATHS, |wire| {
                 wire.private_pending[0].path = "archive/visible.md".to_string();
             }),
-            "a private name is not one the atomic writer makes",
+            unsealed,
         ),
         (
             "a spare name owed in no writer's shape",
@@ -933,7 +928,7 @@ fn move_intents_refuse_unknown_duplicate_misplaced_or_rehashed_keys() {
                 wire.private_pending[0].role = PrivateRole::CaseSpare;
                 wire.private_pending[0].path = "notes/visible.md".to_string();
             }),
-            "a private name is not one the atomic writer makes",
+            unsealed,
         ),
         (
             "a debt whose witness is of the other shape",
@@ -988,10 +983,484 @@ fn move_intents_refuse_unknown_duplicate_misplaced_or_rehashed_keys() {
     }
 
     let beside = refused_held(HELD_DEBT, |wire| {
+        wire.open.beside = Some("a copy.md".to_string());
         wire.private_pending[0].role = PrivateRole::Beside;
         wire.private_pending[0].path = "notes/a copy.md".to_string();
     });
     assert_eq!(beside, None, "a name owed beside is in no writer's shape");
+}
+
+/// The bytes of the record `literal` once `change` is made to its values
+/// and its digest taken afresh.
+fn respelled(literal: &str, change: impl FnOnce(&mut IntentWire)) -> Vec<u8> {
+    let mut wire = wire_of(literal);
+    change(&mut wire);
+    resealed(wire)
+}
+
+/// The same for the envelope `literal`, its open record's own digest taken
+/// afresh as well.
+fn respelled_held(literal: &str, change: impl FnOnce(&mut HeldWire)) -> Vec<u8> {
+    let mut wire: HeldWire = serde_json::from_str(literal).unwrap();
+    change(&mut wire);
+    wire.open.sha256 = digest_of(&IntentValues(&wire.open)).unwrap();
+    wire.sha256 = digest_of(&HeldValues(&wire)).unwrap();
+    encode(&wire).unwrap()
+}
+
+/// Assert that a store holding `bytes` alone, at `name`, answers nothing
+/// from them: the file is named as unproved, and no intent, no held
+/// envelope with the private names it owes, no uncertain record and no
+/// mapping of a done move comes of it.
+#[track_caller]
+fn assert_proves_nothing(which: &str, name: &str, bytes: &[u8]) {
+    let fixture = fixture(&[(name, bytes)]);
+    let found = fixture.store.open_intents().unwrap();
+    assert_eq!(found.unproved, [name], "{which}");
+    assert_eq!(
+        (ids(&found.intents), found.held.len(), ids(&found.uncertain)),
+        (vec![], 0, vec![]),
+        "{which}"
+    );
+    let mappings = fixture.store.done_mappings().unwrap();
+    assert_eq!(mappings, [], "{which}: no mapping");
+}
+
+/// Assert that `bytes`, a record of a move with its digest right, are
+/// refused for `why`, and that a store holding them at the name of their
+/// intent answers nothing from them.
+#[track_caller]
+fn assert_no_record(which: &str, bytes: &[u8], why: &str) {
+    assert_eq!(refusal(decode(bytes)), Some(why), "{which}");
+    let wire: IntentWire = serde_json::from_slice(bytes).unwrap();
+    assert_proves_nothing(which, &open_rel(&wire.intent_id), bytes);
+}
+
+/// The same for `bytes` that are a held envelope with both digests right.
+#[track_caller]
+fn assert_no_envelope(which: &str, bytes: &[u8], why: &str) {
+    assert_eq!(refusal(decode_held(bytes)), Some(why), "{which}");
+    let wire: HeldWire = serde_json::from_slice(bytes).unwrap();
+    assert_proves_nothing(which, &held_rel(&wire.open.intent_id), bytes);
+}
+
+/// Every path a record holds is spelled as it is stored: its components
+/// joined by `/`, none empty, `.` or `..`. A record with one path spelled
+/// another way is refused though its digest is right, whichever path it
+/// is, in an open record, a done one, the record an envelope holds and the
+/// paths an envelope holds.
+#[test]
+fn a_record_spells_each_path_as_it_is_stored() {
+    let why = "a path is not a relative path as it is stored";
+    let records = [
+        (
+            "the source with a slash after it",
+            respelled(OPEN_EXT4, |wire| wire.src.push('/')),
+        ),
+        (
+            "the destination from the top",
+            respelled(DONE, |wire| wire.dst.insert(0, '/')),
+        ),
+        (
+            "a lineage's path that climbs",
+            respelled(DONE, |wire| {
+                wire.moved_lineages[0].path = "notes/../notes/a.md".to_string();
+            }),
+        ),
+        (
+            "a source's path through a dot",
+            respelled(OPEN_EXT4, |wire| {
+                wire.sources[0].path = "notes/./a.md".to_string();
+            }),
+        ),
+        (
+            "a part's path with an empty component",
+            respelled(OPEN_EXT4, |wire| {
+                wire.files[4].path = "notes//b.excalidraw".to_string();
+            }),
+        ),
+        (
+            "a store name an alias leaves, from the top",
+            respelled(OPEN_APFS, |wire| wire.aliases[0].from.insert(0, '/')),
+        ),
+        (
+            "a store name an alias takes, through a dot",
+            respelled(OPEN_APFS, |wire| {
+                wire.aliases[2].to = "v1/scenes/./Notes".to_string();
+            }),
+        ),
+    ];
+    for (which, bytes) in &records {
+        assert_no_record(which, bytes, why);
+    }
+    let envelopes = [
+        (
+            "the record an envelope holds",
+            respelled_held(HELD_DEBT, |wire| wire.open.dst.push('/')),
+        ),
+        (
+            "a held path with a slash after it",
+            respelled_held(HELD_PATHS, |wire| wire.paths[1].path.push('/')),
+        ),
+    ];
+    for (which, bytes) in &envelopes {
+        assert_no_envelope(which, bytes, why);
+    }
+}
+
+/// A record takes each path it holds where it takes its entry: a file's own
+/// path to the destination, and a path under a folder to the same path
+/// under the destination. A done record whose lineage has any other new
+/// path is refused though its digest is right, so it maps nothing; so is a
+/// source or a store part sent elsewhere, a path that is not under the
+/// moved entry, and a path an envelope holds. A folder's own path is held
+/// as any path under it is. A store entry an alias renames stays where it
+/// stands: an alias whose two names are in two directories, or are one
+/// name, is refused as well.
+#[test]
+fn a_record_takes_each_path_where_it_takes_its_entry() {
+    let why = "a new path is not its path with the source replaced by the destination";
+    assert_no_record(
+        "a done record's lineage sent elsewhere",
+        &respelled(DONE, |wire| {
+            wire.moved_lineages[1].new_path = "elsewhere/c.md".to_string();
+        }),
+        why,
+    );
+    let records = [
+        (
+            "a lineage's new path through a dot",
+            respelled(DONE, |wire| {
+                wire.moved_lineages[0].new_path = "archive/./a.md".to_string();
+            }),
+        ),
+        (
+            "a source sent elsewhere",
+            respelled(DONE, |wire| {
+                wire.sources[2].new_path = "elsewhere/c.md".to_string();
+            }),
+        ),
+        (
+            "a source left where it was",
+            respelled(OPEN_EXT4, |wire| {
+                wire.sources[1].new_path = wire.sources[1].path.clone();
+            }),
+        ),
+        (
+            "a store part sent elsewhere",
+            respelled(OPEN_EXT4, |wire| {
+                wire.files[0].new_path = "elsewhere/a.md".to_string();
+            }),
+        ),
+        (
+            "a store part of a path outside the moved folder",
+            respelled(OPEN_EXT4, |wire| {
+                wire.files[0].path = "other/a.md".to_string();
+            }),
+        ),
+        (
+            "a path that only begins as the moved folder's does",
+            respelled(OPEN_EXT4, |wire| {
+                wire.sources[1].path = "notesb.excalidraw".to_string();
+            }),
+        ),
+        (
+            "a file's record whose document is another file",
+            respelled(OPEN_FILE, |wire| wire.src = "notes/b.md".to_string()),
+        ),
+        (
+            "a file's record with paths under the file",
+            respelled(OPEN_EXT4, |wire| wire.kind = EntryKind::File),
+        ),
+    ];
+    for (which, bytes) in &records {
+        assert_no_record(which, bytes, why);
+    }
+    let envelopes = [
+        (
+            "a held path sent elsewhere",
+            respelled_held(HELD_PATHS, |wire| {
+                wire.paths[0].new_path = "elsewhere/a.md".to_string();
+            }),
+        ),
+        (
+            "a held path outside the moved folder",
+            respelled_held(HELD_PATHS, |wire| {
+                wire.paths[1].path = "other/b.excalidraw".to_string();
+            }),
+        ),
+        (
+            "a lineage sent elsewhere in the record an envelope holds",
+            respelled_held(HELD_PATHS, |wire| {
+                wire.open.moved_lineages[0].new_path = "elsewhere/a.md".to_string();
+            }),
+        ),
+    ];
+    for (which, bytes) in &envelopes {
+        assert_no_envelope(which, bytes, why);
+    }
+
+    let folder = refused_held(HELD_PATHS, |wire| {
+        wire.paths.push(HeldPathWire {
+            path: wire.open.src.clone(),
+            new_path: wire.open.dst.clone(),
+            phase: HeldPhase::Pending,
+            draft: None,
+        });
+    });
+    assert_eq!(folder, None, "the moved folder's own path is held");
+
+    let renamed = "an alias's two names are not two names in one directory";
+    let aliases = [
+        (
+            "a store entry an alias takes to another directory",
+            respelled(OPEN_APFS, |wire| {
+                wire.aliases[0].to = "lineage/d/Notes".to_string();
+            }),
+        ),
+        (
+            "a store entry an alias leaves under its own name",
+            respelled(OPEN_APFS, |wire| {
+                wire.aliases[0].to = wire.aliases[0].from.clone();
+            }),
+        ),
+    ];
+    for (which, bytes) in &aliases {
+        assert_no_record(which, bytes, renamed);
+    }
+}
+
+/// What a record seals of a file is joined to what it moves by more than
+/// the path: the source of a moved lineage is a document, and the source of
+/// a moved drawing is a drawing. A record that sources either by the other
+/// kind is refused though its digest is right.
+#[test]
+fn a_lineage_is_sourced_by_a_document_and_a_scene_by_a_drawing() {
+    let lineage = "a moved lineage's source is not a document";
+    let drawing = "a moved drawing's source is not a drawing";
+    let records = [
+        (
+            "a done record's lineage sourced by a drawing",
+            respelled(DONE, |wire| wire.sources[0].kind = SourceKind::Drawing),
+            lineage,
+        ),
+        (
+            "an open record's lineage sourced by a drawing",
+            respelled(OPEN_FILE, |wire| wire.sources[0].kind = SourceKind::Drawing),
+            lineage,
+        ),
+        (
+            "a scene sourced by a document",
+            respelled(OPEN_EXT4, |wire| {
+                wire.sources[1].kind = SourceKind::Document
+            }),
+            drawing,
+        ),
+    ];
+    for (which, bytes, why) in &records {
+        assert_no_record(which, bytes, why);
+    }
+    assert_no_envelope(
+        "a scene sourced by a document in the record an envelope holds",
+        &respelled_held(HELD_PATHS, |wire| {
+            wire.open.sources[1].kind = SourceKind::Document;
+        }),
+        drawing,
+    );
+}
+
+/// An envelope owes only the private names its open record seals, each
+/// under the role and at the path the record gives it: the private name,
+/// the spare and the name beside in the folder of the source, the probe
+/// name in the folder of the destination. A name the record never sealed,
+/// a sealed name under another role or in another folder, and a role the
+/// record seals no name for are refused though both digests are right, and
+/// such an envelope is not written either.
+#[test]
+fn an_envelope_owes_only_the_private_names_its_open_record_seals() {
+    let why = "a private name is not the one its open record seals for its role";
+    let unsealed = "notes/.chan-write-new-1f-00000000000000ff";
+    let envelopes = [
+        (
+            "a name its open record never sealed",
+            respelled_held(HELD_DEBT, |wire| {
+                wire.private_pending[0].path = unsealed.to_string();
+            }),
+        ),
+        (
+            "the private name in the folder of the destination",
+            respelled_held(HELD_DEBT, |wire| {
+                wire.private_pending[0].path =
+                    "archive/.chan-write-new-1f-0000000000000007".to_string();
+            }),
+        ),
+        (
+            "the private name owed as the probe",
+            respelled_held(HELD_DEBT, |wire| {
+                wire.private_pending[0].role = PrivateRole::ProbeLeaf;
+            }),
+        ),
+        (
+            "the private name owed as a spare the record does not seal",
+            respelled_held(HELD_DEBT, |wire| {
+                wire.private_pending[0].role = PrivateRole::CaseSpare;
+            }),
+        ),
+        (
+            "the private name owed as a name beside the record does not seal",
+            respelled_held(HELD_DEBT, |wire| {
+                wire.private_pending[0].role = PrivateRole::Beside;
+            }),
+        ),
+        (
+            "the probe name in a folder, its destination's folder being the root",
+            respelled_held(HELD_PATHS, |wire| {
+                wire.private_pending[0].path = format!("archive/{PROBE_PATH}");
+            }),
+        ),
+    ];
+    for (which, bytes) in &envelopes {
+        assert_no_envelope(which, bytes, why);
+    }
+
+    let both = refused_held(HELD_DEBT, |wire| {
+        wire.private_pending.push(DebtWire {
+            path: "archive/.chan-write-new-1f-0000000000000008".to_string(),
+            role: PrivateRole::ProbeLeaf,
+            witness: None,
+        });
+    });
+    assert_eq!(both, None, "the probe name in the destination's folder");
+    let spare = refused_held(HELD_DEBT, |wire| {
+        wire.open.case_spare = Some(SpareWire {
+            leaf: ".chan-write-new-1f-0000000000000009".to_string(),
+            witness: None,
+        });
+        wire.private_pending[0].role = PrivateRole::CaseSpare;
+        wire.private_pending[0].path = "notes/.chan-write-new-1f-0000000000000009".to_string();
+    });
+    assert_eq!(spare, None, "the spare in the source's folder");
+
+    let open = open_rel(OPEN_FILE_ID);
+    let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    let debt = PrivateDebt::unproved(unsealed.to_string(), PrivateRole::PrivateLeaf);
+    let outcome = fixture.store.hold(&record(OPEN_FILE), &[], &[debt]);
+    assert!(
+        matches!(&outcome, Outcome::NotDone(ChanError::Io(said)) if said.ends_with(why)),
+        "{outcome:?}"
+    );
+    assert_eq!(names(&fixture, "moves-held"), [""; 0], "nothing is written");
+}
+
+/// A record names the volume it was written on as its file system does: an
+/// ext4 or a btrfs one by a file system id with a word that is not zero, an
+/// apfs one by a uuid in its five groups and by no subvolume, an ntfs one
+/// by a volume guid, and a record with inodes by none that is zero. A
+/// record that leaves its volume unnamed is refused though its digest is
+/// right, and so is one of a file system no move is recorded on.
+#[test]
+fn a_record_names_its_volume_as_its_file_system_does() {
+    let zero = || ["0".to_string(), "0".to_string()];
+    let no_fsid = "an ext4 or btrfs volume is named by no fsid";
+    let zero_fsid = "an fsid is zero in both its words";
+    let no_inode = "an inode of its identity is zero";
+    let unknown = "its file system is not one of its identity's shape";
+    let records = [
+        (
+            "ext4 with no fsid",
+            respelled(OPEN_FILE, |wire| unix(wire).volume.fsid = None),
+            no_fsid,
+        ),
+        (
+            "ext4 with both words of its fsid zero",
+            respelled(OPEN_FILE, |wire| *fsid(wire) = zero()),
+            zero_fsid,
+        ),
+        (
+            "btrfs with no fsid",
+            respelled(OPEN_BTRFS, |wire| unix(wire).volume.fsid = None),
+            no_fsid,
+        ),
+        (
+            "btrfs with both words of its fsid zero",
+            respelled(OPEN_BTRFS, |wire| *fsid(wire) = zero()),
+            zero_fsid,
+        ),
+        (
+            "a done record with no fsid",
+            respelled(DONE, |wire| unix(wire).volume.fsid = None),
+            no_fsid,
+        ),
+        (
+            "apfs with no uuid",
+            respelled(OPEN_APFS, |wire| unix(wire).volume.uuid = None),
+            "an apfs volume is named by no uuid",
+        ),
+        (
+            "apfs with a uuid in capitals",
+            respelled(OPEN_APFS, |wire| {
+                let uuid = unix(wire).volume.uuid.as_mut().unwrap();
+                *uuid = uuid.to_uppercase();
+            }),
+            "a uuid is not 32 lowercase hex digits in its five groups",
+        ),
+        (
+            "apfs with a uuid in one group",
+            respelled(OPEN_APFS, |wire| {
+                let uuid = unix(wire).volume.uuid.as_mut().unwrap();
+                *uuid = uuid.replace('-', "");
+            }),
+            "a uuid is not 32 lowercase hex digits in its five groups",
+        ),
+        (
+            "apfs with a subvolume",
+            respelled(OPEN_APFS, |wire| unix(wire).subvol = Some(5)),
+            "an apfs volume has a subvolume",
+        ),
+        (
+            "ntfs with an empty guid",
+            respelled(OPEN_NTFS, |wire| windows(wire).volume_guid.clear()),
+            "an ntfs volume is named by no guid",
+        ),
+        (
+            "a root inode of zero",
+            respelled(OPEN_FILE, |wire| unix(wire).root_ino = 0),
+            no_inode,
+        ),
+        (
+            "an inode of zero",
+            respelled(OPEN_BTRFS, |wire| unix(wire).ino = 0),
+            no_inode,
+        ),
+        (
+            "a file system of the first shape that no move is recorded on",
+            respelled(OPEN_FILE, |wire| unix(wire).fs = "xfs".to_string()),
+            unknown,
+        ),
+        (
+            "a file system of the second shape that no move is recorded on",
+            respelled(OPEN_NTFS, |wire| windows(wire).fs = "refs".to_string()),
+            unknown,
+        ),
+    ];
+    for (which, bytes, why) in &records {
+        assert_no_record(which, bytes, why);
+    }
+    assert_no_envelope(
+        "the record an envelope holds, with no fsid",
+        &respelled_held(HELD_PATHS, |wire| {
+            let IdentityWire::Unix(identity) = &mut wire.open.src_identity else {
+                panic!("the envelope's record is of the other shape");
+            };
+            identity.volume.fsid = None;
+        }),
+        no_fsid,
+    );
+
+    let one_word = refused(OPEN_FILE, |wire| fsid(wire)[1] = "0".to_string());
+    assert_eq!(one_word, None, "an fsid with one word that is not zero");
+    let no_subvol = refused(OPEN_BTRFS, |wire| unix(wire).subvol = None);
+    assert_eq!(no_subvol, None, "btrfs with no subvolume answered");
 }
 
 /// A held envelope and a done record are answered as such only once the
@@ -2340,7 +2809,7 @@ const RETIRING_PATH: &str = "notes/a.md";
 const PENDING_PATH: &str = "notes/b.excalidraw";
 
 /// The private name the golden envelope with paths owes.
-const PROBE_PATH: &str = "archive/.chan-write-new-1f-000000000000000a";
+const PROBE_PATH: &str = ".chan-write-new-1f-000000000000000a";
 
 /// The draft the pending path of the golden envelope is retired with.
 fn scene_draft() -> HeldDraft {
@@ -3231,15 +3700,17 @@ fn a_held_envelope_takes_only_the_step_it_is_at() {
         );
     }
 
-    // Of two private names owed, the one named is cleared.
+    // Of two private names owed, the one named is cleared. The second is
+    // the private name the folder's open record seals beside its source.
+    let private = ".chan-write-new-1f-0000000000000009";
     let owing_two = changed(&start.bytes, |wire| {
         wire.private_pending.push(DebtWire {
-            path: DEBT_PATH.to_string(),
+            path: private.to_string(),
             role: PrivateRole::PrivateLeaf,
             witness: None,
         });
     });
-    for (cleared, kept_owed) in [(DEBT_PATH, 0), (PROBE_PATH, 1)] {
+    for (cleared, kept_owed) in [(private, 0), (PROBE_PATH, 1)] {
         let fixture = self::fixture(&[(&held, &owing_two.bytes)]);
         let written = assert_done(fixture.store.clear_private_debt(&owing_two, cleared));
         let expected = changed(&owing_two.bytes, |wire| {

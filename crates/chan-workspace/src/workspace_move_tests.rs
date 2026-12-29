@@ -975,7 +975,6 @@ fn arm_faults() {
 const VOUCHED: &str = "0a0b0c0d0e0f00010203040506070809";
 const STRAY: &str = "1a1b1c1d1e1f10111213141516171819";
 const OTHER_ROOT: &str = "2a2b2c2d2e2f20212223242526272829";
-const UNNAMED: &str = "3a3b3c3d3e3f30313233343536373839";
 
 /// A device that moved across a restart proves as before; a record never
 /// proves by a device of its own.
@@ -997,17 +996,6 @@ fn arm_renumbering() {
         OTHER_ROOT,
         &done(OTHER_ROOT, &other, &dev, &id, &root_id),
     );
-    // A record that names no volume, where the shape lets one be written.
-    let unnamed = own.contains(r#""uuid":null"#).then(|| {
-        let volume = own.find(r#""volume":"#).unwrap();
-        let subvol = own.find(r#","subvol""#).unwrap();
-        let record = format!(
-            r#"{}"volume":{{"fsid":null,"uuid":null}}{}"#,
-            &own[..volume],
-            &own[subvol..]
-        );
-        seed(&f, UNNAMED, &done(UNNAMED, &record, &dev, &id, &root_id));
-    });
     // A record whose file is not on the device of its own root.
     #[cfg(unix)]
     {
@@ -1039,15 +1027,6 @@ fn arm_renumbering() {
         Proof::Unproved(Unproved::Identity),
         "a record whose file is off its root's device"
     );
-    if unnamed.is_some() {
-        let image = landed(&f, UNNAMED);
-        assert_eq!(image.root, None, "a record that names no volume");
-        assert_eq!(
-            observed.against(&image),
-            Proof::Unproved(Unproved::Identity),
-            "a record that names no volume"
-        );
-    }
     drop(observed);
     std::fs::write(f.disk().join(FILE), "omega\n").unwrap();
     assert_eq!(

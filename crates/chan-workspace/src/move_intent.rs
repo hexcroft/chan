@@ -450,6 +450,59 @@ fn is_component(name: &str) -> bool {
         .is_ok_and(|path| path.iter().count() == 1 && path.as_os_str() == name)
 }
 
+/// Whether `text` spells a UUID as a record does: 32 lowercase hex digits
+/// in groups of 8, 4, 4, 4 and 12, with a hyphen between two groups.
+fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    let lengths = groups.iter().map(|group| group.len());
+    lengths.eq([8, 4, 4, 4, 12]) && is_id(&groups.concat())
+}
+
+/// Whether `path` is a relative path spelled as it is stored: its
+/// components joined by `/`, none empty, `.` or `..`.
+fn is_stored(path: &str) -> bool {
+    fs_ops::validate_rel(path).is_ok_and(|rel| fs_ops::rel_path_text(&rel) == path)
+}
+
+/// Where the move `wire` records takes `path`: the destination for the
+/// moved entry's own path and, where the entry is a folder, the same path
+/// under the destination for a path under the source. `None` for any other
+/// path, which the move carries nowhere.
+fn moved_to(wire: &IntentWire, path: &str) -> Option<String> {
+    if path == wire.src {
+        return Some(wire.dst.clone());
+    }
+    let under = path.strip_prefix(wire.src.as_str())?;
+    let inside = wire.kind == EntryKind::Dir && under.starts_with('/');
+    inside.then(|| format!("{}{under}", wire.dst))
+}
+
+/// The folder of the stored path `path`: what precedes its last component,
+/// which is the empty path for a path of one component.
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// The path of the private name the open record `open` seals for `role`:
+/// the name in the folder of the source, or for the probe in the folder of
+/// the destination, which are the two folders whose identity the record
+/// seals with it. `None` where the record seals no name for the role.
+fn sealed_name(open: &IntentWire, role: PrivateRole) -> Option<String> {
+    let spare = open.case_spare.as_ref();
+    let (entry, leaf) = match role {
+        PrivateRole::PrivateLeaf => (&open.src, open.private_leaf.as_deref()),
+        PrivateRole::ProbeLeaf => (&open.dst, open.probe_leaf.as_deref()),
+        PrivateRole::CaseSpare => (&open.src, spare.map(|spare| spare.leaf.as_str())),
+        PrivateRole::Beside => (&open.src, open.beside.as_deref()),
+    };
+    let (folder, leaf) = (folder_of(entry), leaf?);
+    Some(if folder.is_empty() {
+        leaf.to_string()
+    } else {
+        format!("{folder}/{leaf}")
+    })
+}
+
 /// What the bytes of one file of a record directory decode to. A file that
 /// is malformed is there, and says nothing of its move: it is never read as
 /// an absent record.
@@ -536,18 +589,15 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
             if unix.root_dev != unix.dev {
                 return Err("its entry is not on the device of its root");
             }
+            if unix.root_ino == 0 || unix.ino == 0 {
+                return Err("an inode of its identity is zero");
+            }
             let volume = &unix.volume;
             if unix.fs == "apfs" && volume.fsid.is_some() {
                 return Err("an apfs volume is named by an fsid");
             }
             if unix.fs != "apfs" && volume.uuid.is_some() {
                 return Err("an ext4 or btrfs volume is named by a uuid");
-            }
-            let word = |word: &String| {
-                decimal::parse(word).is_some_and(|word| u32::try_from(word).is_ok())
-            };
-            if !volume.fsid.iter().flatten().all(word) {
-                return Err("an fsid word is not a canonical 32-bit decimal");
             }
         }
         IdentityWire::Windows(windows) => {
@@ -572,6 +622,38 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
         .all(|stamp| stamp.number(identity).is_some())
     {
         return Err("a stamp is not of its identity's shape");
+    }
+
+    // Every path the move carries, with where the record says it goes: its
+    // lineages', then its sources', then its store parts'.
+    let lineage_paths = wire
+        .moved_lineages
+        .iter()
+        .map(|at| (&at.path, &at.new_path));
+    let source_paths = wire.sources.iter().map(|at| (&at.path, &at.new_path));
+    let part_paths = wire.files.iter().map(|at| (&at.path, &at.new_path));
+    let carried: Vec<_> = lineage_paths
+        .chain(source_paths)
+        .chain(part_paths)
+        .collect();
+    let aliased = wire
+        .aliases
+        .iter()
+        .flat_map(|alias| [&alias.from, &alias.to]);
+    let from = carried.iter().map(|(path, _)| *path);
+    let mut spelled = [&wire.src, &wire.dst]
+        .into_iter()
+        .chain(from)
+        .chain(aliased);
+    if !spelled.all(|path| is_stored(path)) {
+        return Err("a path is not a relative path as it is stored");
+    }
+    // A new path is the destination with what follows the source in its
+    // path, so it is spelled as stored wherever those two are.
+    let moved =
+        |(path, new_path): &(&String, &String)| moved_to(wire, path).as_ref() == Some(*new_path);
+    if !carried.iter().all(moved) {
+        return Err("a new path is not its path with the source replaced by the destination");
     }
 
     let sources = &wire.sources;
@@ -604,6 +686,23 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
     if !drawings.all(|part| source_of(&part.path).is_some()) {
         return Err("a moved drawing has no source");
     }
+    // A source is joined to what it is the evidence of by its kind as well
+    // as by its path: a lineage is a document's, a scene a drawing's.
+    let of_kind =
+        |path: &str, kind: SourceKind| source_of(path).is_none_or(|source| source.kind == kind);
+    if !lineages
+        .iter()
+        .all(|lineage| of_kind(&lineage.path, SourceKind::Document))
+    {
+        return Err("a moved lineage's source is not a document");
+    }
+    let mut scenes = wire
+        .files
+        .iter()
+        .filter(|part| part.part == PartKind::Scene);
+    if !scenes.all(|part| of_kind(&part.path, SourceKind::Drawing)) {
+        return Err("a moved drawing's source is not a drawing");
+    }
 
     if !lineages.is_sorted_by(|first, next| first.path < next.path) {
         return Err("its lineages are not sorted by path, each path once");
@@ -627,6 +726,13 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
     if !wire.aliases.is_sorted_by(ordered) {
         return Err("its aliases are not sorted by depth and name, each name once");
     }
+    // An alias renames a store entry where it stands.
+    let renamed = |alias: &AliasWire| {
+        folder_of(&alias.from) == folder_of(&alias.to) && alias.from != alias.to
+    };
+    if !wire.aliases.iter().all(renamed) {
+        return Err("an alias's two names are not two names in one directory");
+    }
 
     let made = [
         wire.private_leaf.as_deref(),
@@ -643,7 +749,7 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
         return Err("a name beside or between is not one path component");
     }
 
-    let root = root_of(identity);
+    let root = root_of(identity)?;
     let mut landed = Vec::with_capacity(lineages.len());
     for lineage in lineages {
         landed.push(match &lineage.landed {
@@ -671,7 +777,7 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
                         // it is on the one the record's serial number names.
                         IdentityWire::Windows(_) => true,
                     },
-                    root: root.clone(),
+                    root: Some(root.clone()),
                 })
             }
         });
@@ -706,34 +812,59 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
     Ok(landed)
 }
 
-/// The root a record's identity names ([`RootFields`]), or `None` for a
-/// record of the Unix shape that names no volume, by neither an fsid nor a
-/// UUID: no live root is ever that record's.
-fn root_of(identity: &IdentityWire) -> Option<RootFields> {
+/// The root a record's identity names ([`RootFields`]), or why the identity
+/// does not name its volume as a record of its file system does: an ext4 or
+/// a btrfs volume by a file system id of two 32-bit words, one of them not
+/// zero, an apfs one by a UUID and by no subvolume, an ntfs one by a volume
+/// GUID. A record that leaves its volume unnamed could be matched with no
+/// live root.
+fn root_of(identity: &IdentityWire) -> std::result::Result<RootFields, &'static str> {
     match identity {
         IdentityWire::Unix(unix) => {
-            let word = |word: &String| u32::try_from(decimal::parse(word)?).ok();
-            let volume = match (&unix.volume.fsid, &unix.volume.uuid) {
-                (Some([low, high]), None) => RootVolume::Fsid([word(low)?, word(high)?]),
-                (None, Some(uuid)) => RootVolume::Uuid(uuid.clone()),
-                _ => return None,
+            let volume = if unix.fs == "apfs" {
+                let named = unix.volume.uuid.as_ref();
+                let uuid = named.ok_or("an apfs volume is named by no uuid")?;
+                if !is_uuid(uuid) {
+                    return Err("a uuid is not 32 lowercase hex digits in its five groups");
+                }
+                if unix.subvol.is_some() {
+                    return Err("an apfs volume has a subvolume");
+                }
+                RootVolume::Uuid(uuid.clone())
+            } else {
+                let named = unix.volume.fsid.as_ref();
+                let [low, high] = named.ok_or("an ext4 or btrfs volume is named by no fsid")?;
+                let word = |word: &String| {
+                    let word = decimal::parse(word).and_then(|word| u32::try_from(word).ok());
+                    word.ok_or("an fsid word is not a canonical 32-bit decimal")
+                };
+                let words = [word(low)?, word(high)?];
+                if words == [0, 0] {
+                    return Err("an fsid is zero in both its words");
+                }
+                RootVolume::Fsid(words)
             };
-            Some(RootFields {
+            Ok(RootFields {
                 fs: unix.fs.clone(),
                 root_id: unix.root_ino.to_string(),
                 volume,
                 subvol: unix.subvol,
             })
         }
-        IdentityWire::Windows(windows) => Some(RootFields {
-            fs: windows.fs.clone(),
-            root_id: windows.root_id.clone(),
-            volume: RootVolume::Guid {
-                guid: windows.volume_guid.clone(),
-                serial: windows.serial,
-            },
-            subvol: None,
-        }),
+        IdentityWire::Windows(windows) => {
+            if windows.volume_guid.is_empty() {
+                return Err("an ntfs volume is named by no guid");
+            }
+            Ok(RootFields {
+                fs: windows.fs.clone(),
+                root_id: windows.root_id.clone(),
+                volume: RootVolume::Guid {
+                    guid: windows.volume_guid.clone(),
+                    serial: windows.serial,
+                },
+                subvol: None,
+            })
+        }
     }
 }
 
@@ -761,18 +892,16 @@ fn held_of(bytes: &[u8]) -> std::result::Result<HeldMove, &'static str> {
     }
     let mut debts = Vec::with_capacity(wire.private_pending.len());
     for debt in wire.private_pending {
-        // As it is stored: the components joined by `/`, none empty, `.` or `..`.
-        let stored = fs_ops::validate_rel(&debt.path).map(|rel| fs_ops::rel_path_text(&rel));
-        if !stored.is_ok_and(|stored| stored == debt.path) {
-            return Err("a private name's path is not a relative path as it is stored");
-        }
-        let leaf = debt.path.rsplit('/').next();
-        if debt.role != PrivateRole::Beside && !leaf.is_some_and(fs_ops::is_made_temp_name) {
-            return Err("a private name is not one the atomic writer makes");
-        }
         let witness = debt.witness.as_ref();
         if witness.is_some_and(|stamp| stamp.number(&open.wire.src_identity).is_none()) {
             return Err("a witness is not of its identity's shape");
+        }
+        // A name is owed under the role, and in the folder, the open record
+        // seals it for: any other is no name of this move. The record's own
+        // rules make the sealed name a path spelled as it is stored, whose
+        // last component has the shape its role asks.
+        if sealed_name(&open.wire, debt.role).as_ref() != Some(&debt.path) {
+            return Err("a private name is not the one its open record seals for its role");
         }
         debts.push(PrivateDebt {
             path: debt.path,
@@ -785,6 +914,12 @@ fn held_of(bytes: &[u8]) -> std::result::Result<HeldMove, &'static str> {
     }
     let mut paths = Vec::with_capacity(wire.paths.len());
     for held in wire.paths {
+        if !is_stored(&held.path) {
+            return Err("a path is not a relative path as it is stored");
+        }
+        if moved_to(&open.wire, &held.path).as_ref() != Some(&held.new_path) {
+            return Err("a new path is not its path with the source replaced by the destination");
+        }
         // A draft is recorded when its path retires, and not before.
         if held.phase == HeldPhase::Pending && held.draft.is_some() {
             return Err("a pending path records a draft");
@@ -874,8 +1009,9 @@ pub struct Landed {
     /// Whether the record puts the file on the device of its own root. An
     /// image that is not proves no live file.
     pub(crate) rooted: bool,
-    /// The root the record was written under, or `None` where the record
-    /// names no volume, which no live root matches.
+    /// The root the record was written under, which a record always names.
+    /// `None` only for a file an observation read on a volume no record can
+    /// name, which no live root matches.
     pub(crate) root: Option<RootFields>,
 }
 
@@ -1086,7 +1222,10 @@ pub struct PrivateDebt {
 
 impl PrivateDebt {
     /// A debt for the name at `path`, relative to the workspace root, whose
-    /// occupant nothing proves to be the move's own.
+    /// occupant nothing proves to be the move's own. An envelope holds it
+    /// only where `path` is the name the move's open record seals for
+    /// `role`: in the folder of the move's source, or of its destination
+    /// for the probe.
     pub fn unproved(path: String, role: PrivateRole) -> Self {
         Self {
             path,
@@ -1296,9 +1435,11 @@ fn hex_of(bytes: &[u8]) -> String {
 /// the exact bytes its file spells it in, or why there is none. The value
 /// is what a reader decodes from those bytes, so every rule a reader asks
 /// of an envelope is asked here before one is written: the record held is
-/// open, each private name is a stored path of the shape its role has, and
-/// the whole is within the bound of a record. No path is held twice and no
-/// private name owed twice, and a pending path records no draft.
+/// open, each private name is the one that record seals for its role, each
+/// path held is the moved entry's or one under it with the new path the
+/// move gives it, and the whole is within the bound of a record. No path is
+/// held twice and no private name owed twice, and a pending path records no
+/// draft.
 fn envelope_of(
     open: &MoveIntent,
     paths: &[HeldPath],
