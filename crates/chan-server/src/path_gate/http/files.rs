@@ -28509,7 +28509,7 @@ mod text_safety_tests {
         assert_eq!(workspace.read_text("n.md").unwrap(), "hello\n");
         // The restarted process opens the workspace, which loads the record
         // before any request is served.
-        crate::routes::load_editor_recoveries(&state, &workspace).await;
+        crate::path_gate::session::load_recoveries(&state.workspace, &workspace).await;
 
         // After the restart and before any attach: a read, then the save of
         // a tab that read the file before the restart and typed Z.

@@ -986,7 +986,12 @@ pub(super) async fn close_workspace_sessions(
     if keep == Keep::UnwrittenAndRecords {
         // A record the opens left (a file they could not look at, one left
         // since) becomes a session the flush below writes, if it can.
-        load_editor_recoveries_with(state, workspace, GoneFiles::Leave).await;
+        crate::path_gate::session::load_recoveries_with(
+            &state.workspace,
+            workspace,
+            GoneFiles::Leave,
+        )
+        .await;
     }
     if !record_every_session(state, workspace).await.is_empty() {
         return Err(Busy);
@@ -1243,41 +1248,6 @@ pub(super) fn workspace_search_aggression(
         .map_err(|_| WorkspaceCellInstallError::Poisoned("server config lock"))
 }
 
-/// Load the editor recovery records a previous process (or the sessions
-/// this one closed) left for `workspace`, documents and drawings, into the
-/// tenant's registries. Called before the workspace serves a request: at
-/// startup and at every fill of the cell, which its write guard keeps from
-/// handlers until it returns. Each path's lock is awaited without a thread,
-/// and only then is that record's filesystem work a job of the blocking
-/// pool, so an attach that holds a path while its own read waits for a
-/// thread of the pool always gets one.
-pub(crate) async fn load_editor_recoveries(state: &AppState, workspace: &Arc<Workspace>) {
-    #[cfg(test)]
-    crate::mcp_bridge::readiness::recovery_load(workspace.root()).await;
-    load_editor_recoveries_with(state, workspace, GoneFiles::Draft).await;
-}
-
-/// [`load_editor_recoveries`], doing `gone` with a record whose file is gone,
-/// in the operation of its caller: the tenant's start, a reset or an import
-/// that fills the cell, or the tenant's own ask for its workspace.
-async fn load_editor_recoveries_with(
-    state: &AppState,
-    workspace: &Arc<Workspace>,
-    gone: GoneFiles,
-) {
-    crate::path_gate::entry(async {
-        state
-            .doc_sessions
-            .load_recoveries_with(workspace, gone)
-            .await;
-        state
-            .scene_sessions
-            .load_recoveries_with(workspace, gone)
-            .await;
-    })
-    .await;
-}
-
 /// The root fence that fills a cell and opens the gate, tried again on a busy
 /// answer until it is had: the cell must be filled, and while the gate is
 /// closed only lifecycle work holds the tree, which ends.
@@ -1323,7 +1293,7 @@ pub(super) async fn install_workspace_cell(
     workspace: Arc<Workspace>,
     search_aggression: SearchAggression,
 ) {
-    load_editor_recoveries(state, &workspace).await;
+    crate::path_gate::session::load_recoveries(&state.workspace, &workspace).await;
     #[cfg(test)]
     {
         let hook = TEST_CELL_FILL_HOOKS

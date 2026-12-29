@@ -368,8 +368,7 @@ pub use metadata::{
 };
 pub use metadata::{api_metadata_export, api_metadata_import};
 pub(crate) use metadata::{
-    held_records_refusal, held_records_sentence, hold_editors, load_editor_recoveries,
-    unwritten_text_refusal, HoldClaim,
+    held_records_refusal, held_records_sentence, hold_editors, unwritten_text_refusal, HoldClaim,
 };
 pub use open::api_open;
 pub(crate) use preferences::broadcast_config_changed;

@@ -1308,7 +1308,11 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // file lacks reads as free.
     if let Some(workspace) = startup_workspace {
         // A top-level operation of the path gate's checks.
-        path_gate::top_level(routes::load_editor_recoveries(&state, &workspace)).await;
+        path_gate::top_level(path_gate::session::load_recoveries(
+            &state.workspace,
+            &workspace,
+        ))
+        .await;
     }
     // Ordinary admissions wait for the records above: the gate opens before
     // the flushers and reconcilers start and before the first request.
@@ -1336,43 +1340,36 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         let _ = control_state.set(Arc::downgrade(&state));
         // The shutdown's first step, shared by both flushers: the records
         // of both kinds before either kind's files.
-        let records_first = Arc::new(crate::path_gate::collab_sessions::RecordsFirst::new(
-            state.doc_sessions.clone(),
-            state.scene_sessions.clone(),
-            Arc::clone(&tenant_stop),
-        ));
+        let flusher_stop =
+            path_gate::session::flusher_stop(&state.workspace, Arc::clone(&tenant_stop));
         // Doc-session background tasks: the flusher debounces dirty
         // sessions to atomic CAS disk writes and runs the detach-grace
         // reaper; the reconciler folds raw watcher events back into live
         // sessions as synthetic `$disk` updates. Workspace apps only: the
         // terminal-only app has no workspace, no doc route, nothing to
         // flush.
-        let doc_flusher = crate::path_gate::doc_sessions::spawn_flusher(
-            state.doc_sessions.clone(),
-            state.workspace_cell.clone(),
+        let doc_flusher = path_gate::session::spawn_doc_flusher(
+            &state.workspace,
             state.self_writes.clone(),
             state.shutdown_rx.clone(),
-            Some(Arc::clone(&records_first)),
+            flusher_stop.clone(),
         );
-        let doc_reconciler = crate::path_gate::doc_sessions::spawn_reconciler(
-            state.doc_sessions.clone(),
-            state.workspace_cell.clone(),
+        let doc_reconciler = path_gate::session::spawn_doc_reconciler(
+            &state.workspace,
             state.index_events_tx.subscribe(),
             state.shutdown_rx.clone(),
         );
         // Scene-session background tasks: the same flusher/reconciler shape
         // for the Excalidraw authority (element-level sessions instead of
         // update logs). Workspace apps only, like the doc tasks above.
-        let scene_flusher = crate::path_gate::scene_sessions::spawn_flusher(
-            state.scene_sessions.clone(),
-            state.workspace_cell.clone(),
+        let scene_flusher = path_gate::session::spawn_scene_flusher(
+            &state.workspace,
             state.self_writes.clone(),
             state.shutdown_rx.clone(),
-            Some(records_first),
+            flusher_stop,
         );
-        let scene_reconciler = crate::path_gate::scene_sessions::spawn_reconciler(
-            state.scene_sessions.clone(),
-            state.workspace_cell.clone(),
+        let scene_reconciler = path_gate::session::spawn_scene_reconciler(
+            &state.workspace,
             state.index_events_tx.subscribe(),
             state.shutdown_rx.clone(),
         );
@@ -2074,7 +2071,6 @@ pub async fn serve(
 
     let app = metrics::with_metrics(artifacts.app.clone());
     let last_activity = artifacts.last_activity.clone();
-    let workspace_cell = artifacts.workspace_cell.clone();
 
     // Single shutdown channel fed by both the idle-timeout watcher
     // (when --timeout is set) and SIGINT/SIGTERM. axum's
@@ -2088,10 +2084,12 @@ pub async fn serve(
         spawn_idle_watcher(timeout, last_activity.clone(), signal_tx.clone());
     }
 
-    tokio::spawn(cancel_reindex_at_shutdown(
-        workspace_cell,
+    // The stop's side task. Its handle is dropped: the task ends at its
+    // first read of the cell, or with the runtime.
+    path_gate::session::cancel_reindex_at_shutdown(
+        &artifacts.state.workspace,
         signal_tx.subscribe(),
-    ));
+    );
 
     #[cfg(all(test, unix))]
     host_release_test_support::ready(&artifacts, addr);
@@ -2140,41 +2138,6 @@ async fn release_standalone_lane(lane: Arc<bulk_transfer::BulkTransferLane>, wai
 }
 
 const STANDALONE_LANE_RELEASE_BOUND: Duration = Duration::from_secs(2);
-
-/// The standalone serve's side task: once the shutdown signal fires,
-/// cancel any in-flight reindex of the indexer the cell holds. The flag is
-/// checked at per-file boundaries inside `Workspace::reindex`, so the
-/// blocking task lands within at most one file's worth of work and the
-/// runtime drop can return cleanly.
-///
-/// It looks into the cell without waiting for it, and while a storage reset
-/// or a metadata import holds the cell it looks again every
-/// [`CELL_RETRY`](crate::path_gate::doc_sessions::CELL_RETRY): a wait for the cell would keep
-/// a runtime worker for as long as the hold lasts, and a look that gave up
-/// would miss the indexer the route plants when it lets the cell go.
-///
-/// The loop has no bound of its own. It ends when the cell reads, when a
-/// holder that panicked poisoned it, or when the runtime drops the task, so
-/// it lasts as long as the hold it waits out. A storage reset's waits are
-/// each bounded by `RESET_DRAIN_DEADLINE` and a metadata import's by
-/// `IMPORT_DRAIN_DEADLINE` (`routes::storage`, `routes::metadata`). A
-/// listener's graceful drain has a `SHUTDOWN_GRACE` deadline after the
-/// signal (`signal`). This task is dropped when the runtime stops.
-async fn cancel_reindex_at_shutdown(
-    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let _ = shutdown.changed().await;
-    loop {
-        if let Ok(cell) = workspace_cell.try_read() {
-            if let Some(cell) = cell.as_ref() {
-                cell.indexer.cancel();
-            }
-            return;
-        }
-        tokio::time::sleep(crate::path_gate::doc_sessions::CELL_RETRY).await;
-    }
-}
 
 /// The workspace tenant's router with no extension, as a test builds it.
 #[cfg(test)]
@@ -2306,7 +2269,7 @@ mod reindex_cancel_at_shutdown_tests {
     ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
         let (shutdown, signal) = watch::channel(false);
         shutdown.send(true).expect("signal the stop");
-        let stop = tokio::spawn(cancel_reindex_at_shutdown(Arc::clone(cell), signal));
+        let stop = crate::path_gate::session::test_cancel_reindex_over(cell, signal);
         (shutdown, stop)
     }
 

@@ -33,9 +33,7 @@ pub(crate) use crate::path_gate::lifecycle::metadata::install_test_session_close
 pub(crate) use crate::path_gate::lifecycle::metadata::on_test_cell_fill;
 #[cfg(test)]
 pub(crate) use crate::path_gate::lifecycle::metadata::EditorFreeze;
-pub(crate) use crate::path_gate::lifecycle::metadata::{
-    hold_editors, load_editor_recoveries, HoldClaim,
-};
+pub(crate) use crate::path_gate::lifecycle::metadata::{hold_editors, HoldClaim};
 
 /// `POST /api/metadata/import`: the archive and the flags the request's
 /// multipart body carries, read to its end and bound to the row's admit, for
