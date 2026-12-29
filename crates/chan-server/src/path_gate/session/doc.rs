@@ -352,7 +352,7 @@ impl TenantWorkspace {
         // swap) still upgrades and answers an error FRAME before closing,
         // symmetric with attach failures: the frame's reason tells the page
         // that a redial can succeed.
-        let workspace = state.try_workspace();
+        let workspace = self.snapshot().map(|(workspace, _)| workspace);
         let clients = state.client_sessions.clone();
         let holder = query.h.clone();
         let window = query.w.clone();
@@ -774,7 +774,8 @@ async fn doc_socket<S>(
         }
     };
     let mut handle = match state
-        .doc_sessions
+        .workspace
+        .docs
         .attach_request(
             &workspace,
             &query.path,
@@ -869,9 +870,12 @@ async fn doc_socket<S>(
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
                             // A stale base is not an error: the session
                             // answers `push-stale` on the outbox. The push is
-                            // given what the state answers for the workspace
+                            // given what the tenant answers for the workspace
                             // now, and holds it only while it runs.
-                            let workspace = state.try_workspace();
+                            let workspace = state
+                                .workspace
+                                .snapshot()
+                                .map(|(workspace, _)| workspace);
                             #[cfg(test)]
                             wait_before_push_task(&state).await;
                             let task =
@@ -1217,12 +1221,13 @@ async fn sync_exchange(
             return frames_answer(&frames);
         }
     };
-    let workspace = match state.try_workspace() {
+    let workspace = match state.workspace.snapshot().map(|(workspace, _)| workspace) {
         Ok(workspace) => workspace,
         Err(e) => return workspace_unavailable(&e),
     };
     let handle = match state
-        .doc_sessions
+        .workspace
+        .docs
         .attach_request(&workspace, &body.path, &body.w, request, &state.self_writes)
         .await
     {
@@ -1270,9 +1275,9 @@ async fn sync_exchange(
                 .store(now_unix_secs(), Ordering::Relaxed);
             #[cfg(test)]
             wait_before_push_task(&state).await;
-            // As a socket's push, given what the state answers for the
+            // As a socket's push, given what the tenant answers for the
             // workspace now.
-            let current = state.try_workspace();
+            let current = state.workspace.snapshot().map(|(workspace, _)| workspace);
             let current = match current {
                 Ok(ref workspace) => Ok(workspace),
                 Err(e) => Err(e),
@@ -1343,7 +1348,8 @@ async fn sync_exchange(
         // to the path again, by the exchange's answer deadline.
         frames.push(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .forced_flush(&session, &workspace, &state.self_writes, answer_by)
                 .await,
         );

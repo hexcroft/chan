@@ -6,11 +6,14 @@
 //! the process.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
 
-use chan_workspace::{Library, WatchEvent, Workspace};
+#[cfg(test)]
+use chan_workspace::Library;
+use chan_workspace::{WatchEvent, Workspace};
 use tokio::sync::{broadcast, watch};
 
 #[cfg(test)]
@@ -26,12 +29,14 @@ use crate::{EditorPrefs, ServerConfig};
 
 /// Server state shared across all handlers.
 pub struct AppState {
+    #[cfg(test)]
     pub library: Library,
     /// Tenant lifecycle scope, including the weak host used to route outside opens.
     pub unserve: chan_library::UnserveScope,
     /// Workspace root resolved at boot. Stays stable for the server's
     /// lifetime even when `workspace_cell` is swapped during a reset
     /// (the swap reopens against the same root).
+    #[cfg(test)]
     pub workspace_root: PathBuf,
     /// Live workspace + its watcher, behind an async RwLock so
     /// /api/storage/reset can drop and reopen them without restarting the

@@ -1237,6 +1237,10 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         workspace: path_gate::TenantWorkspace::assemble(path_gate::TenantParts {
             cell: workspace_cell.clone(),
             root: workspace_root.clone(),
+            // The host's live registry handle, shared by every tenant: a
+            // terminal has no workspace of its own, but `/api/config` still
+            // joins the library's workspace list and transfer cap into the
+            // global view.
             library: library.clone(),
             gate: Arc::clone(&gate),
             docs: Arc::clone(&doc_sessions),
@@ -1244,10 +1248,10 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             provisional: Arc::clone(&provisional_folders),
             reopen_owed: Arc::clone(&reopen_owed),
         }),
-        // The host's live registry handle, shared by every tenant: a terminal
-        // has no workspace of its own, but `/api/config` still joins the
-        // library's workspace list and transfer cap into the global view.
+        // The state's own handle and root, which tests read.
+        #[cfg(test)]
         library,
+        #[cfg(test)]
         workspace_root,
         unserve: unserve_scope,
         workspace_cell: workspace_cell.clone(),

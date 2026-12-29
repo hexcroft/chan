@@ -108,7 +108,7 @@ impl TenantWorkspace {
         // settings_disabled is enforced by `tunnel_guard::settings_guard`
         // at the router layer; no per-handler gate.
         let mode: ResetMode = body.mode.into();
-        if let Err(e) = state.try_workspace() {
+        if let Err(e) = self.snapshot().map(|(workspace, _)| workspace) {
             return err_state(&e);
         }
         // The reset runs on the runtime, its filesystem work (the wipe, the
@@ -195,7 +195,7 @@ fn err_from_reset(e: &ResetError) -> Response {
     }
 }
 
-/// Replace `state.workspace_cell` end-to-end. Holds the write lock the
+/// Replace the tenant's workspace cell end-to-end. Holds the write lock the
 /// entire time so handlers receive a nonblocking busy result throughout
 /// the old-workspace to new-workspace transition, and do not observe the
 /// `None` middle state of a swap that ends with a workspace in the cell.
@@ -257,11 +257,11 @@ async fn perform_reset(
 trait ResetWorkspaceOps: Send + Sync + 'static {
     fn reset_workspace(
         &self,
-        state: &AppState,
+        tenant: &TenantWorkspace,
         mode: ResetMode,
     ) -> chan_workspace::Result<ResetReport>;
 
-    fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>>;
+    fn open_workspace(&self, tenant: &TenantWorkspace) -> chan_workspace::Result<Arc<Workspace>>;
 }
 
 struct LiveResetWorkspaceOps;
@@ -269,14 +269,14 @@ struct LiveResetWorkspaceOps;
 impl ResetWorkspaceOps for LiveResetWorkspaceOps {
     fn reset_workspace(
         &self,
-        state: &AppState,
+        tenant: &TenantWorkspace,
         mode: ResetMode,
     ) -> chan_workspace::Result<ResetReport> {
-        state.library.reset_workspace(&state.workspace_root, mode)
+        tenant.library.reset_workspace(&tenant.root, mode)
     }
 
-    fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
-        state.library.open_workspace(&state.workspace_root)
+    fn open_workspace(&self, tenant: &TenantWorkspace) -> chan_workspace::Result<Arc<Workspace>> {
+        tenant.library.open_workspace(&tenant.root)
     }
 }
 
@@ -289,13 +289,13 @@ async fn perform_reset_with(
     // poisoned config lock is a server fault, but it must not also remove the
     // workspace cell.
     let search_aggression = workspace_search_aggression(state)?;
-    let mut cell_guard = Arc::clone(&state.workspace_cell).write_owned().await;
+    let mut cell_guard = Arc::clone(&state.workspace.cell).write_owned().await;
     // The first root fence: with the tree exclusive, no admission of this
     // generation holds anything, and the workspace leaves the cell as the
     // gate closes to ordinary work and begins a new generation. The tree is
     // let go before any wait below. A fence not had in time answers busy
     // before anything changed.
-    let Ok(fence) = crate::path_gate::entry(state.gate.fence(None)).await else {
+    let Ok(fence) = crate::path_gate::entry(state.workspace.gate.fence(None)).await else {
         return Err(ResetError::Busy);
     };
     let Some(cell) = cell_guard.take() else {
@@ -380,7 +380,7 @@ async fn perform_reset_with(
     let reset_result = {
         let (state, ops) = (Arc::clone(state), Arc::clone(&ops));
         on_the_pool("reset the workspace", move || {
-            ops.reset_workspace(&state, mode)
+            ops.reset_workspace(&state.workspace, mode)
         })
         .await
     };
@@ -388,18 +388,20 @@ async fn perform_reset_with(
         // The records and drafts the notices name are gone, whatever the
         // reopen finds: an Everything reset drops the workspace's row, so its
         // reopen fails.
-        state.doc_sessions.clear_recovery_notices();
-        state.scene_sessions.clear_recovery_notices();
+        state.workspace.docs.clear_recovery_notices();
+        state.workspace.scenes.clear_recovery_notices();
     }
     let reopened = match reopen_released(RESET_DRAIN_DEADLINE, &lock_dir, || {
         let (state, ops) = (Arc::clone(state), Arc::clone(&ops));
-        on_the_pool("reopen the workspace", move || ops.open_workspace(&state))
+        on_the_pool("reopen the workspace", move || {
+            ops.open_workspace(&state.workspace)
+        })
     })
     .await
     {
         Ok(reopened) => reopened,
         Err(error) => {
-            let open: Reopen = Arc::new(move |state: &AppState| ops.open_workspace(state));
+            let open: Reopen = Arc::new(move |tenant: &TenantWorkspace| ops.open_workspace(tenant));
             owe_a_reopen(
                 state,
                 &error,
@@ -467,8 +469,8 @@ async fn kept_drafts(
         Some(cell) => {
             let (state, workspace) = (Arc::clone(state), Arc::clone(&cell.workspace));
             crate::routes::run_blocking("look at recovered drafts", move || {
-                let mut notices = state.doc_sessions.recovery_notices_on_disk(&workspace);
-                notices.extend(state.scene_sessions.recovery_notices_on_disk(&workspace));
+                let mut notices = state.workspace.docs.recovery_notices_on_disk(&workspace);
+                notices.extend(state.workspace.scenes.recovery_notices_on_disk(&workspace));
                 notices
             })
             .await
@@ -477,8 +479,8 @@ async fn kept_drafts(
         None => None,
     };
     let notices = looked.unwrap_or_else(|| {
-        let mut notices = state.doc_sessions.recovery_notices();
-        notices.extend(state.scene_sessions.recovery_notices());
+        let mut notices = state.workspace.docs.recovery_notices();
+        notices.extend(state.workspace.scenes.recovery_notices());
         notices
     });
     notices
@@ -562,7 +564,7 @@ mod tests {
     impl ResetWorkspaceOps for FaultingResetWorkspaceOps {
         fn reset_workspace(
             &self,
-            state: &AppState,
+            tenant: &TenantWorkspace,
             mode: ResetMode,
         ) -> chan_workspace::Result<ResetReport> {
             if self.fail_reset {
@@ -570,14 +572,17 @@ mod tests {
                     "injected reset failure".into(),
                 ));
             }
-            state.library.reset_workspace(&state.workspace_root, mode)
+            tenant.library.reset_workspace(&tenant.root, mode)
         }
 
-        fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
+        fn open_workspace(
+            &self,
+            tenant: &TenantWorkspace,
+        ) -> chan_workspace::Result<Arc<Workspace>> {
             self.open_calls.fetch_add(1, Ordering::SeqCst);
             if self.unregistered {
                 return Err(chan_workspace::ChanError::WorkspaceNotRegistered(
-                    state.workspace_root.clone(),
+                    tenant.root.clone(),
                 ));
             }
             let failures = self.open_failures_remaining.load(Ordering::SeqCst);
@@ -588,7 +593,7 @@ mod tests {
                     "injected open failure".into(),
                 ));
             }
-            state.library.open_workspace(&state.workspace_root)
+            tenant.library.open_workspace(&tenant.root)
         }
     }
 
@@ -2423,11 +2428,9 @@ mod tests {
             })
         }
 
-        fn take_the_lock(&self, state: &AppState) {
-            *self.lock.lock().unwrap() = Some(another_processes_lock(
-                &state.library,
-                &state.workspace_root,
-            ));
+        fn take_the_lock(&self, tenant: &TenantWorkspace) {
+            *self.lock.lock().unwrap() =
+                Some(another_processes_lock(&tenant.library, &tenant.root));
         }
     }
 
@@ -2435,23 +2438,26 @@ mod tests {
     impl ResetWorkspaceOps for BesideAnotherProcess {
         fn reset_workspace(
             &self,
-            state: &AppState,
+            tenant: &TenantWorkspace,
             mode: ResetMode,
         ) -> chan_workspace::Result<ResetReport> {
             let reset = if self.refuses_the_reset {
-                self.take_the_lock(state);
-                state.library.reset_workspace(&state.workspace_root, mode)
+                self.take_the_lock(tenant);
+                tenant.library.reset_workspace(&tenant.root, mode)
             } else {
-                state
+                tenant
                     .library
-                    .reset_workspace(&state.workspace_root, mode)
-                    .inspect(|_| self.take_the_lock(state))
+                    .reset_workspace(&tenant.root, mode)
+                    .inspect(|_| self.take_the_lock(tenant))
             };
             *self.reset_ended.lock().unwrap() = Some(Instant::now());
             reset
         }
 
-        fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
+        fn open_workspace(
+            &self,
+            tenant: &TenantWorkspace,
+        ) -> chan_workspace::Result<Arc<Workspace>> {
             let open_calls = self.open_calls.fetch_add(1, Ordering::SeqCst) + 1;
             let first_open = *self
                 .first_open
@@ -2464,7 +2470,7 @@ mod tests {
             if lets_go {
                 self.lock.lock().unwrap().take();
             }
-            state.library.open_workspace(&state.workspace_root)
+            tenant.library.open_workspace(&tenant.root)
         }
     }
 
@@ -3051,12 +3057,12 @@ mod tests {
     impl ResetWorkspaceOps for BesideLateFiles {
         fn reset_workspace(
             &self,
-            state: &AppState,
+            tenant: &TenantWorkspace,
             mode: ResetMode,
         ) -> chan_workspace::Result<ResetReport> {
-            let store = state
+            let store = tenant
                 .library
-                .workspace_paths_for(&state.workspace_root)
+                .workspace_paths_for(&tenant.root)
                 .unwrap()
                 .editor_sessions;
             for (name, bytes) in &self.0 {
@@ -3064,11 +3070,14 @@ mod tests {
                 std::fs::create_dir_all(at.parent().unwrap()).unwrap();
                 std::fs::write(&at, bytes).unwrap();
             }
-            state.library.reset_workspace(&state.workspace_root, mode)
+            tenant.library.reset_workspace(&tenant.root, mode)
         }
 
-        fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
-            state.library.open_workspace(&state.workspace_root)
+        fn open_workspace(
+            &self,
+            tenant: &TenantWorkspace,
+        ) -> chan_workspace::Result<Arc<Workspace>> {
+            tenant.library.open_workspace(&tenant.root)
         }
     }
 

@@ -300,7 +300,7 @@ impl TenantWorkspace {
         // A missing workspace still upgrades and answers an error FRAME
         // before closing, symmetric with attach failures: the frame's reason
         // tells the page that a redial can succeed.
-        let workspace = state.try_workspace();
+        let workspace = self.snapshot().map(|(workspace, _)| workspace);
         let clients = state.client_sessions.clone();
         let holder = query.h.clone();
         let window = query.w.clone();
@@ -371,7 +371,8 @@ async fn scene_ws(
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
     let mut handle = match state
-        .scene_sessions
+        .workspace
+        .scenes
         .attach(&workspace, &query.path, &query.w)
         .await
     {

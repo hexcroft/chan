@@ -167,12 +167,12 @@ async fn perform_metadata_import(
 trait ImportWorkspaceOps: Send + Sync + 'static {
     fn import_archive(
         &self,
-        state: &AppState,
+        tenant: &TenantWorkspace,
         archive: &Path,
         options: MetadataImportOptions,
     ) -> chan_workspace::Result<MetadataImportReport>;
 
-    fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>>;
+    fn open_workspace(&self, tenant: &TenantWorkspace) -> chan_workspace::Result<Arc<Workspace>>;
 }
 
 struct LiveImportWorkspaceOps;
@@ -180,17 +180,17 @@ struct LiveImportWorkspaceOps;
 impl ImportWorkspaceOps for LiveImportWorkspaceOps {
     fn import_archive(
         &self,
-        state: &AppState,
+        tenant: &TenantWorkspace,
         archive: &Path,
         options: MetadataImportOptions,
     ) -> chan_workspace::Result<MetadataImportReport> {
-        state
+        tenant
             .library
-            .import_metadata_archive(&state.workspace_root, archive, options)
+            .import_metadata_archive(&tenant.root, archive, options)
     }
 
-    fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
-        state.library.open_workspace(&state.workspace_root)
+    fn open_workspace(&self, tenant: &TenantWorkspace) -> chan_workspace::Result<Arc<Workspace>> {
+        tenant.library.open_workspace(&tenant.root)
     }
 }
 
@@ -220,11 +220,11 @@ async fn perform_metadata_import_with(
     // that clears in seconds. A reopen that fails leaves the slot empty: its
     // error returns below, and the tenant asks for its workspace again
     // ([`owe_a_reopen`]), answering that it is being reopened meanwhile.
-    let mut cell_guard = Arc::clone(&state.workspace_cell).write_owned().await;
+    let mut cell_guard = Arc::clone(&state.workspace.cell).write_owned().await;
     // The first root fence, as a reset's: the workspace leaves the cell as the
     // gate closes and begins a new generation, and a fence not had in time
     // answers busy before anything changed.
-    let Ok(fence) = crate::path_gate::entry(state.gate.fence(None)).await else {
+    let Ok(fence) = crate::path_gate::entry(state.workspace.gate.fence(None)).await else {
         return Err(MetadataImportError::Busy);
     };
     let Some(cell) = cell_guard.take() else {
@@ -281,19 +281,21 @@ async fn perform_metadata_import_with(
             archive.path().to_path_buf(),
         );
         on_the_pool("import the metadata archive", move || {
-            ops.import_archive(&state, &archive, options)
+            ops.import_archive(&state.workspace, &archive, options)
         })
         .await
     };
     let reopened = match reopen_released(IMPORT_DRAIN_DEADLINE, &lock_dir, || {
         let (state, ops) = (Arc::clone(state), Arc::clone(&ops));
-        on_the_pool("reopen the workspace", move || ops.open_workspace(&state))
+        on_the_pool("reopen the workspace", move || {
+            ops.open_workspace(&state.workspace)
+        })
     })
     .await
     {
         Ok(reopened) => reopened,
         Err(error) => {
-            let open: Reopen = Arc::new(move |state: &AppState| ops.open_workspace(state));
+            let open: Reopen = Arc::new(move |tenant: &TenantWorkspace| ops.open_workspace(tenant));
             owe_a_reopen(
                 state,
                 &error,
@@ -341,7 +343,7 @@ const REOPEN_ASK_MOST: Duration = Duration::from_millis(400);
 /// How a tenant asks for its workspace again: the open its reset or import
 /// made, run on the blocking pool.
 pub(super) type Reopen =
-    Arc<dyn Fn(&AppState) -> chan_workspace::Result<Arc<Workspace>> + Send + Sync>;
+    Arc<dyn Fn(&TenantWorkspace) -> chan_workspace::Result<Arc<Workspace>> + Send + Sync>;
 
 /// A reset's or an import's reopen failed with `error`, its old workspace let
 /// go and the cell empty: unless the workspace is no longer registered, which
@@ -370,6 +372,7 @@ pub(super) fn owe_a_reopen(
         return;
     }
     state
+        .workspace
         .reopen_owed
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let tenant = Arc::downgrade(state);
@@ -414,9 +417,10 @@ async fn ask_for_the_workspace(
     open: &Reopen,
     search_aggression: SearchAggression,
 ) -> bool {
-    let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
+    let mut cell = Arc::clone(&state.workspace.cell).write_owned().await;
     if cell.is_some() {
         state
+            .workspace
             .reopen_owed
             .store(false, std::sync::atomic::Ordering::SeqCst);
         return true;
@@ -426,30 +430,32 @@ async fn ask_for_the_workspace(
     }
     let reopened = reopen_released(bound, lock_dir, || {
         let (state, open) = (Arc::clone(state), Arc::clone(open));
-        on_the_pool("reopen the workspace", move || open(state.as_ref()))
+        on_the_pool("reopen the workspace", move || open(&state.workspace))
     })
     .await;
     match reopened {
         Ok(reopened) => {
             install_workspace_cell(state, &mut cell, reopened.workspace, search_aggression).await;
             state
+                .workspace
                 .reopen_owed
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             tracing::info!(
-                root = %state.workspace_root.display(),
+                root = %state.workspace.root.display(),
                 "reopened the workspace a reset or an import could not"
             );
             true
         }
         Err(chan_workspace::ChanError::WorkspaceNotRegistered(_)) => {
             state
+                .workspace
                 .reopen_owed
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             true
         }
         Err(error) => {
             tracing::warn!(
-                root = %state.workspace_root.display(),
+                root = %state.workspace.root.display(),
                 %error,
                 "the workspace a reset or an import let go is still not reopened; asking again"
             );
@@ -914,8 +920,8 @@ pub(crate) struct EditorFreeze {
 impl EditorFreeze {
     pub(crate) fn new(state: &AppState) -> Self {
         Self {
-            _documents: state.doc_sessions.freeze(),
-            _drawings: state.scene_sessions.freeze(),
+            _documents: state.workspace.docs.freeze(),
+            _drawings: state.workspace.scenes.freeze(),
         }
     }
 }
@@ -1033,11 +1039,13 @@ pub(super) async fn close_workspace_sessions(
     }
     let ((documents, documents_busy), (drawings, drawings_busy)) = (
         state
-            .doc_sessions
+            .workspace
+            .docs
             .close_all_admitted(reason, Some(workspace), &state.self_writes)
             .await,
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .close_all_admitted(reason, Some(workspace), &state.self_writes)
             .await,
     );
@@ -1127,7 +1135,7 @@ pub(crate) async fn hold_editors(
     let freeze = EditorFreeze::new(&state);
     let Ok(cell) = tokio::time::timeout(
         HOLD_CELL_WAIT,
-        Arc::clone(&state.workspace_cell).write_owned(),
+        Arc::clone(&state.workspace.cell).write_owned(),
     )
     .await
     else {
@@ -1143,12 +1151,14 @@ pub(crate) async fn hold_editors(
             record_every_session(&state, workspace).await;
         }
         let mut unrecorded = state
-            .doc_sessions
+            .workspace
+            .docs
             .flush_and_record_all(workspace.as_ref(), &state.self_writes)
             .await;
         unrecorded.extend(
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .flush_and_record_all(workspace.as_ref(), &state.self_writes)
                 .await,
         );
@@ -1166,8 +1176,8 @@ pub(crate) async fn hold_editors(
 /// record. Answers the paths whose record step was not admitted in time,
 /// their records as they were.
 async fn record_every_session(state: &AppState, workspace: &Arc<Workspace>) -> Vec<String> {
-    let mut busy = state.doc_sessions.record_all_admitted(workspace).await;
-    busy.extend(state.scene_sessions.record_all_admitted(workspace).await);
+    let mut busy = state.workspace.docs.record_all_admitted(workspace).await;
+    busy.extend(state.workspace.scenes.record_all_admitted(workspace).await);
     busy
 }
 
@@ -1189,11 +1199,13 @@ async fn flush_workspace_sessions(
     workspace: &Arc<Workspace>,
 ) -> (Vec<String>, Vec<String>) {
     let (mut unwritten, mut busy) = state
-        .doc_sessions
+        .workspace
+        .docs
         .flush_all_admitted(workspace, &state.self_writes)
         .await;
     let (drawings, drawings_busy) = state
-        .scene_sessions
+        .workspace
+        .scenes
         .flush_all_admitted(workspace, &state.self_writes)
         .await;
     unwritten.extend(drawings);
@@ -1217,12 +1229,12 @@ async fn close_editors_at_shutdown(state: &AppState, workspace: &Arc<Workspace>)
     // Each kind's close is an operation of its own, as each flusher's is: the
     // two run at once, each admitting its sessions' paths one at a time.
     let (documents, drawings) = futures::join!(
-        crate::path_gate::top_level(state.doc_sessions.close_all_at_shutdown(
+        crate::path_gate::top_level(state.workspace.docs.close_all_at_shutdown(
             Some(workspace),
             &state.self_writes,
             kind
         )),
-        crate::path_gate::top_level(state.scene_sessions.close_all_at_shutdown(
+        crate::path_gate::top_level(state.workspace.scenes.close_all_at_shutdown(
             Some(workspace),
             &state.self_writes,
             kind
@@ -1352,7 +1364,7 @@ pub(super) async fn install_workspace_cell(
     // The second root fence: the cell is filled and the gate opened to
     // ordinary work in one exclusive hold of the tree, in the generation the
     // first began.
-    let fence = reopening_fence(&state.gate).await;
+    let fence = reopening_fence(&state.workspace.gate).await;
     *cell_slot = Some(cell);
     fence.open();
     drop(fence);
@@ -1619,28 +1631,23 @@ mod tests {
     impl ImportWorkspaceOps for BesideAnotherProcess {
         fn import_archive(
             &self,
-            state: &AppState,
+            tenant: &TenantWorkspace,
             archive: &Path,
             options: MetadataImportOptions,
         ) -> chan_workspace::Result<MetadataImportReport> {
-            let report = state.library.import_metadata_archive(
-                &state.workspace_root,
+            let report = tenant.library.import_metadata_archive(
+                &tenant.root,
                 archive,
                 MetadataImportOptions {
                     rescan: false,
                     ..options
                 },
             )?;
-            *self.lock.lock().unwrap() = Some(another_processes_lock(
-                &state.library,
-                &state.workspace_root,
-            ));
+            *self.lock.lock().unwrap() =
+                Some(another_processes_lock(&tenant.library, &tenant.root));
             let imported = if self.rescans {
                 // The rescan's own reopen, which the other process's lock refuses.
-                state
-                    .library
-                    .open_workspace(&state.workspace_root)
-                    .map(|_| report)
+                tenant.library.open_workspace(&tenant.root).map(|_| report)
             } else {
                 Ok(report)
             };
@@ -1648,7 +1655,10 @@ mod tests {
             imported
         }
 
-        fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
+        fn open_workspace(
+            &self,
+            tenant: &TenantWorkspace,
+        ) -> chan_workspace::Result<Arc<Workspace>> {
             let open_calls = self
                 .open_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -1664,7 +1674,7 @@ mod tests {
             if lets_go {
                 self.lock.lock().unwrap().take();
             }
-            state.library.open_workspace(&state.workspace_root)
+            tenant.library.open_workspace(&tenant.root)
         }
     }
 
