@@ -3389,13 +3389,18 @@ mod tests {
     /// Two tenants in one generation: an import's admit one minted, handed
     /// to the other's operation, is refused as an invariant broken, with no
     /// folder made, no note written and nothing admitted on either tenant.
-    /// The tenant's own admit, minted the same way, imports the contact.
+    /// The tenant's own admit, minted the same way, imports the contact into
+    /// a missing folder and admits once: a create over the note, which it
+    /// claims, and by their exact keys the folder the missing one is made
+    /// in, here the root, whose key is the empty string, and the folder it
+    /// makes.
     #[tokio::test]
     async fn an_import_refuses_an_admit_another_tenant_minted() {
         const IMPORT_PATH: &str = "/api/contacts/import";
         let (_cfg, root, ours, _workspace) = app();
         let (_their_cfg, their_root, theirs, _their_workspace) = app();
-        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        let generation = ours.gate.test_generation();
+        assert_eq!(generation, theirs.gate.test_generation());
         let body = || {
             form(&[
                 ("file", csv(&names(1..=1)).as_slice()),
@@ -3418,7 +3423,11 @@ mod tests {
                 .await;
         let imported = top_level(ours.workspace.op_import_contacts(&ours, own)).await;
         assert_eq!(
-            (refused, answer_of(imported).await),
+            (
+                refused,
+                answer_of(imported).await,
+                ours.gate.test_witness().admissions()
+            ),
             (
                 (
                     (
@@ -3432,9 +3441,14 @@ mod tests {
                     vec![],
                 ),
                 wrote(notes("Contacts", [1])),
+                vec![admission(
+                    Op::Create,
+                    vec!["".to_owned(), "Contacts".to_owned(), note("Contacts", 1)],
+                    generation,
+                )],
             ),
             "((the foreign admit's answer, what each workspace holds, what each gate admitted), \
-             the own admit's answer)"
+             the own admit's answer, what our gate admitted in all)"
         );
     }
 

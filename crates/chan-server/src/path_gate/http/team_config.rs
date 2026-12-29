@@ -6027,21 +6027,30 @@ sleep 3"
     /// A team write its handler cannot take admits nothing and writes
     /// nothing, though its row was issued a ticket: a body that is not
     /// JSON, which the body's extractor refuses before the handler runs,
-    /// and, refused by the handler before the row is consumed, a draft
-    /// identity in the body and a directory that is absolute.
+    /// and, refused by the handler, a filesystem identity in the query, a
+    /// draft identity in the body and a directory that is empty or
+    /// absolute.
     #[tokio::test]
     async fn a_team_write_with_a_malformed_body_admits_nothing() {
         let (_cfg, root, state, _workspace) = team_app();
-        let mut drafted = write_body("teams/alpha", &sample_config());
+        let whole = write_body("teams/alpha", &sample_config());
+        let mut drafted = whole.clone();
         drafted["draft_id"] = json!("d-1");
+        let empty = write_body("", &sample_config());
         let absolute = write_body("/teams/alpha", &sample_config());
         let mut readings: Vec<(&str, bool, Answer)> = Vec::new();
-        for (leg, body) in [
-            ("not JSON", "{".to_owned()),
-            ("a draft identity", drafted.to_string()),
-            ("an absolute directory", absolute.to_string()),
+        for (leg, query, body) in [
+            ("not JSON", "", "{".to_owned()),
+            (
+                "a filesystem identity in the query",
+                "?root=filesystem",
+                whole.to_string(),
+            ),
+            ("a draft identity in the body", "", drafted.to_string()),
+            ("an empty directory", "", empty.to_string()),
+            ("an absolute directory", "", absolute.to_string()),
         ] {
-            let response = write_response(&state, "", body).await;
+            let response = write_response(&state, query, body).await;
             readings.push((leg, issued(&response).ticket, answer_of(response).await));
         }
         let refused =
@@ -6060,12 +6069,25 @@ sleep 3"
                         refused("the request body is not valid JSON")
                     ),
                     (
-                        "a draft identity",
+                        "a filesystem identity in the query",
                         true,
                         refused(
                             "draft and filesystem identities cannot be used through this \
                              workspace mutation"
                         )
+                    ),
+                    (
+                        "a draft identity in the body",
+                        true,
+                        refused(
+                            "draft and filesystem identities cannot be used through this \
+                             workspace mutation"
+                        )
+                    ),
+                    (
+                        "an empty directory",
+                        true,
+                        refused("team directory is required")
                     ),
                     (
                         "an absolute directory",
