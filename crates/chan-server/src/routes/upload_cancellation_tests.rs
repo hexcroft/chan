@@ -308,10 +308,8 @@ async fn queued_upload_case(explicit: bool, kind: &str) {
     }
     rest.sort_unstable();
     assert_eq!(rest, ["b", "d"]);
-    assert_eq!(
-        crate::bulk_transfer::test_support::lane_counts(&view),
-        (0, 0)
-    );
+    // A lane worker releases an answered upload's slot, after the answer.
+    lane_reaches(&view, (0, 0)).await;
     assert_eq!(
         std::fs::read(target_dir.join("d.bin")).unwrap(),
         vec![7; 4096]
@@ -525,10 +523,8 @@ async fn all_upload_lanes_cancel_active_writers_and_reuse_pairs_after_each_respo
         let incomplete = with_message(&events, INCOMPLETE);
         assert_eq!(incomplete.len(), 1, "{kind}: {events:?}");
         assert_eq!(incomplete[0].level, tracing::Level::INFO);
-        assert_eq!(
-            crate::bulk_transfer::test_support::lane_counts(&bulk),
-            (0, 0)
-        );
+        // A lane worker releases a cancelled upload's slot, after the answer.
+        lane_reaches(&bulk, (0, 0)).await;
         let after: std::collections::BTreeSet<_> = std::fs::read_dir(&target_dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
