@@ -15780,21 +15780,22 @@ impl DocRegistry {
         }))
     }
 
-    /// Admit an upload of `path`, in a task of its own: a caller dropped
-    /// while it waits drops the wait alone, so a load the admission began
-    /// ends with its session in the registry. `folder` is the key of the
-    /// folder the path names. See [`Self::admit_upload`].
+    /// Admit an upload of `path` as `op`, in a task of its own: a caller
+    /// dropped while it waits drops the wait alone, so a load the admission
+    /// began ends with its session in the registry. `folder` is the key of
+    /// the folder the path names. See [`Self::admit_upload`].
     pub(crate) async fn upload_writer(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
         folder: &str,
+        op: Op,
         serving: UploadGate,
     ) -> Result<UploadWriter, UploadAdmitError> {
         let (docs, ws) = (Arc::clone(self), Arc::clone(workspace));
         let (path, folder) = (path.to_owned(), folder.to_owned());
         tokio::spawn(path_gate::carry(async move {
-            docs.admit_upload(&ws, &path, &folder, serving).await
+            docs.admit_upload(&ws, &path, &folder, op, serving).await
         }))
         .await
         .map_err(|e| UploadAdmitError::Load(AttachError::Task(e.to_string())))?
@@ -15819,12 +15820,14 @@ impl DocRegistry {
     /// A load that leaves no session to write through looks at the path
     /// again under a fresh admission, up to [`UPLOAD_ADMISSION_TURNS`]
     /// turns in all, every turn's admission ending at the first one's
-    /// deadline: turns exhausted, or that deadline passed, is busy.
+    /// deadline: turns exhausted, or that deadline passed, is busy. Every
+    /// turn admits the path as `op`.
     async fn admit_upload(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
         folder: &str,
+        op: Op,
         serving: UploadGate,
     ) -> Result<UploadWriter, UploadAdmitError> {
         self.ensure_inventory(workspace).await;
@@ -15835,11 +15838,7 @@ impl DocRegistry {
             let plan =
                 || Ok::<_, std::convert::Infallible>(vec![folder.to_owned(), path.to_owned()]);
             let pin = |_: &[String]| Ok(self.histories.try_pin(path));
-            let (guard, pin) = match self
-                .gate
-                .admit_fenced(Op::Upload, Some(deadline), plan, pin)
-                .await
-            {
+            let (guard, pin) = match self.gate.admit_fenced(op, Some(deadline), plan, pin).await {
                 Ok(admitted) => admitted,
                 Err(Refused::Busy) => return Err(UploadAdmitError::Busy),
                 Err(Refused::Failed(never)) => match never {},

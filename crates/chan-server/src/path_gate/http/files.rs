@@ -6970,6 +6970,7 @@ async fn workspace_upload_response(
                     drawings: Arc::clone(&state.scene_sessions),
                     tenant: Some(Arc::downgrade(&state)),
                     gate: Arc::clone(&state.gate),
+                    op: crate::path_gate::Op::Upload,
                 },
                 destination,
                 field,
@@ -6996,6 +6997,9 @@ struct WorkspaceUploadWriter {
     tenant: Option<std::sync::Weak<AppState>>,
     /// The tenant's path gate, which the upload's first admission asks.
     gate: Arc<crate::path_gate::PathGate>,
+    /// What the upload is admitted as, at its first admission and at each
+    /// admission of its publication.
+    op: crate::path_gate::Op,
 }
 
 /// A workspace upload's body, staged in a temporary beside its target and
@@ -7059,10 +7063,10 @@ type UploadReservation = crate::bulk_transfer::Staged<(), Infallible>;
 ///    fails or a client's cancel withdraws it at once.
 /// 2. Init. The upload's names are spelled with no look at the disk
 ///    ([`workspace_upload_names`]); its folder's key and its path's are
-///    admitted once ([`crate::path_gate::Op::Upload`]), within the
-///    admission's own wait and raced against the job's end; under that
-///    lease the target is judged and the stage opened
-///    ([`open_upload`]), and every share of the lease is let go.
+///    admitted once, as the writer's `op`, within the admission's own wait
+///    and raced against the job's end; under that lease the target is
+///    judged and the stage opened ([`open_upload`]), and every share of the
+///    lease is let go.
 /// 3. Feed. With nothing of the gate held, the job resumes on a lane worker:
 ///    the body streams into the open stage and its temporary is synced
 ///    ahead of its publication ([`stage_upload_body`]), and the job parks
@@ -7106,6 +7110,7 @@ async fn stream_workspace_upload(
         drawings,
         tenant,
         gate,
+        op,
     } = writer;
     let (tx, mut rx) = mpsc::channel(8);
     let reserved = admit_upload_job(events, tracking, |control| {
@@ -7164,7 +7169,7 @@ async fn stream_workspace_upload(
             return render_upload::<UploadFileResponse>(parked.abandon(), err_from, stalled);
         }
         admitted = gate.admit(
-            crate::path_gate::Op::Upload,
+            op,
             vec![names.folder.clone(), names.lock_key.clone()],
             None,
         ) => admitted,
@@ -7210,6 +7215,7 @@ async fn stream_workspace_upload(
         export_job,
         source_w,
         tenant,
+        op,
     };
     let mut admission = Some(admission);
     let tracking = UploadTracking {
@@ -7347,9 +7353,13 @@ async fn commit_parked_upload(
         let admission = tokio::select! {
             biased;
             () = parked.cancelled() => return ParkedCommit::Lane(parked.abandon()),
-            admission = documents.upload_writer(&commit.workspace, &key, folder, commit.serving()) => {
-                admission
-            }
+            admission = documents.upload_writer(
+                &commit.workspace,
+                &key,
+                folder,
+                commit.op,
+                commit.serving(),
+            ) => admission,
         };
         match admission {
             Err(UploadAdmitError::Busy) if attempts < DISK_WRITE_ADMISSIONS => {}
@@ -7843,6 +7853,7 @@ impl UploadFinalizer {
                     &commit.workspace,
                     &lock_key,
                     folder_key(&lock_key),
+                    commit.op,
                     commit.serving(),
                 )
                 .await;
@@ -8204,6 +8215,9 @@ struct WorkspaceUploadCommit {
     export_job: Option<Arc<crate::window_bus::ExportJob>>,
     source_w: Option<String>,
     tenant: Option<std::sync::Weak<AppState>>,
+    /// What each admission of the publication admits the path as: the
+    /// writer's own ([`WorkspaceUploadWriter`]).
+    op: crate::path_gate::Op,
 }
 
 /// What the tenant says of a replace that would go through a document
@@ -11622,6 +11636,7 @@ mod write_tests {
                         documents,
                         drawings: Default::default(),
                         tenant: None,
+                        op: crate::path_gate::Op::Upload,
                     },
                     destination,
                     field,
@@ -60158,6 +60173,7 @@ mod workspace_upload_ordering_tests {
                 export_job: None,
                 source_w: None,
                 tenant: Some(tenant),
+                op: crate::path_gate::Op::Upload,
             }
         }
         /// The status, whether a `Retry-After` rides it, and what it says.
@@ -61370,6 +61386,52 @@ mod workspace_upload_ordering_tests {
         );
     }
 
+    /// A real upload through the tenant's own router, a create of `a.bin`
+    /// at the root: it lands, and the gate's whole log is its two
+    /// admissions, each of the root's key and the path's as an upload, the
+    /// first one, under which its stage opens, then its publication's.
+    #[tokio::test]
+    async fn a_routed_upload_admits_its_folder_and_path_as_an_upload_twice() {
+        use tower::ServiceExt;
+
+        use crate::path_gate::witness::AdmissionRecord;
+        use crate::path_gate::Op;
+
+        let fx = Fixture::new();
+        let (head, tail) = multipart_ends(Target::Create {
+            dir: "",
+            name: "a.bin",
+        });
+        let response = crate::router(Arc::clone(&fx.state))
+            .oneshot(
+                Request::post("/api/fs/upload")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={BOUNDARY}"),
+                    )
+                    .body(Body::from(format!("{head}body{tail}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            json(response).await,
+            (StatusCode::OK, json!({"path": "a.bin", "size": 4}))
+        );
+        assert_eq!(std::fs::read(fx.path("a.bin")).unwrap(), b"body");
+        let upload = AdmissionRecord {
+            op: Op::Upload,
+            // The root's key, then the path's.
+            keys: vec![String::new(), "a.bin".to_owned()],
+            generation: fx.state.gate.test_generation(),
+        };
+        assert_eq!(
+            fx.state.gate.test_witness().admissions(),
+            [upload.clone(), upload],
+            "the first admission, then the publication's"
+        );
+    }
+
     /// An upload judges its target and opens its stage under its first
     /// admission: held at the stage's opening it holds its folder's key and
     /// its path's, one holder each and no other key. A second create of the
@@ -62097,6 +62159,7 @@ mod workspace_upload_ordering_tests {
             export_job: None,
             source_w: None,
             tenant: None,
+            op: crate::path_gate::Op::Upload,
         };
         let task = runtime.block_on(crate::path_gate::top_level({
             let documents = Arc::clone(&state.doc_sessions);
@@ -62105,7 +62168,13 @@ mod workspace_upload_ordering_tests {
                     panic!("fixture: the upload's body was not staged");
                 };
                 let admission = documents
-                    .upload_writer(&commit.workspace, &key, &folder, commit.serving())
+                    .upload_writer(
+                        &commit.workspace,
+                        &key,
+                        &folder,
+                        commit.op,
+                        commit.serving(),
+                    )
                     .await;
                 let Ok(UploadWriter::Disk(path_lock)) = admission else {
                     panic!("fixture: the upload was not admitted to the disk");
