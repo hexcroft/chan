@@ -290,6 +290,51 @@ impl FileId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileNode(NodeId);
 
+/// The whole number a volume gives an entry, a file or a directory, in one
+/// of two shapes: a device and an inode, as Unix numbers an entry, or a
+/// volume serial number and a 128-bit file id, as Windows does. A value of
+/// either shape exists on every platform, since a record written on one
+/// platform is read on any. Two numbers are equal only in the same shape with
+/// every part equal, so the two shapes never match each other.
+///
+/// It is displayed as `<device>:<inode>`, both decimal, or as
+/// `<serial>:<id>`, the serial decimal and the id as 32 lowercase hex
+/// digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileNumber(Number);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Number {
+    Unix { dev: u64, ino: u64 },
+    Windows { serial: u64, id: [u8; 16] },
+}
+
+impl FileNumber {
+    /// The number of the entry with the inode `ino` on the device `dev`.
+    pub(crate) fn unix(dev: u64, ino: u64) -> Self {
+        Self(Number::Unix { dev, ino })
+    }
+
+    /// The number of the entry with the 128-bit file id `id`, its bytes in
+    /// the sequence the volume gives them, on the volume with the serial
+    /// number `serial`. Every number of this shape is built here.
+    pub(crate) fn from_id_info(serial: u64, id: [u8; 16]) -> Self {
+        Self(Number::Windows { serial, id })
+    }
+}
+
+impl std::fmt::Display for FileNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Number::Unix { dev, ino } => write!(f, "{dev}:{ino}"),
+            Number::Windows { serial, id } => {
+                write!(f, "{serial}:")?;
+                id.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+            }
+        }
+    }
+}
+
 /// A regular file as one open of its name saw it, held open.
 ///
 /// A replace that streams its body before it publishes takes this first and

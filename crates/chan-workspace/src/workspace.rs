@@ -61,6 +61,9 @@ pub use removal::{
     RemovalMode, RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, StagedRemoval,
 };
 
+#[path = "workspace_move.rs"]
+mod moving;
+
 /// Canonical editable-content threshold. It caps new `write_text` content,
 /// buffered editor opens, and incremental indexing; the server reports this
 /// same value as `max_editable_bytes` so those paths cannot disagree.
@@ -2546,8 +2549,12 @@ pub struct Workspace {
     index_options: crate::index::IndexOpenOptions,
     graph: std::sync::OnceLock<GraphView>,
     /// The store of the editor's recovery records in the sidecar directory,
-    /// opened on first use.
-    editor_sessions: std::sync::OnceLock<crate::SidecarStore>,
+    /// opened on first use. Shared with the move store, which keeps its
+    /// records in it.
+    editor_sessions: std::sync::OnceLock<Arc<crate::SidecarStore>>,
+    /// The records of this workspace's moves, in the editor store, wrapped
+    /// on first use.
+    move_store: std::sync::OnceLock<crate::move_intent::MoveStore>,
     /// Cumulative rename log accumulated since the last `reindex`.
     /// Maps any path the workspace has ever known a file by to its
     /// current on-disk location, transitively closed: after `a -> b`
@@ -2929,6 +2936,7 @@ impl Workspace {
             index_options,
             graph: graph_cell,
             editor_sessions: std::sync::OnceLock::new(),
+            move_store: std::sync::OnceLock::new(),
             rename_log: std::sync::Mutex::new(rename_log),
             rename_log_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_writes: std::sync::Mutex::new(pending_writes),
@@ -3414,6 +3422,13 @@ impl Workspace {
     /// whole is bounded by [`RECOVERY_RECORD_LIMIT`], never by the transfer
     /// ceiling; each writer bounds its own record within that.
     pub fn editor_sessions(&self) -> Result<&crate::SidecarStore> {
+        self.editor_store().map(|store| &**store)
+    }
+
+    /// The editor store as its cell holds it, opened on first use as
+    /// [`editor_sessions`](Self::editor_sessions) says. Two first callers
+    /// may each open a store; one is kept.
+    fn editor_store(&self) -> Result<&Arc<crate::SidecarStore>> {
         if let Some(store) = self.editor_sessions.get() {
             return Ok(store);
         }
@@ -3426,11 +3441,11 @@ impl Workspace {
             .and_then(Path::parent)
             .filter(|home| !home.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let store = crate::SidecarStore::open(
+        let store = Arc::new(crate::SidecarStore::open(
             self.paths.editor_sessions.clone(),
             home,
             RECOVERY_RECORD_LIMIT,
-        )?;
+        )?);
         Ok(self.editor_sessions.get_or_init(|| store))
     }
 

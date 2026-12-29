@@ -192,6 +192,14 @@ pub fn in_set_aside(file: &str) -> Option<(&str, &str, u64)> {
 /// kind's included, since each has to be removed by hand. The text of the
 /// error names each document once for its live files and once for its
 /// set-aside ones ([`group_held_files`]).
+///
+/// A move that is not done holds a wipe back too
+/// ([`MoveStore`](crate::MoveStore)): the record of each open move under
+/// `moves/` and each held envelope under `moves-held/` is listed, and a file
+/// in either directory that is no record, or a directory of the two that
+/// cannot be listed whole, is named as a part that cannot be read. A done
+/// move's record holds nothing back, nor does a file there named as the
+/// atomic writer names its temporaries, which is never opened.
 pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()> {
     let mut records = Vec::new();
     let mut unreadable = Vec::new();
@@ -214,6 +222,9 @@ pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()>
                     }
                 }
             }
+            let (moves, unread) = crate::move_intent::unresolved_in(&store);
+            records.extend(moves);
+            unreadable.extend(unread);
         }
         Err(error) => {
             tracing::warn!(dir = %dir.display(), %error, "a recovery store cannot be opened");
@@ -736,6 +747,40 @@ const COPY_CHUNK: usize = 64 * 1024;
 /// ([`SidecarStore::copy_aside`]), before it refuses, so a file system that
 /// answers every create with "exists" cannot hold the call.
 const COPY_NAMES_MAX: u32 = 10_000;
+
+/// How many records a proof ([`SidecarStore::reprove_in`]) holds open at a
+/// time, beside their directory and the directories above it, so that the
+/// descriptors it takes do not grow with what a directory holds.
+const PROVE_CHUNK: usize = 32;
+
+/// A record a proof has read and synced ([`SidecarStore::reprove_in`]), by
+/// its store-relative path and its name in its directory, with which file
+/// it is.
+struct Proving<'n> {
+    rel: String,
+    leaf: &'n OsStr,
+    node: file_identity::NodeId,
+    /// The handle the record was read and synced through, open until the
+    /// proof's end has looked at the name again: while it is open the
+    /// file's number is given to no other file, so the same number at the
+    /// name proves the name holds the file that was synced.
+    _file: cap_std::fs::File,
+}
+
+/// Sync the file a proof read through `file`, its read handle. On Unix a
+/// file is synced through any descriptor of it.
+#[cfg(unix)]
+fn sync_through(file: &cap_std::fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Off Unix a handle opened to read cannot flush its file, so a proof syncs
+/// nothing through it.
+#[cfg(not(unix))]
+fn sync_through(file: &cap_std::fs::File) -> io::Result<()> {
+    let _ = file;
+    Ok(())
+}
 
 /// What a stat of an open file says moves when the file is written: its
 /// length, its modification time and its change time.
@@ -1517,6 +1562,35 @@ impl SidecarStore {
         Ok(listing)
     }
 
+    /// The name of every entry of the store's one directory `dir`, of any
+    /// kind, in no order, a name that is not UTF-8 by its lossy spelling;
+    /// `None` where no directory is there. Nothing is looked at beyond the
+    /// names, and the listing is whole or it is the error: a directory that
+    /// cannot be reached or listed, an entry that cannot be read, and more
+    /// entries than the one-level listing cap, never answer a short list.
+    pub(crate) fn names_in(&self, dir: &str) -> Result<Option<Vec<String>>> {
+        let path = fs_ops::validate_rel(dir)?;
+        let dirs: Vec<&OsStr> = path.iter().collect();
+        let Reach::Whole { dir: folder, rel } = self.walk_existing(&dirs)? else {
+            return Ok(None);
+        };
+        let failed = |error: io::Error| {
+            ChanError::io_with_context(error, format!("listing the store directory {rel}"))
+        };
+        let mut names = Vec::new();
+        for entry in folder.entries().map_err(failed)? {
+            if names.len() >= fs_ops::LIST_DIR_LIMIT {
+                return Err(ChanError::Io(format!(
+                    "listing the store directory {rel}: it holds more than {} entries",
+                    fs_ops::LIST_DIR_LIMIT
+                )));
+            }
+            let entry = entry.map_err(failed)?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        Ok(Some(names))
+    }
+
     /// The files under [`RECOVERY_RECORDS`] that hold a wipe of the store
     /// back ([`refuse_over_unsaved_text`]), from `files`, the regular files a
     /// listing there found: every one, but a journal with no record beside
@@ -1801,6 +1875,196 @@ impl SidecarStore {
     /// regular file at `rel` is refused and left in place.
     pub fn remove(&self, rel: &str) -> Result<()> {
         self.remove_reported(rel).into_result()
+    }
+
+    /// Prove afresh that each of `records`, a file name in the store's one
+    /// directory `dir` with the exact bytes its caller read there, is on
+    /// stable storage under that name, and answer for each in the sequence
+    /// given. It writes nothing.
+    ///
+    /// The records are taken [`PROVE_CHUNK`] at a time. For one chunk, in
+    /// this order: the directory is reached by the walk that follows no
+    /// link; each record's name is opened once without following a link, as
+    /// a regular file, which is read through that handle and must hold
+    /// exactly its bytes, and is synced through the same handle (on Unix; a
+    /// read handle cannot be flushed elsewhere); the directory is synced
+    /// once, then every directory above it up to the store's root, which
+    /// must still be the directories above it afterwards; and the path is
+    /// walked again for each record, which must find the directory synced
+    /// and, at the record's name there, the file whose handle is still
+    /// open. Every handle of a chunk is closed before the next chunk opens
+    /// one.
+    ///
+    /// `Done`: every step of the record's chunk succeeded. `NotDone`: the
+    /// record's directory or name holds something else than those bytes in
+    /// a regular file, or the read failed; nothing is proved and nothing
+    /// was synced for it. `Unknown`: a sync or the second walk failed, the
+    /// record's own or one its chunk shares, so the bytes are at the name
+    /// and nothing says they would survive a crash; the other chunks keep
+    /// their own answers.
+    pub(crate) fn reprove_in(&self, dir: &str, records: &[(&str, &[u8])]) -> Vec<Outcome<()>> {
+        let mut answers = Vec::with_capacity(records.len());
+        for chunk in records.chunks(PROVE_CHUNK) {
+            answers.extend(self.reprove_chunk(dir, chunk));
+        }
+        answers
+    }
+
+    /// One chunk of [`reprove_in`](Self::reprove_in), every handle it opens
+    /// closed when it answers.
+    fn reprove_chunk(&self, dir: &str, chunk: &[(&str, &[u8])]) -> Vec<Outcome<()>> {
+        let refused = |error: &ChanError| -> Vec<Outcome<()>> {
+            chunk
+                .iter()
+                .map(|(name, _)| {
+                    Outcome::NotDone(ChanError::Io(format!(
+                        "proving sidecar record {dir}/{name}: {error}"
+                    )))
+                })
+                .collect()
+        };
+        let path = match fs_ops::validate_rel(dir) {
+            Ok(path) => path,
+            Err(error) => return refused(&error),
+        };
+        let dirs: Vec<&OsStr> = path.iter().collect();
+        let (folder, dir_rel) = match self.walk_existing(&dirs) {
+            Ok(Reach::Whole { dir, rel }) => (dir, rel),
+            Ok(Reach::Short { .. }) => {
+                return refused(&ChanError::NotFound(format!("the store directory {dir}")))
+            }
+            Err(error) => return refused(&error),
+        };
+        let mut reads = Vec::with_capacity(chunk.len().min(PROVE_CHUNK));
+        for (name, bytes) in chunk {
+            reads.push(self.prove_read(&folder, &dir_rel, name, bytes));
+        }
+        let synced = self.prove_dirs(&folder, &dir_rel);
+        reads
+            .into_iter()
+            .map(|read| match (read, &synced) {
+                (Err(answer), _) => answer,
+                (Ok(proving), Ok(())) => self.prove_end(&dirs, &folder, proving),
+                (Ok(proving), Err(error)) => Outcome::Unknown(ChanError::Io(format!(
+                    "proving sidecar record {}: {error}",
+                    proving.rel
+                ))),
+            })
+            .collect()
+    }
+
+    /// A proof's read of the record `name` in `folder`, the store's
+    /// directory at `dir_rel`, and its sync of that file: the open handle
+    /// with the file it is, or the record's answer where it does not hold
+    /// exactly `bytes` in a regular file (`NotDone`) or its sync failed
+    /// (`Unknown`).
+    fn prove_read<'n>(
+        &self,
+        folder: &Dir,
+        dir_rel: &str,
+        name: &'n str,
+        bytes: &[u8],
+    ) -> std::result::Result<Proving<'n>, Outcome<()>> {
+        let leaf = OsStr::new(name);
+        let rel = child_rel(dir_rel, leaf);
+        let failed = |error: io::Error, doing: &str| {
+            ChanError::io_with_context(error, format!("{doing} sidecar record {rel} to prove it"))
+        };
+        let differs = || {
+            Outcome::NotDone(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            })
+        };
+        if let Err(error) = reach!(self.root(), &rel, ProveRead) {
+            return Err(Outcome::NotDone(failed(error, "reading")));
+        }
+        let mut file = match open_regular(folder, leaf, &rel) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Err(differs()),
+            Err(error) => return Err(Outcome::NotDone(error)),
+        };
+        let node = match file_identity::node_of(&file) {
+            Ok(node) => node,
+            Err(error) => return Err(Outcome::NotDone(failed(error, "reading"))),
+        };
+        // One byte past the bytes expected tells a longer file apart without
+        // reading more of it.
+        let bound = u64::try_from(bytes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut read = Vec::new();
+        if let Err(error) = io::Read::read_to_end(&mut io::Read::take(&mut file, bound), &mut read)
+        {
+            return Err(Outcome::NotDone(failed(error, "reading")));
+        }
+        if read != bytes {
+            return Err(differs());
+        }
+        if let Err(error) =
+            reach!(self.root(), &rel, ProveFileSync).and_then(|()| sync_through(&file))
+        {
+            return Err(Outcome::Unknown(failed(error, "syncing")));
+        }
+        Ok(Proving {
+            rel,
+            leaf,
+            node,
+            _file: file,
+        })
+    }
+
+    /// A proof's syncs of `folder`, the store's directory at `dir_rel`, and
+    /// of every directory above it up to the store's root, which must be
+    /// the directories above it still once they are synced. Off Unix a
+    /// directory sync is no call and nothing above the directory is opened.
+    fn prove_dirs(&self, folder: &Dir, dir_rel: &str) -> Result<()> {
+        reach!(self.root(), dir_rel, ProveDirSync)
+            .map_err(ChanError::from)
+            .and_then(|()| fs_ops::sync_dir_handle(folder))
+            .map_err(|error| {
+                ChanError::Io(format!("syncing the store directory {dir_rel:?}: {error}"))
+            })?;
+        reach!(self.root(), dir_rel, ProveClimbSync).map_err(|error| {
+            ChanError::io_with_context(
+                error,
+                format!("syncing the directories above the store directory {dir_rel:?}"),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            let (top, at) = (self.fs.climb_top(), Path::new(dir_rel));
+            let synced = fs_ops::sync_climb_to(folder, top, at)?;
+            fs_ops::climb_still_meets(folder, top, &synced, at)?;
+        }
+        Ok(())
+    }
+
+    /// A proof's end for one record read in `folder`, the directory the
+    /// store-relative `dirs` named: `dirs` must name that directory still,
+    /// and the record's name in it the file the proof holds open.
+    fn prove_end(&self, dirs: &[&OsStr], folder: &Dir, proving: Proving<'_>) -> Outcome<()> {
+        let Proving {
+            rel,
+            leaf,
+            node,
+            _file,
+        } = proving;
+        let failed = |error: io::Error| {
+            ChanError::io_with_context(error, format!("looking again at sidecar record {rel}"))
+        };
+        if let Err(error) = reach!(self.root(), &rel, ProveEnd) {
+            return Outcome::Unknown(failed(error));
+        }
+        if !self.still_named(dirs, folder) {
+            return Outcome::Unknown(moved_away(&rel));
+        }
+        match file_identity::file_at(folder, leaf) {
+            Ok(Some(now)) if now.node() == node => Outcome::Done(()),
+            Ok(_) => Outcome::Unknown(ChanError::Io(format!(
+                "sidecar record {rel} is no longer the file that was proved"
+            ))),
+            Err(error) => Outcome::Unknown(failed(error)),
+        }
     }
 
     /// Set the regular file `from` names aside by a verified copy at `to`,
@@ -2257,6 +2521,20 @@ pub mod stages {
         CacheRename,
         /// The replacing rename succeeded, before the directory recheck.
         CacheEnd,
+        /// A proof's read of a record through one handle of its name, named
+        /// by the record. A failure here reads nothing and proves nothing.
+        ProveRead,
+        /// A proof's sync of a record's file through the handle that read
+        /// it, named by the record.
+        ProveFileSync,
+        /// A proof's sync of its records' directory, named by the directory.
+        ProveDirSync,
+        /// A proof's sync of the directories above its records' own, up to
+        /// the store's root, named by the records' directory.
+        ProveClimbSync,
+        /// A proof's end for a record, its file and directories synced and
+        /// its name not yet looked at again, named by the record.
+        ProveEnd,
     }
 
     type Observer = Arc<dyn Fn(&Path, &str, Stage) -> io::Result<()> + Send + Sync>;
@@ -4923,5 +5201,73 @@ mod tests {
                 b"keep"
             );
         }
+    }
+
+    /// An open record of one file's move on ext4, its one source a dirty document.
+    const OPEN_FILE: &str = r#"{"format":1,"intent_id":"000102030405060708090a0b0c0d0e0f","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"44c85bc0673f014c5b897c3da6bd9d0202c67305ce16996fa5f98aa0911bb4c3"}"#;
+
+    /// A held envelope over that record: one private name owed, no path.
+    const HELD_DEBT: &str = r#"{"format":1,"open":{"format":1,"intent_id":"000102030405060708090a0b0c0d0e0f","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"44c85bc0673f014c5b897c3da6bd9d0202c67305ce16996fa5f98aa0911bb4c3"},"private_pending":[{"path":"notes/.chan-write-new-1f-0000000000000007","role":"private_leaf","witness":null}],"paths":[],"sha256":"2b05992e80d41bba40016be539281c86561ad58de049b6656868191734d1d727"}"#;
+
+    /// A done record: two documents landed, one at a version and one at none, and a drawing.
+    const DONE: &str = r#"{"format":1,"intent_id":"505152535455565758595a5b5c5d5e5f","order":"12","src":"notes","dst":"archive","kind":"dir","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131072","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"2"},"dst":{"dev":"2049","id":"2"}},"case_only":false,"private_leaf":null,"probe_leaf":null,"placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":{"id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03","version":"7"}},{"path":"notes/c.md","epoch":"ffeeddccbbaa99887766554433221100","new_path":"archive/c.md","landed":{"id":"131075","len":"12","sha256":"d9a4c6676a62cb3b8ca0b8459ab341837cdba8543316c8574b454ccc24d4c690","version":null}}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"clean","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","kind":"drawing","state":"clean","dev":"2049","id":"131074","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"},{"path":"notes/c.md","new_path":"archive/c.md","kind":"document","state":"dirty","dev":"2049","id":"131075","len":"12","sha256":"d9a4c6676a62cb3b8ca0b8459ab341837cdba8543316c8574b454ccc24d4c690"}],"files":[],"installed":true,"state":"Done","created_at":"1798400000000","completed_at":"1798400000500","sha256":"9a7e1ee5deb3f43a740609f17f539d88dbd10ecee794a3d8fe5fb975f23c0bb5"}"#;
+
+    /// A store holding `files`, each put at its store-relative name with no
+    /// help from the store, as a previous process left it.
+    fn seeded(files: &[(&str, &str)]) -> (tempfile::TempDir, SidecarStore) {
+        let (dir, store) = store();
+        for (rel, bytes) in files {
+            let path = store.root().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        (dir, store)
+    }
+
+    /// What the guard answers for a wipe of `store`: the records it holds
+    /// back and what it could not read, or `None` where the wipe may go on.
+    fn held_back(store: &SidecarStore) -> Option<(Vec<String>, Vec<String>)> {
+        match refuse_over_unsaved_text(store.root(), None) {
+            Ok(()) => None,
+            Err(ChanError::UnsavedRecoveryText {
+                records,
+                unreadable,
+                ..
+            }) => Some((records, unreadable)),
+            Err(other) => panic!("the guard answered {other:?}"),
+        }
+    }
+
+    /// A move that is not done holds a wipe back, by its record and by its
+    /// held envelope, each named; a file there that is no record holds it
+    /// back as a part of the store that cannot be read. A done move's record
+    /// holds nothing back, and neither does a temporary a writer of records
+    /// left.
+    #[test]
+    fn wipe_refusal_names_open_and_held_move_intents() {
+        let open = "moves/000102030405060708090a0b0c0d0e0f.json";
+        let held = "moves-held/000102030405060708090a0b0c0d0e0f.json";
+        let done = "moves/505152535455565758595a5b5c5d5e5f.json";
+
+        let (_dir, unfinished) = seeded(&[(open, OPEN_FILE), (held, HELD_DEBT), (done, DONE)]);
+        assert_eq!(
+            held_back(&unfinished),
+            Some((vec![held.to_string(), open.to_string()], Vec::new())),
+            "an open record, its held envelope and a done record"
+        );
+
+        let (_dir, finished) = seeded(&[(done, DONE)]);
+        assert_eq!(held_back(&finished), None, "a done record alone");
+
+        let temporary = "moves/.chan-write-new-1f-0000000000000007";
+        let (_dir, abandoned) = seeded(&[(temporary, OPEN_FILE)]);
+        assert_eq!(held_back(&abandoned), None, "a writer's temporary alone");
+
+        let (_dir, damaged) = seeded(&[(open, "not a record")]);
+        assert_eq!(
+            held_back(&damaged),
+            Some((Vec::new(), vec![open.to_string()])),
+            "a file that is no record"
+        );
     }
 }

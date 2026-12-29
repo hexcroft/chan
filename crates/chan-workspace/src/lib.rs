@@ -48,6 +48,7 @@ pub mod lock;
 pub mod markdown;
 pub mod metadata_archive;
 pub mod mini_workspace;
+mod move_intent;
 mod no_replace;
 mod paced_lock;
 pub mod paths;
@@ -89,7 +90,7 @@ pub use draft_store::recovered_original_hooks;
 pub use draft_store::{DraftStore, RecoveredDraft, RecoveredPayload, StagedOriginal};
 pub use drafts::{DraftInspection, DraftPromoteMode, DraftPromoteReport, DraftRef};
 pub use error::{ChanError, Result};
-pub use file_identity::{FileJudgment, FileNode, WrittenFile};
+pub use file_identity::{FileJudgment, FileNode, FileNumber, WrittenFile};
 pub use fs_ops::{
     classify, classify_path, FileClass, IndexScopeDecision, IndexScopeExclusion, IndexScopePolicy,
     PathClass, PathKind, PathPermission, WalkFilter,
@@ -115,6 +116,10 @@ pub use metadata_archive::{
     MetadataSchema, ScmIdentity,
 };
 pub use mini_workspace::MiniWorkspace;
+pub use move_intent::{
+    DoneMapping, HeldDraft, HeldMove, HeldPath, HeldPhase, Landed, MoveIntent, MoveStore,
+    OpenIntents, PrivateDebt, PrivateRole,
+};
 #[cfg(all(unix, any(test, feature = "test-hooks")))]
 #[doc(hidden)]
 pub use no_replace::copy_arm_faults;
