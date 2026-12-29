@@ -20,6 +20,7 @@
 // `LockFileEx` holder makes the lock file's own body unreadable to everyone
 // else. See [`RECORD_FILE`]. The lock body keeps a copy for older readers.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -29,6 +30,11 @@ use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ChanError, Result};
+
+/// The name, inside a workspace's metadata key, of the directory that holds
+/// its writer lock: [`WorkspacePaths::lock`](crate::paths::WorkspacePaths::lock)
+/// is the key's directory joined with it.
+pub(crate) const LOCK_DIR: &str = "locks";
 
 /// The advisory lock itself. Its body still carries a copy of the record, so
 /// a chan built before [`RECORD_FILE`] existed can still read one we write.
@@ -396,6 +402,84 @@ impl WorkspaceLock {
             Err(e) if is_contended(&e) => Err(ChanError::WorkspaceLocked),
             Err(e) => Err(ChanError::from(e)),
         }
+    }
+
+    /// Whether this is the writer lock of the metadata key whose directory
+    /// `key` is a handle of: whether the lock file in that directory's
+    /// [`LOCK_DIR`], each looked at from the handle without following a
+    /// link, is the file this value holds locked.
+    ///
+    /// An acquire reaches its lock file by path, so a link on the way, or
+    /// another directory put at the path since the caller looked, takes the
+    /// lock somewhere else. A caller about to change what is under `key`
+    /// asks this first, with the lock held. `false` covers every doubt: a
+    /// lock directory that is missing or is not a real directory, a lock
+    /// file that is missing or is not a regular file, another file at its
+    /// name, and a look that fails.
+    pub(crate) fn held_in(&self, key: &cap_std::fs::Dir) -> bool {
+        use crate::file_identity::{dir_at, file_at, file_of_handle, open_dir_at};
+        let held = || -> std::io::Result<bool> {
+            let Some(node) = dir_at(key, OsStr::new(LOCK_DIR))? else {
+                return Ok(false);
+            };
+            let Some(locks) = open_dir_at(key, OsStr::new(LOCK_DIR), node)? else {
+                return Ok(false);
+            };
+            let named = file_at(&locks, OsStr::new(LOCK_FILE))?;
+            let own = file_of_handle(self.file.file())?;
+            Ok(matches!((named, own), (Some(named), Some(own)) if named.node() == own.node()))
+        };
+        // A missing name is an error of the look, like any other.
+        held().unwrap_or(false)
+    }
+
+    /// Whether an [`acquire`](Self::acquire) of the writer lock of the
+    /// metadata key whose directory `key` is a handle of creates and writes
+    /// inside that key alone: whether every name it opens by path with
+    /// leave to create or write, looked at from the handle without
+    /// following a link, holds nothing or the real thing.
+    ///
+    /// Those names are [`LOCK_DIR`], which an acquire makes where it is
+    /// missing, and inside it [`ADMISSION_FILE`] and [`LOCK_FILE`], each
+    /// opened to create, read and write. An open by path follows a link at
+    /// any of the three, so a link at a file's name would have the acquire
+    /// create what the link names, and for the lock file truncate it and
+    /// write the holder record into it, as the release truncates it again.
+    /// [`RECORD_FILE`] is not among them: it is written beside its name and
+    /// renamed over it, and unlinked on release, neither of which follows a
+    /// link there.
+    ///
+    /// `true` where [`LOCK_DIR`] holds nothing, or holds a real directory in
+    /// which each of the two files holds nothing or a regular file. `false`
+    /// covers every doubt: anything else at one of the names, and a look
+    /// that fails with anything but "not found". The answer is of the
+    /// moment of the look, so a caller that goes on to acquire still asks
+    /// [`held_in`](Self::held_in) under the lock. A caller asks this before
+    /// it takes the lock of a key no registry row vouches for.
+    pub(crate) fn acquires_within(key: &cap_std::fs::Dir) -> bool {
+        use crate::file_identity::{dir_at, file_at, open_dir_at};
+        use std::io::ErrorKind;
+        let within = || -> std::io::Result<bool> {
+            let node = match dir_at(key, OsStr::new(LOCK_DIR)) {
+                Ok(Some(node)) => node,
+                Ok(None) => return Ok(false),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+            };
+            let Some(locks) = open_dir_at(key, OsStr::new(LOCK_DIR), node)? else {
+                return Ok(false);
+            };
+            for name in [ADMISSION_FILE, LOCK_FILE] {
+                match file_at(&locks, OsStr::new(name)) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(false),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(true)
+        };
+        within().unwrap_or(false)
     }
 }
 

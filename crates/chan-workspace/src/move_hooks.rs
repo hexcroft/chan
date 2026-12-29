@@ -89,6 +89,17 @@ pub enum Point {
     /// every sync of the publication, the pin still held. Its item is the
     /// root-relative path of the file published.
     NumberedCompare,
+    /// The orphan sweep's try for the writer lock of one metadata key, its
+    /// scope the key's own directory and its item the empty string.
+    SweepBeforeLock,
+    /// The orphan sweep's look at one name of a metadata key that holds
+    /// unsaved state, its scope the key's own directory and its item the
+    /// name.
+    SweepLook,
+    /// One try of the orphan sweep at removing a child directory of a
+    /// metadata key, its scope the key's own directory and its item the
+    /// child's name.
+    SweepChildRemove,
 }
 
 /// One reach of a point: the root it is under, as that root was given to

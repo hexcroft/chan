@@ -5,14 +5,16 @@
 // alive. Workspaces are opened against it. Cheap to clone (Arc inside).
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ChanError, Result};
+use crate::file_identity;
 use crate::fs_ops::WalkFilter;
-use crate::lock::WorkspaceLock;
+use crate::lock::{WorkspaceLock, LOCK_DIR};
 use crate::paths;
 use crate::registry::{
     canonical_form, config_declares_index_excluded_dirs, current_default_index_excluded_dirs,
@@ -40,13 +42,18 @@ pub struct ResetReport {
     pub removed_entries: usize,
 }
 
-/// What `Library::sweep_orphans` reclaimed.
+/// What [`Library::sweep_orphans`] removed. It counts removals only: a key
+/// the sweep kept, skipped or found nothing to remove under adds nothing to
+/// either field, so a sweep that removed nothing answers no key and zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SweepReport {
-    /// Distinct metadata keys whose roots were reclaimed. Sorted.
+    /// The metadata keys the sweep removed a child directory of, a child
+    /// that was empty included. The key's own directory stays, so a key
+    /// listed here is still on disk. Sorted, each key once.
     pub removed_metadata_keys: Vec<String>,
-    /// Total file + subdirectory entries removed across wiped
-    /// metadata roots.
+    /// The files and subdirectories that were inside the removed child
+    /// directories, at every depth, the children themselves not counted. A
+    /// key listed for an empty child alone adds zero.
     pub removed_entries: usize,
 }
 
@@ -1587,34 +1594,73 @@ impl Library {
         RootMatch::resolve(canonical, &candidates)
     }
 
-    /// Reclaim metadata directories whose key no longer appears in
-    /// the registry. Walks the Library's captured metadata parent and
-    /// deletes any immediate subdirectory whose name isn't a current
-    /// metadata key.
+    /// Clean the metadata directories whose key no row of the registry
+    /// holds. Under each such key of the Library's own `workspaces`
+    /// directory it removes the regenerable children a state reset removes
+    /// (`index`, `graph`, `sessions`, `tokens`, `report`) and
+    /// `drafts-staging`, each with everything inside, and nothing else: the
+    /// key's own directory, its `locks`, its trash and every name not
+    /// listed here stay. An unregister that left state behind and a
+    /// hand-edited registry are what leave such keys.
     ///
-    /// Use cases include an unregister that left metadata state behind
-    /// and a hand-edited registry whose matching metadata roots remain
-    /// on disk.
+    /// A key is cleaned only when all of this holds, and otherwise nothing
+    /// of it is removed:
     ///
-    /// Cross-process safety: this routine snapshots the registry
-    /// under the in-process mutex and walks each subsystem dir
-    /// independently. A concurrent `register_workspace` on another
-    /// process can race: it creates a metadata root and saves the
-    /// registry; our sweep, working from the snapshot, then deletes
-    /// the just-created root. The worst case is "the next index
-    /// access on the new workspace rebuilds from scratch". We accept the
-    /// race rather than introduce a cross-process registry lock for
-    /// what is fundamentally a garbage-collection pass.
+    /// - Its name holds a real directory, and so does `locks` inside it
+    ///   where that exists, and each of the lock's own files that exists
+    ///   in `locks` is a regular file. A link at any of those names is not
+    ///   followed, and nothing is created or written through one.
+    /// - Its writer lock is free, and is taken with the key's directory
+    ///   recorded as the holder. An open workspace, a reset and an
+    ///   unregister hold that lock, so a key in use is skipped.
+    /// - Under the lock, the name still holds the directory the sweep
+    ///   opened, the lock held is the one inside that directory, and the
+    ///   registry, read again, still has no row for the key.
+    /// - None of `editor-sessions`, `Drafts` and `drafts-trash` is there,
+    ///   each of which holds text that may be in no file. An entry at one
+    ///   of those names keeps the whole key, and so does a look at one that
+    ///   fails with anything but "not found".
+    ///
+    /// The report counts removals only ([`SweepReport`]): a key is listed
+    /// where a child directory was removed, an empty one included, and a
+    /// child that is missing, or is not a real directory and so is left
+    /// where it is, counts as nothing. A second sweep with nothing left to
+    /// remove lists no key and counts no entry.
+    ///
+    /// Side effects besides the removals: the lock try creates `locks` and
+    /// its lock files in a key that is a real directory and lacked them, a
+    /// key the sweep then keeps included. For every key whose lock it
+    /// takes, a key it then keeps included, the lock's holder record is
+    /// written into `locks` and synced, the record's file and then that
+    /// directory, and removed again when the key is done. While the sweep
+    /// holds a key's lock, an open of a workspace registered on that key
+    /// in that moment is refused with [`ChanError::WorkspaceLocked`]; it
+    /// finds the same lock file free once the sweep has moved on. The
+    /// removals are not synced: what is removed can be rebuilt.
+    ///
+    /// Every look and removal goes through a handle of the key's directory
+    /// and follows no link. A removal that fails is the sweep's error, and
+    /// children removed before it stay removed. The call blocks for the
+    /// removals, for the write and the two syncs of each holder record, for
+    /// up to 100 ms per key on a lock held with no holder record, and for
+    /// 200 ms more on a child that another writer keeps filling.
+    ///
+    /// The registry read is this process's copy. A workspace another
+    /// process registers and opens on the key holds the lock; one it
+    /// registers and has not opened yet is not seen, and can lose the
+    /// regenerable directories its registration made, which its open makes
+    /// again.
     pub fn sweep_orphans(&self) -> Result<SweepReport> {
-        let known: std::collections::HashSet<String> = self
-            .inner
-            .registry
-            .lock()
-            .unwrap()
-            .workspaces
-            .iter()
-            .map(|d| d.metadata_key.clone())
-            .collect();
+        let known = || -> std::collections::HashSet<String> {
+            self.inner
+                .registry
+                .lock()
+                .unwrap()
+                .workspaces
+                .iter()
+                .map(|d| d.metadata_key.clone())
+                .collect()
+        };
         sweep_orphans_in(
             &paths::workspace_subsystem_dirs_in(&self.inner.chan_home),
             &known,
@@ -1622,50 +1668,132 @@ impl Library {
     }
 }
 
-/// Inner workhorse for `Library::sweep_orphans`: walk each metadata
-/// parent in `parents` and remove any immediate subdirectory whose
-/// name is not in `known`. Pure in its arguments so tests can drive
-/// it against a TempDir tree without mutating the host's real
-/// metadata root.
+/// The sweep behind [`Library::sweep_orphans`], over the metadata parents
+/// `parents`, with `known` answering the registry's metadata keys as they
+/// are each time it is called: once per parent to pick the keys no row
+/// holds, and once more per such key under that key's writer lock. Both are
+/// arguments so that a test can drive the sweep against a directory of its
+/// own.
 ///
-/// Tolerates concurrent removal: a metadata root deleted between
-/// `read_dir` and `wipe_dir` simply contributes zero entries to
-/// the report.
+/// A parent that does not exist holds nothing to sweep. The sweep holds no
+/// mutex of its own. Its second call of `known` is made with the key's
+/// writer lock held, so a `known` that takes the registry's mutex takes the
+/// two in the order a reset and an unregister do.
 fn sweep_orphans_in(
     parents: &[PathBuf],
-    known: &std::collections::HashSet<String>,
+    known: &dyn Fn() -> std::collections::HashSet<String>,
 ) -> Result<SweepReport> {
+    use std::io::ErrorKind;
+
     let mut removed_metadata_keys: Vec<String> = Vec::new();
     let mut removed_entries: usize = 0;
     for parent in parents {
         let read = match std::fs::read_dir(parent) {
             Ok(r) => r,
             // Not yet created on a fresh install; nothing to sweep.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(ChanError::io_with_context(e, format!("read {parent:?}"))),
         };
+        // Every key is looked at and opened from this handle by its one
+        // name, so no link is followed on the way to it.
+        let workspaces =
+            match cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority()) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(ChanError::io_with_context(e, format!("open {parent:?}"))),
+            };
+        let registered = known();
         for entry in read.flatten() {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if known.contains(name_str) {
+            if registered.contains(name_str) {
                 continue;
             }
             let path = entry.path();
-            if !path.is_dir() {
+            // The key must be a real directory, and is opened as that same
+            // directory: a link at its name would lead the lock's own
+            // directory creation, and every removal, somewhere else.
+            let Ok(Some(node)) = file_identity::dir_at(&workspaces, &name) else {
+                continue;
+            };
+            let Ok(Some(key_dir)) = file_identity::open_dir_at(&workspaces, &name, node) else {
+                continue;
+            };
+            // The lock is acquired by path, which follows a link at the
+            // lock directory's name and at the name of a file in it.
+            if !WorkspaceLock::acquires_within(&key_dir) {
                 continue;
             }
-            if ["editor-sessions", "Drafts", "drafts-trash"]
-                .iter()
-                .any(|sidecar| std::fs::symlink_metadata(path.join(sidecar)).is_ok())
-            {
+            if move_point!(&path, "", SweepBeforeLock).is_err() {
+                continue;
+            }
+            // Held by an open workspace or a wipe, or not to be had: the
+            // key is somebody's, or nothing about it is known.
+            let Ok(lock) = WorkspaceLock::acquire(&path.join(LOCK_DIR), &path) else {
+                continue;
+            };
+            // The path the lock was taken by may have led elsewhere since
+            // the key was opened. The lock covers what is removed below
+            // only if the name still holds the directory opened and the
+            // lock file locked is the one inside it.
+            let in_place = matches!(
+                file_identity::dir_at(&workspaces, &name),
+                Ok(Some(now)) if now == node
+            );
+            if !in_place || !lock.held_in(&key_dir) {
+                continue;
+            }
+            // A row added since the keys were picked makes this a
+            // workspace's key. Asked under the lock, which an open of that
+            // workspace would hold: none is running on the key.
+            if known().contains(name_str) {
+                continue;
+            }
+            let mut unsaved = false;
+            for child in ["editor-sessions", "Drafts", "drafts-trash"] {
+                let looked = move_point!(&path, child, SweepLook)
+                    .and_then(|()| key_dir.symlink_metadata(child));
+                unsaved = match looked {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    Err(error) => {
+                        // A look that failed did not show the name absent.
+                        tracing::warn!(
+                            path = %path.display(),
+                            child,
+                            %error,
+                            "an orphaned key's unsaved state could not be looked at"
+                        );
+                        true
+                    }
+                };
+                if unsaved {
+                    break;
+                }
+            }
+            if unsaved {
                 tracing::warn!(path = %path.display(), "preserving orphaned unsaved workspace state");
                 continue;
             }
-            let entry_count = wipe_dir(&path)?;
-            removed_entries += entry_count;
-            removed_metadata_keys.push(name_str.to_string());
+            let mut cleaned = false;
+            for child in [
+                "index",
+                "graph",
+                "sessions",
+                "tokens",
+                "report",
+                "drafts-staging",
+            ] {
+                if let Wiped::Removed { entries } = wipe_child(&path, &key_dir, child)? {
+                    cleaned = true;
+                    removed_entries += entries;
+                }
+            }
+            if cleaned {
+                removed_metadata_keys.push(name_str.to_string());
+            }
         }
     }
     removed_metadata_keys.sort();
@@ -1674,6 +1802,86 @@ fn sweep_orphans_in(
         removed_metadata_keys,
         removed_entries,
     })
+}
+
+/// What became of one named child of a metadata key ([`wipe_child`]).
+enum Wiped {
+    /// Nothing was removed: the name held nothing, or held something that
+    /// is not a real directory, which stays where it is.
+    Missing,
+    /// The child directory was removed. `entries` is what it held, files
+    /// and subdirectories at every depth, itself not counted: zero for a
+    /// child that was empty.
+    Removed { entries: usize },
+}
+
+/// Remove the directory `child` names in a metadata key, `key` being a
+/// handle of the key's directory and `path` its path, and say whether one
+/// was removed ([`Wiped`]): a directory removed empty and a name that held
+/// none are different answers.
+///
+/// The child is looked at, opened, counted and removed through `key` and
+/// no link is followed: a link or a file at the name is not removed, and a
+/// link inside the child counts as one entry and is removed as the link it
+/// is. A child that will not empty, because another writer is still
+/// filling it, is tried again as [`wipe_dir`] tries. A child gone by the
+/// time of its removal was not removed here. Any other failure is an error
+/// that names the child. The caller holds the key's writer lock.
+fn wipe_child(path: &Path, key: &cap_std::fs::Dir, child: &str) -> Result<Wiped> {
+    use std::io::ErrorKind;
+
+    /// The entries under `dir` at every depth, no link followed.
+    fn count(dir: &cap_std::fs::Dir) -> std::io::Result<usize> {
+        let mut entries = 0;
+        for entry in dir.entries()? {
+            let name = entry?.file_name();
+            entries += 1;
+            // Only a real directory is gone into, and one that left since
+            // it was listed holds nothing to count.
+            let node = match file_identity::dir_at(dir, &name) {
+                Ok(Some(node)) => node,
+                Ok(None) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if let Some(below) = file_identity::open_dir_at(dir, &name, node)? {
+                entries += count(&below)?;
+            }
+        }
+        Ok(entries)
+    }
+
+    let name = OsStr::new(child);
+    let failed = |what: &str, error: std::io::Error| {
+        ChanError::io_with_context(error, format!("{what} {:?}", path.join(child)))
+    };
+    let node = match file_identity::dir_at(key, name) {
+        Ok(Some(node)) => node,
+        Ok(None) => return Ok(Wiped::Missing),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Wiped::Missing),
+        Err(e) => return Err(failed("look at", e)),
+    };
+    // The child's own handle is closed again before the removal, which an
+    // open handle of the directory refuses on Windows.
+    let entries = match file_identity::open_dir_at(key, name, node) {
+        Ok(Some(dir)) => count(&dir).map_err(|e| failed("count the entries of", e))?,
+        Ok(None) => return Ok(Wiped::Missing),
+        Err(e) => return Err(failed("open", e)),
+    };
+    let mut attempt = 0u32;
+    loop {
+        let removed =
+            move_point!(path, child, SweepChildRemove).and_then(|()| key.remove_dir_all(child));
+        match removed {
+            Ok(()) => return Ok(Wiped::Removed { entries }),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Wiped::Missing),
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty && attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(failed("remove", e)),
+        }
+    }
 }
 
 /// Canonical-form key for the live-workspaces map. Falls back to the
@@ -1692,13 +1900,15 @@ fn gc_dead_entries(map: &mut HashMap<PathBuf, Weak<Workspace>>) {
     map.retain(|_, w| w.strong_count() > 0);
 }
 
-/// Recursively delete `dir` and return the number of entries
-/// (files + subdirectories, not counting `dir` itself) that were
-/// inside it. Missing dir contributes 0. Tolerates a race where
-/// the directory disappears between the walk and the remove (a
-/// second sweep, a concurrent workspace teardown, an external tool)
-/// by treating NotFound on remove as zero-impact rather than an
-/// error.
+/// Recursively delete `dir`, by its path, and return the number of
+/// entries (files + subdirectories, not counting `dir` itself) that were
+/// inside it: the remover of a registry row's state, under that row's
+/// writer lock. The count does not tell a directory removed empty from one
+/// that was missing, each of which contributes 0; the orphan sweep, which
+/// reports the difference, removes through [`wipe_child`]. Tolerates a
+/// race where the directory disappears between the walk and the remove (a
+/// concurrent workspace teardown, an external tool) by treating NotFound
+/// on remove as zero-impact rather than an error.
 fn wipe_dir(dir: &Path) -> Result<usize> {
     if !dir.exists() {
         return Ok(0);
@@ -1732,6 +1942,7 @@ fn wipe_dir(dir: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::move_hooks::{self, Point};
     use tempfile::TempDir;
 
     fn lib() -> (Library, TempDir, TempDir) {
@@ -2348,21 +2559,30 @@ mod tests {
         let orphan_key = "-tmp-orphan-01234567";
 
         std::fs::write(parent.join(&known.metadata_key).join("keep"), b"keep").unwrap();
-        std::fs::create_dir_all(parent.join(orphan_key)).unwrap();
+        std::fs::create_dir_all(parent.join(orphan_key).join("index")).unwrap();
+        std::fs::write(parent.join(orphan_key).join("index").join("x"), b"x").unwrap();
         std::fs::write(parent.join(orphan_key).join("junk"), b"junk").unwrap();
         let file = parent.join("not-a-dir");
         std::fs::write(&file, b"keep").unwrap();
 
         let report = lib.sweep_orphans().unwrap();
         assert_eq!(report.removed_metadata_keys, vec![orphan_key.to_string()]);
-        assert!(report.removed_entries >= 1);
+        assert_eq!(
+            report.removed_entries, 1,
+            "the one file of the one child removed"
+        );
         assert!(
             parent.join(&known.metadata_key).exists(),
             "known metadata root must survive"
         );
         assert!(
-            !parent.join(orphan_key).exists(),
-            "orphan metadata root must be gone"
+            !parent.join(orphan_key).join("index").exists(),
+            "the orphan's index must be gone"
+        );
+        assert_eq!(
+            std::fs::read(parent.join(orphan_key).join("junk")).ok(),
+            Some(b"junk".to_vec()),
+            "a file the sweep does not name must stay in the orphan's root"
         );
         assert!(file.exists(), "non-directory entry must survive");
     }
@@ -2399,10 +2619,1087 @@ mod tests {
             root.path().join("never-created"),
             root.path().join("also-not-here"),
         ];
-        let known = HashSet::new();
-        let report = sweep_orphans_in(&parents, &known).unwrap();
+        let report = sweep_orphans_in(&parents, &HashSet::new).unwrap();
         assert!(report.removed_metadata_keys.is_empty());
         assert_eq!(report.removed_entries, 0);
+    }
+
+    /// An open record of one file's move on ext4, its one source a dirty
+    /// document: what a recovery store holds while that move is unfinished.
+    const OPEN_MOVE: &str = r#"{"format":1,"intent_id":"000102030405060708090a0b0c0d0e0f","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"44c85bc0673f014c5b897c3da6bd9d0202c67305ce16996fa5f98aa0911bb4c3"}"#;
+
+    /// The store-relative name the open record is kept under.
+    const OPEN_MOVE_FILE: &str = "moves/000102030405060708090a0b0c0d0e0f.json";
+
+    /// A done record: a folder's move, every document of it landed.
+    const DONE_MOVE: &str = r#"{"format":1,"intent_id":"505152535455565758595a5b5c5d5e5f","order":"12","src":"notes","dst":"archive","kind":"dir","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131072","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"2"},"dst":{"dev":"2049","id":"2"}},"case_only":false,"private_leaf":null,"probe_leaf":null,"placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":{"id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03","version":"7"}},{"path":"notes/c.md","epoch":"ffeeddccbbaa99887766554433221100","new_path":"archive/c.md","landed":{"id":"131075","len":"12","sha256":"d9a4c6676a62cb3b8ca0b8459ab341837cdba8543316c8574b454ccc24d4c690","version":null}}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"clean","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","kind":"drawing","state":"clean","dev":"2049","id":"131074","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"},{"path":"notes/c.md","new_path":"archive/c.md","kind":"document","state":"dirty","dev":"2049","id":"131075","len":"12","sha256":"d9a4c6676a62cb3b8ca0b8459ab341837cdba8543316c8574b454ccc24d4c690"}],"files":[],"installed":true,"state":"Done","created_at":"1798400000000","completed_at":"1798400000500","sha256":"9a7e1ee5deb3f43a740609f17f539d88dbd10ecee794a3d8fe5fb975f23c0bb5"}"#;
+
+    /// The store-relative name the done record is kept under.
+    const DONE_MOVE_FILE: &str = "moves/505152535455565758595a5b5c5d5e5f.json";
+
+    /// A metadata key no registry row holds.
+    const ORPHAN: &str = "-tmp-orphan-01234567";
+
+    /// A library on a home of its own, and that home's `workspaces`.
+    fn sweep_home() -> (Library, TempDir, PathBuf) {
+        let cfg = TempDir::new().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        let workspaces = cfg.path().join("workspaces");
+        (lib, cfg, workspaces)
+    }
+
+    /// A workspace root no row holds yet, the metadata key a registration
+    /// of it takes, and that key's directory under `workspaces`.
+    fn unregistered(workspaces: &Path) -> (TempDir, String, PathBuf) {
+        let root = TempDir::new().unwrap();
+        let key = paths::metadata_key_for_root(root.path());
+        let key_dir = workspaces.join(&key);
+        (root, key, key_dir)
+    }
+
+    /// Put `bytes` at `path`, making the folders on the way.
+    fn put(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The names `dir` holds, sorted.
+    #[cfg(unix)]
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The paths of the entries in the metadata archive at `archive`.
+    fn archive_entries(archive: &Path) -> Vec<String> {
+        let file = std::fs::File::open(archive).unwrap();
+        let decoder = zstd::stream::read::Decoder::new(std::io::BufReader::new(file)).unwrap();
+        tar::Archive::new(decoder)
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// The file at `path` holds `bytes`.
+    #[track_caller]
+    fn assert_holds(path: &Path, bytes: &[u8], what: &str) {
+        assert_eq!(
+            std::fs::read(path).ok().as_deref(),
+            Some(bytes),
+            "{what}: {}",
+            path.display()
+        );
+    }
+
+    /// A sweep answered `keys` as the keys it removed a child of and
+    /// `entries` as what those children held.
+    #[track_caller]
+    fn assert_swept(swept: &Result<SweepReport>, keys: &[&str], entries: usize, what: &str) {
+        let answered = swept
+            .as_ref()
+            .map(|report| (report.removed_metadata_keys.clone(), report.removed_entries))
+            .map_err(|error| error.to_string());
+        let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        assert_eq!(answered, Ok((keys, entries)), "{what}");
+    }
+
+    /// What an offline wipe, the metadata archive and the orphan sweep each
+    /// do with a metadata key. A wipe and an archive treat a recovery store
+    /// that holds move records as they treat one that holds a document's
+    /// record. The sweep removes the regenerable children of a key no row
+    /// holds and nothing else of it, under that key's writer lock and
+    /// through a handle of its directory, keeps every key it cannot prove
+    /// free of unsaved state, and reports removals alone.
+    #[test]
+    fn offline_wipes_keep_state_reset_set_aside_done_and_export() {
+        wipes_and_archives_keep_a_store_that_holds_an_unfinished_move();
+        a_sweep_removes_the_named_children_of_an_orphan_key_alone();
+        a_sweep_tells_a_child_removed_empty_from_a_child_that_is_missing();
+        #[cfg(unix)]
+        a_sweep_follows_no_link_at_a_key_or_its_lock_directory();
+        #[cfg(unix)]
+        a_sweep_tries_no_lock_through_a_link_at_a_lock_file();
+        a_sweep_keeps_a_key_with_unsaved_state_or_a_look_that_failed();
+        a_sweep_tries_no_lock_of_a_registered_key();
+        a_lock_is_held_only_in_the_directory_its_lock_file_is_in();
+        a_sweep_skips_a_key_whose_lock_is_held();
+        a_sweep_skips_a_key_registered_since_it_was_picked();
+        #[cfg(unix)]
+        a_sweep_skips_a_key_whose_lock_it_took_elsewhere();
+        an_open_beside_a_sweep_of_its_key_is_refused_until_the_sweep_ends();
+        a_sweep_retries_a_child_that_will_not_empty_and_passes_one_gone();
+    }
+
+    fn wipes_and_archives_keep_a_store_that_holds_an_unfinished_move() {
+        // A State reset wipes the regenerable state and keeps the store.
+        let (library, _cfg, workspace) = lib();
+        library.register_workspace(workspace.path()).unwrap();
+        let paths = paths_of(&library, workspace.path());
+        let open = paths.editor_sessions.join(OPEN_MOVE_FILE);
+        put(&open, OPEN_MOVE.as_bytes());
+        put(&paths.index.join("x"), b"x");
+        let reset = library.reset_workspace(workspace.path(), ResetMode::State);
+        assert!(
+            reset.is_ok(),
+            "a State reset over an open move answered {reset:?}"
+        );
+        assert_holds(&open, OPEN_MOVE.as_bytes(), "a State reset keeps the store");
+        assert!(!paths.index.exists(), "a State reset kept the index");
+
+        // A wipe that takes the store refuses, and lists a record set
+        // aside beside the open move.
+        let aside = "unusable/scenes/x.excalidraw.json~2";
+        put(&paths.editor_sessions.join(aside), b"set aside");
+        let refused = library.reset_workspace(workspace.path(), ResetMode::Everything);
+        let listed = match &refused {
+            Err(ChanError::UnsavedRecoveryText { records, .. }) => Some(records.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            listed,
+            Some(vec![OPEN_MOVE_FILE.to_string(), aside.to_string()]),
+            "an Everything reset over an open move and a record set aside answered {refused:?}"
+        );
+        assert_holds(
+            &open,
+            OPEN_MOVE.as_bytes(),
+            "a refused reset keeps the store",
+        );
+
+        // A store that holds done moves alone holds no wipe back, and goes
+        // with the rest.
+        for everything in [false, true] {
+            let (library, _cfg, workspace) = lib();
+            library.register_workspace(workspace.path()).unwrap();
+            let paths = paths_of(&library, workspace.path());
+            put(
+                &paths.editor_sessions.join(DONE_MOVE_FILE),
+                DONE_MOVE.as_bytes(),
+            );
+            let wiped = if everything {
+                library
+                    .reset_workspace(workspace.path(), ResetMode::Everything)
+                    .map(|_| true)
+            } else {
+                library.unregister_workspace(workspace.path(), UnsavedText::Refuse, &settle_nothing)
+            };
+            assert!(
+                matches!(wiped, Ok(true)),
+                "a wipe over done moves alone answered {wiped:?} (an Everything reset: {everything})"
+            );
+            assert!(
+                !paths.editor_sessions.exists(),
+                "a wipe over done moves alone kept the store (an Everything reset: {everything})"
+            );
+            assert!(library.list_workspaces().is_empty());
+        }
+
+        // An export leaves the store out, and an import replaces what was
+        // exported and keeps the open move.
+        let (library, _cfg, workspace) = lib();
+        library.register_workspace(workspace.path()).unwrap();
+        let paths = paths_of(&library, workspace.path());
+        let open = paths.editor_sessions.join(OPEN_MOVE_FILE);
+        put(&open, OPEN_MOVE.as_bytes());
+        let layout = paths.sessions.join("layout.json");
+        put(&layout, b"exported");
+        let out = TempDir::new().unwrap();
+        let archive = out.path().join("metadata.tar.zst");
+        let exported = library.export_metadata_archive(
+            workspace.path(),
+            &archive,
+            crate::MetadataExportOptions {
+                chan_version: "test-version".into(),
+            },
+        );
+        assert!(exported.is_ok(), "the export answered {exported:?}");
+        let entries = archive_entries(&archive);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.ends_with("/sessions/layout.json")),
+            "the export left a session out: {entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.contains("editor-sessions")),
+            "a move record traveled in the metadata archive: {entries:?}"
+        );
+        put(&layout, b"changed since the export");
+        let imported = library.import_metadata_archive(
+            workspace.path(),
+            &archive,
+            crate::MetadataImportOptions {
+                rescan: false,
+                force_scm: false,
+            },
+        );
+        assert!(imported.is_ok(), "the import answered {imported:?}");
+        assert_holds(&layout, b"exported", "an import replaces what was exported");
+        assert_holds(&open, OPEN_MOVE.as_bytes(), "an import keeps an open move");
+    }
+
+    fn a_sweep_removes_the_named_children_of_an_orphan_key_alone() {
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        put(&key.join("index/x"), b"x");
+        put(&key.join("junk"), b"junk");
+        std::fs::create_dir_all(key.join("locks")).unwrap();
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[ORPHAN],
+            1,
+            "an orphan holding an index of one file, a file and a lock directory",
+        );
+        assert!(!key.join("index").exists(), "the orphan's index stayed");
+        assert_holds(&key.join("junk"), b"junk", "a file the sweep does not name");
+        assert!(
+            key.join("locks").is_dir(),
+            "the orphan's lock directory went with its index"
+        );
+        // Nothing is left that the sweep removes.
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "a second sweep of that orphan",
+        );
+        assert_holds(
+            &key.join("junk"),
+            b"junk",
+            "a file a second sweep does not name",
+        );
+
+        // Every child the sweep names, with entries at more than one depth,
+        // beside the names it never removes.
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        let removed = [
+            "index",
+            "graph",
+            "sessions",
+            "tokens",
+            "report",
+            "drafts-staging",
+        ];
+        put(&key.join("index/x"), b"x");
+        put(&key.join("graph/a/b/c"), b"c");
+        put(&key.join("sessions/s"), b"s");
+        put(&key.join("tokens/t"), b"t");
+        put(&key.join("report/report.jsonl"), b"r");
+        put(&key.join("drafts-staging/staged.1.1.0/draft.md"), b"d");
+        let kept = [
+            "trash/t",
+            "trash-staging/t",
+            "staging/t",
+            "dashboard.toml",
+            "locks/keep",
+        ];
+        for name in kept {
+            put(&key.join(name), b"kept");
+        }
+        // One file in each of four children, a file under two folders in
+        // the graph, and a file under one folder in the staging.
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[ORPHAN],
+            9,
+            "an orphan holding every child the sweep names",
+        );
+        for name in removed {
+            assert!(!key.join(name).exists(), "the orphan's {name} stayed");
+        }
+        for name in kept {
+            assert_holds(&key.join(name), b"kept", "a name the sweep never removes");
+        }
+
+        // A link inside a child is one entry, removed as the link it is.
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            put(&outside.path().join("folder/file"), b"kept");
+            let (lib, _cfg, workspaces) = sweep_home();
+            let key = workspaces.join(ORPHAN);
+            std::fs::create_dir_all(key.join("index")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("folder"), key.join("index/link"))
+                .unwrap();
+            assert_swept(
+                &lib.sweep_orphans(),
+                &[ORPHAN],
+                1,
+                "an orphan whose index holds a link to a folder outside",
+            );
+            assert!(!key.join("index").exists(), "the index with a link stayed");
+            assert_holds(
+                &outside.path().join("folder/file"),
+                b"kept",
+                "a file in the folder a child's link named",
+            );
+        }
+    }
+
+    fn a_sweep_tells_a_child_removed_empty_from_a_child_that_is_missing() {
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        std::fs::create_dir_all(key.join("index")).unwrap();
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[ORPHAN],
+            0,
+            "an orphan holding an empty index",
+        );
+        assert!(!key.join("index").exists(), "the empty index stayed");
+        assert!(key.is_dir(), "the orphan went with its empty index");
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "a second sweep, the index missing",
+        );
+
+        // A key holding nothing the sweep names is not one it cleaned.
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        put(&key.join("junk"), b"junk");
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "an orphan holding one file the sweep does not name",
+        );
+        assert_holds(&key.join("junk"), b"junk", "the one file of that orphan");
+
+        // A file at a child's name is no child directory, and stays.
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        put(&key.join("index"), b"a file");
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "an orphan whose index is a file",
+        );
+        assert_holds(&key.join("index"), b"a file", "a file at a child's name");
+
+        // So does a link at one, with what it names.
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            put(&outside.path().join("file"), b"kept");
+            let (lib, _cfg, workspaces) = sweep_home();
+            let key = workspaces.join(ORPHAN);
+            std::fs::create_dir_all(&key).unwrap();
+            std::os::unix::fs::symlink(outside.path(), key.join("graph")).unwrap();
+            assert_swept(
+                &lib.sweep_orphans(),
+                &[],
+                0,
+                "an orphan whose graph is a link to a folder outside",
+            );
+            assert!(
+                key.join("graph").is_symlink(),
+                "the link at a child's name went"
+            );
+            assert_holds(
+                &outside.path().join("file"),
+                b"kept",
+                "a file in the folder a link at a child's name named",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn a_sweep_follows_no_link_at_a_key_or_its_lock_directory() {
+        // A link at a key's name: nothing is looked at, made or removed
+        // behind it.
+        let outside = TempDir::new().unwrap();
+        put(&outside.path().join("index/x"), b"x");
+        let (lib, _cfg, workspaces) = sweep_home();
+        std::fs::create_dir_all(&workspaces).unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspaces.join(ORPHAN)).unwrap();
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "a link at an orphan key's name",
+        );
+        assert_holds(
+            &outside.path().join("index/x"),
+            b"x",
+            "an index in the folder a key's link named",
+        );
+        assert_eq!(
+            names_in(outside.path()),
+            ["index"],
+            "the sweep made something in the folder a key's link named"
+        );
+        assert!(
+            workspaces.join(ORPHAN).is_symlink(),
+            "the link at a key's name went"
+        );
+
+        // A link at the lock directory's name: the lock is not taken
+        // through it, and the key is left alone.
+        let elsewhere = TempDir::new().unwrap();
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        put(&key.join("index/x"), b"x");
+        std::os::unix::fs::symlink(elsewhere.path(), key.join("locks")).unwrap();
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "an orphan whose lock directory is a link",
+        );
+        assert_holds(
+            &key.join("index/x"),
+            b"x",
+            "the index of an orphan whose lock directory is a link",
+        );
+        assert_eq!(
+            names_in(elsewhere.path()),
+            Vec::<String>::new(),
+            "the sweep took a lock in the folder a lock directory's link named"
+        );
+    }
+
+    #[cfg(unix)]
+    fn a_sweep_tries_no_lock_through_a_link_at_a_lock_file() {
+        // The names the cases below put links at are the names a lock try
+        // leaves in a key's lock directory.
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        put(&key.join("index/x"), b"x");
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[ORPHAN],
+            1,
+            "an orphan holding an index and no lock directory",
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(key.join(LOCK_DIR))
+                .map(|locks| locks.is_dir())
+                .map_err(|error| error.kind()),
+            Ok(true),
+            "the sweep removed from a key whose lock it did not take: a lock try makes the lock \
+             directory"
+        );
+        assert_eq!(
+            names_in(&key.join(LOCK_DIR)),
+            ["writer.admission", "writer.lock"],
+            "the files a lock try leaves in a key's lock directory"
+        );
+
+        // A link at the lock file's name, to a file outside the home: a
+        // lock taken by path would empty that file, write the holder
+        // record into it and empty it again.
+        let outside = TempDir::new().unwrap();
+        let named = outside.path().join("file");
+        put(&named, b"not the lock's");
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        put(&key.join("index/x"), b"x");
+        std::fs::create_dir_all(key.join(LOCK_DIR)).unwrap();
+        std::os::unix::fs::symlink(&named, key.join(LOCK_DIR).join("writer.lock")).unwrap();
+        let swept = lib.sweep_orphans();
+        assert_holds(
+            &named,
+            b"not the lock's",
+            "the file a link at the lock file's name names",
+        );
+        assert_swept(&swept, &[], 0, "an orphan whose lock file is a link");
+        assert_holds(
+            &key.join("index/x"),
+            b"x",
+            "the index of an orphan whose lock file is a link",
+        );
+
+        // A link at the admission file's name, to a path that holds
+        // nothing: a lock taken by path would make a file there.
+        let outside = TempDir::new().unwrap();
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key = workspaces.join(ORPHAN);
+        put(&key.join("index/x"), b"x");
+        std::fs::create_dir_all(key.join(LOCK_DIR)).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing"),
+            key.join(LOCK_DIR).join("writer.admission"),
+        )
+        .unwrap();
+        let swept = lib.sweep_orphans();
+        assert_eq!(
+            names_in(outside.path()),
+            Vec::<String>::new(),
+            "the sweep made what a link at the admission file's name names"
+        );
+        assert_swept(&swept, &[], 0, "an orphan whose admission file is a link");
+        assert_holds(
+            &key.join("index/x"),
+            b"x",
+            "the index of an orphan whose admission file is a link",
+        );
+    }
+
+    fn a_sweep_keeps_a_key_with_unsaved_state_or_a_look_that_failed() {
+        // Each name that holds unsaved state keeps the key by itself: a
+        // store with an open move, a draft, and an entry of any kind.
+        let held: [(String, &[u8]); 3] = [
+            (
+                format!("editor-sessions/{OPEN_MOVE_FILE}"),
+                OPEN_MOVE.as_bytes(),
+            ),
+            ("Drafts/untitled-1/draft.md".to_string(), b"typed"),
+            ("drafts-trash".to_string(), b""),
+        ];
+        for (name, bytes) in held {
+            let (lib, _cfg, workspaces) = sweep_home();
+            let key = workspaces.join(ORPHAN);
+            put(&key.join(&name), bytes);
+            put(&key.join("index/x"), b"x");
+            assert_swept(
+                &lib.sweep_orphans(),
+                &[],
+                0,
+                &format!("an orphan holding {name}"),
+            );
+            assert_holds(&key.join(&name), bytes, "unsaved state under an orphan key");
+            assert_holds(
+                &key.join("index/x"),
+                b"x",
+                &format!("the index beside {name}"),
+            );
+        }
+
+        // A look that fails shows nothing absent: the key is kept, and is
+        // cleaned once the look answers.
+        for name in ["editor-sessions", "Drafts", "drafts-trash"] {
+            let (lib, _cfg, workspaces) = sweep_home();
+            let key = workspaces.join(ORPHAN);
+            put(&key.join("index/x"), b"x");
+            let failing = move_hooks::fail_at(&key, name, Point::SweepLook, 1);
+            assert_swept(
+                &lib.sweep_orphans(),
+                &[],
+                0,
+                &format!("an orphan whose look at {name} failed"),
+            );
+            assert_holds(
+                &key.join("index/x"),
+                b"x",
+                &format!("the index of an orphan whose look at {name} failed"),
+            );
+            drop(failing);
+            assert_swept(
+                &lib.sweep_orphans(),
+                &[ORPHAN],
+                1,
+                &format!("that orphan once its look at {name} answers"),
+            );
+        }
+    }
+
+    fn a_lock_is_held_only_in_the_directory_its_lock_file_is_in() {
+        let home = TempDir::new().unwrap();
+        let handle = |dir: &Path| {
+            cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority()).unwrap()
+        };
+        // The directory an open and a wipe take a key's lock in is the one
+        // the sweep takes it in and looks at.
+        let of_key = paths::workspace_paths_for_metadata_key_in(home.path(), "key");
+        assert_eq!(
+            of_key.lock,
+            of_key.root.join(LOCK_DIR),
+            "the lock directory of a metadata key"
+        );
+
+        let key = home.path().join("key");
+        std::fs::create_dir_all(&key).unwrap();
+        let lock = WorkspaceLock::acquire(&key.join(LOCK_DIR), &key).unwrap();
+        assert!(
+            lock.held_in(&handle(&key)),
+            "a lock taken by its key's path is not held in that key"
+        );
+
+        let other = home.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(
+            !lock.held_in(&handle(&other)),
+            "a lock is held in a key with no lock directory"
+        );
+        let file = other.join(LOCK_DIR).join("writer.lock");
+        std::fs::create_dir_all(&file).unwrap();
+        assert!(
+            !lock.held_in(&handle(&other)),
+            "a lock is held in a key whose lock file is a folder"
+        );
+        std::fs::remove_dir(&file).unwrap();
+        assert!(
+            !lock.held_in(&handle(&other)),
+            "a lock is held in a key with no lock file"
+        );
+        std::fs::write(&file, b"").unwrap();
+        assert!(
+            !lock.held_in(&handle(&other)),
+            "a lock is held in a key that holds another lock file"
+        );
+
+        // The lock file itself, reached through a link at a lock
+        // directory's name, is still not that key's.
+        #[cfg(unix)]
+        {
+            let linked = home.path().join("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(key.join(LOCK_DIR), linked.join(LOCK_DIR)).unwrap();
+            assert!(
+                !lock.held_in(&handle(&linked)),
+                "a lock is held in a key whose lock directory is a link to its own"
+            );
+        }
+    }
+
+    fn a_sweep_tries_no_lock_of_a_registered_key() {
+        let (lib, _cfg, workspaces) = sweep_home();
+        let (root, key, key_dir) = unregistered(&workspaces);
+        let row = lib
+            .register_workspace(root.path())
+            .map(|row| row.metadata_key);
+        assert_eq!(
+            row.as_ref().ok(),
+            Some(&key),
+            "the registration answered {row:?}"
+        );
+        put(&key_dir.join("index/x"), b"x");
+        let log = move_hooks::log(&[key_dir.as_path()]);
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "a registered key holding an index",
+        );
+        assert_eq!(
+            log.entries(),
+            Vec::<(Point, String)>::new(),
+            "the sweep reached a point of a registered key"
+        );
+        assert_holds(&key_dir.join("index/x"), b"x", "a registered key's index");
+    }
+
+    fn a_sweep_skips_a_key_whose_lock_is_held() {
+        // A try for the lock that fails before it starts makes nothing in
+        // the key and removes nothing from it.
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key_dir = workspaces.join(ORPHAN);
+        put(&key_dir.join("index/x"), b"x");
+        let failing = move_hooks::fail_at(&key_dir, "", Point::SweepBeforeLock, 1);
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[],
+            0,
+            "an orphan whose lock try failed",
+        );
+        assert_holds(
+            &key_dir.join("index/x"),
+            b"x",
+            "the index of an orphan whose lock try failed",
+        );
+        assert!(
+            !key_dir.join(LOCK_DIR).exists(),
+            "a lock directory was made ahead of the lock try"
+        );
+        drop(failing);
+        assert_swept(
+            &lib.sweep_orphans(),
+            &[ORPHAN],
+            1,
+            "that orphan once its lock is tried",
+        );
+
+        // A workspace is registered and opened on the key between the
+        // sweep's pick of the key and its lock, and holds the lock from
+        // then on. It is tried alone, and then with a store it makes there
+        // in that same moment.
+        for with_store in [false, true] {
+            let (lib, _cfg, workspaces) = sweep_home();
+            let (root, _key, key_dir) = unregistered(&workspaces);
+            put(&key_dir.join("sessions/x"), b"x");
+            let store = key_dir.join("editor-sessions").join(OPEN_MOVE_FILE);
+            let opened: Arc<Mutex<Option<Result<Arc<Workspace>>>>> = Arc::default();
+            let observing = {
+                let (lib, root) = (lib.clone(), root.path().to_path_buf());
+                let (key_dir, store) = (key_dir.clone(), store.clone());
+                let opened = Arc::clone(&opened);
+                move_hooks::observe(move |reached| {
+                    if reached.scope == key_dir && reached.point == Point::SweepBeforeLock {
+                        let workspace = lib
+                            .register_workspace(&root)
+                            .and_then(|_| lib.open_workspace(&root));
+                        if with_store && workspace.is_ok() {
+                            put(&store, OPEN_MOVE.as_bytes());
+                        }
+                        *opened.lock().unwrap() = Some(workspace);
+                    }
+                    Ok(())
+                })
+            };
+            let log = move_hooks::log(&[key_dir.as_path()]);
+            let swept = lib.sweep_orphans();
+            drop(observing);
+            let opened = opened.lock().unwrap().take();
+            assert!(
+                matches!(opened, Some(Ok(_))),
+                "the open before the sweep's lock answered {opened:?} (a store made: {with_store})"
+            );
+            assert_swept(
+                &swept,
+                &[],
+                0,
+                &format!(
+                    "an orphan a workspace opened on before the sweep's lock (a store made: \
+                     {with_store})"
+                ),
+            );
+            assert_holds(
+                &key_dir.join("sessions/x"),
+                b"x",
+                "the sessions of the workspace opened meanwhile",
+            );
+            assert_eq!(
+                log.entries(),
+                [(Point::SweepBeforeLock, String::new())],
+                "a key whose lock is held was looked at or removed from (a store made: \
+                 {with_store})"
+            );
+            if with_store {
+                assert_holds(
+                    &store,
+                    OPEN_MOVE.as_bytes(),
+                    "the store of the workspace opened meanwhile",
+                );
+            }
+        }
+    }
+
+    fn a_sweep_skips_a_key_registered_since_it_was_picked() {
+        let (lib, _cfg, workspaces) = sweep_home();
+        let (root, _key, key_dir) = unregistered(&workspaces);
+        put(&key_dir.join("sessions/x"), b"x");
+        // The row is added between the sweep's pick of the key and its
+        // lock, and nothing holds the lock.
+        let registered: Arc<Mutex<Option<Result<KnownWorkspace>>>> = Arc::default();
+        let observing = {
+            let (lib, root, key_dir) = (lib.clone(), root.path().to_path_buf(), key_dir.clone());
+            let registered = Arc::clone(&registered);
+            move_hooks::observe(move |reached| {
+                if reached.scope == key_dir && reached.point == Point::SweepBeforeLock {
+                    *registered.lock().unwrap() = Some(lib.register_workspace(&root));
+                }
+                Ok(())
+            })
+        };
+        let swept = lib.sweep_orphans();
+        drop(observing);
+        let registered = registered.lock().unwrap().take();
+        assert!(
+            matches!(registered, Some(Ok(_))),
+            "the registration before the sweep's lock answered {registered:?}"
+        );
+        assert_swept(
+            &swept,
+            &[],
+            0,
+            "an orphan registered before the sweep's lock",
+        );
+        assert_holds(
+            &key_dir.join("sessions/x"),
+            b"x",
+            "the sessions of a workspace registered meanwhile",
+        );
+    }
+
+    #[cfg(unix)]
+    fn a_sweep_skips_a_key_whose_lock_it_took_elsewhere() {
+        // The lock directory becomes a link between the sweep's look at it
+        // and its lock, so the lock is taken in the folder the link names.
+        let elsewhere = TempDir::new().unwrap();
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key_dir = workspaces.join(ORPHAN);
+        put(&key_dir.join("sessions/x"), b"x");
+        let linked: Arc<Mutex<Option<std::io::Result<()>>>> = Arc::default();
+        let observing = {
+            let (target, key_dir) = (elsewhere.path().to_path_buf(), key_dir.clone());
+            let linked = Arc::clone(&linked);
+            move_hooks::observe(move |reached| {
+                if reached.scope == key_dir && reached.point == Point::SweepBeforeLock {
+                    *linked.lock().unwrap() =
+                        Some(std::os::unix::fs::symlink(&target, key_dir.join("locks")));
+                }
+                Ok(())
+            })
+        };
+        let swept = lib.sweep_orphans();
+        drop(observing);
+        let linked = linked.lock().unwrap().take();
+        assert!(
+            matches!(linked, Some(Ok(()))),
+            "linking the lock directory before the sweep's lock answered {linked:?}"
+        );
+        assert!(
+            elsewhere.path().join("writer.lock").is_file(),
+            "the sweep's lock was not taken through the link, which this case needs"
+        );
+        assert_swept(
+            &swept,
+            &[],
+            0,
+            "an orphan whose lock was taken in a folder its lock directory links to",
+        );
+        assert_holds(
+            &key_dir.join("sessions/x"),
+            b"x",
+            "the sessions of a key whose lock was taken outside it",
+        );
+
+        // The key is renamed aside and another directory put at its name
+        // between the sweep's open of it and its lock, the two holding one
+        // lock file: the lock held is found in the directory opened, and
+        // that directory is not the one at the key's name.
+        let (lib, cfg, workspaces) = sweep_home();
+        let key_dir = workspaces.join(ORPHAN);
+        let aside = cfg.path().join("aside");
+        put(&key_dir.join("sessions/x"), b"x");
+        put(&key_dir.join("locks/writer.lock"), b"");
+        let swapped: Arc<Mutex<Option<std::io::Result<()>>>> = Arc::default();
+        let observing = {
+            let (key_dir, aside, swapped) = (key_dir.clone(), aside.clone(), Arc::clone(&swapped));
+            move_hooks::observe(move |reached| {
+                if reached.scope == key_dir && reached.point == Point::SweepBeforeLock {
+                    let swap = || {
+                        std::fs::rename(&key_dir, &aside)?;
+                        std::fs::create_dir_all(key_dir.join("locks"))?;
+                        std::fs::hard_link(
+                            aside.join("locks/writer.lock"),
+                            key_dir.join("locks/writer.lock"),
+                        )?;
+                        std::fs::create_dir_all(key_dir.join("sessions"))?;
+                        std::fs::write(key_dir.join("sessions/y"), b"y")
+                    };
+                    *swapped.lock().unwrap() = Some(swap());
+                }
+                Ok(())
+            })
+        };
+        let swept = lib.sweep_orphans();
+        drop(observing);
+        let swapped = swapped.lock().unwrap().take();
+        assert!(
+            matches!(swapped, Some(Ok(()))),
+            "replacing the key before the sweep's lock answered {swapped:?}"
+        );
+        assert_swept(
+            &swept,
+            &[],
+            0,
+            "an orphan renamed aside and replaced before the sweep's lock",
+        );
+        assert_holds(
+            &aside.join("sessions/x"),
+            b"x",
+            "the sessions of the directory that left the key's name",
+        );
+        assert_holds(
+            &key_dir.join("sessions/y"),
+            b"y",
+            "the sessions of the directory put at the key's name",
+        );
+    }
+
+    fn an_open_beside_a_sweep_of_its_key_is_refused_until_the_sweep_ends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        // No wait of this case is as long in a passing run.
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+        let (lib, _cfg, workspaces) = sweep_home();
+        let (root, key, key_dir) = unregistered(&workspaces);
+        put(&key_dir.join("index/x"), b"x");
+        put(&key_dir.join("drafts-staging/staged"), b"s");
+
+        // The opener registers the key's workspace and opens it once the
+        // sweep has reached the removal of its last child, says what the
+        // open answered, and opens again once the sweep is over.
+        let (start, started) = mpsc::channel::<()>();
+        let (answer, answered) = mpsc::channel::<String>();
+        let (end, ended) = mpsc::channel::<()>();
+        let opener = {
+            let (lib, root) = (lib.clone(), root.path().to_path_buf());
+            std::thread::spawn(move || {
+                if started.recv_timeout(BOUND).is_err() {
+                    return (None, None);
+                }
+                let first = lib
+                    .register_workspace(&root)
+                    .and_then(|_| lib.open_workspace(&root));
+                let first = match first {
+                    Ok(_) => "opened".to_string(),
+                    Err(error) => format!("{error:?}"),
+                };
+                let _ = answer.send(first.clone());
+                if ended.recv_timeout(BOUND).is_err() {
+                    return (Some(first), None);
+                }
+                (Some(first), Some(lib.open_workspace(&root)))
+            })
+        };
+        // The removal of the last child is refused once as not empty, after
+        // the open beside it has answered: the sweep is inside its retry,
+        // every other child gone, while that open runs.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let in_time: Arc<Mutex<Option<bool>>> = Arc::default();
+        let observing = {
+            let (key_dir, tries, in_time) =
+                (key_dir.clone(), Arc::clone(&tries), Arc::clone(&in_time));
+            let answered = Mutex::new(answered);
+            move_hooks::observe(move |reached| {
+                if reached.scope != key_dir
+                    || reached.point != Point::SweepChildRemove
+                    || reached.item != "drafts-staging"
+                    || tries.fetch_add(1, Ordering::SeqCst) != 0
+                {
+                    return Ok(());
+                }
+                let _ = start.send(());
+                let answer = answered.lock().unwrap().recv_timeout(BOUND);
+                *in_time.lock().unwrap() = Some(answer.is_ok());
+                Err(std::io::ErrorKind::DirectoryNotEmpty.into())
+            })
+        };
+        let swept = lib.sweep_orphans();
+        // An opener the sweep never started ends its wait here.
+        drop(observing);
+        let _ = end.send(());
+        let joined = opener.join();
+        assert!(joined.is_ok(), "the opening thread panicked");
+        let (first, second) = joined.unwrap_or((None, None));
+
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            2,
+            "the removal of the last child: one try refused as not empty, and one more"
+        );
+        assert_eq!(
+            *in_time.lock().unwrap(),
+            Some(true),
+            "the open beside the sweep did not answer within {BOUND:?}"
+        );
+        assert_eq!(
+            first.as_deref(),
+            Some("WorkspaceLocked"),
+            "an open of the key while the sweep held its lock"
+        );
+        assert_swept(
+            &swept,
+            &[key.as_str()],
+            2,
+            "an orphan a workspace was opened on while the sweep removed its last child",
+        );
+        assert!(
+            !key_dir.join("drafts-staging").exists(),
+            "the last child stayed after its second try"
+        );
+        assert!(
+            matches!(second, Some(Ok(_))),
+            "the open after the sweep answered {second:?}"
+        );
+        assert!(
+            key_dir.join("locks").join("writer.lock").is_file(),
+            "the key's lock file went with the sweep"
+        );
+    }
+
+    fn a_sweep_retries_a_child_that_will_not_empty_and_passes_one_gone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // A child that never empties is tried once and twenty times more,
+        // and is then the sweep's error, which names it.
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key_dir = workspaces.join(ORPHAN);
+        put(&key_dir.join("index/x"), b"x");
+        let tries = Arc::new(AtomicUsize::new(0));
+        let observing = {
+            let (key_dir, tries) = (key_dir.clone(), Arc::clone(&tries));
+            move_hooks::observe(move |reached| {
+                // Refused a hundred times at most, so that a sweep that
+                // tried without end would still end.
+                if reached.scope == key_dir
+                    && reached.point == Point::SweepChildRemove
+                    && tries.fetch_add(1, Ordering::SeqCst) < 100
+                {
+                    return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+                }
+                Ok(())
+            })
+        };
+        let swept = lib.sweep_orphans();
+        drop(observing);
+        let error = swept.as_ref().err().map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("index")),
+            "a sweep of a child that never emptied answered {swept:?}"
+        );
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            21,
+            "the tries at a child that never emptied"
+        );
+        assert_holds(
+            &key_dir.join("index/x"),
+            b"x",
+            "the file of a child that was never removed",
+        );
+
+        // A child another remover took between the sweep's count and its
+        // removal was not removed by the sweep.
+        let (lib, _cfg, workspaces) = sweep_home();
+        let key_dir = workspaces.join(ORPHAN);
+        put(&key_dir.join("index/x"), b"x");
+        let taken: Arc<Mutex<Option<std::io::Result<()>>>> = Arc::default();
+        let observing = {
+            let (key_dir, taken) = (key_dir.clone(), Arc::clone(&taken));
+            move_hooks::observe(move |reached| {
+                if reached.scope == key_dir && reached.point == Point::SweepChildRemove {
+                    *taken.lock().unwrap() = Some(std::fs::remove_dir_all(key_dir.join("index")));
+                }
+                Ok(())
+            })
+        };
+        let swept = lib.sweep_orphans();
+        drop(observing);
+        let taken = taken.lock().unwrap().take();
+        assert!(
+            matches!(taken, Some(Ok(()))),
+            "removing the child ahead of the sweep answered {taken:?}"
+        );
+        assert_swept(
+            &swept,
+            &[],
+            0,
+            "an orphan whose index another remover took first",
+        );
     }
 
     #[test]
