@@ -37,7 +37,7 @@ mod inspector;
 mod library;
 mod managed_window;
 mod mentions;
-use crate::path_gate::lifecycle::metadata;
+pub(crate) mod metadata;
 pub(crate) mod metrics;
 mod open;
 mod preferences;

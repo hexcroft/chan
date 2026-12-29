@@ -21,13 +21,13 @@ use crate::error::{err, err_from, err_state};
 use crate::extract::Json;
 use crate::path_gate::collab_sessions::RecoveryNotice;
 use crate::path_gate::doc_sessions::recovery::Unsettled;
+use crate::routes::metadata::{unsaved_text_refusal, KeptDraft, UNSETTLED_WHY};
 use crate::state::{AppState, WorkspaceCell};
 
 use super::metadata::{
     close_workspace_sessions, drained, held_past_release, install_workspace_cell, let_go_of,
     let_the_cell_go, lock_still_held, on_the_pool, owe_a_reopen, reopen_released,
-    unsaved_text_refusal, workspace_search_aggression, EditorFreeze, Keep, KeptDraft, Release,
-    Reopen, WorkspaceCellInstallError, UNSETTLED_WHY,
+    workspace_search_aggression, EditorFreeze, Keep, Release, Reopen, WorkspaceCellInstallError,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -152,7 +152,7 @@ fn err_from_reset(e: &ResetError) -> Response {
             "an Everything reset would wipe it, so nothing was reset",
         ),
         ResetError::Held(error, drafts) => {
-            super::metadata::held_records_refusal(error, drafts, None)
+            crate::routes::metadata::held_records_refusal(error, drafts, None)
         }
         ResetError::Core(c) => err_from(c),
         ResetError::Poisoned(what) => err(
