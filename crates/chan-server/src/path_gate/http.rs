@@ -18,7 +18,7 @@
 
 mod admin;
 pub(crate) mod attachments;
-pub(crate) mod contacts;
+mod contacts;
 pub(crate) mod drafts;
 pub(crate) mod files;
 mod row;

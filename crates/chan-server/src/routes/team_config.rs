@@ -83,7 +83,7 @@ impl WriteTeamConfigPayload {
     /// Whether the body's tags name a draft or the filesystem, judged as
     /// the file routes judge a workspace mutation's tags: any `draft_id`,
     /// or a `root` that is not the workspace.
-    pub(crate) fn refuses_workspace_identity(&self) -> bool {
+    fn refuses_workspace_identity(&self) -> bool {
         self.root.is_some_and(|root| root != FileRoot::Workspace) || self.draft_id.is_some()
     }
 }
