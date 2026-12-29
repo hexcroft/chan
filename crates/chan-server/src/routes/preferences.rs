@@ -103,7 +103,7 @@ pub(super) fn preferences_view(state: &AppState) -> Result<PreferencesView, Erro
         date_format: editor.date_format.clone(),
         strip_trailing_whitespace_on_save: editor.strip_trailing_whitespace_on_save,
         search_aggression: server.search.aggression,
-        transfer_max_bytes: state.library.transfer_max_bytes(),
+        transfer_max_bytes: state.workspace.transfer_max_bytes(),
         terminal: server.terminal.clone(),
         bubble_overlay_mode: editor.bubble_overlay_mode,
         hybrid_surface_themes: editor.hybrid_surface_themes.clone(),
@@ -376,13 +376,13 @@ fn config_snapshot_locked(state: &AppState) -> Result<ConfigSnapshot, Error> {
 
 fn global_config_from_snapshot(state: &AppState, snapshot: ConfigSnapshot) -> GlobalConfigView {
     let workspaces = state
-        .library
-        .list_workspaces()
+        .workspace
+        .known_workspaces()
         .into_iter()
         .map(|d| KnownWorkspaceView {
-            path: d.root_path.to_string_lossy().into_owned(),
+            path: d.path,
             metadata_key: d.metadata_key,
-            last_seen_at: d.last_seen_at.to_rfc3339(),
+            last_seen_at: d.last_seen_at,
         })
         .collect();
     GlobalConfigView {

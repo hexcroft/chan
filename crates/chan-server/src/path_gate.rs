@@ -162,6 +162,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -1499,12 +1500,17 @@ impl MutationPaths {
 /// One tenant's workspace as the path gate's own code holds it: the cell
 /// that carries the live workspace and its indexer, the tenant's gate, both
 /// editor registries and the flag an owed reopen raises, and beside them the
-/// library's registry handle. Clones share every part. The fields are
-/// private to this module tree, so code outside it reaches the workspace
-/// only through what this type offers.
+/// tenant's root and the library's registry handle. Clones share every
+/// part. The fields are private to this module tree, so code outside it
+/// reaches the workspace only through what this type offers.
 #[derive(Clone)]
 pub(crate) struct TenantWorkspace {
     cell: Arc<WorkspaceCellLock>,
+    /// The root the tenant was built over, resolved at boot. It is the
+    /// tenant's for life, a reset or an import reopening against it, so the
+    /// library's reads of the tenant's own row name it
+    /// ([`Self::export_metadata`]) whatever the cell holds.
+    root: PathBuf,
     /// The registry the tenant's workspace is a row of. A read projects what
     /// it needs of a row ([`Self::workspace_entry`]); the handle and its rows
     /// stay in this module tree.
@@ -1519,11 +1525,12 @@ pub(crate) struct TenantWorkspace {
 
 impl TenantWorkspace {
     /// The tenant's workspace over the parts its state shares with it:
-    /// `library` is the registry handle the state holds, the registries are
-    /// the ones built over `gate`, and `reopen_owed` is the flag the
-    /// tenant's reopen asks set and clear.
+    /// `root` is the root the state serves, `library` is the registry handle
+    /// the state holds, the registries are the ones built over `gate`, and
+    /// `reopen_owed` is the flag the tenant's reopen asks set and clear.
     pub(crate) fn assemble(
         cell: Arc<WorkspaceCellLock>,
+        root: PathBuf,
         library: Library,
         gate: Arc<PathGate>,
         docs: Arc<doc_sessions::DocRegistry>,
@@ -1532,6 +1539,7 @@ impl TenantWorkspace {
     ) -> Self {
         Self {
             cell,
+            root,
             library,
             gate,
             docs,

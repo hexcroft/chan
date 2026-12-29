@@ -31,6 +31,7 @@ mod library;
 mod warnings;
 
 pub(crate) use drafts::DraftSource;
+pub(crate) use library::MetadataExport;
 pub(crate) use warnings::WorkspaceWarning;
 
 /// One look at a tenant's cell: the workspace and the indexer it held, and
@@ -270,10 +271,11 @@ impl WorkspaceReadView {
 impl TenantWorkspace {
     /// A tenant of its own over `workspace`, a row of `library`, for a test
     /// that holds a bare workspace and reads it through a view: a filled
-    /// cell, an open gate, registries of its own and an indexer that does
-    /// nothing ([`Indexer::test_inert`]).
+    /// cell, the workspace's root, an open gate, registries of its own and
+    /// an indexer that does nothing ([`Indexer::test_inert`]).
     pub(crate) fn test_over(library: chan_workspace::Library, workspace: Arc<Workspace>) -> Self {
         let gate = super::PathGate::enabled();
+        let root = workspace.root().to_path_buf();
         let cell = super::WorkspaceCell {
             workspace,
             watch_handle: None,
@@ -281,6 +283,7 @@ impl TenantWorkspace {
         };
         Self::assemble(
             Arc::new(tokio::sync::RwLock::new(Some(cell))),
+            root,
             library,
             Arc::clone(&gate),
             Arc::new(super::doc_sessions::DocRegistry::with_gate(Arc::clone(
@@ -517,6 +520,58 @@ mod tests {
             "[workspace_entry, workspace_warnings, recovery_warnings, draft_rows, \
              inspect_draft_source, draft_terminal_paths] on (the view in its generation, the \
              same view once the gate left it, a view taken after)"
+        );
+    }
+
+    /// The library's reads answer without a view: every registered row as
+    /// display strings in the registry's order, the library's transfer
+    /// ceiling, and an archive of the tenant's own root, whose manifest
+    /// names the metadata key of the tenant's row though another root was
+    /// registered after it.
+    #[test]
+    fn the_library_reads_answer_strings_and_the_tenants_own_archive() {
+        let fx = fixture();
+        let other_root = TempDir::new().expect("another root");
+        fx.library
+            .register_workspace(other_root.path())
+            .expect("register");
+        let rows = fx.library.list_workspaces();
+        let shown: Vec<(String, String, String)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.root_path.to_string_lossy().into_owned(),
+                    row.metadata_key.clone(),
+                    row.last_seen_at.to_rfc3339(),
+                )
+            })
+            .collect();
+        let own_key = rows
+            .iter()
+            .find(|row| row.root_path.as_path() == fx.workspace.root())
+            .map(|row| row.metadata_key.clone())
+            .expect("the tenant's row");
+        let known: Vec<(String, String, String)> = fx
+            .tenant
+            .known_workspaces()
+            .into_iter()
+            .map(|row| (row.path, row.metadata_key, row.last_seen_at))
+            .collect();
+        let export = fx
+            .tenant
+            .export_metadata("test".into())
+            .expect("an archive of the tenant's root");
+        assert_eq!(
+            (
+                shown.len(),
+                known,
+                fx.tenant.transfer_max_bytes(),
+                export.source_metadata_key,
+                export.bytes.is_empty()
+            ),
+            (2, shown, fx.library.transfer_max_bytes(), own_key, false),
+            "(rows registered, the rows as shown, the transfer ceiling, the archive's source \
+             key, whether the archive is empty)"
         );
     }
 

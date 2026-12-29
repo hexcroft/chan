@@ -787,7 +787,7 @@ pub(crate) async fn filesystem_download_response(
         Some(state.events_tx.clone()),
         tracking,
         abs_from_terminal_path(path),
-        state.library.transfer_max_bytes(),
+        state.workspace.transfer_max_bytes(),
     )
     .await
 }
@@ -1207,7 +1207,7 @@ pub(crate) async fn filesystem_upload_response(
                     Some(state.events_tx.clone()),
                     tracking,
                     upload,
-                    state.library.transfer_max_bytes(),
+                    state.workspace.transfer_max_bytes(),
                     field,
                 )
                 .await;
@@ -1218,7 +1218,7 @@ pub(crate) async fn filesystem_upload_response(
                 tracking,
                 abs_from_terminal_path(&destination.dir),
                 destination.filename,
-                state.library.transfer_max_bytes(),
+                state.workspace.transfer_max_bytes(),
                 field,
             )
             .await

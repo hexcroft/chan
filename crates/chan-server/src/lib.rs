@@ -1251,6 +1251,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     let state = Arc::new(AppState {
         workspace: path_gate::TenantWorkspace::assemble(
             workspace_cell.clone(),
+            workspace_root.clone(),
             library.clone(),
             Arc::clone(&gate),
             Arc::clone(&doc_sessions),

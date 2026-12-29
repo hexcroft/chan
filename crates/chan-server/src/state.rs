@@ -547,6 +547,7 @@ pub(crate) mod test_support {
             workspace_root: workspace_root.clone(),
             workspace: crate::path_gate::TenantWorkspace::assemble(
                 Arc::clone(&workspace_cell),
+                workspace_root.clone(),
                 library.clone(),
                 Arc::clone(&gate),
                 Arc::clone(&doc_sessions),

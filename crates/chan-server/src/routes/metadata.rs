@@ -13,8 +13,8 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chan_workspace::{
-    Library, MetadataExportOptions, MetadataImportOptions, MetadataImportReport, SearchAggression,
-    WatchCallback, WatchHandle, Workspace,
+    MetadataImportOptions, MetadataImportReport, SearchAggression, WatchCallback, WatchHandle,
+    Workspace,
 };
 
 use crate::bus::{make_progress_broadcast, make_watch_bridge};
@@ -23,6 +23,7 @@ use crate::extract::Multipart;
 use crate::path_gate::collab_sessions::FreezeHold;
 use crate::path_gate::doc_sessions::recovery::{GoneFiles, Unsettled};
 use crate::path_gate::indexer::Indexer;
+use crate::path_gate::read::MetadataExport;
 use crate::path_gate::{Busy, PathGate, RootFence};
 use crate::routes::run_blocking;
 use crate::state::{AppState, WorkspaceCell};
@@ -36,15 +37,14 @@ struct MetadataExportDownload {
 }
 
 pub async fn api_metadata_export(State(state): State<Arc<AppState>>) -> Response {
-    let library = state.library.clone();
-    let workspace_root = state.workspace_root.clone();
+    let tenant = state.workspace.clone();
     let result = run_blocking("export metadata", move || {
-        export_metadata_download(&library, &workspace_root)
+        tenant.export_metadata(env!("CARGO_PKG_VERSION").to_string())
     })
     .await;
 
     match result {
-        Ok(Ok(download)) => metadata_download_response(download),
+        Ok(Ok(export)) => metadata_download_response(MetadataExportDownload::of(export)),
         Ok(Err(e)) => err_from(&e),
         Err(failed) => failed.into_response(),
     }
@@ -116,29 +116,19 @@ pub async fn api_metadata_import(
     }
 }
 
-fn export_metadata_download(
-    library: &Library,
-    workspace_root: &Path,
-) -> chan_workspace::Result<MetadataExportDownload> {
-    let tmp = tempfile::tempdir()?;
-    let archive = tmp.path().join("chan-metadata.tar.zst");
-    let report = library.export_metadata_archive(
-        workspace_root,
-        &archive,
-        MetadataExportOptions {
-            chan_version: env!("CARGO_PKG_VERSION").to_string(),
-        },
-    )?;
-    let bytes = std::fs::read(&archive)?;
-    Ok(MetadataExportDownload {
-        bytes,
-        filename: format!(
-            "chan-metadata-{}.tar.zst",
-            safe_filename_fragment(&report.manifest.source_metadata_key)
-        ),
-        files: report.files,
-        size: report.bytes,
-    })
+impl MetadataExportDownload {
+    /// The download of `export`, named after the metadata key it came from.
+    fn of(export: MetadataExport) -> Self {
+        Self {
+            filename: format!(
+                "chan-metadata-{}.tar.zst",
+                safe_filename_fragment(&export.source_metadata_key)
+            ),
+            bytes: export.bytes,
+            files: export.files,
+            size: export.size,
+        }
+    }
 }
 
 fn metadata_download_response(download: MetadataExportDownload) -> Response {
@@ -1376,7 +1366,7 @@ impl LetsGo {
 /// refuses this process as it refuses any other and never as the lock's owner.
 #[cfg(all(test, unix))]
 pub(super) fn another_processes_lock(
-    library: &Library,
+    library: &chan_workspace::Library,
     root: &Path,
 ) -> chan_workspace::lock::WorkspaceLock {
     let paths = library
@@ -2295,9 +2285,9 @@ mod tests {
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
         workspace.write_text("note.md", "hello").unwrap();
-        drop(workspace);
+        let tenant = crate::path_gate::TenantWorkspace::test_over(lib, workspace);
 
-        let download = export_metadata_download(&lib, root.path()).unwrap();
+        let download = MetadataExportDownload::of(tenant.export_metadata("test".into()).unwrap());
 
         assert!(download.filename.ends_with(".tar.zst"));
         assert!(!download.bytes.is_empty());
@@ -2317,7 +2307,7 @@ mod tests {
     fn import_test_state() -> ImportTestState {
         let config = tempfile::TempDir::new().unwrap();
         let root = tempfile::TempDir::new().unwrap();
-        let library = Library::open_at(config.path().join("config.toml")).unwrap();
+        let library = chan_workspace::Library::open_at(config.path().join("config.toml")).unwrap();
         library.register_workspace(root.path()).unwrap();
         let workspace = library.open_workspace(root.path()).unwrap();
         workspace.write_text("note.md", "hello").unwrap();
@@ -2333,7 +2323,7 @@ mod tests {
             .export_metadata_archive(
                 &state.workspace_root,
                 &path,
-                MetadataExportOptions {
+                chan_workspace::MetadataExportOptions {
                     chan_version: "test".into(),
                 },
             )
