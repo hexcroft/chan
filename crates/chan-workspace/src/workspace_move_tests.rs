@@ -5660,44 +5660,42 @@ fn a_case_only_file_moves_through_its_private_name() {
     // rename, which answers an error: that file is kept, nothing is put
     // back, and the move is uncertain.
     let f = fixture();
-    if !folds(&f) {
-        let source = f.disk().join(FILE);
-        let before = file_or_none(&source);
-        let (reserved, sealed) = sealed_case(&f);
-        let record = format!("moves/{}.json", sealed.intent_id());
-        let private = f.disk().join(&reserved[0]);
-        let theirs = f.disk().join("theirs.md");
-        std::fs::write(&theirs, b"theirs").unwrap();
-        let planted = number_at_path(&theirs);
-        let planting = acting_at(f.root(), Point::CaseFirstLeg, 1, {
-            let private = private.clone();
-            move || {
-                std::fs::rename(&theirs, &private)?;
-                Err(std::io::Error::other("a test fails the first rename"))
-            }
-        });
-        let (published, steps) = publish(&f, sealed);
-        drop(planting);
-        assert!(
-            matches!(published, Err(MoveFault::Uncertain { .. })),
-            "a private name taken before the first rename: {}",
-            answered(&published)
-        );
-        assert_eq!(
-            (file_or_none(&private), file_or_none(&source), records(&f)),
-            (
-                (Some(b"theirs".to_vec()), Some(planted)),
-                before,
-                vec![record]
-            ),
-            "the file at the private name is kept, the source is untouched, the record at its name"
-        );
-        assert_eq!(
-            steps_after(&steps, Point::CaseFirstLeg),
-            vec![step(Point::LegTaken(MoveLeg::CaseOnly), FILE)],
-            "nothing is put back"
-        );
-    }
+    let source = f.disk().join(FILE);
+    let before = file_or_none(&source);
+    let (reserved, sealed) = sealed_case(&f);
+    let record = format!("moves/{}.json", sealed.intent_id());
+    let private = f.disk().join(&reserved[0]);
+    let theirs = f.disk().join("theirs.md");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let planted = number_at_path(&theirs);
+    let planting = acting_at(f.root(), Point::CaseFirstLeg, 1, {
+        let private = private.clone();
+        move || {
+            std::fs::rename(&theirs, &private)?;
+            Err(std::io::Error::other("a test fails the first rename"))
+        }
+    });
+    let (published, steps) = publish(&f, sealed);
+    drop(planting);
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a private name taken before the first rename: {}",
+        answered(&published)
+    );
+    assert_eq!(
+        (file_or_none(&private), file_or_none(&source), records(&f)),
+        (
+            (Some(b"theirs".to_vec()), Some(planted)),
+            before,
+            vec![record]
+        ),
+        "the file at the private name is kept, the source is untouched, the record at its name"
+    );
+    assert_eq!(
+        steps_after(&steps, Point::CaseFirstLeg),
+        vec![step(Point::LegTaken(MoveLeg::CaseOnly), FILE)],
+        "nothing is put back"
+    );
 
     // Another program gives the entry its source spelling again while the
     // first rename's folder is synced, which fails: nothing was put back
