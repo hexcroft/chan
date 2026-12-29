@@ -66,7 +66,7 @@ pub(crate) struct Nonce(pub(in crate::path_gate) u64);
 impl Nonce {
     /// The next nonce. It identifies and grants nothing, so a counter is
     /// enough.
-    pub(super) fn draw() -> Self {
+    pub(in crate::path_gate) fn draw() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
@@ -1386,7 +1386,7 @@ mod tests {
 
     use super::super::super::op::{ReadDraft, ReadFile, SessionDelete, Source};
     use super::super::super::witness::BranchRecord;
-    use super::super::files::{GetFsPathInput, ReadFileQuery};
+    use super::super::files::{GetFsPathInput, ReadFileInput, ReadFileQuery};
     use super::super::test_support::issued;
     use super::super::Assembly;
     use super::*;
@@ -2057,7 +2057,7 @@ mod tests {
             match exit {
                 Exit::Leave => row.leave(branch).map(|()| Out::Left),
                 Exit::ReadFile => row
-                    .admit_arm::<ReadFile>(branch, read_input())
+                    .admit_arm::<ReadFile>(branch, ReadFileInput::Http(read_input()))
                     .map(Out::File),
                 Exit::ReadDraft => row
                     .admit_arm::<ReadDraft>(branch, read_input())
@@ -2186,6 +2186,7 @@ mod tests {
                                 branch,
                                 nonce,
                             } => (table, row, branch, nonce, expected),
+                            Source::Mcp { .. } => panic!("{name}: a row let a hosted admit out"),
                         };
                         assert_eq!(
                             named,

@@ -9,11 +9,11 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
+use chan_workspace::WatchEvent;
 #[cfg(test)]
-use chan_workspace::Library;
-use chan_workspace::{WatchEvent, Workspace};
+use chan_workspace::{Library, Workspace};
 use tokio::sync::{broadcast, watch};
 
 #[cfg(test)]
@@ -111,6 +111,7 @@ pub struct AppState {
     /// attaches canvases here; the scene flusher and reconciler tasks
     /// keep the sessions and the disk in step. Same reset semantics as
     /// `doc_sessions`.
+    #[cfg(test)]
     pub scene_sessions: Arc<crate::path_gate::scene_sessions::SceneRegistry>,
     /// The folders streamed disk-path writes must make and those a move's
     /// destination lacked, provisional until the write or the move has
@@ -244,6 +245,7 @@ pub struct AppState {
     /// A request that finds the cell empty meanwhile is told to retry
     /// ([`StateAccessError::Reopening`]) rather than that the workspace is
     /// missing.
+    #[cfg(test)]
     pub(crate) reopen_owed: Arc<std::sync::atomic::AtomicBool>,
     /// The tenant's workspace as the path gate's own code holds it: the same
     /// cell, gate, registries and reopen flag as the fields above, behind
@@ -295,14 +297,6 @@ pub enum StateAccessError {
 }
 
 impl AppState {
-    fn try_workspace_cell(
-        &self,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, Option<WorkspaceCell>>, StateAccessError> {
-        self.workspace_cell
-            .try_read()
-            .map_err(|_| StateAccessError::Busy)
-    }
-
     /// Snapshot the current workspace Arc without waiting for a reset
     /// writer. The read guard lives only for the duration of the clone. The
     /// returned Arc keeps the workspace alive even if a reset swaps
@@ -311,25 +305,6 @@ impl AppState {
     #[cfg(test)]
     pub fn try_workspace(&self) -> Result<Arc<Workspace>, StateAccessError> {
         Ok(self.workspace.snapshot()?.0)
-    }
-
-    /// Snapshot the current workspace and the gate's generation together,
-    /// under one read guard of the cell, without waiting for a reset writer:
-    /// a busy cell is [`StateAccessError::Busy`] at once. A reset or an
-    /// import holds the cell's writer while it closes the gate into a new
-    /// generation, so the two are of one workspace. The workspace comes back
-    /// weak, never as the strong clone [`Self::try_workspace`] answers: a
-    /// hosted call that holds it while it waits keeps no reset's or import's
-    /// drain from completing, and checks each lease it is admitted to
-    /// against the generation
-    /// ([`Lease::in_generation`](crate::path_gate::Lease::in_generation)),
-    /// so none reaches a workspace swapped in after the snapshot.
-    pub(crate) fn try_workspace_at(&self) -> Result<(Weak<Workspace>, u64), StateAccessError> {
-        let cell = self.try_workspace_cell()?;
-        let Some(cell) = cell.as_ref() else {
-            return Err(self.empty_cell());
-        };
-        Ok((Arc::downgrade(&cell.workspace), self.gate.generation()))
     }
 
     /// Snapshot the live indexer Arc without waiting for a reset writer.
@@ -345,16 +320,6 @@ impl AppState {
         &self,
     ) -> Result<(Arc<Workspace>, Arc<indexer::Indexer>), StateAccessError> {
         self.workspace.snapshot()
-    }
-
-    /// What an empty cell is: a workspace being reopened while the tenant
-    /// owes it one, else missing.
-    fn empty_cell(&self) -> StateAccessError {
-        if self.reopen_owed.load(std::sync::atomic::Ordering::SeqCst) {
-            StateAccessError::Reopening
-        } else {
-            StateAccessError::Missing
-        }
     }
 
     /// Admit `op` to a mutation of `prefixes`

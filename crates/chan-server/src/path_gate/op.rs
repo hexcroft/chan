@@ -6,7 +6,9 @@
 //! and it carries where it was minted, the gate and generation it was minted
 //! in, and the input bound to it. An HTTP request's admit is made from the
 //! ticket its row was holding and from nothing else ([`Admit::from_row`]),
-//! and an operation's first act is [`Admit::verify`].
+//! a hosted MCP call's from the one snapshot of the tenant's cell its
+//! adapter took for it ([`Admit::from_call`]), and an operation's first act
+//! is [`Admit::verify`].
 
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
@@ -16,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 
 use super::http::files::{
     ConflictResolutionBody, DeleteFileQuery, DraftWriteInput, FsCreateUploadInput, GetFsPathInput,
-    UploadFileInput, WriteFileInput,
+    ReadFileInput, UploadFileInput, WriteFileInput,
 };
 use super::http::{Nonce, RowKey, Spent};
 #[cfg(test)]
@@ -37,6 +39,10 @@ mod sealed {
     /// Seals [`HttpOp`](super::HttpOp): a marker is an operation of a row
     /// only where this module says so.
     pub trait Http {}
+
+    /// Seals [`McpOp`](super::McpOp): a marker is an operation of a hosted
+    /// MCP tool only where this module says so.
+    pub trait Mcp {}
 }
 
 /// A typed operation's marker: its identity in the route tables and the
@@ -55,6 +61,11 @@ pub(crate) trait TypedOp: sealed::Sealed + Sized + 'static {
 /// supertrait is private to it, so no other module implements the trait,
 /// for a marker declared here or for any other type.
 pub(crate) trait HttpOp: TypedOp + sealed::Http {}
+
+/// An operation a hosted MCP tool runs: a call of the tenant's hosted text
+/// adapter may be admitted to it. Only this module says which operations
+/// those are, as it does for [`HttpOp`].
+pub(crate) trait McpOp: TypedOp + sealed::Mcp {}
 
 /// Queue a full rebuild of the workspace's index.
 pub(crate) struct RequestRebuild(());
@@ -326,20 +337,25 @@ impl sealed::Http for DownloadSemanticModel {}
 #[cfg(feature = "embeddings")]
 impl HttpOp for DownloadSemanticModel {}
 
-/// Read a file of the workspace, on the path the request names, its query
-/// and its headers.
+/// Read a file of the workspace: for an HTTP request on the path it names,
+/// its query and its headers, and for a hosted MCP call on what the call's
+/// opening read for it and the offset it asks.
 pub(crate) struct ReadFile(());
 
 impl sealed::Sealed for ReadFile {}
 
 impl TypedOp for ReadFile {
     const ID: OpId = OpId::ReadFile;
-    type Input = GetFsPathInput;
+    type Input = ReadFileInput;
 }
 
 impl sealed::Http for ReadFile {}
 
 impl HttpOp for ReadFile {}
+
+impl sealed::Mcp for ReadFile {}
+
+impl McpOp for ReadFile {}
 
 /// Read a file of a draft under a pin of the draft, on the path the request
 /// names, its query and its headers.
@@ -356,8 +372,10 @@ impl sealed::Http for ReadDraft {}
 
 impl HttpOp for ReadDraft {}
 
-/// Write the whole text of a file of the workspace, on the path the request
-/// names, the conditions its query states and its body.
+/// Write the whole text of a file of the workspace: for an HTTP request on
+/// the path it names, the conditions its query states and its body, and for
+/// a hosted MCP call on what the call's opening read for it, the text and
+/// the claims it names.
 pub(crate) struct WriteFile(());
 
 impl sealed::Sealed for WriteFile {}
@@ -370,6 +388,10 @@ impl TypedOp for WriteFile {
 impl sealed::Http for WriteFile {}
 
 impl HttpOp for WriteFile {}
+
+impl sealed::Mcp for WriteFile {}
+
+impl McpOp for WriteFile {}
 
 /// Write the whole text of a file of a draft under a pin of the draft, on
 /// the path the request names, the draft's lifetime id, the asking window,
@@ -656,15 +678,39 @@ pub(in crate::path_gate) enum Source {
         branch: Option<Branch>,
         nonce: Nonce,
     },
+    /// By the hosted text adapter, for a call of `tool`: the tool, and the
+    /// nonce the adapter drew for the call.
+    Mcp { tool: McpTool, nonce: Nonce },
 }
 
 impl Source {
-    /// The nonce of the request the admit was minted for: what a record of
-    /// an operation's effect names its request by.
-    #[cfg(test)]
+    /// The nonce of the request or the call the admit was minted for: what
+    /// a record of an operation's effect, and a refusal's log line, name it
+    /// by.
     pub(in crate::path_gate) fn nonce(&self) -> Nonce {
         match self {
-            Self::Http { nonce, .. } => *nonce,
+            Self::Http { nonce, .. } | Self::Mcp { nonce, .. } => *nonce,
+        }
+    }
+}
+
+/// The hosted MCP tools that reach a tenant's workspace through an
+/// operation, each through one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::path_gate) enum McpTool {
+    /// `read_file`.
+    ReadFile,
+    /// `write_file`.
+    WriteFile,
+}
+
+impl McpTool {
+    /// The operation the tool's call runs: what [`Admit::verify`] holds an
+    /// admit minted for the tool to.
+    pub(in crate::path_gate) const fn op(self) -> OpId {
+        match self {
+            Self::ReadFile => OpId::ReadFile,
+            Self::WriteFile => OpId::WriteFile,
         }
     }
 }
@@ -716,60 +762,89 @@ impl<O: HttpOp> Admit<O> {
     }
 }
 
+impl<O: McpOp> Admit<O> {
+    /// The admit of the hosted call that `call` names, on `input`: in the
+    /// gate and the generation of that call's one snapshot of the tenant's
+    /// cell, for the tool that was called.
+    ///
+    /// It is the one way to a hosted admit. A
+    /// [`Dispatched`](super::hosted_text::Dispatched) is built only where
+    /// the hosted text adapter opens a call, from the snapshot it took for
+    /// that call, so no hosted admit names a gate or a generation that no
+    /// call's snapshot read.
+    pub(in crate::path_gate) fn from_call(
+        call: super::hosted_text::Dispatched,
+        input: O::Input,
+    ) -> Self {
+        let super::hosted_text::Dispatched {
+            tool,
+            nonce,
+            gate,
+            generation,
+            ..
+        } = call;
+        Self {
+            op: PhantomData,
+            source: Source::Mcp { tool, nonce },
+            gate,
+            expected: generation,
+            input,
+        }
+    }
+}
+
 impl<O: TypedOp> Admit<O> {
     /// What an operation does first: check that this admit is `tenant`'s
     /// own and names this operation, and take what it binds.
     ///
     /// The gate comes first: an admit minted by another tenant is refused
     /// whatever else it says. Then the source: an HTTP admit must name a row
-    /// of its table whose effect, on the branch it took, runs `O`. Either
-    /// failure is [`OpRefused::Identity`], with nothing applied.
+    /// of its table whose effect, on the branch it took, runs `O`, and a
+    /// hosted admit a tool whose operation is `O`. Either failure is
+    /// [`OpRefused::Identity`], with nothing applied.
     pub(in crate::path_gate) fn verify(
         self,
         tenant: &TenantWorkspace,
     ) -> Result<Admitted<O>, OpRefused> {
         let own_gate = std::ptr::eq(self.gate.as_ptr(), Arc::as_ptr(&tenant.gate));
-        let (table, row, branch, nonce) = match self.source {
+        let names_op = match self.source {
             Source::Http {
-                table,
-                row,
-                branch,
-                nonce,
-            } => (table, row, branch, nonce),
-        };
-        let effect = route_authority::row(table.rows(), row.verb, row.path).map(|row| row.3);
-        let names_op = match effect {
-            Some(RouteEffect::Gated(op)) => branch.is_none() && op == O::ID,
-            Some(RouteEffect::Mixed(arms)) => branch.is_some_and(|taken| {
-                arms.iter().any(|Arm(arm, effect)| {
-                    *arm == taken
-                        && match effect {
-                            ArmEffect::Gated(op) | ArmEffect::Pinned(op) => *op == O::ID,
-                            ArmEffect::External(_)
-                            | ArmEffect::Control
-                            | ArmEffect::Forward
-                            | ArmEffect::Refuse => false,
-                        }
-                })
-            }),
-            Some(
-                RouteEffect::Read
-                | RouteEffect::External(_)
-                | RouteEffect::Control
-                | RouteEffect::Static
-                | RouteEffect::HostAdmin,
-            )
-            | None => false,
+                table, row, branch, ..
+            } => {
+                let effect =
+                    route_authority::row(table.rows(), row.verb, row.path).map(|row| row.3);
+                match effect {
+                    Some(RouteEffect::Gated(op)) => branch.is_none() && op == O::ID,
+                    Some(RouteEffect::Mixed(arms)) => branch.is_some_and(|taken| {
+                        arms.iter().any(|Arm(arm, effect)| {
+                            *arm == taken
+                                && match effect {
+                                    ArmEffect::Gated(op) | ArmEffect::Pinned(op) => *op == O::ID,
+                                    ArmEffect::External(_)
+                                    | ArmEffect::Control
+                                    | ArmEffect::Forward
+                                    | ArmEffect::Refuse => false,
+                                }
+                        })
+                    }),
+                    Some(
+                        RouteEffect::Read
+                        | RouteEffect::External(_)
+                        | RouteEffect::Control
+                        | RouteEffect::Static
+                        | RouteEffect::HostAdmin,
+                    )
+                    | None => false,
+                }
+            }
+            Source::Mcp { tool, .. } => tool.op() == O::ID,
         };
         if !own_gate || !names_op {
             tracing::error!(
                 op = ?O::ID,
                 class = ?O::ID.class(),
-                ?table,
-                verb = ?row.verb,
-                path = row.path,
-                ?branch,
-                nonce = nonce.0,
+                source = ?self.source,
+                nonce = self.source.nonce().0,
                 own_gate,
                 "admit refused: not this tenant's, or not this operation's"
             );
@@ -794,11 +869,49 @@ pub(in crate::path_gate) struct Admitted<O: TypedOp> {
     pub(in crate::path_gate) source: Source,
 }
 
+impl<O: TypedOp> Admitted<O> {
+    /// What an entry a route's handler calls asks next, where another
+    /// source mints admits of `O` too: `admitted` as it is where a route's
+    /// mint made its admit, and [`OpRefused::Identity`] for any other, with
+    /// nothing applied. The input an admit binds does not say where it was
+    /// minted, so the entry asks here before it reads the input.
+    pub(in crate::path_gate) fn from_http(admitted: Self) -> Result<Self, OpRefused> {
+        match admitted.source {
+            Source::Http { .. } => Ok(admitted),
+            Source::Mcp { .. } => Err(admitted.other_source()),
+        }
+    }
+
+    /// [`Self::from_http`], for an entry the hosted text adapter calls:
+    /// `admitted` as it is where the adapter minted its admit for a call,
+    /// and [`OpRefused::Identity`] for any other.
+    pub(in crate::path_gate) fn from_mcp(admitted: Self) -> Result<Self, OpRefused> {
+        match admitted.source {
+            Source::Mcp { .. } => Ok(admitted),
+            Source::Http { .. } => Err(admitted.other_source()),
+        }
+    }
+
+    /// The refusal of an admit whose source the entry it reached does not
+    /// serve, logged as [`Admit::verify`] logs its own.
+    fn other_source(&self) -> OpRefused {
+        tracing::error!(
+            op = ?O::ID,
+            class = ?O::ID.class(),
+            source = ?self.source,
+            nonce = self.source.nonce().0,
+            "admit refused: minted by a source this entry does not serve"
+        );
+        OpRefused::Identity
+    }
+}
+
 /// Why a typed operation did not run. It applied nothing.
 #[derive(Debug)]
 pub(crate) enum OpRefused {
-    /// The admit was not this tenant's, or not this operation's on the row
-    /// it names: an invariant broken, never a caller's mistake.
+    /// The admit was not this tenant's, not this operation's on the row or
+    /// for the tool it names, or minted by a source the entry it reached
+    /// does not serve: an invariant broken, never a caller's mistake.
     Identity,
     /// The gate is closed, or no longer in the generation the admit was
     /// minted in. The request can be sent again as it was.

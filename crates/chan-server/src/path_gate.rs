@@ -707,9 +707,8 @@ impl PathGate {
     }
 
     /// The generation the gate is in now. A hosted call reads it with its
-    /// snapshot of the workspace cell
-    /// ([`AppState::try_workspace_at`](crate::state::AppState::try_workspace_at))
-    /// and holds only leases admitted in it ([`Lease::in_generation`]).
+    /// snapshot of the workspace cell ([`TenantWorkspace::snapshot_at`]) and
+    /// holds only leases admitted in it ([`Lease::in_generation`]).
     pub(crate) fn generation(&self) -> u64 {
         self.life().generation
     }
@@ -1639,6 +1638,27 @@ impl TenantWorkspace {
             return Err(self.empty_cell());
         };
         Ok((cell.workspace.clone(), cell.indexer.clone()))
+    }
+
+    /// Snapshot the cell's workspace and the gate's generation together,
+    /// under one read guard of the cell, without waiting for a reset or an
+    /// import that holds it: a held cell is [`StateAccessError::Busy`] at
+    /// once. A reset or an import holds the cell's writer while it closes
+    /// the gate into a new generation, so the two are of one workspace. The
+    /// workspace comes back weak, never as the strong clone
+    /// [`Self::snapshot`] answers: a hosted call that holds it while it
+    /// waits keeps no reset's or import's drain from completing, and checks
+    /// each lease it is admitted to against the generation
+    /// ([`Lease::in_generation`]), so none reaches a workspace swapped in
+    /// after the snapshot.
+    pub(in crate::path_gate) fn snapshot_at(
+        &self,
+    ) -> Result<(std::sync::Weak<Workspace>, u64), StateAccessError> {
+        let cell = self.cell.try_read().map_err(|_| StateAccessError::Busy)?;
+        let Some(cell) = cell.as_ref() else {
+            return Err(self.empty_cell());
+        };
+        Ok((Arc::downgrade(&cell.workspace), self.gate.generation()))
     }
 
     /// What an empty cell is: a workspace being reopened while the tenant

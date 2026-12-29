@@ -1275,6 +1275,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         last_activity: last_activity.clone(),
         terminal_sessions,
         doc_sessions,
+        #[cfg(test)]
         scene_sessions,
         #[cfg(test)]
         provisional_folders,
@@ -1297,6 +1298,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         standalone_files,
         tenant_stop: Arc::clone(&tenant_stop),
         editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
         reopen_owed,
         #[cfg(test)]
         test_fixture: Default::default(),

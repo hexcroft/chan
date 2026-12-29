@@ -28,6 +28,15 @@
 //! waiting for its commit's job at the deadline, once that job has ended, on
 //! a task of its own.
 //!
+//! A call runs as a typed operation of the tenant
+//! ([`TenantWorkspace::op_hosted_read`],
+//! [`TenantWorkspace::op_hosted_write`]) on an admit of its own source,
+//! which the adapter mints from the call's snapshot, in its generation, for
+//! the tool that was called ([`HostedAdapter::dispatch`]). Only the adapter
+//! mints an admit of this source. The two operations check theirs before
+//! they ask the gate anything and take no other, and the operations a
+//! route's row runs refuse one.
+//!
 //! A read serves what holds the path: a live document's text, with its base
 //! and no time; a live drawing's scene view, with neither; and a cold file's
 //! bytes, read under the path's read hold, with the stored clean base where
@@ -67,11 +76,14 @@ use crate::path_gate::doc_sessions::{
     classify_cold, in_generation, AttachError, ColdAuthority, DocRead, DocSession,
     HttpReplaceOutcome, Issue, PathHold, MCP_CLIENT,
 };
+use crate::path_gate::files::{ReadFileInput, WriteFileInput};
+use crate::path_gate::http::Nonce;
+use crate::path_gate::op::{Admit, Admitted, McpOp, McpTool, OpRefused, ReadFile, WriteFile};
 use crate::path_gate::scene_sessions::scene::{Scene, SceneError};
 use crate::path_gate::scene_sessions::{
     flush_session_under as flush_scene_session_under, SceneSession,
 };
-use crate::path_gate::{self, Op};
+use crate::path_gate::{self, Op, PathGate, TenantWorkspace};
 use crate::routes::{
     editors_closing, held_preconditions, write_hosted_text, write_session_under, DiskWrite,
     DiskWriteError, FolderLookFailed, HostedIssue, SessionWrite, WriteLease,
@@ -99,6 +111,11 @@ const UNSETTLED: &str = "the file's recovery is not settled";
 /// What a write whose look at the path did not return answers.
 const LOOK_FAILED: &str = "the look at the path did not return";
 
+/// What a hosted operation answers an admit that is not its tenant's own,
+/// not its own to run, or not a hosted call's: the words a route's
+/// operation answers one with.
+const IDENTITY: &str = "operation identity mismatch";
+
 /// How long a write that named nothing waits before its session judges it
 /// again, after a refusal whose head moved under it: the gate's own pace.
 const REJUDGE_PACE: Duration = Duration::from_millis(10);
@@ -109,41 +126,105 @@ pub(crate) struct HostedAdapter {
     state: Weak<AppState>,
 }
 
+/// A hosted call, dispatched: the tool it names, the nonce drawn for it,
+/// and the gate and the generation of the call's one snapshot of the
+/// tenant's cell. A hosted admit is made from one and from nothing else
+/// ([`Admit::from_call`]). Only [`HostedAdapter::dispatch`] builds one, its
+/// last field being private to this module, so no hosted admit names a
+/// generation that no call's snapshot read.
+pub(in crate::path_gate) struct Dispatched {
+    pub(in crate::path_gate) tool: McpTool,
+    /// The call's nonce. No record of a hosted call reads it: an admit's
+    /// source names what it was minted for by one whatever the source.
+    pub(in crate::path_gate) nonce: Nonce,
+    /// The gate of the tenant the call was dispatched on.
+    pub(in crate::path_gate) gate: Weak<PathGate>,
+    /// The gate's generation in the call's snapshot of the cell.
+    pub(in crate::path_gate) generation: u64,
+    _built_here: (),
+}
+
+/// What the opening of a hosted call read for it, before the call touched
+/// its path ([`HostedAdapter::dispatch`]).
+struct Frame {
+    /// The path's key, the one spelling the registries and the gate use.
+    key: String,
+    /// The workspace of the call's snapshot of the cell, weak until the call
+    /// first uses it.
+    workspace: Weak<Workspace>,
+    /// What the call's waits before it issues anything end by, where ending
+    /// them leaves nothing done ([`HOSTED_ISSUE_WAIT`]).
+    deadline: Instant,
+}
+
+/// What a hosted read runs on: the call's frame, and the byte offset its
+/// page starts at. Its fields are private to this module, so only the
+/// adapter binds one to an admit, and no route does.
+pub(crate) struct HostedRead {
+    frame: Frame,
+    offset: u64,
+}
+
+/// What a hosted write runs on: the call's frame, the text, the base and
+/// the file time the write names, each where given, and the call's cancel
+/// flag. Its fields are private to this module, as [`HostedRead`]'s are.
+pub(crate) struct HostedWrite {
+    frame: Frame,
+    content: String,
+    base: Option<HostedBase>,
+    mtime_ns: Option<i64>,
+    cancel: Arc<AtomicBool>,
+}
+
 impl HostedAdapter {
-    pub(crate) fn new(state: Weak<AppState>) -> Self {
+    /// The adapter of the tenant whose state `state` is.
+    pub(in crate::path_gate) fn new(state: Weak<AppState>) -> Self {
         Self { state }
     }
 
-    /// The frame of a call of `path` ([`Call`]), taken before it touches the
-    /// path: the tenant's state, the path's key, one snapshot of the cell and
-    /// the gate's generation, and the call's deadline. A gate closed to `op`
-    /// is busy here, so the call asks for no inventory, look, lane slot or
-    /// admission; one that closes after this look refuses the call's first
-    /// admission.
-    async fn call(&self, path: &str, op: Op) -> Result<Call, HostedTextError> {
+    /// The opening of a call of `tool` on `path`, before it touches the
+    /// path, and the admit of the call's operation `O`. In order: the call's
+    /// deadline; the tenant's state, closed where it is gone; the path's
+    /// key, or the workspace's refusal of the path; one snapshot of the cell
+    /// and the gate's generation ([`TenantWorkspace::snapshot_at`]), busy
+    /// where the cell is held or being filled again and closed where it is
+    /// empty. The admit is minted from that snapshot, in its generation, on
+    /// what `bind` makes of the frame, so a call refused above holds none.
+    /// It waits for nothing and holds no lock once the snapshot returned.
+    /// Its refusal is boxed, since a [`HostedTextError`] is large to return
+    /// by value.
+    ///
+    /// The tool is the caller's to name, and [`Admit::verify`] holds the
+    /// admit to it: one minted for a tool whose operation is not `O` is
+    /// refused by the operation it reaches.
+    fn dispatch<O: McpOp>(
+        &self,
+        tool: McpTool,
+        path: &str,
+        bind: impl FnOnce(Frame) -> O::Input,
+    ) -> Result<(Arc<AppState>, Admit<O>), Box<HostedTextError>> {
         let deadline = Instant::now() + HOSTED_ISSUE_WAIT;
         let state = self.state.upgrade().ok_or(HostedTextError::Closed)?;
         let key = crate::routes::session_path(path).map_err(other)?;
-        let (workspace, generation) = state.try_workspace_at().map_err(|error| match error {
+        let tenant = &state.workspace;
+        let (workspace, generation) = tenant.snapshot_at().map_err(|error| match error {
             StateAccessError::Busy | StateAccessError::Reopening => HostedTextError::Busy,
             StateAccessError::Missing => HostedTextError::Closed,
         })?;
-        if !state.gate.admits(op) {
-            return Err(HostedTextError::Busy);
-        }
-        #[cfg(test)]
-        holds::SNAPSHOT
-            .run_on_pool(&state.workspace_root, &key)
-            .await;
-        let portable = portable(&key);
-        Ok(Call {
-            state,
+        let call = Dispatched {
+            tool,
+            nonce: Nonce::draw(),
+            gate: Arc::downgrade(&tenant.gate),
+            generation,
+            _built_here: (),
+        };
+        let frame = Frame {
             key,
             workspace,
-            generation,
-            portable,
             deadline,
-        })
+        };
+        let admit = Admit::from_call(call, bind(frame));
+        Ok((state, admit))
     }
 }
 
@@ -155,7 +236,14 @@ impl HostedText for HostedAdapter {
         _expected_base: Option<HostedBase>,
         _cancel: Arc<AtomicBool>,
     ) -> HostedFuture<'_, HostedPage> {
-        hosted(async move { self.call(&path, Op::Read).await?.read(offset).await })
+        hosted(async move {
+            let (state, admit) = self
+                .dispatch::<ReadFile>(McpTool::ReadFile, &path, |frame| {
+                    ReadFileInput::Hosted(HostedRead { frame, offset })
+                })
+                .map_err(|answer| *answer)?;
+            state.workspace.op_hosted_read(&state, admit).await
+        })
     }
 
     fn write(
@@ -167,10 +255,104 @@ impl HostedText for HostedAdapter {
         cancel: Arc<AtomicBool>,
     ) -> HostedFuture<'_, HostedWritten> {
         hosted(async move {
-            let call = self.call(&path, Op::Write).await?;
-            call.write(content, expected_base, expected_mtime_ns, cancel)
-                .await
+            let (state, admit) = self
+                .dispatch::<WriteFile>(McpTool::WriteFile, &path, |frame| {
+                    WriteFileInput::Hosted(HostedWrite {
+                        frame,
+                        content,
+                        base: expected_base,
+                        mtime_ns: expected_mtime_ns,
+                        cancel,
+                    })
+                })
+                .map_err(|answer| *answer)?;
+            state.workspace.op_hosted_write(&state, admit).await
         })
+    }
+}
+
+impl TenantWorkspace {
+    /// Serve the page of a hosted read, on the admit its call was
+    /// dispatched with. The admit is checked first: this tenant's own and
+    /// the read's ([`Admit::verify`]), minted by the hosted adapter
+    /// ([`Admitted::from_mcp`]), and binding a hosted read. Any other is
+    /// refused as an invariant broken ([`IDENTITY`]), with nothing admitted
+    /// or read. A gate closed to a read is busy next, so the call asks for
+    /// no inventory, look or admission; one that closes after this look
+    /// refuses the call's first admission. Then the read runs in the
+    /// generation the admit was minted in ([`Call::read`]).
+    async fn op_hosted_read(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<ReadFile>,
+    ) -> Result<HostedPage, HostedTextError> {
+        let admitted = admit
+            .verify(self)
+            .and_then(Admitted::from_mcp)
+            .map_err(admit_refused)?;
+        let HostedRead { frame, offset } = match admitted.input {
+            ReadFileInput::Hosted(read) => read,
+            ReadFileInput::Http(_) => return Err(admit_refused(OpRefused::Identity)),
+        };
+        if !self.gate.admits(Op::Read) {
+            return Err(HostedTextError::Busy);
+        }
+        #[cfg(test)]
+        holds::SNAPSHOT
+            .run_on_pool(&state.workspace_root, &frame.key)
+            .await;
+        Call::new(state, frame, admitted.expected)
+            .read(offset)
+            .await
+    }
+
+    /// Replace the text of a hosted write's path, on the admit its call was
+    /// dispatched with. The admit is checked as a read's is
+    /// ([`Self::op_hosted_read`]), for the write and a hosted write's input,
+    /// and any other is refused with nothing admitted or written. A gate
+    /// closed to a write is busy next, so the call asks for no inventory,
+    /// look, lane slot or admission. Then the write runs in the generation
+    /// the admit was minted in ([`Call::write`]).
+    async fn op_hosted_write(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<WriteFile>,
+    ) -> Result<HostedWritten, HostedTextError> {
+        let admitted = admit
+            .verify(self)
+            .and_then(Admitted::from_mcp)
+            .map_err(admit_refused)?;
+        let HostedWrite {
+            frame,
+            content,
+            base,
+            mtime_ns,
+            cancel,
+        } = match admitted.input {
+            WriteFileInput::Hosted(write) => write,
+            WriteFileInput::Http(_) => return Err(admit_refused(OpRefused::Identity)),
+        };
+        if !self.gate.admits(Op::Write) {
+            return Err(HostedTextError::Busy);
+        }
+        #[cfg(test)]
+        holds::SNAPSHOT
+            .run_on_pool(&state.workspace_root, &frame.key)
+            .await;
+        Call::new(state, frame, admitted.expected)
+            .write(content, base, mtime_ns, cancel)
+            .await
+    }
+}
+
+/// What a hosted operation answers an admit it refuses. An identity that
+/// does not hold is an invariant broken, answered as an ordinary error in
+/// the words a route's operation answers it with; no check of an admit
+/// answers anything else, and a busy gate or cell would be the call's busy.
+fn admit_refused(refused: OpRefused) -> HostedTextError {
+    match refused {
+        OpRefused::Identity => HostedTextError::Other(LlmError::Core(IDENTITY.into())),
+        OpRefused::Busy | OpRefused::State(_) => HostedTextError::Busy,
     }
 }
 
@@ -182,7 +364,8 @@ fn hosted<'a, T>(
     Box::pin(path_gate::top_level(call))
 }
 
-/// A call's frame ([`HostedAdapter::call`]).
+/// A hosted call under way, its admit checked: its frame ([`Frame`]), the
+/// tenant's state and the generation the admit was minted in.
 struct Call {
     /// The tenant's state, held for this call alone.
     state: Arc<AppState>,
@@ -191,7 +374,8 @@ struct Call {
     /// The workspace of the call's snapshot of the cell, weak until the call
     /// first uses it.
     workspace: Weak<Workspace>,
-    /// The gate's generation in that snapshot.
+    /// The gate's generation in that snapshot, as the call's admit carried
+    /// it.
     generation: u64,
     /// Whether the key may name a base ([`portable`]).
     portable: bool,
@@ -201,6 +385,24 @@ struct Call {
 }
 
 impl Call {
+    /// The call of `frame` on the tenant of `state`, in `generation`.
+    fn new(state: &Arc<AppState>, frame: Frame, generation: u64) -> Self {
+        let Frame {
+            key,
+            workspace,
+            deadline,
+        } = frame;
+        let portable = portable(&key);
+        Self {
+            state: Arc::clone(state),
+            key,
+            workspace,
+            generation,
+            portable,
+            deadline,
+        }
+    }
+
     /// Serve the page of the path from byte `offset`. The path is admitted
     /// for a read in the call's generation by its deadline, and served from
     /// a live document, else a live drawing, else the disk ([`Self::cold`]),
@@ -208,7 +410,8 @@ impl Call {
     async fn read(self, offset: u64) -> Result<HostedPage, HostedTextError> {
         let admitted = self
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .http_read(&self.key, Some(self.deadline), Some(self.generation))
             .await
             .map_err(|path_gate::Busy| HostedTextError::Busy)?;
@@ -225,7 +428,7 @@ impl Call {
                 }),
             },
             DocRead::Cold { hold, may_label } => {
-                let drawing = self.state.scene_sessions.get(&self.key);
+                let drawing = self.state.workspace.scenes.get(&self.key);
                 if let Some(session) = drawing.filter(|session| !session.is_removed()) {
                     let view = session.http_read_view();
                     drop(hold);
@@ -335,7 +538,8 @@ impl Call {
             let workspace = self.workspace.upgrade().ok_or(HostedTextError::Busy)?;
             let writer = self
                 .state
-                .doc_sessions
+                .workspace
+                .docs
                 .http_writer(
                     &workspace,
                     &self.key,
@@ -354,7 +558,8 @@ impl Call {
                     .await;
                 let hold = self
                     .state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .admit_write(&self.key, Some(self.deadline), Some(self.generation))
                     .await
                     .map_err(|path_gate::Busy| HostedTextError::Busy)?;
@@ -373,7 +578,7 @@ impl Call {
                 }
                 continue;
             }
-            let drawing = self.state.scene_sessions.get(&self.key);
+            let drawing = self.state.workspace.scenes.get(&self.key);
             if let Some(drawing) = drawing.filter(|session| session.diverts_http_write()) {
                 let written = self
                     .drawing_write(&workspace, &drawing, content, claims.as_ref(), cancel)
@@ -456,12 +661,13 @@ impl Call {
         };
         let lease = self
             .state
+            .workspace
             .gate
             .admit(Op::Write, vec![self.key.clone()], Some(self.deadline))
             .await
             .and_then(|lease| in_generation(lease, Some(self.generation)))
             .map_err(|path_gate::Busy| HostedTextError::Busy)?;
-        let live = self.state.scene_sessions.get(&self.key);
+        let live = self.state.workspace.scenes.get(&self.key);
         if !live.is_some_and(|live| Arc::ptr_eq(session, &live)) {
             return Ok(None);
         }
@@ -974,7 +1180,7 @@ impl DrawingJob {
         }
         #[cfg(test)]
         holds::SCENE_ISSUED.run(&self.state.workspace_root, &self.session.path);
-        let editors = self.state.scene_sessions.freezes();
+        let editors = self.state.workspace.scenes.freezes();
         let taken = self.session.apply_hosted(
             &self.body,
             incoming,
@@ -1262,11 +1468,13 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::task::JoinHandle;
 
-    use super::{holds, HostedAdapter, HOSTED_ISSUE_WAIT, UNSETTLED};
+    use super::{holds, Call, HostedAdapter, HostedWrite, HOSTED_ISSUE_WAIT, UNSETTLED};
     use crate::path_gate::doc_sessions::changes::{ChangeSetJson, Section, UpdateJson};
     use crate::path_gate::doc_sessions::{
         seed_cold_checkpoint, DocAttachHandle, DocSession, OutItem, RecordGate, Resume, MCP_CLIENT,
     };
+    use crate::path_gate::files::WriteFileInput;
+    use crate::path_gate::op::{Admitted, McpTool, WriteFile};
     use crate::path_gate::scene_sessions::{SceneAttachHandle, SceneSession};
     use crate::routes::doc::WireUpdate;
     use crate::routes::SESSION_WRITE_DISPATCHES;
@@ -1340,6 +1548,35 @@ mod tests {
 
         fn cold_reads(&self, rel: &str) -> usize {
             holds::cold_reads(self.root.path(), rel)
+        }
+
+        /// The call a hosted write of `rel` runs as: dispatched by the
+        /// adapter, its admit checked as the write's operation checks it,
+        /// in the generation the admit carries. The write's own text and
+        /// claims are left out: the test runs a part of the write on it.
+        fn write_call(&self, rel: &str) -> Call {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let dispatched = self
+                .adapter
+                .dispatch::<WriteFile>(McpTool::WriteFile, rel, |frame| {
+                    WriteFileInput::Hosted(HostedWrite {
+                        frame,
+                        content: String::new(),
+                        base: None,
+                        mtime_ns: None,
+                        cancel,
+                    })
+                });
+            let (state, admit) = dispatched.expect("the adapter dispatched the write");
+            let checked = admit.verify(&state.workspace).and_then(Admitted::from_mcp);
+            let Ok(admitted) = checked else {
+                panic!("the tenant's own hosted admit names the write");
+            };
+            let frame = match admitted.input {
+                WriteFileInput::Hosted(write) => write.frame,
+                WriteFileInput::Http(_) => panic!("the adapter binds a write a hosted input"),
+            };
+            Call::new(&state, frame, admitted.expected)
         }
 
         /// What the hosted write of `content` over `rel` answers, naming
@@ -4189,10 +4426,7 @@ mod tests {
         let body = drawing(&["x", "y"]);
         let written: Result<Option<HostedWritten>, HostedTextError> =
             crate::path_gate::top_level(async {
-                let call = fx
-                    .adapter
-                    .call("g.excalidraw", crate::path_gate::Op::Write)
-                    .await?;
+                let call = fx.write_call("g.excalidraw");
                 call.drawing_write(&fx.workspace, &session, &body, Some(&claims), &cancel)
                     .await
             })
@@ -6522,5 +6756,453 @@ mod tests {
              the budget or a job that panics whether it is the tool error, the too-large error \
              or the job's failure, scene, version and file as they were, the canvas's frames)"
         );
+    }
+
+    /// The admit a hosted call holds and the source that minted it. Only the
+    /// adapter mints a hosted admit, from its call's snapshot and for the
+    /// tool that was called, and the operation it reaches refuses it where
+    /// it is another tenant's, another tool's or of a generation the gate
+    /// has left. The operations a route's row runs refuse a hosted admit,
+    /// and the hosted operations refuse a row's. No flusher, reconciler or
+    /// reaper runs on these tenants, so a tenant's admission log holds what
+    /// its calls and requests admitted and nothing else.
+    mod admit_source {
+        use axum::body::Body;
+        use axum::http::{HeaderMap, Request, StatusCode};
+        use axum::response::Response;
+        use tower::ServiceExt;
+
+        use super::super::{Frame, HostedRead, IDENTITY};
+        use super::*;
+        use crate::path_gate::endpoint::{GetFsPath, PutFsPath};
+        use crate::path_gate::files::{
+            GetFsPathArms, GetFsPathInput, PutFsPathArms, PutFsPathInput, PutWrite, ReadFileInput,
+            ReadFileQuery, WriteFileQuery,
+        };
+        use crate::path_gate::http::Assembly;
+        use crate::path_gate::op::{Admit, ReadFile};
+        use crate::path_gate::witness::AdmissionRecord;
+        use crate::path_gate::{top_level, Op, Row};
+        use crate::route_authority::{Branch, TenantTable};
+        use crate::self_writes::WritePreconditions;
+
+        /// The file every test here reads and writes.
+        const NOTE: &str = "note.md";
+
+        /// The row of the workspace's table that reads a file and the one
+        /// that writes it.
+        const FS_PATH: &str = "/api/fs/{*path}";
+
+        /// A hosted operation's answer to an admit it refuses, as `{:?}`
+        /// prints it.
+        fn identity() -> String {
+            let refusal = HostedTextError::Other(LlmError::Core(IDENTITY.into()));
+            format!("{:?}", Err::<(), _>(refusal))
+        }
+
+        /// What a route's operation answers an admit it refuses.
+        async fn assert_identity_refused(response: Response, name: &str) {
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{name}"
+            );
+            assert_eq!(
+                body_json(response).await,
+                json!({"error": "operation identity mismatch"}),
+                "{name}"
+            );
+        }
+
+        async fn body_json(response: Response) -> Value {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        /// Every admission the tenant's gate granted so far.
+        fn admissions(fx: &Fixture) -> Vec<AdmissionRecord> {
+            fx.state.workspace.gate.test_witness().admissions()
+        }
+
+        /// What the adapter binds of a read of a call's frame from its
+        /// start.
+        fn read_of(frame: Frame) -> ReadFileInput {
+            ReadFileInput::Hosted(HostedRead { frame, offset: 0 })
+        }
+
+        /// What the adapter binds of a write of `content` that names
+        /// neither a base nor a time.
+        fn write_of(content: &str) -> impl FnOnce(Frame) -> WriteFileInput {
+            let content = content.to_owned();
+            move |frame| {
+                WriteFileInput::Hosted(HostedWrite {
+                    frame,
+                    content,
+                    base: None,
+                    mtime_ns: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                })
+            }
+        }
+
+        /// What the read row's handler binds of a request for the note.
+        fn read_request() -> GetFsPathInput {
+            GetFsPathInput {
+                path: NOTE.to_owned(),
+                query: ReadFileQuery::default(),
+                headers: HeaderMap::new(),
+            }
+        }
+
+        /// The admit the tenant's adapter mints for a read of the note.
+        fn hosted_read(fx: &Fixture) -> Admit<ReadFile> {
+            let dispatched = fx
+                .adapter
+                .dispatch::<ReadFile>(McpTool::ReadFile, NOTE, read_of);
+            dispatched.expect("the adapter dispatched the read").1
+        }
+
+        /// The admit the tenant's adapter mints for a write of `content` to
+        /// the note.
+        fn hosted_write(fx: &Fixture, content: &str) -> Admit<WriteFile> {
+            let dispatched =
+                fx.adapter
+                    .dispatch::<WriteFile>(McpTool::WriteFile, NOTE, write_of(content));
+            dispatched.expect("the adapter dispatched the write").1
+        }
+
+        /// One request for the note to `router`, a route of `state`'s own
+        /// that a capture handler answers.
+        async fn sent(state: &Arc<AppState>, router: axum::Router<Arc<AppState>>, method: &str) {
+            let request = Request::builder()
+                .method(method)
+                .uri("/api/fs/note.md")
+                .body(Body::empty())
+                .expect("request");
+            let response = router
+                .with_state(Arc::clone(state))
+                .oneshot(request)
+                .await
+                .expect("infallible router");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        /// The row a real `GET` of the note yields at the tenant's own read
+        /// row: minted by the row's mint and taken by the row's extractor,
+        /// in a handler registered at the row through a real assembly,
+        /// which hands its row out in place of consuming it.
+        async fn read_row(state: &Arc<AppState>) -> Row<GetFsPath> {
+            let (handed, row) = tokio::sync::oneshot::channel();
+            let handed = Arc::new(Mutex::new(Some(handed)));
+            let capture = move |row: Row<GetFsPath>| {
+                let handed = Arc::clone(&handed);
+                async move {
+                    let handed = handed.lock().unwrap().take().expect("one request");
+                    let _ = handed.send(row);
+                }
+            };
+            let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+            sent(state, assembly.get(FS_PATH, capture), "GET").await;
+            row.await.expect("the handler took the row")
+        }
+
+        /// [`read_row`], for a real `PUT` of the note at the tenant's own
+        /// write row.
+        async fn write_row(state: &Arc<AppState>) -> Row<PutFsPath> {
+            let (handed, row) = tokio::sync::oneshot::channel();
+            let handed = Arc::new(Mutex::new(Some(handed)));
+            let capture = move |row: Row<PutFsPath>| {
+                let handed = Arc::clone(&handed);
+                async move {
+                    let handed = handed.lock().unwrap().take().expect("one request");
+                    let _ = handed.send(row);
+                }
+            };
+            let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+            sent(state, assembly.put(FS_PATH, capture), "PUT").await;
+            row.await.expect("the handler took the row")
+        }
+
+        /// The admit of a read of the note that a real request to the
+        /// tenant's read row yields through the row's own resolver.
+        async fn row_read(state: &Arc<AppState>) -> Admit<ReadFile> {
+            match read_row(state).await.resolve(read_request()).await {
+                GetFsPathArms::Workspace(admit) => admit,
+                _ => panic!("a read that names no root takes the Workspace arm"),
+            }
+        }
+
+        /// The admit of a write of `body` to the note that a real request
+        /// to the tenant's write row yields through the row's own resolver.
+        async fn row_write(state: &Arc<AppState>, body: &'static str) -> Admit<WriteFile> {
+            let input = PutFsPathInput {
+                path: NOTE.to_owned(),
+                query: WriteFileQuery::default(),
+                body: Body::from(body),
+            };
+            match write_row(state).await.resolve(input).await {
+                PutFsPathArms::Workspace(admit) => admit,
+                _ => panic!("a write that names no root takes the Workspace arm"),
+            }
+        }
+
+        /// The admit a real request's read row lets out down its Workspace
+        /// arm on the input the tenant's adapter binds to a read of the
+        /// note: an admit a row minted over a hosted call's own input, which
+        /// code of the gate's own tree could make and no route can.
+        async fn row_read_on_a_hosted_input(fx: &Fixture) -> Admit<ReadFile> {
+            let Ok(hosted) = hosted_read(fx).verify(&fx.state.workspace) else {
+                panic!("the tenant's own hosted admit names the read");
+            };
+            let row = read_row(&fx.state).await;
+            match row.admit_arm::<ReadFile>(Branch::Workspace, hosted.input) {
+                Ok(admit) => admit,
+                Err(_) => panic!("the read row's Workspace arm runs the read"),
+            }
+        }
+
+        /// [`row_read_on_a_hosted_input`], for a write of `content` at the
+        /// tenant's write row.
+        async fn row_write_on_a_hosted_input(fx: &Fixture, content: &str) -> Admit<WriteFile> {
+            let Ok(hosted) = hosted_write(fx, content).verify(&fx.state.workspace) else {
+                panic!("the tenant's own hosted admit names the write");
+            };
+            let row = write_row(&fx.state).await;
+            match row.admit_arm::<WriteFile>(Branch::Workspace, hosted.input) {
+                Ok(admit) => admit,
+                Err(_) => panic!("the write row's Workspace arm runs the write"),
+            }
+        }
+
+        /// Two tenants in one generation: a hosted read's admit and a
+        /// hosted write's that one tenant's adapter minted, handed to the
+        /// other's operations, are refused as an invariant broken, with
+        /// nothing admitted at either gate, no file read and none written,
+        /// and neither store touched. The tenant's own admits, minted the
+        /// same way, read the note under one admission and write it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_operation_refuses_an_admit_another_tenant_minted() {
+            let (ours, theirs) = (fixture(), fixture());
+            let tenant = &ours.state.workspace;
+            let generation = tenant.gate.test_generation();
+            assert_eq!(generation, theirs.state.workspace.gate.test_generation());
+            ours.put(NOTE, "ours\n");
+            theirs.put(NOTE, "theirs\n");
+            let stores = (ours.store(), theirs.store());
+
+            let foreign = hosted_read(&theirs);
+            let read = top_level(tenant.op_hosted_read(&ours.state, foreign)).await;
+            assert_eq!(read_answer(read), identity());
+            let foreign = hosted_write(&theirs, "new\n");
+            let written = top_level(tenant.op_hosted_write(&ours.state, foreign)).await;
+            assert_eq!(answer(&written), identity());
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+            assert_eq!((ours.cold_reads(NOTE), theirs.cold_reads(NOTE)), (0, 0));
+            assert_eq!(
+                (ours.text(NOTE), theirs.text(NOTE)),
+                ("ours\n".to_owned(), "theirs\n".to_owned())
+            );
+            assert!(
+                (ours.store(), theirs.store()) == stores,
+                "a refused admit left a record in a store"
+            );
+
+            let own = hosted_read(&ours);
+            let read = top_level(tenant.op_hosted_read(&ours.state, own)).await;
+            assert_eq!(
+                read.map(|page| page.content)
+                    .map_err(|error| format!("{error:?}")),
+                Ok("ours\n".to_owned())
+            );
+            let read_once = AdmissionRecord {
+                op: Op::Read,
+                keys: vec![NOTE.to_owned()],
+                generation,
+            };
+            assert_eq!(admissions(&ours), std::slice::from_ref(&read_once));
+            let own = hosted_write(&ours, "written\n");
+            let written = top_level(tenant.op_hosted_write(&ours.state, own)).await;
+            assert!(written.is_ok(), "{written:?}");
+            assert_eq!(ours.text(NOTE), "written\n");
+            let log = admissions(&ours);
+            let (first, writes) = log.split_first().expect("the read's admission");
+            assert_eq!(first, &read_once);
+            assert!(
+                !writes.is_empty()
+                    && writes.iter().all(|record| record.op == Op::Write
+                        && record.generation == generation
+                        && record.keys.iter().any(|key| key == NOTE)),
+                "the write's admissions: {writes:?}"
+            );
+            assert_eq!(admissions(&theirs), []);
+        }
+
+        /// An admit the adapter minted for one tool, handed to the
+        /// operation of the other: refused as an invariant broken, with
+        /// nothing admitted, read or written. The tool is named where the
+        /// call is dispatched, so the adapter's own calls, each minted for
+        /// the tool that was called, read the note and write it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_operation_refuses_an_admit_minted_for_the_other_tool() {
+            let fx = fixture();
+            fx.put(NOTE, "kept\n");
+            let tenant = &fx.state.workspace;
+            let for_a_write = fx
+                .adapter
+                .dispatch::<ReadFile>(McpTool::WriteFile, NOTE, read_of);
+            let (_state, for_a_write) = for_a_write.expect("the adapter dispatched the call");
+            let for_a_read =
+                fx.adapter
+                    .dispatch::<WriteFile>(McpTool::ReadFile, NOTE, write_of("new\n"));
+            let (_state, for_a_read) = for_a_read.expect("the adapter dispatched the call");
+
+            let read = top_level(tenant.op_hosted_read(&fx.state, for_a_write)).await;
+            let written = top_level(tenant.op_hosted_write(&fx.state, for_a_read)).await;
+            assert_eq!(
+                (read_answer(read), answer(&written)),
+                (identity(), identity())
+            );
+            assert_eq!(admissions(&fx), []);
+            assert_eq!(
+                (fx.cold_reads(NOTE), fx.text(NOTE)),
+                (0, "kept\n".to_owned())
+            );
+
+            assert_eq!(fx.page(NOTE, 0).await.content, "kept\n");
+            let written = fx.write(NOTE, "new\n", None, None).await;
+            assert!(written.is_ok(), "{written:?}");
+            assert_eq!(fx.text(NOTE), "new\n");
+        }
+
+        /// The operations a route's row runs, handed an admit the tenant's
+        /// own adapter minted for the same operation: refused, 500
+        /// `operation identity mismatch`, with nothing admitted, read or
+        /// written, whether the admit binds what the adapter binds or what
+        /// a route's handler binds, which the input alone would let
+        /// through. The row's own admits read the note and write it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_route_operation_refuses_an_admit_a_hosted_call_minted() {
+            let fx = fixture();
+            fx.put(NOTE, "kept\n");
+            let state = &fx.state;
+            let tenant = &state.workspace;
+
+            let over_a_request =
+                fx.adapter
+                    .dispatch::<ReadFile>(McpTool::ReadFile, NOTE, |_frame| {
+                        ReadFileInput::Http(read_request())
+                    });
+            let (_state, over_a_request) = over_a_request.expect("the adapter dispatched");
+            let reads = [
+                ("a read on a hosted call's input", hosted_read(&fx)),
+                ("a read on a request's input", over_a_request),
+            ];
+            for (name, admit) in reads {
+                let response = top_level(tenant.op_read_file(state, admit)).await;
+                assert_identity_refused(response, name).await;
+            }
+
+            let over_a_request =
+                fx.adapter
+                    .dispatch::<WriteFile>(McpTool::WriteFile, NOTE, |_frame| {
+                        WriteFileInput::Http(PutWrite {
+                            path: NOTE.to_owned(),
+                            preconditions: WritePreconditions::default(),
+                            body: Body::from("new\n"),
+                        })
+                    });
+            let (_state, over_a_request) = over_a_request.expect("the adapter dispatched");
+            let writes = [
+                (
+                    "a write on a hosted call's input",
+                    hosted_write(&fx, "new\n"),
+                ),
+                ("a write on a request's input", over_a_request),
+            ];
+            for (name, admit) in writes {
+                let response = top_level(tenant.op_write_file(state, admit)).await;
+                assert_identity_refused(response, name).await;
+            }
+            assert_eq!(admissions(&fx), []);
+            assert_eq!(fx.text(NOTE), "kept\n");
+
+            let own = row_read(state).await;
+            let response = top_level(tenant.op_read_file(state, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_json(response).await["content"], "kept\n");
+            let own = row_write(state, "written\n").await;
+            let response = top_level(tenant.op_write_file(state, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(fx.text(NOTE), "written\n");
+        }
+
+        /// Each hosted operation, handed an admit a real request's row of
+        /// the same tenant minted for the same operation: refused as an
+        /// invariant broken, with nothing admitted, read or written,
+        /// whether the admit binds what the row's resolver binds or a
+        /// hosted call's own input, which the input alone would let
+        /// through.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_operation_refuses_an_admit_a_route_minted() {
+            let fx = fixture();
+            fx.put(NOTE, "kept\n");
+            let state = &fx.state;
+            let tenant = &state.workspace;
+
+            let reads = [
+                ("a read on a request's input", row_read(state).await),
+                (
+                    "a read on a hosted call's input",
+                    row_read_on_a_hosted_input(&fx).await,
+                ),
+            ];
+            for (name, admit) in reads {
+                let read = top_level(tenant.op_hosted_read(state, admit)).await;
+                assert_eq!(read_answer(read), identity(), "{name}");
+            }
+            let writes = [
+                (
+                    "a write on a request's input",
+                    row_write(state, "new\n").await,
+                ),
+                (
+                    "a write on a hosted call's input",
+                    row_write_on_a_hosted_input(&fx, "new\n").await,
+                ),
+            ];
+            for (name, admit) in writes {
+                let written = top_level(tenant.op_hosted_write(state, admit)).await;
+                assert_eq!(answer(&written), identity(), "{name}");
+            }
+            assert_eq!(admissions(&fx), []);
+            assert_eq!(
+                (fx.cold_reads(NOTE), fx.text(NOTE)),
+                (0, "kept\n".to_owned())
+            );
+        }
+
+        /// A hosted admit runs in the generation of its call's snapshot,
+        /// which it carries: where the gate began a new generation since
+        /// the call was dispatched, the gate open and the workspace alive,
+        /// the read and the write are each busy, the read reading nothing
+        /// and the write writing nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_admit_runs_in_the_generation_of_its_calls_snapshot() {
+            let fx = fixture();
+            fx.put(NOTE, "kept\n");
+            let tenant = &fx.state.workspace;
+            let (read, write) = (hosted_read(&fx), hosted_write(&fx, "new\n"));
+            tenant.gate.test_advance_generation();
+            let read = top_level(tenant.op_hosted_read(&fx.state, read)).await;
+            let written = top_level(tenant.op_hosted_write(&fx.state, write)).await;
+            assert_eq!((read_answer(read), answer(&written)), (busy(), busy()));
+            assert_eq!(
+                (fx.cold_reads(NOTE), fx.text(NOTE)),
+                (0, "kept\n".to_owned())
+            );
+        }
     }
 }

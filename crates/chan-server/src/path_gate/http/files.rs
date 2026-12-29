@@ -30,12 +30,12 @@ use crate::path_gate::doc_sessions::{
     StageWhole, StagedSide, Unflushed,
 };
 use crate::path_gate::endpoint::{GetFsPath, PostFsUpload, PutFsPath};
-use crate::path_gate::hosted_text::IssueTurn;
+use crate::path_gate::hosted_text::{HostedRead, HostedWrite, IssueTurn};
 #[cfg(test)]
 use crate::path_gate::op::Source;
 use crate::path_gate::op::{
-    Admit, CreatePath, DeletePath, DraftWrite, FsCreateUpload, MovePaths, OpRefused, ReadDraft,
-    ReadFile, ResolveConflict, TransferPaths, UploadFile, WriteFile,
+    Admit, Admitted, CreatePath, DeletePath, DraftWrite, FsCreateUpload, MovePaths, OpRefused,
+    ReadDraft, ReadFile, ResolveConflict, TransferPaths, UploadFile, WriteFile,
 };
 #[cfg(test)]
 use crate::path_gate::read::name_preflight_path;
@@ -709,6 +709,16 @@ pub(crate) struct GetFsPathInput {
     pub(crate) headers: HeaderMap,
 }
 
+/// What a read of a file of the workspace runs on, by the source its admit
+/// was minted by: an HTTP request's row, or the hosted text adapter. The
+/// hosted input is built by the adapter alone, so no route binds one.
+pub(crate) enum ReadFileInput {
+    /// What the read row's handler bound of its request.
+    Http(GetFsPathInput),
+    /// What the hosted text adapter bound of a call.
+    Hosted(HostedRead),
+}
+
 /// The arms of `GET /api/fs/{*path}` on a workspace tenant.
 pub(crate) enum GetFsPathArms {
     /// A file of the workspace: the admit of its read, which holds what the
@@ -768,7 +778,7 @@ impl Resolver for GetFsPath {
                 "draft_id requires root=draft".into(),
             ));
         }
-        match row.admit_arm::<ReadFile>(Branch::Workspace, input) {
+        match row.admit_arm::<ReadFile>(Branch::Workspace, ReadFileInput::Http(input)) {
             Ok(admit) => GetFsPathArms::Workspace(admit),
             Err(refused) => GetFsPathArms::Refused(*refused),
         }
@@ -786,21 +796,25 @@ impl TenantWorkspace {
     /// further than that read and never into the answer's body.
     ///
     /// Refused with nothing read: an admit that is not this tenant's own
-    /// for this operation; a path the workspace refuses; a cell that is
-    /// held or empty; and a path whose admission the gate refuses (503
-    /// `path_busy`).
+    /// for this operation, or that no route's row minted, whatever input it
+    /// binds; a path the workspace refuses; a cell that is held or empty;
+    /// and a path whose admission the gate refuses (503 `path_busy`).
     pub(crate) async fn op_read_file(
         &self,
         state: &Arc<AppState>,
         admit: Admit<ReadFile>,
     ) -> Response {
+        let input = match admit.verify(self).and_then(Admitted::from_http) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
         let GetFsPathInput {
             path,
             query,
             headers,
-        } = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
-            Err(refused) => return refused.into_response(),
+        } = match input {
+            ReadFileInput::Http(input) => input,
+            ReadFileInput::Hosted(_) => return OpRefused::Identity.into_response(),
         };
         let path = match session_path(&path) {
             Ok(path) => path,
@@ -5044,13 +5058,23 @@ pub(crate) struct PutFsPathInput {
     pub(crate) body: Body,
 }
 
-/// What a write of a file of the workspace runs on: the path the request
-/// names, the conditions its query states, with the instant the request
-/// arrived, and its body.
-pub(crate) struct WriteFileInput {
+/// What an HTTP write of a file of the workspace runs on: the path the
+/// request names, the conditions its query states, with the instant the
+/// request arrived, and its body.
+pub(crate) struct PutWrite {
     pub(in crate::path_gate) path: String,
     pub(in crate::path_gate) preconditions: WritePreconditions,
     pub(in crate::path_gate) body: Body,
+}
+
+/// What a write of a file of the workspace runs on, by the source its admit
+/// was minted by: an HTTP request's row, or the hosted text adapter. The
+/// hosted input is built by the adapter alone, so no route binds one.
+pub(crate) enum WriteFileInput {
+    /// What the write row's resolver bound of its request.
+    Http(PutWrite),
+    /// What the hosted text adapter bound of a call.
+    Hosted(HostedWrite),
 }
 
 /// What a write of a file of a draft runs on: the path the request names,
@@ -5142,11 +5166,11 @@ impl Resolver for PutFsPath {
                 "invalid root or draft_id for workspace write".into(),
             ));
         }
-        let input = WriteFileInput {
+        let input = WriteFileInput::Http(PutWrite {
             path,
             preconditions,
             body,
-        };
+        });
         match row.admit_arm::<WriteFile>(Branch::Workspace, input) {
             Ok(admit) => PutFsPathArms::Workspace(admit),
             Err(refused) => PutFsPathArms::Refused(*refused),
@@ -5165,20 +5189,25 @@ impl TenantWorkspace {
     /// held, and it is published over the file under a second admission.
     ///
     /// Refused with nothing written: an admit that is not this tenant's own
-    /// for this operation; a path the workspace refuses; and a cell that is
-    /// held or empty. Every later refusal is the write's own.
+    /// for this operation, or that no route's row minted, whatever input it
+    /// binds; a path the workspace refuses; and a cell that is held or
+    /// empty. Every later refusal is the write's own.
     pub(crate) async fn op_write_file(
         &self,
         state: &Arc<AppState>,
         admit: Admit<WriteFile>,
     ) -> Response {
-        let WriteFileInput {
+        let input = match admit.verify(self).and_then(Admitted::from_http) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        let PutWrite {
             path,
             preconditions,
             body,
-        } = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
-            Err(refused) => return refused.into_response(),
+        } = match input {
+            WriteFileInput::Http(input) => input,
+            WriteFileInput::Hosted(_) => return OpRefused::Identity.into_response(),
         };
         // The work below outlives this call's borrow of the state.
         let state = Arc::clone(state);

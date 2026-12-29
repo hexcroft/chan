@@ -263,6 +263,10 @@ fn toggle_of(source: Source, on: &'static str, off: &'static str) -> Result<bool
             tracing::error!(?verb, path, "a toggle's admit names a row with no value");
             Err(OpRefused::Identity)
         }
+        Source::Mcp { tool, .. } => {
+            tracing::error!(?tool, "a toggle's admit names a hosted tool and no row");
+            Err(OpRefused::Identity)
+        }
     }
 }
 
