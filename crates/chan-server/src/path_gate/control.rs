@@ -5,10 +5,11 @@
 //! tenant. A command that needs the workspace reaches it as a
 //! [`WorkspaceCommand`], from the point where it first needs it, through
 //! [`dispatch_workspace`], which looks at the tenant's cell once and
-//! without waiting. What the socket may do with the scope the tenant is
-//! served in, it does through the adapter's projections: the process's
-//! identity, the close of what the process serves and the host's windows
-//! and tunnels.
+//! without waiting: a command that reads the workspace runs on that view,
+//! and the open of a path in the workspace it pins. What the socket may do
+//! with the scope the tenant is served in, it does through the adapter's
+//! projections: the process's identity, the close of what the process
+//! serves and the host's windows and tunnels.
 //!
 //! # The open of a path
 //!
@@ -39,8 +40,8 @@ use super::op::OpRefused;
 use super::read::WorkspaceReadView;
 use super::TenantWorkspace;
 use crate::control_socket::{
-    describe_outside_open, parent_rel, queue_open, require_connected_window,
-    send_window_command_if_live, ControlDeps, OpenTarget, WindowCommand,
+    describe_outside_open, parent_rel, queue_open, read_command, require_connected_window,
+    send_window_command_if_live, ControlDeps, OpenTarget, ReadCommand, WindowCommand,
 };
 use crate::session_presence::SessionRegistry;
 use crate::state::{AppState, StateAccessError};
@@ -198,6 +199,9 @@ impl ControlAdapter {
 /// the command checks before that, so the order of its refusals is the
 /// socket's.
 pub(crate) enum WorkspaceCommand {
+    /// A command that reads the workspace and writes nothing of it: its
+    /// body runs on the view the dispatch takes ([`read_command`]).
+    Read(ReadCommand),
     /// `cs open` of `path` in the window `window_id` of a workspace tenant.
     Open {
         window_id: String,
@@ -212,23 +216,34 @@ pub(crate) enum WorkspaceCommand {
 ///
 /// The command is given one view of the tenant's cell, taken without
 /// waiting. A cell that has no view to give is the command's answer
-/// ([`cell_refusal`]) before anything of the command runs.
+/// ([`cell_refusal`]) before anything of the command runs. A reading
+/// command is handed the view, to let go of when it has read what it
+/// needs; the open keeps it for its own length.
 pub(crate) async fn dispatch_workspace(
     adapter: &ControlAdapter,
     deps: ControlDeps<'_>,
     command: WorkspaceCommand,
 ) -> ControlResponse {
-    let WorkspaceCommand::Open {
-        window_id,
-        path,
-        destination,
-        focus,
-    } = command;
-    let view = match adapter.tenant.read_view() {
-        Ok(view) => view,
-        Err(error) => return cell_refusal(error),
-    };
-    answer(open_for_control(adapter, &view, deps, &window_id, &path, destination, focus).await)
+    match command {
+        WorkspaceCommand::Read(read) => match adapter.tenant.read_view() {
+            Ok(view) => read_command(view, deps, read).await,
+            Err(error) => cell_refusal(error),
+        },
+        WorkspaceCommand::Open {
+            window_id,
+            path,
+            destination,
+            focus,
+        } => {
+            let view = match adapter.tenant.read_view() {
+                Ok(view) => view,
+                Err(error) => return cell_refusal(error),
+            };
+            answer(
+                open_for_control(adapter, &view, deps, &window_id, &path, destination, focus).await,
+            )
+        }
+    }
 }
 
 /// What a command answers where the tenant's cell has no view to give: the
@@ -905,4 +920,424 @@ fn path_to_posix(path: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use chan_shell::{ControlRequest, TeamOp};
+
+    use super::*;
+    use crate::control_socket::open_tests::{open_state, ready_open_context};
+    use crate::control_socket::{test_request, ControlSocketCtx};
+
+    /// The window the commands of these tests name.
+    const WINDOW: &str = "w-read";
+
+    /// How long a [`HeldCell`] keeps the write guard when nobody lets it go.
+    /// A command that waits for the cell on the runtime's only worker parks
+    /// the test itself, so the hold has to end on its own for such a run to
+    /// end red and not hung.
+    const HELD_AT_MOST: Duration = Duration::from_secs(2);
+
+    /// How long unrelated async work, and then a command's answer, are given
+    /// beside a held cell: well past any scheduling delay, and well inside
+    /// [`HELD_AT_MOST`], so a parked worker cannot meet it.
+    const PROGRESS_WITHIN: Duration = Duration::from_secs(1);
+
+    /// A socket context over `state`'s windows, events and buses, with the
+    /// state installed as the tenant's and the adapter the tenant's builder
+    /// makes of the state's own tenant.
+    fn context(state: &Arc<AppState>) -> ControlSocketCtx {
+        let mut ctx = ready_open_context(state);
+        ctx.adapter = crate::path_gate::host::control_adapter(&state.workspace);
+        ctx
+    }
+
+    /// The eight commands that read the workspace, each as a request that
+    /// passes every check its arm makes before it needs the workspace, on a
+    /// tenant whose window [`WINDOW`] is connected.
+    fn reading_requests(root: &Path) -> Vec<(&'static str, ControlRequest)> {
+        vec![
+            (
+                "open of a graph link",
+                ControlRequest::OpenGraphLink {
+                    window_id: WINDOW.into(),
+                    link: "chan://graph?m=s".into(),
+                    focus: false,
+                    destination: None,
+                },
+            ),
+            (
+                "graph",
+                ControlRequest::OpenGraph {
+                    window_id: WINDOW.into(),
+                    focus: false,
+                    path: None,
+                    destination: None,
+                },
+            ),
+            (
+                "terminal new",
+                ControlRequest::OpenTermNew {
+                    window_id: WINDOW.into(),
+                    focus: false,
+                    path: None,
+                    tab_name: None,
+                    tab_group: None,
+                    command: None,
+                    env: BTreeMap::new(),
+                    destination: None,
+                },
+            ),
+            (
+                "upload",
+                ControlRequest::Upload {
+                    window_id: WINDOW.into(),
+                    path: root.to_path_buf(),
+                },
+            ),
+            (
+                "download",
+                ControlRequest::Download {
+                    window_id: WINDOW.into(),
+                    path: root.to_path_buf(),
+                },
+            ),
+            (
+                "search",
+                ControlRequest::WorkspaceSearch {
+                    request: chan_workspace::WorkspaceSearchRequest {
+                        query: Some("needle".into()),
+                        domains: vec![chan_workspace::WorkspaceSearchDomain::Content],
+                        ..Default::default()
+                    },
+                },
+            ),
+            ("team load", team_load("squad")),
+            ("window new", ControlRequest::WindowNew { focus: false }),
+        ]
+    }
+
+    /// `cs terminal team load` of the team saved at `dir`, from no window.
+    fn team_load(dir: &str) -> ControlRequest {
+        ControlRequest::TerminalTeam {
+            focus: false,
+            dir: dir.into(),
+            op: TeamOp::Load,
+            config_toml: None,
+            brief_content: None,
+            script: false,
+            window_id: None,
+            destination: None,
+            tabs: false,
+        }
+    }
+
+    /// What a command answered, as these tests compare it.
+    fn told(response: ControlResponse) -> String {
+        match response {
+            ControlResponse::Ok { message } => format!("ok: {message}"),
+            ControlResponse::Error { message } => format!("error: {message}"),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The sentence the HTTP handlers answer for `error`.
+    async fn http_sentence(error: &StateAccessError) -> String {
+        let response = crate::error::err_state(error);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the refusal's body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("the refusal's json");
+        body["error"]
+            .as_str()
+            .expect("the refusal's sentence")
+            .to_owned()
+    }
+
+    /// The cell of an adapter's tenant, its write guard held on another
+    /// thread as a storage reset or a metadata import holds it.
+    struct HeldCell {
+        release: std::sync::mpsc::Sender<()>,
+        writer: std::thread::JoinHandle<()>,
+    }
+
+    impl HeldCell {
+        fn hold(adapter: &ControlAdapter) -> Self {
+            let cell = Arc::clone(&adapter.tenant.cell);
+            let (ready, held) = std::sync::mpsc::sync_channel(0);
+            let (release, released) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _guard = cell.blocking_write();
+                ready.send(()).expect("signal the held write guard");
+                let _ = released.recv_timeout(HELD_AT_MOST);
+            });
+            held.recv().expect("the writer holds the tenant's cell");
+            Self { release, writer }
+        }
+
+        fn let_go(self) {
+            let _ = self.release.send(());
+            self.writer.join().expect("the cell's writer");
+        }
+    }
+
+    /// A task that reports once a short timer of its own has fired, which
+    /// it cannot do while the runtime's only worker is parked.
+    fn unrelated_progress() -> tokio::sync::oneshot::Receiver<()> {
+        let (fired, progress) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = fired.send(());
+        });
+        progress
+    }
+
+    /// While a storage reset or a metadata import holds the tenant's cell,
+    /// each command that reads the workspace answers at once the sentence
+    /// the HTTP handlers answer, and keeps no runtime worker waiting: the
+    /// command is scheduled first on the runtime's only worker, where a wait
+    /// for the cell would park the timer behind it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_reading_command_beside_a_held_cell_answers_busy_at_once() {
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let busy = http_sentence(&StateAccessError::Busy).await;
+        assert_eq!(
+            busy, "workspace busy: workspace state is temporarily unavailable; retry in a moment",
+            "the HTTP handlers' busy sentence"
+        );
+
+        let mut answers = Vec::new();
+        for (name, request) in reading_requests(root.path()) {
+            let held = HeldCell::hold(&ctx.adapter);
+            let answer = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { test_request(request, &ctx).await }
+            });
+            let progress = tokio::time::timeout(PROGRESS_WITHIN, unrelated_progress()).await;
+            let answer = tokio::time::timeout(PROGRESS_WITHIN, answer).await;
+            held.let_go();
+            assert!(
+                matches!(progress, Ok(Ok(()))),
+                "{name}: a wait for the tenant's cell starved unrelated async progress"
+            );
+            let answer = answer
+                .unwrap_or_else(|_| panic!("{name} did not answer beside a held cell"))
+                .expect("the command's task");
+            answers.push((name, told(answer)));
+        }
+        let expected: Vec<_> = reading_requests(root.path())
+            .into_iter()
+            .map(|(name, _)| (name, format!("error: {busy}")))
+            .collect();
+        assert_eq!(answers, expected);
+    }
+
+    /// A command that needs the workspace beside an empty cell says which
+    /// empty cell it met: one the tenant owes a workspace is being
+    /// reopened, in the sentence the HTTP handlers answer, and one it owes
+    /// none is missing. The eight reading commands and the open of a path
+    /// answer alike.
+    #[tokio::test]
+    async fn a_command_beside_an_empty_cell_says_whether_a_reopen_is_owed() {
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let requests = || {
+            let mut requests = reading_requests(root.path());
+            requests.push((
+                "open of a path",
+                ControlRequest::OpenPath {
+                    window_id: WINDOW.into(),
+                    path: root.path().join("note.md"),
+                    focus: false,
+                    destination: None,
+                },
+            ));
+            requests
+        };
+        let reopening = http_sentence(&StateAccessError::Reopening).await;
+        assert_eq!(
+            reopening,
+            "workspace is being reopened: a reset or an import could not reopen it, and it is \
+             asked for again; retry in a moment",
+            "the HTTP handlers' reopening sentence"
+        );
+        let emptied = ctx
+            .adapter
+            .tenant
+            .cell
+            .try_write()
+            .expect("a free cell")
+            .take();
+        assert!(emptied.is_some(), "fixture: the cell held a workspace");
+
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (owed, sentence) in [
+            (true, reopening.as_str()),
+            (false, "workspace cell unavailable"),
+        ] {
+            ctx.adapter.tenant.reopen_owed.store(owed, Ordering::SeqCst);
+            for (name, request) in requests() {
+                answers.push((owed, name, told(test_request(request, &ctx).await)));
+                expected.push((owed, name, format!("error: {sentence}")));
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "(whether a reopen is owed, the command, its answer)"
+        );
+        assert!(
+            !root.path().join("note.md").exists(),
+            "an open beside an empty cell made nothing"
+        );
+    }
+
+    /// A team of one agent member whose terminal, once it has said that it
+    /// takes bracketed paste as an agent's interface does, copies what it is
+    /// sent to `capture` byte for byte: raw mode comes first, so the
+    /// terminal hands the input over as it was written.
+    #[cfg(unix)]
+    fn capturing_team(capture: &Path) -> chan_workspace::TeamConfig {
+        let mut config: chan_workspace::TeamConfig = toml::from_str(
+            r#"
+team_name = "prompt-probe"
+host_name = "Neo"
+host_handle = "@@Neo"
+tab_group = "prompt-probe"
+created_at = "2026-05-29T00:00:00Z"
+
+[[members]]
+handle = "@@Lead"
+command = ""
+is_lead = true
+env = { CHAN_AGENT = "codex" }
+"#,
+        )
+        .expect("a valid team");
+        config.members[0].command = format!(
+            "stty raw -echo; printf '\\033[?2004h'; cat > '{}'",
+            capture.display()
+        );
+        config
+    }
+
+    /// `cs terminal team load` pokes an agent with the identity prompt the
+    /// workspace's own root renders, byte for byte, though the root reaches
+    /// the prompt as the view's display string: the prompt prints the root
+    /// and nothing opens it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_loaded_teams_identity_poke_is_the_prompt_of_the_workspaces_root() {
+        use crate::routes::team_config::identity_prompt;
+
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        assert!(
+            ctx.terminal_registry
+                .set(Arc::clone(&state.terminal_sessions))
+                .is_ok(),
+            "a fresh registry cell"
+        );
+        let scratch = tempfile::tempdir().expect("a directory for the capture");
+        let capture = scratch.path().join("poke");
+        let config = capturing_team(&capture);
+        std::fs::create_dir_all(root.path().join("squad")).expect("the team's directory");
+        std::fs::write(
+            root.path().join("squad/config.toml"),
+            toml::to_string(&config).expect("the team's toml"),
+        )
+        .expect("the team's config");
+
+        // The prompt as the workspace's own root renders it, and the writes
+        // that deliver it to the member's agent.
+        let workspace_root = ctx
+            .adapter
+            .tenant
+            .cell
+            .try_read()
+            .expect("a free cell")
+            .as_ref()
+            .expect("a filled cell")
+            .workspace
+            .root()
+            .to_path_buf();
+        let lead = &config.members[0];
+        let prompt = identity_prompt(&config, &workspace_root, "squad", lead);
+        let agent = chan_shell::SubmitAgent::derive(
+            &lead.command,
+            lead.env.get("CHAN_AGENT").map(String::as_str),
+        );
+        let expected = chan_shell::submit_writes(prompt.clone(), agent)
+            .concat()
+            .into_bytes();
+
+        let response = test_request(team_load("squad"), &ctx).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let captured = loop {
+            let bytes = std::fs::read(&capture).unwrap_or_default();
+            if bytes.len() >= expected.len() || std::time::Instant::now() >= deadline {
+                break bytes;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        state.terminal_sessions.close_matching(Some("@@Lead"), None);
+
+        assert!(
+            matches!(
+                &response,
+                ControlResponse::Ok { message } if message.contains("poked 1 agent(s)")
+            ),
+            "{response:?}"
+        );
+        let bootstrap = workspace_root.join("squad").join("bootstrap.md");
+        assert!(
+            prompt.contains(&format!(
+                "Read the team process at {},",
+                bootstrap.display()
+            )) && prompt.contains(&format!("resolve against {}.", workspace_root.display())),
+            "fixture: the prompt names the bootstrap and the root: {prompt:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&captured),
+            String::from_utf8_lossy(&expected),
+            "the poke the member's terminal was sent"
+        );
+        assert_eq!(captured, expected, "the poke's bytes");
+    }
+
+    /// The identity prompt prints the root and opens nothing, so a root's
+    /// display string renders the prompt the root itself renders, bytes
+    /// that are not Unicode included: a lossy conversion replaces them the
+    /// same way before a path separator as before the end.
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_prompt_of_a_roots_display_string_is_the_prompt_of_the_root() {
+        use std::os::unix::ffi::OsStrExt;
+
+        use crate::routes::team_config::identity_prompt;
+
+        let config = capturing_team(Path::new("/unused"));
+        let lead = &config.members[0];
+        // A byte that is no Unicode inside a component, and a sequence cut
+        // short at the root's end, where the team's directory is joined.
+        let root = Path::new(std::ffi::OsStr::from_bytes(b"/srv/w\xffs/team-\xe2\x82"));
+        let display = root.to_string_lossy().into_owned();
+        assert_ne!(
+            display.as_bytes(),
+            root.as_os_str().as_bytes(),
+            "fixture: the conversion loses bytes"
+        );
+        assert_eq!(
+            identity_prompt(&config, Path::new(&display), "squad/a", lead),
+            identity_prompt(&config, root, "squad/a", lead),
+        );
+    }
 }

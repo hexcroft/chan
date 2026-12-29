@@ -40,6 +40,7 @@ mod library;
 mod listing;
 mod maintenance;
 mod preflight;
+mod root;
 mod terminal;
 mod warnings;
 
