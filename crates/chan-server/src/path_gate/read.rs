@@ -28,6 +28,7 @@ use crate::state::StateAccessError;
 
 mod drafts;
 mod library;
+mod listing;
 mod maintenance;
 mod warnings;
 
@@ -287,6 +288,32 @@ impl WorkspaceReadView {
     /// ([`Workspace::report_progress`]).
     pub(crate) fn report_progress(&self) -> (usize, usize) {
         self.pinned.report_progress()
+    }
+
+    /// One directory's entries ([`Workspace::list`]).
+    pub(crate) fn list(&self, rel: &str) -> chan_workspace::Result<Vec<chan_workspace::DirEntry>> {
+        self.pinned.list(rel)
+    }
+
+    /// A path's metadata, a symlink's own ([`Workspace::stat`]).
+    pub(crate) fn stat(&self, rel: &str) -> chan_workspace::Result<chan_workspace::FileStat> {
+        self.pinned.stat(rel)
+    }
+
+    /// Whether a file's content reads as text ([`Workspace::sniff_is_text`]).
+    pub(crate) fn sniff_is_text(&self, rel: &str) -> bool {
+        self.pinned.sniff_is_text(rel)
+    }
+
+    /// Every entry at or under `prefix` ([`Workspace::list_tree_prefix`]).
+    pub(crate) fn list_tree_prefix(&self, prefix: &str) -> chan_workspace::Result<Vec<TreeEntry>> {
+        self.pinned.list_tree_prefix(prefix)
+    }
+
+    /// Whether the workspace's walk skips a directory named `name`
+    /// ([`Workspace::walk_filter`]).
+    pub(crate) fn is_excluded_dir(&self, name: &str) -> bool {
+        self.pinned.walk_filter().is_excluded(name)
     }
 }
 

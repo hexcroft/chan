@@ -1,9 +1,11 @@
 //! Owned maintenance: reads that build or warm derived state the workspace
-//! owns, its code report and the scan behind it. They run here, on the
-//! tenant with a view as their argument, and never as a view method, so the
-//! names the workspace gives that work stay inside the path gate. Each runs
-//! on the view's own workspace and indexer and checks the view: a report
-//! once it is read, a preparation before it asks for a scan.
+//! owns, its code report and the scan behind it, and the look at its root
+//! that a listing takes before it trusts an empty directory. They run here,
+//! on the tenant with a view as their argument, and never as a view method,
+//! so the names the workspace gives that work stay inside the path gate.
+//! Each runs on the view's own workspace and indexer and checks the view: a
+//! report or a root once it is read, a preparation before it asks for a
+//! scan.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -24,6 +26,8 @@ pub(crate) enum ReportScope<'a> {
     /// The files at or under the directory, from the report's maintained
     /// per-directory roll-up.
     Dir(&'a str),
+    /// The files named, those the report does not count left out.
+    Files(&'a [String]),
 }
 
 impl TenantWorkspace {
@@ -46,7 +50,21 @@ impl TenantWorkspace {
                 .report_for_prefix_cancelable(prefix, cancel)
                 .map(Some),
             ReportScope::Dir(dir) => workspace.report_for_dir(dir),
+            ReportScope::Files(paths) => workspace
+                .report_for_files_cancelable(paths, cancel)
+                .map(Some),
         };
+        view.settle(outcome)
+    }
+
+    /// Whether the root of the workspace `view` pins still stands as the
+    /// directory the workspace opened. An open handle can outlive a root
+    /// that was removed and read back as an empty directory; this looks at
+    /// the live path and answers a missing root as such. It refuses a view
+    /// of another tenant, and runs the view's final check after it looks.
+    pub(crate) fn live_root(&self, view: &WorkspaceReadView) -> Result<(), ReadRefused<ChanError>> {
+        self.own_view(view).map_err(ReadRefused::Stale)?;
+        let outcome = view.pinned.ensure_root_available();
         view.settle(outcome)
     }
 
@@ -133,15 +151,17 @@ mod tests {
     #[test]
     fn a_maintained_report_of_a_view_that_is_not_current_answers_as_the_check() {
         let (ours, theirs) = (fixture(), fixture());
+        let files = ["src/lib.rs".to_string()];
         let answers = |tenant: &TenantWorkspace, view: &WorkspaceReadView| {
             [
                 told(tenant.maintained_report(view, ReportScope::Whole, None)),
                 told(tenant.maintained_report(view, ReportScope::Prefix("src/"), None)),
                 told(tenant.maintained_report(view, ReportScope::Dir("src"), None)),
+                told(tenant.maintained_report(view, ReportScope::Files(&files), None)),
             ]
         };
-        let report = || -> [String; 3] { std::array::from_fn(|_| "report".to_string()) };
-        let busy = || -> [String; 3] { std::array::from_fn(|_| "busy".to_string()) };
+        let report = || -> [String; 4] { std::array::from_fn(|_| "report".to_string()) };
+        let busy = || -> [String; 4] { std::array::from_fn(|_| "busy".to_string()) };
         let kept = ours.tenant.read_view().expect("a filled cell");
         let before = answers(&ours.tenant, &kept);
         ours.tenant.gate.test_advance_generation();
@@ -157,8 +177,45 @@ mod tests {
         assert_eq!(
             (before, stale, fresh, foreign),
             (report(), busy(), report(), busy()),
-            "[whole, prefix, dir] on (the view in its generation, the same view once the gate \
-             left it, a view taken after, a view of another tenant)"
+            "[whole, prefix, dir, files] on (the view in its generation, the same view once the \
+             gate left it, a view taken after, a view of another tenant)"
+        );
+    }
+
+    /// What a root check answered: that the root stands, that it is gone,
+    /// or the final check's refusal.
+    fn told_root(answer: Result<(), ReadRefused<ChanError>>) -> String {
+        match answer {
+            Ok(()) => "stands".into(),
+            Err(ReadRefused::Stale(error)) => phase(Err(error)).into(),
+            Err(ReadRefused::Failed(ChanError::WorkspaceRootMissing(_))) => "root gone".into(),
+            Err(ReadRefused::Failed(error)) => format!("failed: {error}"),
+        }
+    }
+
+    /// A root check answers as the final check does on a view of a
+    /// generation the gate has left, whether the root stands or is gone,
+    /// and on a view of another tenant; on a current view it answers the
+    /// root as it is, gone once it was removed.
+    #[test]
+    fn a_root_check_through_a_view_that_is_not_current_answers_as_the_check() {
+        let (ours, theirs) = (fixture(), fixture());
+        let answer = |view: &WorkspaceReadView| told_root(ours.tenant.live_root(view));
+        let kept = ours.tenant.read_view().expect("a filled cell");
+        let before = answer(&kept);
+        let foreign = answer(&theirs.tenant.read_view().expect("a filled cell"));
+        ours.tenant.gate.test_advance_generation();
+        let stale = answer(&kept);
+        let fresh = ours.tenant.read_view().expect("a filled cell");
+        let standing = answer(&fresh);
+        std::fs::remove_dir_all(ours.workspace.root()).expect("remove the root");
+        let (gone, gone_stale) = (answer(&fresh), answer(&kept));
+        assert_eq!(
+            [before, foreign, stale, standing, gone, gone_stale],
+            ["stands", "busy", "busy", "stands", "root gone", "busy"],
+            "[the view in its generation, a view of another tenant, the same view once the gate \
+             left it, a view taken after; once the root is removed: the view taken after, the \
+             view the gate left]"
         );
     }
 

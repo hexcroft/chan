@@ -6,11 +6,15 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chan_workspace::{FileClass, PathClass, ReportFileStats, ReportLanguageStats, ReportTotals};
+use chan_workspace::{
+    ChanError, FileClass, PathClass, ReportFileStats, ReportLanguageStats, ReportTotals,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err_from, err_state};
+use crate::error::{err_state, refused_read};
 use crate::extract::Query;
+use crate::path_gate::read::{ReadRefused, ReportScope, WorkspaceReadView};
+use crate::path_gate::TenantWorkspace;
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -75,64 +79,68 @@ pub async fn api_inspector(
     State(state): State<Arc<AppState>>,
     Query(params): Query<InspectorParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     match run_blocking("inspector", move || {
-        inspect(&workspace, &params.path, !params.metadata_only)
+        inspect(&state.workspace, &view, &params.path, !params.metadata_only)
     })
     .await
     {
         Ok(Ok(payload)) => Json(payload).into_response(),
-        Ok(Err(e)) => err_from(&e),
+        Ok(Err(refused)) => refused_read(&refused),
         Err(failed) => failed.into_response(),
     }
 }
 
+/// The full payload of `requested_path`, through a view taken of `tenant`
+/// now.
 #[cfg(test)]
 pub fn build_inspector_payload(
-    workspace: &chan_workspace::Workspace,
+    tenant: &TenantWorkspace,
     requested_path: &str,
-) -> chan_workspace::Result<InspectorPayload> {
-    inspect(workspace, requested_path, true)
+) -> Result<InspectorPayload, ReadRefused<ChanError>> {
+    let view = tenant.read_view().map_err(ReadRefused::Stale)?;
+    inspect(tenant, &view, requested_path, true)
 }
 
 fn inspect(
-    workspace: &chan_workspace::Workspace,
+    tenant: &TenantWorkspace,
+    view: &WorkspaceReadView,
     requested_path: &str,
     include_report: bool,
-) -> chan_workspace::Result<InspectorPayload> {
-    let path = normalize_path(requested_path)?;
-    let include_report = include_report && workspace.reports_enabled()?;
-    let path_class = chan_workspace::classify_path(workspace.root(), &path)?;
+) -> Result<InspectorPayload, ReadRefused<ChanError>> {
+    let path = normalize_path(requested_path).map_err(ReadRefused::Failed)?;
+    let include_report = include_report && view.reports_enabled().map_err(ReadRefused::Failed)?;
+    let path_class = view.path_class(&path)?;
     let stat = if path.is_empty() {
         None
     } else {
-        Some(workspace.stat(&path)?)
+        Some(view.stat(&path).map_err(ReadRefused::Failed)?)
     };
     let is_dir = matches!(path_class.kind, chan_workspace::PathKind::Directory);
     let kind = inspector_kind(&path, &path_class);
-    let frontmatter_kind = frontmatter_kind(workspace, &path, &kind)?;
+    let frontmatter_kind = frontmatter_kind(view, &path, &kind).map_err(ReadRefused::Failed)?;
     let report_file =
         if include_report && matches!(kind, InspectorKind::Markdown | InspectorKind::Text) {
-            workspace.file_report(&path)?
+            view.file_report(&path).map_err(ReadRefused::Failed)?
         } else {
             None
         };
     let scope_data = if path.is_empty() || is_dir {
-        Some(inspector_scope_data(workspace, &path, include_report)?)
+        Some(inspector_scope_data(view, &path, include_report)?)
     } else {
         None
     };
-    let report_summary = if let Some(scope_data) = scope_data.as_ref().filter(|_| include_report) {
-        let report = workspace.report_for_files(&scope_data.report_paths)?;
-        Some(InspectorReportSummary {
-            totals: report.totals,
-            by_language: report.by_language,
-        })
-    } else {
-        None
+    let report_summary = match scope_data.as_ref().filter(|_| include_report) {
+        Some(scope_data) => tenant
+            .maintained_report(view, ReportScope::Files(&scope_data.report_paths), None)?
+            .map(|report| InspectorReportSummary {
+                totals: report.totals,
+                by_language: report.by_language,
+            }),
+        None => None,
     };
     let subtree = scope_data.map(|scope| scope.subtree);
     Ok(InspectorPayload {
@@ -180,34 +188,35 @@ fn inspector_kind(path: &str, class: &PathClass) -> InspectorKind {
 }
 
 fn frontmatter_kind(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     path: &str,
     kind: &InspectorKind,
 ) -> chan_workspace::Result<Option<String>> {
     if !matches!(kind, InspectorKind::Markdown) {
         return Ok(None);
     }
-    let text = workspace.read_text(path)?;
+    let text = view.read_text(path)?;
     let fm = chan_workspace::markdown::parse_frontmatter(&text);
     Ok(chan_workspace::markdown::chan_kind(&fm.data).map(|spec| spec.name.to_string()))
 }
 
 fn inspector_scope_data(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     path: &str,
     include_report: bool,
-) -> chan_workspace::Result<InspectorScopeData> {
+) -> Result<InspectorScopeData, ReadRefused<ChanError>> {
     let entries = if path.is_empty() {
-        workspace.list_tree()?
+        view.list_tree()
     } else {
-        workspace.list_tree_prefix(path)?
-    };
-    let contact_paths: std::collections::HashSet<String> = workspace
+        view.list_tree_prefix(path)
+    }
+    .map_err(ReadRefused::Failed)?;
+    let contact_paths: std::collections::HashSet<String> = view
         .contacts()
         .map(|rows| rows.into_iter().map(|c| c.rel_path).collect())
         .unwrap_or_default();
     let mut data = InspectorScopeData::default();
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut files = Vec::new();
     for entry in entries {
         if entry.path == path {
             continue;
@@ -216,22 +225,20 @@ fn inspector_scope_data(
             data.subtree.directories += 1;
             continue;
         }
-
-        let abs = chan_workspace::fs_ops::resolve_safe(workspace.root(), &entry.path)?;
-        let meta = std::fs::symlink_metadata(&abs).ok();
-        if meta
-            .as_ref()
-            .and_then(inode_key)
+        files.push(entry);
+    }
+    let identities = view.disk_identities(files.iter().map(|entry| entry.path.as_str()))?;
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    for (entry, identity) in files.into_iter().zip(identities) {
+        if identity
+            .and_then(|identity| identity.link_key)
             .is_some_and(|key| !seen_inodes.insert(key))
         {
             continue;
         }
 
         data.subtree.files += 1;
-        data.subtree.bytes += meta
-            .as_ref()
-            .map(std::fs::Metadata::len)
-            .unwrap_or(entry.size);
+        data.subtree.bytes += identity.map(|identity| identity.len).unwrap_or(entry.size);
         if include_report {
             data.report_paths.push(entry.path.clone());
         }
@@ -239,20 +246,6 @@ fn inspector_scope_data(
         *data.subtree.file_kinds.entry(kind).or_default() += 1;
     }
     Ok(data)
-}
-
-#[cfg(unix)]
-fn inode_key(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    if !meta.is_file() {
-        return None;
-    }
-    use std::os::unix::fs::MetadataExt;
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn inode_key(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    None
 }
 
 fn file_kind_label(path: &str, is_contact: bool) -> &'static str {
@@ -288,18 +281,25 @@ mod tests {
         std::fs::write(path, body).unwrap();
     }
 
-    fn open_workspace() -> (TempDir, TempDir, std::sync::Arc<chan_workspace::Workspace>) {
+    /// A fresh workspace and a tenant of its own over it.
+    fn open_workspace() -> (
+        TempDir,
+        TempDir,
+        std::sync::Arc<chan_workspace::Workspace>,
+        TenantWorkspace,
+    ) {
         let cfg = TempDir::new().unwrap();
         let workspace_root = TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(workspace_root.path()).unwrap();
         let workspace = lib.open_workspace(workspace_root.path()).unwrap();
-        (cfg, workspace_root, workspace)
+        let tenant = TenantWorkspace::test_over(lib, Arc::clone(&workspace));
+        (cfg, workspace_root, workspace, tenant)
     }
 
     #[test]
     fn inspector_payload_covers_workspace_directory_text_and_binary() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, tenant) = open_workspace();
         put(root.path(), "src/lib.rs", b"fn main() {}\n");
         put(root.path(), "notes/today.md", b"# today\n\nbody\n");
         put(
@@ -310,11 +310,11 @@ mod tests {
         workspace.index_file("contacts/alex.md").unwrap();
         put(root.path(), "blob.bin", &[0, 1, 2, 3]);
 
-        let metadata = inspect(&workspace, "", false).unwrap();
+        let metadata = inspect(&tenant, &tenant.read_view().unwrap(), "", false).unwrap();
         assert_eq!(metadata.subtree.unwrap().files, 4);
         assert!(metadata.report_summary.is_none());
         assert!(!workspace.report_ready());
-        let workspace_payload = build_inspector_payload(&workspace, "").unwrap();
+        let workspace_payload = build_inspector_payload(&tenant, "").unwrap();
         assert_eq!(workspace_payload.kind, InspectorKind::Workspace);
         let subtree = workspace_payload.subtree.expect("workspace subtree");
         assert_eq!(subtree.files, 4);
@@ -333,7 +333,7 @@ mod tests {
                 > 0
         );
 
-        let dir_payload = build_inspector_payload(&workspace, "src").unwrap();
+        let dir_payload = build_inspector_payload(&tenant, "src").unwrap();
         assert_eq!(dir_payload.kind, InspectorKind::Directory);
         assert_eq!(dir_payload.subtree.as_ref().unwrap().files, 1);
         assert_eq!(
@@ -347,20 +347,20 @@ mod tests {
             Some("Rust")
         );
 
-        let markdown = build_inspector_payload(&workspace, "notes/today.md").unwrap();
+        let markdown = build_inspector_payload(&tenant, "notes/today.md").unwrap();
         assert_eq!(markdown.kind, InspectorKind::Markdown);
         assert_eq!(markdown.frontmatter_kind, None);
         assert!(markdown.report_file.is_some());
 
-        let contact = build_inspector_payload(&workspace, "contacts/alex.md").unwrap();
+        let contact = build_inspector_payload(&tenant, "contacts/alex.md").unwrap();
         assert_eq!(contact.kind, InspectorKind::Markdown);
         assert_eq!(contact.frontmatter_kind.as_deref(), Some("contact"));
 
-        let text = build_inspector_payload(&workspace, "src/lib.rs").unwrap();
+        let text = build_inspector_payload(&tenant, "src/lib.rs").unwrap();
         assert_eq!(text.kind, InspectorKind::Text);
         assert_eq!(text.report_file.as_ref().unwrap().language, "Rust");
 
-        let binary = build_inspector_payload(&workspace, "blob.bin").unwrap();
+        let binary = build_inspector_payload(&tenant, "blob.bin").unwrap();
         assert_eq!(binary.kind, InspectorKind::Binary);
         assert!(binary.report_file.is_none());
         assert!(binary.report_summary.is_none());
@@ -369,12 +369,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn inspector_scope_dedupes_hardlinked_files() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, tenant) = open_workspace();
         let body = b"# same inode\n\nbody\n";
         put(root.path(), "hard/a.md", body);
         std::fs::hard_link(root.path().join("hard/a.md"), root.path().join("hard/b.md")).unwrap();
 
-        let payload = build_inspector_payload(&workspace, "hard").unwrap();
+        let payload = build_inspector_payload(&tenant, "hard").unwrap();
         let subtree = payload.subtree.expect("hard subtree");
         assert_eq!(subtree.files, 1);
         assert_eq!(subtree.bytes, body.len() as u64);
@@ -398,7 +398,7 @@ mod tests {
             }
         }
 
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, tenant) = open_workspace();
         let locked = root.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
         let _restore = ModeRestore(
@@ -407,7 +407,7 @@ mod tests {
         );
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let payload = build_inspector_payload(&workspace, "locked").unwrap();
+        let payload = build_inspector_payload(&tenant, "locked").unwrap();
         assert_eq!(payload.kind, InspectorKind::Directory);
         assert_eq!(
             payload.path_class.permission,
@@ -417,9 +417,9 @@ mod tests {
 
     #[test]
     fn inspector_rejects_path_escape() {
-        let (_cfg, _root, workspace) = open_workspace();
-        let err = build_inspector_payload(&workspace, "../etc").unwrap_err();
-        assert!(matches!(err, chan_workspace::ChanError::PathEscape));
+        let (_cfg, _root, _workspace, tenant) = open_workspace();
+        let err = build_inspector_payload(&tenant, "../etc").unwrap_err();
+        assert!(matches!(err, ReadRefused::Failed(ChanError::PathEscape)));
     }
 
     #[test]
@@ -432,8 +432,8 @@ mod tests {
 
     #[test]
     fn inspector_missing_path_is_not_found() {
-        let (_cfg, _root, workspace) = open_workspace();
-        let err = build_inspector_payload(&workspace, "missing.md").unwrap_err();
-        assert!(matches!(err, chan_workspace::ChanError::NotFound(_)));
+        let (_cfg, _root, _workspace, tenant) = open_workspace();
+        let err = build_inspector_payload(&tenant, "missing.md").unwrap_err();
+        assert!(matches!(err, ReadRefused::Failed(ChanError::NotFound(_))));
     }
 }

@@ -9323,9 +9323,11 @@ mod file_browser_listing_tests {
         workspace
             .write_text(".Drafts/untitled-1/draft.md", "# draft\n")
             .unwrap();
+        let tenant = crate::path_gate::TenantWorkspace::test_over(lib, workspace);
+        let view = tenant.read_view().unwrap();
 
         // Recursive whole-tree listing (dir = None) descends into .Drafts.
-        let recursive = list_files_sync(&workspace, ListFilesQuery { dir: None }).unwrap();
+        let recursive = list_files_sync(&tenant, &view, ListFilesQuery { dir: None }).unwrap();
         assert!(recursive
             .iter()
             .any(|entry| entry.path == ".Drafts/untitled-1/draft.md"));
@@ -9333,7 +9335,8 @@ mod file_browser_listing_tests {
 
         // Per-directory root listing (dir = "") shows .Drafts as a child.
         let root_dir = list_files_sync(
-            &workspace,
+            &tenant,
+            &view,
             ListFilesQuery {
                 dir: Some(String::new()),
             },
@@ -9424,9 +9427,12 @@ mod file_browser_listing_tests {
         let workspace = lib.open_workspace(root.path()).unwrap();
         let root_path = workspace.root().to_path_buf();
         std::fs::remove_dir_all(&root_path).expect("remove harness-owned workspace");
+        let tenant = crate::path_gate::TenantWorkspace::test_over(lib, workspace);
+        let view = tenant.read_view().unwrap();
 
         let error = match list_files_sync(
-            &workspace,
+            &tenant,
+            &view,
             ListFilesQuery {
                 dir: Some(String::new()),
             },
@@ -9437,10 +9443,11 @@ mod file_browser_listing_tests {
         assert!(
             matches!(
                 error,
-                chan_workspace::ChanError::WorkspaceRootMissing(ref missing)
-                    if missing == &root_path
+                crate::path_gate::read::ReadRefused::Failed(
+                    chan_workspace::ChanError::WorkspaceRootMissing(ref missing)
+                ) if missing == &root_path
             ),
-            "unexpected listing error: {error}"
+            "unexpected listing error: {error:?}"
         );
         assert!(!root_path.exists(), "listing recreated the workspace root");
     }
@@ -9455,8 +9462,11 @@ mod file_browser_listing_tests {
         workspace
             .write_text(".Drafts/untitled-1/draft.md", "# draft\n")
             .unwrap();
+        let view = crate::path_gate::TenantWorkspace::test_over(lib, workspace)
+            .read_view()
+            .unwrap();
 
-        let entries = list_dir_entries(&workspace, ".Drafts").unwrap();
+        let entries = list_dir_entries(&view, ".Drafts").unwrap();
 
         assert!(entries
             .iter()
@@ -10022,9 +10032,12 @@ mod write_tests {
         std::fs::create_dir(root.path().join("cfg")).unwrap();
         std::fs::write(root.path().join("cfg/zshrc-like"), "export A=1\n").unwrap();
         std::fs::write(root.path().join("cfg/blob"), [0u8, 1, 2, 0]).unwrap();
+        let tenant = crate::path_gate::TenantWorkspace::test_over(lib, workspace);
+        let view = tenant.read_view().unwrap();
 
         let out = list_files_sync(
-            &workspace,
+            &tenant,
+            &view,
             ListFilesQuery {
                 dir: Some("cfg".to_string()),
             },
@@ -19343,11 +19356,36 @@ mod tests {
         let workspace = lib.open_workspace(root.path()).unwrap();
         std::fs::write(root.path().join("note.md"), "hi").unwrap();
         symlink("note.md", root.path().join("alias.md")).unwrap();
+        let tenant = crate::path_gate::TenantWorkspace::test_over(lib, workspace.clone());
+        let view = tenant.read_view().unwrap();
 
-        let entries = list_dir_entries(&workspace, "").unwrap();
+        let entries = list_dir_entries(&view, "").unwrap();
         assert!(entries.iter().any(|entry| entry.path == "alias.md"));
         let class = path_class_for_wire(&workspace, "alias.md").expect("symlink path class");
         assert_eq!(class.kind, chan_workspace::PathKind::Symlink);
+        let listed = list_files_sync(
+            &tenant,
+            &view,
+            ListFilesQuery {
+                dir: Some(String::new()),
+            },
+        )
+        .unwrap();
+        let listed_kind = |path: &str| {
+            listed
+                .iter()
+                .find(|entry| entry.path == path)
+                .and_then(|entry| entry.path_class.as_ref())
+                .map(|class| class.kind)
+        };
+        assert_eq!(
+            (listed_kind("alias.md"), listed_kind("note.md")),
+            (
+                Some(chan_workspace::PathKind::Symlink),
+                Some(chan_workspace::PathKind::RegularFile)
+            ),
+            "the listed classes of (the symlink, its target)"
+        );
     }
 }
 
@@ -32778,9 +32816,12 @@ mod text_safety_tests {
         until_yielding("the workspace is closed", || closed.upgrade().is_none()).await;
         let library = chan_workspace::Library::open_at(_cfg.path().join("config.toml")).unwrap();
         let reopened = library.open_workspace(root.path()).unwrap();
+        let tenant = crate::path_gate::TenantWorkspace::test_over(library, reopened.clone());
+        let view = tenant.read_view().unwrap();
         let listing = |dir: &str| -> Vec<(String, bool)> {
             super::list_files_sync(
-                &reopened,
+                &tenant,
+                &view,
                 super::ListFilesQuery {
                     dir: Some(dir.to_owned()),
                 },

@@ -15,9 +15,10 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::error::{err, err_code, err_from, err_state};
+use crate::error::{err, err_code, err_from, err_state, refused_read};
 use crate::extract::{Json, Multipart, Query};
-use crate::path_gate::files::path_class_for_wire;
+use crate::path_gate::read::{ReadRefused, WorkspaceReadView};
+use crate::path_gate::TenantWorkspace;
 use crate::routes::run_blocking;
 use crate::self_writes::LiveAuthority;
 use crate::state::AppState;
@@ -156,29 +157,33 @@ pub async fn api_list_files(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListFilesQuery>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(e) => return err_state(&e),
     };
-    let result = run_blocking("list files", move || list_files_sync(&workspace, query)).await;
+    let result = run_blocking("list files", move || {
+        list_files_sync(&state.workspace, &view, query)
+    })
+    .await;
 
     match result {
         Ok(Ok(out)) => Json(out).into_response(),
-        Ok(Err(e)) => err_from(&e),
+        Ok(Err(refused)) => refused_read(&refused),
         Err(failed) => failed.into_response(),
     }
 }
 
 pub(crate) fn list_files_sync(
-    workspace: &chan_workspace::Workspace,
+    tenant: &TenantWorkspace,
+    view: &WorkspaceReadView,
     query: ListFilesQuery,
-) -> chan_workspace::Result<Vec<TreeEntryView>> {
+) -> Result<Vec<TreeEntryView>, ReadRefused<chan_workspace::ChanError>> {
     // An open capability handle can outlive an unlinked root and read back as
     // an empty directory. Distinguish that terminal condition from a genuine
     // empty workspace so the File Browser renders an unavailable-root error.
-    workspace.ensure_root_available()?;
+    tenant.live_root(view)?;
     let tree = if let Some(dir) = query.dir.as_deref() {
-        list_dir_entries(workspace, dir)?
+        list_dir_entries(view, dir).map_err(ReadRefused::Failed)?
     } else {
         // The browser still reflects live disk, but it should not
         // recursively enumerate build/dependency trees that the workspace's
@@ -189,19 +194,23 @@ pub(crate) fn list_files_sync(
         //
         // An old `.Drafts/` in the user root lists like any other folder.
         // Sidecar drafts have a separate file root and stay out of this walk.
-        chan_workspace::fs_ops::list_tree_filtered(workspace.root(), workspace.walk_filter())?
+        view.list_tree_filtered()?
     };
     // Pull the contact-kind set in one shot; a single SQL scan beats N
     // per-path node_kind lookups on big workspaces.
-    let contact_paths: std::collections::HashSet<String> = match workspace.contacts() {
+    let contact_paths: std::collections::HashSet<String> = match view.contacts() {
         Ok(rows) => rows.into_iter().map(|c| c.rel_path).collect(),
         Err(_) => std::collections::HashSet::new(),
     };
+    let classes = view
+        .path_classes(tree.iter().map(|e| e.path.as_str()))
+        .map_err(ReadRefused::Stale)?;
     let mut out: Vec<TreeEntryView> = tree
         .into_iter()
-        .map(|e| TreeEntryView {
+        .zip(classes)
+        .map(|(e, class)| TreeEntryView {
             kind: project_kind(&e.path, e.is_dir, contact_paths.contains(&e.path)),
-            path_class: path_class_for_wire(workspace, &e.path),
+            path_class: listed_class(&e.path, class),
             path: e.path,
             is_dir: e.is_dir,
             mtime: e.mtime,
@@ -217,7 +226,7 @@ pub(crate) fn list_files_sync(
     if query.dir.is_some() {
         for entry in out.iter_mut() {
             if entry.kind == Some("pending") {
-                entry.kind = Some(if workspace.sniff_is_text(&entry.path) {
+                entry.kind = Some(if view.sniff_is_text(&entry.path) {
                     "text"
                 } else {
                     "binary"
@@ -228,19 +237,34 @@ pub(crate) fn list_files_sync(
     Ok(out)
 }
 
+/// A listed entry's class for the wire: none, with a warning, where it could
+/// not be read.
+fn listed_class(
+    rel: &str,
+    class: chan_workspace::Result<chan_workspace::PathClass>,
+) -> Option<chan_workspace::PathClass> {
+    match class {
+        Ok(class) => Some(class),
+        Err(e) => {
+            tracing::warn!(%rel, ?e, "path classification failed");
+            None
+        }
+    }
+}
+
 pub(crate) fn list_dir_entries(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     dir: &str,
 ) -> chan_workspace::Result<Vec<chan_workspace::TreeEntry>> {
     let rel = normalize_dir_query(dir)?;
-    let children = workspace.list(&rel)?;
+    let children = view.list(&rel)?;
     let mut out = Vec::with_capacity(children.len());
     for child in children {
-        if child.is_dir && workspace.walk_filter().is_excluded(&child.name) {
+        if child.is_dir && view.is_excluded_dir(&child.name) {
             continue;
         }
         let path = join_rel(&rel, &child.name);
-        let stat = match workspace.stat(&path) {
+        let stat = match view.stat(&path) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(%path, ?e, "list_dir_entries: stat failed; skipping");
