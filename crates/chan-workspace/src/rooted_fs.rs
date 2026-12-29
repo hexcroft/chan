@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use crate::error::{ChanError, Result};
 use crate::file_identity::{FileJudgment, WrittenFile};
 use crate::fs_ops::{self, map_cap_err, AtomicWriteKind, AtomicWriteSink};
+use crate::move_volume::RawDomain;
 use crate::workspace::{
     semantic_write_budget, BoundedFileReader, CopyOutcome, DirEntry, FileStat, TextReadEvent,
     WorkspacePath, WritableFile,
@@ -98,6 +99,36 @@ pub(crate) struct ListPolicy {
 pub(crate) struct Listed {
     pub(crate) entries: Vec<DirEntry>,
     pub(crate) unread: usize,
+}
+
+/// How far a path of directories was walked from a root with no link
+/// followed ([`RootedFs::pass_way`]): the directories passed, nearest the
+/// root first, and why the walk ended. Each handle is held while the value
+/// lives.
+pub(crate) struct Way {
+    pub(crate) passed: Vec<Passed>,
+    pub(crate) end: WayEnd,
+}
+
+/// One directory a walk passed: the handle it was passed through, good for
+/// names inside it and for its own metadata, and where its component ends
+/// in the walked path, so that `&dirs[..upto]` is its root-relative path.
+pub(crate) struct Passed {
+    pub(crate) dir: cap_std::fs::Dir,
+    pub(crate) upto: usize,
+}
+
+/// Why a walk of directories ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WayEnd {
+    /// Every component is a directory and was passed.
+    Whole,
+    /// A component's name holds nothing; the ones before it were passed.
+    Short,
+    /// A component's name holds something that is not a directory, a link
+    /// included, or no longer held the directory seen there when it was
+    /// passed; the ones before it were passed.
+    Blocked,
 }
 
 /// Crate-private capability-rooted filesystem core shared by `Workspace`
@@ -401,6 +432,81 @@ impl RootedFs {
     /// behind a slow read.
     pub(crate) fn dir(&self) -> Arc<cap_std::fs::Dir> {
         Arc::clone(&self.root.read().unwrap_or_else(|e| e.into_inner()).dir)
+    }
+
+    /// Walk from `root` through each directory of `dirs`, by its exact
+    /// spelling and with no link followed, and answer how far the path
+    /// exists ([`Way`]). `dirs` is a root-relative path of directories as
+    /// [`fs_ops::rel_path_text`] spells a validated path: components joined
+    /// by one `/`, the empty string for the root itself, which passes
+    /// nothing. Each component is looked at by its name
+    /// ([`crate::file_identity::dir_at`]) and then passed through as the
+    /// directory that look saw ([`crate::file_identity::pass_dir_at`]), so
+    /// no handle is of another directory than the one its name held. An
+    /// error other than a missing name is the walk's own, and names the
+    /// step and the root-relative path of the component it failed at.
+    /// Nothing is listed, synced or changed.
+    pub(crate) fn pass_way(&self, root: &cap_std::fs::Dir, dirs: &str) -> std::io::Result<Way> {
+        use crate::file_identity::{dir_at, pass_dir_at};
+        let mut passed: Vec<Passed> = Vec::new();
+        let mut start = 0;
+        while start < dirs.len() {
+            let upto = dirs[start..]
+                .find('/')
+                .map_or(dirs.len(), |slash| start + slash);
+            let name = std::ffi::OsStr::new(&dirs[start..upto]);
+            let at = passed.last().map_or(root, |last| &last.dir);
+            let failed = |doing: &str, error: std::io::Error| {
+                let at = &dirs[..upto];
+                std::io::Error::new(error.kind(), format!("{doing} the folder {at}: {error}"))
+            };
+            let end = match dir_at(at, name) {
+                Ok(Some(node)) => {
+                    let opened = pass_dir_at(at, name, node);
+                    match opened.map_err(|error| failed("passing through", error))? {
+                        Some(dir) => {
+                            passed.push(Passed { dir, upto });
+                            start = upto + 1;
+                            continue;
+                        }
+                        None => WayEnd::Blocked,
+                    }
+                }
+                Ok(None) => WayEnd::Blocked,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => WayEnd::Short,
+                Err(error) => return Err(failed("looking at", error)),
+            };
+            return Ok(Way { passed, end });
+        }
+        Ok(Way {
+            passed,
+            end: WayEnd::Whole,
+        })
+    }
+
+    /// Read where the entry at `rel` lives ([`RawDomain`]) from `handle`, a
+    /// handle open on that entry: a directory's traversal handle, or one a
+    /// file or a directory was opened with for its metadata or its bytes.
+    /// `rel` is the entry's root-relative path, the empty string for the
+    /// root. Every read of a domain under this root is made here, so a test
+    /// build has one place to fail the read, replace it, or relabel it
+    /// (`move_hooks`). The read itself is
+    /// [`crate::move_volume::read_domain`]'s: it asks the system about the
+    /// handle and looks at no name under this root.
+    pub(crate) fn domain_at(
+        &self,
+        rel: &str,
+        handle: &impl crate::file_identity::Opened,
+    ) -> std::io::Result<RawDomain> {
+        move_point!(self.root(), rel, DomainRead)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(fed) = crate::move_hooks::fed_domain(self.root(), rel) {
+            return Ok(fed);
+        }
+        let read = crate::move_volume::read_domain(handle)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let read = crate::move_hooks::relabelled(self.root(), read);
+        Ok(read)
     }
 
     /// Classify a path through the sandbox; a missing leaf is a value.

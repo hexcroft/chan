@@ -1241,6 +1241,97 @@ pub(crate) fn dir_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<NodeId>> {
     }
 }
 
+/// An open handle of this platform, whatever it is open on and however it
+/// was opened: a `std` file, a `cap_std` file and a `cap_std` directory are
+/// each one, so a read that needs only the handle takes any of them.
+#[cfg(unix)]
+pub(crate) trait Opened: std::os::fd::AsFd {}
+
+#[cfg(unix)]
+impl<T: std::os::fd::AsFd> Opened for T {}
+
+/// An open handle of this platform, whatever it is open on and however it
+/// was opened: a `std` file, a `cap_std` file and a `cap_std` directory are
+/// each one, so a read that needs only the handle takes any of them.
+#[cfg(windows)]
+pub(crate) trait Opened: std::os::windows::io::AsRawHandle {}
+
+#[cfg(windows)]
+impl<T: std::os::windows::io::AsRawHandle> Opened for T {}
+
+/// An open handle, on a platform this crate reads nothing from one of.
+#[cfg(not(any(unix, windows)))]
+pub(crate) trait Opened {}
+
+#[cfg(not(any(unix, windows)))]
+impl<T> Opened for T {}
+
+/// What one name holds, with a handle of the entry where it is a regular
+/// file or a directory ([`open_entry_at`]).
+pub(crate) enum EntryAt {
+    /// Nothing.
+    Absent,
+    /// A link or a special file. No handle of it is kept.
+    Other,
+    /// A regular file, open for its metadata alone.
+    File(std::fs::File),
+    /// A directory, open for its metadata alone.
+    Directory(std::fs::File),
+}
+
+/// Look at `leaf` in `parent` without following a link, and open the regular
+/// file or the directory found there for its metadata alone, as [`judge`]
+/// opens a name: the handle reads and writes nothing, asks no permission of
+/// the entry on Linux and Android, and never waits on it. The handle
+/// answered is the entry the look saw: an entry that changed between the
+/// look and the open is an error, never another entry's handle.
+pub(crate) fn open_entry_at(parent: &Dir, leaf: &OsStr) -> io::Result<EntryAt> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let seen = match parent.symlink_metadata(leaf) {
+            Ok(seen) => seen,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(EntryAt::Absent),
+            Err(error) => return Err(error),
+        };
+        let kind = seen.file_type();
+        if !(kind.is_dir() || kind.is_file()) {
+            return Ok(EntryAt::Other);
+        }
+        let node = NodeId::from_metadata(&seen);
+        // The flags of `judge`: `O_PATH` opens nothing and needs no
+        // permission, and elsewhere `O_NONBLOCK` keeps a FIFO put at the
+        // name since the look from holding the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let handle = std::fs::File::from(openat(parent, leaf, flags, Mode::empty())?);
+        let held = handle.metadata()?;
+        if (held.dev(), held.ino()) != (node.dev, node.ino) {
+            return Err(io::Error::other(
+                "the entry at the name changed between its look and its open",
+            ));
+        }
+        Ok(if kind.is_dir() {
+            EntryAt::Directory(handle)
+        } else {
+            EntryAt::File(handle)
+        })
+    }
+    #[cfg(windows)]
+    {
+        windows::open_entry(parent, leaf)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf);
+        Err(unsupported())
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
 fn unsupported() -> io::Error {
     io::Error::new(
@@ -1351,6 +1442,28 @@ mod windows {
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         Ok((directory && !reparse).then(|| node(&info)))
+    }
+
+    /// Open `leaf` in `parent` as [`open`] does and tell what it is from
+    /// that one handle, which is both the look and what is kept: a reparse
+    /// point is a link of some kind and its handle is dropped.
+    pub(super) fn open_entry(parent: &Dir, leaf: &OsStr) -> io::Result<super::EntryAt> {
+        use super::EntryAt;
+
+        let file = match open(parent, leaf) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(EntryAt::Absent),
+            Err(error) => return Err(error),
+        };
+        let attributes = information(&file)?.dwFileAttributes;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(EntryAt::Other);
+        }
+        Ok(if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            EntryAt::Directory(file)
+        } else {
+            EntryAt::File(file)
+        })
     }
 
     /// Open `leaf` in `parent` once, without following a reparse point, and

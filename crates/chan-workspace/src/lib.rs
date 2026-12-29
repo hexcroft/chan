@@ -24,6 +24,34 @@
 //!   - LLM/agent code, API key storage. App-level concern.
 //!   - Editor preferences (fonts, theme). App-level concern.
 
+// Name a point of a move to the test observers (`move_hooks`), whose error
+// is the failure of the step the point stands before. The rooted form names
+// the root the point is under and the root-relative path it is about, both
+// of which the caller already holds; the other form, for code that holds
+// neither, names the point alone. A build without test hooks names the
+// point to nobody, expands neither the point nor its argument, and answers
+// success.
+#[cfg(any(test, feature = "test-hooks"))]
+macro_rules! move_point {
+    ($point:ident $(($arg:expr))?) => {
+        $crate::move_hooks::reach($crate::move_hooks::Point::$point $(($arg))?)
+    };
+    ($root:expr, $item:expr, $point:ident $(($arg:expr))?) => {
+        $crate::move_hooks::reach_at($root, $item, $crate::move_hooks::Point::$point $(($arg))?)
+    };
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+macro_rules! move_point {
+    ($point:ident $(($arg:expr))?) => {
+        ::std::io::Result::<()>::Ok(())
+    };
+    ($root:expr, $item:expr, $point:ident $(($arg:expr))?) => {{
+        let _ = (&$root, &$item);
+        ::std::io::Result::<()>::Ok(())
+    }};
+}
+
 mod blob;
 pub mod bootstrap;
 pub mod contacts;
@@ -48,7 +76,11 @@ pub mod lock;
 pub mod markdown;
 pub mod metadata_archive;
 pub mod mini_workspace;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod move_hooks;
 mod move_intent;
+mod move_volume;
 mod no_replace;
 mod paced_lock;
 pub mod paths;
@@ -120,6 +152,9 @@ pub use move_intent::{
     DoneMapping, HeldDraft, HeldMove, HeldPath, HeldPhase, Landed, MoveIntent, MoveStore,
     OpenIntents, PrivateDebt, PrivateRole,
 };
+#[doc(hidden)]
+pub use move_volume::RawDomain;
+pub use move_volume::{MoveArm, MoveClass};
 #[cfg(all(unix, any(test, feature = "test-hooks")))]
 #[doc(hidden)]
 pub use no_replace::copy_arm_faults;
