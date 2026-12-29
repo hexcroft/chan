@@ -15,7 +15,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use super::http::files::{
-    ConflictResolutionBody, DeleteFileQuery, DraftWriteInput, GetFsPathInput, WriteFileInput,
+    ConflictResolutionBody, DeleteFileQuery, DraftWriteInput, FsCreateUploadInput, GetFsPathInput,
+    UploadFileInput, WriteFileInput,
 };
 use super::http::{Nonce, RowKey, Spent};
 #[cfg(test)]
@@ -353,6 +354,39 @@ impl TypedOp for DraftWrite {
 impl sealed::Http for DraftWrite {}
 
 impl HttpOp for DraftWrite {}
+
+/// Upload a file into the workspace, creating it in a folder or replacing a
+/// file, on the request's headers and its multipart body, the export job
+/// the upload belongs to and the window the request names.
+pub(crate) struct UploadFile(());
+
+impl sealed::Sealed for UploadFile {}
+
+impl TypedOp for UploadFile {
+    const ID: OpId = OpId::UploadFile;
+    type Input = UploadFileInput;
+}
+
+impl sealed::Http for UploadFile {}
+
+impl HttpOp for UploadFile {}
+
+/// Create a file of the workspace from an upload that named a directory of
+/// the filesystem, on the path that directory was classed at, the directory
+/// as asked and as resolved, the leaf, the window the request names and the
+/// upload's transfer tracking.
+pub(crate) struct FsCreateUpload(());
+
+impl sealed::Sealed for FsCreateUpload {}
+
+impl TypedOp for FsCreateUpload {
+    const ID: OpId = OpId::FsCreateUpload;
+    type Input = FsCreateUploadInput;
+}
+
+impl sealed::Http for FsCreateUpload {}
+
+impl HttpOp for FsCreateUpload {}
 
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]

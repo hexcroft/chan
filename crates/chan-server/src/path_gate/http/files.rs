@@ -4,7 +4,9 @@
 use std::{convert::Infallible, sync::Arc};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{multipart::Field, State};
+use axum::extract::multipart::Field;
+#[cfg(test)]
+use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 #[cfg(test)]
@@ -16,9 +18,9 @@ use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 
 use super::row::resolver::Resolver;
 use crate::error::{err, err_code, err_from, err_state};
+use crate::extract::{Json, Multipart};
 #[cfg(test)]
-use crate::extract::Path as AxumPath;
-use crate::extract::{Json, Multipart, Query};
+use crate::extract::{Path as AxumPath, Query};
 use crate::path_gate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
@@ -27,13 +29,13 @@ use crate::path_gate::doc_sessions::{
     NotOverwritten, ProofJob, ReenterWhole, RehashWhole, ResolveAdmission, SavedDraft, StageJob,
     StageWhole, StagedSide, Unflushed,
 };
-use crate::path_gate::endpoint::{GetFsPath, PutFsPath};
+use crate::path_gate::endpoint::{GetFsPath, PostFsUpload, PutFsPath};
 use crate::path_gate::hosted_text::IssueTurn;
 #[cfg(test)]
 use crate::path_gate::op::Source;
 use crate::path_gate::op::{
-    Admit, CreatePath, DeletePath, DraftWrite, MovePaths, OpRefused, ReadDraft, ReadFile,
-    ResolveConflict, TransferPaths, WriteFile,
+    Admit, CreatePath, DeletePath, DraftWrite, FsCreateUpload, MovePaths, OpRefused, ReadDraft,
+    ReadFile, ResolveConflict, TransferPaths, UploadFile, WriteFile,
 };
 #[cfg(test)]
 use crate::path_gate::read::name_preflight_path;
@@ -67,6 +69,7 @@ use crate::routes::files::{
     api_list_files, list_dir_entries, list_files_sync, project_kind, resolve_range, ListFilesQuery,
     MoveBody, MutationWindowQuery, RangeOutcome, TreeEntryView,
 };
+use crate::routes::transfer::FilesystemUpload;
 use crate::routes::{run_blocking, BlockingTaskFailed};
 use crate::self_writes::{
     check_write_preconditions_based, AuthorClaims, LiveAuthority, PathLook, WritePreconditionError,
@@ -7280,43 +7283,279 @@ pub(crate) mod create_plan_hold {
     }
 }
 
-pub async fn api_upload_file(
+/// What of an upload to `/api/fs/upload` on a workspace tenant picks its
+/// arm, and what the arm runs on: the request's query, its headers and its
+/// multipart body.
+pub(crate) struct PostFsUploadInput {
+    pub(crate) query: UploadRootQuery,
+    pub(crate) headers: HeaderMap,
+    pub(crate) multipart: Multipart,
+}
+
+/// The arms of `POST /api/fs/upload` on a workspace tenant, as the row's
+/// handler meets them.
+pub(crate) enum PostFsUploadArms {
+    /// An upload into the workspace: the admit of the upload, which holds
+    /// what the request carried.
+    Workspace(Admit<UploadFile>),
+    /// An upload that named the filesystem root: its answer. Which arm of
+    /// the row owns such an upload is said by where the directory its body
+    /// names resolves, and the body's `file` part, which each of those arms
+    /// streams, lives only while the body is read: so the resolver reads
+    /// the body up to that part, classes the directory once and runs the
+    /// arm itself.
+    Filesystem(Response),
+    /// The request was refused before it took an arm, or the row refused
+    /// the way out the resolver took: the answer.
+    Refused(Response),
+}
+
+/// What [`TenantWorkspace::op_upload_file`] runs on: the request's headers
+/// and its multipart body, the export job the headers name, where they name
+/// one, and the window the query names.
+pub(crate) struct UploadFileInput {
+    headers: HeaderMap,
+    multipart: Multipart,
+    export_job: Option<Arc<crate::window_bus::ExportJob>>,
+    source_w: Option<String>,
+}
+
+/// What [`TenantWorkspace::op_fs_create_upload`] runs on, bound where the
+/// row's resolver classed the upload's directory inside the tenant's
+/// workspace: where the upload lands and what it is held to. The body's
+/// `file` part, handed to the operation beside its admit, gives the bytes
+/// and nothing else: its name was read into `upload` before the
+/// classification.
+pub(crate) struct FsCreateUploadInput {
+    /// The upload's path in the workspace, leaf included, as the
+    /// classification spelled it.
+    pub(in crate::path_gate) rel: String,
+    /// The directory as the request named it, the directory that resolved
+    /// to when the upload was classed, and the uploaded name's leaf.
+    pub(in crate::path_gate) upload: FilesystemUpload,
+    /// The window the request's query names.
+    pub(in crate::path_gate) source_w: Option<String>,
+    /// The upload's transfer tracking, with its cancel control.
+    pub(in crate::path_gate) tracking: Option<crate::routes::transfer::TransferTracking>,
+    /// The upload's cancel registration.
+    pub(in crate::path_gate) registration: Option<crate::routes::transfer::TransferRegistration>,
+}
+
+impl Resolver for PostFsUpload {
+    type Input = PostFsUploadInput;
+    type Arms = PostFsUploadArms;
+
+    /// An upload that names no root takes the Workspace arm: its admit
+    /// holds the request's headers and body, the export job the headers
+    /// name and the window the query names, and the operation reads the
+    /// body. An upload that names the filesystem root is classed by the
+    /// directory its body names and run here ([`filesystem_upload`]).
+    ///
+    /// A request is refused first, with no arm taken and its row's ticket
+    /// dropped unspent, where its query holds a `draft_id`, where its
+    /// headers name an export job that is not text (400) or is not active
+    /// (404), and where it names the filesystem root for an export job's
+    /// upload, which targets the workspace.
+    async fn resolve(row: Row<Self>, input: PostFsUploadInput) -> PostFsUploadArms {
+        let PostFsUploadInput {
+            query,
+            headers,
+            multipart,
+        } = input;
+        if query.draft_id.is_some() {
+            return PostFsUploadArms::Refused(workspace_post_tag_refusal());
+        }
+        let export_job = if let Some(id) = headers.get("X-Chan-Export-Job") {
+            let Ok(id) = id.to_str() else {
+                return PostFsUploadArms::Refused(err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid export job id".into(),
+                ));
+            };
+            let Some(job) = row.state().window_bus.export_job(id) else {
+                return PostFsUploadArms::Refused(err(
+                    StatusCode::NOT_FOUND,
+                    "export job is no longer active".into(),
+                ));
+            };
+            Some(job)
+        } else {
+            None
+        };
+        let source_w = query.window().map(str::to_string);
+        if query.root == Some(crate::routes::transfer::TransferRoot::Filesystem) {
+            if export_job.is_some() {
+                return PostFsUploadArms::Refused(err(
+                    StatusCode::BAD_REQUEST,
+                    "export uploads target the workspace".into(),
+                ));
+            }
+            return PostFsUploadArms::Filesystem(
+                filesystem_upload(row, source_w, headers, multipart).await,
+            );
+        }
+        let input = UploadFileInput {
+            headers,
+            multipart,
+            export_job,
+            source_w,
+        };
+        match row.admit_arm::<UploadFile>(Branch::Workspace, input) {
+            Ok(admit) => PostFsUploadArms::Workspace(admit),
+            Err(refused) => PostFsUploadArms::Refused(*refused),
+        }
+    }
+}
+
+/// The filesystem lane of a workspace tenant's upload row, for an upload
+/// that names the filesystem root: read the body up to its `file` part,
+/// class the directory it names, once, by where the filesystem resolves it
+/// ([`TenantWorkspace::classify_filesystem_upload`]), and consume `row` for
+/// the arm the class names, which runs here on the live part:
+///
+/// - inside the tenant's workspace: the row's ticket is spent on the admit
+///   of [`TenantWorkspace::op_fs_create_upload`], bound to the path the
+///   classification spelled, the directory it resolved, the leaf, the
+///   window `source_w` and the upload's tracking, and that operation
+///   creates the file through the workspace;
+/// - inside another registered workspace: refused
+///   ([`upload_in_other_workspace`]), with nothing written anywhere;
+/// - in no registered workspace: the external no-clobber writer, held to
+///   the directory the classification resolved.
+///
+/// A body refused before its `file` part, an identity part among them, and
+/// a directory the classification refuses, are answered with no arm taken
+/// and the row's ticket dropped unspent. The upload's cancel registration
+/// is held until the lane has answered.
+async fn filesystem_upload(
+    row: Row<PostFsUpload>,
+    source_w: Option<String>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let state = Arc::clone(row.state());
+    let (tracking, registration) =
+        match crate::routes::transfer::TransferTracking::upload(&headers, &state) {
+            Ok(registration) => registration,
+            Err(response) => return *response,
+        };
+    let control = tracking
+        .as_ref()
+        .and_then(|tracking| tracking.upload.clone());
+    with_upload_destination_checked(
+        &mut multipart,
+        UploadDestinationParts::DirOnly,
+        true,
+        &state.bulk_transfer.stall_signal(),
+        control.as_deref(),
+        async |destination, field| {
+            let classified = state
+                .workspace
+                .classify_filesystem_upload(&destination.dir, &destination.filename)
+                .await;
+            let (location, upload) = match classified {
+                Ok(classified) => classified,
+                Err(response) => return response,
+            };
+            match location {
+                FilesystemLocation::Inside { rel } => {
+                    // In a test, the tenant the test named for this upload,
+                    // if it named one: its operation is handed the admit.
+                    #[cfg(test)]
+                    let state = inside_arm_tenant::take(&state.workspace.root, &rel)
+                        .unwrap_or_else(|| Arc::clone(&state));
+                    let input = FsCreateUploadInput {
+                        rel,
+                        upload,
+                        source_w,
+                        tracking,
+                        registration,
+                    };
+                    match row.admit_arm::<FsCreateUpload>(Branch::FsInside, input) {
+                        Ok(admit) => {
+                            state
+                                .workspace
+                                .op_fs_create_upload(&state, admit, field)
+                                .await
+                        }
+                        Err(refused) => *refused,
+                    }
+                }
+                FilesystemLocation::OtherRoot => match row.leave(Branch::FsOtherRoot) {
+                    Ok(()) => upload_in_other_workspace(&upload),
+                    Err(refused) => *refused,
+                },
+                FilesystemLocation::Outside => match row.leave(Branch::FsOutside) {
+                    Ok(()) => {
+                        crate::routes::transfer::stream_resolved_upload(
+                            &state.bulk_transfer,
+                            Some(state.events_tx.clone()),
+                            tracking,
+                            upload,
+                            state.workspace.transfer_max_bytes(),
+                            field,
+                        )
+                        .await
+                    }
+                    Err(refused) => *refused,
+                },
+            }
+        },
+    )
+    .await
+}
+
+/// Names, for a test, another tenant whose operation is handed the admit of
+/// an upload classed inside a tenant's workspace, with the upload's live
+/// part, in place of that tenant's own. No request carries an admit to
+/// another tenant, and this admit never leaves its row's resolver, so a
+/// test of what the operation answers such an admit names the tenant here.
+#[cfg(test)]
+mod inside_arm_tenant {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    use crate::state::AppState;
+
+    type Key = (PathBuf, String);
+
+    static TENANTS: LazyLock<Mutex<HashMap<Key, Arc<AppState>>>> = LazyLock::new(Default::default);
+
+    /// Hand the admit of the next upload classed at `rel` inside the
+    /// workspace at `root` to `other`'s operation.
+    pub(super) fn set(root: &Path, rel: &str, other: Arc<AppState>) {
+        TENANTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), other);
+    }
+
+    pub(super) fn take(root: &Path, rel: &str) -> Option<Arc<AppState>> {
+        TENANTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel))
+    }
+}
+
+/// The handler of `POST /api/fs/upload` as a test calls it, a plain
+/// function: the route's own handler over a row minted for the test.
+#[cfg(test)]
+async fn api_upload_file(
     State(state): State<Arc<AppState>>,
-    Query(root): Query<UploadRootQuery>,
+    query: Query<UploadRootQuery>,
     headers: HeaderMap,
     multipart: Multipart,
 ) -> Response {
-    if root.draft_id.is_some() {
-        return workspace_post_tag_refusal();
-    }
-    let export_job = if let Some(id) = headers.get("X-Chan-Export-Job") {
-        let Ok(id) = id.to_str() else {
-            return err(StatusCode::BAD_REQUEST, "invalid export job id".into());
-        };
-        let Some(job) = state.window_bus.export_job(id) else {
-            return err(
-                StatusCode::NOT_FOUND,
-                "export job is no longer active".into(),
-            );
-        };
-        Some(job)
-    } else {
-        None
-    };
-    if root.root == Some(crate::routes::transfer::TransferRoot::Filesystem) {
-        if export_job.is_some() {
-            return err(
-                StatusCode::BAD_REQUEST,
-                "export uploads target the workspace".into(),
-            );
-        }
-        return crate::routes::transfer::filesystem_upload_response(
-            state, headers, multipart, true,
-        )
-        .await;
-    }
-    let source_w = root.window().map(str::to_string);
-    workspace_upload_response(state, headers, multipart, export_job, source_w).await
+    crate::routes::files::api_upload_file(
+        Row::test_minted(&state),
+        State(state),
+        query,
+        headers,
+        multipart,
+    )
+    .await
 }
 
 #[derive(Default, Deserialize)]
@@ -7333,57 +7572,387 @@ impl UploadRootQuery {
     }
 }
 
-async fn workspace_upload_response(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    mut multipart: Multipart,
-    export_job: Option<Arc<crate::window_bus::ExportJob>>,
-    source_w: Option<String>,
-) -> Response {
-    // The registration stays here until the upload is answered, unless a
-    // replace through a document session takes it for its finalizer.
-    let (tracking, mut registration) =
-        match crate::routes::transfer::TransferTracking::upload(&headers, &state) {
-            Ok(registration) => registration,
-            Err(response) => return *response,
+impl TenantWorkspace {
+    /// Upload the file the request's multipart body holds into the
+    /// workspace: a create in the folder the body's `dir` names, or a
+    /// replace of the file its `path` names, for the export job the admit
+    /// holds where it holds one, noted for the window the admit holds. The
+    /// body is read here, its destination parts first and then its `file`
+    /// part, which streams into the upload's lane job
+    /// ([`stream_workspace_upload`]); the upload is admitted to its folder
+    /// and its path as an upload, once to open its stage and again for its
+    /// publication.
+    ///
+    /// Refused with nothing written: an admit that is not this tenant's own
+    /// for this operation; a transfer identity already in use; a body
+    /// refused before its `file` part, an identity part among them; a cell
+    /// that is held or empty; and what the upload's lane, its admissions
+    /// and the workspace refuse.
+    pub(crate) async fn op_upload_file(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<UploadFile>,
+    ) -> Response {
+        let UploadFileInput {
+            headers,
+            mut multipart,
+            export_job,
+            source_w,
+        } = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
         };
-    let control = tracking
-        .as_ref()
-        .and_then(|tracking| tracking.upload.clone());
-    with_upload_destination_checked(
-        &mut multipart,
-        UploadDestinationParts::DirOrPath,
-        true,
-        &state.bulk_transfer.stall_signal(),
-        control.as_deref(),
-        async |destination, field| {
-            let workspace = match state.try_workspace() {
-                Ok(workspace) => workspace,
-                Err(e) => return err_state(&e),
+        // The registration stays here until the upload is answered, unless a
+        // replace through a document session takes it for its finalizer.
+        let (tracking, mut registration) =
+            match crate::routes::transfer::TransferTracking::upload(&headers, state) {
+                Ok(registration) => registration,
+                Err(response) => return *response,
             };
-            stream_workspace_upload(
-                &state.bulk_transfer,
-                Some(state.events_tx.clone()),
-                tracking,
-                &mut registration,
-                WorkspaceUploadWriter {
-                    workspace,
-                    self_writes: Arc::clone(&state.self_writes),
-                    export_job,
-                    source_w,
-                    documents: Arc::clone(&state.doc_sessions),
-                    drawings: Arc::clone(&state.scene_sessions),
-                    tenant: Some(Arc::downgrade(&state)),
-                    gate: Arc::clone(&state.gate),
-                    op: crate::path_gate::Op::Upload,
-                },
-                destination,
-                field,
-            )
-            .await
+        let control = tracking
+            .as_ref()
+            .and_then(|tracking| tracking.upload.clone());
+        with_upload_destination_checked(
+            &mut multipart,
+            UploadDestinationParts::DirOrPath,
+            true,
+            &state.bulk_transfer.stall_signal(),
+            control.as_deref(),
+            async |destination, field| {
+                let workspace = match state.try_workspace() {
+                    Ok(workspace) => workspace,
+                    Err(e) => return err_state(&e),
+                };
+                stream_workspace_upload(
+                    &state.bulk_transfer,
+                    Some(state.events_tx.clone()),
+                    tracking,
+                    &mut registration,
+                    WorkspaceUploadWriter {
+                        workspace,
+                        self_writes: Arc::clone(&state.self_writes),
+                        export_job,
+                        source_w,
+                        documents: Arc::clone(&state.doc_sessions),
+                        drawings: Arc::clone(&state.scene_sessions),
+                        tenant: Some(Arc::downgrade(state)),
+                        gate: Arc::clone(&state.gate),
+                        op: crate::path_gate::Op::Upload,
+                        held: None,
+                    },
+                    destination,
+                    field,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    /// Create, through the workspace, the file an upload that named the
+    /// filesystem root holds, in the folder of the workspace its directory
+    /// was classed at: the admit holds the upload's path in the workspace,
+    /// the directory as the request named it and as it resolved, the leaf,
+    /// the window the upload is noted for and the upload's tracking, and
+    /// `file`, the body's live part, gives the bytes alone.
+    ///
+    /// The upload runs as a workspace upload does
+    /// ([`stream_workspace_upload`]), with what sets it apart fixed here:
+    ///
+    /// - it is admitted to its folder and its path as a create, once to
+    ///   open its stage and again for its publication;
+    /// - it names no file to replace, so its stage opens only where nothing
+    ///   has its name and its publication takes the name only where nothing
+    ///   has it: a name taken, before the body or while it streamed, is
+    ///   kept, and the upload is answered that the path exists;
+    /// - it is held to its directory ([`HeldDirectory`]), which is resolved
+    ///   again before its stage opens and again, with its body staged,
+    ///   before its publication: a directory that resolves elsewhere than
+    ///   it did when the upload was classed, or not at all, ends the upload
+    ///   with nothing published and its stage removed, 409 `path_changed`;
+    /// - every answer names the upload's path as the request spelled it,
+    ///   the directory it named and then the leaf, never the path the
+    ///   workspace has for it.
+    ///
+    /// Refused with nothing written: an admit that is not this tenant's own
+    /// for this operation; a cell that is held or empty; and what the
+    /// upload's lane, its admissions and the workspace refuse.
+    pub(in crate::path_gate) async fn op_fs_create_upload(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<FsCreateUpload>,
+        file: Field<'_>,
+    ) -> Response {
+        let FsCreateUploadInput {
+            rel,
+            upload,
+            source_w,
+            tracking,
+            mut registration,
+        } = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return refused.into_response(),
+        };
+        let workspace = match self.snapshot() {
+            Ok((workspace, _indexer)) => workspace,
+            Err(error) => return err_state(&error),
+        };
+        // A destination with no path to replace: the upload creates.
+        let destination = UploadDestination {
+            dir: parent_dir(&rel).to_owned(),
+            replace_path: None,
+            filename: upload.leaf.clone(),
+        };
+        stream_workspace_upload(
+            &state.bulk_transfer,
+            Some(state.events_tx.clone()),
+            tracking,
+            &mut registration,
+            WorkspaceUploadWriter {
+                workspace,
+                self_writes: Arc::clone(&state.self_writes),
+                export_job: None,
+                source_w,
+                documents: Arc::clone(&self.docs),
+                drawings: Arc::clone(&self.scenes),
+                tenant: Some(Arc::downgrade(state)),
+                gate: Arc::clone(&self.gate),
+                op: crate::path_gate::Op::Create,
+                held: Some(Arc::new(HeldDirectory::new(upload))),
+            },
+            destination,
+            file,
+        )
+        .await
+    }
+
+    /// Resolve the directory a filesystem upload to this tenant names, and
+    /// say where the upload lands: in the tenant's workspace, in another
+    /// registered one, or in neither.
+    ///
+    /// `dir` is the absolute directory as the request spelled it and `filename`
+    /// the uploaded part's name. The directory is resolved once, on the blocking
+    /// pool, and judged by where it resolves: a link into the workspace is
+    /// inside it and a link out of it is not. The tenant's canonical root is
+    /// tried first and the library's cached rows are asked only about a
+    /// directory outside it, so a workspace registered inside or around this one
+    /// never hides it, and no other workspace's root is asked anything.
+    ///
+    /// The first look refuses as the terminal tenant's does, in its order: a
+    /// missing directory, a destination that is not a directory, then an
+    /// uploaded name with no leaf. A directory inside the workspace whose path
+    /// there is not UTF-8 has no lossless spelling and is refused as
+    /// [`chan_workspace::ChanError::PathEscape`], since a lossy spelling could
+    /// name another entry of the workspace.
+    ///
+    /// `Err` is the response to send. On `Ok` the location says which arm
+    /// of the upload row owns the upload, [`FilesystemLocation::Inside`]
+    /// with the path the workspace's writers take, and the
+    /// [`FilesystemUpload`] is the directory as asked and as resolved, with
+    /// the leaf: what the external writer takes, and what an upload created
+    /// through the workspace is held to.
+    async fn classify_filesystem_upload(
+        &self,
+        dir: &str,
+        filename: &str,
+    ) -> Result<(FilesystemLocation, FilesystemUpload), Response> {
+        let root = self
+            .snapshot()
+            .map_err(|error| err_state(&error))?
+            .0
+            .canonical_root();
+        let library = self.library.clone();
+        let requested_dir = crate::routes::transfer::abs_from_terminal_path(dir);
+        let filename = filename.to_owned();
+        run_blocking("resolve upload directory", move || {
+            resolve_filesystem_upload(&root, &library, requested_dir, &filename)
+        })
+        .await
+        .map_err(IntoResponse::into_response)?
+        .map_err(|error| err_from(&error))
+    }
+}
+
+/// Where a workspace tenant's filesystem upload lands, by the directory it
+/// names as the filesystem resolves it.
+#[derive(Debug, Eq, PartialEq)]
+enum FilesystemLocation {
+    /// In no registered workspace.
+    Outside,
+    /// In a registered workspace other than the serving tenant's, whether a
+    /// tenant serves it or not.
+    OtherRoot,
+    /// In the serving tenant's workspace. `rel` is the upload's path there,
+    /// leaf included, in the one spelling the workspace's sessions and path
+    /// locks key on ([`session_path`]): the path a caller gives the
+    /// workspace's own writers.
+    Inside { rel: String },
+}
+
+/// The blocking half of [`TenantWorkspace::classify_filesystem_upload`]:
+/// `root` is the serving tenant's canonical root.
+fn resolve_filesystem_upload(
+    root: &std::path::Path,
+    library: &chan_workspace::Library,
+    requested_dir: std::path::PathBuf,
+    filename: &str,
+) -> chan_workspace::Result<(FilesystemLocation, FilesystemUpload)> {
+    let leaf = crate::routes::transfer::upload_directory_leaf(&requested_dir, filename)?;
+    let resolved_dir = requested_dir
+        .canonicalize()
+        .map_err(chan_workspace::ChanError::from)?;
+    let location = match resolved_dir.strip_prefix(root) {
+        Ok(parent) => {
+            // The session spelling is text. A lossy conversion would spell a
+            // name that is not UTF-8 as another name, which the workspace
+            // may hold, so such a path is refused rather than respelled.
+            let rel = parent.join(&leaf);
+            let rel = rel.to_str().ok_or(chan_workspace::ChanError::PathEscape)?;
+            FilesystemLocation::Inside {
+                rel: session_path(rel)?,
+            }
+        }
+        Err(_) if in_registered_root(library, &resolved_dir) => FilesystemLocation::OtherRoot,
+        Err(_) => FilesystemLocation::Outside,
+    };
+    Ok((
+        location,
+        FilesystemUpload {
+            requested_dir,
+            resolved_dir,
+            leaf,
         },
+    ))
+}
+
+/// Whether `resolved_dir` is in a workspace the library has registered, by
+/// the canonical path each row last resolved to. No row's root is resolved
+/// again, so a root that does not answer cannot hold an upload.
+fn in_registered_root(library: &chan_workspace::Library, resolved_dir: &std::path::Path) -> bool {
+    // The registry keeps its roots without the Windows verbatim prefix that
+    // a resolved path carries there.
+    let plain = chan_workspace::paths::strip_verbatim_prefix(resolved_dir);
+    library
+        .list_workspaces()
+        .iter()
+        .any(|row| plain.starts_with(row.cached_canonical_path()))
+}
+
+/// The answer to a workspace tenant's filesystem upload whose directory is
+/// in another registered workspace: 409 with the code
+/// `upload_in_other_workspace` and the upload's path as the request spelled
+/// it. Nothing was written, in this tenant's workspace or in the other: a
+/// tenant writes its own workspace and what lies outside every workspace,
+/// and holds nothing of another's. It carries no `Retry-After`: the same
+/// request is refused again for as long as the directory is in a registered
+/// workspace.
+fn upload_in_other_workspace(upload: &FilesystemUpload) -> Response {
+    let requested = upload
+        .requested_dir
+        .join(&upload.leaf)
+        .display()
+        .to_string();
+    err_code(
+        StatusCode::CONFLICT,
+        format!("{requested} is in another workspace; nothing was written"),
+        "upload_in_other_workspace",
+        serde_json::json!({ "paths": [requested] }),
     )
-    .await
+}
+
+/// What holds an upload created through the workspace to the directory of
+/// the filesystem its request named, and how that upload answers: under the
+/// path the request named, never the path the workspace has for it.
+///
+/// The upload was classed inside the workspace, and admitted at its path
+/// there, by where its directory resolved then. A directory that resolves
+/// elsewhere since, or not at all, a folder swapped for a link or a link
+/// pointed elsewhere, takes that away: the path the upload was admitted at
+/// may no longer be the one its request names. So the upload looks at its
+/// directory again before it makes anything and again before it publishes
+/// ([`Self::still_resolved`]), and ends where the look differs
+/// ([`Self::changed`]).
+struct HeldDirectory {
+    /// The directory as the request named it and as it resolved when the
+    /// upload was classed, and the upload's leaf.
+    upload: FilesystemUpload,
+    /// The upload's path as its request named it, the directory and then
+    /// the leaf: what every answer of the upload names.
+    asked: String,
+}
+
+impl HeldDirectory {
+    fn new(upload: FilesystemUpload) -> Self {
+        let asked = upload
+            .requested_dir
+            .join(&upload.leaf)
+            .display()
+            .to_string();
+        Self { upload, asked }
+    }
+
+    /// Whether the directory, resolved now, is where it resolved when the
+    /// upload was classed. It asks the filesystem, so it runs where a
+    /// thread may block.
+    fn still_resolved(&self) -> bool {
+        self.upload
+            .requested_dir
+            .canonicalize()
+            .is_ok_and(|now| now == self.upload.resolved_dir)
+    }
+
+    /// The answer to the upload once its directory no longer resolves where
+    /// it did: 409 `path_changed`, naming the path as asked. It is an
+    /// answer of its own, apart from the write conflict a workspace upload
+    /// answers a path that changed under it.
+    fn changed(&self) -> Response {
+        crate::routes::transfer::path_changed_response(&self.asked)
+    }
+
+    /// `error`, a failure of the upload at `rel`, its path in the
+    /// workspace, in the request's spelling: a failure that says the
+    /// upload's name is taken, or whose words end with `rel`, names the
+    /// path as asked instead. None for a failure that names no path of the
+    /// upload, which stands as it is.
+    fn respelled(
+        &self,
+        rel: &str,
+        error: &chan_workspace::ChanError,
+    ) -> Option<chan_workspace::ChanError> {
+        use chan_workspace::ChanError;
+
+        match error {
+            // A create finds no name taken but its own.
+            ChanError::PathAlreadyExists(_) => {
+                Some(ChanError::PathAlreadyExists(self.asked.clone()))
+            }
+            ChanError::NonUtf8EditableText(words) => words
+                .strip_suffix(rel)
+                .map(|head| ChanError::NonUtf8EditableText(format!("{head}{}", self.asked))),
+            _ => None,
+        }
+    }
+}
+
+/// The path the answers of a workspace upload of `rel` name: `rel`, or, for
+/// an upload held to a directory of the filesystem, the path its request
+/// named.
+fn upload_answer_path<'a>(held: Option<&'a HeldDirectory>, rel: &'a str) -> &'a str {
+    held.map_or(rel, |held| held.asked.as_str())
+}
+
+/// `render`'s answer to `error`, a failure of a workspace upload of `rel`,
+/// in the spelling the upload answers in ([`HeldDirectory::respelled`]).
+fn upload_failure(
+    held: Option<&HeldDirectory>,
+    rel: &str,
+    error: &chan_workspace::ChanError,
+    render: impl FnOnce(&chan_workspace::ChanError) -> Response,
+) -> Response {
+    match held.and_then(|held| held.respelled(rel, error)) {
+        Some(respelled) => render(&respelled),
+        None => render(error),
+    }
 }
 
 /// State held by the workspace upload writer through the streamed body.
@@ -7405,6 +7974,10 @@ struct WorkspaceUploadWriter {
     /// What the upload is admitted as, at its first admission and at each
     /// admission of its publication.
     op: crate::path_gate::Op,
+    /// The directory of the filesystem the upload is held to, for an upload
+    /// that named one; none for an upload that named a path of the
+    /// workspace.
+    held: Option<Arc<HeldDirectory>>,
 }
 
 /// A workspace upload's body, staged in a temporary beside its target and
@@ -7469,9 +8042,10 @@ type UploadReservation = crate::bulk_transfer::Staged<(), Infallible>;
 /// 2. Init. The upload's names are spelled with no look at the disk
 ///    ([`workspace_upload_names`]); its folder's key and its path's are
 ///    admitted once, as the writer's `op`, within the admission's own wait
-///    and raced against the job's end; under that lease the target is
-///    judged and the stage opened ([`open_upload`]), and every share of the
-///    lease is let go.
+///    and raced against the job's end; under that lease an upload held to
+///    a directory of the filesystem looks at it ([`HeldDirectory`]), the
+///    target is judged and the stage opened ([`open_upload`]), and every
+///    share of the lease is let go.
 /// 3. Feed. With nothing of the gate held, the job resumes on a lane worker:
 ///    the body streams into the open stage and its temporary is synced
 ///    ahead of its publication ([`stage_upload_body`]), and the job parks
@@ -7493,6 +8067,10 @@ type UploadReservation = crate::bulk_transfer::Staged<(), Infallible>;
 /// `registration` is the upload's cancel registration, which its caller
 /// holds as long. A claimed upload takes both for the task that ends it.
 ///
+/// An upload held to a directory of the filesystem answers under the path
+/// its request named, wherever it answers: its stall, its refusals and its
+/// success ([`upload_answer_path`], [`upload_failure`]).
+///
 /// [`stream_upload_tracked`]: crate::routes::files::stream_upload_tracked
 async fn stream_workspace_upload(
     bulk: &crate::bulk_transfer::BulkTransferTenant,
@@ -7505,7 +8083,6 @@ async fn stream_workspace_upload(
 ) -> Response {
     use crate::bulk_transfer::Staging;
 
-    let label = destination.label();
     let WorkspaceUploadWriter {
         workspace,
         self_writes,
@@ -7516,7 +8093,12 @@ async fn stream_workspace_upload(
         tenant,
         gate,
         op,
+        held,
     } = writer;
+    let label = match &held {
+        Some(held) => held.asked.clone(),
+        None => destination.label(),
+    };
     let (tx, mut rx) = mpsc::channel(8);
     let reserved = admit_upload_job(events, tracking, |control| {
         let reserve = |_: &crate::bulk_transfer::BulkCancel| Staging::<(), Infallible>::Park(());
@@ -7583,12 +8165,13 @@ async fn stream_workspace_upload(
     let Ok(lease) = admitted else {
         return crate::error::path_busy_response();
     };
-    let opened = match open_upload(&workspace, &names, lease).await {
+    let opened = match open_upload(&workspace, &names, held.as_ref(), lease).await {
         Ok(opened) => crate::routes::DropOnPool::new(opened),
-        Err(error) => return err_from(&error),
+        Err(refusal) => return refusal,
     };
 
     let folder = names.folder.clone();
+    let rel = names.rel.clone();
     let resumed = parked.resume_parking({
         let workspace = Arc::clone(&workspace);
         move |(), cancel| {
@@ -7610,10 +8193,15 @@ async fn stream_workspace_upload(
     };
     let parked = match parked_or(staged, Err) {
         Ok(parked) => parked,
-        Err(ended) => return render_upload::<UploadFileResponse>(ended, err_from, stalled),
+        Err(ended) => {
+            return render_upload::<UploadFileResponse>(
+                ended,
+                |error| upload_failure(held.as_deref(), &rel, error, err_from),
+                stalled,
+            );
+        }
     };
 
-    let rel = parked.staged().rel.clone();
     let commit = WorkspaceUploadCommit {
         workspace,
         self_writes,
@@ -7621,6 +8209,7 @@ async fn stream_workspace_upload(
         source_w,
         tenant,
         op,
+        held: held.clone(),
     };
     let mut admission = Some(admission);
     let tracking = UploadTracking {
@@ -7630,7 +8219,11 @@ async fn stream_workspace_upload(
     match commit_parked_upload(parked, documents, drawings, commit, &folder, tracking).await {
         ParkedCommit::Lane(outcome) => render_upload(
             outcome,
-            |error| workspace_upload_refusal(&rel, error),
+            |error| {
+                upload_failure(held.as_deref(), &rel, error, |error| {
+                    workspace_upload_refusal(upload_answer_path(held.as_deref(), &rel), error)
+                })
+            },
             stalled,
         ),
         ParkedCommit::Answered(response) => response,
@@ -7660,16 +8253,31 @@ fn parked_or<S: Send + 'static, T, U>(
 /// go before it answers, and the lease itself is let go once it has. A job
 /// whose route is gone, which only a dropped request or a stopping runtime
 /// is, removes the stage it opened where it is.
+///
+/// An upload held to a directory of the filesystem, `held`, looks at that
+/// directory first, in the same job and under the same share: one that no
+/// longer resolves where it did when the upload was classed ends the upload
+/// there ([`HeldDirectory::changed`]), with nothing judged and nothing
+/// made.
+///
+/// `Err` is the upload's answer, in the spelling it answers in.
 async fn open_upload(
     workspace: &Arc<chan_workspace::Workspace>,
     names: &UploadNames,
+    held: Option<&Arc<HeldDirectory>>,
     lease: crate::path_gate::Lease,
-) -> chan_workspace::Result<OpenUpload> {
+) -> Result<OpenUpload, Response> {
     let (opened_tx, opened) = tokio::sync::oneshot::channel();
     let job = tokio::task::spawn_blocking({
         let (workspace, names, cover) = (Arc::clone(workspace), names.clone(), lease.share());
+        let held = held.cloned();
         move || {
-            let opening = open_upload_stage(&workspace, &names);
+            let held = held.as_deref();
+            let opening = match held.filter(|held| !held.still_resolved()) {
+                Some(held) => Err(held.changed()),
+                None => open_upload_stage(&workspace, &names)
+                    .map_err(|error| upload_failure(held, &names.rel, &error, err_from)),
+            };
             // The route feeds the stage once it hears of it: no share of
             // the lease is held by then.
             drop(cover);
@@ -7682,10 +8290,10 @@ async fn open_upload(
     match opening {
         Ok(opening) => opening,
         // The job ended without a word: it did not return.
-        Err(_) => Err(chan_workspace::ChanError::Io(match job.await {
+        Err(_) => Err(err_from(&chan_workspace::ChanError::Io(match job.await {
             Err(error) => error.to_string(),
             Ok(()) => "an upload's stage ended before it opened".into(),
-        })),
+        }))),
     }
 }
 
@@ -7847,12 +8455,16 @@ async fn commit_parked_upload(
         // retirement the freeze put off, publish nothing: the lane's 409.
         // The staged body goes with the parked job, on a lane worker.
         Ok(UploadWriter::Session(_) | UploadWriter::Unloaded | UploadWriter::Unretired) => {
-            let refusal = upload_write_conflict(&parked.staged().rel, None);
+            let refusal = upload_write_conflict(commit.named(&parked.staged().rel), None);
             drop(parked);
             return ParkedCommit::Answered(refusal);
         }
         Err(error) => {
-            let refusal = upload_admission_failure(&parked.staged().rel, error);
+            let rel = &parked.staged().rel;
+            let refusal = match error {
+                UploadAdmitError::Disk(error) => commit.refusal(rel, &error),
+                error => upload_admission_failure(rel, error),
+            };
             drop(parked);
             return ParkedCommit::Answered(refusal);
         }
@@ -7901,8 +8513,8 @@ impl DiskUploadCommit {
     /// Commit the claimed upload on the blocking pool
     /// ([`commit_disk_upload`]), which is handed the staged body out of
     /// its holder ([`DropOnPool::into_pool_job`](crate::routes::DropOnPool::into_pool_job)),
-    /// and answer it: 200 with its path and the file's size, or the
-    /// upload's refusal ([`workspace_upload_refusal`]). The path's lock is
+    /// and answer it as the commit answers: 200 with its path and the
+    /// file's size, or the upload's refusal. The path's lock is
     /// let go once the commit has returned, and then the claimed job, with
     /// a body the commit refused put back in it. A commit that did not
     /// return answers 503: one that panicked let the body go in its unwind,
@@ -7921,21 +8533,17 @@ impl DiskUploadCommit {
         let Some(staged) = claimed.take_staged() else {
             return upload_incomplete();
         };
-        let rel = staged.rel.clone();
         let committed = staged
             .into_pool_job("commit an upload", move |staged| {
                 commit_disk_upload(&commit, &documents, staged, path_lock)
             })
             .await;
         let response = match committed {
-            Ok((committed, refused)) => {
+            Ok((answer, refused)) => {
                 if let Some(refused) = refused {
                     claimed.put_back(ParkedUpload::new(refused));
                 }
-                match committed {
-                    Ok(upload) => Json(upload).into_response(),
-                    Err(error) => workspace_upload_refusal(&rel, &error),
-                }
+                answer
             }
             Err(crate::routes::PoolJobFailed { failed, held }) => {
                 if let Some(held) = held {
@@ -7961,10 +8569,18 @@ impl DiskUploadCommit {
 /// workspace, asked as the session path asks it
 /// ([`WorkspaceUploadCommit::asked`]: the documents' freeze, the drawings'
 /// freeze, the tenant stopping, the tenant's cell); a refused body is
-/// handed back for the claimed job to remove. Then the export job's
-/// permit, the watcher note and the publication
-/// ([`commit_workspace_upload`]); a commit that fails removes its own
-/// temporary.
+/// handed back for the claimed job to remove. An upload held to a
+/// directory of the filesystem then looks at it a last time, with its body
+/// staged and nothing published ([`HeldDirectory::still_resolved`]): a
+/// directory that no longer resolves where it did when the upload was
+/// classed ends the upload ([`HeldDirectory::changed`]), its staged body
+/// removed here, before it is answered. Then the export job's permit, the
+/// watcher note and the publication ([`commit_workspace_upload`]); a commit
+/// that fails removes its own temporary.
+///
+/// The answer is the upload's own, under the path its answers name
+/// ([`WorkspaceUploadCommit::named`]): 200 with that path and the file's
+/// size, or its refusal ([`WorkspaceUploadCommit::refusal`]).
 ///
 /// Lock order: the job's lane slot, held since it was admitted; then the
 /// path's lock; then the leaves, the `self_writes` queue's mutex and the
@@ -7976,10 +8592,7 @@ fn commit_disk_upload(
     documents: &crate::path_gate::doc_sessions::DocRegistry,
     staged: StagedUpload,
     path_lock: crate::path_gate::doc_sessions::DiskWriter,
-) -> (
-    chan_workspace::Result<UploadFileResponse>,
-    Option<StagedUpload>,
-) {
+) -> (Response, Option<StagedUpload>) {
     #[cfg(test)]
     upload_commit_hold::run(commit.workspace.root(), &staged.rel);
     // A raw rename would bypass a document's history, and nothing is
@@ -7995,8 +8608,17 @@ fn commit_disk_upload(
         let conflict = chan_workspace::ChanError::WriteConflict {
             current_mtime_ns: None,
         };
-        return (Err(conflict), Some(staged));
+        return (commit.refusal(&staged.rel, &conflict), Some(staged));
     }
+    let held = commit.held.as_deref();
+    if let Some(held) = held.filter(|held| !held.still_resolved()) {
+        // The staged body goes here, on this thread, so nothing of the
+        // upload is left by the time it is answered.
+        drop(staged);
+        drop(path_lock);
+        return (held.changed(), None);
+    }
+    let rel = staged.rel.clone();
     let committed = commit_workspace_upload(
         &commit.workspace,
         &commit.self_writes,
@@ -8005,7 +8627,15 @@ fn commit_disk_upload(
         staged,
     );
     drop(path_lock);
-    (committed, None)
+    let answer = match committed {
+        Ok(upload) => Json(UploadFileResponse {
+            path: commit.named(&upload.path).to_owned(),
+            size: upload.size,
+        })
+        .into_response(),
+        Err(error) => commit.refusal(&rel, &error),
+    };
+    (answer, None)
 }
 
 /// The answer to an upload of `rel` whose admission to its path failed with
@@ -8623,6 +9253,10 @@ struct WorkspaceUploadCommit {
     /// What each admission of the publication admits the path as: the
     /// writer's own ([`WorkspaceUploadWriter`]).
     op: crate::path_gate::Op,
+    /// The directory of the filesystem the upload is held to, the writer's
+    /// own ([`WorkspaceUploadWriter`]); none for an upload that named a
+    /// path of the workspace.
+    held: Option<Arc<HeldDirectory>>,
 }
 
 /// What the tenant says of a replace that would go through a document
@@ -8648,6 +9282,22 @@ enum Tenancy {
 }
 
 impl WorkspaceUploadCommit {
+    /// The path the answers of the upload of `rel` name
+    /// ([`upload_answer_path`]).
+    fn named<'a>(&'a self, rel: &'a str) -> &'a str {
+        upload_answer_path(self.held.as_deref(), rel)
+    }
+
+    /// The answer to the upload of `rel` whose commit, or whose
+    /// publication's admission, failed with `error`
+    /// ([`workspace_upload_refusal`]), under the path the upload's answers
+    /// name and in the spelling it answers in ([`upload_failure`]).
+    fn refusal(&self, rel: &str, error: &chan_workspace::ChanError) -> Response {
+        upload_failure(self.held.as_deref(), rel, error, |error| {
+            workspace_upload_refusal(self.named(rel), error)
+        })
+    }
+
     /// What `tenant` says of an upload admitted through `workspace`; with
     /// no tenant behind the writer, that it serves.
     fn asked(
@@ -12042,6 +12692,7 @@ mod write_tests {
                         drawings: Default::default(),
                         tenant: None,
                         op: crate::path_gate::Op::Upload,
+                        held: None,
                     },
                     destination,
                     field,
@@ -60579,6 +61230,7 @@ mod workspace_upload_ordering_tests {
                 source_w: None,
                 tenant: Some(tenant),
                 op: crate::path_gate::Op::Upload,
+                held: None,
             }
         }
         /// The status, whether a `Retry-After` rides it, and what it says.
@@ -62565,6 +63217,7 @@ mod workspace_upload_ordering_tests {
             source_w: None,
             tenant: None,
             op: crate::path_gate::Op::Upload,
+            held: None,
         };
         let task = runtime.block_on(crate::path_gate::top_level({
             let documents = Arc::clone(&state.doc_sessions);
@@ -66251,9 +66904,9 @@ mod workspace_copy_tests {
 /// admit another tenant minted is answered, and what a request its extractor
 /// rejects leaves behind. No flusher, reconciler or reaper runs on these
 /// tenants, so a tenant's admission log holds what its requests admitted and
-/// nothing else. The read row and the write row, whose resolvers pick one
-/// of several arms, each have a module of their own here, `read_row` and
-/// `write_row`.
+/// nothing else. The read row, the write row and the upload row, whose
+/// resolvers pick one of several arms, each have a module of their own
+/// here, `read_row`, `write_row` and `upload_row`.
 #[cfg(test)]
 mod typed_op_tests {
     use std::sync::Arc;
@@ -67737,5 +68390,953 @@ mod typed_op_tests {
         let response = top_level(ours.workspace.op_resolve_conflict(&ours, own)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(page.session().authority_view().0, "disk\n");
+    }
+
+    /// `POST /api/fs/upload`, whose resolver sends each request down one of
+    /// four arms: an upload into the workspace, admitted at the gate as an
+    /// upload; and, for an upload that names the filesystem root, by where
+    /// the directory it names resolves, a create through the workspace,
+    /// admitted as a create, a refusal, or the external writer, which
+    /// admits nothing.
+    mod upload_row {
+        use std::path::{Path, PathBuf};
+
+        use axum::extract::FromRequest;
+
+        use super::super::workspace_upload_ordering_tests::until_yielding;
+        use super::super::{inside_arm_tenant, upload_commit_hold, FilesystemLocation};
+        use super::*;
+        use crate::extract::Multipart;
+        use crate::path_gate::endpoint::PostFsUpload;
+        use crate::path_gate::files::{PostFsUploadArms, PostFsUploadInput, UploadRootQuery};
+        use crate::path_gate::http::test_support::minted_row;
+        use crate::path_gate::http::Issued;
+        use crate::path_gate::op::{Admit, UploadFile};
+        use crate::path_gate::witness::BranchRecord;
+        use crate::route_authority::{Branch, TenantTable, Verb};
+
+        const UPLOAD: &str = "/api/fs/upload";
+        /// The upload route with the filesystem root named.
+        const FILESYSTEM: &str = "/api/fs/upload?root=filesystem";
+        const BOUNDARY: &str = "upload-row";
+
+        /// One part of a multipart body: its name, the file name it carries,
+        /// if it carries one, and its bytes.
+        type Part<'a> = (&'a str, Option<&'a str>, &'a [u8]);
+
+        /// An upload request to `uri` whose multipart body is `parts`, in
+        /// their order.
+        fn upload_request(uri: &str, parts: &[Part<'_>]) -> Request<Body> {
+            let mut body = Vec::new();
+            for &(name, filename, bytes) in parts {
+                let filename = filename
+                    .map(|filename| format!("; filename=\"{filename}\""))
+                    .unwrap_or_default();
+                let head = format!(
+                    "--{BOUNDARY}\r\n\
+                     Content-Disposition: form-data; name=\"{name}\"{filename}\r\n\r\n"
+                );
+                body.extend_from_slice(head.as_bytes());
+                body.extend_from_slice(bytes);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+            Request::post(uri)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from(body))
+                .expect("request")
+        }
+
+        /// The answer of `state`'s own router to `request`.
+        async fn answer(state: &Arc<AppState>, request: Request<Body>) -> Response {
+            crate::router(Arc::clone(state))
+                .oneshot(request)
+                .await
+                .expect("infallible router")
+        }
+
+        /// The answer of `state`'s own router to an upload to `uri` whose
+        /// body names the directory `dir` and then holds the file `name` of
+        /// `bytes`.
+        async fn upload(
+            state: &Arc<AppState>,
+            uri: &str,
+            dir: &str,
+            name: &str,
+            bytes: &[u8],
+        ) -> Response {
+            let parts = [("dir", None, dir.as_bytes()), ("file", Some(name), bytes)];
+            answer(state, upload_request(uri, &parts)).await
+        }
+
+        /// [`upload`] with the filesystem root named, into the absolute
+        /// directory `dir`.
+        async fn upload_into(
+            state: &Arc<AppState>,
+            dir: &Path,
+            name: &str,
+            bytes: &[u8],
+        ) -> Response {
+            let dir = dir.to_str().expect("a directory with a text spelling");
+            upload(state, FILESYSTEM, dir, name, bytes).await
+        }
+
+        /// The path of `name` in `dir`, as a request that names `dir` spells
+        /// it.
+        fn asked(dir: &Path, name: &str) -> String {
+            dir.join(name).display().to_string()
+        }
+
+        /// The record of the request `issued` names taking `branch` of the
+        /// workspace's upload row.
+        fn took(branch: Branch, issued: Issued) -> BranchRecord {
+            BranchRecord {
+                table: TenantTable::Workspace,
+                verb: Verb::Post,
+                path: UPLOAD,
+                branch,
+                nonce: issued.nonce,
+            }
+        }
+
+        /// A refusal as a test compares it: the status, the JSON body, and
+        /// whether it carries `Retry-After`.
+        async fn refusal(response: Response) -> (StatusCode, Value, bool) {
+            let retry_after = response.headers().contains_key(header::RETRY_AFTER);
+            let status = response.status();
+            (status, body_json(response).await, retry_after)
+        }
+
+        /// The `path_changed` refusal of the upload asked for at `asked`.
+        #[cfg(unix)]
+        fn path_changed(asked: &str) -> (StatusCode, Value, bool) {
+            let body = json!({
+                "error": format!(
+                    "the directory of {asked} changed during the upload; nothing was written"
+                ),
+                "code": "path_changed",
+                "paths": [asked],
+            });
+            (StatusCode::CONFLICT, body, false)
+        }
+
+        /// A step that puts the directory `dir` aside, under the name
+        /// `aside`, with whatever it holds, and leaves at its name a link
+        /// to `to`.
+        #[cfg(unix)]
+        fn swap_for_link(dir: &Path, aside: &Path, to: &Path) -> impl FnOnce() + Send + 'static {
+            let (dir, aside, to) = (dir.to_path_buf(), aside.to_path_buf(), to.to_path_buf());
+            move || {
+                std::fs::rename(&dir, aside).unwrap();
+                std::os::unix::fs::symlink(to, dir).unwrap();
+            }
+        }
+
+        /// An upload that names no root takes the Workspace arm on its row's
+        /// ticket and creates the file through the workspace's upload: the
+        /// gate's whole log is its two admissions, each of the folder's key
+        /// and the path's as an upload, the first one, under which its
+        /// stage opens, then its publication's. The answer names the path
+        /// the workspace has for the file.
+        #[tokio::test]
+        async fn a_workspace_upload_takes_the_workspace_arm_and_admits_as_an_upload_twice() {
+            let (_cfg, root, state) = divert_app();
+            let generation = state.gate.test_generation();
+            let response = upload(&state, UPLOAD, "", "a.bin", b"mine").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let issued = issued(&response);
+            assert!(issued.ticket, "the row holds a ticket");
+            assert_eq!(
+                body_json(response).await,
+                json!({"path": "a.bin", "size": 4})
+            );
+            assert_eq!(read(&root, "a.bin").as_deref(), Some("mine"));
+            let log = state.gate.test_witness();
+            assert_eq!(log.branches(), [took(Branch::Workspace, issued)]);
+            // The root's key, then the path's.
+            let as_upload = admission(Op::Upload, &["", "a.bin"], generation);
+            assert_eq!(
+                admissions(&state),
+                [as_upload.clone(), as_upload],
+                "the first admission, then the publication's"
+            );
+            assert_eq!(log.effects(), []);
+        }
+
+        /// An upload that names the filesystem root and a folder of the
+        /// served workspace takes the FsInside arm on its row's ticket and
+        /// creates the file through the workspace: the gate's whole log is
+        /// its two admissions, each of the folder's key and the path's as a
+        /// create, and none as an upload. The answer names the path as the
+        /// request spelled it, absolute, the file holds the bytes with no
+        /// temporary left beside it, and the upload is noted for the window
+        /// the query names.
+        #[tokio::test]
+        async fn an_inside_upload_creates_through_the_gate_and_answers_its_absolute_path() {
+            let (_cfg, root, state) = divert_app();
+            let sub = root.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let generation = state.gate.test_generation();
+            let uri = format!("{FILESYSTEM}&w=w-1");
+            let response = upload(&state, &uri, sub.to_str().unwrap(), "a.bin", b"mine").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let issued = issued(&response);
+            assert!(issued.ticket, "the row holds a ticket");
+            assert_eq!(
+                body_json(response).await,
+                json!({"path": asked(&sub, "a.bin"), "size": 4})
+            );
+            assert_eq!(read(&root, "sub/a.bin").as_deref(), Some("mine"));
+            assert_eq!(
+                entries_in(&sub),
+                Some(vec!["a.bin".to_owned()]),
+                "the file, and no temporary beside it"
+            );
+            let log = state.gate.test_witness();
+            assert_eq!(log.branches(), [took(Branch::FsInside, issued)]);
+            let create = admission(Op::Create, &["sub", "sub/a.bin"], generation);
+            assert_eq!(
+                admissions(&state),
+                [create.clone(), create],
+                "the first admission, then the publication's: each a create of the folder's \
+                 key and the path's"
+            );
+            assert_eq!(log.effects(), []);
+            assert_eq!(
+                state.self_writes.origin("sub/a.bin"),
+                SelfWriteOrigin::Window("w-1".into()),
+                "the window the query names"
+            );
+        }
+
+        /// The same upload again finds its name taken where its stage would
+        /// open: 409 naming the path as the request spelled it, the file's
+        /// bytes those of the first upload, and no temporary beside it. The
+        /// second upload was admitted once, to open its stage, and never
+        /// for a publication.
+        #[tokio::test]
+        async fn an_inside_upload_of_a_taken_name_is_refused_with_nothing_changed() {
+            let (_cfg, root, state) = divert_app();
+            let sub = root.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let generation = state.gate.test_generation();
+            let first = upload_into(&state, &sub, "a.bin", b"first").await;
+            assert_eq!(first.status(), StatusCode::OK);
+            let second = upload_into(&state, &sub, "a.bin", b"second").await;
+            let issued = issued(&second);
+            assert_eq!(
+                refusal(second).await,
+                (
+                    StatusCode::CONFLICT,
+                    json!({"error": format!("path already exists: {}", asked(&sub, "a.bin"))}),
+                    false,
+                )
+            );
+            assert_eq!(read(&root, "sub/a.bin").as_deref(), Some("first"));
+            assert_eq!(entries_in(&sub), Some(vec!["a.bin".to_owned()]));
+            assert_eq!(
+                state.gate.test_witness().branches_of(issued.nonce),
+                [took(Branch::FsInside, issued)]
+            );
+            let create = admission(Op::Create, &["sub", "sub/a.bin"], generation);
+            assert_eq!(
+                admissions(&state),
+                [create.clone(), create.clone(), create],
+                "the first upload's two admissions, then the second's one"
+            );
+        }
+
+        /// An inside upload whose name another writer takes once its body is
+        /// staged, after its stage found the name free, publishes nothing:
+        /// its publication takes the name only where nothing has it. The
+        /// answer is 409 naming the path as the request spelled it, the
+        /// file that took the name is kept, and no temporary is left.
+        #[tokio::test]
+        async fn an_inside_upload_whose_name_is_taken_before_its_publication_keeps_the_winner() {
+            let (_cfg, root, state) = divert_app();
+            let sub = root.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let target = sub.join("a.bin");
+            upload_commit_hold::set(
+                root.path(),
+                "sub/a.bin",
+                Box::new({
+                    let target = target.clone();
+                    move || std::fs::write(target, b"theirs").unwrap()
+                }),
+            );
+            let response = upload_into(&state, &sub, "a.bin", b"mine").await;
+            assert_eq!(
+                (
+                    refusal(response).await,
+                    std::fs::read(&target).ok(),
+                    entries_in(&sub),
+                ),
+                (
+                    (
+                        StatusCode::CONFLICT,
+                        json!({"error": format!("path already exists: {}", asked(&sub, "a.bin"))}),
+                        false,
+                    ),
+                    Some(b"theirs".to_vec()),
+                    Some(vec!["a.bin".to_owned()]),
+                ),
+                "(the refusal, the file that took the name, the names in the folder)"
+            );
+        }
+
+        /// An inside upload whose folder is put aside and replaced by a link
+        /// once its body is staged, at the start of its commit: the look at
+        /// its directory before its publication finds it resolving
+        /// elsewhere, and the upload answers 409 `path_changed` naming the
+        /// path as the request spelled it. Nothing is published, where the
+        /// link leads or in the folder put aside, whose temporary is gone
+        /// by the answer. The link leads to another folder of the
+        /// workspace, and to a directory outside it.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_inside_upload_whose_parent_became_a_link_is_refused_at_the_recheck() {
+            let outside = TempDir::new().unwrap();
+            for place in ["another folder of the workspace", "a directory outside it"] {
+                let (_cfg, root, state) = divert_app();
+                let sub = root.path().join("sub");
+                let aside = root.path().join("aside");
+                let other = match place {
+                    "a directory outside it" => outside.path().to_path_buf(),
+                    _ => root.path().join("other"),
+                };
+                std::fs::create_dir(&sub).unwrap();
+                std::fs::create_dir_all(&other).unwrap();
+                let generation = state.gate.test_generation();
+                upload_commit_hold::set(
+                    root.path(),
+                    "sub/a.bin",
+                    Box::new(swap_for_link(&sub, &aside, &other)),
+                );
+                let response = upload_into(&state, &sub, "a.bin", b"mine").await;
+                let issued = issued(&response);
+                assert_eq!(
+                    (
+                        std::fs::read_link(&sub).ok(),
+                        refusal(response).await,
+                        entries_in(&aside),
+                        entries_in(&other),
+                    ),
+                    (
+                        Some(other.clone()),
+                        path_changed(&asked(&sub, "a.bin")),
+                        Some(Vec::new()),
+                        Some(Vec::new()),
+                    ),
+                    "{place}: (where the link leads, the refusal, the names in the folder put \
+                     aside, the names where the link leads)"
+                );
+                assert_eq!(
+                    state.gate.test_witness().branches(),
+                    [took(Branch::FsInside, issued)],
+                    "{place}"
+                );
+                let create = admission(Op::Create, &["sub", "sub/a.bin"], generation);
+                assert_eq!(
+                    admissions(&state),
+                    [create.clone(), create],
+                    "{place}: admitted to open its stage and for its publication, which the \
+                     look came before"
+                );
+            }
+        }
+
+        /// An inside upload whose folder is put aside and replaced by a link
+        /// after the upload was classed and before its stage opens, while
+        /// the upload waits for its path's key at its first admission: the
+        /// look at its directory under that admission finds it resolving
+        /// elsewhere, and the upload answers 409 `path_changed` with nothing
+        /// made, no temporary in the folder put aside and none where the
+        /// link leads. It was admitted once and never for a publication.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_inside_upload_whose_parent_became_a_link_before_its_stage_makes_nothing() {
+            let (_cfg, root, state) = divert_app();
+            let sub = root.path().join("sub");
+            let aside = root.path().join("aside");
+            let other = root.path().join("other");
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            let generation = state.gate.test_generation();
+            let key = state.gate.test_hold_key("sub/a.bin").await;
+            let before = state.gate.test_attempts();
+            let request = tokio::spawn({
+                let (state, sub) = (Arc::clone(&state), sub.clone());
+                async move { upload_into(&state, &sub, "a.bin", b"mine").await }
+            });
+            until_yielding("the upload asked the gate", || {
+                request.is_finished() || state.gate.test_attempts() > before
+            })
+            .await;
+            assert!(
+                !request.is_finished(),
+                "the upload waits for its path's key"
+            );
+            swap_for_link(&sub, &aside, &other)();
+            drop(key);
+            let response = request.await.expect("the upload is answered");
+            assert_eq!(
+                (
+                    std::fs::read_link(&sub).ok(),
+                    refusal(response).await,
+                    entries_in(&aside),
+                    entries_in(&other),
+                ),
+                (
+                    Some(other.clone()),
+                    path_changed(&asked(&sub, "a.bin")),
+                    Some(Vec::new()),
+                    Some(Vec::new()),
+                ),
+                "(where the link leads, the refusal, the names in the folder put aside, the \
+                 names where the link leads)"
+            );
+            assert_eq!(
+                admissions(&state),
+                [admission(Op::Create, &["sub", "sub/a.bin"], generation)],
+                "the one admission the look was made under"
+            );
+        }
+
+        /// An upload that names the filesystem root and a directory of
+        /// another registered workspace, its root or a folder of it, takes
+        /// the FsOtherRoot arm and is refused: 409 `upload_in_other_workspace`
+        /// naming the path as the request spelled it, with no `Retry-After`.
+        /// Nothing is written in either workspace, and neither tenant's gate
+        /// admits anything.
+        #[tokio::test]
+        async fn an_upload_into_another_registered_workspace_answers_409_and_writes_nowhere() {
+            let (_cfg, root, ours) = divert_app();
+            let (_their_cfg, their_root, theirs) = divert_app();
+            ours.library.register_workspace(their_root.path()).unwrap();
+            let folder = their_root.path().join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            let log = ours.gate.test_witness();
+            let mut taken = Vec::new();
+            for dir in [their_root.path(), folder.as_path()] {
+                let response = upload_into(&ours, dir, "a.bin", b"mine").await;
+                let issued = issued(&response);
+                assert!(
+                    issued.ticket,
+                    "{}: the row holds a ticket, which this arm leaves unspent",
+                    dir.display()
+                );
+                let path = asked(dir, "a.bin");
+                assert_eq!(
+                    refusal(response).await,
+                    (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "error": format!("{path} is in another workspace; nothing was written"),
+                            "code": "upload_in_other_workspace",
+                            "paths": [path],
+                        }),
+                        false,
+                    ),
+                    "{}",
+                    dir.display()
+                );
+                taken.push(took(Branch::FsOtherRoot, issued));
+                assert_eq!(log.branches(), taken, "{}", dir.display());
+            }
+            assert_eq!(entries_in(root.path()), Some(Vec::new()));
+            assert_eq!(
+                entries_in(their_root.path()),
+                Some(vec!["folder".to_owned()])
+            );
+            assert_eq!(entries_in(&folder), Some(Vec::new()));
+            assert_eq!(admissions(&ours), [], "the refusal admits no path");
+            assert_eq!(admissions(&theirs), [], "no tenant admits for another");
+            assert_eq!(log.effects(), []);
+        }
+
+        /// An upload that names the filesystem root and a directory of no
+        /// registered workspace takes the FsOutside arm: the external writer
+        /// creates the file where the request named it and answers that
+        /// path, the served workspace gains no entry, and the tenant's gate
+        /// admits nothing.
+        #[tokio::test]
+        async fn an_outside_upload_takes_the_external_writer_and_admits_nothing() {
+            let (_cfg, root, state) = divert_app();
+            let outside = TempDir::new().unwrap();
+            let response = upload_into(&state, outside.path(), "a.bin", b"mine").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let issued = issued(&response);
+            assert!(
+                issued.ticket,
+                "the row holds a ticket, which this arm leaves unspent"
+            );
+            assert_eq!(
+                body_json(response).await,
+                json!({"path": asked(outside.path(), "a.bin"), "size": 4})
+            );
+            assert_eq!(
+                std::fs::read(outside.path().join("a.bin")).unwrap(),
+                b"mine"
+            );
+            assert_eq!(entries_in(outside.path()), Some(vec!["a.bin".to_owned()]));
+            assert_eq!(entries_in(root.path()), Some(Vec::new()));
+            let log = state.gate.test_witness();
+            assert_eq!(log.branches(), [took(Branch::FsOutside, issued)]);
+            assert_eq!(admissions(&state), [], "the external writer admits no path");
+            assert_eq!(log.effects(), []);
+        }
+
+        /// An upload rejected before its `file` part was minted and held its
+        /// row's ticket, and writes and admits nothing. A body that is not
+        /// multipart is refused by the body's extractor, before the row's
+        /// resolver runs, on either lane. On the filesystem lane a `file`
+        /// part ahead of the `dir` part is refused by the resolver's read of
+        /// the body, before it classes a directory. Neither takes an arm. On
+        /// the workspace lane a body with no `file` part took the Workspace
+        /// arm, whose operation reads the body, and is refused there.
+        #[tokio::test]
+        async fn an_upload_rejected_before_its_file_part_writes_and_admits_nothing() {
+            let (_cfg, root, state) = divert_app();
+            let outside = TempDir::new().unwrap();
+            let log = state.gate.test_witness();
+            for uri in [UPLOAD, FILESYSTEM] {
+                let request = Request::post(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .expect("request");
+                let response = answer(&state, request).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+                assert!(
+                    issued(&response).ticket,
+                    "{uri}: the request held its row's ticket when its body was refused"
+                );
+                assert_eq!(
+                    body_json(response).await,
+                    json!({"error": "the multipart request has no valid boundary"}),
+                    "{uri}"
+                );
+            }
+
+            let dir = outside.path().to_str().unwrap();
+            let file_first = [
+                ("file", Some("a.bin"), &b"mine"[..]),
+                ("dir", None, dir.as_bytes()),
+            ];
+            let response = answer(&state, upload_request(FILESYSTEM, &file_first)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(issued(&response).ticket);
+            assert_eq!(
+                body_json(response).await,
+                json!({"error": "`dir` must precede the streaming `file` part"})
+            );
+            assert_eq!(log.branches(), [], "none of these took an arm");
+
+            let no_file: [Part<'_>; 1] = [("dir", None, &b""[..])];
+            let response = answer(&state, upload_request(UPLOAD, &no_file)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let issued = issued(&response);
+            assert!(issued.ticket);
+            assert_eq!(
+                body_json(response).await,
+                json!({"error": "missing `file` part in multipart body"})
+            );
+            assert_eq!(log.branches(), [took(Branch::Workspace, issued)]);
+
+            assert_eq!(admissions(&state), [], "a rejected upload admits nothing");
+            assert_eq!(entries_in(root.path()), Some(Vec::new()));
+            assert_eq!(entries_in(outside.path()), Some(Vec::new()));
+        }
+
+        /// An upload its resolver refuses held its row's ticket and took no
+        /// arm: a query that holds a `draft_id`, an export job's id that is
+        /// not text, an export job that is not active, and the filesystem
+        /// root named for an export job's upload. Each leaves no branch
+        /// record, admits nothing and writes nothing.
+        #[tokio::test]
+        async fn an_upload_its_resolver_refuses_takes_no_arm() {
+            let (_cfg, root, state) = divert_app();
+            let (job, _reply, _progress) = state.window_bus.register_export("out.pdf".into());
+            let log = state.gate.test_witness();
+            let parts = [
+                ("dir", None, &b""[..]),
+                ("file", Some("a.bin"), &b"mine"[..]),
+            ];
+            for (uri, export, status, said) in [
+                (
+                    "/api/fs/upload?draft_id=d-1",
+                    None,
+                    StatusCode::BAD_REQUEST,
+                    "draft and filesystem identities cannot be used through this workspace \
+                     mutation",
+                ),
+                (
+                    UPLOAD,
+                    Some(&b"\xff"[..]),
+                    StatusCode::BAD_REQUEST,
+                    "invalid export job id",
+                ),
+                (
+                    UPLOAD,
+                    Some(&b"gone"[..]),
+                    StatusCode::NOT_FOUND,
+                    "export job is no longer active",
+                ),
+                (
+                    FILESYSTEM,
+                    Some(job.as_bytes()),
+                    StatusCode::BAD_REQUEST,
+                    "export uploads target the workspace",
+                ),
+            ] {
+                let mut request = upload_request(uri, &parts);
+                if let Some(export) = export {
+                    request.headers_mut().insert(
+                        "x-chan-export-job",
+                        header::HeaderValue::from_bytes(export).expect("a header value"),
+                    );
+                }
+                let response = answer(&state, request).await;
+                assert_eq!(response.status(), status, "{said}");
+                let issued = issued(&response);
+                assert!(
+                    issued.ticket,
+                    "{said}: the request held its row's ticket when it was refused"
+                );
+                assert_eq!(body_json(response).await["error"], said);
+                assert_eq!(log.branches_of(issued.nonce), [], "{said}");
+            }
+            assert_eq!(log.branches(), [], "a refused upload takes no arm");
+            assert_eq!(admissions(&state), [], "a refused upload admits nothing");
+            assert_eq!(entries_in(root.path()), Some(Vec::new()));
+        }
+
+        /// The admit of an upload of `a.bin` to the root that a real request
+        /// to `state`'s upload row yields through the row's own resolver,
+        /// on a multipart body read as the route's handler reads one.
+        async fn upload_admit(state: &Arc<AppState>) -> Admit<UploadFile> {
+            let parts = [
+                ("dir", None, &b""[..]),
+                ("file", Some("a.bin"), &b"mine"[..]),
+            ];
+            let row = minted_row::<PostFsUpload>(state, UPLOAD).await;
+            let multipart = Multipart::from_request(upload_request(UPLOAD, &parts), &())
+                .await
+                .expect("a multipart body");
+            let input = PostFsUploadInput {
+                query: UploadRootQuery::default(),
+                headers: HeaderMap::new(),
+                multipart,
+            };
+            match row.resolve(input).await {
+                PostFsUploadArms::Workspace(admit) => admit,
+                _ => panic!("an upload that names no root takes the Workspace arm"),
+            }
+        }
+
+        /// Two tenants in one generation: an upload's admit one minted,
+        /// handed to the other's operation, is refused as an invariant
+        /// broken, with nothing admitted and nothing written in either
+        /// workspace. The tenant's own admit, minted the same way, creates
+        /// the file.
+        #[tokio::test]
+        async fn an_upload_refuses_an_admit_another_tenant_minted() {
+            let (_cfg, root, ours) = divert_app();
+            let (_their_cfg, their_root, theirs) = divert_app();
+            assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+            let foreign = upload_admit(&theirs).await;
+            let response = top_level(ours.workspace.op_upload_file(&ours, foreign)).await;
+            assert_identity_refused(response).await;
+            assert_eq!(entries_in(root.path()), Some(Vec::new()));
+            assert_eq!(entries_in(their_root.path()), Some(Vec::new()));
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+
+            let own = upload_admit(&ours).await;
+            let response = top_level(ours.workspace.op_upload_file(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(read(&root, "a.bin").as_deref(), Some("mine"));
+        }
+
+        /// The admit of an upload classed inside a tenant's workspace never
+        /// leaves that tenant's resolver, so a test names the tenant whose
+        /// operation takes it. Two tenants in one generation, each with the
+        /// folder the upload names: the admit a real request to one minted,
+        /// handed with the request's live part to the other's operation, is
+        /// refused as an invariant broken, with nothing admitted and nothing
+        /// written in either workspace. The same request with no tenant
+        /// named runs its own tenant's operation, which creates the file.
+        #[tokio::test]
+        async fn an_inside_upload_refuses_an_admit_another_tenant_minted() {
+            let (_cfg, root, ours) = divert_app();
+            let (_their_cfg, their_root, theirs) = divert_app();
+            assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+            let our_sub = root.path().join("sub");
+            let their_sub = their_root.path().join("sub");
+            std::fs::create_dir(&our_sub).unwrap();
+            std::fs::create_dir(&their_sub).unwrap();
+            inside_arm_tenant::set(their_root.path(), "sub/a.bin", Arc::clone(&ours));
+            let response = upload_into(&theirs, &their_sub, "a.bin", b"mine").await;
+            let issued = issued(&response);
+            assert_identity_refused(response).await;
+            assert_eq!(
+                theirs.gate.test_witness().branches(),
+                [took(Branch::FsInside, issued)],
+                "the request took the arm on the row of the tenant it was sent to"
+            );
+            assert_eq!(entries_in(&our_sub), Some(Vec::new()));
+            assert_eq!(entries_in(&their_sub), Some(Vec::new()));
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+
+            let response = upload_into(&theirs, &their_sub, "a.bin", b"mine").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(std::fs::read(their_sub.join("a.bin")).unwrap(), b"mine");
+            assert_eq!(entries_in(&our_sub), Some(Vec::new()));
+            assert_eq!(admissions(&ours), []);
+        }
+
+        /// The workspace holds the bytes of an upload bound for a name of
+        /// editable text to UTF-8, which the external writer does for no
+        /// name. So an inside upload of bytes that are not UTF-8 under such
+        /// a name is refused, 415 naming the path as the request spelled
+        /// it, with nothing created and no temporary left. The same bytes
+        /// under a name that is not text are created, text under the text
+        /// name is created, and outside every workspace the external writer
+        /// creates the upload the workspace refused.
+        #[tokio::test]
+        async fn an_inside_upload_of_bytes_that_are_not_text_under_a_text_name_is_refused() {
+            let (_cfg, root, state) = divert_app();
+            let sub = root.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let outside = TempDir::new().unwrap();
+            let not_text: &[u8] = &[0xff, 0xfe, 0xfd];
+            for name in ["note.md", "notes.txt", "script.py"] {
+                let response = upload_into(&state, &sub, name, not_text).await;
+                assert_eq!(
+                    refusal(response).await,
+                    (
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        json!({"error": format!(
+                            "io error: refusing to write non-UTF-8 bytes to editable text file: {}",
+                            asked(&sub, name)
+                        )}),
+                        false,
+                    ),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                entries_in(&sub),
+                Some(Vec::new()),
+                "nothing was created, and no temporary is left"
+            );
+
+            let mut created = Vec::new();
+            for (dir, name, bytes) in [
+                (sub.as_path(), "blob.bin", not_text),
+                (sub.as_path(), "note.md", &b"text\n"[..]),
+                (outside.path(), "note.md", not_text),
+            ] {
+                let response = upload_into(&state, dir, name, bytes).await;
+                created.push((response.status(), std::fs::read(dir.join(name)).ok()));
+            }
+            assert_eq!(
+                created,
+                [
+                    (StatusCode::OK, Some(not_text.to_vec())),
+                    (StatusCode::OK, Some(b"text\n".to_vec())),
+                    (StatusCode::OK, Some(not_text.to_vec())),
+                ],
+                "(the status, the file) of the bytes under a name that is not text, of text \
+                 under the text name, and of the bytes under the text name outside every \
+                 workspace"
+            );
+        }
+
+        /// The workspace publishes no create over a path a document still
+        /// holds, and the external writer knows no document. So an inside
+        /// upload to the name of a live document whose file is gone is
+        /// refused once its body is staged: 409 `write_conflict` in a
+        /// sentence naming the path as the request spelled it, with nothing
+        /// created and the document's text as it was. Its staged body is
+        /// removed by a lane worker, in that worker's time.
+        #[tokio::test]
+        async fn an_inside_upload_over_a_live_document_whose_file_is_gone_is_refused() {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let sub = root.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            workspace.write_text("sub/note.md", "theirs\n").unwrap();
+            let page = state
+                .doc_sessions
+                .attach(&workspace, "sub/note.md", "win-1", None)
+                .await
+                .unwrap();
+            std::fs::remove_file(sub.join("note.md")).unwrap();
+            let response = upload_into(&state, &sub, "note.md", b"mine\n").await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let answer = body_json(response).await;
+            assert_eq!(
+                (&answer["code"], &answer["error"]),
+                (
+                    &json!("write_conflict"),
+                    &json!(format!(
+                        "{} changed on disk while the upload was received; what is there now \
+                         was kept and the upload did not complete",
+                        asked(&sub, "note.md")
+                    )),
+                )
+            );
+            until_yielding("the upload's staged body is removed", || {
+                entries_in(&sub) == Some(Vec::new())
+            })
+            .await;
+            assert_eq!(page.session().authority_view().0, "theirs\n");
+        }
+
+        /// What a classification answered, as a test compares it: the location,
+        /// the directory as asked, the directory as resolved, and the leaf.
+        type Classified = (FilesystemLocation, PathBuf, PathBuf, String);
+
+        async fn classified(state: &Arc<AppState>, dir: &Path, filename: &str) -> Classified {
+            let (location, upload) = state
+                .workspace
+                .classify_filesystem_upload(dir.to_str().unwrap(), filename)
+                .await
+                .unwrap();
+            (
+                location,
+                upload.requested_dir,
+                upload.resolved_dir,
+                upload.leaf,
+            )
+        }
+
+        fn inside(rel: &str) -> FilesystemLocation {
+            FilesystemLocation::Inside { rel: rel.into() }
+        }
+
+        /// The served workspace's own directories classify as inside it, in the
+        /// spelling the workspace keys on: its root, a folder of it, and a
+        /// folder that is registered as a workspace of its own, since the
+        /// serving tenant is ruled out before the registry is asked. The leaf
+        /// is the uploaded name's last segment.
+        #[tokio::test]
+        async fn filesystem_upload_classifies_the_workspace_and_its_folders_as_inside() {
+            let (_cfg, root, state) = crate::routes::tests::served_state();
+            let folder = root.path().join("folder");
+            let nested = root.path().join("nested");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir(&nested).unwrap();
+            state.library.register_workspace(&nested).unwrap();
+            let mut answers = Vec::new();
+            let mut expected = Vec::new();
+            for (dir, rel) in [
+                (root.path(), "leaf.bin"),
+                (folder.as_path(), "folder/leaf.bin"),
+                (nested.as_path(), "nested/leaf.bin"),
+            ] {
+                answers.push(classified(&state, dir, "sent/leaf.bin").await);
+                expected.push((
+                    inside(rel),
+                    dir.to_path_buf(),
+                    dir.canonicalize().unwrap(),
+                    "leaf.bin".to_string(),
+                ));
+            }
+            assert_eq!(answers, expected);
+        }
+
+        /// A link classifies by where it resolves, in both directions: one
+        /// outside the workspace that leads into it is inside, at the path the
+        /// workspace has for the directory, and one inside the workspace that
+        /// leads out of it is outside. Each keeps the directory as asked beside
+        /// the directory as resolved.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn filesystem_upload_classifies_a_link_by_where_it_resolves() {
+            use std::os::unix::fs::symlink;
+
+            let (_cfg, root, state) = crate::routes::tests::served_state();
+            let outside = tempfile::tempdir().unwrap();
+            let folder = root.path().join("folder");
+            let into = outside.path().join("into");
+            let out = root.path().join("out");
+            std::fs::create_dir(&folder).unwrap();
+            symlink(&folder, &into).unwrap();
+            symlink(outside.path(), &out).unwrap();
+            assert_eq!(
+                [
+                    classified(&state, &into, "x").await,
+                    classified(&state, &out, "x").await,
+                ],
+                [
+                    (
+                        inside("folder/x"),
+                        into.clone(),
+                        folder.canonicalize().unwrap(),
+                        "x".to_string(),
+                    ),
+                    (
+                        FilesystemLocation::Outside,
+                        out.clone(),
+                        outside.path().canonicalize().unwrap(),
+                        "x".to_string(),
+                    ),
+                ]
+            );
+        }
+
+        /// A directory outside the served workspace is in another registered
+        /// workspace when the library has a row for a root above it or at it,
+        /// and outside every workspace otherwise.
+        #[tokio::test]
+        async fn filesystem_upload_classifies_another_registered_workspace_apart_from_outside() {
+            let (_cfg, _root, state) = crate::routes::tests::served_state();
+            let outside = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            state.library.register_workspace(other.path()).unwrap();
+            let folder = other.path().join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            let mut answers = Vec::new();
+            for dir in [outside.path(), other.path(), folder.as_path()] {
+                answers.push(classified(&state, dir, "x").await.0);
+            }
+            assert_eq!(
+                answers,
+                [
+                    FilesystemLocation::Outside,
+                    FilesystemLocation::OtherRoot,
+                    FilesystemLocation::OtherRoot,
+                ],
+                "(outside every workspace, another workspace's root, a folder of it)"
+            );
+        }
+
+        /// The classification resolves its directory on the blocking pool, not
+        /// on the runtime thread that serves the request.
+        #[test]
+        fn filesystem_upload_resolves_its_directory_on_the_blocking_pool() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (_cfg, root, state) = crate::routes::tests::served_state();
+                let (location, _upload) = crate::state::test_support::assert_uses_blocking_pool(
+                    state
+                        .workspace
+                        .classify_filesystem_upload(root.path().to_str().unwrap(), "x"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(location, inside("x"));
+            });
+        }
     }
 }

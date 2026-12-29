@@ -5,11 +5,12 @@
 //! [`crate::path_gate::files`]. A route whose row runs one typed operation
 //! has its handler here: it takes the row's context and what the request
 //! carries, binds the latter to the row's admit and hands the admit to the
-//! tenant's operation. So have the read and the write of `/api/fs/{*path}`,
-//! whose rows have several arms: each handler hands what its request
-//! carries to its row's resolver and runs the arm the resolver picked. This
-//! module re-exports the other handlers, and the items other routes call
-//! there, under the names the routes use.
+//! tenant's operation. So have the read and the write of `/api/fs/{*path}`
+//! and the upload to `/api/fs/upload`, whose rows have several arms: each
+//! handler hands what its request carries to its row's resolver and runs
+//! the arm the resolver picked, or answers what the resolver ran. This
+//! module re-exports the items other routes call there, under the names the
+//! routes use.
 
 use std::{convert::Infallible, sync::Arc};
 
@@ -24,8 +25,9 @@ use tokio::sync::mpsc;
 use crate::error::{err, err_code, err_from, err_state, refused_read};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
 use crate::path_gate::files::{
-    ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput, PutFsPathArms,
-    PutFsPathInput, ReadFileQuery, WriteFileQuery,
+    ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput, PostFsUploadArms,
+    PostFsUploadInput, PutFsPathArms, PutFsPathInput, ReadFileQuery, UploadRootQuery,
+    WriteFileQuery,
 };
 use crate::path_gate::read::{ReadRefused, WorkspaceReadView};
 use crate::path_gate::{endpoint, Row, TenantWorkspace};
@@ -33,7 +35,6 @@ use crate::routes::run_blocking;
 use crate::self_writes::LiveAuthority;
 use crate::state::AppState;
 
-pub use crate::path_gate::files::api_upload_file;
 pub(crate) use crate::path_gate::files::{
     admit_create, create_folder_keys, document_writer, draft_event, editors_closing,
     editors_frozen_response, held_preconditions, look_at_folders, make_folders, replace_held,
@@ -1614,6 +1615,31 @@ pub async fn api_read_file(
             crate::routes::transfer::filesystem_download_response(&state, &path, &headers).await
         }
         GetFsPathArms::Refused(refusal) => refusal,
+    }
+}
+
+/// `POST /api/fs/upload`: the request's query, its headers and its multipart
+/// body go to the row's resolver. An upload into the workspace is run by
+/// [`TenantWorkspace::op_upload_file`] on the admit that holds what the
+/// request carried. An upload that names the filesystem root
+/// (`root=filesystem`) is run or refused inside the resolver, which reads
+/// the directory the body names to say where the upload lands, and this
+/// answers what the resolver answered.
+pub async fn api_upload_file(
+    row: Row<endpoint::PostFsUpload>,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<UploadRootQuery>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    let input = PostFsUploadInput {
+        query,
+        headers,
+        multipart,
+    };
+    match row.resolve(input).await {
+        PostFsUploadArms::Workspace(admit) => state.workspace.op_upload_file(&state, admit).await,
+        PostFsUploadArms::Filesystem(answer) | PostFsUploadArms::Refused(answer) => answer,
     }
 }
 

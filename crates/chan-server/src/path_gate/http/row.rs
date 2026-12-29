@@ -229,6 +229,42 @@ impl sealed::Bound for PutFsPath {
 
 impl Endpoint for PutFsPath {}
 
+/// `POST /api/fs/upload` on a workspace tenant. Two of its arms run a typed
+/// operation, so its row holds a ticket.
+pub(crate) struct PostFsUpload(());
+
+impl sealed::Bound for PostFsUpload {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/fs/upload",
+        },
+    )];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostFsUpload {}
+
+/// `POST /api/fs/upload` on a terminal tenant. None of its arms runs a typed
+/// operation, so its row holds no ticket.
+pub(crate) struct PostTerminalFsUpload(());
+
+impl sealed::Bound for PostTerminalFsUpload {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Terminal,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/fs/upload",
+        },
+    )];
+    const SINGLE: Option<OpId> = None;
+    type Ticket = ();
+}
+
+impl Endpoint for PostTerminalFsUpload {}
+
 /// `POST /api/index/rebuild` on a workspace tenant.
 pub(crate) struct PostIndexRebuild(());
 
@@ -953,6 +989,8 @@ mod tests {
             resolving::<GetTerminalFsPath>("GetTerminalFsPath"),
             resolving::<GetFsPath>("GetFsPath"),
             resolving::<PutFsPath>("PutFsPath"),
+            resolving::<PostFsUpload>("PostFsUpload"),
+            resolving::<PostTerminalFsUpload>("PostTerminalFsUpload"),
             claim::<PostReportsEnable>("PostReportsEnable"),
             claim::<PostReportsDisable>("PostReportsDisable"),
             claim::<PatchScreensaverState>("PatchScreensaverState"),
