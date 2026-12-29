@@ -2315,6 +2315,153 @@ impl SidecarStore {
         Outcome::Done(())
     }
 
+    /// Replace the record `rel` names, which must hold exactly `prior`,
+    /// with exactly `next`, and make all of it durable. Nothing is unlinked:
+    /// the name holds a whole record at every instant, `prior` until one
+    /// rename gives it `next`.
+    ///
+    /// In this order: the walk that follows no link must reach the
+    /// record's directory, and makes none; `next` longer than the store's
+    /// bound is refused; `next` is written to a temporary made in the very
+    /// directory the walk opened, which is synced (`sync_all`); the name is
+    /// opened once in that directory, without following a link and as a
+    /// regular file, and read through that one handle, which must show
+    /// exactly `prior` and is closed before anything else is done; the
+    /// temporary is renamed over the name; the record's directory is
+    /// synced, then every directory above it up to the store's root, which
+    /// must still be the directories above it afterwards (on Unix; off Unix
+    /// a directory sync is no call and nothing above is opened); and the
+    /// path, walked again without following a link, must still name that
+    /// directory, and the name, read strictly, must hold exactly `next`.
+    /// The read of `prior` and the rename are two calls, so a file put at
+    /// the name between them is replaced unseen.
+    ///
+    /// `Done`: every step succeeded. `NotDone`: the failure came before the
+    /// rename, so the name holds what it held, and the temporary is
+    /// removed; a name that holds anything but exactly `prior` in a regular
+    /// file, nothing included, is refused (`ChanError::WriteConflict`, or
+    /// `ChanError::SpecialFile` for an entry that is no regular file).
+    /// `Unknown`: the rename failed, or a later step did, so the name may
+    /// hold either record, with nothing saying `next` would survive a
+    /// crash.
+    pub(crate) fn replace_checked(&self, rel: &str, prior: &[u8], next: &[u8]) -> Outcome<()> {
+        use io::Write as _;
+
+        let path = match fs_ops::validate_rel(rel) {
+            Ok(path) => path,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let (dirs, leaf) = match split_leaf(&path) {
+            Ok(split) => split,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let parent = match self.walk_existing(&dirs) {
+            Ok(Reach::Whole { dir, .. }) => dir,
+            Ok(Reach::Short { .. }) => {
+                return Outcome::NotDone(ChanError::NotFound(format!(
+                    "the directory of sidecar record {rel}"
+                )))
+            }
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let limit = self.fs.transfer_max_bytes();
+        let size = u64::try_from(next.len()).unwrap_or(u64::MAX);
+        if size > limit {
+            return Outcome::NotDone(ChanError::WriteTooLarge {
+                kind: "bytes",
+                size,
+                limit,
+            });
+        }
+        let failed = |error: io::Error, doing: &str| {
+            ChanError::io_with_context(error, format!("{doing} sidecar record {rel}"))
+        };
+        let staged =
+            fs_ops::AtomicWriteTemp::new(&*parent, fs_ops::AtomicWriteDestination::Replace)
+                .and_then(|mut tmp| {
+                    tmp.as_file_mut().write_all(next)?;
+                    Ok(tmp)
+                });
+        let tmp = match staged {
+            Ok(tmp) => tmp,
+            Err(error) => return Outcome::NotDone(failed(error, "staging")),
+        };
+        if let Err(error) = reach!(self.root(), rel, SwapTempSync)
+            .map_err(ChanError::from)
+            .and_then(|()| fs_ops::sync_temp(tmp.as_file()))
+        {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "syncing the temporary of sidecar record {rel}: {error}"
+            )));
+        }
+        if let Err(error) = reach!(self.root(), rel, SwapReread) {
+            return Outcome::NotDone(failed(error, "reading"));
+        }
+        // The handle lives in the closure alone: it is closed before the
+        // rename, which a file still open at the name can refuse.
+        let holds_prior = open_regular(&parent, leaf, rel).and_then(|file| {
+            let Some(mut file) = file else {
+                return Ok(false);
+            };
+            // One byte past the bytes expected tells a longer file apart
+            // without reading more of it.
+            let bound = u64::try_from(prior.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            let mut read = Vec::new();
+            io::Read::read_to_end(&mut io::Read::take(&mut file, bound), &mut read)
+                .map_err(|error| failed(error, "reading"))?;
+            Ok(read == prior)
+        });
+        match holds_prior {
+            Ok(true) => {}
+            Ok(false) => {
+                return Outcome::NotDone(ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                })
+            }
+            Err(error) => return Outcome::NotDone(error),
+        }
+        if let Err(error) =
+            reach!(self.root(), rel, SwapRename).and_then(|()| fs_ops::publish_cache(tmp, leaf))
+        {
+            return Outcome::Unknown(failed(error, "replacing"));
+        }
+        if let Err(error) = reach!(self.root(), rel, SwapDirSync)
+            .map_err(ChanError::from)
+            .and_then(|()| fs_ops::sync_dir_observed(&parent))
+        {
+            return Outcome::Unknown(ChanError::Io(format!(
+                "syncing the directory of sidecar record {rel}: {error}"
+            )));
+        }
+        if let Err(error) = reach!(self.root(), rel, SwapClimbSync) {
+            return Outcome::Unknown(failed(error, "syncing the directories above"));
+        }
+        #[cfg(unix)]
+        {
+            let top = self.fs.climb_top();
+            let climbed = fs_ops::sync_climb_to(&parent, top, &path)
+                .and_then(|synced| fs_ops::climb_still_meets(&parent, top, &synced, &path));
+            if let Err(error) = climbed {
+                return Outcome::Unknown(error);
+            }
+        }
+        if let Err(error) = reach!(self.root(), rel, SwapEnd) {
+            return Outcome::Unknown(failed(error, "reading back"));
+        }
+        if !self.still_named(&dirs, &parent) {
+            return Outcome::Unknown(moved_away(rel));
+        }
+        match self.read_strict(rel, size) {
+            Ok(StrictRead::Bytes(held)) if held == next => Outcome::Done(()),
+            Ok(_) => Outcome::Unknown(ChanError::Io(format!(
+                "sidecar record {rel} does not hold the bytes its replacement gave its name"
+            ))),
+            Err(error) => Outcome::Unknown(error),
+        }
+    }
+
     /// Set the regular file `from` names aside by a verified copy at `to`,
     /// leaving `from` where it is, and answer the store-relative name the
     /// copy has. A caller that sets a file aside removes `from` afterwards,
@@ -2803,6 +2950,27 @@ pub mod stages {
         /// is removed, named by the record. A failure here removes nothing;
         /// the read's and the removal's own stages follow.
         DropReread,
+        /// A checked replacement's sync of its temporary, every byte of the
+        /// new record written and the name not yet read, named by the
+        /// record. A failure here replaces nothing.
+        SwapTempSync,
+        /// A checked replacement's read of what its name holds, through one
+        /// handle, before anything is replaced, named by the record. A
+        /// failure here replaces nothing.
+        SwapReread,
+        /// A checked replacement's rename of its temporary over the
+        /// record's name, the handle that read the name closed, named by
+        /// the record.
+        SwapRename,
+        /// A checked replacement's sync of the record's directory, named by
+        /// the record.
+        SwapDirSync,
+        /// A checked replacement's sync of the directories above the
+        /// record's own, up to the store's root, named by the record.
+        SwapClimbSync,
+        /// A checked replacement's end, the record and its directories
+        /// synced and its name not yet read back, named by the record.
+        SwapEnd,
     }
 
     type Observer = Arc<dyn Fn(&Path, &str, Stage) -> io::Result<()> + Send + Sync>;

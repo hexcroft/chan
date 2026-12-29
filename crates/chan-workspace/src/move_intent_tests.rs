@@ -2,6 +2,7 @@ use super::*;
 use crate::error::ChanError;
 use crate::library::Library;
 use crate::move_hooks::{self, Point, Transition};
+use crate::move_kill_tests::{self, Fail, KillAt, Scope};
 use crate::sidecar_store::stages::{self, Stage};
 use std::io;
 use std::sync::Mutex;
@@ -10,7 +11,7 @@ use std::sync::Mutex;
 // code with the encoder: each is what a correct encoder must write.
 
 /// An open record of one file's move on ext4, its one source a dirty document.
-const OPEN_FILE: &str = r#"{"format":1,"intent_id":"000102030405060708090a0b0c0d0e0f","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"44c85bc0673f014c5b897c3da6bd9d0202c67305ce16996fa5f98aa0911bb4c3"}"#;
+pub(crate) const OPEN_FILE: &str = r#"{"format":1,"intent_id":"000102030405060708090a0b0c0d0e0f","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"44c85bc0673f014c5b897c3da6bd9d0202c67305ce16996fa5f98aa0911bb4c3"}"#;
 
 /// A held envelope over that record: one private name owed, no path.
 const HELD_DEBT: &str = r#"{"format":1,"open":{"format":1,"intent_id":"000102030405060708090a0b0c0d0e0f","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"44c85bc0673f014c5b897c3da6bd9d0202c67305ce16996fa5f98aa0911bb4c3"},"private_pending":[{"path":"notes/.chan-write-new-1f-0000000000000007","role":"private_leaf","witness":null}],"paths":[],"sha256":"2b05992e80d41bba40016be539281c86561ad58de049b6656868191734d1d727"}"#;
@@ -36,7 +37,7 @@ const HELD_PATHS: &str = r#"{"format":1,"open":{"format":1,"intent_id":"10111213
 /// The one file's record with its digest right and no source for its document.
 const OPEN_UNSOURCED: &str = r#"{"format":1,"intent_id":"a0a1a2a3a4a5a6a7a8a9aaabacadaeaf","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"729ca3f6aa17c7941bf161c3ed4a9b6a327dacf048ebcdf2d1f472644bb8e651"}"#;
 
-const OPEN_FILE_ID: &str = "000102030405060708090a0b0c0d0e0f";
+pub(crate) const OPEN_FILE_ID: &str = "000102030405060708090a0b0c0d0e0f";
 const OPEN_EXT4_ID: &str = "101112131415161718191a1b1c1d1e1f";
 const DONE_ID: &str = "505152535455565758595a5b5c5d5e5f";
 const OPEN_FILE_DIGEST: &str = "44c85bc0673f014c5b897c3da6bd9d0202c67305ce16996fa5f98aa0911bb4c3";
@@ -948,6 +949,33 @@ fn move_intents_refuse_unknown_duplicate_misplaced_or_rehashed_keys() {
                 draft.sha256 = draft.sha256.to_uppercase();
             }),
             "a digest is not 64 lowercase hex digits",
+        ),
+        (
+            "a path held twice, each time to another place and phase",
+            refused_held(HELD_PATHS, |wire| {
+                let mut again = wire.paths[1].clone();
+                again.new_path = "archive/c.excalidraw".to_string();
+                again.phase = HeldPhase::Released;
+                wire.paths.push(again);
+            }),
+            "a path is held twice",
+        ),
+        (
+            "a private name owed twice, each time in another role",
+            refused_held(HELD_PATHS, |wire| {
+                let mut again = wire.private_pending[0].clone();
+                again.role = PrivateRole::PrivateLeaf;
+                again.witness = None;
+                wire.private_pending.push(again);
+            }),
+            "a private name is owed twice",
+        ),
+        (
+            "a pending path that records a draft",
+            refused_held(HELD_PATHS, |wire| {
+                wire.paths[1].draft = wire.paths[0].draft.clone();
+            }),
+            "a pending path records a draft",
         ),
         (
             "more bytes than a record may have",
@@ -2291,4 +2319,995 @@ fn a_file_that_takes_the_open_name_after_its_read_holds_the_decision() {
         assert_eq!(bytes_at(&fixture, &held).as_ref(), Some(&released.bytes));
         assert_eq!(reached, [stage(Stage::UnlinkDirSync, "moves")]);
     }
+}
+
+// ---- the held transitions
+
+/// The stages of a checked replacement.
+const REPLACEMENT: [Stage; 6] = [
+    Stage::SwapTempSync,
+    Stage::SwapReread,
+    Stage::SwapRename,
+    Stage::SwapDirSync,
+    Stage::SwapClimbSync,
+    Stage::SwapEnd,
+];
+
+/// The path the golden envelope with paths holds retiring.
+const RETIRING_PATH: &str = "notes/a.md";
+
+/// The path the golden envelope with paths holds pending.
+const PENDING_PATH: &str = "notes/b.excalidraw";
+
+/// The private name the golden envelope with paths owes.
+const PROBE_PATH: &str = "archive/.chan-write-new-1f-000000000000000a";
+
+/// The draft the pending path of the golden envelope is retired with.
+fn scene_draft() -> HeldDraft {
+    HeldDraft {
+        name: "b (recovered).excalidraw".to_string(),
+        id: format!("v1:{}", hex(&sha(b"a draft's lifetime"))),
+        len: 2,
+        sha256: sha(b"{}"),
+    }
+}
+
+/// The envelope `bytes` spell once `change` is made to its values and its
+/// digest taken afresh, which must decode.
+fn changed(bytes: &[u8], change: impl FnOnce(&mut HeldWire)) -> HeldMove {
+    let mut wire: HeldWire = serde_json::from_slice(bytes).unwrap();
+    change(&mut wire);
+    wire.sha256 = digest_of(&HeldValues(&wire)).unwrap();
+    match decode_held(&encode(&wire).unwrap()) {
+        Decoded::Record(held) => held,
+        Decoded::Malformed(why) => panic!("the changed envelope is malformed: {why}"),
+    }
+}
+
+/// The envelope `held` as another owner wrote it meanwhile: the same
+/// length, so that only its bytes tell the two apart.
+fn another_owners(held: &HeldMove) -> Vec<u8> {
+    let other = changed(&held.bytes, |wire| {
+        wire.open.created_at += 1;
+        wire.open.sha256 = digest_of(&IntentValues(&wire.open)).unwrap();
+    });
+    assert_eq!(other.bytes.len(), held.bytes.len());
+    assert_ne!(other.bytes, held.bytes);
+    other.bytes
+}
+
+/// One step of a held envelope.
+struct Step {
+    what: &'static str,
+    /// The envelope the step starts from.
+    from: HeldMove,
+    /// The envelope the step must write, made from the values of `from`
+    /// with no call of the store.
+    to: HeldMove,
+    take: fn(&MoveStore, &HeldMove) -> Outcome<HeldMove>,
+    durable: Transition,
+}
+
+/// The three steps of the golden envelope with paths, each from where the
+/// one before it ends: its pending path retires with a draft, its other
+/// path, already retiring, is released, and the private name it owes is
+/// cleared.
+fn steps() -> [Step; 3] {
+    let start = envelope(HELD_PATHS);
+    let advanced = changed(&start.bytes, |wire| {
+        let draft = scene_draft();
+        wire.paths[1].phase = HeldPhase::Retiring;
+        wire.paths[1].draft = Some(DraftWire {
+            name: draft.name,
+            id: draft.id,
+            len: draft.len,
+            sha256: hex(&draft.sha256),
+        });
+    });
+    let released = changed(&advanced.bytes, |wire| {
+        wire.paths[0].phase = HeldPhase::Released;
+    });
+    let cleared = changed(&released.bytes, |wire| wire.private_pending.clear());
+    [
+        Step {
+            what: "a pending path retires",
+            from: start,
+            to: advanced.clone(),
+            take: |store, held| store.advance_held(held, PENDING_PATH, Some(scene_draft())),
+            durable: Transition::HeldAdvanced,
+        },
+        Step {
+            what: "a retiring path is released",
+            from: advanced,
+            to: released.clone(),
+            take: |store, held| store.release_path(held, RETIRING_PATH),
+            durable: Transition::PathReleased,
+        },
+        Step {
+            what: "a private name is cleared",
+            from: released,
+            to: cleared,
+            take: |store, held| store.clear_private_debt(held, PROBE_PATH),
+            durable: Transition::DebtCleared,
+        },
+    ]
+}
+
+/// What the writes of one store reached, in sequence, with the observers
+/// that record it.
+struct Reaches {
+    reached: Arc<Mutex<Vec<String>>>,
+    _observing: Vec<Box<dyn std::any::Any>>,
+}
+
+impl Reaches {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.reached.lock().unwrap())
+    }
+}
+
+/// Record, until the value drops, every stage but a strict read's own and
+/// every durable step reached under the fixture's store, each as its point,
+/// a space and its item; and between them, on Unix, what the durability
+/// seam shows in the store's directory `dir`: each sync of a temporary in
+/// it, of the directory itself and of the store's root, and each call that
+/// gives a temporary the name `leaf` in it.
+fn reaches(fixture: &Fixture, dir: &'static str, leaf: &str) -> Reaches {
+    let root = fixture.records.root().to_path_buf();
+    let reached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut observing: Vec<Box<dyn std::any::Any>> = Vec::new();
+    observing.push(Box::new(move_hooks::observe({
+        let (reached, root) = (Arc::clone(&reached), root.clone());
+        move |at| {
+            let read = matches!(
+                at.point,
+                Point::Store(Stage::ReadLook | Stage::ReadOpen | Stage::ReadEnd)
+            );
+            let ours = matches!(at.point, Point::Store(_) | Point::Durable(_));
+            if at.scope == root && ours && !read {
+                let entry = format!("{:?} {}", at.point, at.item);
+                reached.lock().unwrap().push(entry);
+            }
+            Ok(())
+        }
+    })));
+    #[cfg(unix)]
+    observing.push(Box::new({
+        use crate::fs_ops::durability_hooks::{self, Node, Op};
+        let (reached, leaf) = (Arc::clone(&reached), std::ffi::OsString::from(leaf));
+        durability_hooks::observe(move |op| {
+            let dir = root.join(dir);
+            let is = |path: &std::path::Path, node: &Node| {
+                durability_hooks::node(path).is_ok_and(|at| at == *node)
+            };
+            let temporary = |node: &Node| {
+                let made = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+                made.map(|entry| entry.file_name())
+                    .filter(|name| name.to_str().is_some_and(fs_ops::is_made_temp_name))
+                    .any(|name| is(&dir.join(name), node))
+            };
+            let seen = match op {
+                Op::SyncDir(node) if is(&root, node) => "the root synced",
+                Op::SyncDir(node) if is(&dir, node) => "the directory synced",
+                Op::SyncFile(node) if temporary(node) => "the temporary synced",
+                Op::Publish {
+                    dir: node,
+                    leaf: named,
+                } if is(&dir, node) && *named == leaf => "the name given",
+                _ => return Ok(()),
+            };
+            reached.lock().unwrap().push(seen.to_string());
+            Ok(())
+        })
+    }));
+    #[cfg(not(unix))]
+    let _ = (dir, leaf);
+    Reaches {
+        reached,
+        _observing: observing,
+    }
+}
+
+/// How a call answered, with nothing of what it carries.
+fn answer<T>(outcome: &Outcome<T>) -> &'static str {
+    match outcome {
+        Outcome::Done(_) => "done",
+        Outcome::NotDone(_) => "not done",
+        Outcome::Unknown(_) => "unknown",
+    }
+}
+
+/// Each step of a held envelope is one replacement of its file, made only
+/// while the file holds the bytes its owner holds and never by way of an
+/// empty name, and a write or a removal whose effect is there counts only
+/// once a barrier of that same call proved it.
+///
+/// A step syncs its new bytes in a temporary, reads the name once more,
+/// renames the temporary over it and syncs the directory and the store's
+/// root, with nothing unlinked, and answers the envelope its file then
+/// holds. A file another owner wrote, before the call or between the
+/// temporary and the rename, refuses the step and keeps its bytes. A rename
+/// that fails leaves the envelope the step started from. A write or a
+/// removal that fails at its directory's sync is not done though its effect
+/// shows: the same call again is not done while its barrier fails, nothing
+/// that depends on it goes on meanwhile, and it is done once the barrier
+/// ran whole, a removal by syncing the absence it finds. An envelope is not
+/// written beside a done record. A process killed once its envelope has its
+/// name leaves a restart that cannot prove the envelope with both records,
+/// and the next restart finishes.
+#[test]
+fn held_transitions_replace_checked_and_reprove_uncertain_writes() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "held_transitions_replace_checked_and_reprove_uncertain_writes",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        move_kill_tests::run_child(&child);
+    }
+
+    // A process killed once its envelope has its name, before the
+    // directory that holds the name is synced.
+    let cuts = [KillAt {
+        scope: Scope::Store,
+        point: Point::Store(Stage::NewDirSync),
+        nth: 1,
+    }];
+    let before = move_kill_tests::spawned();
+    for row in move_kill_tests::rows(cuts.len()) {
+        let left = move_kill_tests::seeded();
+        let killed =
+            move_kill_tests::kill(&test, "hold", &cuts[row], &left.config, left.root.path());
+        assert_eq!(killed.dispatch, [""; 0], "no move ran in the child");
+        let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+        let at = |rel: &str| std::fs::read_to_string(left.store.join(rel)).ok();
+        let both = (Some(OPEN_FILE.to_string()), Some(HELD_DEBT.to_string()));
+        assert_eq!(
+            (at(&open), at(&held)),
+            both,
+            "the kill left the envelope at its name, beside its open record"
+        );
+
+        let fails = [Fail::barrier("moves-held")];
+        let found =
+            move_kill_tests::restarts(&left.config, left.root.path(), &fails, |workspace, _| {
+                let store = workspace.move_store().unwrap();
+                let intent = record(OPEN_FILE);
+                let written = answer(&store.hold(&intent, &[], &[debt()]));
+                let removed = answer(&store.remove_open(&intent));
+                (written, removed, at(&open), at(&held))
+            });
+        assert_eq!(
+            found[0],
+            ("unknown", "not done", both.0.clone(), both.1.clone()),
+            "the first restart cannot prove the envelope: both records stay"
+        );
+        assert_eq!(
+            found[1],
+            ("done", "done", None, both.1),
+            "the second restart proves the envelope, and the open record goes"
+        );
+    }
+    assert_eq!(
+        move_kill_tests::spawned() - before,
+        move_kill_tests::row_count(cuts.len()),
+        "one child for each row this run takes"
+    );
+
+    let steps = steps();
+    let held = held_rel(OPEN_EXT4_ID);
+    let leaf = format!("{OPEN_EXT4_ID}.json");
+    let envelope_alone = [leaf.clone()];
+    let conflict = |outcome: &Outcome<HeldMove>| {
+        matches!(
+            outcome,
+            Outcome::NotDone(ChanError::WriteConflict {
+                current_mtime_ns: None
+            })
+        )
+    };
+
+    // Each step is one replacement of the envelope's file: the stages, and
+    // on Unix each sync and the rename, in their places between them.
+    {
+        let fixture = fixture(&[(&held, HELD_PATHS.as_bytes())]);
+        let mut at = envelope(HELD_PATHS);
+        for step in &steps {
+            let reaches = reaches(&fixture, "moves-held", &leaf);
+            let written = assert_done((step.take)(&fixture.store, &at));
+            let mut expected = vec![
+                format!("Store(SwapTempSync) {held}"),
+                "the temporary synced".to_string(),
+                format!("Store(SwapReread) {held}"),
+                format!("Store(SwapRename) {held}"),
+                "the name given".to_string(),
+                format!("Store(SwapDirSync) {held}"),
+                "the directory synced".to_string(),
+                format!("Store(SwapClimbSync) {held}"),
+                "the root synced".to_string(),
+                format!("Store(SwapEnd) {held}"),
+                format!("Durable({:?}) {held}", step.durable),
+            ];
+            if !cfg!(unix) {
+                expected.retain(|entry| !entry.starts_with("the "));
+            }
+            assert_eq!(reaches.take(), expected, "{}", step.what);
+            assert_eq!(written, step.to, "{}", step.what);
+            assert_eq!(
+                bytes_at(&fixture, &held).as_ref(),
+                Some(&written.bytes),
+                "{}: the answer is the envelope as written",
+                step.what
+            );
+            assert_eq!(
+                names(&fixture, "moves-held"),
+                envelope_alone,
+                "{}",
+                step.what
+            );
+            at = written;
+        }
+    }
+
+    // Another owner's write of the envelope refuses the step and stays.
+    for step in &steps {
+        let foreign = another_owners(&step.from);
+
+        // Written between the step's temporary and its rename.
+        let fixture = fixture(&[(&held, &step.from.bytes)]);
+        {
+            let _rewriting = move_hooks::observe({
+                let (root, held) = (fixture.records.root().to_path_buf(), held.clone());
+                let foreign = foreign.clone();
+                move |reached| {
+                    let reread = reached.point == Point::Store(Stage::SwapReread);
+                    if reached.scope == root && reached.item == held && reread {
+                        std::fs::write(root.join(&held), &foreign)?;
+                    }
+                    Ok(())
+                }
+            });
+            let log = logged(&fixture);
+            let outcome = (step.take)(&fixture.store, &step.from);
+            assert!(conflict(&outcome), "{}: {outcome:?}", step.what);
+            let expected = [
+                stage(Stage::SwapTempSync, &held),
+                stage(Stage::SwapReread, &held),
+            ];
+            assert_eq!(
+                kept(&log, &REPLACEMENT),
+                expected,
+                "{}: nothing is renamed",
+                step.what
+            );
+        }
+        assert_eq!(
+            bytes_at(&fixture, &held).as_ref(),
+            Some(&foreign),
+            "{}",
+            step.what
+        );
+        assert_eq!(
+            names(&fixture, "moves-held"),
+            envelope_alone,
+            "{}: the temporary is removed",
+            step.what
+        );
+
+        // Written before the call, and a name that holds nothing.
+        for (found, there) in [("another owner's write", true), ("nothing", false)] {
+            let fixture = if there {
+                self::fixture(&[(&held, &foreign)])
+            } else {
+                self::fixture(&[])
+            };
+            let log = logged(&fixture);
+            let outcome = (step.take)(&fixture.store, &step.from);
+            assert!(conflict(&outcome), "{}, {found}: {outcome:?}", step.what);
+            assert_eq!(
+                kept(&log, &REPLACEMENT),
+                [],
+                "{}, {found}: nothing is staged",
+                step.what
+            );
+            assert_eq!(
+                bytes_at(&fixture, &held),
+                there.then(|| foreign.clone()),
+                "{}, {found}",
+                step.what
+            );
+        }
+    }
+
+    // A rename that fails leaves the envelope the step started from, and
+    // the same call again replaces it.
+    for step in &steps {
+        let fixture = fixture(&[(&held, &step.from.bytes)]);
+        let root = fixture.records.root().to_path_buf();
+        {
+            let _failing = move_hooks::fail_at(&root, &held, Point::Store(Stage::SwapRename), 1);
+            let outcome = (step.take)(&fixture.store, &step.from);
+            assert!(
+                matches!(outcome, Outcome::Unknown(_)),
+                "{}: {outcome:?}",
+                step.what
+            );
+        }
+        assert_eq!(
+            bytes_at(&fixture, &held).as_ref(),
+            Some(&step.from.bytes),
+            "{}: the name holds what it held",
+            step.what
+        );
+        assert_eq!(
+            names(&fixture, "moves-held"),
+            envelope_alone,
+            "{}",
+            step.what
+        );
+        let written = assert_done((step.take)(&fixture.store, &step.from));
+        assert_eq!(written, step.to, "{}", step.what);
+        assert_eq!(
+            bytes_at(&fixture, &held).as_ref(),
+            Some(&step.to.bytes),
+            "{}",
+            step.what
+        );
+    }
+
+    let mut proving = CREATION.to_vec();
+    proving.extend(REPLACEMENT);
+    proving.extend(PROOF);
+
+    // A creation that fails at its directory's sync.
+    {
+        let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+        let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let root = fixture.records.root().to_path_buf();
+        let intent = record(OPEN_FILE);
+        {
+            let _failing = move_hooks::fail_at(&root, &held, Point::Store(Stage::NewDirSync), 1);
+            let outcome = fixture.store.hold(&intent, &[], &[debt()]);
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+            assert_eq!(
+                bytes_at(&fixture, &held).as_deref(),
+                Some(HELD_DEBT.as_bytes()),
+                "the envelope is readable"
+            );
+        }
+        {
+            let barrier = Point::Store(Stage::ProveDirSync);
+            let _failing = move_hooks::fail_at(&root, "moves-held", barrier, 1);
+            let outcome = fixture.store.hold(&intent, &[], &[debt()]);
+            assert!(
+                matches!(outcome, Outcome::Unknown(_)),
+                "its barrier still failing: {outcome:?}"
+            );
+            let outcome = fixture.store.remove_open(&intent);
+            assert!(
+                matches!(outcome, Outcome::NotDone(_)),
+                "an envelope that nothing proved: {outcome:?}"
+            );
+            assert_eq!(
+                bytes_at(&fixture, &open).as_deref(),
+                Some(OPEN_FILE.as_bytes())
+            );
+        }
+        let log = logged(&fixture);
+        let written = assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+        assert_eq!(written, envelope(HELD_DEBT));
+        let expected = [
+            stage(Stage::ProveRead, &held),
+            stage(Stage::ProveFileSync, &held),
+            stage(Stage::ProveDirSync, "moves-held"),
+            stage(Stage::ProveClimbSync, "moves-held"),
+            stage(Stage::ProveEnd, &held),
+            (Point::Durable(Transition::DebtRecorded), held.clone()),
+        ];
+        assert_eq!(kept(&log, &proving), expected);
+        assert_done(fixture.store.remove_open(&intent));
+        assert_eq!(bytes_at(&fixture, &open), None);
+    }
+
+    // A replacement that fails at its directory's sync. The envelope it
+    // started from was proved, so that the open record could have gone.
+    {
+        let open = open_rel(OPEN_EXT4_ID);
+        let fixture = fixture(&[
+            (&open, OPEN_EXT4.as_bytes()),
+            (&held, HELD_PATHS.as_bytes()),
+        ]);
+        let root = fixture.records.root().to_path_buf();
+        let intent = record(OPEN_EXT4);
+        let step = &steps[0];
+        let found = fixture.store.open_intents().unwrap();
+        assert_eq!(found.held, [envelope(HELD_PATHS)], "the envelope is proved");
+        let kept_back = |when: &str| {
+            let outcome = fixture.store.remove_open(&intent);
+            assert!(
+                matches!(outcome, Outcome::NotDone(_)),
+                "{when}, an envelope that nothing proved: {outcome:?}"
+            );
+            assert_eq!(
+                bytes_at(&fixture, &open).as_deref(),
+                Some(OPEN_EXT4.as_bytes()),
+                "{when}"
+            );
+        };
+        {
+            let _failing = move_hooks::fail_at(&root, &held, Point::Store(Stage::SwapDirSync), 1);
+            let outcome = (step.take)(&fixture.store, &step.from);
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+            assert_eq!(
+                bytes_at(&fixture, &held).as_ref(),
+                Some(&step.to.bytes),
+                "the new envelope is readable"
+            );
+            kept_back("the directory's sync failed");
+        }
+        {
+            let barrier = Point::Store(Stage::ProveDirSync);
+            let _failing = move_hooks::fail_at(&root, "moves-held", barrier, 1);
+            let log = logged(&fixture);
+            let outcome = (step.take)(&fixture.store, &step.from);
+            assert!(
+                matches!(outcome, Outcome::Unknown(_)),
+                "its barrier still failing: {outcome:?}"
+            );
+            assert_eq!(kept(&log, &REPLACEMENT), [], "nothing is written again");
+            kept_back("the barrier failed");
+        }
+        let log = logged(&fixture);
+        let written = assert_done((step.take)(&fixture.store, &step.from));
+        assert_eq!(written, step.to);
+        let expected = [
+            stage(Stage::ProveRead, &held),
+            stage(Stage::ProveFileSync, &held),
+            stage(Stage::ProveDirSync, "moves-held"),
+            stage(Stage::ProveClimbSync, "moves-held"),
+            stage(Stage::ProveEnd, &held),
+            (Point::Durable(step.durable), held.clone()),
+        ];
+        assert_eq!(kept(&log, &proving), expected);
+        assert_done(fixture.store.remove_open(&intent));
+        assert_eq!(bytes_at(&fixture, &open), None);
+    }
+
+    // A removal that fails at its directory's sync: its barrier is the sync
+    // of the absence it finds, and no step is named durable before it ran.
+    {
+        let open = open_rel(OPEN_FILE_ID);
+        let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let root = fixture.records.root().to_path_buf();
+        let intent = record(OPEN_FILE);
+        let unlinked = vec![
+            stage(Stage::DropReread, &open),
+            stage(Stage::Unlink, &open),
+            stage(Stage::UnlinkDirSync, "moves"),
+        ];
+        let found_absent = vec![
+            stage(Stage::DropReread, &open),
+            stage(Stage::UnlinkDirSync, "moves"),
+        ];
+        for (when, expected) in [
+            ("the unlink issued", &unlinked),
+            ("the name already absent", &found_absent),
+        ] {
+            let sync = Point::Store(Stage::UnlinkDirSync);
+            let _failing = move_hooks::fail_at(&root, "moves", sync, 1);
+            let log = logged(&fixture);
+            let outcome = fixture.store.remove_open(&intent);
+            assert!(
+                matches!(outcome, Outcome::Unknown(_)),
+                "{when}: {outcome:?}"
+            );
+            assert_eq!(bytes_at(&fixture, &open), None, "{when}");
+            assert_eq!(&kept(&log, &REMOVAL), expected, "{when}");
+        }
+        let log = logged(&fixture);
+        assert_done(fixture.store.remove_open(&intent));
+        let mut expected = found_absent;
+        expected.push((Point::Durable(Transition::OpenRemoved), open.clone()));
+        assert_eq!(
+            kept(&log, &REMOVAL),
+            expected,
+            "the absence is synced, and nothing is unlinked"
+        );
+    }
+
+    // No envelope is written beside a done record, which stays.
+    {
+        let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+        let done = done_of_open();
+        let fixture = fixture(&[(&open, &done)]);
+        let log = logged(&fixture);
+        let outcome = fixture.store.hold(&record(OPEN_FILE), &[], &[debt()]);
+        assert!(matches!(outcome, Outcome::NotDone(_)), "{outcome:?}");
+        assert_eq!(bytes_at(&fixture, &open), Some(done));
+        assert_eq!(bytes_at(&fixture, &held), None);
+        assert_eq!(kept(&log, &CREATION), [], "nothing is written");
+    }
+}
+
+/// A replacement answers by how far it came: not done while the name holds
+/// what it held, and unknown from the rename on, whatever fails. A failure
+/// leaves no temporary. The same call again settles either: it replaces
+/// what is not replaced and proves what it finds. A record whose name holds
+/// other bytes at the end, or whose directory is no longer at its name, is
+/// not done. Only a regular file that holds exactly the bytes given is
+/// replaced, in a directory that is there, by a record within the store's
+/// bound.
+#[test]
+fn a_replacement_that_fails_answers_by_how_far_it_came() {
+    let held = held_rel(OPEN_EXT4_ID);
+    let envelope_alone = [format!("{OPEN_EXT4_ID}.json")];
+    let steps = steps();
+    let step = &steps[0];
+
+    // The stage that fails, whether the rename is issued before it, and
+    // whether the name holds the new record by then.
+    let cuts = [
+        (Stage::SwapTempSync, false, false),
+        (Stage::SwapReread, false, false),
+        (Stage::SwapRename, true, false),
+        (Stage::SwapDirSync, true, true),
+        (Stage::SwapClimbSync, true, true),
+        (Stage::SwapEnd, true, true),
+    ];
+    for (cut, issued, replaced) in cuts {
+        let fixture = fixture(&[(&held, &step.from.bytes)]);
+        let root = fixture.records.root().to_path_buf();
+        {
+            let _failing = move_hooks::fail_at(&root, &held, Point::Store(cut), 1);
+            let outcome = (step.take)(&fixture.store, &step.from);
+            let expected = if issued { "unknown" } else { "not done" };
+            assert_eq!(answer(&outcome), expected, "{cut:?}: {outcome:?}");
+        }
+        let left = if replaced { &step.to } else { &step.from };
+        assert_eq!(
+            bytes_at(&fixture, &held).as_ref(),
+            Some(&left.bytes),
+            "{cut:?}"
+        );
+        assert_eq!(
+            names(&fixture, "moves-held"),
+            envelope_alone,
+            "{cut:?}: no temporary is left"
+        );
+
+        let log = logged(&fixture);
+        let written = assert_done((step.take)(&fixture.store, &step.from));
+        assert_eq!(written, step.to, "{cut:?}");
+        let first = kept(&log, &[Stage::SwapTempSync, Stage::ProveRead]);
+        let expected = if replaced {
+            stage(Stage::ProveRead, &held)
+        } else {
+            stage(Stage::SwapTempSync, &held)
+        };
+        assert_eq!(first.first(), Some(&expected), "{cut:?}: {first:?}");
+        assert_eq!(
+            bytes_at(&fixture, &held).as_ref(),
+            Some(&step.to.bytes),
+            "{cut:?}"
+        );
+        assert_eq!(names(&fixture, "moves-held"), envelope_alone, "{cut:?}");
+    }
+
+    // At the end of a replacement that ran whole, another program acts.
+    type Act = Box<dyn Fn(&std::path::Path, &str) -> io::Result<()> + Send + Sync>;
+    let at_the_end = |act: Act| {
+        let fixture = fixture(&[(&held, &step.from.bytes)]);
+        let _acting = move_hooks::observe({
+            let (root, held) = (fixture.records.root().to_path_buf(), held.clone());
+            move |reached| {
+                if reached.scope == root && reached.point == Point::Store(Stage::SwapEnd) {
+                    act(&root, &held)?;
+                }
+                Ok(())
+            }
+        });
+        (step.take)(&fixture.store, &step.from)
+    };
+    let outcome = at_the_end(Box::new(|root, held| {
+        std::fs::write(root.join(held), b"another program's")
+    }));
+    assert!(
+        matches!(outcome, Outcome::Unknown(_)),
+        "other bytes at the name: {outcome:?}"
+    );
+    // A directory another program put in the place of the record's own,
+    // holding a file of the new record's bytes at its name.
+    #[cfg(unix)]
+    {
+        let replaced = step.to.bytes.clone();
+        let outcome = at_the_end(Box::new(move |root, held| {
+            std::fs::rename(root.join("moves-held"), root.join("aside"))?;
+            std::fs::create_dir(root.join("moves-held"))?;
+            std::fs::write(root.join(held), &replaced)
+        }));
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "the record's directory is not at its name: {outcome:?}"
+        );
+    }
+
+    // The replacement itself, with no read ahead of it.
+    let nowhere = fixture(&[]);
+    let outcome = nowhere.records.replace_checked(&held, b"prior", b"next");
+    assert!(
+        matches!(outcome, Outcome::NotDone(ChanError::NotFound(_))),
+        "a directory that is not there: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(nowhere.records.root()).unwrap().count(),
+        0,
+        "no directory is made"
+    );
+
+    let fixture = fixture(&[
+        (&held, b"prior"),
+        ("moves-held/longer.json", b"prior and more"),
+        ("moves-held/shorter.json", b"pri"),
+    ]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&held, fixture.records.root().join("moves-held/link.json")).unwrap();
+    let before = names(&fixture, "moves-held");
+    let refused: &[(&str, bool)] = &[
+        ("moves-held/longer.json", true),
+        ("moves-held/shorter.json", true),
+        ("moves-held/absent.json", true),
+        #[cfg(unix)]
+        ("moves-held/link.json", false),
+    ];
+    for (rel, conflict) in refused {
+        let log = logged(&fixture);
+        let outcome = fixture.records.replace_checked(rel, b"prior", b"next");
+        let answered = (
+            matches!(
+                outcome,
+                Outcome::NotDone(ChanError::WriteConflict {
+                    current_mtime_ns: None
+                })
+            ),
+            matches!(outcome, Outcome::NotDone(ChanError::SpecialFile { .. })),
+        );
+        assert_eq!(answered, (*conflict, !*conflict), "{rel}: {outcome:?}");
+        let expected = [
+            stage(Stage::SwapTempSync, rel),
+            stage(Stage::SwapReread, rel),
+        ];
+        assert_eq!(kept(&log, &REPLACEMENT), expected, "{rel}: no rename");
+        assert_eq!(names(&fixture, "moves-held"), before, "{rel}");
+    }
+    assert_eq!(
+        bytes_at(&fixture, "moves-held/longer.json").as_deref(),
+        Some(&b"prior and more"[..])
+    );
+    assert_eq!(
+        bytes_at(&fixture, "moves-held/shorter.json").as_deref(),
+        Some(&b"pri"[..])
+    );
+    assert_eq!(bytes_at(&fixture, &held).as_deref(), Some(&b"prior"[..]));
+
+    let over = vec![b'x'; usize::try_from(RECOVERY_RECORD_LIMIT).unwrap() + 1];
+    let log = logged(&fixture);
+    let outcome = fixture.records.replace_checked(&held, b"prior", &over);
+    assert!(
+        matches!(outcome, Outcome::NotDone(ChanError::WriteTooLarge { .. })),
+        "a record over the bound: {outcome:?}"
+    );
+    assert_eq!(kept(&log, &REPLACEMENT), [], "nothing is staged");
+    assert_eq!(names(&fixture, "moves-held"), before);
+    assert_eq!(bytes_at(&fixture, &held).as_deref(), Some(&b"prior"[..]));
+
+    let log = logged(&fixture);
+    assert_done(fixture.records.replace_checked(&held, b"prior", b"next"));
+    assert_eq!(bytes_at(&fixture, &held).as_deref(), Some(&b"next"[..]));
+    let expected: Vec<_> = REPLACEMENT.iter().map(|at| stage(*at, &held)).collect();
+    assert_eq!(kept(&log, &REPLACEMENT), expected);
+    assert_eq!(names(&fixture, "moves-held"), before);
+}
+
+/// A held envelope takes only the step it is at: a path retires only from
+/// pending and is released only from retiring, and only a private name the
+/// envelope owes is cleared. Any other step is refused before the store is
+/// read, and the envelope's file stays as it is. A path with no unsaved
+/// text retires with no draft, a step taken is not taken again from its
+/// own answer, and of two private names owed only the one named is cleared.
+/// An envelope that lists a path or a private name twice, or records a
+/// draft for a pending path, is not written at all.
+#[test]
+fn a_held_envelope_takes_only_the_step_it_is_at() {
+    type Take = fn(&MoveStore, &HeldMove) -> Outcome<HeldMove>;
+    let held = held_rel(OPEN_EXT4_ID);
+    let start = envelope(HELD_PATHS);
+    let released = changed(&start.bytes, |wire| {
+        wire.paths[0].phase = HeldPhase::Released;
+    });
+    let refused: [(&str, &HeldMove, Take); 7] = [
+        ("retiring a path that is retiring", &start, |store, held| {
+            store.advance_held(held, RETIRING_PATH, None)
+        }),
+        (
+            "retiring a path that is released",
+            &released,
+            |store, held| store.advance_held(held, RETIRING_PATH, None),
+        ),
+        ("retiring a path that is not held", &start, |store, held| {
+            store.advance_held(held, "notes/c.md", None)
+        }),
+        ("releasing a path that is pending", &start, |store, held| {
+            store.release_path(held, PENDING_PATH)
+        }),
+        (
+            "releasing a path that is released",
+            &released,
+            |store, held| store.release_path(held, RETIRING_PATH),
+        ),
+        (
+            "releasing a path that is not held",
+            &start,
+            |store, held| store.release_path(held, "notes/c.md"),
+        ),
+        (
+            "clearing a private name that is not owed",
+            &start,
+            |store, held| store.clear_private_debt(held, DEBT_PATH),
+        ),
+    ];
+    for (what, from, take) in refused {
+        let fixture = fixture(&[(&held, &from.bytes)]);
+        let log = logged(&fixture);
+        let outcome = take(&fixture.store, from);
+        assert!(
+            matches!(outcome, Outcome::NotDone(_)),
+            "{what}: {outcome:?}"
+        );
+        assert_eq!(log.entries(), [], "{what}: nothing is read or written");
+        assert_eq!(
+            bytes_at(&fixture, &held).as_ref(),
+            Some(&from.bytes),
+            "{what}"
+        );
+    }
+
+    let fixture = fixture(&[(&held, HELD_PATHS.as_bytes())]);
+    let written = assert_done(fixture.store.advance_held(&start, PENDING_PATH, None));
+    let expected = changed(&start.bytes, |wire| {
+        wire.paths[1].phase = HeldPhase::Retiring;
+    });
+    assert_eq!(written, expected, "a path with no unsaved text");
+    let outcome = fixture.store.advance_held(&written, PENDING_PATH, None);
+    assert!(
+        matches!(outcome, Outcome::NotDone(_)),
+        "a step taken, from its own answer: {outcome:?}"
+    );
+    assert_eq!(
+        bytes_at(&fixture, &held).as_ref(),
+        Some(&written.bytes),
+        "the envelope stays as the step wrote it"
+    );
+
+    // An envelope that breaks a rule of its record is not written: a
+    // pending path that records a draft, a path listed twice, a private
+    // name owed twice. Its open record stands beside it, so nothing else
+    // refuses it.
+    let open = open_rel(OPEN_EXT4_ID);
+    let pending_with_draft = {
+        let mut paths = start.paths().to_vec();
+        paths[1].draft = Some(scene_draft());
+        (paths, start.debts().to_vec())
+    };
+    let path_twice = {
+        let mut paths = start.paths().to_vec();
+        let mut again = paths[1].clone();
+        again.new_path = "archive/c.excalidraw".to_string();
+        paths.push(again);
+        (paths, start.debts().to_vec())
+    };
+    let debt_twice = {
+        let mut debts = start.debts().to_vec();
+        let again = PrivateDebt::unproved(PROBE_PATH.to_string(), PrivateRole::ProbeLeaf);
+        debts.push(again);
+        (start.paths().to_vec(), debts)
+    };
+    for (why, (paths, debts)) in [
+        ("a pending path records a draft", pending_with_draft),
+        ("a path is held twice", path_twice),
+        ("a private name is owed twice", debt_twice),
+    ] {
+        let fixture = self::fixture(&[(&open, OPEN_EXT4.as_bytes())]);
+        let log = logged(&fixture);
+        let outcome = fixture.store.hold(start.open(), &paths, &debts);
+        assert!(
+            matches!(&outcome, Outcome::NotDone(ChanError::Io(said)) if said.ends_with(why)),
+            "{why}: {outcome:?}"
+        );
+        assert_eq!(kept(&log, &CREATION), [], "{why}: nothing is written");
+        assert_eq!(names(&fixture, "moves-held"), [""; 0], "{why}");
+        assert_eq!(
+            bytes_at(&fixture, &open).as_deref(),
+            Some(OPEN_EXT4.as_bytes()),
+            "{why}"
+        );
+    }
+
+    // Of two private names owed, the one named is cleared.
+    let owing_two = changed(&start.bytes, |wire| {
+        wire.private_pending.push(DebtWire {
+            path: DEBT_PATH.to_string(),
+            role: PrivateRole::PrivateLeaf,
+            witness: None,
+        });
+    });
+    for (cleared, kept_owed) in [(DEBT_PATH, 0), (PROBE_PATH, 1)] {
+        let fixture = self::fixture(&[(&held, &owing_two.bytes)]);
+        let written = assert_done(fixture.store.clear_private_debt(&owing_two, cleared));
+        let expected = changed(&owing_two.bytes, |wire| {
+            let kept_owed = wire.private_pending.swap_remove(kept_owed);
+            wire.private_pending = vec![kept_owed];
+        });
+        assert_eq!(written, expected, "clearing {cleared}");
+    }
+}
+
+/// What the store remembers as proved at a name is remembered of the file
+/// there. A replacement that ran whole leaves its new bytes remembered: the
+/// same step again pays no barrier and writes nothing, and the open record
+/// beside the envelope may go at once. A replacement that may have renamed
+/// leaves nothing remembered of the bytes it replaced: found at the name
+/// again, they are done only after a barrier of their own.
+#[test]
+fn what_is_proved_at_a_name_does_not_outlive_its_replacement() {
+    let (open, held) = (open_rel(OPEN_EXT4_ID), held_rel(OPEN_EXT4_ID));
+    let intent = record(OPEN_EXT4);
+    let steps = steps();
+    let step = &steps[0];
+    let mut stages = CREATION.to_vec();
+    stages.extend(REPLACEMENT);
+    stages.extend(PROOF);
+
+    {
+        let fixture = fixture(&[
+            (&open, OPEN_EXT4.as_bytes()),
+            (&held, HELD_PATHS.as_bytes()),
+        ]);
+        let written = assert_done((step.take)(&fixture.store, &step.from));
+        let log = logged(&fixture);
+        let again = assert_done((step.take)(&fixture.store, &step.from));
+        assert_eq!(again, written);
+        let expected = [(Point::Durable(step.durable), held.clone())];
+        assert_eq!(kept(&log, &stages), expected, "replaced by this store");
+        assert_done(fixture.store.remove_open(&intent));
+        assert_eq!(bytes_at(&fixture, &open), None);
+    }
+
+    let fixture = fixture(&[(&open, OPEN_EXT4.as_bytes())]);
+    let root = fixture.records.root().to_path_buf();
+    let start = assert_done(
+        fixture
+            .store
+            .hold(&intent, step.from.paths(), step.from.debts()),
+    );
+    assert_eq!(start, step.from, "the store wrote it, and remembers it");
+    {
+        let _failing = move_hooks::fail_at(&root, &held, Point::Store(Stage::SwapDirSync), 1);
+        let outcome = (step.take)(&fixture.store, &start);
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+    }
+    assert_eq!(bytes_at(&fixture, &held).as_ref(), Some(&step.to.bytes));
+
+    // The bytes that were replaced, at the name again by no call of this
+    // store.
+    seed(&fixture.records, &held, &start.bytes);
+    let log = logged(&fixture);
+    assert_done(fixture.store.hold(&intent, start.paths(), start.debts()));
+    let proved_afresh = [
+        stage(Stage::ProveRead, &held),
+        stage(Stage::ProveFileSync, &held),
+        stage(Stage::ProveDirSync, "moves-held"),
+        stage(Stage::ProveClimbSync, "moves-held"),
+        stage(Stage::ProveEnd, &held),
+        (Point::Durable(Transition::Held), held.clone()),
+    ];
+    assert_eq!(kept(&log, &stages), proved_afresh);
 }

@@ -124,6 +124,15 @@ pub enum Transition {
     HeldRemoved,
     /// A done record past its keeping time is gone from its name.
     DonePruned,
+    /// A held envelope in which one more path is retiring is at its name,
+    /// in the place of the one that held that path pending.
+    HeldAdvanced,
+    /// A held envelope in which one more path is released is at its name,
+    /// in the place of the one that held that path retiring.
+    PathReleased,
+    /// A held envelope that owes one private name less is at its name, in
+    /// the place of the one that owed it.
+    DebtCleared,
 }
 
 /// One reach of a point: the root it is under, as that root was given to

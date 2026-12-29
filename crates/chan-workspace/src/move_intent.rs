@@ -27,8 +27,14 @@
 //! found already written counts only once a barrier proved it
 //! ([`MoveStore::hold`], [`MoveStore::remove_open`],
 //! [`MoveStore::remove_held`], [`MoveStore::prune_done`]).
+//!
+//! A held envelope changes one step at a time, each step a replacement of
+//! its file that goes through only while the name holds the very bytes of
+//! the envelope its owner holds, and that never leaves the name empty
+//! ([`MoveStore::advance_held`], [`MoveStore::release_path`],
+//! [`MoveStore::clear_private_debt`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -731,6 +737,12 @@ fn root_of(identity: &IdentityWire) -> Option<RootFields> {
     }
 }
 
+/// Whether one of `names` is there twice.
+fn repeated<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = HashSet::new();
+    !names.into_iter().all(|name| seen.insert(name))
+}
+
 fn held_of(bytes: &[u8]) -> std::result::Result<HeldMove, &'static str> {
     let wire: HeldWire = strict(bytes)?;
     if wire.format != FORMAT {
@@ -743,6 +755,9 @@ fn held_of(bytes: &[u8]) -> std::result::Result<HeldMove, &'static str> {
     let open = intent_of(&embedded)?;
     if open.is_done() {
         return Err("the record it holds is not open");
+    }
+    if repeated(wire.private_pending.iter().map(|debt| debt.path.as_str())) {
+        return Err("a private name is owed twice");
     }
     let mut debts = Vec::with_capacity(wire.private_pending.len());
     for debt in wire.private_pending {
@@ -765,8 +780,15 @@ fn held_of(bytes: &[u8]) -> std::result::Result<HeldMove, &'static str> {
             witness: debt.witness,
         });
     }
+    if repeated(wire.paths.iter().map(|held| held.path.as_str())) {
+        return Err("a path is held twice");
+    }
     let mut paths = Vec::with_capacity(wire.paths.len());
     for held in wire.paths {
+        // A draft is recorded when its path retires, and not before.
+        if held.phase == HeldPhase::Pending && held.draft.is_some() {
+            return Err("a pending path records a draft");
+        }
         let draft = match held.draft {
             None => None,
             Some(draft) => Some(HeldDraft {
@@ -1015,7 +1037,7 @@ impl HeldMove {
     }
 }
 
-/// One path a held envelope holds.
+/// One path a held envelope holds. An envelope holds a path once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldPath {
     /// The path at the move's source, relative to the workspace root.
@@ -1024,7 +1046,8 @@ pub struct HeldPath {
     pub new_path: String,
     /// How far the path's release has come.
     pub phase: HeldPhase,
-    /// The draft the path's unsaved text was kept as, once it is.
+    /// The draft the path's unsaved text was kept as, once it is: recorded
+    /// when the path retires, so a pending path records none.
     pub draft: Option<HeldDraft>,
 }
 
@@ -1274,7 +1297,8 @@ fn hex_of(bytes: &[u8]) -> String {
 /// is what a reader decodes from those bytes, so every rule a reader asks
 /// of an envelope is asked here before one is written: the record held is
 /// open, each private name is a stored path of the shape its role has, and
-/// the whole is within the bound of a record.
+/// the whole is within the bound of a record. No path is held twice and no
+/// private name owed twice, and a pending path records no draft.
 fn envelope_of(
     open: &MoveIntent,
     paths: &[HeldPath],
@@ -1335,8 +1359,8 @@ struct StoreState {
     /// The records this value knows to be on stable storage, by
     /// store-relative name, each with the SHA-256 of the exact bytes known
     /// there: bytes one of its own writes brought to `Done`, or a barrier
-    /// of its own proved. A name leaves before a removal of its record is
-    /// tried.
+    /// of its own proved. A name leaves before a removal or a replacement
+    /// of its record is tried.
     proved: HashMap<String, [u8; 32]>,
 }
 
@@ -1472,7 +1496,10 @@ impl MoveStore {
 
     /// Write the held envelope of the move `open` records, holding `paths`
     /// and `debts`, at `moves-held/<intent id>.json`, and answer it as
-    /// written. An envelope with no path records private names alone.
+    /// written. An envelope with no path records private names alone. An
+    /// envelope a reader would refuse is not written: one that lists a path
+    /// or a private name twice, or a draft for a pending path, among the
+    /// rest.
     ///
     /// An envelope is written only beside the open record it holds: before
     /// the envelope's own name is looked at, `moves/<intent id>.json` is
@@ -1528,7 +1555,7 @@ impl MoveStore {
             }
         };
         let rel = format!("{MOVES_HELD}/{name}");
-        match self.settle(&rel, &held.bytes) {
+        match self.settle(&rel, None, &held.bytes) {
             Outcome::Done(()) => {}
             Outcome::NotDone(error) => return Outcome::NotDone(error),
             Outcome::Unknown(error) => return Outcome::Unknown(error),
@@ -1713,6 +1740,164 @@ impl MoveStore {
         }
     }
 
+    /// Record that the path `path` of the held envelope `held` is retiring,
+    /// with `draft` as the draft its unsaved text was kept as, `None` for a
+    /// path with no such text, and answer the envelope as written. The
+    /// path must be pending in `held`; one that is not held, or is past
+    /// pending, is refused with nothing read or written.
+    ///
+    /// The envelope's file, `moves-held/<intent id>.json`, is replaced, and
+    /// only while it holds exactly the bytes of `held`, the envelope its
+    /// owner last wrote or read: the name is read strictly first, and a
+    /// name that holds anything else, another owner's write of the same
+    /// envelope included, or nothing, is refused
+    /// (`ChanError::WriteConflict`) and left. The new bytes are synced in a
+    /// temporary; the name is read once more, through one handle, and must
+    /// still hold the bytes of `held`, else it is refused the same way, or
+    /// with `ChanError::SpecialFile` where an entry that is no regular file
+    /// has taken the name; the temporary is renamed over the name, with
+    /// nothing unlinked; `moves-held/` and the store's root are synced (on
+    /// Unix); and the name is read back. Where the name already
+    /// holds exactly the new envelope's bytes, as after a call that
+    /// answered `Unknown` or a process that was killed, those bytes are
+    /// proved durable afresh in this call (read again through one handle,
+    /// the file, its directory and the store's root synced, on Unix, and
+    /// the name looked at again), and nothing is written.
+    ///
+    /// `Done` carries the new envelope, whose bytes are at its name,
+    /// durably on Unix ([`MoveStore`] says what `Done` means elsewhere).
+    /// `NotDone`: nothing was replaced. `Unknown`: the name may hold either
+    /// envelope, with nothing saying the new one would survive a crash, so
+    /// nothing may be decided from it; the same call again, with the same
+    /// `held`, settles it.
+    pub fn advance_held(
+        &self,
+        held: &HeldMove,
+        path: &str,
+        draft: Option<HeldDraft>,
+    ) -> Outcome<HeldMove> {
+        let mut paths = held.paths.clone();
+        let pending = |at: &&mut HeldPath| at.path == path && at.phase == HeldPhase::Pending;
+        let Some(retiring) = paths.iter_mut().find(pending) else {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "the held envelope of move {} holds no pending path {path}",
+                held.intent_id()
+            )));
+        };
+        retiring.phase = HeldPhase::Retiring;
+        retiring.draft = draft;
+        let (rel, next) = match self.replace_held(held, &paths, &held.debts) {
+            Outcome::Done(replaced) => replaced,
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        };
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::HeldAdvanced)
+        );
+        settled(reached, &rel, next)
+    }
+
+    /// Record that the path `path` of the held envelope `held` is released,
+    /// and answer the envelope as written. The path must be retiring in
+    /// `held`; one that is not held, is still pending or is released
+    /// already is refused with nothing read or written. The draft the path
+    /// records stays recorded.
+    ///
+    /// The envelope's file is replaced as
+    /// [`advance_held`](Self::advance_held) replaces it, with the same
+    /// reads, the same syncs of the temporary and, on Unix, of
+    /// `moves-held/` and the store's root, and the same fresh proof of a
+    /// new envelope found already at the name; its answers mean the same.
+    /// A name that does not hold exactly the bytes of `held` is refused
+    /// and left (`ChanError::WriteConflict`, or `ChanError::SpecialFile`
+    /// for an entry that is no regular file found at the second read).
+    pub fn release_path(&self, held: &HeldMove, path: &str) -> Outcome<HeldMove> {
+        let mut paths = held.paths.clone();
+        let retiring = |at: &&mut HeldPath| at.path == path && at.phase == HeldPhase::Retiring;
+        let Some(released) = paths.iter_mut().find(retiring) else {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "the held envelope of move {} holds no retiring path {path}",
+                held.intent_id()
+            )));
+        };
+        released.phase = HeldPhase::Released;
+        let (rel, next) = match self.replace_held(held, &paths, &held.debts) {
+            Outcome::Done(replaced) => replaced,
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        };
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::PathReleased)
+        );
+        settled(reached, &rel, next)
+    }
+
+    /// Record that the held envelope `held` no longer owes the private
+    /// name at `private_path`, relative to the workspace root, and answer
+    /// the envelope as written. A name `held` does not owe is refused with
+    /// nothing read or written.
+    ///
+    /// The envelope's file is replaced as
+    /// [`advance_held`](Self::advance_held) replaces it, with the same
+    /// reads, the same syncs of the temporary and, on Unix, of
+    /// `moves-held/` and the store's root, and the same fresh proof of a
+    /// new envelope found already at the name; its answers mean the same.
+    /// A name that does not hold exactly the bytes of `held` is refused
+    /// and left (`ChanError::WriteConflict`, or `ChanError::SpecialFile`
+    /// for an entry that is no regular file found at the second read).
+    pub fn clear_private_debt(&self, held: &HeldMove, private_path: &str) -> Outcome<HeldMove> {
+        let mut debts = held.debts.clone();
+        let Some(owed) = debts.iter().position(|debt| debt.path == private_path) else {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "the held envelope of move {} does not owe the private name {private_path}",
+                held.intent_id()
+            )));
+        };
+        debts.remove(owed);
+        let (rel, next) = match self.replace_held(held, &held.paths, &debts) {
+            Outcome::Done(replaced) => replaced,
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        };
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::DebtCleared)
+        );
+        settled(reached, &rel, next)
+    }
+
+    /// Bring the name of the held envelope `held` to hold the envelope of
+    /// the same open record with `paths` and `debts`, in the place of
+    /// `held`'s own bytes ([`settle`](Self::settle)), and answer the
+    /// envelope's store-relative name with the new envelope.
+    fn replace_held(
+        &self,
+        held: &HeldMove,
+        paths: &[HeldPath],
+        debts: &[PrivateDebt],
+    ) -> Outcome<(String, HeldMove)> {
+        let next = match envelope_of(&held.open, paths, debts) {
+            Ok(next) => next,
+            Err(why) => {
+                return Outcome::NotDone(ChanError::Io(format!(
+                    "the held envelope of move {} is not replaced: {why}",
+                    held.intent_id()
+                )))
+            }
+        };
+        let rel = format!("{MOVES_HELD}/{}", record_name(held.intent_id()));
+        match self.settle(&rel, Some(&held.bytes), &next.bytes) {
+            Outcome::Done(()) => Outcome::Done((rel, next)),
+            Outcome::NotDone(error) => Outcome::NotDone(error),
+            Outcome::Unknown(error) => Outcome::Unknown(error),
+        }
+    }
+
     /// Prove that the record at `rel` holds exactly `bytes` on stable
     /// storage: by what this value remembers, where it brought those very
     /// bytes to `Done` at that name or proved them there before, and
@@ -1739,15 +1924,33 @@ impl MoveStore {
     /// `Done`; holding exactly `next`, it counts only once proved
     /// ([`prove`](Self::prove)), since being readable says nothing of a
     /// crash; holding anything else, it is another owner's and is left.
-    fn settle(&self, rel: &str, next: &[u8]) -> Outcome<()> {
+    ///
+    /// With `prior`, `next` is not created: it takes the place of exactly
+    /// `prior`, the bytes its owner last wrote at the name. A name that
+    /// holds `prior` is replaced, with nothing unlinked and only while it
+    /// still holds `prior` ([`SidecarStore::replace_checked`]), and `next`
+    /// is remembered once that is `Done`. What was proved at the name is
+    /// forgotten before the replacement is tried, whatever it then answers:
+    /// the file that was proved may no longer be the one at the name. A
+    /// name that holds nothing is then refused as one that holds other
+    /// bytes is.
+    fn settle(&self, rel: &str, prior: Option<&[u8]>, next: &[u8]) -> Outcome<()> {
         match self.records.read_strict(rel, RECOVERY_RECORD_LIMIT) {
             Ok(StrictRead::Bytes(found)) if found == next => self.prove(rel, next),
-            Ok(StrictRead::Absent) => {
+            Ok(StrictRead::Absent) if prior.is_none() => {
                 let created = self.records.publish_exclusive(rel, next);
                 if matches!(created, Outcome::Done(())) {
                     self.remember(rel, next);
                 }
                 created
+            }
+            Ok(StrictRead::Bytes(found)) if prior == Some(found.as_slice()) => {
+                self.forget(rel);
+                let replaced = self.records.replace_checked(rel, &found, next);
+                if matches!(replaced, Outcome::Done(())) {
+                    self.remember(rel, next);
+                }
+                replaced
             }
             Ok(_) => Outcome::NotDone(ChanError::WriteConflict {
                 current_mtime_ns: None,
@@ -1794,4 +1997,4 @@ impl MoveStore {
 
 #[cfg(test)]
 #[path = "move_intent_tests.rs"]
-mod tests;
+pub(crate) mod tests;

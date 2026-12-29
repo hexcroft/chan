@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::library::Library;
 use crate::move_hooks::{self, Observing, Point};
+use crate::move_intent::tests::{OPEN_FILE, OPEN_FILE_ID};
 use crate::sidecar_store::stages::Stage;
 use crate::sidecar_store::Outcome;
 use crate::{PrivateDebt, PrivateRole, Workspace};
@@ -605,23 +606,20 @@ fn count_of(count: usize, part: Option<(usize, usize)>) -> usize {
 
 // ---- the driver's own tests
 
-/// An open record of one file's move on ext4, as the store's golden one
-/// spells it.
-const OPEN: &str = r#"{"format":1,"intent_id":"000102030405060708090a0b0c0d0e0f","order":"13","src":"notes/a.md","dst":"archive/a.md","kind":"file","src_identity":{"fs":"ext4","root_dev":"2049","root_ino":"2","dev":"2049","ino":"131073","volume":{"fsid":["305419896","2596069104"],"uuid":null},"subvol":null},"parents":{"src":{"dev":"2049","id":"131080"},"dst":{"dev":"2049","id":"131090"}},"case_only":false,"private_leaf":".chan-write-new-1f-0000000000000007","probe_leaf":".chan-write-new-1f-0000000000000008","placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":"2049","id":"131073","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}],"files":[],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"44c85bc0673f014c5b897c3da6bd9d0202c67305ce16996fa5f98aa0911bb4c3"}"#;
-
-const OPEN_ID: &str = "000102030405060708090a0b0c0d0e0f";
-
-/// A registered workspace, closed, whose editor store holds the open
-/// record alone, as a process that began a move and went left it.
-struct Seeded {
-    config: PathBuf,
+/// A registered workspace, closed, whose editor store holds the golden
+/// open record of one file's move alone, as a process that began that move
+/// and went left it.
+pub(crate) struct Seeded {
+    /// The library's configuration file.
+    pub(crate) config: PathBuf,
     /// The editor store's directory.
-    store: PathBuf,
-    root: tempfile::TempDir,
+    pub(crate) store: PathBuf,
+    /// The workspace root.
+    pub(crate) root: tempfile::TempDir,
     _home: tempfile::TempDir,
 }
 
-fn seeded() -> Seeded {
+pub(crate) fn seeded() -> Seeded {
     let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let config = home.path().join("config.toml");
     let library = Library::open_at(config.clone()).unwrap();
@@ -630,7 +628,7 @@ fn seeded() -> Seeded {
     workspace.stop_open_recovery();
     let store = workspace.editor_sessions().unwrap().root().to_path_buf();
     std::fs::create_dir_all(store.join("moves")).unwrap();
-    std::fs::write(store.join(format!("moves/{OPEN_ID}.json")), OPEN).unwrap();
+    std::fs::write(store.join(format!("moves/{OPEN_FILE_ID}.json")), OPEN_FILE).unwrap();
     Seeded {
         config,
         store,
@@ -655,12 +653,13 @@ fn debt() -> PrivateDebt {
     PrivateDebt::unproved(name.to_string(), PrivateRole::PrivateLeaf)
 }
 
-/// What the child of either test below does: it opens the workspace it was
-/// given, arms its kill point and writes the held envelope of the open
-/// record its store holds. The `missed` child's point is never reached, so
-/// it then stays, as a parked child does; any other child was to be killed
-/// inside that write.
-fn run_child(child: &Child) -> ! {
+/// What the child of a kill inside a held envelope's write does: it opens
+/// the workspace it was given ([`seeded`]), arms its kill point and writes
+/// the held envelope of the open record its store holds, owing one private
+/// name and holding no path. The `missed` child's point is never reached,
+/// so it then stays, as a parked child does; any other child was to be
+/// killed inside that write.
+pub(crate) fn run_child(child: &Child) -> ! {
     let library = Library::open_at(child.config().to_path_buf()).unwrap();
     let workspace = library.open_workspace(child.root()).unwrap();
     workspace.stop_open_recovery();
@@ -734,7 +733,7 @@ fn a_killed_child_is_restarted_twice() {
                 )
             },
         );
-        let id = || vec![OPEN_ID.to_string()];
+        let id = || vec![OPEN_FILE_ID.to_string()];
         assert_eq!(
             found[0],
             (true, id(), 0, id(), vec![]),
@@ -746,7 +745,7 @@ fn a_killed_child_is_restarted_twice() {
             "the second restart finds the envelope and proves it"
         );
 
-        let envelope = format!("{OPEN_ID}.json");
+        let envelope = format!("{OPEN_FILE_ID}.json");
         let mut expected = [envelope.clone(), left[0].clone()];
         expected.sort();
         assert_eq!(names(&held_dir), expected, "the temporary is still there");
