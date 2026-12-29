@@ -6,7 +6,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chan_workspace::{
@@ -15,73 +14,57 @@ use chan_workspace::{
 };
 
 use crate::error::{err, err_from, err_state, path_busy_response};
-use crate::extract::{Json, Query};
 use crate::path_gate::doc_sessions::{Destination, DocWriter, MergedCheck};
+use crate::path_gate::op::{Admit, WriteTeamConfig};
+use crate::path_gate::TenantWorkspace;
 use crate::routes::files::{
     document_writer, editors_closing, editors_frozen_response, make_folders, replace_held,
-    replace_held_validated, session_path, HeldReplace, MutationWindowQuery, SessionWrite,
+    replace_held_validated, session_path, HeldReplace, SessionWrite,
 };
 use crate::routes::run_blocking;
 #[cfg(test)]
 use crate::routes::team_config::{
     ansi_c_escape, ensure_created_at, generate_bootstrap_script, identity_prompt, lead_first_order,
-    member_agent, read_team_config, sh_squote, team_base_group, team_grid_shape,
+    member_agent, read_team_config, require_relative_dir, sh_squote, team_base_group,
+    team_grid_shape,
 };
-use crate::routes::team_config::{
-    generate_bootstrap_md, require_relative_dir, validate_team_config, TeamWrite,
-    WriteTeamConfigPayload,
-};
+use crate::routes::team_config::{generate_bootstrap_md, validate_team_config, TeamWrite};
 use crate::state::AppState;
 
-/// `POST /api/team-config/write` - validate, then write the `{dir}/` tree,
-/// `config.toml` and the regenerated `bootstrap.md` (or, with
-/// `keep_bootstrap`, only a missing one) under one admission of the tenant's
-/// path gate ([`write_team`]). `keep_config` also preserves an existing
-/// config.toml. An optional `?w=` names the requesting window in the
-/// self-write note of each file the write puts on the disk through the
-/// facade: the watcher's create or rename event for that file carries the
-/// window, and a modify event under the note is dropped. With no `?w=` the
-/// note names no window and every event under it is dropped, as is every
-/// event of a file written through its session, which the session's flush
-/// notes with no window. A draft or filesystem identity, in the query or in
-/// the body, is refused as the file routes refuse one, before anything is
-/// looked at.
-/// 200 `{}` on success; 400 on bad dir / failed validation / a facade
-/// failure; the gate's, a session's or the freeze's own status otherwise.
-pub async fn api_team_config_write(
-    State(state): State<Arc<AppState>>,
-    Query(window): Query<MutationWindowQuery>,
-    Json(payload): Json<WriteTeamConfigPayload>,
-) -> Response {
-    if window.refuses_workspace_identity() || payload.refuses_workspace_identity() {
-        return err(StatusCode::BAD_REQUEST, WORKSPACE_IDENTITY_ONLY.into());
-    }
-    let dir = match require_relative_dir(&payload.dir) {
-        Ok(d) => d,
-        Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
-    };
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    let write = TeamWrite {
-        dir,
-        config: payload.config,
-        brief: payload.brief_content,
-        keep_config: payload.keep_config,
-        keep_bootstrap: payload.keep_bootstrap,
-    };
-    let window = window.window().map(str::to_owned);
-    match write_team(state, workspace, write, window).await {
-        Ok(_) => Json(serde_json::json!({})).into_response(),
-        Err(refusal) => refusal.into_response(),
+impl TenantWorkspace {
+    /// Write a team's `{dir}/` tree, `config.toml` and the regenerated
+    /// `bootstrap.md` (or, with `keep_bootstrap`, only a missing one) under
+    /// one admission of the tenant's path gate ([`write_team`]), on the
+    /// checked write and the requesting window the admit binds.
+    /// `keep_config` also preserves an existing `config.toml`. The window
+    /// is named in the self-write note of each file the write puts on the
+    /// disk through the facade: the watcher's create or rename event for
+    /// that file carries the window, and a modify event under the note is
+    /// dropped. With no window the note names none and every event under it
+    /// is dropped, as is every event of a file written through its session,
+    /// which the session's flush notes with no window.
+    ///
+    /// The answer is the directory as the write spelled it, or the refusal,
+    /// which carries both the HTTP answer and the sentence a control
+    /// request reports. Refused with nothing looked at or written: an admit
+    /// that is not this tenant's own for this operation (500), and a cell
+    /// that is held or empty.
+    pub(crate) async fn op_write_team_config(
+        &self,
+        state: &Arc<AppState>,
+        admit: Admit<WriteTeamConfig>,
+    ) -> Result<String, TeamRefusal> {
+        let (write, window) = match admit.verify(self) {
+            Ok(admitted) => admitted.input,
+            Err(refused) => return Err(TeamRefusal::whole(refused.into_response()).await),
+        };
+        let workspace = match state.try_workspace() {
+            Ok(workspace) => workspace,
+            Err(error) => return Err(TeamRefusal::whole(err_state(&error)).await),
+        };
+        write_team(Arc::clone(state), workspace, write, window).await
     }
 }
-
-/// The file routes' answer to a draft or filesystem identity on a workspace
-/// mutation, which this route answers too.
-const WORKSPACE_IDENTITY_ONLY: &str =
-    "draft and filesystem identities cannot be used through this workspace mutation";
 
 /// What the write's task and its jobs are named where one does not return,
 /// and what its frozen answer says was not applied.
@@ -434,7 +417,8 @@ enum Holder {
 }
 
 /// Write a team's directory tree, `config.toml` and `bootstrap.md` as one
-/// operation of the tenant's path gate, the one entry of the route and of
+/// operation of the tenant's path gate, the one entry of the route's
+/// operation ([`TenantWorkspace::op_write_team_config`]) and of
 /// `cs terminal team new`. `window` is the requesting window, which the
 /// self-write note of each file put on the disk here names
 /// ([`FileWrites::publish`]); a file written through its session is noted by
@@ -1124,7 +1108,11 @@ pub(crate) fn write_team_fixture(
 mod tests {
     use std::time::Duration;
 
+    use super::super::test_support::{issued, minted_admit};
     use super::*;
+    use crate::path_gate::endpoint::PostTeamConfigWrite;
+    use crate::path_gate::witness::AdmissionRecord;
+    use crate::path_gate::{top_level, Op};
     use chan_workspace::teams::Member;
     use serde_json::{json, Value};
 
@@ -5857,6 +5845,242 @@ sleep 3"
             ),
             "((status, Retry-After), the sentence names the file, it says the file may have been \
              written, what the team directory holds, the folder at the config's name)"
+        );
+    }
+
+    // ---- the typed operation ---------------------------------------------------
+
+    /// POST `/api/team-config/write` with `query` (`""` or `?w=..`) and
+    /// `body` as its text, through the tenant's router: the response as it
+    /// comes, with what the row's mint issued the request.
+    async fn write_response(state: &Arc<AppState>, query: &str, body: String) -> Response {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+
+        crate::router(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/team-config/write{query}"))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A response's status, `Retry-After` and JSON body.
+    async fn answer_of(response: Response) -> Answer {
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            retry,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// One admission the gate granted: `op` over `keys`, in `generation`.
+    fn admission(op: Op, keys: &[&str], generation: u64) -> AdmissionRecord {
+        AdmissionRecord {
+            op,
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            generation,
+        }
+    }
+
+    /// A team write into a folder that is missing makes the folders, writes
+    /// both files and admits once: a create over the two files, which it
+    /// claims, and by their exact keys the folder it makes the others in,
+    /// here the root, whose key is the empty string, and each folder it
+    /// makes. The lookups of the two files, which hold no history, admit
+    /// nothing. The query's window reaches the operation with the write,
+    /// and the row held a ticket.
+    #[tokio::test]
+    async fn a_team_write_admits_one_create_over_its_two_files_and_its_folders() {
+        use crate::self_writes::SelfWriteOrigin;
+
+        let (_cfg, root, state, workspace) = team_app();
+        let generation = state.gate.test_generation();
+        let body = write_body("teams/alpha", &sample_config()).to_string();
+        let response = write_response(&state, "?w=w1", body).await;
+        let ticket = issued(&response).ticket;
+        assert_eq!(
+            (
+                answer_of(response).await,
+                ticket,
+                entries_in(&root.path().join("teams/alpha")),
+                workspace.read_text("teams/alpha/config.toml").ok(),
+                workspace.read_text("teams/alpha/bootstrap.md").ok(),
+                state.self_writes.origin("teams/alpha/config.toml"),
+                state.gate.test_witness().admissions(),
+            ),
+            (
+                written(),
+                true,
+                whole_team(),
+                Some(toml_of(&sample_config())),
+                Some(generate_bootstrap_md("teams/alpha", &sample_config(), None)),
+                SelfWriteOrigin::Window("w1".to_string()),
+                vec![admission(
+                    Op::Create,
+                    &[
+                        "",
+                        "teams",
+                        "teams/alpha",
+                        "teams/alpha/bootstrap.md",
+                        "teams/alpha/config.toml",
+                        "teams/alpha/followups",
+                        "teams/alpha/journals",
+                        "teams/alpha/tasks",
+                    ],
+                    generation,
+                )],
+            ),
+            "(the answer, the row held a ticket, what the team directory holds, config.toml, \
+             bootstrap.md, config.toml's self-write note, the admissions)"
+        );
+    }
+
+    /// The team write's input as its row's handler binds it: the checked
+    /// write of the sample team into `teams/alpha`, with no window.
+    fn team_write_input() -> (TeamWrite, Option<String>) {
+        (
+            TeamWrite {
+                dir: "teams/alpha".into(),
+                config: sample_config(),
+                brief: None,
+                keep_config: false,
+                keep_bootstrap: false,
+            },
+            None,
+        )
+    }
+
+    /// Two tenants in one generation: a team write's admit one minted,
+    /// handed to the other's operation, is refused as an invariant broken,
+    /// in one sentence for the route's answer and a control request, with
+    /// no folder made, no file written and nothing admitted on either
+    /// tenant. The tenant's own admit, minted the same way, writes the team
+    /// and answers its directory.
+    #[tokio::test]
+    async fn another_tenants_admit_writes_no_team() {
+        const WRITE_PATH: &str = "/api/team-config/write";
+        const MISMATCH: &str = "operation identity mismatch";
+        let (_cfg, root, ours, _workspace) = team_app();
+        let (_their_cfg, their_root, theirs, _their_workspace) = team_app();
+        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        let foreign =
+            minted_admit::<PostTeamConfigWrite>(&theirs, WRITE_PATH, team_write_input()).await;
+        let Err(TeamRefusal { message, response }) =
+            top_level(ours.workspace.op_write_team_config(&ours, foreign)).await
+        else {
+            panic!("an admit another tenant minted wrote a team");
+        };
+        let refused = (
+            message,
+            answer_of(*response).await,
+            entries_in(root.path()),
+            entries_in(their_root.path()),
+            ours.gate.test_witness().admissions(),
+            theirs.gate.test_witness().admissions(),
+        );
+        let own = minted_admit::<PostTeamConfigWrite>(&ours, WRITE_PATH, team_write_input()).await;
+        let own_write = top_level(ours.workspace.op_write_team_config(&ours, own)).await;
+        assert_eq!(
+            (
+                refused,
+                own_write.ok(),
+                entries_in(&root.path().join("teams/alpha"))
+            ),
+            (
+                (
+                    MISMATCH.to_string(),
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        None,
+                        json!({ "error": MISMATCH })
+                    ),
+                    Some(vec![]),
+                    Some(vec![]),
+                    vec![],
+                    vec![],
+                ),
+                Some("teams/alpha".to_string()),
+                whole_team(),
+            ),
+            "((the foreign admit's sentence and answer, what each workspace holds, what each \
+             gate admitted), the own admit's directory, what its team directory holds)"
+        );
+    }
+
+    /// A team write its handler cannot take admits nothing and writes
+    /// nothing, though its row was issued a ticket: a body that is not
+    /// JSON, which the body's extractor refuses before the handler runs,
+    /// and, refused by the handler before the row is consumed, a draft
+    /// identity in the body and a directory that is absolute.
+    #[tokio::test]
+    async fn a_team_write_with_a_malformed_body_admits_nothing() {
+        let (_cfg, root, state, _workspace) = team_app();
+        let mut drafted = write_body("teams/alpha", &sample_config());
+        drafted["draft_id"] = json!("d-1");
+        let absolute = write_body("/teams/alpha", &sample_config());
+        let mut readings: Vec<(&str, bool, Answer)> = Vec::new();
+        for (leg, body) in [
+            ("not JSON", "{".to_owned()),
+            ("a draft identity", drafted.to_string()),
+            ("an absolute directory", absolute.to_string()),
+        ] {
+            let response = write_response(&state, "", body).await;
+            readings.push((leg, issued(&response).ticket, answer_of(response).await));
+        }
+        let refused =
+            |error: &str| -> Answer { (StatusCode::BAD_REQUEST, None, json!({ "error": error })) };
+        assert_eq!(
+            (
+                readings,
+                entries_in(root.path()),
+                state.gate.test_witness().admissions()
+            ),
+            (
+                vec![
+                    (
+                        "not JSON",
+                        true,
+                        refused("the request body is not valid JSON")
+                    ),
+                    (
+                        "a draft identity",
+                        true,
+                        refused(
+                            "draft and filesystem identities cannot be used through this \
+                             workspace mutation"
+                        )
+                    ),
+                    (
+                        "an absolute directory",
+                        true,
+                        refused(
+                            "team directory must be workspace-relative, not absolute: \
+                             /teams/alpha"
+                        )
+                    ),
+                ],
+                Some(vec![]),
+                vec![],
+            ),
+            "(per request: whether its row held a ticket, its answer), what the workspace holds, \
+             what the gate admitted"
         );
     }
 }

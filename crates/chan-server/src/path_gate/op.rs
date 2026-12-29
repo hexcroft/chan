@@ -27,6 +27,7 @@ use crate::route_authority::{self, Arm, ArmEffect, Branch, OpId, RouteEffect, Te
 use crate::routes::files::{CreateBody, MoveBody, MutationWindowQuery, TransferBody};
 use crate::routes::preflight::DecisionBody;
 use crate::routes::screensaver::PatchPayload;
+use crate::routes::team_config::TeamWrite;
 use crate::state::StateAccessError;
 
 mod sealed {
@@ -158,6 +159,21 @@ impl TypedOp for ImportContacts {
 impl sealed::Http for ImportContacts {}
 
 impl HttpOp for ImportContacts {}
+
+/// Write a team's directory, its `config.toml` and its `bootstrap.md`, on
+/// the write its caller checked and the window that requested it.
+pub(crate) struct WriteTeamConfig(());
+
+impl sealed::Sealed for WriteTeamConfig {}
+
+impl TypedOp for WriteTeamConfig {
+    const ID: OpId = OpId::WriteTeamConfig;
+    type Input = (TeamWrite, Option<String>);
+}
+
+impl sealed::Http for WriteTeamConfig {}
+
+impl HttpOp for WriteTeamConfig {}
 
 /// Turn the workspace's code report on or off. Two rows run it and neither
 /// binds a value: the row an admit was minted for says which.

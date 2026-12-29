@@ -56,7 +56,8 @@ pub(crate) mod endpoint {
         PatchScreensaverState, PostContactsImport, PostDiagramsNew, PostDraftsDiscard,
         PostDraftsNew, PostDraftsPromote, PostFs, PostFsTransfer, PostFsUpload, PostIndexRebuild,
         PostMove, PostPreflightDecision, PostReportsDisable, PostReportsEnable, PostScreensaverPin,
-        PostSessionConflictsResolve, PostTerminalFsUpload, PutExcludedDirs, PutFsPath, PutSession,
+        PostSessionConflictsResolve, PostTeamConfigWrite, PostTerminalFsUpload, PutExcludedDirs,
+        PutFsPath, PutSession,
     };
     #[cfg(feature = "embeddings")]
     pub(crate) use super::row::{

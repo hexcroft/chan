@@ -20,7 +20,7 @@
 //!
 //! A `load --script` script writes `config.toml` and `bootstrap.md` only where each is missing, preserving existing files byte for byte. A `new --script` script writes both from the supplied config and brief. The dialog keeps an existing config when its loaded form is unchanged; edited Loads save the modeled config. Every dialog Load keeps an existing bootstrap.
 //!
-//! The write ([`write_team`]) and the write route's handler live in [`crate::path_gate::team_config`]; this module re-exports them under the names the routes and the control socket use, and holds the config's checks, its read and the generated `bootstrap.md` and scripts.
+//! The write ([`write_team`]) and its typed operation live in [`crate::path_gate::team_config`]. The write route's handler is here: it refuses what it can judge alone, binds the checked write to its row's admit and answers what the operation answers. This module re-exports [`write_team`] under the name the control socket uses, and holds the config's checks, its read and the generated `bootstrap.md` and scripts.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -32,13 +32,13 @@ use chan_workspace::paths::strip_verbatim_prefix;
 use chan_workspace::{Member, TeamConfig};
 use serde::Deserialize;
 
-use super::files::FileRoot;
+use super::files::{FileRoot, MutationWindowQuery};
 use crate::error::{err, err_state};
-use crate::extract::Json;
+use crate::extract::{Json, Query};
+use crate::path_gate::{endpoint, Row};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
-pub use crate::path_gate::team_config::api_team_config_write;
 pub(crate) use crate::path_gate::team_config::write_team;
 // The control socket's tests, which run on unix only, write teams with it.
 #[cfg(all(test, unix))]
@@ -85,6 +85,52 @@ impl WriteTeamConfigPayload {
     /// or a `root` that is not the workspace.
     pub(crate) fn refuses_workspace_identity(&self) -> bool {
         self.root.is_some_and(|root| root != FileRoot::Workspace) || self.draft_id.is_some()
+    }
+}
+
+/// The file routes' answer to a draft or filesystem identity on a workspace
+/// mutation, which the write route answers too.
+const WORKSPACE_IDENTITY_ONLY: &str =
+    "draft and filesystem identities cannot be used through this workspace mutation";
+
+/// `POST /api/team-config/write` - validate, then write the `{dir}/` tree,
+/// `config.toml` and `bootstrap.md` as the tenant's operation
+/// ([`TenantWorkspace::op_write_team_config`](crate::path_gate::TenantWorkspace::op_write_team_config))
+/// on the checked write and the window an optional `?w=` names, bound to the
+/// row's admit. A draft or filesystem identity, in the query or in the body,
+/// is refused as the file routes refuse one, and so is a directory that is
+/// empty or absolute, before the row is consumed: such a request admits
+/// nothing and nothing is looked at.
+/// 200 `{}` on success; 400 on bad dir / failed validation / a facade
+/// failure; the gate's, a session's or the freeze's own status otherwise.
+pub async fn api_team_config_write(
+    row: Row<endpoint::PostTeamConfigWrite>,
+    State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
+    Json(payload): Json<WriteTeamConfigPayload>,
+) -> Response {
+    if window.refuses_workspace_identity() || payload.refuses_workspace_identity() {
+        return err(StatusCode::BAD_REQUEST, WORKSPACE_IDENTITY_ONLY.into());
+    }
+    let dir = match require_relative_dir(&payload.dir) {
+        Ok(d) => d,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+    };
+    let write = TeamWrite {
+        dir,
+        config: payload.config,
+        brief: payload.brief_content,
+        keep_config: payload.keep_config,
+        keep_bootstrap: payload.keep_bootstrap,
+    };
+    let window = window.window().map(str::to_owned);
+    let written = state
+        .workspace
+        .op_write_team_config(&state, row.admit((write, window)))
+        .await;
+    match written {
+        Ok(_) => Json(serde_json::json!({})).into_response(),
+        Err(refusal) => refusal.into_response(),
     }
 }
 

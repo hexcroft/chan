@@ -43,7 +43,7 @@ use super::super::op::{
     Admit, ClearScreensaverPin, CreatePath, DeletePath, DiagramCreate, DraftCreate, DraftDiscard,
     HttpOp, ImportContacts, MovePaths, PreflightDecision, PromoteDraft, RequestRebuild,
     ResolveConflict, SetExcludedDirs, SetReports, SetScreensaver, SetScreensaverPin, TransferPaths,
-    TypedOp,
+    TypedOp, WriteTeamConfig,
 };
 #[cfg(feature = "embeddings")]
 use super::super::op::{DownloadSemanticModel, SetSemantic, SetSemanticModel};
@@ -483,6 +483,27 @@ impl Endpoint for PostContactsImport {}
 
 impl SingleOp for PostContactsImport {
     type Op = ImportContacts;
+}
+
+/// `POST /api/team-config/write` on a workspace tenant.
+pub(crate) struct PostTeamConfigWrite(());
+
+impl sealed::Bound for PostTeamConfigWrite {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/team-config/write",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<WriteTeamConfig as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostTeamConfigWrite {}
+
+impl SingleOp for PostTeamConfigWrite {
+    type Op = WriteTeamConfig;
 }
 
 /// `POST /api/index/reports/enable` on a workspace tenant.
@@ -1293,6 +1314,7 @@ mod tests {
             claim::<PostFsTransfer>("PostFsTransfer"),
             claim::<PostSessionConflictsResolve>("PostSessionConflictsResolve"),
             claim::<PostContactsImport>("PostContactsImport"),
+            claim::<PostTeamConfigWrite>("PostTeamConfigWrite"),
             resolving::<GetTerminalFsPath>("GetTerminalFsPath"),
             resolving::<GetFsPath>("GetFsPath"),
             resolving::<PutFsPath>("PutFsPath"),
