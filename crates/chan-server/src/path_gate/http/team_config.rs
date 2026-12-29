@@ -58,7 +58,7 @@ impl TenantWorkspace {
             Ok(admitted) => admitted.input,
             Err(refused) => return Err(TeamRefusal::whole(refused.into_response()).await),
         };
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(error) => return Err(TeamRefusal::whole(err_state(&error)).await),
         };
@@ -206,7 +206,7 @@ impl TeamFolders {
     /// built on: each folder from the top down to `existing`, and each
     /// subfolder that is there. Spelled as the gate's keys are, `/` between
     /// components and no leading or trailing slash, which is how
-    /// [`crate::state::ProvisionalFolders`] holds a streamed write's
+    /// [`crate::path_gate::ProvisionalFolders`] holds a streamed write's
     /// folders; the root is never one.
     fn existing_folders(&self, dir: &str) -> Vec<String> {
         let mut folders = Vec::new();
@@ -462,7 +462,7 @@ pub(crate) async fn write_team(
 /// 503 `path_busy` with nothing made, where a folder it found that the team
 /// is built on ([`TeamFolders::existing_folders`]) is one a streamed write
 /// made and may still take back, or where any such write let its folders go
-/// since just before the look ([`crate::state::ProvisionalFolders`]): an
+/// since just before the look ([`crate::path_gate::ProvisionalFolders`]): an
 /// existing subfolder is not keyed, so the team is never built on a folder
 /// that may yet go.
 ///
@@ -542,6 +542,7 @@ async fn write_team_batch(
         write_step::run(workspace.root(), &dir, write_step::At::Plan).await;
         let start = tokio::time::Instant::now();
         let admitted = state
+            .workspace
             .admit_mutation(
                 &workspace,
                 crate::path_gate::Op::Create,
@@ -561,7 +562,7 @@ async fn write_team_batch(
         };
         // Taken before the look: a hold of a streamed write's folders let go
         // from here on may have taken back a folder the look finds.
-        let provisional = state.provisional_folders.mark();
+        let provisional = state.workspace.provisional.mark();
         let looked = run_blocking(TEAM_WRITE, {
             let (workspace, dir, cover) =
                 (Arc::clone(&workspace), dir.clone(), paths.lease.share());
@@ -589,7 +590,8 @@ async fn write_team_batch(
         if again == folders {
             let built_on = again.existing_folders(&dir);
             if !state
-                .provisional_folders
+                .workspace
+                .provisional
                 .settled_since(provisional, &built_on)
             {
                 return Err(TeamRefusal::whole(path_busy_response()).await);
@@ -891,7 +893,8 @@ impl FileWrites<'_> {
         write_step::run(self.workspace.root(), rel, write_step::At::Proof).await;
         match self
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .prepare_destination(rel, self.workspace, self.lease)
             .await
         {

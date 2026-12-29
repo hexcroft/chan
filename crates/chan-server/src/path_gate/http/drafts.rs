@@ -477,7 +477,7 @@ impl TenantWorkspace {
         let (window, payload) = admitted.input;
         // The promotion's task outlives this call's borrow of the state.
         let state = Arc::clone(state);
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(error) => return err_state(&error),
         };
@@ -732,6 +732,7 @@ async fn admit_promotion(
 ) -> Result<MutationPaths, Response> {
     let (prefixes, exact) = promotion_keys(plan);
     let admitted = state
+        .workspace
         .admit_mutation(workspace, Op::Create, &prefixes, &exact, Some(deadline))
         .await;
     match admitted {
@@ -847,7 +848,7 @@ async fn look_and_prepare(
     if editors_closing(state) {
         return Err(editors_frozen_response(PROMOTION));
     }
-    let mark = state.provisional_folders.mark();
+    let mark = state.workspace.provisional.mark();
     let looked = run_blocking("look at a promotion's names", {
         let (workspace, cover) = (Arc::clone(workspace), paths.lease.share());
         move || {
@@ -884,7 +885,8 @@ async fn look_and_prepare(
         return Err(path_changed(target, changed_after_planned(target)));
     }
     if !state
-        .provisional_folders
+        .workspace
+        .provisional
         .settled_since(mark, &built_on(&plan))
     {
         return Err(path_busy_response());
@@ -911,7 +913,8 @@ async fn look_and_prepare(
             continue;
         }
         match state
-            .doc_sessions
+            .workspace
+            .docs
             .prepare_destination(key, workspace, &paths.lease)
             .await
         {
@@ -1558,6 +1561,7 @@ impl PublishJob {
         }
         match self
             .state
+            .workspace
             .inventory_stands(&self.prefixes, issued.fenced.sealed_keys())
         {
             Ok(true) => {}

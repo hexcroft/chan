@@ -15,9 +15,10 @@ use tokio::sync::{broadcast, watch};
 
 #[cfg(test)]
 use crate::path_gate::indexer;
+#[cfg(test)]
+pub(crate) use crate::path_gate::ProvisionalFolders;
 pub(crate) use crate::path_gate::{
-    FencedPaths, MutationPaths, ProvisionalFolders, ProvisionalHold, WorkspaceCell,
-    WorkspaceCellLock,
+    FencedPaths, MutationPaths, ProvisionalHold, WorkspaceCell, WorkspaceCellLock,
 };
 use crate::self_writes::SelfWrites;
 use crate::terminal_sessions::Registry as TerminalRegistry;
@@ -111,6 +112,7 @@ pub struct AppState {
     /// ended, its take-back of them included ([`ProvisionalFolders`]): what
     /// a caller asks before it acts on a folder one of them may still
     /// remove.
+    #[cfg(test)]
     pub(crate) provisional_folders: Arc<ProvisionalFolders>,
     /// Process-wide shutdown signal. Fires once SIGINT/SIGTERM or
     /// the idle-timeout watcher trip. Long-lived handlers (e.g.
@@ -349,19 +351,9 @@ impl AppState {
         }
     }
 
-    /// Whether every path of the tenant's inventory at or under `prefixes`
-    /// now is one of `sealed`
-    /// ([`TenantWorkspace::inventory_stands`](crate::path_gate::TenantWorkspace::inventory_stands)).
-    pub(crate) fn inventory_stands(
-        &self,
-        prefixes: &[String],
-        sealed: &[String],
-    ) -> Result<bool, chan_workspace::ChanError> {
-        self.workspace.inventory_stands(prefixes, sealed)
-    }
-
     /// Admit `op` to a mutation of `prefixes`
     /// ([`TenantWorkspace::admit_mutation`](crate::path_gate::TenantWorkspace::admit_mutation)).
+    #[cfg(test)]
     pub(crate) async fn admit_mutation(
         &self,
         workspace: &Arc<Workspace>,

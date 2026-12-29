@@ -1230,8 +1230,8 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         Arc::clone(&gate),
     ));
     let reopen_owed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // One registry for the state's field and the tenant: a mark taken
-    // through either sees every hold taken through the other.
+    // One registry for the tenant and, in tests, the state's field: a mark
+    // taken through either sees every hold taken through the other.
     let provisional_folders = Arc::new(path_gate::ProvisionalFolders::default());
     let state = Arc::new(AppState {
         workspace: path_gate::TenantWorkspace::assemble(path_gate::TenantParts {
@@ -1269,6 +1269,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         terminal_sessions,
         doc_sessions,
         scene_sessions,
+        #[cfg(test)]
         provisional_folders,
         gate,
         shutdown_rx,

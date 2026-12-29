@@ -3808,7 +3808,7 @@ const MOVE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
 ///   body removed ([`remove_staged`]), then takes back the folders it made
 ///   ([`take_back_written_folders`]), and only then ends.
 /// - The folders it must make are provisional
-///   ([`crate::state::ProvisionalFolders`]) from before the job that opens
+///   ([`crate::path_gate::ProvisionalFolders`]) from before the job that opens
 ///   its stage is spawned until it ends: the hold [`open_text`] hands out
 ///   is kept with those folders in a local of this function
 ///   ([`MadeFolders`]), let go after the publication of a write whose file
@@ -3921,7 +3921,7 @@ async fn write_text_to_disk(
 }
 
 /// The folders a disk-path write made (`folders`, shallowest first) and its
-/// provisional hold of them ([`crate::state::ProvisionalFolders`]), both as
+/// provisional hold of them ([`crate::path_gate::ProvisionalFolders`]), both as
 /// [`open_text`] hands them out, kept until the write has ended.
 #[derive(Default)]
 struct MadeFolders {
@@ -4146,7 +4146,7 @@ fn write_incomplete() -> Response {
 ///
 /// Once each admission is had, and before the job that opens the stage is
 /// spawned, the folders that admission plans to make are registered as
-/// provisional ([`crate::state::ProvisionalFolders::hold`]). A replan lets
+/// provisional ([`crate::path_gate::ProvisionalFolders::hold`]). A replan lets
 /// that hold go and the next round takes its own, and so does an end
 /// before the stage opened with no word from the job; where the stage
 /// opened, or the job answered that it failed (whether or not it made a

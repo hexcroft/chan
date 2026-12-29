@@ -226,7 +226,7 @@ impl TenantWorkspace {
             );
         }
 
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(error) => return err_state(&error),
         };
@@ -501,7 +501,7 @@ impl Batch {
         .to_owned()
     }
 
-    /// Admit a chunk ([`AppState::admit_mutation`], [`Op::Create`]): a
+    /// Admit a chunk ([`TenantWorkspace::admit_mutation`], [`Op::Create`]): a
     /// claim on each of `claims`, and `exact` held by their exact keys. Not
     /// admitted by its deadline is 503 `path_busy`; a plan that failed is
     /// its error.
@@ -513,6 +513,7 @@ impl Batch {
     ) -> Result<MutationPaths, Response> {
         match self
             .state
+            .workspace
             .admit_mutation(&self.workspace, Op::Create, claims, exact, cutoff)
             .await
         {
@@ -535,7 +536,7 @@ impl Batch {
     /// A look that matches is still refused, 503 `path_busy`, where a folder
     /// it found is one a streamed write made and may still take back, or
     /// where any such write let its folders go since just before the look
-    /// ([`crate::state::ProvisionalFolders`]).
+    /// ([`crate::path_gate::ProvisionalFolders`]).
     ///
     /// Then, unless a close of the editors is under way, one job makes the
     /// missing folders, shallowest first, each by one exclusive mkdir
@@ -558,13 +559,14 @@ impl Batch {
                 .await?;
             // Taken before the look: a hold of a streamed write's folders
             // let go from here on may have taken back a folder it finds.
-            let mark = self.state.provisional_folders.mark();
+            let mark = self.state.workspace.provisional.mark();
             let again = self.look_under(1, probe, &paths.lease).await?;
             if again == folders {
                 let built_on = built_on(&again.existing);
                 if !self
                     .state
-                    .provisional_folders
+                    .workspace
+                    .provisional
                     .settled_since(mark, &built_on)
                 {
                     return Err(path_busy_response());
@@ -618,7 +620,7 @@ impl Batch {
     /// are looked at again ([`Self::look_under`]), between a mark of the
     /// streamed writes' folder holds and the check that none was let go
     /// since and none names a folder the look found
-    /// ([`crate::state::ProvisionalFolders`]): `path busy` where the check
+    /// ([`crate::path_gate::ProvisionalFolders`]): `path busy` where the check
     /// fails, the look's error where it failed.
     ///
     /// A folder the look finds missing is not made again: the notes fail
@@ -626,7 +628,7 @@ impl Batch {
     /// any of them is offered to its document's session, whose flush makes
     /// the folders above its file.
     async fn settled(&self, number: usize, probe: &str, lease: &Lease) -> Result<(), String> {
-        let mark = self.state.provisional_folders.mark();
+        let mark = self.state.workspace.provisional.mark();
         let looked = match self.look_under(number, probe, lease).await {
             Ok(looked) => looked,
             Err(refused) => return Err(reason_of(refused).await),
@@ -634,7 +636,8 @@ impl Batch {
         let built_on = built_on(&looked.existing);
         if !self
             .state
-            .provisional_folders
+            .workspace
+            .provisional
             .settled_since(mark, &built_on)
         {
             return Err(reason_of(path_busy_response()).await);
@@ -792,7 +795,8 @@ impl Batch {
         self.step(import_step::At::Proof).await;
         match self
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .prepare_destination(path, &self.workspace, lease)
             .await
         {
@@ -959,7 +963,7 @@ impl Outcomes {
 
 /// Every folder below the root that the notes are built on, from a look
 /// that found `existing` the deepest folder there: each folder from the top
-/// down to it, spelled as [`crate::state::ProvisionalFolders`] holds them,
+/// down to it, spelled as [`crate::path_gate::ProvisionalFolders`] holds them,
 /// and none where that is the root.
 fn built_on(existing: &str) -> Vec<String> {
     let mut folders: Vec<String> = Vec::new();

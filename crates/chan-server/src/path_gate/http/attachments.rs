@@ -373,7 +373,7 @@ impl TenantWorkspace {
         };
         // The work below outlives this call's borrow of the state.
         let state = Arc::clone(state);
-        let workspace = match state.try_workspace() {
+        let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(e) => return err_state(&e),
         };
@@ -407,7 +407,8 @@ impl TenantWorkspace {
                         && matches!(error, ChanError::PathAlreadyExists(at) if at == &rel)
                 };
                 match state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .prepare_destination(&rel, &workspace, &paths.lease)
                     .await
                 {
