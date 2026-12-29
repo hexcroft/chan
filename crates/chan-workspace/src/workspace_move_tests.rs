@@ -43,8 +43,17 @@ fn unforced() -> Fixture {
 }
 
 fn fixture_on(chosen: bool) -> Fixture {
+    fixture_in(tempfile::tempdir().unwrap(), chosen)
+}
+
+/// The fixture in a directory of its own under `base`, for a test that
+/// picks the volume its tree is on.
+fn fixture_under(base: &Path) -> Fixture {
+    fixture_in(tempfile::TempDir::new_in(base).unwrap(), true)
+}
+
+fn fixture_in(dir: tempfile::TempDir, chosen: bool) -> Fixture {
     let config = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("notes")).unwrap();
     std::fs::write(dir.path().join(FILE), TEXT).unwrap();
     let library = Library::open_at(config.path().join("config.toml")).unwrap();
@@ -3830,6 +3839,182 @@ fn only_a_stored_case_change_is_planned_case_only() {
     );
     let names = if cfg!(unix) { 3 } else { 1 };
     assert_eq!(reserved.len(), names, "{reserved:?}");
+}
+
+/// The fixture with the folder `archive` beside `notes`.
+fn fixture_with_archive(f: Fixture) -> Fixture {
+    std::fs::create_dir(f.disk().join("archive")).unwrap();
+    f
+}
+
+/// The move of `from` to `to` must be planned once, with the stable class,
+/// as a move that takes no record: no name reserved, no source read and no
+/// record written. Answers every point the plan reached.
+#[track_caller]
+fn assert_takes_no_record(f: &Fixture, from: &str, to: &str, arm: &str) -> Vec<(Point, String)> {
+    let log = move_hooks::log(&[f.root()]);
+    let answer = plan(f, from, to);
+    assert!(
+        matches!(&answer, Ok(plan) if plan.arm() == MoveArm::Fallback),
+        "{arm}: the plan takes no record: {:?}",
+        answer.as_ref().map(MovePlan::arm)
+    );
+    assert_eq!(
+        classified(&log),
+        vec![(MoveArm::Stable, from.to_string())],
+        "{arm}: the move is planned once, with the stable class"
+    );
+    let reached = log.entries();
+    let Ok(plan) = answer else {
+        return reached;
+    };
+    assert_eq!(plan.reserved(), Vec::<String>::new(), "{arm}");
+    let read = plan.read_sources(&f.workspace, carrying(from, to, None));
+    assert!(read.is_err(), "{arm}: the plan reads no source");
+    assert_eq!(records(f), Vec::<String>::new(), "{arm}: no record");
+    reached
+}
+
+/// A plan that reached `reached` must have synced no folder.
+#[track_caller]
+fn assert_nothing_synced(reached: &[(Point, String)], arm: &str) {
+    let synced = reached_at(reached, Point::ParentChainSync, |_| true);
+    assert_eq!(synced, None, "{arm}: nothing is synced");
+}
+
+/// Rename `stored` to `respelled`, two paths of the fixture's tree, the
+/// first time the listing that looks for the name at `item` is reached:
+/// what another program does between a walk to a name and its listing.
+#[cfg(unix)]
+fn respelling_at_its_listing(
+    f: &Fixture,
+    item: &'static str,
+    stored: &str,
+    respelled: &str,
+) -> move_hooks::Observing {
+    let root = f.root().to_path_buf();
+    let (stored, respelled) = (f.disk().join(stored), f.disk().join(respelled));
+    let listings = AtomicUsize::new(0);
+    move_hooks::observe(move |reached| {
+        let listed =
+            reached.scope == root && reached.point == Point::ObserveList && reached.item == item;
+        if listed && listings.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::fs::rename(&stored, &respelled)?;
+        }
+        Ok(())
+    })
+}
+
+/// The folder `folder` of the fixture's tree must list `now` and no
+/// longer `before`: the name was respelled while a move was planned.
+#[cfg(unix)]
+#[track_caller]
+fn assert_respelled(f: &Fixture, folder: &str, now: &str, before: &str) {
+    let names = names_in(&f.disk().join(folder));
+    assert!(
+        names.contains(&now.to_string()) && !names.contains(&before.to_string()),
+        "{before} was respelled as {now} while the move was planned: {names:?}"
+    );
+}
+
+/// On a volume that holds two spellings of one name equal, a move one of
+/// whose paths is given in another spelling than the stored one takes no
+/// record, whatever the move is; `fixture` answers a fresh fixture on such
+/// a volume, with the folder `archive`.
+fn respelled_paths_take_no_record(fixture: impl Fn() -> Fixture) {
+    let f = fixture();
+    drop(stable(&f, FILE, "archive/a.md"));
+
+    // The destination's folder.
+    let arm = "into a folder spelled another way";
+    let f = fixture();
+    let reached = assert_takes_no_record(&f, FILE, "Archive/a.md", arm);
+    assert_nothing_synced(&reached, arm);
+
+    let arm = "to another name of the source's folder, spelled another way";
+    let f = fixture();
+    let reached = assert_takes_no_record(&f, FILE, "Notes/b.md", arm);
+    assert_nothing_synced(&reached, arm);
+
+    let arm = "a change of the name's case through a folder spelled another way";
+    let f = fixture();
+    let reached = assert_takes_no_record(&f, FILE, "Notes/A.md", arm);
+    assert_nothing_synced(&reached, arm);
+
+    // The source.
+    let f = fixture();
+    assert_takes_no_record(
+        &f,
+        "Notes/a.md",
+        "archive/a.md",
+        "out of a folder spelled another way",
+    );
+
+    let f = fixture();
+    assert_takes_no_record(
+        &f,
+        "notes/A.md",
+        "archive/a.md",
+        "a source whose name is spelled another way",
+    );
+}
+
+#[test]
+fn a_path_spelled_another_way_than_stored_takes_no_record() {
+    const TO: &str = "archive/a.md";
+
+    // Both paths are listed by the names they are given by: the move is
+    // recorded.
+    let f = fixture_with_archive(fixture());
+    drop(stable(&f, FILE, TO));
+
+    // A name is reached as it is given and listed only in another
+    // spelling, as a volume that holds the two equal answers: here another
+    // program respells it between the walk to it and its listing.
+    #[cfg(unix)]
+    {
+        let arm = "the destination's folder listed only in another spelling";
+        let f = fixture_with_archive(fixture());
+        let respelling = respelling_at_its_listing(&f, "archive", "archive", "Archive");
+        let reached = assert_takes_no_record(&f, FILE, TO, arm);
+        drop(respelling);
+        assert_nothing_synced(&reached, arm);
+        assert_respelled(&f, "", "Archive", "archive");
+
+        let arm = "the source's folder listed only in another spelling";
+        let f = fixture_with_archive(fixture());
+        let respelling = respelling_at_its_listing(&f, "notes", "notes", "Notes");
+        assert_takes_no_record(&f, FILE, TO, arm);
+        drop(respelling);
+        assert_respelled(&f, "", "Notes", "notes");
+
+        let arm = "the source's name listed only in another spelling";
+        let f = fixture_with_archive(fixture());
+        let respelling = respelling_at_its_listing(&f, FILE, FILE, "notes/A.md");
+        assert_takes_no_record(&f, FILE, TO, arm);
+        drop(respelling);
+        assert_respelled(&f, "notes", "A.md", "a.md");
+    }
+
+    // The destination's folder cannot be observed: an error, never a plan.
+    let f = fixture_with_archive(fixture());
+    let failed = move_hooks::fail_at(f.root(), "archive", Point::ObserveList, 1);
+    let answer = plan(&f, FILE, TO);
+    drop(failed);
+    assert!(
+        answer.is_err(),
+        "a destination folder that cannot be observed: {:?}",
+        answer.as_ref().map(MovePlan::arm)
+    );
+    assert_eq!(records(&f), Vec::<String>::new(), "no record is written");
+
+    // A volume that holds two spellings of one name equal.
+    let test = "a_path_spelled_another_way_than_stored_takes_no_record";
+    if let Some(base) = crate::workspace::casefold_test_dir(test) {
+        respelled_paths_take_no_record(|| fixture_with_archive(fixture_under(&base)));
+    }
+    #[cfg(windows)]
+    respelled_paths_take_no_record(|| fixture_with_archive(fixture()));
 }
 
 #[test]

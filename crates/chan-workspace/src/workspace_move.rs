@@ -61,15 +61,27 @@ impl Workspace {
     /// recorded, and the nearest folder on the way that was there when the
     /// class was found, with every folder past it, which was not, must lie
     /// in the volume the class was judged by: anything else is
-    /// [`ChanError::WriteConflict`], the tree having changed since. On
-    /// Unix the destination's folder and every directory above it up
-    /// to the workspace root are then synced, so that folders made for the
-    /// move are on stable storage before a record names them. The source
+    /// [`ChanError::WriteConflict`], the tree having changed since. That
+    /// folder is then observed as an entry is. Where it, or a folder on
+    /// the way to it, is listed only in another spelling than the one
+    /// given, as on a volume that holds two spellings of one name equal,
+    /// the plan's arm is [`MoveArm::Fallback`] as well, and nothing is
+    /// synced: no observation finds an entry through a folder so spelled,
+    /// so a move onto it could never be proved to have landed. An
+    /// observation that cannot be made is an error. On Unix the
+    /// destination's folder and every directory above it up to the
+    /// workspace root are then synced, so that folders made for the move
+    /// are on stable storage before a record names them. The source
     /// is observed: found by its exact spelling on two walks that follow
-    /// no link, in the root's volume
-    /// ([`ChanError::WriteConflict`] where it is not found so), and its
-    /// whole number is kept with the root's and with the numbers of the
-    /// two folders. Private names are reserved, as names
+    /// no link, in the root's volume. A source that is listed only in
+    /// another spelling than the one given, itself or a folder on the way
+    /// to it, makes the plan's arm [`MoveArm::Fallback`] as the
+    /// destination's folder does, with the syncs already made: the rename
+    /// every entry gets moves an entry so named, and a record would
+    /// refuse it. A source not found in any other way is
+    /// [`ChanError::WriteConflict`]. Its whole number is kept with the
+    /// root's and with the numbers of the two folders. Private names are
+    /// reserved, as names
     /// alone: for a regular file on Unix one in the source's folder and one
     /// in the destination's, and a spare in the source's folder where the
     /// move changes only the stored case of the name; for any other entry
@@ -139,6 +151,19 @@ impl Workspace {
                 return Err(changed());
             }
         }
+        // The walk reaches a folder under any spelling its volume holds
+        // equal to the stored one, and no observation finds an entry
+        // through a folder so spelled. Whatever else the observation
+        // finds is the checks around it to answer.
+        if !to_dirs.is_empty() {
+            match fs.observe_entry(to_dirs, true) {
+                EntryObservation::Unproved(Unproved::Spelling) => {
+                    return Ok(MovePlan::unrecorded(from, to));
+                }
+                EntryObservation::Unobserved(error) => return Err(error),
+                EntryObservation::Found(_) | EntryObservation::Unproved(_) => {}
+            }
+        }
         #[cfg(unix)]
         {
             let top = fs.climb_top();
@@ -180,6 +205,11 @@ impl Workspace {
 
         let entry = match fs.observe_entry(&from, folder) {
             EntryObservation::Found(number) => number,
+            // The rename every entry gets moves an entry given in another
+            // spelling than the stored one; a record would refuse it.
+            EntryObservation::Unproved(Unproved::Spelling) => {
+                return Ok(MovePlan::unrecorded(from, to));
+            }
             EntryObservation::Unproved(_) => return Err(changed()),
             EntryObservation::Unobserved(error) => return Err(error),
         };
