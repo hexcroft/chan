@@ -2187,6 +2187,9 @@ mod tests {
                                 nonce,
                             } => (table, row, branch, nonce, expected),
                             Source::Mcp { .. } => panic!("{name}: a row let a hosted admit out"),
+                            Source::Control { .. } => {
+                                panic!("{name}: a row let a control admit out")
+                            }
                         };
                         assert_eq!(
                             named,

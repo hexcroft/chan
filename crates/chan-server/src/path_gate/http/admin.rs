@@ -267,6 +267,13 @@ fn toggle_of(source: Source, on: &'static str, off: &'static str) -> Result<bool
             tracing::error!(?tool, "a toggle's admit names a hosted tool and no row");
             Err(OpRefused::Identity)
         }
+        Source::Control { command, .. } => {
+            tracing::error!(
+                ?command,
+                "a toggle's admit names a control command and no row"
+            );
+            Err(OpRefused::Identity)
+        }
     }
 }
 

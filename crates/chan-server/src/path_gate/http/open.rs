@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use chan_shell::GRAPH_LINK_PREFIX;
 
 use super::super::control::{self, OpenError, OpenInput, OpenRoutingError, Probe, RoutedOpen};
-use super::super::op::{Admit, OpenPath};
+use super::super::op::{Admit, Admitted, OpenPath};
 use super::super::TenantWorkspace;
 use super::endpoint::PostOpen;
 use super::row::resolver::Resolver;
@@ -204,15 +204,17 @@ impl TenantWorkspace {
     /// under no admission.
     ///
     /// Refused with nothing queued and nothing made: an admit that is not
-    /// this tenant's own for this operation; a path the probe could not
-    /// name; a path that cannot be opened; and a create the gate, the
-    /// editors or the workspace refuse.
+    /// this tenant's own for this operation, or that no route's mint made,
+    /// the control socket minting admits of the open too; a path the probe
+    /// could not name; a path that cannot be opened; and a create the gate,
+    /// the editors or the workspace refuse.
     pub(crate) async fn op_open_path(
         &self,
         state: &Arc<AppState>,
         admit: Admit<OpenPath>,
     ) -> Result<String, OpenError> {
         let admitted = admit.verify(self)?;
+        let admitted = Admitted::from_http(admitted)?;
         open_for_http(state, admitted.input).await
     }
 }

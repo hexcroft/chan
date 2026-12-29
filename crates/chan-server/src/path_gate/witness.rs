@@ -1,12 +1,14 @@
 //! What a test reads of one tenant's gate: every branch a row's resolver
-//! took, every admission the gate granted, and every effect a typed
-//! operation applied without one.
+//! took, every admit the control socket's dispatch minted, every admission
+//! the gate granted, and every effect a typed operation applied without
+//! one.
 //!
 //! The records are kept on the gate, so two tenants in one test never share
 //! a log. A branch record and an effect record carry the nonce of the
 //! request that caused them, which a test reads from the request's response,
 //! so a record of another request cannot stand in for the one a test looks
-//! for.
+//! for. A control command has no response to carry a nonce: a test reads
+//! the nonce of a command's admit from the command's dispatch record.
 //!
 //! A test can also step into an operation that admits no path ([`Step`]):
 //! the hook it sets on the gate's log runs between the operation's checks,
@@ -18,6 +20,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::http::Nonce;
+use super::op::ControlCommand;
 use super::Op;
 use crate::route_authority::{Branch, OpId, TenantTable, Verb};
 
@@ -36,6 +39,18 @@ pub(crate) struct BranchRecord {
     pub(crate) branch: Branch,
     /// The request the resolver ran for.
     pub(crate) nonce: Nonce,
+}
+
+/// One admit the control socket's dispatch minted: the command it was
+/// dispatching, the nonce it drew for the admit and the generation the admit
+/// carries. It is written where the admit's token is built, so a command
+/// its dispatch answers without an admit leaves none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::path_gate) struct DispatchRecord {
+    pub(in crate::path_gate) command: ControlCommand,
+    /// The nonce the records of the command's operation carry.
+    pub(in crate::path_gate) nonce: Nonce,
+    pub(in crate::path_gate) generation: u64,
 }
 
 /// One admission the gate granted: what it was for, the keys it holds and
@@ -149,6 +164,7 @@ pub(crate) struct Log {
 #[derive(Default)]
 struct Records {
     branches: Vec<BranchRecord>,
+    dispatches: Vec<DispatchRecord>,
     admissions: Vec<AdmissionRecord>,
     effects: Vec<EffectRecord>,
 }
@@ -208,6 +224,11 @@ impl Log {
         self.records().branches.push(record);
     }
 
+    /// Note an admit the control socket's dispatch minted.
+    pub(in crate::path_gate) fn dispatch(&self, record: DispatchRecord) {
+        self.records().dispatches.push(record);
+    }
+
     /// Note an admission the gate granted.
     pub(in crate::path_gate) fn admission(&self, op: Op, keys: &[String], generation: u64) {
         self.records().admissions.push(AdmissionRecord {
@@ -235,6 +256,12 @@ impl Log {
             .filter(|record| record.nonce == nonce)
             .cloned()
             .collect()
+    }
+
+    /// Every admit the control socket's dispatch minted so far, oldest
+    /// first.
+    pub(in crate::path_gate) fn dispatches(&self) -> Vec<DispatchRecord> {
+        self.records().dispatches.clone()
     }
 
     /// Every admission the gate granted so far.

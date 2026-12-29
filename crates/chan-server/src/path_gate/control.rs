@@ -26,9 +26,18 @@
 //! [`open_for_control`] is the control socket's open on a workspace tenant,
 //! from the probe on. The HTTP row's resolver runs the probe and the
 //! forward itself, and its operation the local body.
+//!
+//! # A command that writes
+//!
+//! The local body of an open runs on an admit of the open's typed
+//! operation, whichever source asked for it. The socket's dispatch mints
+//! its own once a command has reached its body, from a [`Dispatched`],
+//! which only [`ControlAdapter`] builds, in the generation the dispatch
+//! read with the workspace. An open that is forwarded never reaches the
+//! body and holds no admit.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use axum::response::{IntoResponse, Response};
 use chan_library::UnserveScope;
@@ -36,9 +45,12 @@ use chan_shell::{ControlResponse, Identity, ServeKind, TabDestination};
 use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
-use super::op::OpRefused;
+use super::http::Nonce;
+use super::op::{Admit, Admitted, ControlCommand, OpRefused, OpenPath};
 use super::read::WorkspaceReadView;
-use super::TenantWorkspace;
+#[cfg(test)]
+use super::witness::DispatchRecord;
+use super::{PathGate, TenantWorkspace};
 use crate::control_socket::{
     describe_outside_open, parent_rel, queue_open, read_command, require_connected_window,
     send_window_command_if_live, ControlDeps, OpenTarget, ReadCommand, WindowCommand,
@@ -132,6 +144,48 @@ impl ControlAdapter {
             UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
         }
     }
+
+    /// The token of the one admit of `command`, in `generation`: the
+    /// generation the dispatch read for the command. The dispatch asks for
+    /// it where a command has reached its body, so a command answered ahead
+    /// of its body draws no nonce and is minted no admit.
+    ///
+    /// The command is the dispatch's to name, and [`Admit::verify`] holds
+    /// the admit to it: one minted under a command whose operation is not
+    /// the admit's is refused by the operation it reaches.
+    fn dispatched(&self, command: ControlCommand, generation: u64) -> Dispatched {
+        let nonce = Nonce::draw();
+        #[cfg(test)]
+        self.tenant.gate.test_witness().dispatch(DispatchRecord {
+            command,
+            nonce,
+            generation,
+        });
+        Dispatched {
+            command,
+            nonce,
+            gate: Arc::downgrade(&self.tenant.gate),
+            generation,
+            _built_here: (),
+        }
+    }
+}
+
+/// A command of the control socket that writes, dispatched as far as its
+/// body: the command, the nonce drawn for it, and the gate and the
+/// generation its admit is minted in. A control admit is made from one and
+/// from nothing else ([`Admit::from_dispatch`]). Only
+/// [`ControlAdapter::dispatched`] builds one, its last field being private
+/// to this module, so a tenant's workspace alone mints no control admit.
+pub(in crate::path_gate) struct Dispatched {
+    pub(in crate::path_gate) command: ControlCommand,
+    /// The nonce the records of the command's operation carry.
+    pub(in crate::path_gate) nonce: Nonce,
+    /// The gate of the tenant the command was dispatched on.
+    pub(in crate::path_gate) gate: Weak<PathGate>,
+    /// The generation the dispatch read for the command.
+    pub(in crate::path_gate) generation: u64,
+    _built_here: (),
 }
 
 #[cfg(test)]
@@ -554,7 +608,10 @@ async fn create_for_open(
 /// escape goes to a different window than the caller's, and before any
 /// resolution, which is the standalone tenant's job: a workspace tenant
 /// never learns what a machine path means. A path that stays is opened on
-/// the probe's own resolution of it.
+/// the probe's own resolution of it, by the local body, on the one admit
+/// minted here for it: once the asking window is known to be connected, in
+/// the generation the view read with its workspace. A path that is
+/// forwarded, and an open refused ahead of the body, are minted none.
 async fn open_for_control(
     adapter: &ControlAdapter,
     view: &WorkspaceReadView,
@@ -597,7 +654,35 @@ async fn open_for_control(
         destination,
         focus,
     };
-    open_path(input, state, session_registry, events_tx)
+    let (_, generation) = view.pinned_in();
+    let admit = Admit::<OpenPath>::from_dispatch(
+        adapter.dispatched(ControlCommand::Open, generation),
+        input,
+    );
+    open_admitted(&adapter.tenant, admit, state, session_registry, events_tx).await
+}
+
+/// The local body of an open, for a command of the control socket: the
+/// socket's side of what [`TenantWorkspace::op_open_path`] is to a route.
+/// `admit` is checked first, as `tenant`'s own for the open and as one the
+/// socket's dispatch minted, and the body then runs on what the admit
+/// binds, `state` handing the tenant's state over for a create.
+///
+/// An admit that is another tenant's, minted under another command's name
+/// or minted by a route is refused in the sentence a route answers such an
+/// admit, with nothing queued and nothing made.
+async fn open_admitted(
+    tenant: &TenantWorkspace,
+    admit: Admit<OpenPath>,
+    state: impl FnOnce() -> Option<Arc<AppState>>,
+    session_registry: &Arc<SessionRegistry>,
+    events_tx: &broadcast::Sender<String>,
+) -> Result<String, String> {
+    let admitted = admit
+        .verify(tenant)
+        .and_then(Admitted::from_control)
+        .map_err(|refused| OpenError::from(refused).message)?;
+    open_path(admitted.input, state, session_registry, events_tx)
         .await
         .map_err(|error| error.message)
 }
@@ -926,13 +1011,25 @@ fn path_to_posix(path: &Path) -> String {
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
     use std::time::Duration;
 
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
     use chan_shell::{ControlRequest, TeamOp};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
 
     use super::*;
     use crate::control_socket::open_tests::{open_state, ready_open_context};
     use crate::control_socket::{test_request, ControlSocketCtx};
+    use crate::path_gate::endpoint::PostOpen;
+    use crate::path_gate::http::Assembly;
+    use crate::path_gate::open::OpenArms;
+    use crate::path_gate::witness::AdmissionRecord;
+    use crate::path_gate::{top_level, Op, Row};
+    use crate::route_authority::TenantTable;
+    use crate::routes::open::OpenRequest;
 
     /// The window the commands of these tests name.
     const WINDOW: &str = "w-read";
@@ -1339,5 +1436,477 @@ env = { CHAN_AGENT = "codex" }
             identity_prompt(&config, Path::new(&display), "squad/a", lead),
             identity_prompt(&config, root, "squad/a", lead),
         );
+    }
+
+    /// The path of the row that opens a path over HTTP.
+    const OPEN: &str = "/api/open";
+
+    /// `cs open` of `path` from the tests' window.
+    fn open_of(path: PathBuf) -> ControlRequest {
+        ControlRequest::OpenPath {
+            window_id: WINDOW.into(),
+            path,
+            focus: false,
+            destination: None,
+        }
+    }
+
+    /// The root the workspace of `adapter`'s tenant resolves paths against:
+    /// what its resolutions are counted under.
+    fn pinned_root(adapter: &ControlAdapter) -> PathBuf {
+        let view = adapter.tenant.read_view().expect("a live workspace");
+        view.pinned_in().0.root().to_path_buf()
+    }
+
+    /// The window commands queued on `events` so far, oldest first.
+    fn window_commands(events: &mut broadcast::Receiver<String>) -> Vec<Value> {
+        let mut frames = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(frame) => {
+                    let frame: Value = serde_json::from_str(&frame).expect("a JSON frame");
+                    if frame["type"] == "window_command" {
+                        frames.push(frame);
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Empty) => return frames,
+                Err(error) => panic!("lost event evidence: {error}"),
+            }
+        }
+    }
+
+    /// The command that queues the file `path` for the tests' window.
+    fn open_file(path: &str) -> Value {
+        json!({
+            "type": "window_command", "window_id": WINDOW, "command": "open_file",
+            "focus": false, "path": path,
+        })
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("a readable folder")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// One create of `path` in the workspace's root: the path's key, and
+    /// the root's, the folder the file is made in, held beside it.
+    fn create_of(path: &str, generation: u64) -> AdmissionRecord {
+        AdmissionRecord {
+            op: Op::Create,
+            keys: vec![String::new(), path.to_owned()],
+            generation,
+        }
+    }
+
+    /// The status of an HTTP answer and its JSON body.
+    async fn http_answer(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the answer's body");
+        (
+            status,
+            serde_json::from_slice(&body).expect("a JSON answer"),
+        )
+    }
+
+    /// What a route answers an admit that is not its tenant's own for its
+    /// operation and its source.
+    fn identity_mismatch() -> (StatusCode, Value) {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": "operation identity mismatch"}),
+        )
+    }
+
+    /// The local body on `admit`, as the socket's open of `state`'s tenant
+    /// runs it: on the tenant's windows and events, with the state at hand
+    /// for a create.
+    async fn open_on(
+        adapter: &ControlAdapter,
+        state: &Arc<AppState>,
+        admit: Admit<OpenPath>,
+    ) -> Result<String, String> {
+        top_level(open_admitted(
+            &adapter.tenant,
+            admit,
+            || Some(Arc::clone(state)),
+            &state.session_registry,
+            &state.events_tx,
+        ))
+        .await
+    }
+
+    /// The admit `adapter`'s dispatch mints under `command` for an open of
+    /// `path` from the tests' window, made as [`open_for_control`] makes
+    /// its own: the path probed once against the workspace of one view, and
+    /// the token drawn in that view's generation.
+    async fn control_open_admit(
+        adapter: &ControlAdapter,
+        command: ControlCommand,
+        path: &Path,
+    ) -> Admit<OpenPath> {
+        let view = adapter.tenant.read_view().expect("a live workspace");
+        let (workspace, generation) = view.pinned_in();
+        let Ok(Probe::Inside(resolved)) = probe_open(workspace.root(), path).await else {
+            panic!("fixture: a path in the workspace");
+        };
+        let input = OpenInput {
+            window_id: WINDOW.to_owned(),
+            resolved,
+            missing: chan_library::MissingPath::Create,
+            workspace: Arc::clone(workspace),
+            destination: None,
+            focus: false,
+        };
+        Admit::from_dispatch(adapter.dispatched(command, generation), input)
+    }
+
+    /// One request for `uri` to `router`, a route of `state`'s own that a
+    /// capture handler answers.
+    async fn sent(
+        state: &Arc<AppState>,
+        router: axum::Router<Arc<AppState>>,
+        method: &str,
+        uri: &str,
+    ) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request");
+        let response = router
+            .with_state(Arc::clone(state))
+            .oneshot(request)
+            .await
+            .expect("infallible router");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// The admit of an open of `path` from the tests' window that a real
+    /// `POST /api/open` to `state`'s own row yields: the row is minted by
+    /// its mint and taken by its extractor, in a handler registered at the
+    /// row through a real assembly, which hands the row out in place of
+    /// consuming it, and the row's own resolver then binds the admit.
+    async fn route_open_admit(state: &Arc<AppState>, path: &Path) -> Admit<OpenPath> {
+        let (handed, row) = tokio::sync::oneshot::channel();
+        let handed = Arc::new(Mutex::new(Some(handed)));
+        let capture = move |row: Row<PostOpen>| {
+            let handed = Arc::clone(&handed);
+            async move {
+                let handed = handed.lock().unwrap().take().expect("one request");
+                let _ = handed.send(row);
+            }
+        };
+        let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+        sent(state, assembly.post(OPEN, capture), "POST", OPEN).await;
+        let row = row.await.expect("the handler took the row");
+        let request = OpenRequest {
+            window_id: WINDOW.into(),
+            target: path.to_str().expect("a path that is Unicode").to_owned(),
+            must_exist: false,
+        };
+        match row.resolve(request).await {
+            OpenArms::Workspace(admit) => admit,
+            _ => panic!("a path in the workspace takes the Workspace arm"),
+        }
+    }
+
+    /// `cs open` of a file that is missing reaches the local body on one
+    /// admit, minted for the open in the generation the dispatch read with
+    /// the workspace, and makes the file under one admission of the gate: a
+    /// create of the file's path with the root's key held beside it. The
+    /// file is queued for the asking window, and the path was resolved
+    /// against the tree once.
+    #[tokio::test]
+    async fn an_open_of_a_missing_file_is_minted_one_admit_and_makes_it_under_one_create() {
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let mut events = state.events_tx.subscribe();
+        let tree = pinned_root(&ctx.adapter);
+        let before = names_in(root.path());
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+        let log = gate.test_witness();
+        assert_eq!(resolutions(&tree), 0, "fixture: nothing resolved yet");
+
+        let response = test_request(open_of(root.path().join("fresh.md")), &ctx).await;
+        assert_eq!(told(response), "ok: open request queued for fresh.md");
+        let dispatches = log.dispatches();
+        let [minted] = dispatches.as_slice() else {
+            panic!("the open is minted one admit, not {dispatches:?}");
+        };
+        assert_eq!(
+            (minted.command, minted.generation),
+            (ControlCommand::Open, generation),
+            "the admit is the open's, in the generation of the dispatch's view"
+        );
+        assert_eq!(
+            log.admissions(),
+            [create_of("fresh.md", generation)],
+            "one create of the path, the root's key beside it"
+        );
+        assert_eq!(log.effects(), []);
+        assert_eq!(log.branches(), [], "a command takes no row's branch");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("fresh.md")).ok(),
+            Some(String::new()),
+            "the file is made empty"
+        );
+        let mut after = before;
+        after.push("fresh.md".to_owned());
+        after.sort();
+        assert_eq!(names_in(root.path()), after, "and nothing else is made");
+        assert_eq!(window_commands(&mut events), [open_file("fresh.md")]);
+        assert_eq!(
+            resolutions(&tree),
+            1,
+            "the probe's resolution is the command's only one"
+        );
+    }
+
+    /// `cs open` of a file that exists reaches the local body on one admit
+    /// too, queues the file for the asking window and admits nothing at the
+    /// gate: only a create holds a path. The path was resolved against the
+    /// tree once.
+    #[tokio::test]
+    async fn an_open_of_an_existing_file_is_minted_one_admit_and_admits_no_path() {
+        let (_cfg, root, state) = open_state();
+        std::fs::write(root.path().join("notes.md"), "hello\n").expect("the file");
+        let ctx = context(&state);
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let mut events = state.events_tx.subscribe();
+        let tree = pinned_root(&ctx.adapter);
+        let before = names_in(root.path());
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+        let log = gate.test_witness();
+
+        let response = test_request(open_of(root.path().join("notes.md")), &ctx).await;
+        assert_eq!(told(response), "ok: open request queued for notes.md");
+        let dispatches = log.dispatches();
+        let [minted] = dispatches.as_slice() else {
+            panic!("the open is minted one admit, not {dispatches:?}");
+        };
+        assert_eq!(
+            (minted.command, minted.generation),
+            (ControlCommand::Open, generation)
+        );
+        assert_eq!(log.admissions(), [], "an entry that exists holds no path");
+        assert_eq!(log.effects(), []);
+        assert_eq!(window_commands(&mut events), [open_file("notes.md")]);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("notes.md")).ok(),
+            Some("hello\n".to_owned())
+        );
+        assert_eq!(names_in(root.path()), before, "nothing is made");
+        assert_eq!(resolutions(&tree), 1);
+    }
+
+    /// `cs open` of a path outside the workspace is handed to the host
+    /// once, with the path, the asking window, the focus and the choice
+    /// for a missing file as the command gave them, and never reaches the
+    /// local body: it is minted no admit, nothing of the workspace is
+    /// admitted or made, and the path was resolved against the tree once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_open_that_leaves_the_workspace_is_forwarded_once_and_minted_no_admit() {
+        let (_cfg, root, state) = open_state();
+        let fake = Arc::new(crate::control_socket::FakeHost::routing(
+            "outside.md",
+            "w-outside",
+            Some(("/terminal".into(), "standalone-token".into())),
+        ));
+        let host: Arc<dyn chan_library::HostControl> = fake.clone();
+        let mut ctx = context(&state);
+        ctx.adapter = ControlAdapter::new(
+            state
+                .workspace
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host))),
+        );
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let mut events = state.events_tx.subscribe();
+        let tree = pinned_root(&ctx.adapter);
+        let before = names_in(root.path());
+        let log = ctx.adapter.tenant.gate.test_witness();
+        let outside = tempfile::tempdir().expect("a directory outside the workspace");
+        let path = outside.path().join("outside.md");
+
+        let response = test_request(open_of(path.clone()), &ctx).await;
+        assert_eq!(
+            told(response),
+            "ok: open request queued for outside.md in standalone window w-outside (opening)"
+        );
+        assert_eq!(
+            fake.open_requests(),
+            [(path.clone(), WINDOW.to_owned())],
+            "the host is asked once, for the path and the window the command named"
+        );
+        assert_eq!(fake.open_focus(), [false]);
+        assert_eq!(fake.open_missing(), [chan_library::MissingPath::Create]);
+        assert_eq!(log.dispatches(), [], "a forwarded open is minted no admit");
+        assert_eq!(log.admissions(), [], "a forward admits no path");
+        assert_eq!(log.effects(), []);
+        assert_eq!(
+            window_commands(&mut events),
+            [json!({
+                "type": "window_command", "window_id": WINDOW, "command": "open_window",
+                "focus": false, "window": "w-outside", "prefix": "/terminal",
+                "token": "standalone-token", "path": "outside.md",
+            })],
+            "the one command is the host's window, offered to the asking page"
+        );
+        assert!(!path.exists(), "the tenant makes nothing outside its root");
+        assert_eq!(names_in(root.path()), before, "and nothing inside it");
+        assert_eq!(resolutions(&tree), 1);
+    }
+
+    /// An open's admit runs the local body only through the entry of the
+    /// source that minted it. One the socket's dispatch minted, handed to
+    /// the route's operation, and one a route's mint made, handed to the
+    /// socket's side of the body, are each the tenant's own for the open,
+    /// and each is refused as an invariant broken: nothing is admitted,
+    /// nothing is made and no window command is queued. Each then makes its
+    /// file through its own entry.
+    #[tokio::test]
+    async fn an_opens_admit_is_refused_by_the_entry_of_the_other_source() {
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let tenant = &ctx.adapter.tenant;
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let mut events = state.events_tx.subscribe();
+        let before = names_in(root.path());
+        let generation = tenant.gate.test_generation();
+        let log = tenant.gate.test_witness();
+        let by_socket = root.path().join("socket.md");
+        let by_route = root.path().join("route.md");
+
+        // The socket's admit, at the route's operation.
+        let minted = control_open_admit(&ctx.adapter, ControlCommand::Open, &by_socket).await;
+        let refused = top_level(tenant.op_open_path(&state, minted))
+            .await
+            .expect_err("a control admit ran the route's operation");
+        assert_eq!(
+            http_answer(refused.into_response()).await,
+            identity_mismatch()
+        );
+
+        // A route's admit, at the socket's side of the body.
+        let minted = route_open_admit(&state, &by_route).await;
+        assert_eq!(
+            open_on(&ctx.adapter, &state, minted).await,
+            Err("operation identity mismatch".to_owned())
+        );
+
+        assert_eq!(log.admissions(), [], "a refused admit admits no path");
+        assert_eq!(log.effects(), []);
+        assert_eq!(names_in(root.path()), before, "and makes nothing");
+        assert_eq!(window_commands(&mut events), [] as [Value; 0]);
+
+        // Each admit's like, at the entry of its own source. The state's
+        // event channel holds one frame, so each open's is read before the
+        // next is sent.
+        let own = control_open_admit(&ctx.adapter, ControlCommand::Open, &by_socket).await;
+        assert_eq!(
+            open_on(&ctx.adapter, &state, own).await,
+            Ok("open request queued for socket.md".to_owned())
+        );
+        assert_eq!(window_commands(&mut events), [open_file("socket.md")]);
+        let own = route_open_admit(&state, &by_route).await;
+        let opened = top_level(tenant.op_open_path(&state, own))
+            .await
+            .expect("the route's own admit opens");
+        assert_eq!(opened, "open request queued for route.md");
+        assert_eq!(
+            window_commands(&mut events),
+            [json!({
+                "type": "window_command", "window_id": WINDOW, "command": "open_file",
+                "focus": true, "path": "route.md",
+            })]
+        );
+        assert_eq!(
+            log.admissions(),
+            [
+                create_of("socket.md", generation),
+                create_of("route.md", generation)
+            ]
+        );
+        assert!(by_socket.is_file() && by_route.is_file());
+    }
+
+    /// Two tenants in one generation: an open's admit that one tenant's
+    /// dispatch minted, handed to the other's side of the body, is refused
+    /// as an invariant broken, before anything of the open runs: nothing is
+    /// admitted at either gate, nothing is made in either workspace and no
+    /// window command is queued. The tenant's own admit, minted the same
+    /// way, makes the file. No command carries an admit across tenants;
+    /// the test hands it over itself.
+    #[tokio::test]
+    async fn another_tenants_control_admit_opens_nothing() {
+        let (_cfg, root, ours) = open_state();
+        let (_their_cfg, their_root, theirs) = open_state();
+        let (ctx, their_ctx) = (context(&ours), context(&theirs));
+        let generation = ctx.adapter.tenant.gate.test_generation();
+        assert_eq!(
+            generation,
+            their_ctx.adapter.tenant.gate.test_generation(),
+            "fixture: both tenants are in one generation"
+        );
+        let _window = ours.session_registry.join(WINDOW, true, None).guard;
+        let _their_window = theirs.session_registry.join(WINDOW, true, None).guard;
+        let mut events = ours.events_tx.subscribe();
+        let mut their_events = theirs.events_tx.subscribe();
+        let (before, their_before) = (names_in(root.path()), names_in(their_root.path()));
+
+        let foreign = control_open_admit(
+            &their_ctx.adapter,
+            ControlCommand::Open,
+            &their_root.path().join("fresh.md"),
+        )
+        .await;
+        assert_eq!(
+            open_on(&ctx.adapter, &ours, foreign).await,
+            Err("operation identity mismatch".to_owned())
+        );
+        for (adapter, dir, names) in [
+            (&ctx.adapter, root.path(), &before),
+            (&their_ctx.adapter, their_root.path(), &their_before),
+        ] {
+            let log = adapter.tenant.gate.test_witness();
+            assert_eq!(log.admissions(), []);
+            assert_eq!(log.effects(), []);
+            assert_eq!(&names_in(dir), names, "nothing is made");
+        }
+        assert_eq!(window_commands(&mut events), [] as [Value; 0]);
+        assert_eq!(window_commands(&mut their_events), [] as [Value; 0]);
+
+        let own = control_open_admit(
+            &ctx.adapter,
+            ControlCommand::Open,
+            &root.path().join("fresh.md"),
+        )
+        .await;
+        assert_eq!(
+            open_on(&ctx.adapter, &ours, own).await,
+            Ok("open request queued for fresh.md".to_owned())
+        );
+        assert!(root.path().join("fresh.md").is_file());
+        assert_eq!(
+            ctx.adapter.tenant.gate.test_witness().admissions(),
+            [create_of("fresh.md", generation)]
+        );
+        assert_eq!(window_commands(&mut events), [open_file("fresh.md")]);
     }
 }

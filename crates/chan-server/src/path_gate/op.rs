@@ -7,8 +7,9 @@
 //! in, and the input bound to it. An HTTP request's admit is made from the
 //! ticket its row was holding and from nothing else ([`Admit::from_row`]),
 //! a hosted MCP call's from the one snapshot of the tenant's cell its
-//! adapter took for it ([`Admit::from_call`]), and an operation's first act
-//! is [`Admit::verify`].
+//! adapter took for it ([`Admit::from_call`]), a control command's from the
+//! dispatch that reached the command's body ([`Admit::from_dispatch`]), and
+//! an operation's first act is [`Admit::verify`].
 
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
@@ -43,6 +44,10 @@ mod sealed {
     /// Seals [`McpOp`](super::McpOp): a marker is an operation of a hosted
     /// MCP tool only where this module says so.
     pub trait Mcp {}
+
+    /// Seals [`ControlOp`](super::ControlOp): a marker is an operation of a
+    /// command of the control socket only where this module says so.
+    pub trait Control {}
 }
 
 /// A typed operation's marker: its identity in the route tables and the
@@ -66,6 +71,11 @@ pub(crate) trait HttpOp: TypedOp + sealed::Http {}
 /// adapter may be admitted to it. Only this module says which operations
 /// those are, as it does for [`HttpOp`].
 pub(crate) trait McpOp: TypedOp + sealed::Mcp {}
+
+/// An operation a command of the control socket runs: the socket's dispatch
+/// may mint an admit of it for a command that reaches its body. Only this
+/// module says which operations those are, as it does for [`HttpOp`].
+pub(crate) trait ControlOp: TypedOp + sealed::Control {}
 
 /// Queue a full rebuild of the workspace's index.
 pub(crate) struct RequestRebuild(());
@@ -666,6 +676,10 @@ impl sealed::Http for OpenPath {}
 
 impl HttpOp for OpenPath {}
 
+impl sealed::Control for OpenPath {}
+
+impl ControlOp for OpenPath {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {
@@ -681,15 +695,23 @@ pub(in crate::path_gate) enum Source {
     /// By the hosted text adapter, for a call of `tool`: the tool, and the
     /// nonce the adapter drew for the call.
     Mcp { tool: McpTool, nonce: Nonce },
+    /// By the control socket's dispatch, for the command it was
+    /// dispatching: the command, and the nonce the dispatch drew for it.
+    Control {
+        command: ControlCommand,
+        nonce: Nonce,
+    },
 }
 
 impl Source {
-    /// The nonce of the request or the call the admit was minted for: what
-    /// a record of an operation's effect, and a refusal's log line, name it
-    /// by.
+    /// The nonce of the request, the call or the command the admit was
+    /// minted for: what a record of an operation's effect, and a refusal's
+    /// log line, name it by.
     pub(in crate::path_gate) fn nonce(&self) -> Nonce {
         match self {
-            Self::Http { nonce, .. } | Self::Mcp { nonce, .. } => *nonce,
+            Self::Http { nonce, .. } | Self::Mcp { nonce, .. } | Self::Control { nonce, .. } => {
+                *nonce
+            }
         }
     }
 }
@@ -711,6 +733,24 @@ impl McpTool {
         match self {
             Self::ReadFile => OpId::ReadFile,
             Self::WriteFile => OpId::WriteFile,
+        }
+    }
+}
+
+/// The commands of the control socket that write a tenant's workspace
+/// through an operation, each through one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::path_gate) enum ControlCommand {
+    /// `cs open` of a path that lies in the workspace.
+    Open,
+}
+
+impl ControlCommand {
+    /// The operation the command's body runs: what [`Admit::verify`] holds
+    /// an admit minted for the command to.
+    pub(in crate::path_gate) const fn op(self) -> OpId {
+        match self {
+            Self::Open => OpId::OpenPath,
         }
     }
 }
@@ -793,15 +833,48 @@ impl<O: McpOp> Admit<O> {
     }
 }
 
+impl<O: ControlOp> Admit<O> {
+    /// The admit of the command that `dispatched` names, on `input`: in the
+    /// gate of the tenant the command was dispatched on, and in the
+    /// generation the dispatch read for it.
+    ///
+    /// It is the one way to a control admit. A
+    /// [`Dispatched`](super::control::Dispatched) is built only where the
+    /// control socket's dispatch reaches the body of a command that writes,
+    /// so no control admit names a gate or a generation that no dispatch
+    /// read, and a command its dispatch answers ahead of its body holds
+    /// none.
+    pub(in crate::path_gate) fn from_dispatch(
+        dispatched: super::control::Dispatched,
+        input: O::Input,
+    ) -> Self {
+        let super::control::Dispatched {
+            command,
+            nonce,
+            gate,
+            generation,
+            ..
+        } = dispatched;
+        Self {
+            op: PhantomData,
+            source: Source::Control { command, nonce },
+            gate,
+            expected: generation,
+            input,
+        }
+    }
+}
+
 impl<O: TypedOp> Admit<O> {
     /// What an operation does first: check that this admit is `tenant`'s
     /// own and names this operation, and take what it binds.
     ///
     /// The gate comes first: an admit minted by another tenant is refused
     /// whatever else it says. Then the source: an HTTP admit must name a row
-    /// of its table whose effect, on the branch it took, runs `O`, and a
-    /// hosted admit a tool whose operation is `O`. Either failure is
-    /// [`OpRefused::Identity`], with nothing applied.
+    /// of its table whose effect, on the branch it took, runs `O`, a hosted
+    /// admit a tool whose operation is `O`, and a control admit a command
+    /// whose operation is `O`. Either failure is [`OpRefused::Identity`],
+    /// with nothing applied.
     pub(in crate::path_gate) fn verify(
         self,
         tenant: &TenantWorkspace,
@@ -838,6 +911,7 @@ impl<O: TypedOp> Admit<O> {
                 }
             }
             Source::Mcp { tool, .. } => tool.op() == O::ID,
+            Source::Control { command, .. } => command.op() == O::ID,
         };
         if !own_gate || !names_op {
             tracing::error!(
@@ -878,7 +952,7 @@ impl<O: TypedOp> Admitted<O> {
     pub(in crate::path_gate) fn from_http(admitted: Self) -> Result<Self, OpRefused> {
         match admitted.source {
             Source::Http { .. } => Ok(admitted),
-            Source::Mcp { .. } => Err(admitted.other_source()),
+            Source::Mcp { .. } | Source::Control { .. } => Err(admitted.other_source()),
         }
     }
 
@@ -888,7 +962,17 @@ impl<O: TypedOp> Admitted<O> {
     pub(in crate::path_gate) fn from_mcp(admitted: Self) -> Result<Self, OpRefused> {
         match admitted.source {
             Source::Mcp { .. } => Ok(admitted),
-            Source::Http { .. } => Err(admitted.other_source()),
+            Source::Http { .. } | Source::Control { .. } => Err(admitted.other_source()),
+        }
+    }
+
+    /// [`Self::from_http`], for an entry the control socket's dispatch
+    /// calls: `admitted` as it is where the dispatch minted its admit for a
+    /// command, and [`OpRefused::Identity`] for any other.
+    pub(in crate::path_gate) fn from_control(admitted: Self) -> Result<Self, OpRefused> {
+        match admitted.source {
+            Source::Control { .. } => Ok(admitted),
+            Source::Http { .. } | Source::Mcp { .. } => Err(admitted.other_source()),
         }
     }
 
@@ -909,9 +993,10 @@ impl<O: TypedOp> Admitted<O> {
 /// Why a typed operation did not run. It applied nothing.
 #[derive(Debug)]
 pub(crate) enum OpRefused {
-    /// The admit was not this tenant's, not this operation's on the row or
-    /// for the tool it names, or minted by a source the entry it reached
-    /// does not serve: an invariant broken, never a caller's mistake.
+    /// The admit was not this tenant's, not this operation's on the row,
+    /// for the tool or for the command it names, or minted by a source the
+    /// entry it reached does not serve: an invariant broken, never a
+    /// caller's mistake.
     Identity,
     /// The gate is closed, or no longer in the generation the admit was
     /// minted in. The request can be sent again as it was.
