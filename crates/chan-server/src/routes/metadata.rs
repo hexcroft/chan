@@ -88,15 +88,10 @@ pub async fn api_metadata_import(
             "missing `file` part in multipart body".into(),
         );
     };
-    if bytes.is_empty() {
+    let Some(archive) = ImportArchive::new(bytes, rescan, force_scm) else {
         return err(StatusCode::BAD_REQUEST, "empty metadata archive".into());
-    }
-
-    let archive = ImportArchive {
-        bytes,
-        rescan,
-        force_scm,
     };
+
     state
         .workspace
         .op_metadata_import(&state, row.admit(archive))

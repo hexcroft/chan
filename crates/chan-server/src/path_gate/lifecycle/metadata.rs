@@ -33,17 +33,34 @@ use crate::routes::metadata::unsaved_text_refusal;
 use crate::state::{AppState, WorkspaceCell};
 use crate::terminal_sessions::CloseReason;
 
-/// What an import runs on: the archive's bytes, which are not empty, and the
-/// two flags of the request, each as the request's multipart body carried
-/// it, read to its end.
+/// What an import runs on: an archive of at least one byte and the two flags
+/// of the request, each as the request's multipart body carried it, read to
+/// its end. An import fences the gate, empties the cell and closes every
+/// editor before it reads the archive, so an empty archive is never made
+/// into one ([`ImportArchive::new`]).
 pub(crate) struct ImportArchive {
-    /// The metadata archive.
-    pub(crate) bytes: Vec<u8>,
+    /// The metadata archive, never empty.
+    bytes: Vec<u8>,
     /// Whether the workspace is indexed again once the archive is in.
-    pub(crate) rescan: bool,
+    rescan: bool,
     /// Whether the import goes on where the archive's Git identity is not
     /// the workspace's.
-    pub(crate) force_scm: bool,
+    force_scm: bool,
+}
+
+impl ImportArchive {
+    /// The input of an import of `bytes` with the request's two flags, or
+    /// none where `bytes` is empty.
+    pub(crate) fn new(bytes: Vec<u8>, rescan: bool, force_scm: bool) -> Option<Self> {
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(Self {
+            bytes,
+            rescan,
+            force_scm,
+        })
+    }
 }
 
 impl TenantWorkspace {
@@ -2003,6 +2020,18 @@ mod tests {
         );
     }
 
+    /// An import's input holds an archive of one byte or more, with each
+    /// flag where its request put it; an empty archive makes none.
+    #[test]
+    fn an_import_archive_holds_at_least_one_byte() {
+        assert!(ImportArchive::new(Vec::new(), true, false).is_none());
+        let archive = ImportArchive::new(vec![0], false, true).expect("one byte is an archive");
+        assert_eq!(
+            (archive.bytes.as_slice(), archive.rescan, archive.force_scm),
+            (&[0_u8][..], false, true)
+        );
+    }
+
     /// The import's row, a row of one typed operation, through the tenant's
     /// own router over a real workspace: what a request the settings guard
     /// refuses never reaches, what a body the handler refuses leaves behind,
@@ -2189,11 +2218,8 @@ mod tests {
                     },
                 )
                 .unwrap();
-            ImportArchive {
-                bytes: std::fs::read(path).unwrap(),
-                rescan: false,
-                force_scm: false,
-            }
+            ImportArchive::new(std::fs::read(path).unwrap(), false, false)
+                .expect("an exported archive holds bytes")
         }
 
         /// Two tenants in one generation: an import's admit one minted,
