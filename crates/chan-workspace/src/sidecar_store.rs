@@ -759,12 +759,145 @@ const PROVE_CHUNK: usize = 32;
 struct Proving<'n> {
     rel: String,
     leaf: &'n OsStr,
-    node: file_identity::NodeId,
+    /// The file as it stood when the proof opened it, before a byte of it
+    /// was read.
+    before: ProvedFile,
     /// The handle the record was read and synced through, open until the
     /// proof's end has looked at the name again: while it is open the
     /// file's number is given to no other file, so the same number at the
     /// name proves the name holds the file that was synced.
     _file: cap_std::fs::File,
+}
+
+/// Which file held a record's bytes when a proof or a write of the record
+/// ended, and how that file stood: its whole number
+/// ([`file_identity::FileNumber`]) and the marks that move when a file is
+/// written, renamed or linked, which are its length, its modification time
+/// and its change time ([`file_identity::FileId`]). Both are read through
+/// one handle of the file, so both are of one file.
+///
+/// A name holds this very file, unchanged, only where it answers the same
+/// number and the same marks, with a change time that could be read
+/// ([`still_at`](Self::still_at)). That says less than "the name holds the
+/// bytes that were proved, durably" in four ways, none of which is seen:
+///
+/// - A write that keeps the file's length and falls within the same tick
+///   of the file system's clock as the file's last change leaves every
+///   mark as it was.
+/// - A write through a shared mapping to a page that is already dirty
+///   moves no mark until the page is written back.
+/// - The marks are of the file alone: a directory on the way to it that
+///   was renamed away and back leaves the file, and so the value, as it
+///   was, with nothing saying its entry is on stable storage.
+/// - A number is one file's only while a handle of that file is open. A
+///   value kept past its handle, as a remembered proof is, can meet a new
+///   file that was given the freed number and, within the same tick of the
+///   clock, the same marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProvedFile {
+    number: file_identity::FileNumber,
+    stamp: file_identity::FileId,
+}
+
+impl ProvedFile {
+    /// The file the open handle `file` holds, as it stands now, read from
+    /// the handle itself. `Ok(None)` is a handle of anything but a regular
+    /// file, and on Windows a file that changed between the two queries
+    /// its marks take.
+    fn through(file: &cap_std::fs::File) -> io::Result<Option<Self>> {
+        let number = file_identity::FileNumber::of_handle(file)?;
+        let meta = file.metadata()?;
+        Ok(file_identity::file_of_open(file, &meta)?.map(|stamp| Self { number, stamp }))
+    }
+
+    /// The file `leaf` names in `folder` now, as it stands: the name is
+    /// opened once for its metadata alone, with no link followed, and the
+    /// number and the marks are both read from that handle. `Ok(None)` is a
+    /// name that holds no regular file.
+    fn named(folder: &Dir, leaf: &OsStr) -> io::Result<Option<Self>> {
+        let file_identity::EntryAt::File(handle) = file_identity::open_entry_at(folder, leaf)?
+        else {
+            return Ok(None);
+        };
+        let number = file_identity::FileNumber::of_handle(&handle)?;
+        Ok(file_identity::file_of_handle(&handle)?.map(|stamp| Self { number, stamp }))
+    }
+
+    /// Whether `leaf` names in `folder`, now, this very file, standing as
+    /// it stood when this value was read: the same whole number, and the
+    /// same length, modification time and change time, the change time
+    /// readable on both sides. The same number is the same file only while
+    /// a handle of the file this value was read through is still open,
+    /// which keeps the number from being given to another file. A caller
+    /// that holds none, as one that asks for a remembered proof, has the
+    /// marks alone to tell a new file of that number apart.
+    fn still_at(&self, folder: &Dir, leaf: &OsStr) -> io::Result<bool> {
+        Ok(Self::named(folder, leaf)?.is_some_and(|now| {
+            self.number == now.number && self.stamp.same_file_unchanged(&now.stamp)
+        }))
+    }
+}
+
+/// Open the record `leaf` names in `folder` as the strict read opens one,
+/// take which file it is and how it stands through that handle
+/// ([`ProvedFile::through`]), and only then read it, through the same
+/// handle: the handle and the file as it stood before the read, where the
+/// file holds exactly `bytes`. `Ok(None)` is a name that holds no file, or
+/// a file of other bytes; anything but a regular file at the name is
+/// `ChanError::SpecialFile`, and a file that answers no whole number, or
+/// no change time, is an error: nothing could find it unchanged later.
+fn read_marked(
+    folder: &Dir,
+    leaf: &OsStr,
+    rel: &str,
+    bytes: &[u8],
+) -> Result<Option<(cap_std::fs::File, ProvedFile)>> {
+    let failed = |error: io::Error| {
+        ChanError::io_with_context(error, format!("reading sidecar record {rel}"))
+    };
+    let Some(mut file) = open_regular(folder, leaf, rel)? else {
+        return Ok(None);
+    };
+    let Some(before) = ProvedFile::through(&file).map_err(failed)? else {
+        return Ok(None);
+    };
+    // A change time that could not be read compares equal to none, its own
+    // included: no later look could find this file unchanged.
+    if !before.stamp.same_file_unchanged(&before.stamp) {
+        return Err(ChanError::Io(format!(
+            "sidecar record {rel} is in a file whose change time cannot be read, so nothing \
+             can prove it"
+        )));
+    }
+    // One byte past the bytes expected tells a longer file apart without
+    // reading more of it.
+    let bound = u64::try_from(bytes.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut read = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(&mut file, bound), &mut read).map_err(failed)?;
+    Ok((read == bytes).then_some((file, before)))
+}
+
+/// The read-back that ends a write of the record `leaf` names in `folder`,
+/// `pin` being the write's own temporary, pinned before it was given the
+/// name: the name is read through one handle ([`read_marked`]), which must
+/// answer the pin's whole number and hold exactly `bytes`. While the pin
+/// lives its file's number is given to no other file, so that number at
+/// the name is the temporary the write synced. Answers the file as it
+/// stood before its bytes were read back; `Ok(None)` is a name that holds
+/// another file, whatever its bytes, or other bytes.
+fn read_written(
+    folder: &Dir,
+    leaf: &OsStr,
+    rel: &str,
+    bytes: &[u8],
+    pin: &file_identity::FilePin,
+) -> Result<Option<ProvedFile>> {
+    let Some((_file, read)) = read_marked(folder, leaf, rel, bytes)? else {
+        return Ok(None);
+    };
+    Ok((read.number == pin.number()).then_some(read))
 }
 
 /// Sync the file a proof read through `file`, its read handle. On Unix a
@@ -1885,24 +2018,35 @@ impl SidecarStore {
     /// The records are taken [`PROVE_CHUNK`] at a time. For one chunk, in
     /// this order: the directory is reached by the walk that follows no
     /// link; each record's name is opened once without following a link, as
-    /// a regular file, which is read through that handle and must hold
-    /// exactly its bytes, and is synced through the same handle (on Unix; a
-    /// read handle cannot be flushed elsewhere); the directory is synced
-    /// once, then every directory above it up to the store's root, which
-    /// must still be the directories above it afterwards; and the path is
-    /// walked again for each record, which must find the directory synced
-    /// and, at the record's name there, the file whose handle is still
-    /// open. Every handle of a chunk is closed before the next chunk opens
-    /// one.
+    /// a regular file, and which file that is and how it stands are taken
+    /// through the handle ([`ProvedFile`]) before a byte is read; the file
+    /// is read through that handle and must hold exactly its bytes, and is
+    /// synced through the same handle (on Unix; a read handle cannot be
+    /// flushed elsewhere); the directory is synced once, then every
+    /// directory above it up to the store's root, which must still be the
+    /// directories above it afterwards; and for each record the path the
+    /// store is registered at must still hold the root this store opened,
+    /// the path walked again must find the directory synced, and the
+    /// record's name there must hold the very file that was read, standing
+    /// as it stood before it was read. So a record written in place after
+    /// its read is not proved, nor one in a store whose directory another
+    /// program moved aside. Every handle of a chunk is closed before the
+    /// next chunk opens one.
     ///
-    /// `Done`: every step of the record's chunk succeeded. `NotDone`: the
-    /// record's directory or name holds something else than those bytes in
-    /// a regular file, or the read failed; nothing is proved and nothing
-    /// was synced for it. `Unknown`: a sync or the second walk failed, the
-    /// record's own or one its chunk shares, so the bytes are at the name
-    /// and nothing says they would survive a crash; the other chunks keep
-    /// their own answers.
-    pub(crate) fn reprove_in(&self, dir: &str, records: &[(&str, &[u8])]) -> Vec<Outcome<()>> {
+    /// `Done`: every step of the record's chunk succeeded; it carries the
+    /// file proved. `NotDone`: the record's directory or name holds
+    /// something else than those bytes in a regular file, or the read
+    /// failed, as it does where the file answers no whole number or no
+    /// change time; nothing is proved and nothing was synced for it.
+    /// `Unknown`: a sync or the end's looks failed, the record's own or one
+    /// its chunk shares, so the bytes are at the name and nothing says
+    /// they would survive a crash. The other chunks keep their own
+    /// answers.
+    pub(crate) fn reprove_in(
+        &self,
+        dir: &str,
+        records: &[(&str, &[u8])],
+    ) -> Vec<Outcome<ProvedFile>> {
         let mut answers = Vec::with_capacity(records.len());
         for chunk in records.chunks(PROVE_CHUNK) {
             answers.extend(self.reprove_chunk(dir, chunk));
@@ -1912,8 +2056,8 @@ impl SidecarStore {
 
     /// One chunk of [`reprove_in`](Self::reprove_in), every handle it opens
     /// closed when it answers.
-    fn reprove_chunk(&self, dir: &str, chunk: &[(&str, &[u8])]) -> Vec<Outcome<()>> {
-        let refused = |error: &ChanError| -> Vec<Outcome<()>> {
+    fn reprove_chunk(&self, dir: &str, chunk: &[(&str, &[u8])]) -> Vec<Outcome<ProvedFile>> {
+        let refused = |error: &ChanError| -> Vec<Outcome<ProvedFile>> {
             chunk
                 .iter()
                 .map(|(name, _)| {
@@ -1955,16 +2099,16 @@ impl SidecarStore {
 
     /// A proof's read of the record `name` in `folder`, the store's
     /// directory at `dir_rel`, and its sync of that file: the open handle
-    /// with the file it is, or the record's answer where it does not hold
-    /// exactly `bytes` in a regular file (`NotDone`) or its sync failed
-    /// (`Unknown`).
+    /// with the file it is and how it stood before it was read, or the
+    /// record's answer where it does not hold exactly `bytes` in a regular
+    /// file (`NotDone`) or its sync failed (`Unknown`).
     fn prove_read<'n>(
         &self,
         folder: &Dir,
         dir_rel: &str,
         name: &'n str,
         bytes: &[u8],
-    ) -> std::result::Result<Proving<'n>, Outcome<()>> {
+    ) -> std::result::Result<Proving<'n>, Outcome<ProvedFile>> {
         let leaf = OsStr::new(name);
         let rel = child_rel(dir_rel, leaf);
         let failed = |error: io::Error, doing: &str| {
@@ -1978,28 +2122,11 @@ impl SidecarStore {
         if let Err(error) = reach!(self.root(), &rel, ProveRead) {
             return Err(Outcome::NotDone(failed(error, "reading")));
         }
-        let mut file = match open_regular(folder, leaf, &rel) {
-            Ok(Some(file)) => file,
+        let (file, before) = match read_marked(folder, leaf, &rel, bytes) {
+            Ok(Some(read)) => read,
             Ok(None) => return Err(differs()),
             Err(error) => return Err(Outcome::NotDone(error)),
         };
-        let node = match file_identity::node_of(&file) {
-            Ok(node) => node,
-            Err(error) => return Err(Outcome::NotDone(failed(error, "reading"))),
-        };
-        // One byte past the bytes expected tells a longer file apart without
-        // reading more of it.
-        let bound = u64::try_from(bytes.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let mut read = Vec::new();
-        if let Err(error) = io::Read::read_to_end(&mut io::Read::take(&mut file, bound), &mut read)
-        {
-            return Err(Outcome::NotDone(failed(error, "reading")));
-        }
-        if read != bytes {
-            return Err(differs());
-        }
         if let Err(error) =
             reach!(self.root(), &rel, ProveFileSync).and_then(|()| sync_through(&file))
         {
@@ -2008,7 +2135,7 @@ impl SidecarStore {
         Ok(Proving {
             rel,
             leaf,
-            node,
+            before,
             _file: file,
         })
     }
@@ -2040,13 +2167,21 @@ impl SidecarStore {
     }
 
     /// A proof's end for one record read in `folder`, the directory the
-    /// store-relative `dirs` named: `dirs` must name that directory still,
-    /// and the record's name in it the file the proof holds open.
-    fn prove_end(&self, dirs: &[&OsStr], folder: &Dir, proving: Proving<'_>) -> Outcome<()> {
+    /// store-relative `dirs` named: the store's root and that directory
+    /// must still be at their names ([`stands`](Self::stands)), and the
+    /// record's name in the directory must hold the file the proof holds
+    /// open, standing as it stood before the proof read it. Answers that
+    /// file.
+    fn prove_end(
+        &self,
+        dirs: &[&OsStr],
+        folder: &Dir,
+        proving: Proving<'_>,
+    ) -> Outcome<ProvedFile> {
         let Proving {
             rel,
             leaf,
-            node,
+            before,
             _file,
         } = proving;
         let failed = |error: io::Error| {
@@ -2055,24 +2190,64 @@ impl SidecarStore {
         if let Err(error) = reach!(self.root(), &rel, ProveEnd) {
             return Outcome::Unknown(failed(error));
         }
-        if !self.still_named(dirs, folder) {
+        if !self.stands(dirs, folder) {
             return Outcome::Unknown(moved_away(&rel));
         }
-        match file_identity::file_at(folder, leaf) {
-            Ok(Some(now)) if now.node() == node => Outcome::Done(()),
-            Ok(_) => Outcome::Unknown(ChanError::Io(format!(
-                "sidecar record {rel} is no longer the file that was proved"
+        match before.still_at(folder, leaf) {
+            Ok(true) => Outcome::Done(before),
+            Ok(false) => Outcome::Unknown(ChanError::Io(format!(
+                "sidecar record {rel} is no longer the file that was read, as it was read"
             ))),
             Err(error) => Outcome::Unknown(failed(error)),
         }
     }
 
+    /// Whether the path the store is registered at still holds the root
+    /// directory this value opened ([`RootedFs::root_stands`]): the path's
+    /// whole number, read now, is the one the root handle answered at its
+    /// open. Another directory there, none, a look that fails, and a root
+    /// that answered no number at its open are all false.
+    fn rooted(&self) -> bool {
+        self.fs.root_stands().is_ok()
+    }
+
+    /// The end check of a proof, a write or a removal of a record whose
+    /// answer is a claim about the store as its path names it: the store's
+    /// root must still be at the store's path ([`rooted`](Self::rooted)),
+    /// and then the store-relative `dirs` must still name the directory
+    /// `dir` ([`still_named`](Self::still_named)), which walks from the
+    /// root handle and so sees nothing of a root moved aside.
+    fn stands(&self, dirs: &[&OsStr], dir: &Dir) -> bool {
+        self.rooted() && self.still_named(dirs, dir)
+    }
+
+    /// Whether the record `rel` names is, now, the very file `proved`,
+    /// standing as it stood when it was proved ([`ProvedFile`]), in the
+    /// store as its path names it: the walk that follows no link reaches
+    /// the record's directory, the name is opened once for its metadata
+    /// alone, and the store's root and that directory must still be at
+    /// their names afterwards ([`stands`](Self::stands)). Any failure to
+    /// find out is false. Nothing is read, written or synced.
+    pub(crate) fn names_proved(&self, rel: &str, proved: &ProvedFile) -> bool {
+        let Ok(path) = fs_ops::validate_rel(rel) else {
+            return false;
+        };
+        let Ok((dirs, leaf)) = split_leaf(&path) else {
+            return false;
+        };
+        let Ok(Reach::Whole { dir, .. }) = self.walk_existing(&dirs) else {
+            return false;
+        };
+        matches!(proved.still_at(&dir, leaf), Ok(true)) && self.stands(&dirs, &dir)
+    }
+
     /// Prove afresh that the record `rel` names is on stable storage under
     /// that name with exactly `bytes`: [`reprove_in`](Self::reprove_in) for
     /// that one record of its directory, with the same steps, syncs and
-    /// answers. It writes nothing. A record with no directory of the store
-    /// above it is not proved (`NotDone`).
-    pub(crate) fn reprove(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+    /// answers, `Done` carrying the file proved. It writes nothing. A
+    /// record with no directory of the store above it is not proved
+    /// (`NotDone`).
+    pub(crate) fn reprove(&self, rel: &str, bytes: &[u8]) -> Outcome<ProvedFile> {
         let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
         match self.reprove_in(dir, &[(name, bytes)]).pop() {
             Some(answer) => answer,
@@ -2092,26 +2267,33 @@ impl SidecarStore {
     /// the store's bound are refused; the name is looked at without
     /// following it and must hold nothing; `bytes` are written to a
     /// temporary made in the very directory the walk opened, which is
-    /// synced (`sync_all`); the temporary is given the name by a call that
-    /// takes it only while nothing has it and shows the whole file at once
-    /// (a no-replace rename, or a hard link and an unlink of the
-    /// temporary's name, never a copy into place); the record's directory
-    /// is synced, then every directory above it up to the store's root,
-    /// which must still be the directories above it afterwards (on Unix;
-    /// off Unix a directory sync is no call and nothing above is opened);
-    /// and the path, walked again without following a link, must still
-    /// name that directory, and the name, read strictly, must hold exactly
-    /// `bytes`.
+    /// synced (`sync_all`) and then pinned, by a second handle that keeps
+    /// the file's whole number its own until the call answers; the
+    /// temporary is given the name by a call that takes it only while
+    /// nothing has it and shows the whole file at once (a no-replace
+    /// rename, or a hard link and an unlink of the temporary's name, never
+    /// a copy into place); the record's directory is synced, then every
+    /// directory above it up to the store's root, which must still be the
+    /// directories above it afterwards (on Unix; off Unix a directory sync
+    /// is no call and nothing above is opened); and the store's root must
+    /// still be at the store's path, the path, walked again without
+    /// following a link, must still name that directory, and the name,
+    /// read back there through one handle, must hold the pinned file, by
+    /// its whole number, with exactly `bytes` ([`ProvedFile`]). A file
+    /// another program put at the name meanwhile, of the same bytes even,
+    /// is not the file this call synced.
     ///
-    /// `Done`: every step succeeded. `NotDone`: the failure came before the
-    /// name was given, or the name was refused, because an entry holds it
-    /// (`ChanError::PathAlreadyExists`) or because the filesystem has no
-    /// call that shows a whole file at once
+    /// `Done`: every step succeeded; it carries the file read back, which
+    /// is the record on stable storage, as it stood before its bytes were
+    /// read back. `NotDone`: the failure came before the name was given,
+    /// the pin's included, or the name was refused, because an entry holds
+    /// it (`ChanError::PathAlreadyExists`) or because the filesystem has
+    /// no call that shows a whole file at once
     /// (`ChanError::NoReplaceUnsupported`); the name holds what it held and
     /// the temporary is removed. `Unknown`: the call that gives the name
     /// failed in any other way, or a later step did, so the name may hold
     /// the record with nothing saying it would survive a crash.
-    pub(crate) fn publish_exclusive(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+    pub(crate) fn publish_exclusive(&self, rel: &str, bytes: &[u8]) -> Outcome<ProvedFile> {
         use io::Write as _;
 
         let path = match fs_ops::validate_rel(rel) {
@@ -2158,6 +2340,13 @@ impl SidecarStore {
                 "syncing the temporary of sidecar record {rel}: {error}"
             )));
         }
+        // Held until the record is read back: its file's number is given to
+        // no other file meanwhile, which is how the read-back knows the
+        // temporary from a file put at the name since.
+        let pin = match tmp.pin() {
+            Ok(pin) => pin,
+            Err(error) => return Outcome::NotDone(failed(error, "pinning the temporary of")),
+        };
         if let Err(error) =
             reach!(self.root(), rel, NewPublish).and_then(|()| fs_ops::publish_whole_new(tmp, leaf))
         {
@@ -2194,12 +2383,12 @@ impl SidecarStore {
         if let Err(error) = reach!(self.root(), rel, NewEnd) {
             return Outcome::Unknown(failed(error, "reading back"));
         }
-        if !self.still_named(&dirs, &parent) {
+        if !self.stands(&dirs, &parent) {
             return Outcome::Unknown(moved_away(rel));
         }
-        match self.read_strict(rel, size) {
-            Ok(StrictRead::Bytes(held)) if held == bytes => Outcome::Done(()),
-            Ok(_) => Outcome::Unknown(ChanError::Io(format!(
+        match read_written(&parent, leaf, rel, bytes, &pin) {
+            Ok(Some(file)) => Outcome::Done(file),
+            Ok(None) => Outcome::Unknown(ChanError::Io(format!(
                 "sidecar record {rel} does not hold the bytes published at its name"
             ))),
             Err(error) => Outcome::Unknown(error),
@@ -2216,7 +2405,8 @@ impl SidecarStore {
     /// that one handle, which is closed before anything is removed. A name
     /// that holds exactly `bytes` is unlinked and its directory synced (on
     /// Unix), as [`remove_reported`](Self::remove_reported) does both, and
-    /// the path, walked again, must still name that directory. A name that
+    /// the store's root must still be at the store's path and the path,
+    /// walked again, must still name that directory. A name that
     /// holds nothing, or whose directory is absent, is never unlinked: its
     /// absence is proved ([`prove_absent`](Self::prove_absent)), so a file
     /// that takes the name after the read is left and refuses the call.
@@ -2283,9 +2473,7 @@ impl SidecarStore {
             return conflict();
         }
         match self.remove_in(&parent, &dir_rel, rel, leaf) {
-            Outcome::Done(()) if !self.still_named(&dirs, &parent) => {
-                Outcome::Unknown(moved_away(rel))
-            }
+            Outcome::Done(()) if !self.stands(&dirs, &parent) => Outcome::Unknown(moved_away(rel)),
             removed => removed,
         }
     }
@@ -2302,14 +2490,15 @@ impl SidecarStore {
     /// absent (on Unix; off Unix a directory sync is no call). Then the
     /// path is walked again and the name looked at without following it.
     ///
-    /// `Done`: the sync returned success and, after it, the walk ends where
-    /// it ended before, in the very directory synced, and nothing has the
-    /// name. `NotDone`: after the sync an entry of any kind has the name
+    /// `Done`: the sync returned success and, after it, the store's root is
+    /// still at the store's path, the walk ends where it ended before, in
+    /// the very directory synced, and nothing has the name. `NotDone`:
+    /// after the sync an entry of any kind has the name
     /// (`ChanError::PathAlreadyExists`), which is left as it is; or the
     /// first walk refused a component that is not a directory. `Unknown`:
     /// the sync failed, the second walk or the look failed, or the walk no
-    /// longer ends where it did, so that another directory may hold the
-    /// name.
+    /// longer ends where it did, or the store's root is no longer at its
+    /// path, so that another directory may hold the name.
     pub(crate) fn prove_absent(&self, rel: &str) -> Outcome<()> {
         let path = match fs_ops::validate_rel(rel) {
             Ok(path) => path,
@@ -2349,7 +2538,8 @@ impl SidecarStore {
                 }
             }
         }
-        let same = whole == now_whole
+        let same = self.rooted()
+            && whole == now_whole
             && matches!(
                 (file_identity::dir_node(&now), file_identity::dir_node(&synced)),
                 (Ok(now), Ok(synced)) if now == synced
@@ -2371,31 +2561,46 @@ impl SidecarStore {
     /// In this order: the walk that follows no link must reach the
     /// record's directory, and makes none; `next` longer than the store's
     /// bound is refused; `next` is written to a temporary made in the very
-    /// directory the walk opened, which is synced (`sync_all`); the name is
-    /// opened once in that directory, without following a link and as a
-    /// regular file, and read through that one handle, which must show
-    /// exactly `prior` and is closed before anything else is done; the
-    /// temporary is renamed over the name; the record's directory is
-    /// synced, then every directory above it up to the store's root, which
-    /// must still be the directories above it afterwards (on Unix; off Unix
-    /// a directory sync is no call and nothing above is opened); and the
-    /// path, walked again without following a link, must still name that
-    /// directory, and the name, read strictly, must hold exactly `next`.
+    /// directory the walk opened, which is synced (`sync_all`) and then
+    /// pinned, by a second handle that keeps the file's whole number its
+    /// own until the call answers; the name is opened once in that
+    /// directory, without following a link and as a regular file, and read
+    /// through that one handle, which must show exactly `prior` and is
+    /// closed before anything else is done; the temporary is renamed over
+    /// the name; the record's directory is synced, then every directory
+    /// above it up to the store's root, which must still be the
+    /// directories above it afterwards (on Unix; off Unix a directory sync
+    /// is no call and nothing above is opened); and the store's root must
+    /// still be at the store's path, the path, walked again without
+    /// following a link, must still name that directory, and the name,
+    /// read back there through one handle, must hold the pinned file, by
+    /// its whole number, with exactly `next` ([`ProvedFile`]). A file
+    /// another program put at the name meanwhile, of the same bytes even,
+    /// is not the file this call synced.
+    ///
     /// The read of `prior` and the rename are two calls, and nothing here
     /// keeps another writer from the name between them. A caller makes one
     /// such call at a time for a record, as the store of a workspace's
     /// moves does for the records of one move, and every other process is
     /// kept from the store by the workspace's writer lock.
     ///
-    /// `Done`: every step succeeded. `NotDone`: the failure came before the
-    /// rename, so the name holds what it held, and the temporary is
-    /// removed; a name that holds anything but exactly `prior` in a regular
-    /// file, nothing included, is refused (`ChanError::WriteConflict`, or
-    /// `ChanError::SpecialFile` for an entry that is no regular file).
+    /// `Done`: every step succeeded; it carries the file read back, which
+    /// is the new record on stable storage, as it stood before its bytes
+    /// were read back. `NotDone`: the failure came before the rename, the
+    /// pin's included, so the name holds what it held, and the temporary
+    /// is removed; a name that holds anything but exactly `prior` in a
+    /// regular file, nothing included, is refused
+    /// (`ChanError::WriteConflict`, or `ChanError::SpecialFile` for an
+    /// entry that is no regular file).
     /// `Unknown`: the rename failed, or a later step did, so the name may
     /// hold either record, with nothing saying `next` would survive a
     /// crash.
-    pub(crate) fn replace_checked(&self, rel: &str, prior: &[u8], next: &[u8]) -> Outcome<()> {
+    pub(crate) fn replace_checked(
+        &self,
+        rel: &str,
+        prior: &[u8],
+        next: &[u8],
+    ) -> Outcome<ProvedFile> {
         use io::Write as _;
 
         let path = match fs_ops::validate_rel(rel) {
@@ -2445,6 +2650,11 @@ impl SidecarStore {
                 "syncing the temporary of sidecar record {rel}: {error}"
             )));
         }
+        // Held until the record is read back, as a creation holds its own.
+        let pin = match tmp.pin() {
+            Ok(pin) => pin,
+            Err(error) => return Outcome::NotDone(failed(error, "pinning the temporary of")),
+        };
         if let Err(error) = reach!(self.root(), rel, SwapReread) {
             return Outcome::NotDone(failed(error, "reading"));
         }
@@ -2501,12 +2711,12 @@ impl SidecarStore {
         if let Err(error) = reach!(self.root(), rel, SwapEnd) {
             return Outcome::Unknown(failed(error, "reading back"));
         }
-        if !self.still_named(&dirs, &parent) {
+        if !self.stands(&dirs, &parent) {
             return Outcome::Unknown(moved_away(rel));
         }
-        match self.read_strict(rel, size) {
-            Ok(StrictRead::Bytes(held)) if held == next => Outcome::Done(()),
-            Ok(_) => Outcome::Unknown(ChanError::Io(format!(
+        match read_written(&parent, leaf, rel, next, &pin) {
+            Ok(Some(file)) => Outcome::Done(file),
+            Ok(None) => Outcome::Unknown(ChanError::Io(format!(
                 "sidecar record {rel} does not hold the bytes its replacement gave its name"
             ))),
             Err(error) => Outcome::Unknown(error),

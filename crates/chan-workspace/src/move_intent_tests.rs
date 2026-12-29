@@ -1553,7 +1553,7 @@ fn a_record_is_answered_only_after_its_fresh_barrier() {
             matches!(answers[1], Outcome::NotDone(_)),
         );
         assert!(
-            matches!(answers[0], Outcome::Done(())),
+            matches!(answers[0], Outcome::Done(_)),
             "{stage:?}: {answers:?}"
         );
         assert_eq!(answered, (unknown, !unknown), "{stage:?}: {answers:?}");
@@ -4034,4 +4034,434 @@ fn a_step_started_while_another_of_its_move_is_in_flight_is_refused() {
         "from the envelope it still holds: {again:?}"
     );
     assert_eq!(bytes_at(&fixture, &held).as_ref(), Some(&advanced.bytes));
+}
+
+/// A barrier proves the bytes it read. A record written in place once the
+/// barrier has read it, with the same length and its modification time put
+/// back, so that it is the same file and only its change time moved, is not
+/// proved: the barrier's end finds the file changed since it was read. The
+/// bytes that write left are proved by a barrier of their own.
+#[test]
+fn a_record_written_in_place_during_its_barrier_is_not_proved() {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+
+    let done = open_rel(DONE_ID);
+    let edited = DONE.to_ascii_uppercase();
+    assert_eq!(edited.len(), DONE.len());
+    assert_ne!(edited, DONE);
+    let fixture = fixture(&[(&done, DONE.as_bytes())]);
+
+    // Whether the write moved the record's change time, once it is made:
+    // a clock coarser than the time since the record was written can stamp
+    // a write with the change time the file had, so the same write is made
+    // again until the change time moves, for at most 2 s.
+    let moved = Arc::new(Mutex::new(None));
+    let _writing = move_hooks::observe({
+        let (root, done) = (fixture.records.root().to_path_buf(), done.clone());
+        let (edited, moved) = (edited.clone(), Arc::clone(&moved));
+        move |reached| {
+            let end = reached.point == Point::Store(Stage::ProveEnd);
+            let ours = reached.scope == root && reached.item == done && end;
+            if !ours || moved.lock().unwrap().is_some() {
+                return Ok(());
+            }
+            let path = root.join(&done);
+            let (folder, leaf) = (path.parent().unwrap(), path.file_name().unwrap());
+            let folder = cap_std::fs::Dir::open_ambient_dir(folder, cap_std::ambient_authority())?;
+            let changed = || {
+                let look = crate::file_identity::file_at(&folder, leaf)?;
+                Ok::<_, io::Error>(look.map(|file| file.changed_mark()))
+            };
+            let (before, modified) = (changed()?, std::fs::metadata(&path)?.modified()?);
+            let bound = Instant::now() + Duration::from_secs(2);
+            loop {
+                let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
+                file.write_all(edited.as_bytes())?;
+                file.set_modified(modified)?;
+                drop(file);
+                let now_moved = changed()? != before;
+                if now_moved || Instant::now() >= bound {
+                    *moved.lock().unwrap() = Some(now_moved);
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+
+    let outcome = fixture.records.reprove(&done, DONE.as_bytes());
+    assert_eq!(
+        *moved.lock().unwrap(),
+        Some(true),
+        "the write moved the record's change time within its bound"
+    );
+    assert_eq!(
+        answer(&outcome),
+        "unknown",
+        "written in place after the barrier read it: {outcome:?}"
+    );
+    assert_eq!(
+        bytes_at(&fixture, &done).as_deref(),
+        Some(edited.as_bytes())
+    );
+    let other = fixture.records.reprove(&done, DONE.as_bytes());
+    assert_eq!(answer(&other), "not done", "bytes the name does not hold");
+    assert_done(fixture.records.reprove(&done, edited.as_bytes()));
+}
+
+/// A store proves nothing, and counts nothing it remembers, while the path
+/// it is registered at holds another directory than the one it opened: an
+/// open record is not removed past an envelope the store remembers as
+/// proved, an envelope read there is answered as uncertain, and nothing is
+/// remembered of a proof that failed so. A creation, a replacement, a
+/// removal and an absence proof that are under way when the directory is
+/// replaced have their effect in the directory the store opened, and none
+/// of them is done. With its own directory at its path the store proves,
+/// remembers and removes.
+#[test]
+fn a_store_whose_directory_is_replaced_at_its_path_proves_nothing() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let intent = record(OPEN_FILE);
+    // A store that wrote its envelope, and so remembers it, and one that
+    // holds an envelope another process left.
+    let wrote = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    assert_done(wrote.store.hold(&intent, &[], &[debt()]));
+    let found = fixture(&[(&open, OPEN_FILE.as_bytes()), (&held, HELD_DEBT.as_bytes())]);
+
+    // Another program renames the store's directory aside and makes one at
+    // its path. A directory that a process holds open, as a store holds its
+    // root, is renamed so on Unix alone.
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let replace = |root: &std::path::Path| {
+            let aside = root.with_extension("aside");
+            std::fs::rename(root, &aside)?;
+            std::fs::create_dir(root)?;
+            Ok::<_, io::Error>(aside)
+        };
+        let put_back = |root: &std::path::Path| {
+            let aside = root.with_extension("aside");
+            assert!(aside.is_dir(), "the store's directory was renamed aside");
+            std::fs::remove_dir(root).unwrap();
+            std::fs::rename(&aside, root).unwrap();
+        };
+        // How `call` answers where the directory is replaced once, as the
+        // store reaches `stage` for `item`.
+        let replaced_at =
+            |fixture: &Fixture, stage: Stage, item: &str, call: &dyn Fn() -> &'static str| {
+                let root = fixture.records.root().to_path_buf();
+                let _replacing = move_hooks::observe({
+                    let (root, item) = (root.clone(), item.to_string());
+                    let once = AtomicBool::new(true);
+                    move |reached| {
+                        let ours = reached.scope == root && reached.item == item;
+                        let at = ours && reached.point == Point::Store(stage);
+                        if at && once.swap(false, Ordering::SeqCst) {
+                            replace(&root)?;
+                        }
+                        Ok(())
+                    }
+                });
+                let answered = call();
+                put_back(&root);
+                answered
+            };
+
+        let root = wrote.records.root().to_path_buf();
+        replace(&root).unwrap();
+        let removal = wrote.store.remove_open(&intent);
+        let left = std::fs::read(root.with_extension("aside").join(&open)).ok();
+        put_back(&root);
+
+        let root = found.records.root().to_path_buf();
+        replace(&root).unwrap();
+        let read = found.store.open_intents().unwrap();
+        put_back(&root);
+
+        let step = &steps()[0];
+        let moving = held_rel(OPEN_EXT4_ID);
+        let released = held_with(|wire| {
+            for path in &mut wire.paths {
+                path.phase = HeldPhase::Released;
+            }
+            wire.private_pending.clear();
+        });
+        let creating = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let creation = replaced_at(&creating, Stage::NewEnd, &held, &|| {
+            answer(&creating.store.hold(&intent, &[], &[debt()]))
+        });
+        let replacing = fixture(&[(&moving, &step.from.bytes)]);
+        let replacement = replaced_at(&replacing, Stage::SwapEnd, &moving, &|| {
+            answer(&(step.take)(&replacing.store, &step.from))
+        });
+        let removing = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let unlinking = replaced_at(&removing, Stage::UnlinkDirSync, "moves", &|| {
+            answer(&removing.store.remove_open(&intent))
+        });
+        let proving = fixture(&[(&moving, &released.bytes)]);
+        let absence = replaced_at(&proving, Stage::UnlinkDirSync, "", &|| {
+            answer(&proving.store.remove_held(&released))
+        });
+
+        assert_eq!(
+            (
+                answer(&removal),
+                read.held.len(),
+                ids(&read.uncertain),
+                [creation, replacement, unlinking, absence]
+            ),
+            ("not done", 0, vec![(OPEN_FILE_ID, false)], ["unknown"; 4]),
+            "(a removal past an envelope remembered, the envelopes proved, the records \
+             uncertain, [a creation, a replacement, a removal, an absence proof under way]) \
+             with another directory at the store's path: {removal:?}"
+        );
+        assert_eq!(
+            left.as_deref(),
+            Some(OPEN_FILE.as_bytes()),
+            "the open record stays in the directory the store opened"
+        );
+        assert_eq!(
+            bytes_at(&proving, &moving).as_ref(),
+            Some(&released.bytes),
+            "no envelope is removed past an absence that was not proved"
+        );
+        let outcome = found.store.remove_open(&intent);
+        assert!(
+            matches!(outcome, Outcome::NotDone(_)),
+            "nothing is remembered of a proof that failed: {outcome:?}"
+        );
+    }
+
+    assert_done(wrote.store.remove_open(&intent));
+    assert_eq!(bytes_at(&wrote, &open), None);
+    let read = found.store.open_intents().unwrap();
+    assert_eq!(read.held, [envelope(HELD_DEBT)]);
+    assert_done(found.store.remove_open(&intent));
+    assert_eq!(bytes_at(&found, &open), None);
+}
+
+/// A write of a record is done only with the file it synced at the record's
+/// name. A file of the same bytes that another program renames over the
+/// name once the write gave it, before the write reads its record back, is
+/// another file, which nothing synced: the write is not done, nothing is
+/// remembered of it, so the open record beside it stays, and the same write
+/// again proves the file it finds by a barrier of its own. So for a
+/// creation and for a replacement.
+#[test]
+fn a_write_is_done_only_with_the_file_it_synced_at_its_name() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Another program renames a file of `bytes` over `rel`, once, as the
+    // store reaches `stage` for it.
+    fn swapped_at(
+        fixture: &Fixture,
+        stage: Stage,
+        rel: &str,
+        bytes: &[u8],
+    ) -> move_hooks::Observing {
+        let root = fixture.records.root().to_path_buf();
+        let (rel, bytes) = (rel.to_string(), bytes.to_vec());
+        let once = AtomicBool::new(true);
+        move_hooks::observe(move |reached| {
+            let ours = reached.scope == root && reached.item == rel;
+            let at = ours && reached.point == Point::Store(stage);
+            if at && once.swap(false, Ordering::SeqCst) {
+                let beside = root.join(&rel).with_extension("beside");
+                std::fs::write(&beside, &bytes)?;
+                std::fs::rename(&beside, root.join(&rel))?;
+            }
+            Ok(())
+        })
+    }
+    let proved_afresh = |rel: &str, durable: Transition| {
+        vec![
+            stage(Stage::ProveRead, rel),
+            stage(Stage::ProveFileSync, rel),
+            stage(Stage::ProveDirSync, "moves-held"),
+            stage(Stage::ProveClimbSync, "moves-held"),
+            stage(Stage::ProveEnd, rel),
+            (Point::Durable(durable), rel.to_string()),
+        ]
+    };
+    let mut stages = CREATION.to_vec();
+    stages.extend(REPLACEMENT);
+    stages.extend(PROOF);
+
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let intent = record(OPEN_FILE);
+    let envelope = envelope_of(&intent, &[], &[debt()]).expect("the envelope the creation writes");
+    let creating = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    let created = {
+        let _swapping = swapped_at(&creating, Stage::NewEnd, &held, &envelope.bytes);
+        creating.store.hold(&intent, &[], &[debt()])
+    };
+
+    let (folder, moving) = (open_rel(OPEN_EXT4_ID), held_rel(OPEN_EXT4_ID));
+    let moved = record(OPEN_EXT4);
+    let step = &steps()[0];
+    let replacing = fixture(&[(&folder, OPEN_EXT4.as_bytes()), (&moving, &step.from.bytes)]);
+    let replaced = {
+        let _swapping = swapped_at(&replacing, Stage::SwapEnd, &moving, &step.to.bytes);
+        (step.take)(&replacing.store, &step.from)
+    };
+
+    assert_eq!(
+        (answer(&created), answer(&replaced)),
+        ("unknown", "unknown"),
+        "(a creation, a replacement) whose record another file took the place of before it \
+         was read back"
+    );
+
+    let removal = creating.store.remove_open(&intent);
+    assert!(
+        matches!(removal, Outcome::NotDone(_)),
+        "nothing is remembered of the creation: {removal:?}"
+    );
+    assert_eq!(
+        bytes_at(&creating, &open).as_deref(),
+        Some(OPEN_FILE.as_bytes())
+    );
+    let log = logged(&creating);
+    let written = assert_done(creating.store.hold(&intent, &[], &[debt()]));
+    assert_eq!(written, envelope);
+    assert_eq!(
+        kept(&log, &stages),
+        proved_afresh(&held, Transition::DebtRecorded),
+        "the creation again proves the file it finds"
+    );
+    assert_done(creating.store.remove_open(&intent));
+
+    let removal = replacing.store.remove_open(&moved);
+    assert!(
+        matches!(removal, Outcome::NotDone(_)),
+        "nothing is remembered of the replacement: {removal:?}"
+    );
+    assert_eq!(
+        bytes_at(&replacing, &folder).as_deref(),
+        Some(OPEN_EXT4.as_bytes())
+    );
+    let log = logged(&replacing);
+    let written = assert_done((step.take)(&replacing.store, &step.from));
+    assert_eq!(written, step.to);
+    assert_eq!(
+        kept(&log, &stages),
+        proved_afresh(&moving, step.durable),
+        "the replacement again proves the file it finds"
+    );
+    assert_done(replacing.store.remove_open(&moved));
+}
+
+/// A scan's proof of a record does not take the place of what a write of
+/// that record left remembered while the scan was under way. A step taken
+/// on an envelope once the scan has proved it, before the scan ends, leaves
+/// its new envelope remembered: the open record beside it then goes with no
+/// further proof.
+#[test]
+fn a_scan_does_not_forget_a_write_that_ended_during_its_barrier() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (open, first) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let second = held_rel(OPEN_EXT4_ID);
+    assert!(first < second, "the scan proves {first} before {second}");
+    let intent = record(OPEN_FILE);
+    let owing = envelope(HELD_DEBT);
+    let fixture = fixture(&[
+        (&open, OPEN_FILE.as_bytes()),
+        (&first, HELD_DEBT.as_bytes()),
+        (&second, HELD_PATHS.as_bytes()),
+    ]);
+    let store = Arc::new(MoveStore::open(Arc::clone(&fixture.records)));
+
+    // Once the first envelope's proof has ended and the second's has not,
+    // the first envelope's owner takes a step.
+    let stepped = Arc::new(Mutex::new(None));
+    let _stepping = move_hooks::observe({
+        let (root, second) = (fixture.records.root().to_path_buf(), second.clone());
+        let (store, owing, stepped) = (Arc::clone(&store), owing.clone(), Arc::clone(&stepped));
+        let once = AtomicBool::new(true);
+        move |reached| {
+            let end = reached.point == Point::Store(Stage::ProveEnd);
+            let ours = reached.scope == root && reached.item == second && end;
+            if ours && once.swap(false, Ordering::SeqCst) {
+                let outcome = store.clear_private_debt(&owing, DEBT_PATH);
+                *stepped.lock().unwrap() = Some(outcome);
+            }
+            Ok(())
+        }
+    });
+    let read = store.open_intents().unwrap();
+    let stepped = stepped.lock().unwrap().take();
+    assert_eq!(
+        (stepped.as_ref().map(answer), read.held.len()),
+        (Some("done"), 2),
+        "(the step taken during the scan, the envelopes the scan proved)"
+    );
+    let cleared = stepped.map(assert_done);
+    assert_eq!(
+        bytes_at(&fixture, &first),
+        cleared.map(|cleared| cleared.bytes),
+        "the step's envelope is at the name"
+    );
+
+    let removal = store.remove_open(&intent);
+    assert_eq!(
+        answer(&removal),
+        "done",
+        "the step's envelope is still the one remembered: {removal:?}"
+    );
+    assert_eq!(bytes_at(&fixture, &open), None);
+}
+
+/// What a store remembers as proved at a name is remembered of one file. A
+/// file of the same bytes that another program puts at the name by a rename
+/// is another file, with nothing saying it is on stable storage: the open
+/// record beside it does not go on its account, and the write that finds it
+/// there proves it by a barrier of its own before it is done.
+#[test]
+fn a_file_of_the_same_bytes_renamed_over_a_proved_record_is_proved_afresh() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let intent = record(OPEN_FILE);
+    let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    let root = fixture.records.root().to_path_buf();
+    let written = assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+
+    let beside = root.join(&held).with_extension("beside");
+    std::fs::write(&beside, &written.bytes).unwrap();
+    std::fs::rename(&beside, root.join(&held)).unwrap();
+    assert_eq!(bytes_at(&fixture, &held).as_ref(), Some(&written.bytes));
+
+    let removal = fixture.store.remove_open(&intent);
+    let log = logged(&fixture);
+    let again = fixture.store.hold(&intent, &[], &[debt()]);
+    let mut stages = CREATION.to_vec();
+    stages.extend(PROOF);
+    let proved_afresh = vec![
+        stage(Stage::ProveRead, &held),
+        stage(Stage::ProveFileSync, &held),
+        stage(Stage::ProveDirSync, "moves-held"),
+        stage(Stage::ProveClimbSync, "moves-held"),
+        stage(Stage::ProveEnd, &held),
+        (Point::Durable(Transition::DebtRecorded), held.clone()),
+    ];
+    assert_eq!(
+        (answer(&removal), kept(&log, &stages)),
+        ("not done", proved_afresh),
+        "(the open record's removal past the other file, what the same write reached then): \
+         {removal:?}"
+    );
+    assert_eq!(assert_done(again), written);
+    assert_eq!(
+        bytes_at(&fixture, &open).as_deref(),
+        Some(OPEN_FILE.as_bytes()),
+        "the open record stayed"
+    );
+    assert_done(fixture.store.remove_open(&intent));
+    assert_eq!(
+        bytes_at(&fixture, &open),
+        None,
+        "it goes once the file is proved"
+    );
 }

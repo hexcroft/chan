@@ -181,7 +181,7 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
     /// changes nothing of the temporary; a temporary whose handle is closed
     /// or whose name a publication took has nothing to pin, which is an
     /// error like any other.
-    pub(super) fn pin(&self) -> io::Result<file_identity::FilePin> {
+    pub(crate) fn pin(&self) -> io::Result<file_identity::FilePin> {
         let file = self.file.as_ref().ok_or_else(|| {
             io::Error::other("atomic write temporary's handle was already closed")
         })?;

@@ -1493,16 +1493,32 @@ fn settled<T>(point: std::io::Result<()>, rel: &str, done: T) -> Outcome<T> {
     }
 }
 
+/// What is remembered of one record: the SHA-256 of its bytes, and the file
+/// that held them.
+type Remembered = ([u8; 32], crate::sidecar_store::ProvedFile);
+
 /// What a [`MoveStore`] remembers, under its mutex. The mutex guards this
 /// value alone and is never held across a call that touches a file.
 #[derive(Default)]
 struct StoreState {
     /// The records this value knows to be on stable storage, by
     /// store-relative name, each with the SHA-256 of the exact bytes known
-    /// there: bytes one of its own writes brought to `Done`, or a barrier
-    /// of its own proved. A name leaves before a removal or a replacement
-    /// of its record is tried.
-    proved: HashMap<String, [u8; 32]>,
+    /// there and the file that held them: bytes one of its own writes
+    /// brought to `Done` and read back, or a barrier of its own proved. An
+    /// entry is a fact about that one file, and counts only where its name
+    /// is found to hold that very file, unchanged, when it is asked
+    /// ([`MoveStore::remembers`]). A name leaves before a removal or a
+    /// replacement of its record is tried, which keeps the memory small;
+    /// no proof rests on it. An entry can still outlast its record, where a
+    /// scan that found none at the name ends after the record's removal
+    /// and remembers what it proved before; such an entry never counts,
+    /// since its name no longer holds its file. A write's entry, and that
+    /// of a barrier its record's owner asked for, take the place of what
+    /// was remembered at the name. The proof of a scan, which holds no
+    /// move, is remembered only where the name's entry is still what it
+    /// was when the scan's barriers began, so that it never takes the
+    /// place of what a write left meanwhile.
+    proved: HashMap<String, Remembered>,
     /// The moves, by intent id, whose records a call of this value is
     /// changing now ([`Claim`]).
     writing: HashSet<String>,
@@ -1534,12 +1550,13 @@ impl Drop for Claim<'_> {
 /// writes, replaces or removes a record first takes the move for itself,
 /// and keeps it until it answers: its reads of the move's two names, its
 /// write or removal and its barriers are all made while no other call of
-/// this value touches those names. A call for a move that another call
-/// has is refused at once (`ChanError::WriteConflict`), with nothing read
-/// or written; it never waits. That is what makes a record's replacement
-/// and removal safe, since each reads the name and then renames over it
-/// or unlinks it in two calls. Every other process is kept from the store
-/// by the workspace's writer lock.
+/// this value changes or removes a record at those names. A read or a
+/// barrier of another call is not kept out. A call for a move that another
+/// call has is refused at once (`ChanError::WriteConflict`), with nothing
+/// read or written; it never waits. That is what makes a record's
+/// replacement and removal safe, since each reads the name and then
+/// renames over it or unlinks it in two calls. Every other process is kept
+/// from the store by the workspace's writer lock.
 ///
 /// What `Done` means for a write, a removal or a proof of this store. On
 /// Unix the change is on stable storage: a record written was synced in a
@@ -1553,6 +1570,37 @@ impl Drop for Claim<'_> {
 /// name, or read and looked at a second time for a proof. That holds
 /// across the death of the process and promises nothing across a power
 /// loss.
+///
+/// A record is proved as one file. The file a write reads back, or a
+/// barrier reads, is known by its whole file number and by its length, its
+/// modification time and its change time, taken through the handle before
+/// its bytes are read. A write's file must be the temporary it synced,
+/// which it pins before it gives it the name; a barrier's must still be at
+/// the name, with those very marks, when the barrier ends; and either ends
+/// only while the path the store is registered at still holds the
+/// directory this value opened. What this value remembers as proved is
+/// remembered of that file, and counts only while the name holds it
+/// unchanged.
+///
+/// A volume that answers no whole file number for a file, or no change
+/// time, proves no record: on Windows, one with no 128-bit file id, or
+/// whose file system keeps no change time. No write of a record and no
+/// barrier is `Done` there, however often it is repeated; and where the
+/// volume answers no whole number, no removal and no absence proof is
+/// either, since the store's root then has no number to be found at its
+/// path by. So where a call's doc says that the same call again settles
+/// an `Unknown`, as those of [`hold`](Self::hold),
+/// [`remove_open`](Self::remove_open), [`remove_held`](Self::remove_held),
+/// [`prune_done`](Self::prune_done) and the steps of a held envelope do,
+/// it says so of a volume that can prove a record.
+///
+/// What the marks cannot show is not seen: a write in place that keeps a
+/// file's length and falls in the same tick of the file system's clock as
+/// the file's last change; a write through a shared mapping to a page that
+/// is already dirty, until that page is written back; a directory on the
+/// way to the record renamed away and back; and, for a proof remembered
+/// after the handle it was taken through closed, a new file given the
+/// freed number, and the same marks, within the same tick.
 pub struct MoveStore {
     records: Arc<SidecarStore>,
     state: Mutex<StoreState>,
@@ -1577,11 +1625,12 @@ impl MoveStore {
     /// and must hold the same bytes, that file is synced (on Unix), its
     /// directory and every directory above it up to the store's root are
     /// synced (on Unix), and the record's name is looked at again and must
-    /// name the file synced. A held envelope or a done record whose barrier
-    /// did not succeed is answered as uncertain, never left out. The call
-    /// writes no record, makes no directory and removes nothing. Every
-    /// failure to read is named in the answer, so the call answers `Ok` for
-    /// whatever the store holds.
+    /// name the file synced, unchanged since before it was read, in a store
+    /// whose directory is still at its path ([`MoveStore`]). A held
+    /// envelope or a done record whose barrier did not succeed is answered
+    /// as uncertain, never left out. The call writes no record, makes no
+    /// directory and removes nothing. Every failure to read is named in
+    /// the answer, so the call answers `Ok` for whatever the store holds.
     pub fn open_intents(&self) -> Result<OpenIntents> {
         let scan = self.scan();
         let mut proved = self.prove_scan(&scan).into_iter().skip(scan.opens.len());
@@ -1635,9 +1684,12 @@ impl MoveStore {
     /// ([`SidecarStore::reprove_in`]), each with the bytes the scan read,
     /// and answer once per record: for the open records, then the done
     /// ones, then the held envelopes, each in the scan's sequence. The
-    /// records of one directory share its syncs. What the barrier proved is
-    /// remembered as proved, whatever was remembered of it before; nothing
-    /// remembered spares a record its barrier here.
+    /// records of one directory share its syncs. Nothing remembered spares
+    /// a record its barrier here. What the barrier proved is remembered in
+    /// the place of what was remembered of the record when the barriers
+    /// began; where a write of the record ended meanwhile, what that write
+    /// left remembered is newer than the proof, and stays. The call holds
+    /// no move, so it keeps no write out.
     pub(crate) fn prove_scan(&self, scan: &Scan) -> Vec<Outcome<()>> {
         let moves = scan.opens.iter().chain(&scan.dones);
         let moves: Vec<(String, &[u8])> = moves
@@ -1654,16 +1706,20 @@ impl MoveStore {
                 .collect();
             self.records.reprove_in(dir, &records)
         };
+        let named = |dir: &str, records: &[(String, &[u8])]| -> Vec<String> {
+            let rel = |(name, _): &(String, &[u8])| format!("{dir}/{name}");
+            records.iter().map(rel).collect()
+        };
+        let mut rels = named(MOVES, &moves);
+        rels.extend(named(MOVES_HELD, &held));
+        let before = self.remembered(&rels);
         let mut answers = prove(MOVES, &moves);
         answers.extend(prove(MOVES_HELD, &held));
-        let moves = moves.iter().map(|(name, bytes)| (MOVES, name, *bytes));
-        let held = held.iter().map(|(name, bytes)| (MOVES_HELD, name, *bytes));
-        for ((dir, name, bytes), answer) in moves.chain(held).zip(&answers) {
-            if matches!(answer, Outcome::Done(())) {
-                self.remember(&format!("{dir}/{name}"), bytes);
-            }
-        }
-        answers
+        let bytes = moves.iter().chain(&held).map(|(_, bytes)| *bytes);
+        let proved = rels.iter().zip(bytes).zip(before).zip(answers);
+        proved
+            .map(|(((rel, bytes), was), answer)| self.remembering_since(rel, bytes, was, answer))
+            .collect()
     }
 
     /// Write the held envelope of the move `open` records, holding `paths`
@@ -1690,15 +1746,16 @@ impl MoveStore {
     /// durable afresh in this call (read again through one handle, the
     /// file, its directory and the store's root synced, on Unix, and the
     /// name looked at again), unless this value itself brought them to
-    /// `Done` or proved them before. Where it holds anything else, the name
-    /// keeps it.
+    /// `Done` or proved them before in the very file the name still holds,
+    /// unchanged since. Where it holds anything else, the name keeps it.
     ///
     /// `Done` carries the envelope, whose bytes are at its name, durably on
     /// Unix ([`MoveStore`] says what `Done` means elsewhere). `NotDone`:
     /// nothing was written. `Unknown`: the envelope may be at its name with
     /// nothing saying it would survive a crash, so nothing may be decided
-    /// from it; the same call again settles it. A call made while another
-    /// call has the move is `NotDone` with nothing read ([`MoveStore`]).
+    /// from it; the same call again settles it, except on a volume that
+    /// proves nothing ([`MoveStore`]). A call made while another call has
+    /// the move is `NotDone` with nothing read ([`MoveStore`]).
     pub fn hold(
         &self,
         open: &MoveIntent,
@@ -1759,8 +1816,9 @@ impl MoveStore {
     /// must hold this very record: where `moves-held/<intent id>.json`
     /// holds anything, this value must have brought those exact bytes to
     /// `Done` or proved them ([`hold`](Self::hold),
-    /// [`open_intents`](Self::open_intents)), and they must be an envelope
-    /// whose open record is, byte for byte, `open`. The call proves nothing
+    /// [`open_intents`](Self::open_intents)) in the very file the name
+    /// still holds, unchanged since, and they must be an envelope whose
+    /// open record is, byte for byte, `open`. The call proves nothing
     /// of the envelope itself and otherwise refuses, the open record left:
     /// an envelope written beside another revision of the record decides
     /// nothing for this one. Then the record's name is read strictly: a
@@ -1774,8 +1832,9 @@ impl MoveStore {
     /// `Done`: the name holds nothing, durably on Unix ([`MoveStore`] says
     /// what `Done` means elsewhere). `NotDone`: nothing was removed.
     /// `Unknown`: the unlink was issued and it, or the sync, failed; the
-    /// same call again settles it. A call made while another call has the
-    /// move is `NotDone` with nothing read ([`MoveStore`]).
+    /// same call again settles it, except on a volume that proves nothing
+    /// ([`MoveStore`]). A call made while another call has the move is
+    /// `NotDone` with nothing read ([`MoveStore`]).
     pub fn remove_open(&self, open: &MoveIntent) -> Outcome<()> {
         if open.is_done() {
             return Outcome::NotDone(ChanError::Io(format!(
@@ -1847,8 +1906,9 @@ impl MoveStore {
     /// says what `Done` means elsewhere). `NotDone`: nothing was removed.
     /// `Unknown`: a sync, the second look, or the unlink once issued,
     /// failed, or the directories above the open record's name changed
-    /// while its absence was synced; the same call again settles it. A call
-    /// made while another call has the move is `NotDone` with nothing read
+    /// while its absence was synced; the same call again settles it,
+    /// except on a volume that proves nothing ([`MoveStore`]). A call made
+    /// while another call has the move is `NotDone` with nothing read
     /// ([`MoveStore`]).
     pub fn remove_held(&self, held: &HeldMove) -> Outcome<()> {
         let released = |path: &HeldPath| path.phase == HeldPhase::Released;
@@ -1991,7 +2051,8 @@ impl MoveStore {
     /// `NotDone`: nothing was replaced. `Unknown`: the name may hold either
     /// envelope, with nothing saying the new one would survive a crash, so
     /// nothing may be decided from it; the same call again, with the same
-    /// `held`, settles it. A call made while another call has the move is
+    /// `held`, settles it, except on a volume that proves nothing
+    /// ([`MoveStore`]). A call made while another call has the move is
     /// `NotDone` with nothing read ([`MoveStore`]).
     pub fn advance_held(
         &self,
@@ -2137,9 +2198,11 @@ impl MoveStore {
 
     /// Prove that the record at `rel` holds exactly `bytes` on stable
     /// storage: by what this value remembers, where it brought those very
-    /// bytes to `Done` at that name or proved them there before, and
-    /// otherwise by the fresh barrier ([`SidecarStore::reprove`]), whose
-    /// `Done` is then remembered. For a record's own owner, with the bytes
+    /// bytes to `Done` at that name or proved them there before and the
+    /// name still holds the very file that held them, unchanged
+    /// ([`remembers`](Self::remembers)), and otherwise by the fresh barrier
+    /// ([`SidecarStore::reprove`]), whose `Done` is then remembered with
+    /// the file it proved. For a record's own owner, with the bytes
     /// it wrote or found written; a record read from the store to be
     /// decided from goes through [`prove_scan`](Self::prove_scan), which
     /// asks the barrier whatever is remembered.
@@ -2147,11 +2210,7 @@ impl MoveStore {
         if self.remembers(rel, bytes) {
             return Outcome::Done(());
         }
-        let proved = self.records.reprove(rel, bytes);
-        if matches!(proved, Outcome::Done(())) {
-            self.remember(rel, bytes);
-        }
-        proved
+        self.remembering(rel, bytes, self.records.reprove(rel, bytes))
     }
 
     /// Bring the name `rel` to hold `next`, a record its owner is creating,
@@ -2168,9 +2227,11 @@ impl MoveStore {
     /// still holds `prior` ([`SidecarStore::replace_checked`]), and `next`
     /// is remembered once that is `Done`. What was proved at the name is
     /// forgotten before the replacement is tried, whatever it then answers:
-    /// the file that was proved may no longer be the one at the name. A
-    /// name that holds nothing is then refused as one that holds other
-    /// bytes is.
+    /// the file that was proved may no longer be a record, and the memory
+    /// is kept to records that exist. No proof rests on that, since what
+    /// is remembered counts only where the name still holds the very file
+    /// proved ([`remembers`](Self::remembers)). A name that holds nothing
+    /// is then refused as one that holds other bytes is.
     ///
     /// `_claim` is the caller's hold on the move whose record `rel` names:
     /// a write is reached only by a call that has one, so that the read
@@ -2186,18 +2247,12 @@ impl MoveStore {
             Ok(StrictRead::Bytes(found)) if found == next => self.prove(rel, next),
             Ok(StrictRead::Absent) if prior.is_none() => {
                 let created = self.records.publish_exclusive(rel, next);
-                if matches!(created, Outcome::Done(())) {
-                    self.remember(rel, next);
-                }
-                created
+                self.remembering(rel, next, created)
             }
             Ok(StrictRead::Bytes(found)) if prior == Some(found.as_slice()) => {
                 self.forget(rel);
                 let replaced = self.records.replace_checked(rel, &found, next);
-                if matches!(replaced, Outcome::Done(())) {
-                    self.remember(rel, next);
-                }
-                replaced
+                self.remembering(rel, next, replaced)
             }
             Ok(_) => Outcome::NotDone(ChanError::WriteConflict {
                 current_mtime_ns: None,
@@ -2209,11 +2264,13 @@ impl MoveStore {
     /// Remove the record at `rel` while its name holds exactly `bytes` or
     /// nothing ([`SidecarStore::remove_checked`]). What was proved at the
     /// name is forgotten first, whatever the removal then answers, so
-    /// nothing remembered outlives an attempt to remove its file: a record
-    /// found at the name afterwards, of the same bytes even, is proved by a
-    /// barrier of its own. `_claim` is the caller's hold on the move whose
-    /// record `rel` names: a removal is reached only by a call that has
-    /// one.
+    /// nothing remembered outlives an attempt to remove its file, and the
+    /// memory is kept to records that exist. A record found at the name
+    /// afterwards, of the same bytes even, is another file than the one
+    /// proved and is proved by a barrier of its own, whatever is
+    /// remembered ([`remembers`](Self::remembers)). `_claim` is the
+    /// caller's hold on the move whose record `rel` names: a removal is
+    /// reached only by a call that has one.
     fn drop_record(&self, _claim: &Claim<'_>, rel: &str, bytes: &[u8]) -> Outcome<()> {
         self.forget(rel);
         self.records.remove_checked(rel, bytes)
@@ -2241,17 +2298,82 @@ impl MoveStore {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether exactly `bytes` are remembered as proved at `rel`.
+    /// Whether exactly `bytes` are remembered as proved at `rel` in a file
+    /// the name still holds: their digest is the one remembered, and the
+    /// name, looked at now, holds the very file that was proved, unchanged
+    /// since, in a store whose directory is still at its path
+    /// ([`SidecarStore::names_proved`]). A file of the same bytes that is
+    /// another file, and the file proved once it was written, renamed or
+    /// linked again, are not remembered. The store's mutex is released
+    /// before the name is looked at.
     fn remembers(&self, rel: &str, bytes: &[u8]) -> bool {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
-        self.state().proved.get(rel) == Some(&digest)
+        let Some((known, file)) = self.state().proved.get(rel).copied() else {
+            return false;
+        };
+        known == digest && self.records.names_proved(rel, &file)
     }
 
-    /// Remember `bytes` as proved at `rel`, in place of what was remembered
-    /// there.
-    fn remember(&self, rel: &str, bytes: &[u8]) {
+    /// Remember `bytes` as proved at `rel` in the file `file`, in place of
+    /// what was remembered there.
+    fn remember(&self, rel: &str, bytes: &[u8], file: crate::sidecar_store::ProvedFile) {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
-        self.state().proved.insert(rel.to_string(), digest);
+        self.state().proved.insert(rel.to_string(), (digest, file));
+    }
+
+    /// What is remembered at each of `rels`, in their sequence, all read
+    /// under one hold of the mutex.
+    fn remembered(&self, rels: &[String]) -> Vec<Option<Remembered>> {
+        let state = self.state();
+        rels.iter()
+            .map(|rel| state.proved.get(rel).copied())
+            .collect()
+    }
+
+    /// The answer of a barrier that holds no move for `bytes` at `rel`,
+    /// with the file it proved remembered where it is `Done` and what is
+    /// remembered at `rel` is still `was`, as it was before the barrier
+    /// began. Anything else there was left by a write that ended since,
+    /// which is newer than this proof, and stays. The comparison and the
+    /// insertion are one hold of the mutex.
+    fn remembering_since(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        was: Option<Remembered>,
+        proved: Outcome<crate::sidecar_store::ProvedFile>,
+    ) -> Outcome<()> {
+        match proved {
+            Outcome::Done(file) => {
+                let digest: [u8; 32] = Sha256::digest(bytes).into();
+                let mut state = self.state();
+                if state.proved.get(rel).copied() == was {
+                    state.proved.insert(rel.to_string(), (digest, file));
+                }
+                Outcome::Done(())
+            }
+            Outcome::NotDone(error) => Outcome::NotDone(error),
+            Outcome::Unknown(error) => Outcome::Unknown(error),
+        }
+    }
+
+    /// The answer of a write that left `bytes` at `rel`, or of a barrier
+    /// that proved them there, with the file it answers remembered where
+    /// it is `Done`.
+    fn remembering(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        proved: Outcome<crate::sidecar_store::ProvedFile>,
+    ) -> Outcome<()> {
+        match proved {
+            Outcome::Done(file) => {
+                self.remember(rel, bytes, file);
+                Outcome::Done(())
+            }
+            Outcome::NotDone(error) => Outcome::NotDone(error),
+            Outcome::Unknown(error) => Outcome::Unknown(error),
+        }
     }
 
     /// Remember nothing of `rel`.
