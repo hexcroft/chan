@@ -40,8 +40,9 @@ use axum::Json;
 use chan_workspace::{CocomoSummary, ReportFileStats, ReportLanguageStats, ReportTotals};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err, err_code, err_from, err_state};
+use crate::error::{err, err_code, err_from, err_state, refused_read};
 use crate::extract::Query;
+use crate::path_gate::read::{ReportScope, WorkspaceReadView};
 use crate::routes::blocking_response;
 use crate::state::AppState;
 
@@ -117,7 +118,7 @@ where
 }
 
 fn stream_report_file_sync<F>(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     path: &str,
     mut emit: F,
 ) -> chan_workspace::Result<()>
@@ -128,7 +129,7 @@ where
         return Ok(());
     }
 
-    let stats = workspace.file_report(path)?;
+    let stats = view.file_report(path)?;
     match stats {
         Some(stats) => {
             if !emit_report_file_event(&mut emit, ReportFileStreamEvent::Report { stats })? {
@@ -160,16 +161,15 @@ pub async fn api_report_file(
             "file report path is required".into(),
         );
     }
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     if query_flag(&p.stream) {
-        return stream_report_file_response(state.bulk_transfer.stall_signal(), workspace, p.path)
-            .await;
+        return stream_report_file_response(state.bulk_transfer.stall_signal(), view, p.path).await;
     }
     blocking_response("report file", move || {
-        let report = match workspace.file_report(&p.path) {
+        let report = match view.file_report(&p.path) {
             Ok(r) => r,
             Err(e) => return err_from(&e),
         };
@@ -188,11 +188,11 @@ pub async fn api_report_file(
 
 async fn stream_report_file_response(
     signal: crate::bulk_transfer::BulkCancel,
-    workspace: Arc<chan_workspace::Workspace>,
+    view: WorkspaceReadView,
     path: String,
 ) -> Response {
     let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
-        let result = stream_report_file_sync(&workspace, &path, |bytes| {
+        let result = stream_report_file_sync(&view, &path, |bytes| {
             frames.send(ReportFileStreamMessage::Data(bytes))
         });
         if let Err(e) = result {
@@ -225,21 +225,31 @@ pub async fn api_report_prefix(
     State(state): State<Arc<AppState>>,
     Query(p): Query<ReportPathParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     blocking_response("report prefix", move || {
-        if matches!(workspace.reports_enabled(), Ok(false)) {
+        if matches!(view.reports_enabled(), Ok(false)) {
             return err(StatusCode::CONFLICT, "Code reports are disabled".into());
         }
-        let report = match if p.path.is_empty() {
-            workspace.report()
+        let scope = if p.path.is_empty() {
+            ReportScope::Whole
         } else {
-            workspace.report_for_prefix(&p.path)
-        } {
-            Ok(r) => r,
-            Err(e) => return err_from(&e),
+            ReportScope::Prefix(&p.path)
+        };
+        let report = match state.workspace.maintained_report(&view, scope, None) {
+            Ok(Some(r)) => r,
+            // Only a directory scope can find no report.
+            Ok(None) => {
+                return err_code(
+                    StatusCode::NOT_FOUND,
+                    "prefix report not found".into(),
+                    "report_not_found",
+                    serde_json::json!({}),
+                )
+            }
+            Err(refused) => return refused_read(&refused),
         };
         Json(PrefixReport {
             totals: report.totals,
@@ -259,15 +269,18 @@ pub async fn api_report_dir(
     State(state): State<Arc<AppState>>,
     Query(p): Query<ReportPathParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     blocking_response("report dir", move || {
-        if matches!(workspace.reports_enabled(), Ok(false)) {
+        if matches!(view.reports_enabled(), Ok(false)) {
             return err(StatusCode::CONFLICT, "Code reports are disabled".into());
         }
-        let report = match workspace.report_for_dir(&p.path) {
+        let report = match state
+            .workspace
+            .maintained_report(&view, ReportScope::Dir(&p.path), None)
+        {
             Ok(Some(r)) => r,
             Ok(None) => {
                 return err_code(
@@ -277,7 +290,7 @@ pub async fn api_report_dir(
                     serde_json::json!({}),
                 )
             }
-            Err(e) => return err_from(&e),
+            Err(refused) => return refused_read(&refused),
         };
         Json(PrefixReport {
             totals: report.totals,
@@ -293,17 +306,22 @@ pub async fn api_report_dir(
 mod tests {
     use super::*;
 
+    /// A fresh workspace and a view of it from a tenant of its own.
     fn open_workspace() -> (
         tempfile::TempDir,
         tempfile::TempDir,
         std::sync::Arc<chan_workspace::Workspace>,
+        WorkspaceReadView,
     ) {
         let cfg = tempfile::TempDir::new().unwrap();
         let root = tempfile::TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
-        (cfg, root, workspace)
+        let view = crate::path_gate::TenantWorkspace::test_over(lib, Arc::clone(&workspace))
+            .read_view()
+            .unwrap();
+        (cfg, root, workspace, view)
     }
 
     fn event_types(lines: &[Bytes]) -> Vec<String> {
@@ -322,11 +340,11 @@ mod tests {
 
     #[test]
     fn report_file_stream_emits_meta_report_done() {
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, view) = open_workspace();
         workspace.write_text("CHANGELOG.md", "# Changes\n").unwrap();
 
         let mut lines = Vec::new();
-        stream_report_file_sync(&workspace, "CHANGELOG.md", |bytes| {
+        stream_report_file_sync(&view, "CHANGELOG.md", |bytes| {
             lines.push(bytes);
             true
         })
@@ -343,10 +361,10 @@ mod tests {
     /// keeps freeing its pool thread and completes under the shared bridge.
     #[test]
     fn unread_report_stream_frees_its_pool_thread_and_completes() {
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, view) = open_workspace();
         workspace.write_text("CHANGELOG.md", "# Changes\n").unwrap();
         let mut frames = 0;
-        stream_report_file_sync(&workspace, "CHANGELOG.md", |_| {
+        stream_report_file_sync(&view, "CHANGELOG.md", |_| {
             frames += 1;
             true
         })
@@ -359,7 +377,7 @@ mod tests {
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
         let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
             "report stream",
-            || stream_report_file_response(bulk.stall_signal(), workspace, "CHANGELOG.md".into()),
+            || stream_report_file_response(bulk.stall_signal(), view, "CHANGELOG.md".into()),
         )
         .expect("a stream that fits the channel completes without a stall");
         let lines: Vec<Bytes> = body

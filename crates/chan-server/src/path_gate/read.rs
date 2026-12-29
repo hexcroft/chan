@@ -17,8 +17,8 @@
 use std::sync::Arc;
 
 use chan_workspace::{
-    BootstrapTree, ContactNode, DashboardConfig, EffectiveSearchMode, Mention, SearchOpts,
-    SearchResult, TreeEntry, Workspace, WorkspaceReadiness, WorkspaceSearchRequest,
+    BootstrapTree, ContactNode, DashboardConfig, EffectiveSearchMode, Mention, ReportFileStats,
+    SearchOpts, SearchResult, TreeEntry, Workspace, WorkspaceReadiness, WorkspaceSearchRequest,
     WorkspaceSearchResult,
 };
 
@@ -28,10 +28,12 @@ use crate::state::StateAccessError;
 
 mod drafts;
 mod library;
+mod maintenance;
 mod warnings;
 
 pub(crate) use drafts::DraftSource;
 pub(crate) use library::MetadataExport;
+pub(crate) use maintenance::ReportScope;
 pub(crate) use warnings::WorkspaceWarning;
 
 /// One look at a tenant's cell: the workspace and the indexer it held, and
@@ -264,6 +266,27 @@ impl WorkspaceReadView {
     /// ([`GraphView::mentions`](chan_workspace::GraphView::mentions)).
     pub(crate) fn graph_mentions(&self) -> chan_workspace::Result<Vec<Mention>> {
         self.pinned.graph()?.mentions()
+    }
+
+    /// Whether the workspace keeps a code report
+    /// ([`Workspace::reports_enabled`]).
+    pub(crate) fn reports_enabled(&self) -> chan_workspace::Result<bool> {
+        self.pinned.reports_enabled()
+    }
+
+    /// One file's code report row, counted alone with no scan
+    /// ([`Workspace::file_report`]).
+    pub(crate) fn file_report(
+        &self,
+        path: &str,
+    ) -> chan_workspace::Result<Option<ReportFileStats>> {
+        self.pinned.file_report(path)
+    }
+
+    /// The files the active code report pass has examined and discovered
+    /// ([`Workspace::report_progress`]).
+    pub(crate) fn report_progress(&self) -> (usize, usize) {
+        self.pinned.report_progress()
     }
 }
 

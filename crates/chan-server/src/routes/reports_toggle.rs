@@ -31,14 +31,14 @@ pub async fn api_reports_state(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ReportQuery>,
 ) -> Response {
-    let (workspace, indexer) = match state.try_workspace_and_indexer() {
-        Ok(pair) => pair,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     // A ready check can briefly contend with a watcher counting a file.
     // Keep even that read off the async executor.
     crate::routes::blocking_response("reports state", move || {
-        let enabled = match workspace.reports_enabled() {
+        let enabled = match view.reports_enabled() {
             Ok(enabled) => enabled,
             Err(e) => return err_from(&e),
         };
@@ -46,11 +46,14 @@ pub async fn api_reports_state(
             return Json(ReportsState { enabled }).into_response();
         }
         let phase = if enabled {
-            indexer.reports.prepare(workspace.clone(), query.retry)
+            match state.workspace.prepare_reports(&view, query.retry) {
+                Ok(phase) => phase,
+                Err(error) => return err_state(&error),
+            }
         } else {
             "disabled"
         };
-        let (processed, total) = workspace.report_progress();
+        let (processed, total) = view.report_progress();
         Json(serde_json::json!({
             "enabled": enabled, "state": phase, "processed": processed, "total": total,
         }))
