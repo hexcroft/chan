@@ -1,6 +1,7 @@
 use super::*;
 use crate::error::ChanError;
 use crate::library::Library;
+use crate::move_hooks::{self, Point, Transition};
 use crate::sidecar_store::stages::{self, Stage};
 use std::io;
 use std::sync::Mutex;
@@ -1278,4 +1279,1016 @@ fn only_a_file_named_for_its_intent_is_a_record() {
         (vec![(OPEN_FILE_ID, false)], vec!["moves-held/".to_string()]),
         "a directory that cannot be listed"
     );
+}
+
+// ---- the store's writes and removals
+
+/// The private name the golden envelope of the file's move records.
+const DEBT_PATH: &str = "notes/.chan-write-new-1f-0000000000000007";
+
+fn open_rel(id: &str) -> String {
+    format!("moves/{id}.json")
+}
+
+fn held_rel(id: &str) -> String {
+    format!("moves-held/{id}.json")
+}
+
+/// The debt the golden envelope of the file's move holds.
+fn debt() -> PrivateDebt {
+    PrivateDebt::unproved(DEBT_PATH.to_string(), PrivateRole::PrivateLeaf)
+}
+
+/// What a call answered once it is done; any other answer fails the test at
+/// the caller's line.
+#[track_caller]
+fn assert_done<T: std::fmt::Debug>(outcome: Outcome<T>) -> T {
+    match outcome {
+        Outcome::Done(value) => value,
+        other => panic!("the call is not done: {other:?}"),
+    }
+}
+
+/// The names in the store's directory `dir`, sorted; none where it is
+/// absent.
+fn names(fixture: &Fixture, dir: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(fixture.records.root().join(dir)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// What the store's file `rel` holds, or `None` where nothing has the name.
+fn bytes_at(fixture: &Fixture, rel: &str) -> Option<Vec<u8>> {
+    match std::fs::read(fixture.records.root().join(rel)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => panic!("reading {rel}: {error}"),
+    }
+}
+
+/// Everything reached under the fixture's store from here on.
+fn logged(fixture: &Fixture) -> move_hooks::Log {
+    move_hooks::log(&[fixture.records.root()])
+}
+
+fn stage(stage: Stage, item: &str) -> (Point, String) {
+    (Point::Store(stage), item.to_string())
+}
+
+/// The entries of `log` that are stages among `stages` or a durable step, in
+/// sequence.
+fn kept(log: &move_hooks::Log, stages: &[Stage]) -> Vec<(Point, String)> {
+    let keep = |point: &Point| match point {
+        Point::Store(stage) => stages.contains(stage),
+        Point::Durable(_) => true,
+        _ => false,
+    };
+    let entries = log.entries().into_iter();
+    entries.filter(|(point, _)| keep(point)).collect()
+}
+
+/// The stages of an exclusive creation, with those of the walk that makes
+/// its directory.
+const CREATION: [Stage; 7] = [
+    Stage::WalkMkdir,
+    Stage::WalkSync,
+    Stage::NewTempSync,
+    Stage::NewPublish,
+    Stage::NewDirSync,
+    Stage::NewClimbSync,
+    Stage::NewEnd,
+];
+
+/// The stages of a proof.
+const PROOF: [Stage; 5] = [
+    Stage::ProveRead,
+    Stage::ProveFileSync,
+    Stage::ProveDirSync,
+    Stage::ProveClimbSync,
+    Stage::ProveEnd,
+];
+
+/// The stages of a checked removal.
+const REMOVAL: [Stage; 3] = [Stage::DropReread, Stage::Unlink, Stage::UnlinkDirSync];
+
+/// The bytes of the golden open record of the file's move once `change` is
+/// made to its values and its digest taken afresh: another record of the
+/// same move, which must decode.
+fn amended(change: impl FnOnce(&mut IntentWire)) -> Vec<u8> {
+    let mut wire = wire_of(OPEN_FILE);
+    change(&mut wire);
+    let bytes = resealed(wire);
+    assert_eq!(refusal(decode(&bytes)), None, "the amended record decodes");
+    bytes
+}
+
+/// The open record of the file's move as another owner amended it, as long
+/// as the golden one, so that only its bytes tell the two apart.
+fn amended_open() -> Vec<u8> {
+    let amended = amended(|wire| wire.created_at += 1);
+    assert_eq!(amended.len(), OPEN_FILE.len());
+    amended
+}
+
+/// The done record of the file's move.
+fn done_of_open() -> Vec<u8> {
+    amended(|wire| {
+        let source = wire.sources[0].clone();
+        wire.moved_lineages[0].landed = Some(LandedWire {
+            id: source.id,
+            len: source.len,
+            sha256: source.sha256,
+            version: None,
+        });
+        wire.private_leaf = None;
+        wire.probe_leaf = None;
+        wire.installed = true;
+        wire.state = IntentState::Done;
+        wire.completed_at = Some(1_798_400_000_500);
+    })
+}
+
+/// The golden envelope with paths once `change` is made to its values and
+/// its digest taken afresh, which must decode.
+fn held_with(change: impl FnOnce(&mut HeldWire)) -> HeldMove {
+    let mut wire: HeldWire = serde_json::from_str(HELD_PATHS).unwrap();
+    change(&mut wire);
+    wire.sha256 = digest_of(&HeldValues(&wire)).unwrap();
+    match decode_held(&encode(&wire).unwrap()) {
+        Decoded::Record(held) => held,
+        Decoded::Malformed(why) => panic!("the changed envelope is malformed: {why}"),
+    }
+}
+
+/// A record is created only at a name that holds nothing. A file another
+/// program puts at the name after the store looked at it, while the record
+/// is still in its temporary, refuses the creation at the call that gives
+/// the name: the file keeps its bytes and the temporary is removed. A name
+/// found taken is refused before anything is staged, whatever holds it, and
+/// so is a record over the store's bound.
+#[test]
+fn a_new_record_never_replaces_a_name_that_exists() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let intent = record(OPEN_FILE);
+
+    {
+        let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let (root, planted) = (
+            fixture.records.root().to_path_buf(),
+            fixture.records.root().join(&held),
+        );
+        let _planting = move_hooks::observe(move |reached| {
+            if reached.scope == root && reached.point == Point::Store(Stage::NewTempSync) {
+                std::fs::write(&planted, b"another program's")?;
+            }
+            Ok(())
+        });
+        let log = logged(&fixture);
+        let outcome = fixture.store.hold(&intent, &[], &[debt()]);
+        assert!(
+            matches!(outcome, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+            "a file put at the name while the record is staged: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &held).as_deref(),
+            Some(&b"another program's"[..])
+        );
+        assert_eq!(
+            names(&fixture, "moves-held"),
+            [format!("{OPEN_FILE_ID}.json")]
+        );
+        let reached = kept(&log, &CREATION[2..]);
+        let expected = [
+            stage(Stage::NewTempSync, &held),
+            stage(Stage::NewPublish, &held),
+        ];
+        assert_eq!(reached, expected, "nothing follows the refusal");
+    }
+
+    {
+        let fixture = fixture(&[(&open, OPEN_FILE.as_bytes()), (&held, b"another program's")]);
+        let log = logged(&fixture);
+        let outcome = fixture.store.hold(&intent, &[], &[debt()]);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::NotDone(ChanError::WriteConflict {
+                    current_mtime_ns: None
+                })
+            ),
+            "a file at the name before the call: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &held).as_deref(),
+            Some(&b"another program's"[..])
+        );
+        assert_eq!(
+            names(&fixture, "moves-held"),
+            [format!("{OPEN_FILE_ID}.json")]
+        );
+        assert_eq!(kept(&log, &CREATION), [], "nothing is staged");
+    }
+
+    // The creation itself, with no read ahead of it.
+    let fixture = fixture(&[("moves-held/taken.json", b"another program's")]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        "nowhere",
+        fixture.records.root().join("moves-held/link.json"),
+    )
+    .unwrap();
+    let taken: &[&str] = if cfg!(unix) {
+        &["moves-held/taken.json", "moves-held/link.json"]
+    } else {
+        &["moves-held/taken.json"]
+    };
+    let before = names(&fixture, "moves-held");
+    for rel in taken {
+        let log = logged(&fixture);
+        let outcome = fixture.records.publish_exclusive(rel, HELD_DEBT.as_bytes());
+        assert!(
+            matches!(outcome, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+            "{rel}: {outcome:?}"
+        );
+        assert_eq!(kept(&log, &CREATION[2..]), [], "{rel}: nothing is staged");
+        assert_eq!(names(&fixture, "moves-held"), before, "{rel}");
+    }
+    assert_eq!(
+        bytes_at(&fixture, "moves-held/taken.json").as_deref(),
+        Some(&b"another program's"[..])
+    );
+
+    let over = vec![b'x'; usize::try_from(RECOVERY_RECORD_LIMIT).unwrap() + 1];
+    let log = logged(&fixture);
+    let outcome = fixture
+        .records
+        .publish_exclusive("moves-held/over.json", &over);
+    assert!(
+        matches!(outcome, Outcome::NotDone(ChanError::WriteTooLarge { .. })),
+        "a record over the bound: {outcome:?}"
+    );
+    assert_eq!(kept(&log, &CREATION[2..]), [], "nothing is staged");
+    assert_eq!(names(&fixture, "moves-held"), before);
+}
+
+/// A record is done only once it is durable up to the store's root: its
+/// directory made and synced in the root, its bytes synced in a temporary,
+/// the name given, then the directory and the root synced, and the name read
+/// back. On Unix each of those three syncs is seen to be made, in its place
+/// between the stages. The envelope written is, byte for byte, the one its
+/// values encode to, and the step named durable is the one the envelope is:
+/// a debt where it holds no path, a held decision where it does.
+#[test]
+fn a_new_record_is_synced_up_to_the_store_before_it_is_done() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    let root = fixture.records.root().to_path_buf();
+
+    // The stages reached and, between them, each sync under this store
+    // that the durability seam shows: of a temporary in the record's
+    // directory, of that directory, and of the store's root.
+    let reached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let _stages = move_hooks::observe({
+        let (reached, root) = (Arc::clone(&reached), root.clone());
+        move |at| {
+            let creation = matches!(at.point, Point::Store(stage) if CREATION.contains(&stage));
+            if at.scope == root && (creation || matches!(at.point, Point::Durable(_))) {
+                let entry = format!("{:?} {}", at.point, at.item);
+                reached.lock().unwrap().push(entry);
+            }
+            Ok(())
+        }
+    });
+    #[cfg(unix)]
+    let _syncs = {
+        use crate::fs_ops::durability_hooks::{self, Node, Op};
+        let (reached, root) = (Arc::clone(&reached), root.clone());
+        durability_hooks::observe(move |op| {
+            let dir = root.join("moves-held");
+            let is = |path: &std::path::Path, node: &Node| {
+                durability_hooks::node(path).is_ok_and(|at| at == *node)
+            };
+            let temporary = |node: &Node| {
+                let made = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+                made.map(|entry| entry.file_name())
+                    .filter(|name| name.to_str().is_some_and(fs_ops::is_made_temp_name))
+                    .any(|name| is(&dir.join(name), node))
+            };
+            let synced = match op {
+                Op::SyncDir(node) if is(&root, node) => "the root synced",
+                Op::SyncDir(node) if is(&dir, node) => "the directory synced",
+                Op::SyncFile(node) if temporary(node) => "the temporary synced",
+                _ => return Ok(()),
+            };
+            reached.lock().unwrap().push(synced.to_string());
+            Ok(())
+        })
+    };
+
+    let written = assert_done(fixture.store.hold(&record(OPEN_FILE), &[], &[debt()]));
+
+    let mut expected = vec![
+        "Store(WalkMkdir) moves-held".to_string(),
+        "Store(WalkSync) ".to_string(),
+        format!("Store(NewTempSync) {held}"),
+        "the temporary synced".to_string(),
+        format!("Store(NewPublish) {held}"),
+        format!("Store(NewDirSync) {held}"),
+        "the directory synced".to_string(),
+        format!("Store(NewClimbSync) {held}"),
+        "the root synced".to_string(),
+        format!("Store(NewEnd) {held}"),
+        format!("Durable(DebtRecorded) {held}"),
+    ];
+    if !cfg!(unix) {
+        expected.retain(|entry| !entry.ends_with(" synced"));
+    }
+    assert_eq!(*reached.lock().unwrap(), expected);
+    assert_eq!(written, envelope(HELD_DEBT));
+    assert_eq!(
+        bytes_at(&fixture, &held).as_deref(),
+        Some(HELD_DEBT.as_bytes())
+    );
+    assert_eq!(
+        names(&fixture, "moves-held"),
+        [format!("{OPEN_FILE_ID}.json")]
+    );
+
+    // An envelope with paths, a draft and a witnessed debt among them.
+    let (open, held) = (open_rel(OPEN_EXT4_ID), held_rel(OPEN_EXT4_ID));
+    seed(&fixture.records, &open, OPEN_EXT4.as_bytes());
+    let golden = envelope(HELD_PATHS);
+    let log = logged(&fixture);
+    let written = assert_done(
+        fixture
+            .store
+            .hold(golden.open(), golden.paths(), golden.debts()),
+    );
+    let expected = [
+        stage(Stage::NewTempSync, &held),
+        stage(Stage::NewPublish, &held),
+        stage(Stage::NewDirSync, &held),
+        stage(Stage::NewClimbSync, &held),
+        stage(Stage::NewEnd, &held),
+        (Point::Durable(Transition::Held), held.clone()),
+    ];
+    assert_eq!(kept(&log, &CREATION), expected, "its directory is there");
+    assert_eq!(written, golden);
+    assert_eq!(
+        bytes_at(&fixture, &held).as_deref(),
+        Some(HELD_PATHS.as_bytes())
+    );
+}
+
+/// A record whose creation failed after its name was given is not done, and
+/// being readable does not make it so: the same call again answers from a
+/// fresh barrier alone, unknown while that barrier fails and done once it
+/// has run whole. A record this store brought to done pays no second
+/// barrier.
+#[test]
+fn a_record_whose_barrier_failed_is_done_only_after_a_fresh_one() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    let root = fixture.records.root().to_path_buf();
+    let intent = record(OPEN_FILE);
+
+    {
+        let _failing = move_hooks::fail_at(&root, &held, Point::Store(Stage::NewDirSync), 1);
+        let outcome = fixture.store.hold(&intent, &[], &[debt()]);
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "the directory's sync failed: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &held).as_deref(),
+            Some(HELD_DEBT.as_bytes()),
+            "the record is readable"
+        );
+    }
+
+    {
+        let _failing =
+            move_hooks::fail_at(&root, "moves-held", Point::Store(Stage::ProveDirSync), 1);
+        let log = logged(&fixture);
+        let outcome = fixture.store.hold(&intent, &[], &[debt()]);
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "found written, its barrier failing: {outcome:?}"
+        );
+        assert_eq!(kept(&log, &CREATION), [], "nothing is written again");
+    }
+
+    {
+        let log = logged(&fixture);
+        let written = assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+        assert_eq!(written, envelope(HELD_DEBT));
+        let mut stages = CREATION.to_vec();
+        stages.extend(PROOF);
+        let expected = [
+            stage(Stage::ProveRead, &held),
+            stage(Stage::ProveFileSync, &held),
+            stage(Stage::ProveDirSync, "moves-held"),
+            stage(Stage::ProveClimbSync, "moves-held"),
+            stage(Stage::ProveEnd, &held),
+            (Point::Durable(Transition::DebtRecorded), held.clone()),
+        ];
+        assert_eq!(kept(&log, &stages), expected);
+    }
+
+    let log = logged(&fixture);
+    assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+    let mut stages = CREATION.to_vec();
+    stages.extend(PROOF);
+    let expected = [(Point::Durable(Transition::DebtRecorded), held.clone())];
+    assert_eq!(kept(&log, &stages), expected, "proved once already");
+
+    // A creation that ran whole is remembered as well.
+    let fixture = self::fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+    let log = logged(&fixture);
+    assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+    assert_eq!(kept(&log, &stages), expected, "created by this store");
+}
+
+/// An open record is removed only once the held envelope beside it is
+/// known durable: one that is merely there, as a process that died left it,
+/// keeps the open record until a barrier has proved it. With none beside
+/// it, the open record goes, and only its own directory is synced.
+#[test]
+fn an_open_goes_only_after_its_decision_is_proved() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let intent = record(OPEN_FILE);
+    let removal = [
+        stage(Stage::DropReread, &open),
+        stage(Stage::Unlink, &open),
+        stage(Stage::UnlinkDirSync, "moves"),
+        (Point::Durable(Transition::OpenRemoved), open.clone()),
+    ];
+
+    let fixture = fixture(&[(&open, OPEN_FILE.as_bytes()), (&held, HELD_DEBT.as_bytes())]);
+    {
+        let log = logged(&fixture);
+        let outcome = fixture.store.remove_open(&intent);
+        assert!(
+            matches!(outcome, Outcome::NotDone(_)),
+            "an envelope that nothing proved: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &open).as_deref(),
+            Some(OPEN_FILE.as_bytes())
+        );
+        assert_eq!(kept(&log, &REMOVAL), [], "nothing is removed or synced");
+    }
+    let found = fixture.store.open_intents().unwrap();
+    assert_eq!(found.held, [envelope(HELD_DEBT)], "the envelope is proved");
+    {
+        let log = logged(&fixture);
+        assert_done(fixture.store.remove_open(&intent));
+        assert_eq!(bytes_at(&fixture, &open), None);
+        assert_eq!(kept(&log, &REMOVAL), removal);
+        assert_eq!(
+            bytes_at(&fixture, &held).as_deref(),
+            Some(HELD_DEBT.as_bytes())
+        );
+    }
+
+    // Anything else at the envelope's name holds the open record as well.
+    let fixture = self::fixture(&[(&open, OPEN_FILE.as_bytes()), (&held, b"no record")]);
+    let outcome = fixture.store.remove_open(&intent);
+    assert!(matches!(outcome, Outcome::NotDone(_)), "{outcome:?}");
+    assert_eq!(
+        bytes_at(&fixture, &open).as_deref(),
+        Some(OPEN_FILE.as_bytes())
+    );
+
+    let fixture = self::fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    let log = logged(&fixture);
+    assert_done(fixture.store.remove_open(&intent));
+    assert_eq!(bytes_at(&fixture, &open), None);
+    assert_eq!(kept(&log, &REMOVAL), removal, "moves/ alone is synced");
+}
+
+/// An open record is removed only while its name holds the very bytes its
+/// owner holds: a done record of the same move, and the open record as
+/// another owner amended it, stay, with no unlink issued. A name that
+/// already holds nothing is done once its directory is synced.
+#[test]
+fn an_open_is_removed_only_while_it_holds_its_owners_bytes() {
+    let open = open_rel(OPEN_FILE_ID);
+    let intent = record(OPEN_FILE);
+
+    for (what, other) in [
+        ("a done record of the move", done_of_open()),
+        ("the open record amended", amended_open()),
+    ] {
+        let fixture = fixture(&[(&open, &other)]);
+        let log = logged(&fixture);
+        let outcome = fixture.store.remove_open(&intent);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::NotDone(ChanError::WriteConflict {
+                    current_mtime_ns: None
+                })
+            ),
+            "{what}: {outcome:?}"
+        );
+        assert_eq!(bytes_at(&fixture, &open), Some(other), "{what}");
+        let expected = [stage(Stage::DropReread, &open)];
+        assert_eq!(kept(&log, &REMOVAL), expected, "{what}: no unlink");
+    }
+
+    let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+    {
+        let log = logged(&fixture);
+        assert_done(fixture.store.remove_open(&intent));
+        assert_eq!(bytes_at(&fixture, &open), None);
+        let expected = [
+            stage(Stage::DropReread, &open),
+            stage(Stage::Unlink, &open),
+            stage(Stage::UnlinkDirSync, "moves"),
+            (Point::Durable(Transition::OpenRemoved), open.clone()),
+        ];
+        assert_eq!(kept(&log, &REMOVAL), expected);
+    }
+
+    let log = logged(&fixture);
+    assert_done(fixture.store.remove_open(&intent));
+    let expected = [
+        stage(Stage::DropReread, &open),
+        stage(Stage::UnlinkDirSync, "moves"),
+        (Point::Durable(Transition::OpenRemoved), open.clone()),
+    ];
+    assert_eq!(kept(&log, &REMOVAL), expected, "an absent name is synced");
+}
+
+/// A done record is kept for seven days from its move's completion and is
+/// removed at the first prune from then on. One whose completion is ahead
+/// of the clock is kept however far ahead, and an open record is never
+/// pruned.
+#[test]
+fn a_done_is_pruned_seven_days_after_it_completed_and_never_before() {
+    const COMPLETED_AT: u64 = 1_798_400_000_500;
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let (done, open) = (open_rel(DONE_ID), open_rel(OPEN_FILE_ID));
+    let fixture = fixture(&[(&done, DONE.as_bytes()), (&open, OPEN_FILE.as_bytes())]);
+    let clock = |millis: u64| UNIX_EPOCH + Duration::from_millis(millis);
+
+    let kept_at = [
+        ("a millisecond before it completed", COMPLETED_AT - 1),
+        ("long before it completed", 0),
+        ("as it completed", COMPLETED_AT),
+        ("six days on", COMPLETED_AT + 6 * DAY),
+        (
+            "a millisecond short of seven days",
+            COMPLETED_AT + 7 * DAY - 1,
+        ),
+    ];
+    for (when, now) in kept_at {
+        let log = logged(&fixture);
+        let pruned = assert_done(fixture.store.prune_done(clock(now)));
+        assert_eq!(pruned, 0, "{when}");
+        assert_eq!(
+            bytes_at(&fixture, &done).as_deref(),
+            Some(DONE.as_bytes()),
+            "{when}"
+        );
+        assert_eq!(kept(&log, &REMOVAL), [], "{when}");
+    }
+
+    let log = logged(&fixture);
+    let pruned = assert_done(fixture.store.prune_done(clock(COMPLETED_AT + 7 * DAY)));
+    assert_eq!(pruned, 1, "seven days on");
+    assert_eq!(bytes_at(&fixture, &done), None);
+    let expected = [
+        stage(Stage::DropReread, &done),
+        stage(Stage::Unlink, &done),
+        stage(Stage::UnlinkDirSync, "moves"),
+        (Point::Durable(Transition::DonePruned), done.clone()),
+    ];
+    assert_eq!(kept(&log, &REMOVAL), expected);
+    assert_eq!(
+        bytes_at(&fixture, &open).as_deref(),
+        Some(OPEN_FILE.as_bytes()),
+        "an open record is not pruned"
+    );
+    let pruned = assert_done(fixture.store.prune_done(clock(COMPLETED_AT + 8 * DAY)));
+    assert_eq!(pruned, 0, "nothing is left to prune");
+
+    // A record written over after the prune read it is another owner's and
+    // stays; the answer says whether the call removed anything.
+    let earlier = open_rel(OPEN_FILE_ID);
+    let both = [
+        (earlier.as_str(), done_of_open()),
+        (done.as_str(), DONE.into()),
+    ];
+    for (due, removes_one) in [(&both[1..], false), (&both[..], true)] {
+        let due: Vec<(&str, &[u8])> = due.iter().map(|(rel, bytes)| (*rel, &bytes[..])).collect();
+        let fixture = self::fixture(&due);
+        let _rewriting = move_hooks::observe({
+            let (root, item) = (fixture.records.root().to_path_buf(), done.clone());
+            move |reached| {
+                let reread = reached.point == Point::Store(Stage::DropReread);
+                if reached.scope == root && reached.item == item && reread {
+                    std::fs::write(root.join(&item), b"another owner's")?;
+                }
+                Ok(())
+            }
+        });
+        let outcome = fixture.store.prune_done(clock(COMPLETED_AT + 7 * DAY));
+        let answered = (
+            matches!(outcome, Outcome::NotDone(ChanError::WriteConflict { .. })),
+            matches!(outcome, Outcome::Unknown(ChanError::WriteConflict { .. })),
+        );
+        assert_eq!(answered, (!removes_one, removes_one), "{outcome:?}");
+        assert_eq!(
+            bytes_at(&fixture, &done).as_deref(),
+            Some(&b"another owner's"[..])
+        );
+        assert_eq!(names(&fixture, "moves"), [format!("{DONE_ID}.json")]);
+    }
+}
+
+/// A held envelope is written only beside the open record it holds: the
+/// record's name is read first and must hold that record's very bytes.
+/// Another amendment of the record, a done record of the move and an absent
+/// name all refuse, with nothing written, not a directory. Written, the
+/// envelope holds the bytes that stand beside it.
+#[test]
+fn a_decision_embeds_only_the_open_that_stands_beside_it() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let intent = record(OPEN_FILE);
+
+    let beside: [(&str, Option<Vec<u8>>); 4] = [
+        ("the open record amended", Some(amended_open())),
+        ("a done record of the move", Some(done_of_open())),
+        ("no record", Some(b"no record".to_vec())),
+        ("nothing", None),
+    ];
+    for (what, other) in beside {
+        let fixture = match &other {
+            Some(other) => fixture(&[(&open, other)]),
+            None => fixture(&[]),
+        };
+        let log = logged(&fixture);
+        let outcome = fixture.store.hold(&intent, &[], &[debt()]);
+        assert!(
+            matches!(outcome, Outcome::NotDone(_)),
+            "{what} beside it: {outcome:?}"
+        );
+        assert_eq!(bytes_at(&fixture, &held), None, "{what}");
+        assert_eq!(names(&fixture, "moves-held"), [""; 0], "{what}");
+        assert_eq!(kept(&log, &CREATION), [], "{what}: nothing is written");
+        assert_eq!(bytes_at(&fixture, &open), other, "{what}");
+    }
+
+    {
+        let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let written = assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+        assert_eq!(written.open(), &intent);
+        let stored = bytes_at(&fixture, &held).expect("the envelope is at its name");
+        let Decoded::Record(stored) = decode_held(&stored) else {
+            panic!("the envelope written is malformed");
+        };
+        assert_eq!(stored.open().bytes, OPEN_FILE.as_bytes());
+    }
+
+    // With both names holding a file, the order of the reads shows.
+    let fixture = fixture(&[(&open, OPEN_FILE.as_bytes()), (&held, HELD_DEBT.as_bytes())]);
+    let log = logged(&fixture);
+    assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+    let looks: Vec<String> = log
+        .entries()
+        .into_iter()
+        .filter(|(point, _)| *point == Point::Store(Stage::ReadLook))
+        .map(|(_, item)| item)
+        .collect();
+    assert_eq!(
+        looks.first(),
+        Some(&open),
+        "the open record is read before the envelope's name: {looks:?}"
+    );
+
+    // A record that is not open is held by nothing, though it stands beside.
+    let done = done_of_open();
+    let fixture = self::fixture(&[(&open, &done)]);
+    let outcome = fixture.store.hold(&record_of(&done), &[], &[]);
+    assert!(matches!(outcome, Outcome::NotDone(_)), "{outcome:?}");
+    assert_eq!(bytes_at(&fixture, &held), None);
+}
+
+fn record_of(bytes: &[u8]) -> MoveIntent {
+    match decode(bytes) {
+        Decoded::Record(intent) => intent,
+        Decoded::Malformed(why) => panic!("the record is malformed: {why}"),
+    }
+}
+
+/// A held envelope is removed only once it holds nothing back: every path
+/// released, no private name owed, and no open record of its move left,
+/// whose absence is synced first. It goes only while its name holds its
+/// owner's bytes.
+#[test]
+fn a_held_decision_goes_only_once_it_holds_nothing_back() {
+    let (open, held) = (open_rel(OPEN_EXT4_ID), held_rel(OPEN_EXT4_ID));
+    let release = |wire: &mut HeldWire| {
+        for path in &mut wire.paths {
+            path.phase = HeldPhase::Released;
+        }
+    };
+    let released = held_with(|wire| {
+        release(wire);
+        wire.private_pending.clear();
+    });
+    let owing = held_with(release);
+    let holding = held_with(|wire| wire.private_pending.clear());
+
+    for (what, kept_back) in [("a private name owed", &owing), ("a path held", &holding)] {
+        let fixture = fixture(&[(&held, &kept_back.bytes)]);
+        let log = logged(&fixture);
+        let outcome = fixture.store.remove_held(kept_back);
+        assert!(
+            matches!(outcome, Outcome::NotDone(_)),
+            "{what}: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &held).as_ref(),
+            Some(&kept_back.bytes),
+            "{what}"
+        );
+        assert_eq!(log.entries(), [], "{what}: nothing is read or synced");
+    }
+
+    let fixture = fixture(&[
+        (&open, OPEN_EXT4.as_bytes()),
+        (&held, HELD_PATHS.as_bytes()),
+    ]);
+    {
+        let log = logged(&fixture);
+        let outcome = fixture.store.remove_held(&released);
+        assert!(
+            matches!(outcome, Outcome::NotDone(_)),
+            "its open record is there: {outcome:?}"
+        );
+        assert_eq!(kept(&log, &REMOVAL), [], "nothing is removed or synced");
+        assert_eq!(names(&fixture, "moves"), [format!("{OPEN_EXT4_ID}.json")]);
+    }
+    std::fs::remove_file(fixture.records.root().join(&open)).unwrap();
+    {
+        let log = logged(&fixture);
+        let outcome = fixture.store.remove_held(&released);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::NotDone(ChanError::WriteConflict {
+                    current_mtime_ns: None
+                })
+            ),
+            "other bytes at its name: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &held).as_deref(),
+            Some(HELD_PATHS.as_bytes())
+        );
+        let expected = [
+            stage(Stage::UnlinkDirSync, "moves"),
+            stage(Stage::DropReread, &held),
+        ];
+        assert_eq!(kept(&log, &REMOVAL), expected);
+    }
+    seed(&fixture.records, &held, &released.bytes);
+    let log = logged(&fixture);
+    assert_done(fixture.store.remove_held(&released));
+    assert_eq!(bytes_at(&fixture, &held), None);
+    let expected = [
+        stage(Stage::UnlinkDirSync, "moves"),
+        stage(Stage::DropReread, &held),
+        stage(Stage::Unlink, &held),
+        stage(Stage::UnlinkDirSync, "moves-held"),
+        (Point::Durable(Transition::HeldRemoved), held.clone()),
+    ];
+    assert_eq!(kept(&log, &REMOVAL), expected);
+}
+
+/// A creation answers by how far it came: not done while its record has no
+/// name, and unknown from the call that gives the name on, whatever fails.
+/// A failure before the name is given leaves nothing, not a temporary. The
+/// same call again settles either: it creates what is not there and proves
+/// what it finds. A record whose name holds other bytes at the end, or whose
+/// directory is no longer at its name, is not done.
+#[test]
+fn a_creation_that_fails_answers_by_how_far_it_came() {
+    let (open, held) = (open_rel(OPEN_FILE_ID), held_rel(OPEN_FILE_ID));
+    let intent = record(OPEN_FILE);
+    let record_alone = vec![format!("{OPEN_FILE_ID}.json")];
+
+    // The stage that fails, and whether the record has its name by then.
+    let cuts = [
+        (Stage::NewTempSync, false),
+        (Stage::NewPublish, false),
+        (Stage::NewDirSync, true),
+        (Stage::NewClimbSync, true),
+        (Stage::NewEnd, true),
+    ];
+    for (cut, named) in cuts {
+        let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let root = fixture.records.root().to_path_buf();
+        {
+            let _failing = move_hooks::fail_at(&root, &held, Point::Store(cut), 1);
+            let outcome = fixture.store.hold(&intent, &[], &[debt()]);
+            let answered = (
+                matches!(outcome, Outcome::NotDone(_)),
+                matches!(outcome, Outcome::Unknown(_)),
+            );
+            let not_done = cut == Stage::NewTempSync;
+            assert_eq!(answered, (not_done, !not_done), "{cut:?}: {outcome:?}");
+        }
+        let left = if named { record_alone.clone() } else { vec![] };
+        assert_eq!(names(&fixture, "moves-held"), left, "{cut:?}");
+
+        let log = logged(&fixture);
+        let written = assert_done(fixture.store.hold(&intent, &[], &[debt()]));
+        assert_eq!(written, envelope(HELD_DEBT), "{cut:?}");
+        let first = kept(&log, &[Stage::NewTempSync, Stage::ProveRead]);
+        let expected = if named {
+            stage(Stage::ProveRead, &held)
+        } else {
+            stage(Stage::NewTempSync, &held)
+        };
+        assert_eq!(first.first(), Some(&expected), "{cut:?}: {first:?}");
+        assert_eq!(names(&fixture, "moves-held"), record_alone, "{cut:?}");
+    }
+
+    // At the end of a creation that ran whole, another program acts.
+    let at_the_end = |act: fn(&std::path::Path, &str) -> io::Result<()>| {
+        let fixture = fixture(&[(&open, OPEN_FILE.as_bytes())]);
+        let _acting = move_hooks::observe({
+            let (root, held) = (fixture.records.root().to_path_buf(), held.clone());
+            move |reached| {
+                if reached.scope == root && reached.point == Point::Store(Stage::NewEnd) {
+                    act(&root, &held)?;
+                }
+                Ok(())
+            }
+        });
+        fixture.store.hold(&intent, &[], &[debt()])
+    };
+    let outcome = at_the_end(|root, held| std::fs::write(root.join(held), b"another program's"));
+    assert!(
+        matches!(outcome, Outcome::Unknown(_)),
+        "other bytes at the name: {outcome:?}"
+    );
+    // A directory another program put in the place of the record's own,
+    // holding a file of the record's bytes at its name.
+    #[cfg(unix)]
+    {
+        let outcome = at_the_end(|root, held| {
+            std::fs::rename(root.join("moves-held"), root.join("aside"))?;
+            std::fs::create_dir(root.join("moves-held"))?;
+            std::fs::write(root.join(held), HELD_DEBT)
+        });
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "the record's directory is not at its name: {outcome:?}"
+        );
+    }
+}
+
+/// What the store remembers as proved is remembered of one file. Once a
+/// removal may have unlinked a record, whether it ended done or failed at
+/// its directory's sync, a record found at that name again, of the same
+/// bytes even, is done only after a barrier of its own.
+#[test]
+fn a_record_found_again_at_a_removed_name_is_proved_afresh() {
+    let (open, held) = (open_rel(OPEN_EXT4_ID), held_rel(OPEN_EXT4_ID));
+    let intent = record(OPEN_EXT4);
+    let released = held_with(|wire| {
+        for path in &mut wire.paths {
+            path.phase = HeldPhase::Released;
+        }
+        wire.private_pending.clear();
+    });
+    let mut stages = CREATION.to_vec();
+    stages.extend(PROOF);
+    let proved_afresh = [
+        stage(Stage::ProveRead, &held),
+        stage(Stage::ProveFileSync, &held),
+        stage(Stage::ProveDirSync, "moves-held"),
+        stage(Stage::ProveClimbSync, "moves-held"),
+        stage(Stage::ProveEnd, &held),
+        (Point::Durable(Transition::Held), held.clone()),
+    ];
+
+    for sync_fails in [false, true] {
+        let fixture = fixture(&[(&open, OPEN_EXT4.as_bytes())]);
+        let root = fixture.records.root().to_path_buf();
+        let written = assert_done(fixture.store.hold(&intent, released.paths(), &[]));
+        assert_eq!(written, released, "the store wrote it, and remembers it");
+        std::fs::remove_file(root.join(&open)).unwrap();
+
+        if sync_fails {
+            let unlink_sync = Point::Store(Stage::UnlinkDirSync);
+            let _failing = move_hooks::fail_at(&root, "moves-held", unlink_sync, 1);
+            let outcome = fixture.store.remove_held(&released);
+            assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        } else {
+            assert_done(fixture.store.remove_held(&released));
+        }
+        assert_eq!(bytes_at(&fixture, &held), None, "sync fails: {sync_fails}");
+
+        // The same bytes at both names again, by no call of this store.
+        seed(&fixture.records, &open, OPEN_EXT4.as_bytes());
+        seed(&fixture.records, &held, &released.bytes);
+        let log = logged(&fixture);
+        assert_done(fixture.store.hold(&intent, released.paths(), &[]));
+        assert_eq!(
+            kept(&log, &stages),
+            proved_afresh,
+            "sync fails: {sync_fails}"
+        );
+    }
+}
+
+/// A held envelope goes only while no file has its open record's name, and
+/// that is asked again once the name's absence is synced: a file another
+/// program puts there after the read refuses the removal and keeps its
+/// bytes, nothing is unlinked, and the envelope stays. The envelope stays as
+/// well where the directory synced is by then not the one at its name.
+#[test]
+fn a_file_that_takes_the_open_name_after_its_read_holds_the_decision() {
+    fn plant(root: &std::path::Path, open: &str) -> io::Result<()> {
+        std::fs::create_dir_all(root.join("moves"))?;
+        std::fs::write(root.join(open), b"another program's")
+    }
+
+    let (open, held) = (open_rel(OPEN_EXT4_ID), held_rel(OPEN_EXT4_ID));
+    let released = held_with(|wire| {
+        for path in &mut wire.paths {
+            path.phase = HeldPhase::Released;
+        }
+        wire.private_pending.clear();
+    });
+    // Another program acts just before the directory `synced` is synced for
+    // the open record's absence: `moves`, or the store's root, the empty
+    // path, where `moves` is not there.
+    type Act = fn(&std::path::Path, &str) -> io::Result<()>;
+    let at_the_sync = |synced: &'static str, act: Act| {
+        let fixture = fixture(&[(&held, &released.bytes)]);
+        let root = fixture.records.root().to_path_buf();
+        if synced == "moves" {
+            std::fs::create_dir(root.join("moves")).unwrap();
+        }
+        let _acting = move_hooks::observe({
+            let (root, open) = (root.clone(), open.clone());
+            move |reached| {
+                let sync = reached.point == Point::Store(Stage::UnlinkDirSync);
+                if reached.scope == root && reached.item == synced && sync {
+                    act(&root, &open)?;
+                }
+                Ok(())
+            }
+        });
+        let log = logged(&fixture);
+        let outcome = fixture.store.remove_held(&released);
+        (outcome, kept(&log, &REMOVAL), fixture)
+    };
+
+    for synced in ["moves", ""] {
+        let (outcome, reached, fixture) = at_the_sync(synced, plant);
+        assert!(
+            matches!(outcome, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+            "synced {synced:?}: {outcome:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &open).as_deref(),
+            Some(&b"another program's"[..]),
+            "synced {synced:?}"
+        );
+        assert_eq!(
+            bytes_at(&fixture, &held).as_ref(),
+            Some(&released.bytes),
+            "synced {synced:?}"
+        );
+        let expected = [stage(Stage::UnlinkDirSync, synced)];
+        assert_eq!(reached, expected, "synced {synced:?}: nothing is unlinked");
+    }
+
+    #[cfg(unix)]
+    {
+        let (outcome, reached, fixture) = at_the_sync("moves", |root, _| {
+            std::fs::rename(root.join("moves"), root.join("aside"))?;
+            std::fs::create_dir(root.join("moves"))
+        });
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "another directory at the name: {outcome:?}"
+        );
+        assert_eq!(bytes_at(&fixture, &held).as_ref(), Some(&released.bytes));
+        assert_eq!(reached, [stage(Stage::UnlinkDirSync, "moves")]);
+    }
 }

@@ -100,6 +100,30 @@ pub enum Point {
     /// metadata key, its scope the key's own directory and its item the
     /// child's name.
     SweepChildRemove,
+    /// A step of a move's records that is durable, reached once the store
+    /// answered it done, whether it made the step or found it made and
+    /// proved it, and before anything that depends on it. Its scope is the
+    /// store's root and its item the store-relative path of the record
+    /// written or removed. An error answered here makes the step's caller
+    /// answer that it does not know the step done.
+    Durable(Transition),
+}
+
+/// A step of a move's records in its store, as [`Point::Durable`] names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transition {
+    /// A held envelope that holds paths is at its name, beside its open
+    /// record.
+    Held,
+    /// A held envelope that holds no path, and so records private names
+    /// alone, is at its name, beside its open record.
+    DebtRecorded,
+    /// An open record is gone from its name.
+    OpenRemoved,
+    /// A held envelope is gone from its name.
+    HeldRemoved,
+    /// A done record past its keeping time is gone from its name.
+    DonePruned,
 }
 
 /// One reach of a point: the root it is under, as that root was given to

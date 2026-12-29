@@ -2067,6 +2067,254 @@ impl SidecarStore {
         }
     }
 
+    /// Prove afresh that the record `rel` names is on stable storage under
+    /// that name with exactly `bytes`: [`reprove_in`](Self::reprove_in) for
+    /// that one record of its directory, with the same steps, syncs and
+    /// answers. It writes nothing. A record with no directory of the store
+    /// above it is not proved (`NotDone`).
+    pub(crate) fn reprove(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        match self.reprove_in(dir, &[(name, bytes)]).pop() {
+            Some(answer) => answer,
+            None => Outcome::Unknown(ChanError::Io(format!(
+                "proving sidecar record {rel} answered nothing"
+            ))),
+        }
+    }
+
+    /// Create the record `rel` names with exactly `bytes`, only where
+    /// nothing has that name, and make all of it durable. An entry found at
+    /// the name, of any kind, is another writer's: it is never read,
+    /// compared, replaced or removed here.
+    ///
+    /// In this order: the making walk makes and anchors every directory
+    /// from the record's own up to the store's root; `bytes` longer than
+    /// the store's bound are refused; the name is looked at without
+    /// following it and must hold nothing; `bytes` are written to a
+    /// temporary made in the very directory the walk opened, which is
+    /// synced (`sync_all`); the temporary is given the name by a call that
+    /// takes it only while nothing has it and shows the whole file at once
+    /// (a no-replace rename, or a hard link and an unlink of the
+    /// temporary's name, never a copy into place); the record's directory
+    /// is synced, then every directory above it up to the store's root,
+    /// which must still be the directories above it afterwards (on Unix;
+    /// off Unix a directory sync is no call and nothing above is opened);
+    /// and the path, walked again without following a link, must still
+    /// name that directory, and the name, read strictly, must hold exactly
+    /// `bytes`.
+    ///
+    /// `Done`: every step succeeded. `NotDone`: the failure came before the
+    /// name was given, or the name was refused, because an entry holds it
+    /// (`ChanError::PathAlreadyExists`) or because the filesystem has no
+    /// call that shows a whole file at once
+    /// (`ChanError::NoReplaceUnsupported`); the name holds what it held and
+    /// the temporary is removed. `Unknown`: the call that gives the name
+    /// failed in any other way, or a later step did, so the name may hold
+    /// the record with nothing saying it would survive a crash.
+    pub(crate) fn publish_exclusive(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+        use io::Write as _;
+
+        let path = match fs_ops::validate_rel(rel) {
+            Ok(path) => path,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let walked =
+            split_leaf(&path).and_then(|(dirs, leaf)| Ok((self.walk_making(&dirs)?.0, dirs, leaf)));
+        let (parent, dirs, leaf) = match walked {
+            Ok(walked) => walked,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let limit = self.fs.transfer_max_bytes();
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size > limit {
+            return Outcome::NotDone(ChanError::WriteTooLarge {
+                kind: "bytes",
+                size,
+                limit,
+            });
+        }
+        let failed = |error: io::Error, doing: &str| {
+            ChanError::io_with_context(error, format!("{doing} sidecar record {rel}"))
+        };
+        match parent.symlink_metadata(leaf) {
+            Ok(_) => return Outcome::NotDone(ChanError::PathAlreadyExists(rel.to_string())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Outcome::NotDone(failed(error, "looking at")),
+        }
+        let staged = fs_ops::AtomicWriteTemp::new(&*parent, fs_ops::AtomicWriteDestination::Create)
+            .and_then(|mut tmp| {
+                tmp.as_file_mut().write_all(bytes)?;
+                Ok(tmp)
+            });
+        let tmp = match staged {
+            Ok(tmp) => tmp,
+            Err(error) => return Outcome::NotDone(failed(error, "staging")),
+        };
+        if let Err(error) = reach!(self.root(), rel, NewTempSync)
+            .map_err(ChanError::from)
+            .and_then(|()| fs_ops::sync_temp(tmp.as_file()))
+        {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "syncing the temporary of sidecar record {rel}: {error}"
+            )));
+        }
+        if let Err(error) =
+            reach!(self.root(), rel, NewPublish).and_then(|()| fs_ops::publish_whole_new(tmp, leaf))
+        {
+            return if error.kind() == io::ErrorKind::AlreadyExists {
+                Outcome::NotDone(ChanError::PathAlreadyExists(rel.to_string()))
+            } else if crate::no_replace::has_no_whole_arm(&error) {
+                Outcome::NotDone(ChanError::NoReplaceUnsupported {
+                    path: PathBuf::from(rel),
+                })
+            } else {
+                Outcome::Unknown(failed(error, "publishing"))
+            };
+        }
+        if let Err(error) = reach!(self.root(), rel, NewDirSync)
+            .map_err(ChanError::from)
+            .and_then(|()| fs_ops::sync_dir_observed(&parent))
+        {
+            return Outcome::Unknown(ChanError::Io(format!(
+                "syncing the directory of sidecar record {rel}: {error}"
+            )));
+        }
+        if let Err(error) = reach!(self.root(), rel, NewClimbSync) {
+            return Outcome::Unknown(failed(error, "syncing the directories above"));
+        }
+        #[cfg(unix)]
+        {
+            let top = self.fs.climb_top();
+            let climbed = fs_ops::sync_climb_to(&parent, top, &path)
+                .and_then(|synced| fs_ops::climb_still_meets(&parent, top, &synced, &path));
+            if let Err(error) = climbed {
+                return Outcome::Unknown(error);
+            }
+        }
+        if let Err(error) = reach!(self.root(), rel, NewEnd) {
+            return Outcome::Unknown(failed(error, "reading back"));
+        }
+        if !self.still_named(&dirs, &parent) {
+            return Outcome::Unknown(moved_away(rel));
+        }
+        match self.read_strict(rel, size) {
+            Ok(StrictRead::Bytes(held)) if held == bytes => Outcome::Done(()),
+            Ok(_) => Outcome::Unknown(ChanError::Io(format!(
+                "sidecar record {rel} does not hold the bytes published at its name"
+            ))),
+            Err(error) => Outcome::Unknown(error),
+        }
+    }
+
+    /// Remove the record `rel` names, only while its name holds exactly
+    /// `bytes` or nothing, and make its absence durable.
+    ///
+    /// The name is first read strictly, through one handle that follows no
+    /// link and is closed before anything is removed
+    /// ([`read_strict`](Self::read_strict)). A name that holds nothing, and
+    /// one that held exactly `bytes`, then go through
+    /// [`remove_reported`](Self::remove_reported), whose answer is this
+    /// call's: the unlink, and the sync of the name's directory (on Unix),
+    /// which is made for an absent name too. The read and the unlink are
+    /// two calls, so a file put at the name between them is removed unseen.
+    ///
+    /// `NotDone`, beside the removal's own: the name holds anything but
+    /// exactly `bytes` (`ChanError::WriteConflict`), or could not be read;
+    /// nothing was removed and nothing synced.
+    pub(crate) fn remove_checked(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+        if let Err(error) = reach!(self.root(), rel, DropReread) {
+            return Outcome::NotDone(ChanError::io_with_context(
+                error,
+                format!("reading sidecar record {rel} to remove it"),
+            ));
+        }
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        match self.read_strict(rel, size) {
+            Ok(StrictRead::Absent) => {}
+            Ok(StrictRead::Bytes(held)) if held == bytes => {}
+            Ok(_) => {
+                return Outcome::NotDone(ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                })
+            }
+            Err(error) => return Outcome::NotDone(error),
+        }
+        self.remove_reported(rel)
+    }
+
+    /// Make it durable that the name `rel` holds nothing, removing nothing:
+    /// what a caller that found a name absent does before it counts on the
+    /// absence. A removal ([`remove_reported`](Self::remove_reported))
+    /// would unlink a file that took the name meanwhile; this never
+    /// unlinks.
+    ///
+    /// The walk that follows no link reaches the name's directory, or the
+    /// deepest directory that exists where one on the way is absent, and
+    /// that directory is synced as a removal syncs it for a name already
+    /// absent (on Unix; off Unix a directory sync is no call). Then the
+    /// path is walked again and the name looked at without following it.
+    ///
+    /// `Done`: the sync returned success and, after it, the walk ends where
+    /// it ended before, in the very directory synced, and nothing has the
+    /// name. `NotDone`: after the sync an entry of any kind has the name
+    /// (`ChanError::PathAlreadyExists`), which is left as it is; or the
+    /// first walk refused a component that is not a directory. `Unknown`:
+    /// the sync failed, the second walk or the look failed, or the walk no
+    /// longer ends where it did, so that another directory may hold the
+    /// name.
+    pub(crate) fn prove_absent(&self, rel: &str) -> Outcome<()> {
+        let path = match fs_ops::validate_rel(rel) {
+            Ok(path) => path,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let (dirs, leaf) = match split_leaf(&path) {
+            Ok(split) => split,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        // Where a walk ends: the directory, its store-relative path, and
+        // whether it is the name's own.
+        let end = |reach: Reach| match reach {
+            Reach::Whole { dir, rel } => (dir, rel, true),
+            Reach::Short { dir, rel } => (dir, rel, false),
+        };
+        let (synced, dir_rel, whole) = match self.walk_existing(&dirs) {
+            Ok(reach) => end(reach),
+            Err(error) => return Outcome::NotDone(error),
+        };
+        match self.sync_removal(&synced, &dir_rel) {
+            Outcome::Done(()) => {}
+            failed => return failed,
+        }
+        let (now, _, now_whole) = match self.walk_existing(&dirs) {
+            Ok(reach) => end(reach),
+            Err(error) => return Outcome::Unknown(error),
+        };
+        if now_whole {
+            match now.symlink_metadata(leaf) {
+                Ok(_) => return Outcome::NotDone(ChanError::PathAlreadyExists(rel.to_string())),
+                Err(error) if holds_no_file(&error) => {}
+                Err(error) => {
+                    return Outcome::Unknown(ChanError::io_with_context(
+                        error,
+                        format!("looking again at sidecar record {rel}"),
+                    ))
+                }
+            }
+        }
+        let same = whole == now_whole
+            && matches!(
+                (file_identity::dir_node(&now), file_identity::dir_node(&synced)),
+                (Ok(now), Ok(synced)) if now == synced
+            );
+        if !same {
+            return Outcome::Unknown(ChanError::Io(format!(
+                "the directories on the way to sidecar record {rel} changed while its absence \
+                 was synced"
+            )));
+        }
+        Outcome::Done(())
+    }
+
     /// Set the regular file `from` names aside by a verified copy at `to`,
     /// leaving `from` where it is, and answer the store-relative name the
     /// copy has. A caller that sets a file aside removes `from` afterwards,
@@ -2535,6 +2783,26 @@ pub mod stages {
         /// A proof's end for a record, its file and directories synced and
         /// its name not yet looked at again, named by the record.
         ProveEnd,
+        /// An exclusive creation's sync of its temporary, every byte written
+        /// and the record's name not yet given, named by the record. A
+        /// failure here gives no name.
+        NewTempSync,
+        /// An exclusive creation's call that gives its temporary the
+        /// record's name where nothing has it, named by the record.
+        NewPublish,
+        /// An exclusive creation's sync of the record's directory, named by
+        /// the record.
+        NewDirSync,
+        /// An exclusive creation's sync of the directories above the
+        /// record's own, up to the store's root, named by the record.
+        NewClimbSync,
+        /// An exclusive creation's end, the record and its directories
+        /// synced and its name not yet read back, named by the record.
+        NewEnd,
+        /// A checked removal's read of what its name holds, before anything
+        /// is removed, named by the record. A failure here removes nothing;
+        /// the read's and the removal's own stages follow.
+        DropReread,
     }
 
     type Observer = Arc<dyn Fn(&Path, &str, Stage) -> io::Result<()> + Send + Sync>;

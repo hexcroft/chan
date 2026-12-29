@@ -15,19 +15,29 @@
 //! decode to, with the digest and the record's own rules right; anything
 //! else at a record's name is malformed, which is never the same as absent.
 //!
-//! Nothing here writes a record or makes a directory, so a directory that is
-//! absent holds no record. The reads answer a record as a decision only once
-//! a fresh barrier in the same call proved its bytes durable under its name
+//! Opening the store writes nothing and makes no directory: each directory
+//! is made by the first record written into it, so one that is absent holds
+//! no record. The reads answer a record as a decision only once a fresh
+//! barrier in the same call proved its bytes durable under its name
 //! ([`MoveStore::open_intents`], [`MoveStore::done_mappings`]).
+//!
+//! A write takes the value its owner holds and can be repeated: it reads the
+//! record's name first, creates a record only where the name holds nothing
+//! and removes one only while the name holds its owner's bytes, and a record
+//! found already written counts only once a barrier proved it
+//! ([`MoveStore::hold`], [`MoveStore::remove_open`],
+//! [`MoveStore::remove_held`], [`MoveStore::prune_done`]).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeSeq as _;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
-use crate::error::Result;
+use crate::error::{ChanError, Result};
 use crate::file_identity::FileNumber;
 use crate::fs_ops;
 use crate::move_volume::{RootFields, RootVolume};
@@ -1236,19 +1246,130 @@ pub(crate) fn unresolved_in(store: &SidecarStore) -> (Vec<String>, Vec<String>) 
     (records, scan.unreadable)
 }
 
+/// How long a done record is kept after its move completed.
+const DONE_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Whether a done record whose move completed at `completed_at` is past its
+/// keeping time at `now`, both in milliseconds since the Unix epoch.
+fn past_keeping(completed_at: u64, now: u128) -> bool {
+    // A completion ahead of the clock has no age: the clock went back, and
+    // nothing then says how long ago the move completed.
+    let age = now.checked_sub(u128::from(completed_at));
+    age.is_some_and(|age| age >= DONE_KEPT.as_millis())
+}
+
+/// `bytes` as lowercase hex digits, the spelling [`unhex`] reads.
+fn hex_of(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        // Writing to a `String` cannot fail.
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// The held envelope that holds `open` with `paths` and `debts`, carrying
+/// the exact bytes its file spells it in, or why there is none. The value
+/// is what a reader decodes from those bytes, so every rule a reader asks
+/// of an envelope is asked here before one is written: the record held is
+/// open, each private name is a stored path of the shape its role has, and
+/// the whole is within the bound of a record.
+fn envelope_of(
+    open: &MoveIntent,
+    paths: &[HeldPath],
+    debts: &[PrivateDebt],
+) -> std::result::Result<HeldMove, &'static str> {
+    const ENCODING: &str = "it cannot be encoded";
+    let private_pending = debts
+        .iter()
+        .map(|debt| DebtWire {
+            path: debt.path.clone(),
+            role: debt.role,
+            witness: debt.witness.clone(),
+        })
+        .collect();
+    let paths = paths
+        .iter()
+        .map(|held| HeldPathWire {
+            path: held.path.clone(),
+            new_path: held.new_path.clone(),
+            phase: held.phase,
+            draft: held.draft.as_ref().map(|draft| DraftWire {
+                name: draft.name.clone(),
+                id: draft.id.clone(),
+                len: draft.len,
+                sha256: hex_of(&draft.sha256),
+            }),
+        })
+        .collect();
+    let mut wire = HeldWire {
+        format: FORMAT,
+        open: open.wire.clone(),
+        private_pending,
+        paths,
+        sha256: String::new(),
+    };
+    wire.sha256 = digest_of(&HeldValues(&wire)).ok_or(ENCODING)?;
+    held_of(&encode(&wire).map_err(|_| ENCODING)?)
+}
+
+/// The answer of a write or a removal that settled the record at `rel`,
+/// once its point was named to the test observers: `done`, or the
+/// observer's failure, after which the caller may not go on as if the
+/// record were settled.
+fn settled<T>(point: std::io::Result<()>, rel: &str, done: T) -> Outcome<T> {
+    match point {
+        Ok(()) => Outcome::Done(done),
+        Err(error) => Outcome::Unknown(ChanError::io_with_context(
+            error,
+            format!("after the move record {rel} was settled"),
+        )),
+    }
+}
+
+/// What a [`MoveStore`] remembers, under its mutex. The mutex guards this
+/// value alone and is never held across a call that touches a file.
+#[derive(Default)]
+struct StoreState {
+    /// The records this value knows to be on stable storage, by
+    /// store-relative name, each with the SHA-256 of the exact bytes known
+    /// there: bytes one of its own writes brought to `Done`, or a barrier
+    /// of its own proved. A name leaves before a removal of its record is
+    /// tried.
+    proved: HashMap<String, [u8; 32]>,
+}
+
 /// The records of a workspace's moves, in its editor store
 /// ([`Workspace::editor_sessions`](crate::Workspace::editor_sessions)):
 /// `moves/` and `moves-held/` there. One value serves a workspace for as
 /// long as it is open ([`Workspace::move_store`](crate::Workspace::move_store)).
+///
+/// What `Done` means for a write, a removal or a proof of this store. On
+/// Unix the change is on stable storage: a record written was synced in a
+/// temporary before it was given its name, its directory and the store's
+/// root were synced after, and it was read back from its name; a record
+/// removed had its directory synced after the unlink; a record proved was
+/// synced through the handle that read it, with its directory and the
+/// store's root. Off Unix no directory is synced and a file open to read
+/// cannot be flushed, so `Done` says less: the temporary was flushed, the
+/// rename or the unlink returned, and the record was read back from its
+/// name, or read and looked at a second time for a proof. That holds
+/// across the death of the process and promises nothing across a power
+/// loss.
 pub struct MoveStore {
     records: Arc<SidecarStore>,
+    state: Mutex<StoreState>,
 }
 
 impl MoveStore {
     /// The move records kept in `records`. Nothing is read or written, and
     /// no directory is made.
     pub(crate) fn open(records: Arc<SidecarStore>) -> Self {
-        Self { records }
+        Self {
+            records,
+            state: Mutex::default(),
+        }
     }
 
     /// Every record of a move that is not done, read in this call, and what
@@ -1318,7 +1439,9 @@ impl MoveStore {
     /// ([`SidecarStore::reprove_in`]), each with the bytes the scan read,
     /// and answer once per record: for the open records, then the done
     /// ones, then the held envelopes, each in the scan's sequence. The
-    /// records of one directory share its syncs.
+    /// records of one directory share its syncs. What the barrier proved is
+    /// remembered as proved, whatever was remembered of it before; nothing
+    /// remembered spares a record its barrier here.
     pub(crate) fn prove_scan(&self, scan: &Scan) -> Vec<Outcome<()>> {
         let moves = scan.opens.iter().chain(&scan.dones);
         let moves: Vec<(String, &[u8])> = moves
@@ -1337,7 +1460,335 @@ impl MoveStore {
         };
         let mut answers = prove(MOVES, &moves);
         answers.extend(prove(MOVES_HELD, &held));
+        let moves = moves.iter().map(|(name, bytes)| (MOVES, name, *bytes));
+        let held = held.iter().map(|(name, bytes)| (MOVES_HELD, name, *bytes));
+        for ((dir, name, bytes), answer) in moves.chain(held).zip(&answers) {
+            if matches!(answer, Outcome::Done(())) {
+                self.remember(&format!("{dir}/{name}"), bytes);
+            }
+        }
         answers
+    }
+
+    /// Write the held envelope of the move `open` records, holding `paths`
+    /// and `debts`, at `moves-held/<intent id>.json`, and answer it as
+    /// written. An envelope with no path records private names alone.
+    ///
+    /// An envelope is written only beside the open record it holds: before
+    /// the envelope's own name is looked at, `moves/<intent id>.json` is
+    /// read strictly and must hold exactly the bytes of `open`. A done
+    /// record there, an open one of other bytes, bytes that are no record
+    /// and an absent name all refuse, with nothing written.
+    ///
+    /// Then the envelope's name is read strictly. Where it holds nothing,
+    /// the envelope is created by a call that never replaces an entry:
+    /// `moves-held/` is made where it is absent, and the store's root then
+    /// synced (on Unix); the bytes are synced in a temporary, which takes
+    /// the name only while nothing has it; the directory and the store's
+    /// root are synced (on Unix); and the name is read back. Where it holds
+    /// exactly this envelope's bytes, as after a call that answered
+    /// `Unknown` or a process that was killed, those bytes are proved
+    /// durable afresh in this call (read again through one handle, the
+    /// file, its directory and the store's root synced, on Unix, and the
+    /// name looked at again), unless this value itself brought them to
+    /// `Done` or proved them before. Where it holds anything else, the name
+    /// keeps it.
+    ///
+    /// `Done` carries the envelope, whose bytes are at its name, durably on
+    /// Unix ([`MoveStore`] says what `Done` means elsewhere). `NotDone`:
+    /// nothing was written. `Unknown`: the envelope may be at its name with
+    /// nothing saying it would survive a crash, so nothing may be decided
+    /// from it; the same call again settles it.
+    pub fn hold(
+        &self,
+        open: &MoveIntent,
+        paths: &[HeldPath],
+        debts: &[PrivateDebt],
+    ) -> Outcome<HeldMove> {
+        let name = record_name(open.intent_id());
+        match self
+            .records
+            .read_strict(&format!("{MOVES}/{name}"), RECOVERY_RECORD_LIMIT)
+        {
+            Ok(StrictRead::Bytes(beside)) if beside == open.bytes => {}
+            Ok(_) => {
+                return Outcome::NotDone(ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                })
+            }
+            Err(error) => return Outcome::NotDone(error),
+        }
+        let held = match envelope_of(open, paths, debts) {
+            Ok(held) => held,
+            Err(why) => {
+                return Outcome::NotDone(ChanError::Io(format!(
+                    "the held envelope of move {} is not written: {why}",
+                    open.intent_id()
+                )))
+            }
+        };
+        let rel = format!("{MOVES_HELD}/{name}");
+        match self.settle(&rel, &held.bytes) {
+            Outcome::Done(()) => {}
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        }
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(if paths.is_empty() {
+                crate::move_hooks::Transition::DebtRecorded
+            } else {
+                crate::move_hooks::Transition::Held
+            })
+        );
+        settled(reached, &rel, held)
+    }
+
+    /// Remove the open record of a move, `moves/<intent id>.json`, only
+    /// while that name holds exactly the bytes of `open`, and make its
+    /// absence durable.
+    ///
+    /// A held envelope of the same move must first be known durable: where
+    /// `moves-held/<intent id>.json` holds anything, this value must have
+    /// brought those exact bytes to `Done` or proved them
+    /// ([`hold`](Self::hold), [`open_intents`](Self::open_intents)). The
+    /// call proves nothing of it itself and otherwise refuses, the open
+    /// record left. Then the record's name is read strictly: a done record,
+    /// an open one of other bytes or anything else there is refused
+    /// (`ChanError::WriteConflict`) and left. A name that holds `open`'s
+    /// bytes is unlinked, and `moves/` is synced (on Unix), also where the
+    /// name was already absent. `moves-held/` is not synced.
+    ///
+    /// `Done`: the name holds nothing, durably on Unix ([`MoveStore`] says
+    /// what `Done` means elsewhere). `NotDone`: nothing was removed.
+    /// `Unknown`: the unlink was issued and it, or the sync, failed; the
+    /// same call again settles it.
+    pub fn remove_open(&self, open: &MoveIntent) -> Outcome<()> {
+        let name = record_name(open.intent_id());
+        let held = format!("{MOVES_HELD}/{name}");
+        match self.records.read_strict(&held, RECOVERY_RECORD_LIMIT) {
+            Ok(StrictRead::Absent) => {}
+            Ok(StrictRead::Bytes(envelope)) if self.remembers(&held, &envelope) => {}
+            Ok(_) => {
+                return Outcome::NotDone(ChanError::Io(format!(
+                    "the move record {held} is not proved durable, so the open record beside it \
+                     stays"
+                )))
+            }
+            Err(error) => return Outcome::NotDone(error),
+        }
+        let rel = format!("{MOVES}/{name}");
+        match self.drop_record(&rel, &open.bytes) {
+            Outcome::Done(()) => settled(
+                move_point!(
+                    self.records.root(),
+                    &rel,
+                    Durable(crate::move_hooks::Transition::OpenRemoved)
+                ),
+                &rel,
+                (),
+            ),
+            other => other,
+        }
+    }
+
+    /// Remove the held envelope `held`, `moves-held/<intent id>.json`, once
+    /// it holds nothing back: every path of it released, no private name
+    /// owed, and no open record of its move left.
+    ///
+    /// An envelope with a path that is not released, or with a private name
+    /// still owed, is refused. Then `moves/<intent id>.json` is read
+    /// strictly and must hold nothing, and that absence is made durable in
+    /// this call with nothing unlinked: `moves/` is synced (on Unix), or
+    /// the store's root where `moves/` is absent, and the name is looked at
+    /// again. A file found at the name, by the read or by that second look,
+    /// refuses the call and is left. Then the envelope's name is read
+    /// strictly: anything there but exactly `held`'s bytes is refused
+    /// (`ChanError::WriteConflict`) and left. Those bytes are unlinked, and
+    /// `moves-held/` is synced (on Unix), also where the name was already
+    /// absent.
+    ///
+    /// `Done`: neither name holds anything, durably on Unix ([`MoveStore`]
+    /// says what `Done` means elsewhere). `NotDone`: nothing was removed.
+    /// `Unknown`: a sync, the second look, or the unlink once issued,
+    /// failed, or the directories above the open record's name changed
+    /// while its absence was synced; the same call again settles it.
+    pub fn remove_held(&self, held: &HeldMove) -> Outcome<()> {
+        let released = |path: &HeldPath| path.phase == HeldPhase::Released;
+        if !held.paths.iter().all(released) || !held.debts.is_empty() {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "the held envelope of move {} still holds a path or a private name",
+                held.intent_id()
+            )));
+        }
+        let name = record_name(held.intent_id());
+        let open = format!("{MOVES}/{name}");
+        match self.records.read_strict(&open, RECOVERY_RECORD_LIMIT) {
+            Ok(StrictRead::Absent) => {}
+            Ok(_) => {
+                return Outcome::NotDone(ChanError::Io(format!(
+                    "the move record {open} is still there, so the held envelope beside it stays"
+                )))
+            }
+            Err(error) => return Outcome::NotDone(error),
+        }
+        match self.records.prove_absent(&open) {
+            Outcome::Done(()) => {}
+            other => return other,
+        }
+        let rel = format!("{MOVES_HELD}/{name}");
+        match self.drop_record(&rel, &held.bytes) {
+            Outcome::Done(()) => settled(
+                move_point!(
+                    self.records.root(),
+                    &rel,
+                    Durable(crate::move_hooks::Transition::HeldRemoved)
+                ),
+                &rel,
+                (),
+            ),
+            other => other,
+        }
+    }
+
+    /// Remove every done record whose move completed seven days or more
+    /// before `now`, and answer how many this call removed. A record that
+    /// completed less than seven days before `now`, or after it, as when
+    /// the clock went back, is kept, and so is every file that is no done
+    /// record.
+    ///
+    /// A record is removed only while its name holds exactly the bytes this
+    /// call read: the name is read again and unlinked, and `moves/` is
+    /// synced (on Unix) after each one. Every record that is due is tried,
+    /// whatever another one answered.
+    ///
+    /// `Done`: every record that was due is gone, durably on Unix
+    /// ([`MoveStore`] says what `Done` means elsewhere). `NotDone`:
+    /// nothing was removed, and the error is the first refusal. `Unknown`:
+    /// a removal failed once its unlink was issued, or one was refused
+    /// after another succeeded; the same call again settles it.
+    pub fn prune_done(&self, now: SystemTime) -> Outcome<usize> {
+        // A clock before the epoch is before every completion.
+        let now = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        let (mut pruned, mut refused, mut unsure) = (0usize, None, None);
+        for done in self.scan().dones {
+            if !done
+                .wire
+                .completed_at
+                .is_some_and(|completed_at| past_keeping(completed_at, now))
+            {
+                continue;
+            }
+            let rel = format!("{MOVES}/{}", record_name(done.intent_id()));
+            let removed = match self.drop_record(&rel, &done.bytes) {
+                Outcome::Done(()) => settled(
+                    move_point!(
+                        self.records.root(),
+                        &rel,
+                        Durable(crate::move_hooks::Transition::DonePruned)
+                    ),
+                    &rel,
+                    (),
+                ),
+                other => other,
+            };
+            match removed {
+                Outcome::Done(()) => pruned += 1,
+                Outcome::NotDone(error) => {
+                    refused.get_or_insert(error);
+                }
+                Outcome::Unknown(error) => {
+                    unsure.get_or_insert(error);
+                }
+            }
+        }
+        match (unsure, refused) {
+            (Some(error), _) => Outcome::Unknown(error),
+            (None, Some(error)) if pruned == 0 => Outcome::NotDone(error),
+            (None, Some(error)) => Outcome::Unknown(error),
+            (None, None) => Outcome::Done(pruned),
+        }
+    }
+
+    /// Prove that the record at `rel` holds exactly `bytes` on stable
+    /// storage: by what this value remembers, where it brought those very
+    /// bytes to `Done` at that name or proved them there before, and
+    /// otherwise by the fresh barrier ([`SidecarStore::reprove`]), whose
+    /// `Done` is then remembered. For a record's own owner, with the bytes
+    /// it wrote or found written; a record read from the store to be
+    /// decided from goes through [`prove_scan`](Self::prove_scan), which
+    /// asks the barrier whatever is remembered.
+    pub(crate) fn prove(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+        if self.remembers(rel, bytes) {
+            return Outcome::Done(());
+        }
+        let proved = self.records.reprove(rel, bytes);
+        if matches!(proved, Outcome::Done(())) {
+            self.remember(rel, bytes);
+        }
+        proved
+    }
+
+    /// Bring the name `rel` to hold `next`, a record its owner is creating,
+    /// in a way that can be repeated. The name is read strictly first:
+    /// holding nothing, the record is created there, never over an entry
+    /// ([`SidecarStore::publish_exclusive`]), and remembered once that is
+    /// `Done`; holding exactly `next`, it counts only once proved
+    /// ([`prove`](Self::prove)), since being readable says nothing of a
+    /// crash; holding anything else, it is another owner's and is left.
+    fn settle(&self, rel: &str, next: &[u8]) -> Outcome<()> {
+        match self.records.read_strict(rel, RECOVERY_RECORD_LIMIT) {
+            Ok(StrictRead::Bytes(found)) if found == next => self.prove(rel, next),
+            Ok(StrictRead::Absent) => {
+                let created = self.records.publish_exclusive(rel, next);
+                if matches!(created, Outcome::Done(())) {
+                    self.remember(rel, next);
+                }
+                created
+            }
+            Ok(_) => Outcome::NotDone(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            }),
+            Err(error) => Outcome::NotDone(error),
+        }
+    }
+
+    /// Remove the record at `rel` while its name holds exactly `bytes` or
+    /// nothing ([`SidecarStore::remove_checked`]). What was proved at the
+    /// name is forgotten first, whatever the removal then answers, so
+    /// nothing remembered outlives an attempt to remove its file: a record
+    /// found at the name afterwards, of the same bytes even, is proved by a
+    /// barrier of its own.
+    fn drop_record(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+        self.forget(rel);
+        self.records.remove_checked(rel, bytes)
+    }
+
+    /// The memory, whole whatever a thread that panicked left: every change
+    /// to it is one insertion or one removal.
+    fn state(&self) -> MutexGuard<'_, StoreState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether exactly `bytes` are remembered as proved at `rel`.
+    fn remembers(&self, rel: &str, bytes: &[u8]) -> bool {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        self.state().proved.get(rel) == Some(&digest)
+    }
+
+    /// Remember `bytes` as proved at `rel`, in place of what was remembered
+    /// there.
+    fn remember(&self, rel: &str, bytes: &[u8]) {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        self.state().proved.insert(rel.to_string(), digest);
+    }
+
+    /// Remember nothing of `rel`.
+    fn forget(&self, rel: &str) {
+        self.state().proved.remove(rel);
     }
 }
 

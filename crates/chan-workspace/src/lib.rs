@@ -80,6 +80,8 @@ pub mod mini_workspace;
 #[doc(hidden)]
 pub mod move_hooks;
 mod move_intent;
+#[cfg(test)]
+mod move_kill_tests;
 mod move_volume;
 mod no_replace;
 mod paced_lock;

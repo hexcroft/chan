@@ -2688,7 +2688,7 @@ where
 }
 
 /// Sync a write's temporary, meeting the durability seam first.
-fn sync_temp(file: &cap_std::fs::File) -> Result<()> {
+pub(crate) fn sync_temp(file: &cap_std::fs::File) -> Result<()> {
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
     durability_hooks::sync_file(file).map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
     file.sync_all()
@@ -2704,6 +2704,26 @@ pub(crate) fn publish_cache(
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
     durability_hooks::publish(tmp.parent(), leaf)?;
     tmp.replace(leaf)
+}
+
+/// Give a new record its name `leaf`, in the directory `tmp` was made in,
+/// only where nothing has that name, by a call that shows the whole file at
+/// once or nothing: the temporary's handle is closed, and then the
+/// no-replace rename, or a hard link and an unlink of the temporary's name,
+/// never a copy into place ([`crate::no_replace::publish_whole`]). A name
+/// that is taken refuses with `ErrorKind::AlreadyExists`, and a filesystem
+/// with neither call with [`crate::no_replace::has_no_whole_arm`]; either
+/// makes nothing at `leaf`, and the temporary is removed. Where the name is
+/// given by a hard link, the temporary's name is unlinked afterwards, while
+/// it still holds the temporary; an unlink that fails is logged and changes
+/// nothing else: the record is published, the answer is success, and the
+/// temporary is left as a second name of the record. Nothing is synced
+/// here: the caller syncs the temporary before and the directory after.
+pub(crate) fn publish_whole_new(
+    tmp: AtomicWriteTemp<&cap_std::fs::Dir>,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    tmp.publish_new_whole(leaf)
 }
 
 /// A streamed write held in its temporary beside its target, not yet
