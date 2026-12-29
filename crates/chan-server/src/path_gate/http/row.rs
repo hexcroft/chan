@@ -41,8 +41,8 @@ use axum::response::Response;
 
 use super::super::op::{
     Admit, ClearScreensaverPin, CreatePath, DeletePath, DiagramCreate, DraftCreate, DraftDiscard,
-    HttpOp, MovePaths, PreflightDecision, RequestRebuild, ResolveConflict, SetExcludedDirs,
-    SetReports, SetScreensaver, SetScreensaverPin, TransferPaths, TypedOp,
+    HttpOp, MovePaths, PreflightDecision, PromoteDraft, RequestRebuild, ResolveConflict,
+    SetExcludedDirs, SetReports, SetScreensaver, SetScreensaverPin, TransferPaths, TypedOp,
 };
 #[cfg(feature = "embeddings")]
 use super::super::op::{DownloadSemanticModel, SetSemantic, SetSemanticModel};
@@ -673,6 +673,27 @@ impl SingleOp for PostDraftsDiscard {
     type Op = DraftDiscard;
 }
 
+/// `POST /api/drafts/promote` on a workspace tenant.
+pub(crate) struct PostDraftsPromote(());
+
+impl sealed::Bound for PostDraftsPromote {
+    const ROWS: &'static [(TenantTable, RowKey)] = &[(
+        TenantTable::Workspace,
+        RowKey {
+            verb: Verb::Post,
+            path: "/api/drafts/promote",
+        },
+    )];
+    const SINGLE: Option<OpId> = Some(<PromoteDraft as TypedOp>::ID);
+    type Ticket = GateTicket;
+}
+
+impl Endpoint for PostDraftsPromote {}
+
+impl SingleOp for PostDraftsPromote {
+    type Op = PromoteDraft;
+}
+
 /// `POST /api/index/semantic/enable` on a workspace tenant.
 #[cfg(feature = "embeddings")]
 pub(crate) struct PostSemanticEnable(());
@@ -1266,6 +1287,7 @@ mod tests {
             claim::<PostDraftsNew>("PostDraftsNew"),
             claim::<PostDiagramsNew>("PostDiagramsNew"),
             claim::<PostDraftsDiscard>("PostDraftsDiscard"),
+            claim::<PostDraftsPromote>("PostDraftsPromote"),
         ];
         declared.extend(declared_with_embeddings());
         declared

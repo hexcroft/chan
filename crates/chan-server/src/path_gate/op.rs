@@ -466,6 +466,24 @@ impl sealed::Http for DraftDiscard {}
 
 impl HttpOp for DraftDiscard {}
 
+/// Promote a draft into the workspace, on the request's query and its body,
+/// which names the draft by a file of it and the target to save it at.
+pub(crate) struct PromoteDraft(());
+
+impl sealed::Sealed for PromoteDraft {}
+
+impl TypedOp for PromoteDraft {
+    const ID: OpId = OpId::PromoteDraft;
+    type Input = (
+        MutationWindowQuery,
+        crate::routes::drafts::TaggedDraftPromotePayload,
+    );
+}
+
+impl sealed::Http for PromoteDraft {}
+
+impl HttpOp for PromoteDraft {}
+
 /// Where an admit was minted.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::path_gate) enum Source {

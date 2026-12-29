@@ -77,6 +77,39 @@ pub(crate) enum Effect {
     /// A window's layout blob written to the workspace's session store, or
     /// deleted from it: the operation, and the window's key.
     Session { op: OpId, key: String },
+    /// A promotion's look at its source once the draft is staged, the draft
+    /// by its name and lifetime id: whether the draft still stood as it was
+    /// staged. The look applies nothing; its record places it among the
+    /// promotion's admissions and its retirement.
+    SourceCheck {
+        draft: String,
+        id: String,
+        stands: bool,
+    },
+    /// A promotion's retirement of its draft, by the draft's name and
+    /// lifetime id, with the target published: how it ended.
+    Retirement {
+        draft: String,
+        id: String,
+        outcome: RetirementOutcome,
+    },
+}
+
+/// How a promotion's retirement of its draft ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetirementOutcome {
+    /// The draft was removed.
+    Retired,
+    /// The draft had changed since the promotion read it, and was kept with
+    /// its lifetime live.
+    KeptChanged,
+    /// The draft was gone, or its name held another lifetime.
+    StaleDraft,
+    /// The draft could not be moved out of the drafts directory, or, found
+    /// changed once moved, could not be given a name there again.
+    DraftBroken,
+    /// The workspace failed otherwise.
+    Failed,
 }
 
 /// Where an operation that admits no path is: between its checks

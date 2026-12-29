@@ -1,6 +1,6 @@
 //! Drafts route: the workspace draft routes' wire types and seeds, the identity checks they share, and the routes that read drafts (the list, the terminal paths and the inspection).
 //!
-//! The routes that create and discard a draft bind their request to their row's admit and hand it to their operation in [`crate::path_gate::drafts`]. The handler that promotes a draft lives there; this module re-exports it under the name the routes use.
+//! The routes that create, discard and promote a draft bind their request to their row's admit and hand it to their operation, a method of [`crate::path_gate::TenantWorkspace`].
 
 use std::sync::Arc;
 
@@ -15,8 +15,6 @@ use crate::path_gate::{endpoint, Row};
 use crate::routes::files::{FileIdentity, FileRoot, MutationWindowQuery};
 use crate::routes::run_blocking;
 use crate::state::AppState;
-
-pub use crate::path_gate::drafts::api_promote_draft;
 
 pub(crate) const NEW_DRAFT_CONTENT: &str = "# Draft\n";
 
@@ -236,6 +234,20 @@ pub async fn api_discard_draft(
     state
         .workspace
         .op_draft_discard(&state, row.admit((window, payload)))
+        .await
+}
+
+/// `POST /api/drafts/promote`: the request's query and body, bound to the
+/// row's admit, for [`crate::path_gate::TenantWorkspace::op_promote_draft`].
+pub async fn api_promote_draft(
+    row: Row<endpoint::PostDraftsPromote>,
+    State(state): State<Arc<AppState>>,
+    Query(window): Query<MutationWindowQuery>,
+    Json(payload): Json<TaggedDraftPromotePayload>,
+) -> Response {
+    state
+        .workspace
+        .op_promote_draft(&state, row.admit((window, payload)))
         .await
 }
 
