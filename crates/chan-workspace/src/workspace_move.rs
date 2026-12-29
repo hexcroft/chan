@@ -451,12 +451,14 @@ mod tests;
 /// planning, the planned pairs the graph knew it to link to, and the
 /// identity planning took of it. A pinned note's handle stays open in it,
 /// and a note recorded on the Windows folder path stays a record, holding
-/// no handle. Nothing in it changes once it is retained.
+/// no handle, until [`reopen_records`](Self::reopen_records) opens it
+/// again. Nothing else of a retained item or note changes.
 ///
 /// A move makes one with [`new`](Self::new), retains into it after each
-/// item's record, marks its release with
-/// [`mark_released`](Self::mark_released) while its fences still cover every
-/// endpoint, and then either composes it with the log
+/// item's record, reopens what it holds as records once its last item is
+/// retained ([`reopen_records`](Self::reopen_records)), marks its release
+/// with [`mark_released`](Self::mark_released) while its fences still cover
+/// every endpoint, and then either composes it with the log
 /// ([`RewritePlan::compose`](super::RewritePlan::compose)) or, where its
 /// cutoff has passed, names every note as a conflict
 /// ([`into_conflicts`](Self::into_conflicts)). Dropping it lets every pin
@@ -497,6 +499,59 @@ impl RetainedLinks {
     /// A prefix that holds no item and no note, and is not marked released.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reopen each retained note planning recorded in place of pinning it,
+    /// in the order the notes were retained, and keep the reopened handle
+    /// as the note's identity pin where it is still the file planning read.
+    /// Planning records a file only on the Windows folder path, a file a
+    /// folder item of the move holds, so on any other platform, where no
+    /// test seam selects that path, this has nothing to do. The rule a
+    /// record is accepted by is the one
+    /// [`reopen_after_record`](super::RewritePreview::reopen_after_record)
+    /// documents: the handle becomes the pin only where the identity read
+    /// from it equals the record's in all four fields and at most the
+    /// record's length + 1 bytes read through it are exactly that length
+    /// with that SHA-256. Anything else leaves the note unpinned, and the
+    /// hand-out refuses it ([`ComposedPlan::targets`]), as it refuses a
+    /// record this never ran for.
+    ///
+    /// A record is opened at the path its file has now, as far as the move
+    /// knows: where a retained item moved the file, the last path the
+    /// retained items gave it, whichever item the note left with; its path
+    /// at planning otherwise. It is never opened at the planned destination
+    /// of an item that was not retained, which another writer may hold.
+    ///
+    /// The caller runs it once, after the move's last item is retained and
+    /// before the move lets its fences go and marks its release, under the
+    /// move's share and within its cutoff. Nothing holds a caller to that
+    /// order. Run between two items it pins the files of a later folder
+    /// item that left as backlinks, and on Windows those handles refuse
+    /// that folder's rename.
+    ///
+    /// `cancelled` is asked before each record and before each chunk read;
+    /// once it answers yes, that record and every later one are left
+    /// unpinned, with no error, since the renames stand by then. It opens
+    /// and reads the file at each record's path once, takes no lock, and
+    /// changes no file and nothing of any other note.
+    pub fn reopen_records(&mut self, workspace: &super::Workspace, cancelled: &dyn Fn() -> bool) {
+        let moved_to = destinations(&self.items);
+        let stopped = std::cell::Cell::new(false);
+        let stop = || {
+            if !stopped.get() && cancelled() {
+                stopped.set(true);
+            }
+            stopped.get()
+        };
+        for candidate in &mut self.candidates {
+            let super::Identity::Recorded(record) = candidate.identity else {
+                continue;
+            };
+            let name = moved_to
+                .get(candidate.now.as_str())
+                .map_or(candidate.now.as_str(), String::as_str);
+            candidate.identity = super::reopen_record(workspace, name, &record, &stop);
+        }
     }
 
     /// Mark the move's release: keep the count of the rename log's changes
@@ -587,7 +642,9 @@ impl super::RewritePreview {
     ///
     /// A move that retains never calls
     /// [`reopen_after_record`](Self::reopen_after_record), which reopens
-    /// every record still in the preview, a later folder item's included.
+    /// every record still in the preview, a later folder item's included:
+    /// the records that left are reopened by
+    /// [`RetainedLinks::reopen_records`], once, after the move's last item.
     /// `retain` reads nothing of a reservation, so it may run before or
     /// after the item's reservation is finished. It takes no lock and
     /// touches no file.
@@ -1104,10 +1161,11 @@ impl ComposedPlan {
     ///   that is such a file's last destination, is dropped and is no
     ///   conflict: the moved file is the note at that path;
     /// - one nothing proves (not live, and holding no pin: planning found
-    ///   no regular file or had no allowance left, or it is still a record
-    ///   of the Windows folder path), and one whose translation is
-    ///   uncertain under this composition, is refused: its identity is let
-    ///   go and its last known path joins [`conflicts`](Self::conflicts);
+    ///   no regular file or had no allowance left, or recorded it on the
+    ///   Windows folder path and no reopen made the record a pin), and one
+    ///   whose translation is uncertain under this composition, is refused:
+    ///   its identity is let go and its last known path joins
+    ///   [`conflicts`](Self::conflicts);
     /// - any other gets a target. A file the retained items moved is never
     ///   live and takes its pin. Any other note is live where the caller's
     ///   live check took it at planning, a pin planning took of it let go,

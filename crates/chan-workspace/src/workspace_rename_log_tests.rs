@@ -1,8 +1,9 @@
 //! Tests of the rename log across a move that issues its items one at a
 //! time: a reservation finished or dropped, the revision a preview expects,
 //! the planning again of what is left of the move, the log's two counts of
-//! its changes, the notes retained item by item, and their composition with
-//! the log as it stands when they are visited.
+//! its changes, the notes retained item by item, the reopen of those the
+//! Windows folder path recorded, and their composition with the log as it
+//! stands when they are visited.
 
 use super::super::{
     rewrite_pin_hooks, Identity, RenamePlan, RewritePlan, RewritePreview, RewriteTarget, Workspace,
@@ -1028,6 +1029,324 @@ fn retain_takes_the_items_file_and_every_backlink_and_destination() {
     }
 }
 
+/// The link rewrite of `plans` planned with the Windows folder path
+/// selected, no note live: a file a folder item holds is recorded, not
+/// pinned.
+fn folder_path_preview_of(workspace: &Workspace, plans: &[RenamePlan]) -> RewritePreview {
+    let _windows = rewrite_pin_hooks::windows_folder_path(workspace);
+    preview_of(workspace, plans)
+}
+
+/// How many retained notes are records of the Windows folder path.
+fn recorded_notes(retained: &RetainedLinks) -> usize {
+    retained
+        .candidates
+        .iter()
+        .filter(|note| matches!(note.identity, Identity::Recorded(_)))
+        .count()
+}
+
+/// A move of the folder `d` to `e/d`, the folder holding each of `files`,
+/// planned with the Windows folder path selected, issued and retained: the
+/// retained prefix, each file in it a record and none pinned.
+fn folder_item_retained(
+    root: &Path,
+    workspace: &Workspace,
+    files: &[(&str, &str)],
+) -> RetainedLinks {
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::create_dir(root.join("e")).unwrap();
+    plant(root, files);
+    let plans = [planned(workspace, "d", "e/d")];
+    let mut preview = folder_path_preview_of(workspace, &plans);
+    let mut retained = RetainedLinks::new();
+    let _ = issue_retained(workspace, &mut preview, &mut retained, &plans[0]);
+    assert_eq!(
+        recorded_notes(&retained),
+        files.len(),
+        "not every file of the folder left as a record"
+    );
+    assert_eq!(
+        rewrite_pin_hooks::live_pins(workspace),
+        0,
+        "a folder's file was pinned on the Windows folder path"
+    );
+    retained
+}
+
+/// A move of the file `t.md` to `e/t.md` and of the folder `d` to `e/d`,
+/// the folder's file `d/a.md` linking `t.md`, planned with the Windows
+/// folder path selected, its first item issued and retained: the plans, the
+/// preview and the retained prefix. The folder's file left with the first
+/// item, as a backlink and as a record; the moved file left with its pin.
+fn file_then_folder_first_retained(
+    root: &Path,
+    workspace: &Workspace,
+) -> ([RenamePlan; 2], RewritePreview, RetainedLinks) {
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::create_dir(root.join("e")).unwrap();
+    plant(root, &[("t.md", "# t\n"), ("d/a.md", "see [t](../t.md)\n")]);
+    workspace.reindex(None).unwrap();
+    let plans = [
+        planned(workspace, "t.md", "e/t.md"),
+        planned(workspace, "d", "e/d"),
+    ];
+    let mut preview = folder_path_preview_of(workspace, &plans);
+    let mut retained = RetainedLinks::new();
+    let _ = issue_retained(workspace, &mut preview, &mut retained, &plans[0]);
+    assert_eq!(
+        noted(&retained),
+        notes(&[("d/a.md", &["t.md"]), ("t.md", &[])])
+    );
+    assert_eq!(preview.listed(), listing(&[]));
+    assert_eq!(
+        (recorded_notes(&retained), pinned_notes(&retained)),
+        (1, 1),
+        "the folder's file did not leave as a record, or the moved file with its pin"
+    );
+    assert_eq!(rewrite_pin_hooks::live_pins(workspace), 1);
+    (plans, preview, retained)
+}
+
+/// On the Windows folder path a move of two folder items keeps each
+/// folder's file as a record, holding no handle, from planning until its
+/// last item is retained: the first item's record leaves with it and counts
+/// in the allowance as a pin does, the second item stands with no planning
+/// in between and its folder renames, and one reopen of the retained
+/// records then pins each file at the path the move gave it. The composed
+/// plan hands both files out at their new paths, each with the pin of the
+/// file now there.
+#[test]
+fn two_folder_items_keep_their_records_until_the_batch_reopens_them() {
+    let (_config, root, workspace, _budget) = fixture();
+    for folder in ["d1", "d2", "e"] {
+        std::fs::create_dir(root.path().join(folder)).unwrap();
+    }
+    plant(root.path(), &[("d1/a.md", "# a\n"), ("d2/b.md", "# b\n")]);
+    let plans = [
+        planned(&workspace, "d1", "e/d1"),
+        planned(&workspace, "d2", "e/d2"),
+    ];
+    let mut preview = folder_path_preview_of(&workspace, &plans);
+    assert_eq!(
+        preview.listed(),
+        listing(&[
+            ("d1/a.md", "e/d1/a.md", false),
+            ("d2/b.md", "e/d2/b.md", false),
+        ])
+    );
+    assert_eq!(
+        rewrite_pin_hooks::live_pins(&workspace),
+        0,
+        "a folder's file was pinned at planning on the Windows folder path"
+    );
+
+    let mut retained = RetainedLinks::new();
+    let _ = issue_retained(&workspace, &mut preview, &mut retained, &plans[0]);
+    assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 0);
+    assert_eq!(preview.retained_pins, 1);
+    assert_eq!(
+        preview.listed(),
+        listing(&[("d2/b.md", "e/d2/b.md", false)])
+    );
+
+    let _ = issue_retained(&workspace, &mut preview, &mut retained, &plans[1]);
+    assert_eq!(
+        rewrite_pin_hooks::live_pins(&workspace),
+        0,
+        "a record was pinned before the move's last item was retained"
+    );
+    assert_eq!(preview.retained_pins, 2);
+    assert_eq!(preview.listed(), listing(&[]));
+    assert_eq!(recorded_notes(&retained), 2);
+
+    retained.reopen_records(&workspace, &never);
+    assert_eq!(
+        rewrite_pin_hooks::live_pins(&workspace),
+        2,
+        "the reopen did not pin each recorded file at the path the move gave it"
+    );
+    assert_eq!(pinned_notes(&retained), 2);
+
+    retained.mark_released(&workspace);
+    let mut composed = compose(&workspace, retained);
+    let targets = composed.targets();
+    assert_eq!(
+        rows(&targets),
+        handed(&[
+            ("d1/a.md", "e/d1/a.md", false, true),
+            ("d2/b.md", "e/d2/b.md", false, true),
+        ])
+    );
+    assert_eq!(
+        target_at(&targets, "d1/a.md").pin_node(),
+        Some(node_at(&workspace, "e/d1/a.md")),
+        "the first folder's file is not pinned as the file at its new path"
+    );
+    assert_eq!(
+        target_at(&targets, "d2/b.md").pin_node(),
+        Some(node_at(&workspace, "e/d2/b.md")),
+        "the second folder's file is not pinned as the file at its new path"
+    );
+    assert_eq!(composed.conflicts(), named(&[]));
+    assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 2);
+}
+
+/// A retained record becomes a pin only as the file planning read, at the
+/// path the move knows that file to have, and only within the move's
+/// cutoff. On the Windows folder path: a folder's file that holds other
+/// bytes at its new name is refused and named as a conflict by that name,
+/// while the folder's other file is reopened; a cancel that answers yes to
+/// its first ask alone leaves that record and every later one unpinned; a
+/// reopen whose cancel answers yes every time pins nothing, and every
+/// record's note is a conflict, as for a move that never reopens. A
+/// folder's file that left with an earlier item as a backlink is reopened
+/// at its old name where its folder did not rename, whatever another writer
+/// put at its planned name, and at its new name where its folder renamed
+/// after it left.
+#[test]
+fn a_record_is_reopened_only_as_the_file_planning_read() {
+    let both: [(&str, &str); 2] = [("d/a.md", "# a\n"), ("d/b.md", "# b\n")];
+
+    // Other bytes of the same length, written into the moved file.
+    {
+        let (_config, root, workspace, _budget) = fixture();
+        let mut retained = folder_item_retained(root.path(), &workspace, &both);
+        std::fs::write(root.path().join("e/d/a.md"), "# z\n").unwrap();
+        retained.reopen_records(&workspace, &never);
+        assert_eq!(
+            rewrite_pin_hooks::live_pins(&workspace),
+            1,
+            "a file holding other bytes was reopened as the recorded file's pin, or the \
+             untouched file was not reopened"
+        );
+        retained.mark_released(&workspace);
+        let mut composed = compose(&workspace, retained);
+        let targets = composed.targets();
+        assert_eq!(
+            rows(&targets),
+            handed(&[("d/b.md", "e/d/b.md", false, true)])
+        );
+        assert_eq!(
+            target_at(&targets, "d/b.md").pin_node(),
+            Some(node_at(&workspace, "e/d/b.md"))
+        );
+        assert_eq!(composed.conflicts(), named(&["e/d/a.md"]));
+        assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 1);
+    }
+
+    // A cancel that answers yes to its first ask and no from then on.
+    {
+        let (_config, root, workspace, _budget) = fixture();
+        let mut retained = folder_item_retained(root.path(), &workspace, &both);
+        let asked = Cell::new(0_u32);
+        let first_ask_alone = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        retained.reopen_records(&workspace, &first_ask_alone);
+        assert_eq!(
+            rewrite_pin_hooks::live_pins(&workspace),
+            0,
+            "a record was reopened after the cancel had answered yes"
+        );
+        retained.mark_released(&workspace);
+        let mut composed = compose(&workspace, retained);
+        assert_eq!(rows(&composed.targets()), handed(&[]));
+        assert_eq!(composed.conflicts(), named(&["e/d/a.md", "e/d/b.md"]));
+    }
+
+    // A cancel that answers yes every time, as at the move's cutoff.
+    {
+        let (_config, root, workspace, _budget) = fixture();
+        let mut retained = folder_item_retained(root.path(), &workspace, &both);
+        retained.reopen_records(&workspace, &|| true);
+        assert_eq!(
+            rewrite_pin_hooks::live_pins(&workspace),
+            0,
+            "a reopen past the move's cutoff kept a pin"
+        );
+        retained.mark_released(&workspace);
+        let mut composed = compose(&workspace, retained);
+        assert_eq!(rows(&composed.targets()), handed(&[]));
+        assert_eq!(composed.conflicts(), named(&["e/d/a.md", "e/d/b.md"]));
+    }
+
+    // No reopen at all.
+    {
+        let (_config, root, workspace, _budget) = fixture();
+        let mut retained = folder_item_retained(root.path(), &workspace, &both);
+        retained.mark_released(&workspace);
+        let mut composed = compose(&workspace, retained);
+        assert_eq!(rows(&composed.targets()), handed(&[]));
+        assert_eq!(composed.conflicts(), named(&["e/d/a.md", "e/d/b.md"]));
+        assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 0);
+    }
+
+    // The folder never renamed: its file is where planning read it, and
+    // another writer's file of the same bytes is at its planned name.
+    {
+        let (_config, root, workspace, _budget) = fixture();
+        let (_plans, _preview, mut retained) =
+            file_then_folder_first_retained(root.path(), &workspace);
+        std::fs::create_dir(root.path().join("e/d")).unwrap();
+        plant(root.path(), &[("e/d/a.md", "see [t](../t.md)\n")]);
+        retained.reopen_records(&workspace, &never);
+        assert_eq!(
+            rewrite_pin_hooks::live_pins(&workspace),
+            2,
+            "the folder's file was not reopened at its old name"
+        );
+        retained.mark_released(&workspace);
+        let mut composed = compose(&workspace, retained);
+        let targets = composed.targets();
+        assert_eq!(
+            rows(&targets),
+            handed(&[
+                ("d/a.md", "d/a.md", false, true),
+                ("t.md", "e/t.md", false, true),
+            ])
+        );
+        assert_eq!(
+            target_at(&targets, "d/a.md").pin_node(),
+            Some(node_at(&workspace, "d/a.md")),
+            "the folder's file is not pinned as the file at its old name"
+        );
+        assert_eq!(composed.conflicts(), named(&[]));
+    }
+
+    // The folder renamed after its file had left with the first item.
+    {
+        let (_config, root, workspace, _budget) = fixture();
+        let (plans, mut preview, mut retained) =
+            file_then_folder_first_retained(root.path(), &workspace);
+        let _ = issue_retained(&workspace, &mut preview, &mut retained, &plans[1]);
+        assert_eq!(rewrite_pin_hooks::live_pins(&workspace), 1);
+        retained.reopen_records(&workspace, &never);
+        assert_eq!(
+            rewrite_pin_hooks::live_pins(&workspace),
+            2,
+            "the folder's file was not reopened at its new name"
+        );
+        retained.mark_released(&workspace);
+        let mut composed = compose(&workspace, retained);
+        let targets = composed.targets();
+        assert_eq!(
+            rows(&targets),
+            handed(&[
+                ("d/a.md", "e/d/a.md", false, true),
+                ("t.md", "e/t.md", false, true),
+            ])
+        );
+        assert_eq!(
+            target_at(&targets, "d/a.md").pin_node(),
+            Some(node_at(&workspace, "e/d/a.md")),
+            "the folder's file is not pinned as the file at its new name"
+        );
+        assert_eq!(composed.conflicts(), named(&[]));
+    }
+}
+
 /// A move of one item, `a.md -> b.md`, planned over `a.md` and the notes
 /// `backlinks` gives (each planted with its text), issued and retained, the
 /// preview dropped: the retained prefix, not marked released. The rename
@@ -1371,8 +1690,9 @@ fn fenced_and_own_changes_before_a_clear_leave_the_pair_certain() {
     assert_eq!(composition.uncertain, paths(&[]));
 
     // One record of two items counts once: of the two changes after the
-    // first item's record, one is left over. Nothing followed the record of
-    // the two later items, which are uncertain with the first all the same.
+    // first item's record, one is left over. No other change of the log
+    // followed the record of the two later items, which are uncertain with
+    // the first all the same.
     let composition = composed_of(
         &log(&[]),
         3,

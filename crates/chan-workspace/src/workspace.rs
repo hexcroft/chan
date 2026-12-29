@@ -635,7 +635,9 @@ const REDIRECT_PAIRS_PER_POLL: usize = 1024;
 /// that left against its allowance and lists none of the retained paths
 /// again. Such a move never calls
 /// [`reopen_after_record`](Self::reopen_after_record), which would reopen
-/// the records of the items it has not renamed yet.
+/// the records of the items it has not renamed yet: the records that left
+/// with its items are reopened once, after its last item
+/// ([`RetainedLinks::reopen_records`]).
 ///
 /// A candidate keeps its path at planning, `now`: a backlink's source taken
 /// through the log as planning read it, a moved file's old path, or a
@@ -762,9 +764,10 @@ enum Identity {
     /// The regular file planning judged at its path, held open.
     Pinned(IdentityPin),
     /// On the Windows folder path, what planning read of the file at its
-    /// path through a handle it dropped, until
-    /// [`RewritePreview::reopen_after_record`] reopens it as a pin or leaves
-    /// it unpinned.
+    /// path through a handle it dropped, until a reopen makes it a pin or
+    /// leaves it unpinned ([`reopen_record`]):
+    /// [`RewritePreview::reopen_after_record`], or
+    /// [`RetainedLinks::reopen_records`] once the note is retained.
     Recorded(crate::file_identity::ContentRecord),
     /// Nothing to compare with: planning found no regular file at its path
     /// (no entry, a folder or a special file), the allowance had run out,
@@ -990,22 +993,39 @@ impl RewritePreview {
             let Identity::Recorded(record) = candidate.identity else {
                 continue;
             };
-            candidate.identity = Identity::Unpinned;
-            if stop() {
-                continue;
-            }
             let name = moved_path(&moves, &candidate.now);
-            let pin = workspace
-                .open_folder_of(name)
-                .and_then(|(folder, leaf)| {
-                    crate::file_identity::reopen(&folder, &leaf, &record, &stop)
-                })
-                .and_then(|judgment| IdentityPin::hold(workspace, judgment));
-            if let Some(pin) = pin {
-                candidate.identity = Identity::Pinned(pin);
-            }
+            candidate.identity = reopen_record(workspace, name, &record, &stop);
         }
     }
+}
+
+/// What becomes of `record`, a file planning recorded on the Windows folder
+/// path in place of pinning it, once it is opened again at `name`, the path
+/// the file has by then: its pin, the reopened handle, only where the file
+/// at `name` is still the one recorded, holding the bytes recorded
+/// (`file_identity::reopen`: the identity read from the handle equal to the
+/// record's in all four fields, and at most the record's length + 1 bytes
+/// read through it being exactly that length with that SHA-256). Anything
+/// else is unpinned: `stop` answers yes before the open, so nothing is
+/// opened; the folder of `name` cannot be opened; another file is at the
+/// name, or other bytes; `stop` answers yes before a chunk; an open, a look
+/// or a read fails; or, under test hooks, the reopened handle's node cannot
+/// be read. `stop` is asked once before the open and before each chunk
+/// read. It is the one acceptance rule of every reopen.
+fn reopen_record(
+    workspace: &Workspace,
+    name: &str,
+    record: &crate::file_identity::ContentRecord,
+    stop: &dyn Fn() -> bool,
+) -> Identity {
+    if stop() {
+        return Identity::Unpinned;
+    }
+    workspace
+        .open_folder_of(name)
+        .and_then(|(folder, leaf)| crate::file_identity::reopen(&folder, &leaf, record, stop))
+        .and_then(|judgment| IdentityPin::hold(workspace, judgment))
+        .map_or(Identity::Unpinned, Identity::Pinned)
 }
 
 #[cfg(test)]
@@ -1116,7 +1136,8 @@ impl Drop for RenameReservation {
 ///
 /// [`ComposedPlan::targets`] answers targets too, for the notes a move
 /// retained item by item: the same three identities, a file a retained item
-/// moved never live.
+/// moved never live, and on the Windows folder path a pin being the handle
+/// [`RetainedLinks::reopen_records`] opened.
 #[derive(Debug)]
 pub struct RewriteTarget {
     path: String,
@@ -2329,7 +2350,9 @@ pub mod rewrite_pin_hooks {
     /// Make every planning of `workspace` that runs while the guard lives
     /// take the Windows folder path, whatever the platform: a file a folder
     /// item of the move holds is recorded in place of pinned, for
-    /// [`RewritePreview::reopen_after_record`](super::RewritePreview::reopen_after_record).
+    /// [`RewritePreview::reopen_after_record`](super::RewritePreview::reopen_after_record)
+    /// or, once retained,
+    /// [`RetainedLinks::reopen_records`](super::RetainedLinks::reopen_records).
     pub fn windows_folder_path(workspace: &Workspace) -> SelectorGuard {
         let key = workspace.paths.graph_dir.clone();
         SELECTED
@@ -5829,7 +5852,8 @@ impl Workspace {
     ///   the length read and the hash are the record, which uses one of the
     ///   allowance. A refusal (no regular file, a file over the limit, an open
     ///   or a read that fails) leaves it unpinned, using none. A record is no
-    ///   pin until [`RewritePreview::reopen_after_record`] reopens it;
+    ///   pin until [`RewritePreview::reopen_after_record`] reopens it, or
+    ///   [`RetainedLinks::reopen_records`] once it is retained;
     /// - a destination that is nothing else and not live is left out where
     ///   no regular file is at its path, and kept otherwise, a look that
     ///   fails included, for its visit to refuse.
