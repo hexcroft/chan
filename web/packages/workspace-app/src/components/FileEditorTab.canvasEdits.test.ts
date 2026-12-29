@@ -9,7 +9,7 @@ import FileEditorTab from "./FileEditorTab.svelte";
 import { api, sessionWindowId } from "../api/client";
 import { setFetchImpl, setSocketFactory } from "../api/transport";
 import { demoSocketFactory } from "../demo/socket";
-import { resetSceneSyncForTests, SCENE_RELEASE_ANSWER_MS, sceneSessionFor } from "../state/sceneSync.svelte";
+import { resetSceneSyncForTests, SCENE_FLUSH_TIMEOUT_MS, SCENE_RELEASE_ANSWER_MS, sceneSessionFor } from "../state/sceneSync.svelte";
 import { applySessionRoster } from "../state/session.svelte";
 import { ApiError } from "../api/errors";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
@@ -3562,6 +3562,94 @@ describe("a live drawing", () => {
         });
       },
     );
+  });
+
+  describe("a board whose session's echoed first snapshot with no file time is held for the removal on a socket the server is closing", () => {
+    const WHITE = "#ffffff";
+    const PINK = "#ffc9c9";
+
+    test("a board attached at white with a stroke drawn while the next socket's echoed first snapshot with no file time, an empty scene on pink, is held for the removal; the session degraded and its Cmd+S written as the server closes that socket, naming the version the session holds the text at, and the no-file bound passing before the close is heard: the board shows the scene written, the tab keeps the write's file time and version and reads saved, and once the close is heard the session dials again", async () => {
+      const { tab, write } = await loadedTab("notes/closing.excalidraw", DRAWING);
+      const { board } = await mountBoard(tab);
+      // The seed's and the snapshot's renders run in order on fake time.
+      board.holdRenders();
+      await board.start();
+      await tick();
+      await vi.waitFor(() => expect(sceneSockets).toHaveLength(1));
+      vi.useFakeTimers();
+      const socket = sceneSockets[0]!;
+      const session = sceneSessionFor(tab.id)!;
+      const snapshot = {
+        type: "snapshot", path: tab.path, version: 1, elements: [ON_DISK], appState: { viewBackgroundColor: WHITE },
+        files: {}, dirty: false, mtime_ns: "1000000000", cursors: [],
+      };
+      const wait = async (ms = 235) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await tick();
+      };
+      socket.open();
+      socket.frame({ type: "hello" });
+      socket.frame({ ...snapshot, client: new URL(socket.url).searchParams.get("client") });
+      await board.render();
+      await wait();
+      socket.drop();
+      await wait(1_000);
+      expect(sceneSockets, "fixture: the session dials again").toHaveLength(2);
+      const next = sceneSockets[1]!;
+      next.open();
+      next.frame({ type: "hello" });
+      // The scene an authority let go when its file went, which `removed` follows.
+      next.frame({ ...snapshot, version: 2, elements: [], appState: { viewBackgroundColor: PINK }, mtime_ns: null, client: new URL(next.url).searchParams.get("client") });
+      board.stroke(STROKE);
+      await wait();
+      session.degrade();
+      const puts: string[] = [];
+      let answer!: () => void;
+      setFetchImpl(async (_input, init) => {
+        if (init?.method !== "PUT") return new Response("{}", { status: 200 });
+        puts.push(String(init.body));
+        return new Promise((done) => {
+          answer = () => done(new Response(JSON.stringify({ mtime: 4, mtime_ns: "4000000000", authority_version: 10 }), { status: 200, headers: { "content-type": "application/json" } }));
+        });
+      });
+      let landed: unknown;
+      let pastBound: unknown;
+      try {
+        const saving = saveTabByPerson(tab);
+        await wait(0);
+        expect({ writes: write.mock.calls.length, puts: puts.length, stroke: puts[0]?.includes('"stroke"') }, "fixture: the write of the stroke went out")
+          .toEqual({ writes: 1, puts: 1, stroke: true });
+        // The server's close of the socket is under way: it is closing, and its close is not heard yet.
+        next.readyState = 2;
+        answer();
+        await wait(0);
+        await saving;
+        landed = { token: tab.savedMtimeNs, version: tab.authorityVersion, dirty: isDirty(tab) };
+        await wait(SCENE_FLUSH_TIMEOUT_MS + 100);
+        await board.render();
+        // The canvas serializes the board into the tab's buffer after its
+        // debounce.
+        await wait(500);
+        pastBound = {
+          shown: (board.elements as Array<{ id: string }>).map((el) => el.id),
+          background: board.appState.viewBackgroundColor,
+          token: tab.savedMtimeNs,
+          version: tab.authorityVersion,
+          stroke: tab.content.includes('"stroke"') && tab.saved.includes('"stroke"'),
+          dirty: isDirty(tab),
+        };
+      } finally {
+        setFetchImpl(null);
+      }
+      next.drop();
+      await wait(1_000);
+
+      expect({ landed, pastBound, dialed: sceneSockets.length - 2 }).toEqual({
+        landed: { token: "4000000000", version: 10, dirty: false },
+        pastBound: { shown: ["on-disk", "stroke"], background: WHITE, token: "4000000000", version: 10, stroke: true, dirty: false },
+        dialed: 1,
+      });
+    });
   });
 
   test.each([

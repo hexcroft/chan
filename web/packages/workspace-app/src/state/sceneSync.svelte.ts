@@ -1802,16 +1802,16 @@ export class SceneSession {
   /// degraded included, drops the frames unread, and the board takes what
   /// they changed from the next snapshot: the session lets the held
   /// snapshot go and dials again for it, or, on a socket the server is
-  /// closing, the close dials.
+  /// closing, lets it go and leaves the dial to the close.
   healAfterFallbackSave(): void {
     if (this.retryStopped || this.closedByUs) return;
     if (this.status !== "degraded" && this.noFileSnapshot === null) return;
     // A socket that is not open is not dialed over. One the server is
-    // closing still holds the frames, and its close would read them over the
-    // write's word (`onSocketClosed`): they go now, and the next socket's
-    // snapshot hands the board what they changed.
+    // closing still holds the snapshot and the frames, and its close would
+    // read the frames over the write's word (`onSocketClosed`): the wait ends
+    // now, and the next socket's snapshot hands the board what they changed.
     if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) {
-      this.noFileDeferred = [];
+      this.endNoFileWait();
       return;
     }
     this.endNoFileWait();
@@ -3591,6 +3591,10 @@ export class SceneSession {
       const socket = this.ws;
       this.noFileTimer = setTimeout(() => {
         this.noFileTimer = null;
+        // A socket the server is closing takes no snapshot: the one held
+        // stays, and so do the frames behind it, whose word its close reads
+        // (`onSocketClosed`); the next socket's snapshot is the first.
+        if (this.ws === socket && socket?.readyState !== WebSocket.OPEN) return;
         // The frames held behind the snapshot are taken after it. Where the
         // socket went they were read as it went (`takeHeldFramesWord`).
         const deferred = this.noFileDeferred;

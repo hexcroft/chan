@@ -17,6 +17,8 @@ import {
   installSceneSockets,
   lastSceneSocket,
   removeSceneSockets,
+  SCENE_BUFFER,
+  SCENE_MTIME,
   sceneElement,
   sceneSnapshot,
   sceneSockets,
@@ -48,6 +50,7 @@ import {
   forceReloadFromDisk,
   isDirty,
   isLocalUnflushed,
+  overwriteConflictedTab,
   reloadConflictedTab,
   reloadTabFromDisk,
   reopenClosedTab,
@@ -2344,6 +2347,120 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
     expect({ ...tabWord(tab), saved: readTab(tab.id)?.content === readTab(tab.id)?.saved })
       .toEqual({ token: "2000000000", version: null, line: null, unsaved: false, saved: true });
+  });
+
+  /// A board whose authority holds a disk conflict where `conflicted`, its socket lost and the next one's echoed first snapshot with no file time held for the removal at version 2, holding an element the board never had, then `held` on that socket: the tab, the board, its session and the next socket.
+  function staleSnapshotHeld(held: Record<string, unknown>[], conflicted = false) {
+    const tab = installBoard();
+    const session = acquireSceneSession(tab)!;
+    const canvas = bindFakeCanvas(session);
+    const sock = lastSceneSocket();
+    sock.open();
+    sock.hello();
+    sock.frame(echoedSnapshot(sock, [], { appState: WHITE, conflicted }));
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [sceneElement("stale")], { appState: WHITE, mtime_ns: null, version: 2 }));
+    for (const f of held) next.frame(f);
+    return { tab, canvas, session, next };
+  }
+
+  /// What the tab says of its file (`tabWord`) and whether it reads saved.
+  const savedWord = (tab: FileTab) => ({ ...tabWord(tab), saved: readTab(tab.id)?.content === readTab(tab.id)?.saved });
+
+  /// After a write or a resolution's answer landed as the server closes `next`, with `armed` timers armed just before it: how many timers the landing ended, what the tab says of its file (`savedWord`) at the landing, once the no-file bound has passed with the close not yet heard and once the close is heard, the snapshots the board was handed meanwhile, the writes put since the landing, and the sockets dialed once the close is heard.
+  async function pastBoundThenClosed(tab: FileTab, canvas: FakeCanvas, next: FakeSceneSocket, puts: () => number, armed: number) {
+    const ended = armed - vi.getTimerCount();
+    const landed = savedWord(tab);
+    const handed = canvas.snapshots.length;
+    const written = puts();
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 100);
+    const pastBound = savedWord(tab);
+    const meanwhile = { handed: canvas.snapshots.length - handed, written: puts() - written };
+    const dials = sceneSockets.length;
+    next.closeFromServer(1006);
+    const closed = savedWord(tab);
+    nextDial();
+    return { ended, landed, pastBound, closed, ...meanwhile, dialed: sceneSockets.length - dials };
+  }
+
+  test.each([
+    ["", []],
+    [", then a flush on that socket that says the server could not write the scene", [HELD_FLUSH_ERROR]],
+  ] as const)("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal%s; the session degraded and its Cmd+S of a text written as the server closes that socket, naming the version the session holds the text at, and the no-file bound passing before the close is heard: the write ends the wait for the removal and its bound, the tab keeps the write's file time and version and reads saved, the board is handed nothing and nothing more is written, and once the close is heard the session dials again", async (_held, held) => {
+    const route = filesRoute({ status: 200, body: { mtime: 4, mtime_ns: "4000000000", authority_version: 10 } }, true);
+    const { tab, canvas, session, next } = staleSnapshotHeld([...held]);
+    session.degrade();
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts.length, "fixture: the Save's write is out").toBe(1);
+    // The server's close of the socket is under way: it is closing, and its close is not heard yet.
+    next.readyState = WebSocket.CLOSING;
+    const armed = vi.getTimerCount();
+    route.release();
+    await saving;
+    const word = { token: "4000000000", version: 10, line: null, unsaved: false, saved: true };
+
+    expect(await pastBoundThenClosed(tab, canvas, next, () => route.puts.length, armed))
+      .toEqual({ ended: 1, landed: word, pastBound: word, closed: word, handed: 0, written: 0, dialed: 1 });
+  });
+
+  test.each([
+    ["Reload, answered with the disk's text", "reload", { token: "4000000000", version: 12 }],
+    ["Overwrite, answered with the session's text and taken by the session", "overwrite", { token: SCENE_MTIME, version: 0 }],
+  ] as const)("a live board whose authority holds a disk conflict, its socket lost and the next one's echoed first snapshot with no file time held for the removal, then the conflict's %s as the server closes that socket, and the no-file bound passing before the close is heard: the answer ends the wait for the removal and its bound, the tab keeps the file time and version it had once the answer was taken and reads saved, the board is handed nothing and nothing is written, and once the close is heard the session dials again", async (_choice, action, tokens) => {
+    const route = filesRoute(WRITTEN);
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue((action === "reload"
+      ? { ...TOOK_DISK, authority_version: 12 }
+      : { path: A, content: SCENE_BUFFER, mtime: 5, mtime_ns: "5000000000", authority_version: 15, disk_conflicted: false, writable: true }) as FileResponse);
+    const { tab, canvas, next } = staleSnapshotHeld([], true);
+    // The server's close of the socket is under way: it is closing, and its close is not heard yet.
+    next.readyState = WebSocket.CLOSING;
+    Object.assign(conflictDialog, { open: true, tabId: tab.id, path: readTab(tab.id)!.path, diskConflicted: true });
+    const armed = vi.getTimerCount();
+    if (action === "reload") await reloadConflictedTab();
+    else await overwriteConflictedTab();
+    expect(resolve.mock.calls.map((c) => c[1]), "fixture: the resolution was answered").toEqual([action]);
+    const word = { ...tokens, line: null, unsaved: false, saved: true };
+
+    expect(await pastBoundThenClosed(tab, canvas, next, () => route.puts.length, armed))
+      .toEqual({ ended: 1, landed: word, pastBound: word, closed: word, handed: 0, written: 0, dialed: 1 });
+  });
+
+  /// A live board's socket lost and the next one's echoed first snapshot with no file time held for the removal (`staleSnapshotHeld`), then `held` on that socket and no write; that socket closed by the server, with the no-file bound passing first, the socket closing, where `boundFirst`: the snapshots and updates the board was handed from the hold on, what the tab says of its file once the close is heard, and the sockets dialed then.
+  async function closedWithFramesHeld(held: Record<string, unknown>[], boundFirst: boolean) {
+    filesRoute(WRITTEN);
+    const { tab, canvas, next } = staleSnapshotHeld(held);
+    const hands = { snapshots: canvas.snapshots.length, updates: canvas.updates.length };
+    if (boundFirst) {
+      // The server's close of the socket is under way: it is closing, and its close is not heard yet.
+      next.readyState = WebSocket.CLOSING;
+      await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 100);
+    }
+    const dials = sceneSockets.length;
+    next.closeFromServer(1006);
+    const closed = tabWord(tab);
+    nextDial();
+    return { handed: { snapshots: canvas.snapshots.length - hands.snapshots, updates: canvas.updates.length - hands.updates }, closed, dialed: sceneSockets.length - dials };
+  }
+
+  const PEER_UPDATE = { type: "update", version: 4, elements: [sceneElement("peer")], appState: GREEN };
+  /// Frames held behind the snapshot, and what the tab says of its file once they are read as the socket goes.
+  const HELD_AT_CLOSE = [
+    ["a clean flush naming a file time", [HELD_CLEAN_FLUSH], { token: "123000", version: 0, line: null, unsaved: false }],
+    ["a peer's update naming a new element at a later version and a clean flush naming a file time", [PEER_UPDATE, HELD_CLEAN_FLUSH], { token: SCENE_MTIME, version: 4, line: null, unsaved: false }],
+    ["a flush that says the server could not write the scene", [HELD_FLUSH_ERROR], { token: SCENE_MTIME, version: 0, line: "the server could not write it (disk full)", unsaved: true }],
+  ] as const;
+
+  test.each(HELD_AT_CLOSE)("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, then %s on that socket, and the no-file bound passing as the server closes it, before the close is heard: the board is handed nothing, and once the close is heard the tab says of its file what those frames say, as when the close comes first, and the session dials again", async (_held, held, closed) => {
+    expect(await closedWithFramesHeld([...held], true)).toEqual({ handed: { snapshots: 0, updates: 0 }, closed, dialed: 1 });
+  });
+
+  test.each(HELD_AT_CLOSE)("a live board's socket lost and the next one's echoed first snapshot with no file time held for the removal, then %s on that socket, and the socket lost before the no-file bound: the board is handed nothing, the tab says of its file what those frames say, and the session dials again (control)", async (_held, held, closed) => {
+    expect(await closedWithFramesHeld([...held], false)).toEqual({ handed: { snapshots: 0, updates: 0 }, closed, dialed: 1 });
   });
 });
 
