@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{err, err_state};
 use crate::extract::Json;
 use crate::path_gate::indexer::IndexStatus;
+use crate::path_gate::read::WorkspaceReadView;
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -220,11 +221,11 @@ fn index_error(status: &IndexStatus) -> Option<PreflightError> {
 /// (download the model vs. fall back to keyword search). A plain BM25
 /// workspace returns `None` (no step).
 #[cfg(feature = "embeddings")]
-fn model_step(workspace: &chan_workspace::Workspace) -> Option<PreflightStep> {
-    if !workspace.semantic_enabled().unwrap_or(false) {
+fn model_step(view: &WorkspaceReadView) -> Option<PreflightStep> {
+    if !view.semantic_enabled().unwrap_or(false) {
         return None;
     }
-    let model = workspace.semantic_model().unwrap_or_default();
+    let model = view.semantic_model().unwrap_or_default();
     let present = chan_workspace::index::embeddings::resolve_model(&model).is_ok();
     let base = PreflightStep {
         id: "model",
@@ -259,21 +260,17 @@ fn model_step(workspace: &chan_workspace::Workspace) -> Option<PreflightStep> {
 }
 
 #[cfg(not(feature = "embeddings"))]
-fn model_step(_workspace: &chan_workspace::Workspace) -> Option<PreflightStep> {
+fn model_step(_view: &WorkspaceReadView) -> Option<PreflightStep> {
     None
 }
 
 fn build_snapshot_with_readiness(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     status: &IndexStatus,
     readiness: WorkspaceReadiness,
 ) -> PreflightSnapshot {
-    let mut steps = vec![index_step(
-        status,
-        readiness,
-        workspace.recovery_is_unowned(),
-    )];
-    if let Some(step) = model_step(workspace) {
+    let mut steps = vec![index_step(status, readiness, view.recovery_is_unowned())];
+    if let Some(step) = model_step(view) {
         steps.push(step);
     }
 
@@ -289,11 +286,8 @@ fn build_snapshot_with_readiness(
 }
 
 #[cfg(test)]
-fn build_snapshot(
-    workspace: &chan_workspace::Workspace,
-    status: &IndexStatus,
-) -> PreflightSnapshot {
-    build_snapshot_with_readiness(workspace, status, workspace.readiness())
+fn build_snapshot(view: &WorkspaceReadView, status: &IndexStatus) -> PreflightSnapshot {
+    build_snapshot_with_readiness(view, status, view.readiness())
 }
 
 /// The phase a snapshot of `steps` reports, and whether it locks the boot.
@@ -317,53 +311,21 @@ fn phase_and_lock(steps: &[PreflightStep]) -> (Phase, bool) {
     (phase, deciding)
 }
 
-/// Source-control kind at the workspace root, mirroring chan's own walk: a
-/// read-only existence probe on the well-known VCS marker dir, no climb above
-/// the root. This is a metadata check at the sandboxed root, not a content
-/// read or write, so it stays clear of the workspace write boundary.
-fn detect_scm(root: &std::path::Path) -> Option<String> {
-    for (kind, dir) in [("git", ".git"), ("hg", ".hg"), ("svn", ".svn")] {
-        if root.join(dir).exists() {
-            return Some(kind.to_string());
-        }
-    }
-    None
-}
-
 /// Assemble the onboarding `summary` from data that is already free post-open.
 /// Every read degrades to a benign default on error so a transient stats /
 /// config read never turns an otherwise-ready snapshot into a failure.
-fn workspace_summary(workspace: &chan_workspace::Workspace) -> Summary {
-    let indexed_docs = workspace.index_stats().map(|s| s.indexed_docs).unwrap_or(0);
-    let (semantic_enabled, reports_enabled) = workspace
+fn workspace_summary(view: &WorkspaceReadView) -> Summary {
+    let indexed_docs = view.index_stats().map(|s| s.indexed_docs).unwrap_or(0);
+    let (semantic_enabled, reports_enabled) = view
         .dashboard_snapshot()
         .map(|config| (config.semantic_enabled, config.reports_enabled))
         .unwrap_or((false, false));
     Summary {
         indexed_docs,
-        scm: detect_scm(workspace.root()),
+        scm: view.scm_kind().unwrap_or_default(),
         semantic_enabled,
         reports_enabled,
     }
-}
-
-/// The workspace and indexer a preflight handler derives its snapshot from,
-/// or the [`err_state`] response when the workspace cell is busy, missing or
-/// poisoned. The error is boxed so the `Err` variant stays pointer-sized (an
-/// axum `Response` is large; clippy::result_large_err otherwise fires under
-/// -D warnings).
-fn workspace_and_indexer(
-    state: &AppState,
-) -> Result<
-    (
-        Arc<chan_workspace::Workspace>,
-        Arc<crate::path_gate::indexer::Indexer>,
-    ),
-    Box<Response>,
-> {
-    let workspace = state.try_workspace().map_err(|e| Box::new(err_state(&e)))?;
-    let indexer = state.try_indexer().map_err(|e| Box::new(err_state(&e)))?;
-    Ok((workspace, indexer))
 }
 
 /// The snapshot a preflight handler answers with: `build_snapshot` over
@@ -371,27 +333,27 @@ fn workspace_and_indexer(
 /// OPEN workspace, so attach it only when both phase and readiness are ready.
 /// Build or reindex work on an already-ready generation does not withhold it.
 fn settled_snapshot(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     status: &IndexStatus,
     readiness: WorkspaceReadiness,
 ) -> PreflightSnapshot {
-    let mut snapshot = build_snapshot_with_readiness(workspace, status, readiness);
+    let mut snapshot = build_snapshot_with_readiness(view, status, readiness);
     if snapshot.is_settled() {
-        snapshot.summary = Some(workspace_summary(workspace));
+        snapshot.summary = Some(workspace_summary(view));
     }
     snapshot
 }
 
 pub async fn api_preflight(State(state): State<Arc<AppState>>) -> Response {
-    let (workspace, indexer) = match workspace_and_indexer(&state) {
-        Ok(pair) => pair,
-        Err(response) => return *response,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
+        Err(e) => return err_state(&e),
     };
     // Semantic reads hit sqlite + the model resolver touches the filesystem,
     // so do the whole derivation on the blocking pool.
     match run_blocking("preflight", move || {
-        let readiness = workspace.readiness();
-        settled_snapshot(&workspace, &indexer.snapshot(), readiness)
+        let readiness = view.readiness();
+        settled_snapshot(&view, &view.index_status(), readiness)
     })
     .await
     {
@@ -439,14 +401,18 @@ async fn index_decision(state: &Arc<AppState>, choice: &str) -> Response {
             format!("unknown choice {choice:?} for pre-flight step \"index\""),
         );
     }
-    let (workspace, indexer) = match workspace_and_indexer(state) {
-        Ok(pair) => pair,
-        Err(response) => return *response,
+    let indexer = match state.try_indexer() {
+        Ok(indexer) => indexer,
+        Err(e) => return err_state(&e),
+    };
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
+        Err(e) => return err_state(&e),
     };
     indexer.request_rebuild();
     match run_blocking("preflight decision", move || {
-        let readiness = workspace.readiness();
-        settled_snapshot(&workspace, &indexer.snapshot(), readiness)
+        let readiness = view.readiness();
+        settled_snapshot(&view, &view.index_status(), readiness)
     })
     .await
     {
@@ -462,9 +428,13 @@ async fn index_decision(state: &Arc<AppState>, choice: &str) -> Response {
 /// of the snapshot entirely.
 #[cfg(feature = "embeddings")]
 async fn model_decision(state: &Arc<AppState>, choice: &str) -> Response {
-    let (workspace, indexer) = match workspace_and_indexer(state) {
-        Ok(pair) => pair,
-        Err(response) => return *response,
+    let workspace = match state.try_workspace() {
+        Ok(workspace) => workspace,
+        Err(e) => return err_state(&e),
+    };
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
+        Err(e) => return err_state(&e),
     };
     let choice = choice.to_owned();
     // The blocking closure carries its error as `Box<Response>` so the
@@ -504,8 +474,8 @@ async fn model_decision(state: &Arc<AppState>, choice: &str) -> Response {
                     )));
                 }
             }
-            let readiness = workspace.readiness();
-            Ok(settled_snapshot(&workspace, &indexer.snapshot(), readiness))
+            let readiness = view.readiness();
+            Ok(settled_snapshot(&view, &view.index_status(), readiness))
         },
     )
     .await
@@ -565,7 +535,12 @@ mod tests {
     /// N+1 takes a different lock file entirely and cannot contend with attempt
     /// N. A lock failure would also surface as an `Err` from `open_workspace`
     /// and panic on its own message, never as another silent degraded draw.
-    fn workspace() -> (TempDir, TempDir, Arc<chan_workspace::Workspace>) {
+    fn workspace() -> (
+        TempDir,
+        TempDir,
+        Arc<chan_workspace::Workspace>,
+        WorkspaceReadView,
+    ) {
         for _ in 1..SETTLED_OPEN_ATTEMPTS {
             let opened = open_workspace_once();
             if opened.2.readiness().is_ready() {
@@ -583,13 +558,23 @@ mod tests {
         last
     }
 
-    fn open_workspace_once() -> (TempDir, TempDir, Arc<chan_workspace::Workspace>) {
+    /// A fresh workspace, and a view of a tenant of its own over it whose
+    /// indexer does nothing, so no recovery driver is installed.
+    fn open_workspace_once() -> (
+        TempDir,
+        TempDir,
+        Arc<chan_workspace::Workspace>,
+        WorkspaceReadView,
+    ) {
         let cfg = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let ws = lib.open_workspace(root.path()).unwrap();
-        (cfg, root, ws)
+        let view = crate::path_gate::TenantWorkspace::test_over(lib, Arc::clone(&ws))
+            .read_view()
+            .unwrap();
+        (cfg, root, ws, view)
     }
 
     fn idle() -> IndexStatus {
@@ -611,17 +596,9 @@ mod tests {
     }
 
     #[test]
-    fn detect_scm_finds_git_then_none() {
-        let dir = TempDir::new().unwrap();
-        assert_eq!(detect_scm(dir.path()), None);
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
-        assert_eq!(detect_scm(dir.path()).as_deref(), Some("git"));
-    }
-
-    #[test]
     fn summary_reflects_a_fresh_workspace() {
-        let (_c, _r, ws) = workspace();
-        let s = workspace_summary(&ws);
+        let (_c, _r, _ws, view) = workspace();
+        let s = workspace_summary(&view);
         // Fresh workspace defaults: semantic off, reports ON,
         // no VCS in the tempdir root.
         assert!(!s.semantic_enabled);
@@ -633,15 +610,15 @@ mod tests {
     fn build_snapshot_leaves_summary_for_the_handler() {
         // The route handler attaches the summary once ready; the gate logic
         // leaves it empty so phase and lock derivation stay independent.
-        let (_c, _r, ws) = workspace();
-        let snap = build_snapshot(&ws, &idle());
+        let (_c, _r, _ws, view) = workspace();
+        let snap = build_snapshot(&view, &idle());
         assert!(snap.summary.is_none());
     }
 
     #[test]
     fn settled_snapshot_attaches_the_summary_only_when_settled() {
-        let (_c, _r, ws) = workspace();
-        assert!(settled_snapshot(&ws, &idle(), ws.readiness())
+        let (_c, _r, ws, view) = workspace();
+        assert!(settled_snapshot(&view, &idle(), ws.readiness())
             .summary
             .is_some());
         // Build work on a ready generation is settled (`is_settled` does not
@@ -651,7 +628,7 @@ mod tests {
             total: 10,
             file: "a.md".into(),
         };
-        assert!(settled_snapshot(&ws, &building, ws.readiness())
+        assert!(settled_snapshot(&view, &building, ws.readiness())
             .summary
             .is_some());
         // A failed index reports phase Failed, which is not settled, so the
@@ -659,7 +636,7 @@ mod tests {
         let failed = IndexStatus::Error {
             message: "boom".into(),
         };
-        let snap = settled_snapshot(&ws, &failed, ws.readiness());
+        let snap = settled_snapshot(&view, &failed, ws.readiness());
         assert_eq!(snap.phase, Phase::Failed);
         assert!(snap.summary.is_none());
     }
@@ -670,9 +647,9 @@ mod tests {
         // reports phase Ready / locked:false, so the SPA is usable at once and
         // the build's progress surfaces through the carousel +
         // /api/index/status, not the boot overlay.
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, _ws, view) = workspace();
         let snap = build_snapshot(
-            &ws,
+            &view,
             &IndexStatus::Building {
                 current: 3,
                 total: 10,
@@ -691,11 +668,11 @@ mod tests {
     #[test]
     fn recovery_with_a_claimant_does_not_lock_the_workspace() {
         // Claimed recovery is reported by readiness and the pending index step without locking file, terminal, or editor use.
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, ws, view) = workspace();
         ws.set_recovery_driver(Arc::new(RecordingDriver));
         ws.request_recovery(chan_workspace::RecoveryAction::Reconcile);
 
-        let snap = build_snapshot(&ws, &idle());
+        let snap = build_snapshot(&view, &idle());
 
         assert_eq!(snap.phase, Phase::Ready);
         assert!(
@@ -726,15 +703,15 @@ mod tests {
     #[test]
     fn a_stall_and_a_running_pass_never_collapse_together() {
         // Identical non-ready index states need different outcomes depending on whether a driver claimed the pass. Assert both phase and lock state so a stalled pass cannot look like progressing recovery.
-        let (_c1, _r1, running) = workspace();
+        let (_c1, _r1, running, running_view) = workspace();
         running.set_recovery_driver(Arc::new(RecordingDriver));
         running.request_recovery(chan_workspace::RecoveryAction::Reconcile);
 
-        let (_c2, _r2, stalled) = workspace();
+        let (_c2, _r2, stalled, stalled_view) = workspace();
         stalled.request_recovery(chan_workspace::RecoveryAction::Reconcile);
 
-        let running_snap = build_snapshot(&running, &idle());
-        let stalled_snap = build_snapshot(&stalled, &idle());
+        let running_snap = build_snapshot(&running_view, &idle());
+        let stalled_snap = build_snapshot(&stalled_view, &idle());
 
         // Same readiness tag, same index status: the claimant is the only
         // variable, so anything that differs below differs BECAUSE of it.
@@ -770,14 +747,14 @@ mod tests {
         // with the recovery still stalled and no decision offered. It must be
         // distinguishable from the running case above -- same readiness, same
         // index status, different step -- and carry the rebuild choice.
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, ws, view) = workspace();
         ws.request_recovery(chan_workspace::RecoveryAction::Reconcile);
         assert!(
             ws.recovery_is_unowned(),
             "no driver installed, so the pass has nothing to claim it"
         );
 
-        let snap = build_snapshot(&ws, &idle());
+        let snap = build_snapshot(&view, &idle());
 
         assert_eq!(snap.phase, Phase::NeedsDecision);
         assert_eq!(
@@ -802,17 +779,17 @@ mod tests {
         // The stall report keys on there being no claimant, not on the pass
         // itself, so it must disappear the moment a driver takes ownership
         // while the pass is still pending.
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, ws, view) = workspace();
         ws.request_recovery(chan_workspace::RecoveryAction::Reconcile);
         assert_eq!(
-            build_snapshot(&ws, &idle()).phase,
+            build_snapshot(&view, &idle()).phase,
             Phase::NeedsDecision,
             "unowned pass must report as a decision before a driver exists"
         );
 
         ws.set_recovery_driver(Arc::new(RecordingDriver));
 
-        let snap = build_snapshot(&ws, &idle());
+        let snap = build_snapshot(&view, &idle());
         assert_eq!(snap.phase, Phase::Ready);
         assert!(
             !snap.locked,
@@ -833,7 +810,7 @@ mod tests {
         // pass that `a_stalled_recovery_is_reported_and_offers_a_way_out`
         // parks on a bare workspace has a claimant here, so the route never
         // offers the stall decision.
-        let (cfg, root, ws) = workspace();
+        let (cfg, root, ws, _view) = workspace();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         let state = Arc::new(crate::state::test_support::workspace_app_state(
             lib,
@@ -867,10 +844,10 @@ mod tests {
         // `phase == Ready` does not mean claimed recovery has finished, so
         // the onboarding summary needs its own gate. A claimed pass is unlocked
         // but NOT settled; the same workspace with no pass is both.
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, ws, view) = workspace();
         ws.set_recovery_driver(Arc::new(RecordingDriver));
         ws.request_recovery(chan_workspace::RecoveryAction::Reconcile);
-        let during = build_snapshot(&ws, &idle());
+        let during = build_snapshot(&view, &idle());
         assert_eq!(during.phase, Phase::Ready);
         assert!(!during.locked);
         assert!(
@@ -878,8 +855,8 @@ mod tests {
             "a rebuild in flight is unlocked, not finished: indexed_docs is mid-pass here"
         );
 
-        let (_c2, _r2, quiet) = workspace();
-        let after = build_snapshot(&quiet, &idle());
+        let (_c2, _r2, _quiet, quiet_view) = workspace();
+        let after = build_snapshot(&quiet_view, &idle());
         assert!(after.is_settled());
     }
 
@@ -936,11 +913,11 @@ mod tests {
 
     #[test]
     fn reindexing_keeps_preflight_unlocked() {
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, _ws, view) = workspace();
         // End-to-end through build_snapshot: a fresh BM25 workspace whose
         // status reads Reindexing must report phase Ready / locked:false.
         let snap = build_snapshot(
-            &ws,
+            &view,
             &IndexStatus::Reindexing {
                 file: "n.md".into(),
             },
@@ -956,10 +933,10 @@ mod tests {
 
     #[test]
     fn idle_bm25_workspace_is_ready_unlocked() {
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, _ws, view) = workspace();
         // A fresh workspace defaults to BM25 (semantic off), so there is
         // no model step and an idle index means ready at once.
-        let snap = build_snapshot(&ws, &idle());
+        let snap = build_snapshot(&view, &idle());
         assert_eq!(snap.phase, Phase::Ready);
         assert!(!snap.locked);
         assert!(
@@ -973,9 +950,9 @@ mod tests {
     fn index_error_fails_with_message() {
         // A failed index is reported, not a decision: the window opens and
         // the step and the error say what failed.
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, _ws, view) = workspace();
         let snap = build_snapshot(
-            &ws,
+            &view,
             &IndexStatus::Error {
                 message: "boom".into(),
             },
@@ -1022,10 +999,10 @@ mod tests {
     #[cfg(feature = "embeddings")]
     #[test]
     fn a_failed_index_beside_a_missing_model_offers_the_download() {
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, ws, view) = workspace();
         ws.set_semantic_enabled(true).unwrap();
         let snap = build_snapshot(
-            &ws,
+            &view,
             &IndexStatus::Error {
                 message: "boom".into(),
             },
@@ -1050,13 +1027,13 @@ mod tests {
     #[cfg(feature = "embeddings")]
     #[test]
     fn semantic_enabled_surfaces_a_model_step() {
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, ws, view) = workspace();
         // Enable semantic directly: the HTTP enable route guards on
         // model presence, but the raw setter does not, which is exactly
         // the "enabled but model maybe-missing" state the model step
         // exists for.
         ws.set_semantic_enabled(true).unwrap();
-        let snap = build_snapshot(&ws, &idle());
+        let snap = build_snapshot(&view, &idle());
         let model = snap
             .steps
             .iter()
@@ -1081,12 +1058,12 @@ mod tests {
     #[cfg(feature = "embeddings")]
     #[test]
     fn skip_decision_drops_the_model_step() {
-        let (_c, _r, ws) = workspace();
+        let (_c, _r, ws, view) = workspace();
         ws.set_semantic_enabled(true).unwrap();
         // The "skip" decision flips semantic back off; the model step
         // then drops out entirely and an idle index is ready.
         ws.set_semantic_enabled(false).unwrap();
-        let snap = build_snapshot(&ws, &idle());
+        let snap = build_snapshot(&view, &idle());
         assert!(snap.steps.iter().all(|s| s.id != "model"));
         assert_eq!(snap.phase, Phase::Ready);
     }

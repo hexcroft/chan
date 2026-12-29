@@ -27,9 +27,11 @@ use super::TenantWorkspace;
 use crate::state::StateAccessError;
 
 mod drafts;
+mod indexing;
 mod library;
 mod listing;
 mod maintenance;
+mod preflight;
 mod warnings;
 
 pub(crate) use drafts::DraftSource;

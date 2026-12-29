@@ -11,27 +11,24 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chan_workspace::{
-    fs_ops, EffectiveSearchMode, SearchMode, SearchOpts, TreeEntry, WorkspaceReadiness,
+    EffectiveSearchMode, SearchMode, SearchOpts, TreeEntry, WorkspaceReadiness,
     WorkspaceSearchRequest,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err, err_from, err_state};
+use crate::error::{err, err_from, err_state, refused_read};
 use crate::extract::{Json, Query, Rejection};
-use crate::path_gate::indexer::spine::{
-    parent_dir, IndexingDirectoryState, IndexingStateNode, Mode, Scan,
-};
+use crate::path_gate::indexer::spine::{parent_dir, IndexingDirectoryState, IndexingStateNode};
 use crate::path_gate::indexer::IndexStatus;
 use crate::path_gate::read::WorkspaceReadView;
 use crate::path_gate::{endpoint, Row};
 use crate::routes::blocking_response;
 use crate::state::AppState;
-use crate::stream_bridge::{BridgeSender, StreamBridge};
+use crate::stream_bridge::StreamBridge;
 
 /// Missing-file recovery params. `q` is the complete basename.
 #[derive(Deserialize)]
@@ -352,8 +349,8 @@ pub async fn api_indexing_state(
     RawQuery(query): RawQuery,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let (workspace, indexer) = match state.try_workspace_and_indexer() {
-        Ok(pair) => pair,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(e) => return err_state(&e),
     };
     let mut stream = false;
@@ -367,29 +364,12 @@ pub async fn api_indexing_state(
             _ => {}
         }
     }
-    let scan = indexer.spine.acquire(stream).await;
-    let status = indexer.snapshot();
-    let readiness = workspace.readiness();
+    let scan = view.indexing_scan(stream).await;
+    let status = view.index_status();
+    let readiness = view.readiness();
     if stream {
         let mut bridge = StreamBridge::spawn(state.bulk_transfer.stall_signal(), move |frames| {
-            let result = stream_spine(
-                scan,
-                &workspace,
-                status,
-                readiness,
-                since.as_deref(),
-                frames,
-            );
-            if let Err(error) = result {
-                if !matches!(error, chan_workspace::ChanError::Cancelled) {
-                    let _ = send_event(
-                        frames,
-                        SpineEvent::Error {
-                            error: error.to_string(),
-                        },
-                    );
-                }
-            }
+            scan.stream(status, readiness, since.as_deref(), frames)
         });
         let Some(first) = bridge.first().await else {
             return err(
@@ -404,12 +384,11 @@ pub async fn api_indexing_state(
     }
     let opened = opened_dirs(query.as_deref());
     blocking_response("indexing state", move || {
-        let answer = match scan.load(&workspace, None, |_| Ok(()), |_| Ok(()), || false) {
+        let answer = match scan.nodes(&status, readiness) {
             Ok(answer) => answer,
-            Err(error) => return err_from(&error),
+            Err(refused) => return refused_read(&refused),
         };
-        let (_, current) = current_activity(&workspace, &status, readiness);
-        Json(levels(&answer.snapshot.nodes, &opened, current, readiness)).into_response()
+        Json(levels(answer.nodes(), &opened, answer.current(), readiness)).into_response()
     })
     .await
 }
@@ -454,156 +433,6 @@ fn levels(
     }
 }
 
-/// A batch carries the most recent file, while a scan or recovery can
-/// have no path at all. Neither changes a directory's committed coverage.
-fn activity(status: &IndexStatus, readiness: WorkspaceReadiness) -> (&'static str, Option<&str>) {
-    match status {
-        IndexStatus::Building { file, .. } if file.is_empty() => ("scanning", None),
-        IndexStatus::Building { file, .. } | IndexStatus::Reindexing { file } => (
-            "indexing",
-            fs_ops::is_indexable_text(file).then_some(file.as_str()),
-        ),
-        IndexStatus::Idle {
-            embedding: Some(progress),
-            ..
-        } => (
-            "embedding",
-            progress.file.as_deref().filter(|file| !file.is_empty()),
-        ),
-        IndexStatus::Idle { .. } if !readiness.is_ready() => ("scanning", None),
-        IndexStatus::Idle { .. } => ("idle", None),
-        IndexStatus::Error { .. } => ("error", None),
-    }
-}
-
-/// A watcher can be forgetting a path already gone, or the last file
-/// reported by a slow batch can have vanished since its progress tick.
-fn current_activity<'a>(
-    workspace: &chan_workspace::Workspace,
-    status: &'a IndexStatus,
-    readiness: WorkspaceReadiness,
-) -> (&'static str, Option<&'a str>) {
-    let (stage, file) = activity(status, readiness);
-    let file = file.filter(|path| {
-        workspace.scope_policy().includes(path, false)
-            && matches!(
-                workspace.classify_workspace_path(path),
-                Ok(chan_workspace::WorkspacePath::Regular(_))
-            )
-    });
-    (stage, file)
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum SpineEvent<'a> {
-    Meta {
-        root: &'a str,
-        mode: Mode,
-        activity: &'a str,
-        file: Option<&'a str>,
-    },
-    Nodes {
-        nodes: &'a [IndexingStateNode],
-    },
-    Done {
-        revision: &'a str,
-    },
-    Error {
-        error: String,
-    },
-}
-
-fn send_event(frames: &BridgeSender<Bytes>, event: SpineEvent<'_>) -> chan_workspace::Result<()> {
-    let mut line = serde_json::to_vec(&event)
-        .map_err(|e| chan_workspace::ChanError::Io(format!("indexing stream: {e}")))?;
-    line.push(b'\n');
-    if !frames.send(Bytes::from(line)) {
-        return Err(chan_workspace::ChanError::Cancelled);
-    }
-    Ok(())
-}
-
-fn stream_spine(
-    scan: Scan,
-    workspace: &chan_workspace::Workspace,
-    status: IndexStatus,
-    readiness: WorkspaceReadiness,
-    since: Option<&str>,
-    frames: &BridgeSender<Bytes>,
-) -> chan_workspace::Result<()> {
-    const BATCH: usize = 128;
-    let (activity, file) = current_activity(workspace, &status, readiness);
-    let mut pending = Vec::with_capacity(BATCH);
-    let flush = |batch: &mut Vec<IndexingStateNode>| -> chan_workspace::Result<()> {
-        if !batch.is_empty() {
-            send_event(frames, SpineEvent::Nodes { nodes: batch })?;
-            batch.clear();
-        }
-        Ok(())
-    };
-    let mut seen = 0;
-    let mut last = std::time::Instant::now();
-    let answer = scan.load(
-        workspace,
-        since,
-        |mode| {
-            send_event(
-                frames,
-                SpineEvent::Meta {
-                    root: "",
-                    mode,
-                    activity,
-                    file,
-                },
-            )
-        },
-        |path| {
-            let Some(path) = path else {
-                return flush(&mut pending);
-            };
-            pending.push(IndexingStateNode::pending(path.to_owned()));
-            seen += 1;
-            if seen <= 2
-                || pending.len() == BATCH
-                || last.elapsed() >= std::time::Duration::from_millis(50)
-            {
-                flush(&mut pending)?;
-                last = std::time::Instant::now();
-            }
-            Ok(())
-        },
-        || frames.is_closed(),
-    )?;
-    flush(&mut pending)?;
-    if answer.mode != Mode::Unchanged {
-        for (i, node) in answer.snapshot.nodes.iter().enumerate() {
-            if frames.is_closed() {
-                return Err(chan_workspace::ChanError::Cancelled);
-            }
-            if answer.mode == Mode::Patch
-                && answer.previous.as_ref().and_then(|old| old.nodes.get(i)) == Some(node)
-            {
-                continue;
-            }
-            if seen > 0 && node.children_count == 0 && node.indexable_files == 0 {
-                continue;
-            }
-            pending.push(node.clone());
-            if pending.len() == BATCH {
-                flush(&mut pending)?;
-            }
-        }
-        flush(&mut pending)?;
-    }
-    send_event(
-        frames,
-        SpineEvent::Done {
-            revision: &answer.snapshot.revision,
-        },
-    )
-}
-
 /// Trigger a full reindex of the workspace (search + graph). Routed
 /// through the background indexer's coordinator so the request
 /// coalesces with anything already queued and the status
@@ -630,6 +459,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
+    use chan_workspace::fs_ops;
     use tempfile::TempDir;
     use tower::ServiceExt;
 
@@ -721,9 +551,10 @@ mod tests {
         )
     }
 
+    /// The file an activity identifies, or none, decides which directories
+    /// read as indexing; the committed coverage of the others stands.
     #[test]
     fn indexing_state_keeps_coverage_when_no_file_identifies_the_activity() {
-        use crate::path_gate::indexer::EmbedProgress;
         let entries = vec![
             tree_entry("notes", true),
             tree_entry("notes/current.md", false),
@@ -732,41 +563,8 @@ mod tests {
             tree_entry("assets", true),
             tree_entry("assets/logo.png", false),
         ];
-        let embed = |file| IndexStatus::Idle {
-            indexed_docs: 2,
-            indexed_vectors: 0,
-            model: String::new(),
-            embedding: Some(EmbedProgress {
-                done: 1,
-                total: 2,
-                file,
-            }),
-        };
         let current = "notes/current.md";
-        for (status, phase, file) in [
-            (
-                IndexStatus::Building {
-                    current: 0,
-                    total: 0,
-                    file: String::new(),
-                },
-                "scanning",
-                None,
-            ),
-            (
-                IndexStatus::Reindexing {
-                    file: current.into(),
-                },
-                "indexing",
-                Some(current),
-            ),
-            (embed(Some(current.into())), "embedding", Some(current)),
-            (embed(None), "embedding", None),
-        ] {
-            assert_eq!(
-                activity(&status, WorkspaceReadiness::default()),
-                (phase, file)
-            );
+        for file in [None, Some(current)] {
             let response = build_indexing_state(&entries, &[current, "notes2/done.txt"], file, &[]);
             let state = if file.is_some() {
                 IndexingDirectoryState::Indexing
