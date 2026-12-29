@@ -38,18 +38,20 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chan_workspace::{
-    normalize_graph_edges, resolve_link_target as resolve_link_dst, CocomoSummary, EdgeKind,
-    FileClass, LinkSpellings, PathClass, PathPermission, ReportFileBucket, ReportFileStats,
-    WorkspacePath,
+    normalize_graph_edges, CocomoSummary, EdgeKind, FileClass, PathClass, PathPermission,
+    ReportFileBucket, ReportFileStats,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err, err_code, err_from, err_state};
+use crate::error::{err, err_code, err_from, err_state, refused_read};
 use crate::extract::{Path as AxumPath, Query};
-use crate::path_gate::read::build_fs_graph;
+#[cfg(test)]
+use crate::path_gate::read::{path_reads, tree_walks};
+use crate::path_gate::read::{LanguagePage, ReadRefused, ReportScope, TreeWalk, WorkspaceReadView};
+use crate::path_gate::TenantWorkspace;
 use crate::routes::blocking_response;
 use crate::routes::fs_graph::FsGraphScope;
-use crate::state::AppState;
+use crate::state::{AppState, StateAccessError};
 
 #[derive(Deserialize)]
 pub struct LinkTargetsParams {
@@ -133,18 +135,15 @@ pub async fn api_link_targets(
     State(state): State<Arc<AppState>>,
     Query(p): Query<LinkTargetsParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    blocking_response("link targets", move || api_link_targets_sync(workspace, p)).await
+    blocking_response("link targets", move || api_link_targets_sync(&view, p)).await
 }
 
-fn api_link_targets_sync(
-    workspace: Arc<chan_workspace::Workspace>,
-    p: LinkTargetsParams,
-) -> Response {
-    match workspace.link_targets(&p.q, p.limit) {
+fn api_link_targets_sync(view: &WorkspaceReadView, p: LinkTargetsParams) -> Response {
+    match view.link_targets(&p.q, p.limit) {
         Ok(targets) => Json(targets).into_response(),
         Err(e) => err_from(&e),
     }
@@ -166,20 +165,18 @@ pub async fn api_resolve_link(
     State(state): State<Arc<AppState>>,
     Query(p): Query<ResolveLinkParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    blocking_response("resolve link", move || {
-        match workspace.resolve_link(&p.target) {
-            Some(resolved) => Json(resolved).into_response(),
-            None => err_code(
-                StatusCode::NOT_FOUND,
-                "link target not found".into(),
-                "link_not_found",
-                serde_json::json!({}),
-            ),
-        }
+    blocking_response("resolve link", move || match view.resolve_link(&p.target) {
+        Some(resolved) => Json(resolved).into_response(),
+        None => err_code(
+            StatusCode::NOT_FOUND,
+            "link target not found".into(),
+            "link_not_found",
+            serde_json::json!({}),
+        ),
     })
     .await
 }
@@ -188,19 +185,13 @@ pub async fn api_headings(
     State(state): State<Arc<AppState>>,
     AxumPath(path): AxumPath<String>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    blocking_response("headings", move || {
-        let graph = match workspace.graph() {
-            Ok(g) => g,
-            Err(e) => return err_from(&e),
-        };
-        match graph.headings_of(&path) {
-            Ok(headings) => Json(headings).into_response(),
-            Err(e) => err_from(&e),
-        }
+    blocking_response("headings", move || match view.graph_headings_of(&path) {
+        Ok(headings) => Json(headings).into_response(),
+        Err(e) => err_from(&e),
     })
     .await
 }
@@ -217,27 +208,23 @@ pub async fn api_headings(
 /// shape is `[Edge]` so the frontend can render the link-only
 /// view without a follow-up request.
 pub async fn api_links(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     // Empty while the first index builds (the link-edge walk hits the
     // contended graph DB); the SPA re-fetches once indexing completes.
-    if workspace.is_reindexing() {
+    if view.is_reindexing() {
         return Json(Vec::<chan_workspace::Edge>::new()).into_response();
     }
     blocking_response("links", move || {
-        let graph = match workspace.graph() {
-            Ok(g) => g,
-            Err(e) => return err_from(&e),
-        };
-        let files = match graph.files() {
+        let files = match view.graph_files() {
             Ok(f) => f,
             Err(e) => return err_from(&e),
         };
         let mut edges = Vec::new();
         for f in &files {
-            match graph.neighbors(f) {
+            match view.graph_neighbors(f) {
                 Ok(es) => edges.extend(es.into_iter().filter(|e| matches!(e.kind, EdgeKind::Link))),
                 Err(e) => return err_from(&e),
             }
@@ -300,14 +287,35 @@ enum TreeCoverage {
 enum GraphBuildError {
     Workspace(chan_workspace::ChanError),
     Fs(super::fs_graph::FsGraphError),
+    /// The view the build reads through is no longer its tenant's current
+    /// one: what the final check of one of its trusted reads answered.
+    Stale(StateAccessError),
     Cancelled,
 }
 
 impl GraphBuildError {
+    /// What a trusted read that fails with a workspace error was refused
+    /// with.
+    fn refused(refused: ReadRefused<chan_workspace::ChanError>) -> Self {
+        match refused {
+            ReadRefused::Stale(e) => GraphBuildError::Stale(e),
+            ReadRefused::Failed(e) => GraphBuildError::Workspace(e),
+        }
+    }
+
+    /// What the filesystem graph's read was refused with.
+    fn refused_fs(refused: ReadRefused<super::fs_graph::FsGraphError>) -> Self {
+        match refused {
+            ReadRefused::Stale(e) => GraphBuildError::Stale(e),
+            ReadRefused::Failed(e) => GraphBuildError::Fs(e),
+        }
+    }
+
     fn into_response(self) -> Response {
         match self {
             GraphBuildError::Workspace(e) => err_from(&e),
             GraphBuildError::Fs(e) => e.into_response(),
+            GraphBuildError::Stale(e) => err_state(&e),
             GraphBuildError::Cancelled => err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "graph stream cancelled".into(),
@@ -321,6 +329,7 @@ impl std::fmt::Display for GraphBuildError {
         match self {
             GraphBuildError::Workspace(e) => write!(f, "{e}"),
             GraphBuildError::Fs(e) => write!(f, "{e}"),
+            GraphBuildError::Stale(e) => write!(f, "{e}"),
             GraphBuildError::Cancelled => write!(f, "graph stream cancelled"),
         }
     }
@@ -329,12 +338,6 @@ impl std::fmt::Display for GraphBuildError {
 impl From<chan_workspace::ChanError> for GraphBuildError {
     fn from(value: chan_workspace::ChanError) -> Self {
         GraphBuildError::Workspace(value)
-    }
-}
-
-impl From<super::fs_graph::FsGraphError> for GraphBuildError {
-    fn from(value: super::fs_graph::FsGraphError) -> Self {
-        GraphBuildError::Fs(value)
     }
 }
 
@@ -649,60 +652,10 @@ fn is_image_path(rel: &str) -> bool {
     )
 }
 
-/// The whole-tree walk of one graph load, which the link resolver's file
-/// and directory sets and the folder layer share.
-enum TreeWalk {
-    /// Every regular file and every directory in the workspace's scope,
-    /// workspace-relative POSIX paths. The files are the link resolver's
-    /// universe beside the indexed ones, so a link to any file on disk
-    /// (LICENSE, a `.rs` source, a script) lands on that file instead of a
-    /// ghost. The directories let the graph tell a link to a folder
-    /// (`[notes](../alex/)`) from a ghost and drop its edge, since a folder
-    /// link carries no between-file meaning.
-    Listed {
-        files: std::collections::BTreeSet<String>,
-        dirs: std::collections::BTreeSet<String>,
-    },
-    /// The listing is over the cap. The graph looks each link target that
-    /// is a file up on disk instead (`link_targets_on_disk`). `dirs` holds
-    /// every directory in scope, from `walk_directories`, or is `None` when
-    /// the directories are over the cap too.
-    OverCap {
-        dirs: Option<std::collections::BTreeSet<String>>,
-    },
-    /// The listing failed otherwise. The graph answers with the indexed
-    /// files alone as the resolver's universe and, in workspace scope, no
-    /// tree layer, rather than failing the request.
-    Failed,
-}
-
+/// What a load's whole-tree walk means to its answer. It is kept beside
+/// the wire type it answers with; the walk itself is read through the
+/// view.
 impl TreeWalk {
-    /// Walk the workspace's tree once. Over the listing cap the listing's
-    /// partial result is gone before the directories are walked, so the
-    /// load holds at most one cap's worth of walked paths at a time.
-    fn of(workspace: &chan_workspace::Workspace, cancel: Option<&AtomicBool>) -> Self {
-        #[cfg(test)]
-        tree_walks::record(workspace.root(), tree_walks::Walk::Listing);
-        match workspace.list_tree_filtered_unified_cancelable(cancel) {
-            Ok(entries) => {
-                let mut files = std::collections::BTreeSet::new();
-                let mut dirs = std::collections::BTreeSet::new();
-                for entry in entries {
-                    if entry.is_dir {
-                        dirs.insert(entry.path);
-                    } else {
-                        files.insert(entry.path);
-                    }
-                }
-                TreeWalk::Listed { files, dirs }
-            }
-            Err(chan_workspace::ChanError::ListingTooLarge { .. }) => TreeWalk::OverCap {
-                dirs: walk_directories(workspace, directory_walk_limit(workspace.root()), cancel),
-            },
-            Err(_) => TreeWalk::Failed,
-        }
-    }
-
     /// What the workspace scope's tree layer holds from this walk, when it
     /// is less than the whole listing.
     fn coverage(&self) -> Option<TreeCoverage> {
@@ -712,285 +665,6 @@ impl TreeWalk {
             TreeWalk::OverCap { dirs: None } | TreeWalk::Failed => Some(TreeCoverage::Depth),
         }
     }
-}
-
-/// The bound a graph load gives the directories-only walk of the workspace
-/// at `root`: the listing cap, so that walk holds at most as many paths as
-/// the listing it stands in for.
-#[cfg_attr(
-    not(test),
-    expect(unused_variables, reason = "only a test lowers the bound per root")
-)]
-fn directory_walk_limit(root: &std::path::Path) -> usize {
-    #[cfg(test)]
-    if let Some(limit) = tree_walks::directory_limit(root) {
-        return limit;
-    }
-    chan_workspace::fs_ops::LIST_TREE_LIMIT
-}
-
-/// Every directory in the workspace's scope, workspace-relative POSIX
-/// paths, or `None` once more than `limit` of them arrive.
-///
-/// It takes the walk the whole-tree listing collects
-/// (`walk_workspace_scoped` under the workspace's scope policy) and keeps
-/// its directories, so it reaches exactly the directories the listing
-/// lists: real directories inside the policy (excluded directories,
-/// `.gitignore`), entered only through such directories, on the root's
-/// file system (a mount point is listed and not entered). Each directory's
-/// files are read past in its listing, neither held nor read for metadata,
-/// so the walk holds at most `limit` paths; a graph load passes the
-/// listing cap, which bounds the directories as it bounds the listing.
-fn walk_directories(
-    workspace: &chan_workspace::Workspace,
-    limit: usize,
-    cancel: Option<&AtomicBool>,
-) -> Option<std::collections::BTreeSet<String>> {
-    #[cfg(test)]
-    tree_walks::record(workspace.root(), tree_walks::Walk::Directories);
-    let root = workspace.root();
-    let policy = workspace.scope_policy();
-    let mut dirs = std::collections::BTreeSet::new();
-    for entry in chan_workspace::fs_ops::walk_workspace_scoped(root, &policy) {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return None;
-        }
-        if !entry.file_type().is_dir() {
-            continue;
-        }
-        if dirs.len() >= limit {
-            return None;
-        }
-        if let Ok(rel) = entry.path().strip_prefix(root) {
-            dirs.insert(chan_workspace::fs_ops::rel_path_text(rel));
-        }
-    }
-    Some(dirs)
-}
-
-/// How many whole-tree walks graph loads have taken, as calls of
-/// `TreeWalk::of` and `walk_directories`, per workspace root and kind of
-/// walk, so a test can read the walks of one load, and a lowered bound on
-/// the directories-only walk.
-#[cfg(test)]
-pub(crate) mod tree_walks {
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::{LazyLock, Mutex};
-
-    /// A kind of whole-tree walk.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub(crate) enum Walk {
-        /// The listing of every file and directory in scope.
-        Listing,
-        /// The walk of the directories in scope alone, over the listing cap.
-        Directories,
-    }
-
-    static TAKEN: LazyLock<Mutex<HashMap<(PathBuf, Walk), usize>>> =
-        LazyLock::new(Default::default);
-
-    pub(super) fn record(root: &Path, walk: Walk) {
-        *TAKEN
-            .lock()
-            .unwrap()
-            .entry((root.to_path_buf(), walk))
-            .or_default() += 1;
-    }
-
-    /// The walks of kind `walk` the graph loads of the workspace at `root`
-    /// have taken.
-    pub(crate) fn taken(root: &Path, walk: Walk) -> usize {
-        TAKEN
-            .lock()
-            .unwrap()
-            .get(&(root.to_path_buf(), walk))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    static DIRECTORY_LIMITS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
-        LazyLock::new(Default::default);
-
-    /// A lowered bound on one workspace's directories-only walk, held until
-    /// it is dropped.
-    pub(crate) struct LoweredDirectoryWalk(PathBuf);
-
-    impl Drop for LoweredDirectoryWalk {
-        fn drop(&mut self) {
-            DIRECTORY_LIMITS.lock().unwrap().remove(&self.0);
-        }
-    }
-
-    /// Bound the directories-only walk of the workspace at `root` at `limit`
-    /// directories, in place of the listing cap.
-    pub(crate) fn lower_directory_walk(root: &Path, limit: usize) -> LoweredDirectoryWalk {
-        let previous = DIRECTORY_LIMITS
-            .lock()
-            .unwrap()
-            .insert(root.to_path_buf(), limit);
-        assert!(previous.is_none(), "the directory walk is lowered already");
-        LoweredDirectoryWalk(root.to_path_buf())
-    }
-
-    pub(super) fn directory_limit(root: &Path) -> Option<usize> {
-        DIRECTORY_LIMITS.lock().unwrap().get(root).copied()
-    }
-}
-
-/// What graph loads have read per path, per workspace root and kind of
-/// read, so a test can read what one load paid for each path.
-#[cfg(test)]
-pub(crate) mod path_reads {
-    use std::collections::{BTreeMap, HashMap};
-    use std::path::{Path, PathBuf};
-    use std::sync::{LazyLock, Mutex};
-
-    /// A kind of per-path read.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub(crate) enum Read {
-        /// A node's class, read by `path_class_for_graph`.
-        Class,
-        /// A link target, or a directory above one, looked up on disk by
-        /// `link_targets_on_disk`.
-        Lookup,
-    }
-
-    type Taken = HashMap<(PathBuf, Read), BTreeMap<String, usize>>;
-
-    static TAKEN: LazyLock<Mutex<Taken>> = LazyLock::new(Default::default);
-
-    pub(super) fn record(root: &Path, read: Read, path: &str) {
-        *TAKEN
-            .lock()
-            .unwrap()
-            .entry((root.to_path_buf(), read))
-            .or_default()
-            .entry(path.to_string())
-            .or_default() += 1;
-    }
-
-    /// How many reads of kind `read` the graph loads of the workspace at
-    /// `root` have made of each path.
-    pub(crate) fn taken(root: &Path, read: Read) -> BTreeMap<String, usize> {
-        TAKEN
-            .lock()
-            .unwrap()
-            .get(&(root.to_path_buf(), read))
-            .cloned()
-            .unwrap_or_default()
-    }
-}
-
-/// The link targets in `edges` that are on disk, as `(files,
-/// directories)`, for a graph whose whole-tree listing is over the cap
-/// and lists no file. A target is looked up as the resolver's first
-/// candidate spells it (percent-decoded, workspace-rooted), and only when
-/// that is the walk's own spelling. It is kept as the walk keeps an entry:
-/// every directory above it is one the walk enters, and the target is a
-/// regular file inside the scope policy (excluded directories,
-/// `.gitignore`) or a directory the walk lists.
-///
-/// `walked_dirs` is every directory the walk lists, from the
-/// directories-only walk, and answers for the directories above a target
-/// and for a folder target, so only a file target is statted. Without it
-/// (the directories are over the cap too) each of those directories is
-/// an lstat instead, kept when it is a real directory (a symlinked one
-/// stops it, as the walk follows no symlink) inside the scope policy.
-/// Every lookup goes through the workspace's capability sandbox, so no
-/// `..` or symlink leaves the root.
-///
-/// It finds what the walk would list, with two differences: on a
-/// case-folding volume a wrong-case spelling finds a file the walk lists
-/// under its stored spelling only, and a file inside a mount point inside
-/// the root is found where the walk does not descend. With `walked_dirs`
-/// both hold for the last component only, since the set spells each
-/// directory as the walk does and holds none below a mount point. The
-/// resolver's other candidates match indexed Markdown files only, so an
-/// extensionless link to a text file (`[[todo]]` for `todo.txt`) and a
-/// source-relative spelling of a non-Markdown file stay dropped over the
-/// cap.
-///
-/// Cost: one lstat per distinct link target that is not an indexed file
-/// or a walked directory, on every graph load over the cap, and without
-/// `walked_dirs` one per distinct directory above those targets too.
-/// Under the cap the walk's sets answer and nothing is statted.
-fn link_targets_on_disk(
-    workspace: &chan_workspace::Workspace,
-    edges: &[chan_workspace::Edge],
-    indexed: &std::collections::BTreeSet<&str>,
-    walked_dirs: Option<&std::collections::BTreeSet<String>>,
-) -> (
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeSet<String>,
-) {
-    let policy = workspace.scope_policy();
-    // Without the walked directories, each directory above a target is
-    // read once per call. The walk reaches an entry only through real
-    // directories its scope keeps.
-    let mut ancestors = std::collections::HashMap::new();
-    let mut walk_descends = |dir: &str| -> bool {
-        if let Some(walked) = walked_dirs {
-            return walked.contains(dir);
-        }
-        if let Some(&descends) = ancestors.get(dir) {
-            return descends;
-        }
-        #[cfg(test)]
-        path_reads::record(workspace.root(), path_reads::Read::Lookup, dir);
-        let real_dir = matches!(
-            workspace.classify_workspace_path(dir),
-            Ok(WorkspacePath::Directory(_))
-        );
-        let descends = real_dir && policy.includes(dir, true);
-        ancestors.insert(dir.to_string(), descends);
-        descends
-    };
-    let no_files = std::collections::BTreeSet::<&str>::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut files = std::collections::BTreeSet::new();
-    let mut dirs = std::collections::BTreeSet::new();
-    for edge in edges {
-        if !matches!(edge.kind, EdgeKind::Link) {
-            continue;
-        }
-        // With no file to match, the resolver answers the decoded target.
-        let decoded = resolve_link_dst(&edge.src, &edge.dst, &no_files);
-        let target = decoded.trim_start_matches('/');
-        if indexed.contains(target) || !seen.insert(target.to_string()) {
-            continue;
-        }
-        let walk_spelling = chan_workspace::fs_ops::validate_rel(target)
-            .ok()
-            .map(|rel| chan_workspace::fs_ops::rel_path_text(&rel));
-        if walk_spelling.as_deref() != Some(target) {
-            continue;
-        }
-        if !target
-            .match_indices('/')
-            .all(|(at, _)| walk_descends(&target[..at]))
-        {
-            continue;
-        }
-        if walked_dirs.is_some_and(|walked| walked.contains(target)) {
-            dirs.insert(target.to_string());
-            continue;
-        }
-        #[cfg(test)]
-        path_reads::record(workspace.root(), path_reads::Read::Lookup, target);
-        match workspace.classify_workspace_path(target) {
-            Ok(WorkspacePath::Regular(_)) if policy.includes(target, false) => {
-                files.insert(target.to_string());
-            }
-            Ok(WorkspacePath::Directory(_))
-                if walked_dirs.is_none() && policy.includes(target, true) =>
-            {
-                dirs.insert(target.to_string());
-            }
-            _ => {}
-        }
-    }
-    (files, dirs)
 }
 
 /// Image subset of the load's disk files. Kept as its own predicate so
@@ -1009,8 +683,8 @@ fn image_subset(
 
 /// True only for regular files in the workspace root. Sidecar drafts use a
 /// separate capability and have no content-graph nodes before promotion.
-fn indexed_file_exists(workspace: &chan_workspace::Workspace, rel: &str) -> bool {
-    workspace.exists(rel)
+fn indexed_file_exists(view: &WorkspaceReadView, rel: &str) -> bool {
+    view.exists(rel)
 }
 
 fn language_node_id(language: &str) -> String {
@@ -1222,29 +896,26 @@ fn build_language_detail(
 /// Detail builder for the HTTP handler: the file set comes from the
 /// caller's snapshot, then a scoped report over exactly that set
 /// supplies the rows and the COCOMO summary, so the estimate is
-/// chan-report's own computation over the language's paths. Both
-/// `workspace.report()` and `workspace.report_for_files()` return
-/// maintained roll-up snapshots of the workspace index; they are two
-/// separate maintained roll-ups, not one atomic snapshot across the
-/// two calls.
+/// chan-report's own computation over the language's paths. Both the
+/// whole report and the report over a file set are maintained roll-up
+/// snapshots of the workspace index; they are two separate maintained
+/// roll-ups, not one atomic snapshot across the two reads. `None` when
+/// the read has no report, which a read over a file set always has.
 fn language_detail_scoped(
-    workspace: &chan_workspace::Workspace,
+    tenant: &TenantWorkspace,
+    view: &WorkspaceReadView,
     files: &[ReportFileStats],
     language: &str,
     cancel: Option<&AtomicBool>,
-) -> chan_workspace::Result<LanguageDetailResponse> {
+) -> Result<Option<LanguageDetailResponse>, ReadRefused<chan_workspace::ChanError>> {
     let filter = language.to_lowercase();
     let paths: Vec<String> = files
         .iter()
         .filter(|f| !f.language.trim().is_empty() && language_matches(&f.language, &filter))
         .map(|f| f.path.clone())
         .collect();
-    let scoped = workspace.report_for_files_cancelable(&paths, cancel)?;
-    Ok(build_language_detail(
-        &scoped.files,
-        language,
-        scoped.cocomo,
-    ))
+    let scoped = tenant.maintained_report(view, ReportScope::Files(&paths), cancel)?;
+    Ok(scoped.map(|scoped| build_language_detail(&scoped.files, language, scoped.cocomo)))
 }
 
 fn graph_scope_path(p: &GraphParams) -> &str {
@@ -1254,10 +925,14 @@ fn graph_scope_path(p: &GraphParams) -> &str {
     }
 }
 
-fn path_class_for_graph(workspace: &chan_workspace::Workspace, path: &str) -> Option<PathClass> {
-    #[cfg(test)]
-    path_reads::record(workspace.root(), path_reads::Read::Class, path);
-    chan_workspace::fs_ops::classify_path(workspace.root(), path).ok()
+/// The class on disk of the node at each of `paths`, in their order: one
+/// read through the view for the whole list, with one final check.
+fn path_classes_for_graph<'p>(
+    view: &WorkspaceReadView,
+    paths: impl IntoIterator<Item = &'p String>,
+) -> Result<Vec<Option<PathClass>>, GraphBuildError> {
+    view.graph_path_classes(paths.into_iter().map(String::as_str))
+        .map_err(GraphBuildError::Stale)
 }
 
 /// Should a per-file emit at `path` survive the
@@ -1340,8 +1015,13 @@ fn contains_edge_key(source: &str, target: &str) -> (String, String, &'static st
 /// edges accumulated so far -- so the contains-edge dedup sees the
 /// filesystem-layer edges pushed before the tree pass -- and dies
 /// with the ctx.
+///
+/// A merge learns one path at a time which nodes it classifies, so each
+/// class is its own read through the view, with the view's final check;
+/// the first such read to find the view no longer current ends the merge
+/// with that answer.
 struct TreeMergeCtx<'a> {
-    workspace: &'a chan_workspace::Workspace,
+    view: &'a WorkspaceReadView,
     report_buckets: &'a std::collections::HashMap<String, ReportFileBucket>,
     nodes: &'a mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &'a mut Vec<GraphEdgeView>,
@@ -1350,7 +1030,7 @@ struct TreeMergeCtx<'a> {
 
 impl<'a> TreeMergeCtx<'a> {
     fn new(
-        workspace: &'a chan_workspace::Workspace,
+        view: &'a WorkspaceReadView,
         report_buckets: &'a std::collections::HashMap<String, ReportFileBucket>,
         nodes: &'a mut std::collections::BTreeMap<String, GraphNodeView>,
         edges: &'a mut Vec<GraphEdgeView>,
@@ -1360,7 +1040,7 @@ impl<'a> TreeMergeCtx<'a> {
             .map(|edge| (edge.source.clone(), edge.target.clone(), edge.kind))
             .collect();
         Self {
-            workspace,
+            view,
             report_buckets,
             nodes,
             edges,
@@ -1395,7 +1075,7 @@ impl<'a> TreeMergeCtx<'a> {
     /// draws only as a symlink's target has no edge from its parent, so the
     /// pass goes on above it. A folder is classified only when its node is
     /// new or has no class yet, since merging keeps a class it has.
-    fn ensure_directory_path(&mut self, path: &str) {
+    fn ensure_directory_path(&mut self, path: &str) -> Result<(), StateAccessError> {
         let clean = path.trim_matches('/');
         let id = directory_node_id(clean);
         let classified = matches!(
@@ -1414,13 +1094,13 @@ impl<'a> TreeMergeCtx<'a> {
                     .contains(&contains_edge_key(&directory_node_id(parent), &id)),
             };
             if joined {
-                return;
+                return Ok(());
             }
         }
         let path_class = if classified {
             None
         } else {
-            path_class_for_graph(self.workspace, clean)
+            self.view.graph_path_class(clean)?
         };
         merge_directory_node(
             self.nodes,
@@ -1432,31 +1112,32 @@ impl<'a> TreeMergeCtx<'a> {
             0,
         );
         let Some(parent) = parent else {
-            return;
+            return Ok(());
         };
-        self.ensure_directory_path(&parent);
+        self.ensure_directory_path(&parent)?;
         self.push_contains_edge(directory_node_id(&parent), id);
+        Ok(())
     }
 
     /// Merge a node for the file at `path`. A node the graph holds already
     /// keeps its kind and class and gains only the report bucket it lacks,
     /// so nothing is classified for it.
-    fn merge_tree_file_node(&mut self, path: &str) {
+    fn merge_tree_file_node(&mut self, path: &str) -> Result<(), StateAccessError> {
         let media = is_media_graph_path(path);
         match self.nodes.get_mut(path) {
             Some(GraphNodeView::File { bucket, .. }) if !media => {
                 if bucket.is_none() {
                     *bucket = self.report_buckets.get(path).cloned();
                 }
-                return;
+                return Ok(());
             }
-            Some(_) => return,
+            Some(_) => return Ok(()),
             None => {}
         }
 
         let id = path.to_string();
         let label = file_label(path);
-        let path_class = path_class_for_graph(self.workspace, path);
+        let path_class = self.view.graph_path_class(path)?;
         let node = if media {
             GraphNodeView::Media {
                 id: id.clone(),
@@ -1477,22 +1158,23 @@ impl<'a> TreeMergeCtx<'a> {
             }
         };
         self.nodes.insert(id, node);
+        Ok(())
     }
 
-    fn merge_tree_entry(&mut self, path: &str, is_dir: bool) {
+    fn merge_tree_entry(&mut self, path: &str, is_dir: bool) -> Result<(), StateAccessError> {
         let path = path.trim_matches('/');
         if path.is_empty() {
-            self.ensure_directory_path("");
-            return;
+            return self.ensure_directory_path("");
         }
         let parent = parent_directory(path);
-        self.ensure_directory_path(&parent);
+        self.ensure_directory_path(&parent)?;
         if is_dir {
-            self.ensure_directory_path(path);
+            self.ensure_directory_path(path)?;
         } else {
-            self.merge_tree_file_node(path);
+            self.merge_tree_file_node(path)?;
             self.push_contains_edge(directory_node_id(&parent), path.to_string());
         }
+        Ok(())
     }
 
     /// Merge the root and then `entries`, each a path and whether it is a
@@ -1506,15 +1188,15 @@ impl<'a> TreeMergeCtx<'a> {
     fn merge_tree_entries<'e>(
         &mut self,
         entries: impl IntoIterator<Item = (&'e str, bool)>,
-    ) -> Vec<String> {
-        self.ensure_directory_path("");
+    ) -> Result<Vec<String>, StateAccessError> {
+        self.ensure_directory_path("")?;
         let mut blocked_dirs: Vec<String> = Vec::new();
         for (entry_path, is_dir) in entries {
             let entry_path = entry_path.trim_matches('/');
             if is_below_any(&blocked_dirs, entry_path) {
                 continue;
             }
-            self.merge_tree_entry(entry_path, is_dir);
+            self.merge_tree_entry(entry_path, is_dir)?;
             if is_dir
                 && matches!(
                     self.nodes.get(&directory_node_id(entry_path)),
@@ -1527,7 +1209,7 @@ impl<'a> TreeMergeCtx<'a> {
                 blocked_dirs.push(entry_path.to_string());
             }
         }
-        blocked_dirs
+        Ok(blocked_dirs)
     }
 
     /// Over the listing cap, where the walk lists directories alone: join
@@ -1543,16 +1225,17 @@ impl<'a> TreeMergeCtx<'a> {
         &mut self,
         dirs: &std::collections::BTreeSet<String>,
         blocked_dirs: &[String],
-    ) {
+    ) -> Result<(), StateAccessError> {
         for path in self.held_file_paths() {
             if path.is_empty() || is_below_any(blocked_dirs, &path) {
                 continue;
             }
             let parent = parent_directory(&path);
             if parent.is_empty() || dirs.contains(&parent) {
-                self.merge_tree_entry(&path, false);
+                self.merge_tree_entry(&path, false)?;
             }
         }
+        Ok(())
     }
 
     /// The paths of the files the graph holds and does not mark missing,
@@ -1604,13 +1287,13 @@ fn in_path_order<'a>(
 }
 
 fn merge_unified_tree_layer(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     p: &GraphParams,
     walk: &TreeWalk,
     nodes: &mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &mut Vec<GraphEdgeView>,
     report_buckets: &std::collections::HashMap<String, ReportFileBucket>,
-) {
+) -> Result<(), StateAccessError> {
     // Filtered walks, the load's whole-tree walk or a subtree's, so the
     // semantic graph's tree layer excludes the same blocklist dirs
     // (`node_modules/`, `target/`, ...) the index, the File Browser spine,
@@ -1620,43 +1303,44 @@ fn merge_unified_tree_layer(
     match p.scope {
         GraphScope::Workspace => match walk {
             TreeWalk::Listed { files, dirs } => {
-                let mut ctx = TreeMergeCtx::new(workspace, report_buckets, nodes, edges);
-                ctx.merge_tree_entries(in_path_order(dirs, files));
+                let mut ctx = TreeMergeCtx::new(view, report_buckets, nodes, edges);
+                ctx.merge_tree_entries(in_path_order(dirs, files))?;
             }
             TreeWalk::OverCap { dirs: Some(dirs) } => {
-                let mut ctx = TreeMergeCtx::new(workspace, report_buckets, nodes, edges);
+                let mut ctx = TreeMergeCtx::new(view, report_buckets, nodes, edges);
                 let blocked_dirs =
-                    ctx.merge_tree_entries(dirs.iter().map(|dir| (dir.as_str(), true)));
-                ctx.spine_held_files(dirs, &blocked_dirs);
+                    ctx.merge_tree_entries(dirs.iter().map(|dir| (dir.as_str(), true)))?;
+                ctx.spine_held_files(dirs, &blocked_dirs)?;
             }
             TreeWalk::OverCap { dirs: None } | TreeWalk::Failed => {}
         },
         GraphScope::Directory | GraphScope::File => {
-            merge_subtree_layer(workspace, p, nodes, edges, report_buckets)
+            merge_subtree_layer(view, p, nodes, edges, report_buckets)?
         }
     }
+    Ok(())
 }
 
 /// The tree layer of a directory or file scope: the scoped subtree's own
 /// walk, then every file node anchored to its folders.
 fn merge_subtree_layer(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     p: &GraphParams,
     nodes: &mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &mut Vec<GraphEdgeView>,
     report_buckets: &std::collections::HashMap<String, ReportFileBucket>,
-) {
-    let Ok(mut entries) = workspace.list_tree_prefix_filtered_unified(graph_scope_path(p)) else {
-        return;
+) -> Result<(), StateAccessError> {
+    let Ok(mut entries) = view.list_tree_prefix_filtered_unified(graph_scope_path(p)) else {
+        return Ok(());
     };
     entries.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let mut ctx = TreeMergeCtx::new(workspace, report_buckets, nodes, edges);
+    let mut ctx = TreeMergeCtx::new(view, report_buckets, nodes, edges);
     ctx.merge_tree_entries(
         entries
             .iter()
             .map(|entry| (entry.path.as_str(), entry.is_dir)),
-    );
+    )?;
 
     // Anchor every file the graph holds to its folder chain. In directory
     // and file scope the file nodes are seeded workspace-wide (a node per
@@ -1680,37 +1364,45 @@ fn merge_subtree_layer(
             continue;
         }
         let parent = parent_directory(&path);
-        ctx.ensure_directory_path(&parent);
+        ctx.ensure_directory_path(&parent)?;
         ctx.push_contains_edge(directory_node_id(&parent), path);
     }
+    Ok(())
 }
 
 #[cfg(test)]
 fn merge_filesystem_layer(
-    workspace: &chan_workspace::Workspace,
+    tenant: &TenantWorkspace,
+    view: &WorkspaceReadView,
     p: &GraphParams,
     nodes: &mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &mut Vec<GraphEdgeView>,
-) -> Result<(), super::fs_graph::FsGraphError> {
-    let report_buckets = report_buckets_for_graph(workspace.report().ok().as_ref());
-    let walk = TreeWalk::of(workspace, None);
-    merge_filesystem_layer_with_buckets(workspace, p, &walk, nodes, edges, &report_buckets)
+) -> Result<(), GraphBuildError> {
+    let report = tenant
+        .maintained_report(view, ReportScope::Whole, None)
+        .ok()
+        .flatten();
+    let report_buckets = report_buckets_for_graph(report.as_ref());
+    let walk = view.tree_walk(None).map_err(GraphBuildError::Stale)?;
+    merge_filesystem_layer_with_buckets(view, p, &walk, nodes, edges, &report_buckets)
 }
 
 fn merge_filesystem_layer_with_buckets(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     p: &GraphParams,
     walk: &TreeWalk,
     nodes: &mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &mut Vec<GraphEdgeView>,
     report_buckets: &std::collections::HashMap<String, ReportFileBucket>,
-) -> Result<(), super::fs_graph::FsGraphError> {
+) -> Result<(), GraphBuildError> {
     let path = graph_scope_path(p);
     let scope = match p.scope {
         GraphScope::File => FsGraphScope::File,
         GraphScope::Workspace | GraphScope::Directory => FsGraphScope::Directory,
     };
-    let fs_graph = build_fs_graph(workspace, scope, path, p.depth)?;
+    let fs_graph = view
+        .fs_graph(scope, path, p.depth, None, None)
+        .map_err(GraphBuildError::refused_fs)?;
     let mut id_map = std::collections::BTreeMap::new();
     let broken_targets: std::collections::BTreeSet<String> = fs_graph
         .nodes
@@ -1779,7 +1471,8 @@ fn merge_filesystem_layer_with_buckets(
     // then fills in the full public namespace so the semantic graph
     // keeps the same file coverage as the File Browser, regardless
     // of the current visual depth.
-    merge_unified_tree_layer(workspace, p, walk, nodes, edges, report_buckets);
+    merge_unified_tree_layer(view, p, walk, nodes, edges, report_buckets)
+        .map_err(GraphBuildError::Stale)?;
 
     Ok(())
 }
@@ -1944,8 +1637,8 @@ pub async fn api_language_graph(
     State(state): State<Arc<AppState>>,
     Query(p): Query<LanguageGraphParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     // A closed tab can leave the initial report scan running on the
@@ -1953,7 +1646,7 @@ pub async fn api_language_graph(
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelScan(Arc::clone(&cancel));
     blocking_response("language graph", move || {
-        match workspace.reports_enabled() {
+        match view.reports_enabled() {
             Ok(true) => {}
             Ok(false) => return err(StatusCode::CONFLICT, "Code reports are disabled".into()),
             Err(e) => return err_from(&e),
@@ -1966,16 +1659,20 @@ pub async fn api_language_graph(
                 );
             };
             let limit = if p.stats { 25 } else { 128 };
-            let mut matches = match workspace.language_page(
-                &language,
-                &dir,
-                p.offset,
-                limit + 1,
-                Some(&cancel),
-            ) {
-                Ok(rows) => rows,
-                Err(e) => return err_from(&e),
+            let page = LanguagePage {
+                language: &language,
+                dir: &dir,
+                offset: p.offset,
+                limit: limit + 1,
             };
+            let mut matches =
+                match state
+                    .workspace
+                    .maintained_language_page(&view, page, Some(&cancel))
+                {
+                    Ok(rows) => rows,
+                    Err(refused) => return refused_read(&refused),
+                };
             let more = matches.len() > limit;
             matches.truncate(limit);
             let paths = matches.iter().map(|f| f.path.clone()).collect();
@@ -1991,15 +1688,34 @@ pub async fn api_language_graph(
             });
             return Json(LanguageFiles { paths, rows, more }).into_response();
         }
-        let report = match workspace.report_cancelable(Some(&cancel)) {
-            Ok(r) => r,
-            Err(e) => return err_from(&e),
-        };
+        let report =
+            match state
+                .workspace
+                .maintained_report(&view, ReportScope::Whole, Some(&cancel))
+            {
+                Ok(Some(r)) => r,
+                // Only a directory scope can find no report.
+                Ok(None) => {
+                    return err_code(
+                        StatusCode::NOT_FOUND,
+                        "report not found".into(),
+                        "report_not_found",
+                        serde_json::json!({}),
+                    )
+                }
+                Err(refused) => return refused_read(&refused),
+            };
         let mut graph = build_language_graph(&report.files, p.depth, p.language.as_deref());
         if let Some(language) = p.language.as_deref() {
-            match language_detail_scoped(&workspace, &report.files, language, Some(&cancel)) {
-                Ok(detail) => graph.detail = Some(detail),
-                Err(e) => return err_from(&e),
+            match language_detail_scoped(
+                &state.workspace,
+                &view,
+                &report.files,
+                language,
+                Some(&cancel),
+            ) {
+                Ok(detail) => graph.detail = detail,
+                Err(refused) => return refused_read(&refused),
             }
         }
         Json(graph).into_response()
@@ -2012,8 +1728,8 @@ pub async fn api_graph(
     headers: axum::http::HeaderMap,
     Query(q): Query<GraphQuery>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     let stream = query_flag(&q.stream);
@@ -2027,7 +1743,7 @@ pub async fn api_graph(
     // (indexing-state poll + invalidateGraph), so the panel fills in
     // once the build is done rather than hanging now. The empty answer
     // says `gated`, so a client does not keep it as the workspace's graph.
-    if workspace.is_reindexing() {
+    if view.is_reindexing() {
         if stream {
             return empty_graph_stream_response(params).await;
         }
@@ -2042,14 +1758,18 @@ pub async fn api_graph(
     if stream {
         return stream_graph_response(
             state.bulk_transfer.stall_signal(),
-            workspace,
+            state.workspace.clone(),
+            view,
             params,
             accepts_gzip(&headers),
             available,
         )
         .await;
     }
-    blocking_response("graph", move || api_graph_sync(workspace, params)).await
+    blocking_response("graph", move || {
+        api_graph_sync(&state.workspace, &view, params)
+    })
+    .await
 }
 
 /// Whether a request's `Accept-Encoding` takes a gzip answer: its `gzip`
@@ -2216,17 +1936,18 @@ fn graph_ndjson_error_bytes_or_done() -> Bytes {
     }
 }
 
-fn api_graph_sync(workspace: Arc<chan_workspace::Workspace>, p: GraphParams) -> Response {
+fn api_graph_sync(tenant: &TenantWorkspace, view: &WorkspaceReadView, p: GraphParams) -> Response {
     let mut emit = None;
-    match build_graph_view(workspace, p, &mut emit) {
-        Ok(view) => Json(view).into_response(),
+    match build_graph_view(tenant, view, p, &mut emit) {
+        Ok(graph) => Json(graph).into_response(),
         Err(e) => e.into_response(),
     }
 }
 
 fn stream_graph_sync<F>(
     available: bool,
-    workspace: Arc<chan_workspace::Workspace>,
+    tenant: &TenantWorkspace,
+    view: &WorkspaceReadView,
     p: GraphParams,
     cancel: &AtomicBool,
     mut emit: F,
@@ -2253,12 +1974,12 @@ where
         return Err(GraphBuildError::Cancelled);
     }
     #[cfg(test)]
-    stream_hold::wait(workspace.root());
+    stream_hold::wait(view.test_root());
 
     {
         let mut event_emit = |event| send_event(event);
         let mut event_emit = Some(&mut event_emit as &mut dyn FnMut(GraphStreamEvent) -> bool);
-        build_graph_view_until(workspace, p, &mut event_emit, Some(cancel), available)?;
+        build_graph_view_until(tenant, view, p, &mut event_emit, Some(cancel), available)?;
     }
 
     if !send_event(GraphStreamEvent::Done) {
@@ -2269,7 +1990,8 @@ where
 
 async fn stream_graph_response(
     signal: crate::bulk_transfer::BulkCancel,
-    workspace: Arc<chan_workspace::Workspace>,
+    tenant: TenantWorkspace,
+    view: WorkspaceReadView,
     p: GraphParams,
     gzip: bool,
     available: bool,
@@ -2277,7 +1999,7 @@ async fn stream_graph_response(
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = CancelScan(Arc::clone(&cancel));
     let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
-        let result = stream_graph_sync(available, workspace, p, &cancel, |bytes| {
+        let result = stream_graph_sync(available, &tenant, &view, p, &cancel, |bytes| {
             frames.send(GraphStreamMessage::Data(bytes))
         });
         match result {
@@ -2373,15 +2095,17 @@ fn keep_alive(
 }
 
 fn build_graph_view(
-    workspace: Arc<chan_workspace::Workspace>,
+    tenant: &TenantWorkspace,
+    view: &WorkspaceReadView,
     p: GraphParams,
     emit: &mut Option<&mut dyn FnMut(GraphStreamEvent) -> bool>,
 ) -> Result<GraphViewResponse, GraphBuildError> {
-    build_graph_view_until(workspace, p, emit, None, false)
+    build_graph_view_until(tenant, view, p, emit, None, false)
 }
 
 fn build_graph_view_until(
-    workspace: Arc<chan_workspace::Workspace>,
+    tenant: &TenantWorkspace,
+    view: &WorkspaceReadView,
     p: GraphParams,
     emit: &mut Option<&mut dyn FnMut(GraphStreamEvent) -> bool>,
     cancel: Option<&AtomicBool>,
@@ -2399,16 +2123,15 @@ fn build_graph_view_until(
     // indexed nodes after the workspace root itself has vanished. Root loss is
     // not an ordinary broken-link view: fail with the shared typed condition
     // before reading either the persisted graph or the filesystem layer.
-    workspace.ensure_root_available()?;
-    let graph = workspace.graph()?;
-    let files = graph.files()?;
-    let tags = graph.tags()?;
+    tenant.live_root(view).map_err(GraphBuildError::refused)?;
+    let files = view.graph_files()?;
+    let tags = view.graph_tags()?;
     let mut all_edges = Vec::new();
     // files() is ordered by path. The batched query preserves that order
     // and leaves a cancellation point between reads of the edge table.
     for chunk in files.chunks(768) {
         check()?;
-        all_edges.extend(graph.edges_from(chunk, &[])?);
+        all_edges.extend(view.graph_edges_from(chunk, &[])?);
     }
 
     // Image files (and other non-markdown regular files: LICENSE,
@@ -2432,7 +2155,7 @@ fn build_graph_view_until(
     // a target, and `link_targets_on_disk` states the cost.
     let graph_file_set: std::collections::BTreeSet<&str> =
         files.iter().map(String::as_str).collect();
-    let walk = TreeWalk::of(&workspace, cancel);
+    let walk = view.tree_walk(cancel).map_err(GraphBuildError::Stale)?;
     check()?;
     let tree = match p.scope {
         GraphScope::Workspace => walk.coverage(),
@@ -2454,8 +2177,9 @@ fn build_graph_view_until(
     let (disk_files, disk_dirs) = match &walk {
         TreeWalk::Listed { files, dirs } => (files, dirs),
         TreeWalk::OverCap { dirs } => {
-            looked_up =
-                link_targets_on_disk(&workspace, &all_edges, &graph_file_set, dirs.as_ref());
+            looked_up = view
+                .link_targets_on_disk(&all_edges, &graph_file_set, dirs.as_ref())
+                .map_err(GraphBuildError::Stale)?;
             (&looked_up.0, &looked_up.1)
         }
         TreeWalk::Failed => {
@@ -2467,7 +2191,7 @@ fn build_graph_view_until(
     let mut present_files = std::collections::BTreeSet::new();
     for path in &files {
         check()?;
-        if indexed_file_exists(&workspace, path) {
+        if indexed_file_exists(view, path) {
             present_files.insert(path.as_str());
         }
     }
@@ -2484,7 +2208,7 @@ fn build_graph_view_until(
     // the mention edge's dst, so `@@alice` collapses into the
     // Contacts/alice.md file node instead of rendering as a
     // standalone yellow text node.
-    let contact_rows = workspace.contacts().unwrap_or_default();
+    let contact_rows = view.contacts().unwrap_or_default();
     let contact_paths: std::collections::HashSet<String> =
         contact_rows.iter().map(|c| c.rel_path.clone()).collect();
     // `graph_file_set` is the indexed-only view; `file_set` is the
@@ -2567,12 +2291,16 @@ fn build_graph_view_until(
     // values with bucket metadata filled in.
     let mut nodes: std::collections::BTreeMap<String, GraphNodeView> =
         std::collections::BTreeMap::new();
-    for path in &files {
-        if !should_emit_contact_file(path, &contact_paths, &referenced_contact_paths) {
-            // Imported but unreferenced contact: skip. See
-            // `should_emit_contact_file` for the audit framing.
-            continue;
-        }
+    // Each of the three loops below has its whole list before it draws, so
+    // it reads the classes of its paths in one batch.
+    let emitted: Vec<&String> = files
+        .iter()
+        // An imported but unreferenced contact is skipped. See
+        // `should_emit_contact_file` for the audit framing.
+        .filter(|path| should_emit_contact_file(path, &contact_paths, &referenced_contact_paths))
+        .collect();
+    let classes = path_classes_for_graph(view, emitted.iter().copied())?;
+    for (path, path_class) in emitted.into_iter().zip(classes) {
         let is_contact = contact_paths.contains(path);
         nodes.insert(
             path.clone(),
@@ -2580,21 +2308,22 @@ fn build_graph_view_until(
                 id: path.clone(),
                 label: file_label(path),
                 path: path.clone(),
-                path_class: path_class_for_graph(&workspace, path),
+                path_class,
                 node_kind: if is_contact { Some("contact") } else { None },
                 bucket: None,
                 missing: !present_files.contains(path.as_str()),
             },
         );
     }
-    for img in &referenced_images {
+    let classes = path_classes_for_graph(view, &referenced_images)?;
+    for (img, path_class) in referenced_images.iter().zip(classes) {
         nodes.insert(
             img.clone(),
             GraphNodeView::Media {
                 id: img.clone(),
                 label: file_label(img),
                 path: img.clone(),
-                path_class: path_class_for_graph(&workspace, img),
+                path_class,
                 missing: false,
             },
         );
@@ -2606,14 +2335,15 @@ fn build_graph_view_until(
     // would otherwise add these too, but only at depth <= the
     // request's depth cap; emitting them here makes the resolution
     // depth-independent.
-    for f in &referenced_disk_files {
+    let classes = path_classes_for_graph(view, &referenced_disk_files)?;
+    for (f, path_class) in referenced_disk_files.iter().zip(classes) {
         nodes.insert(
             f.clone(),
             GraphNodeView::File {
                 id: f.clone(),
                 label: file_label(f),
                 path: f.clone(),
-                path_class: path_class_for_graph(&workspace, f),
+                path_class,
                 node_kind: None,
                 bucket: None,
                 missing: false,
@@ -2741,24 +2471,19 @@ fn build_graph_view_until(
     check()?;
     // Both layers must see the same generation. Interactive readers can
     // finish the reference graph while the report is still being built.
-    let report = if !workspace.reports_enabled()? {
+    let report = if !view.reports_enabled()? {
         None
     } else if available {
-        workspace.ready_report()
+        view.ready_report()
     } else {
-        Some(workspace.report_cancelable(cancel)?)
+        tenant
+            .maintained_report(view, ReportScope::Whole, cancel)
+            .map_err(GraphBuildError::refused)?
     };
     let report_buckets = report_buckets_for_graph(report.as_ref());
     check()?;
     apply_report_buckets(&mut nodes, &report_buckets);
-    merge_filesystem_layer_with_buckets(
-        &workspace,
-        &p,
-        &walk,
-        &mut nodes,
-        &mut edges,
-        &report_buckets,
-    )?;
+    merge_filesystem_layer_with_buckets(view, &p, &walk, &mut nodes, &mut edges, &report_buckets)?;
     check()?;
     merge_language_layer(report.as_ref(), &mut nodes, &mut edges);
     // The filesystem tree layer adds contact files as plain File nodes;
@@ -2795,6 +2520,18 @@ struct ApiBacklinkEdge {
     anchor: Option<String>,
 }
 
+impl ApiBacklinkEdge {
+    /// The wire form of a backlink the view answered.
+    fn of(edge: chan_workspace::Edge) -> Self {
+        ApiBacklinkEdge {
+            src: edge.src,
+            dst: edge.dst,
+            kind: edge_kind_tag(edge.kind),
+            anchor: edge.anchor,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct BacklinksQuery {
     #[serde(default)]
@@ -2820,8 +2557,8 @@ pub async fn api_backlinks(
     AxumPath(path): AxumPath<String>,
     Query(query): Query<BacklinksQuery>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     let stream = query_flag(&query.stream);
@@ -2829,17 +2566,16 @@ pub async fn api_backlinks(
     // backlinks here would queue behind the reindex writer and freeze
     // the inspector's "linked from" panel on file-open. Return empty
     // now; the SPA re-fetches once indexing completes.
-    if workspace.is_reindexing() {
+    if view.is_reindexing() {
         if stream {
             return empty_backlinks_stream_response(path).await;
         }
         return Json(Vec::<ApiBacklinkEdge>::new()).into_response();
     }
     if stream {
-        return stream_backlinks_response(state.bulk_transfer.stall_signal(), workspace, path)
-            .await;
+        return stream_backlinks_response(state.bulk_transfer.stall_signal(), view, path).await;
     }
-    blocking_response("backlinks", move || api_backlinks_sync(workspace, path)).await
+    blocking_response("backlinks", move || api_backlinks_sync(&view, path)).await
 }
 
 /// Empty NDJSON backlinks stream (`meta` + `done`) returned while the
@@ -2873,9 +2609,12 @@ fn empty_backlinks_stream_from_metadata(metadata: Result<Bytes, serde_json::Erro
         .into_response()
 }
 
-fn api_backlinks_sync(workspace: Arc<chan_workspace::Workspace>, path: String) -> Response {
-    match backlinks_for_path(&workspace, &path, |_| true) {
-        Ok(edges) => Json(edges).into_response(),
+fn api_backlinks_sync(view: &WorkspaceReadView, path: String) -> Response {
+    match view.backlinks(&path, |_| true) {
+        Ok(edges) => {
+            let edges: Vec<ApiBacklinkEdge> = edges.into_iter().map(ApiBacklinkEdge::of).collect();
+            Json(edges).into_response()
+        }
         Err(e) => err_from(&e),
     }
 }
@@ -2909,7 +2648,7 @@ where
 }
 
 fn stream_backlinks_sync<F>(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     path: &str,
     mut emit: F,
 ) -> chan_workspace::Result<()>
@@ -2921,8 +2660,9 @@ where
     }
 
     let mut encode_error = None;
-    let result = backlinks_for_path(workspace, path, |edge| {
-        match emit_backlinks_event(&mut emit, BacklinksStreamEvent::Edge { edge: edge.clone() }) {
+    let result = view.backlinks(path, |edge| {
+        let edge = ApiBacklinkEdge::of(edge.clone());
+        match emit_backlinks_event(&mut emit, BacklinksStreamEvent::Edge { edge }) {
             Ok(keep_going) => keep_going,
             Err(e) => {
                 encode_error = Some(e);
@@ -2941,11 +2681,11 @@ where
 
 async fn stream_backlinks_response(
     signal: crate::bulk_transfer::BulkCancel,
-    workspace: Arc<chan_workspace::Workspace>,
+    view: WorkspaceReadView,
     path: String,
 ) -> Response {
     let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
-        let result = stream_backlinks_sync(&workspace, &path, |bytes| {
+        let result = stream_backlinks_sync(&view, &path, |bytes| {
             frames.send(BacklinksStreamMessage::Data(bytes))
         });
         match result {
@@ -2973,64 +2713,29 @@ async fn stream_backlinks_response(
     ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
 }
 
-fn backlinks_for_path<F>(
-    workspace: &chan_workspace::Workspace,
-    path: &str,
-    mut emit: F,
-) -> chan_workspace::Result<Vec<ApiBacklinkEdge>>
-where
-    F: FnMut(&ApiBacklinkEdge) -> bool,
-{
-    let graph = workspace.graph()?;
-
-    // The index stores a link's target normalized by its spelling alone
-    // (a wikilink made workspace-rooted, a Markdown link joined to its
-    // note's folder), and resolution can still move it: a
-    // source-relative wikilink, an extensionless one, a percent-encoded
-    // one. So the SQL backlinks(dst=?) query would miss links. Every
-    // link of every indexed file is resolved as a graph load under the
-    // cap resolves it, against the indexed files and every file the
-    // whole-tree listing lists, and kept when it lands on `path`.
-    // Neither set is built: a link none of whose spellings is `path` is
-    // skipped unread, and for the others each spelling up to `path` is
-    // looked up, in the index first and then on the disk, once per
-    // call. The answer is the one a complete listing gives, under the
-    // listing cap or over it.
-    let files = graph.files()?;
-    let indexed: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
-    let mut listed = workspace.listed_files();
-
-    let mut out: Vec<ApiBacklinkEdge> = Vec::new();
-    for f in &files {
-        let edges = graph.neighbors(f)?;
-        for e in edges {
-            if !matches!(e.kind, EdgeKind::Link) {
-                continue;
-            }
-            let lands = LinkSpellings::new(&e.src, &e.dst).resolves_to(path, |spelling| {
-                indexed.contains(spelling) || listed.lists(spelling)
-            });
-            if lands {
-                let edge = ApiBacklinkEdge {
-                    src: e.src,
-                    dst: path.to_string(),
-                    kind: edge_kind_tag(e.kind),
-                    anchor: e.anchor,
-                };
-                if !emit(&edge) {
-                    return Err(chan_workspace::ChanError::Cancelled);
-                }
-                out.push(edge);
-            }
-        }
-    }
-    out.sort_by(|a, b| a.src.cmp(&b.src));
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
+    use chan_workspace::resolve_link_target as resolve_link_dst;
+
     use super::*;
+    // The walk's bound and its directories-only walk are private to the
+    // reads under the path gate; a test calls them through their wrappers.
+    use crate::path_gate::read::{
+        test_directory_walk_limit as directory_walk_limit,
+        test_walk_directories as walk_directories,
+    };
+
+    /// What a test reads a workspace through: a tenant and one view of its
+    /// cell.
+    struct ReadThrough {
+        tenant: TenantWorkspace,
+        view: WorkspaceReadView,
+    }
+
+    /// A view of the workspace `app` serves, from its tenant.
+    fn view_of(app: &GraphRouteApp) -> WorkspaceReadView {
+        app.state.workspace.read_view().expect("a filled cell")
+    }
 
     #[tokio::test]
     async fn cancelled_graph_refusal_is_json() {
@@ -3469,28 +3174,33 @@ mod tests {
         }
     }
 
+    /// A fresh workspace, and a tenant of its own over it with a view of
+    /// its cell, for the helpers that read through them.
     fn open_workspace() -> (
         tempfile::TempDir,
         tempfile::TempDir,
         std::sync::Arc<chan_workspace::Workspace>,
+        ReadThrough,
     ) {
         let cfg = tempfile::TempDir::new().unwrap();
         let root = tempfile::TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
-        (cfg, root, workspace)
+        let tenant = TenantWorkspace::test_over(lib, Arc::clone(&workspace));
+        let view = tenant.read_view().expect("a filled cell");
+        (cfg, root, workspace, ReadThrough { tenant, view })
     }
 
-    /// The file and directory sets of the whole-tree walk of `workspace`,
-    /// which must be under the listing cap.
+    /// The file and directory sets of the whole-tree walk of the workspace
+    /// `view` pins, which must be under the listing cap.
     fn listed(
-        workspace: &chan_workspace::Workspace,
+        view: &WorkspaceReadView,
     ) -> (
         std::collections::BTreeSet<String>,
         std::collections::BTreeSet<String>,
     ) {
-        match TreeWalk::of(workspace, None) {
+        match view.tree_walk(None).expect("a current view") {
             TreeWalk::Listed { files, dirs } => (files, dirs),
             TreeWalk::OverCap { .. } => panic!("fixture: the walk is over the cap"),
             TreeWalk::Failed => panic!("fixture: the walk failed"),
@@ -3538,7 +3248,7 @@ mod tests {
 
     #[test]
     fn graph_stream_emits_meta_batches_and_done() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(
             root.path(),
             "notes/a.md",
@@ -3554,10 +3264,17 @@ mod tests {
             depth: 2,
         };
         let mut lines = Vec::new();
-        stream_graph_sync(false, workspace, params, &AtomicBool::new(false), |bytes| {
-            lines.push(bytes);
-            true
-        })
+        stream_graph_sync(
+            false,
+            &read.tenant,
+            &read.view,
+            params,
+            &AtomicBool::new(false),
+            |bytes| {
+                lines.push(bytes);
+                true
+            },
+        )
         .unwrap();
 
         let types = event_types(&lines);
@@ -3569,7 +3286,7 @@ mod tests {
 
     #[test]
     fn dropping_the_graph_after_metadata_cancels_before_the_tree_walk() {
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, _workspace, read) = open_workspace();
         let cancel = AtomicBool::new(false);
         let mut emitted = 0;
         let params = GraphParams {
@@ -3577,7 +3294,7 @@ mod tests {
             path: String::new(),
             depth: 1,
         };
-        let result = stream_graph_sync(false, workspace, params, &cancel, |_| {
+        let result = stream_graph_sync(false, &read.tenant, &read.view, params, &cancel, |_| {
             emitted += 1;
             cancel.store(true, Ordering::Relaxed);
             true
@@ -3588,14 +3305,14 @@ mod tests {
 
     #[test]
     fn backlinks_stream_emits_meta_edges_and_done() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "notes/a.md", b"# A\n\n[[notes/b.md]]\n");
         put(root.path(), "notes/b.md", b"# B\n");
         workspace.index_file("notes/a.md").unwrap();
         workspace.index_file("notes/b.md").unwrap();
 
         let mut lines = Vec::new();
-        stream_backlinks_sync(&workspace, "notes/b.md", |bytes| {
+        stream_backlinks_sync(&read.view, "notes/b.md", |bytes| {
             lines.push(bytes);
             true
         })
@@ -3612,7 +3329,7 @@ mod tests {
     /// response unpolled the producer must give up within the stall bound.
     #[test]
     fn unread_graph_stream_frees_its_pool_thread() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         let tags: Vec<String> = (0..1200).map(|i| format!("#t{i}")).collect();
         put(
             root.path(),
@@ -3628,7 +3345,8 @@ mod tests {
         let mut frames = 0;
         stream_graph_sync(
             false,
-            workspace.clone(),
+            &read.tenant,
+            &read.view,
             params(),
             &AtomicBool::new(false),
             |_| {
@@ -3645,7 +3363,16 @@ mod tests {
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
         let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
             "graph stream",
-            || stream_graph_response(bulk.stall_signal(), workspace, params(), false, false),
+            || {
+                stream_graph_response(
+                    bulk.stall_signal(),
+                    read.tenant,
+                    read.view,
+                    params(),
+                    false,
+                    false,
+                )
+            },
         );
         assert!(
             body.is_err(),
@@ -3657,7 +3384,7 @@ mod tests {
     /// notes pointing at one target outrun the channel.
     #[test]
     fn unread_backlinks_stream_frees_its_pool_thread() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "notes/target.md", b"# Target\n");
         workspace.index_file("notes/target.md").unwrap();
         for i in 0..12 {
@@ -3666,7 +3393,7 @@ mod tests {
             workspace.index_file(&path).unwrap();
         }
         let mut frames = 0;
-        stream_backlinks_sync(&workspace, "notes/target.md", |_| {
+        stream_backlinks_sync(&read.view, "notes/target.md", |_| {
             frames += 1;
             true
         })
@@ -3679,7 +3406,7 @@ mod tests {
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
         let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
             "backlinks stream",
-            || stream_backlinks_response(bulk.stall_signal(), workspace, "notes/target.md".into()),
+            || stream_backlinks_response(bulk.stall_signal(), read.view, "notes/target.md".into()),
         );
         assert!(
             body.is_err(),
@@ -3696,13 +3423,13 @@ mod tests {
         // through to the ghost path, even though both files are
         // sitting on disk. Pin the contract: every regular file the
         // user might link to has to show up here.
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, read) = open_workspace();
         put(root.path(), "LICENSE", b"MIT\n");
         put(root.path(), "src/lib.rs", b"pub fn x() {}\n");
         put(root.path(), "scripts/build.sh", b"#!/bin/sh\n");
         put(root.path(), "notes/a.md", b"# A\n");
 
-        let (disk, _) = listed(&workspace);
+        let (disk, _) = listed(&read.view);
         assert!(disk.contains("LICENSE"), "got {disk:?}");
         assert!(disk.contains("src/lib.rs"));
         assert!(disk.contains("scripts/build.sh"));
@@ -3715,7 +3442,7 @@ mod tests {
         // resolves to the FS layer's real `File { missing: false }` entry.
         // `disk_files` participates in `file_set` so `ghost_set` stays empty for
         // the LICENSE case and `referenced_disk_files` picks it up.
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         // Use a wiki link so the dst lands on workspace-rooted "LICENSE"
         // rather than the source-relative "notes/LICENSE" that bare
         // markdown semantics would produce.
@@ -3732,7 +3459,7 @@ mod tests {
         // chan-workspace stores the verbatim authored target on the edge.
         assert_eq!(link.dst, "LICENSE");
 
-        let (disk, _) = listed(&workspace);
+        let (disk, _) = listed(&read.view);
         assert!(disk.contains("LICENSE"), "got {disk:?}");
 
         let graph_files = graph.files().unwrap();
@@ -3765,12 +3492,12 @@ mod tests {
         // recognise `[label](some/dir/)` targets and keep them out of
         // `ghost_set`. The walk's file set is unaffected (it takes the
         // entries that are not directories).
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, read) = open_workspace();
         put(root.path(), "docs/intro.md", b"# Intro\n");
         put(root.path(), "docs/agents/alice.md", b"# alice\n");
         put(root.path(), "notes/inner/deep.md", b"# deep\n");
 
-        let (files, dirs) = listed(&workspace);
+        let (files, dirs) = listed(&read.view);
         assert!(dirs.contains("docs"), "got {dirs:?}");
         assert!(dirs.contains("docs/agents"));
         assert!(dirs.contains("notes"));
@@ -3794,7 +3521,7 @@ mod tests {
         // ghost-set guard so the directory target is skipped
         // entirely; the corresponding link edge is dropped by the
         // edge filter so Cytoscape never sees a dangling target.
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         // Source link: bare `some-dir` resolves workspace-rooted under
         // the wiki convention. `some-dir/` exists as a real
         // directory on disk (created by `put` writing a file under
@@ -3813,7 +3540,7 @@ mod tests {
             .expect("indexed markdown link edge");
         assert_eq!(link.dst, "some-dir");
 
-        let (disk_files, disk_dirs) = listed(&workspace);
+        let (disk_files, disk_dirs) = listed(&read.view);
         assert!(disk_dirs.contains("some-dir"), "got {disk_dirs:?}");
         // The link target is NOT a file on disk (it's the directory).
         // Pinning this rules out the referenced-disk-file path
@@ -4045,12 +3772,9 @@ mod tests {
         let indexed = graph.files().unwrap();
         let edges = graph.neighbors("notes/evidence.md").unwrap();
 
-        let (files, dirs) = link_targets_on_disk(
-            &workspace,
-            &edges,
-            &indexed.iter().map(String::as_str).collect(),
-            None,
-        );
+        let (files, dirs) = view_of(&app)
+            .link_targets_on_disk(&edges, &indexed.iter().map(String::as_str).collect(), None)
+            .expect("a current view");
 
         assert_eq!(
             files,
@@ -4437,7 +4161,7 @@ mod tests {
                 .collect();
             assert_eq!(stored, expected, "fixture: the links {note} stores");
         }
-        let (files, _) = listed(&workspace);
+        let (files, _) = listed(&view_of(app));
         assert_eq!(
             files,
             [
@@ -5100,7 +4824,7 @@ mod tests {
     async fn the_directory_walk_lists_the_listings_directories_within_its_bound() {
         let app = folder_layer_app();
         let workspace = app.state.try_workspace().expect("graph route workspace");
-        let (_, listed_dirs) = listed(&workspace);
+        let (_, listed_dirs) = listed(&view_of(&app));
         assert_eq!(
             listed_dirs.len(),
             10,
@@ -5136,15 +4860,20 @@ mod tests {
         let mut walked =
             walk_directories(&workspace, chan_workspace::fs_ops::LIST_TREE_LIMIT, None)
                 .expect("fixture: the directories are over the cap");
+        let view = view_of(&app);
+        let on_disk = |walked: Option<&std::collections::BTreeSet<String>>| {
+            view.link_targets_on_disk(&edges, &indexed, walked)
+                .expect("a current view")
+        };
 
         assert_eq!(
-            link_targets_on_disk(&workspace, &edges, &indexed, Some(&walked)),
-            link_targets_on_disk(&workspace, &edges, &indexed, None),
+            on_disk(Some(&walked)),
+            on_disk(None),
             "the walked directories answer otherwise than the stat path"
         );
         assert!(walked.remove("evidence/run1"), "fixture: {walked:?}");
         assert_eq!(
-            link_targets_on_disk(&workspace, &edges, &indexed, Some(&walked)),
+            on_disk(Some(&walked)),
             Default::default(),
             "a target found below or at a directory the walk did not list"
         );
@@ -5167,7 +4896,7 @@ mod tests {
             }
         }
 
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "top.md", b"# Top\n");
         put(root.path(), "notes/a.md", b"# A\n");
         put(root.path(), "locked/hidden.md", b"# Hidden\n");
@@ -5182,7 +4911,8 @@ mod tests {
         let load = || {
             let mut emit = None;
             build_graph_view(
-                Arc::clone(&workspace),
+                &read.tenant,
+                &read.view,
                 GraphParams {
                     scope: GraphScope::Workspace,
                     path: String::new(),
@@ -5240,7 +4970,7 @@ mod tests {
             }
         }
 
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "top.md", b"# Top\n");
         put(root.path(), "a/b/locked/hidden.md", b"# Hidden\n");
         put(root.path(), "a/b/open/seen.md", b"# Seen\n");
@@ -5256,7 +4986,8 @@ mod tests {
         let load = || {
             let mut emit = None;
             build_graph_view(
-                Arc::clone(&workspace),
+                &read.tenant,
+                &read.view,
                 GraphParams {
                     scope: GraphScope::Workspace,
                     path: String::new(),
@@ -5316,7 +5047,7 @@ mod tests {
     // the `contains` edges are those under the cap.
     #[test]
     fn over_the_listing_cap_a_file_below_a_folder_the_walk_does_not_list_gets_no_folder() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "top.md", b"# Top\n");
         put(root.path(), "notes/a.md", b"# A\n");
         put(root.path(), "stalearea/sub/held.md", b"# Held\n");
@@ -5329,7 +5060,8 @@ mod tests {
         let load = || {
             let mut emit = None;
             build_graph_view(
-                Arc::clone(&workspace),
+                &read.tenant,
+                &read.view,
                 GraphParams {
                     scope: GraphScope::Workspace,
                     path: String::new(),
@@ -5394,7 +5126,7 @@ mod tests {
     // cap it reads the same, though its folders are on disk and walked.
     #[test]
     fn over_the_listing_cap_a_vanished_note_stays_out_of_its_folder() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "top.md", b"# Top\n");
         put(root.path(), "notes/a.md", b"# A\n");
         put(root.path(), "gone/deep/sub/held.md", b"# Held\n");
@@ -5404,7 +5136,8 @@ mod tests {
         let load = || {
             let mut emit = None;
             build_graph_view(
-                Arc::clone(&workspace),
+                &read.tenant,
+                &read.view,
                 GraphParams {
                     scope: GraphScope::Workspace,
                     path: String::new(),
@@ -5444,14 +5177,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlinked_folder_below_the_filesystem_layers_depth_is_joined_to_its_parent() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "top.md", b"# Top\n");
         put(root.path(), "a/b/c/note.md", b"# Note\n");
         std::os::unix::fs::symlink("a/b/c", root.path().join("alias")).unwrap();
         let load = || {
             let mut emit = None;
             build_graph_view(
-                Arc::clone(&workspace),
+                &read.tenant,
+                &read.view,
                 GraphParams {
                     scope: GraphScope::Workspace,
                     path: String::new(),
@@ -5486,7 +5220,7 @@ mod tests {
     // it with none, and the tree layer's merge fills it on the held node.
     #[test]
     fn a_file_only_the_filesystem_layer_holds_carries_its_report_bucket() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "top.md", b"# Top\n");
         put(
             root.path(),
@@ -5496,7 +5230,8 @@ mod tests {
         workspace.index_file("top.md").unwrap();
         let mut emit = None;
         let view = build_graph_view(
-            Arc::clone(&workspace),
+            &read.tenant,
+            &read.view,
             GraphParams {
                 scope: GraphScope::Workspace,
                 path: String::new(),
@@ -5613,7 +5348,7 @@ mod tests {
         drop(directories);
         drop(limit);
 
-        let layer = build_fs_graph(
+        let layer = crate::build_fs_graph(
             &workspace,
             FsGraphScope::Directory,
             "",
@@ -5851,7 +5586,7 @@ mod tests {
         // drops bob + charlie + keeps alice. Without this test,
         // a regression on the filter would only surface on a
         // live-serve smoke run.
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, _read) = open_workspace();
         put(
             root.path(),
             "contacts/alice.md",
@@ -5946,7 +5681,7 @@ mod tests {
 
     #[test]
     fn api_graph_file_scope_accepts_draft_paths() {
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, read) = open_workspace();
         workspace.create_draft_dir("untitled").unwrap();
         workspace
             .write_text(".Drafts/untitled/draft.md", "# Draft\n")
@@ -5957,14 +5692,14 @@ mod tests {
             path: ".Drafts/untitled/draft.md".to_string(),
             depth: 1,
         };
-        let response = api_graph_sync(workspace, params);
+        let response = api_graph_sync(&read.tenant, &read.view, params);
 
         assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]
     fn graph_refuses_missing_workspace_root_instead_of_serving_stale_index() {
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, read) = open_workspace();
         let root_path = workspace.root().to_path_buf();
         workspace.write_text("notes/a.md", "# A\n").unwrap();
         workspace.index_file("notes/a.md").unwrap();
@@ -5972,7 +5707,8 @@ mod tests {
 
         let mut emit = None;
         let result = build_graph_view(
-            workspace,
+            &read.tenant,
+            &read.view,
             GraphParams {
                 scope: GraphScope::Workspace,
                 path: String::new(),
@@ -6002,7 +5738,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_and_a_hardlink_keep_their_own_edge_kinds() {
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, read) = open_workspace();
         workspace.write_text("top.md", "# Top\n").unwrap();
         workspace.index_file("top.md").unwrap();
         let root = workspace.root().to_path_buf();
@@ -6012,7 +5748,8 @@ mod tests {
 
         let mut emit = None;
         let view = build_graph_view(
-            workspace,
+            &read.tenant,
+            &read.view,
             GraphParams {
                 scope: GraphScope::Workspace,
                 path: String::new(),
@@ -6041,7 +5778,7 @@ mod tests {
     fn legacy_user_drafts_directory_appears_as_normal_directory() {
         // An ordinary user-root `.Drafts` directory remains in this graph.
         // A sidecar-only draft does not enter the workspace content graph.
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, read) = open_workspace();
         workspace.create_draft_dir("sidecar-only").unwrap();
         let sidecar_id = workspace.draft_id("sidecar-only").unwrap();
         workspace
@@ -6065,7 +5802,8 @@ mod tests {
 
         let mut e1 = None;
         let ws = build_graph_view(
-            workspace.clone(),
+            &read.tenant,
+            &read.view,
             GraphParams {
                 scope: GraphScope::Workspace,
                 path: String::new(),
@@ -6102,7 +5840,8 @@ mod tests {
 
         let mut e2 = None;
         let dir = build_graph_view(
-            workspace,
+            &read.tenant,
+            &read.view,
             GraphParams {
                 scope: GraphScope::Directory,
                 path: "notes".to_string(),
@@ -6144,7 +5883,7 @@ mod tests {
         // (the "no file renders edgeless" invariant), mirroring Workspace
         // scope. This holds for out-of-prefix files whether or not anything
         // links them.
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, read) = open_workspace();
         workspace.write_text("notes/a.md", "# A\n").unwrap();
         // A file two dirs deep in another subtree.
         workspace
@@ -6160,7 +5899,8 @@ mod tests {
 
         let mut emit = None;
         let dir = build_graph_view(
-            workspace,
+            &read.tenant,
+            &read.view,
             GraphParams {
                 scope: GraphScope::Directory,
                 path: "notes".to_string(),
@@ -6236,7 +5976,7 @@ mod tests {
         // target exists neither in the index nor on disk must
         // contribute NEITHER a `File { missing: true }` node NOR a
         // dangling edge.
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, read) = open_workspace();
         workspace
             .write_text(
                 "notes/intro.md",
@@ -6251,7 +5991,7 @@ mod tests {
             depth: 6,
         };
         let mut emit = None;
-        let view = build_graph_view(workspace, params, &mut emit).unwrap();
+        let view = build_graph_view(&read.tenant, &read.view, params, &mut emit).unwrap();
 
         // Positive control: the real authored file IS a node, so the
         // graph genuinely built (the assertion below is not vacuous).
@@ -6282,7 +6022,7 @@ mod tests {
         // the `stamp_contact_kinds` re-stamp it renders with the generic
         // markdown glyph instead of the contact treatment, so the built
         // view must carry `node_kind: "contact"` on the contact node.
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, read) = open_workspace();
         workspace
             .write_text(
                 "contacts/alice.md",
@@ -6301,7 +6041,7 @@ mod tests {
             depth: 6,
         };
         let mut emit = None;
-        let view = build_graph_view(workspace, params, &mut emit).unwrap();
+        let view = build_graph_view(&read.tenant, &read.view, params, &mut emit).unwrap();
 
         let alice = view.nodes.iter().find_map(|n| match n {
             GraphNodeView::File {
@@ -6319,7 +6059,7 @@ mod tests {
 
     #[tokio::test]
     async fn link_targets_endpoint_is_path_title_heading_picker_not_body_search() {
-        let (_cfg, _root, workspace) = open_workspace();
+        let (_cfg, _root, workspace, read) = open_workspace();
         workspace
             .write_text(
                 "notes/carbonara.md",
@@ -6333,7 +6073,7 @@ mod tests {
         workspace.index_file("notes/unrelated.md").unwrap();
 
         let body_response = api_link_targets_sync(
-            workspace.clone(),
+            &read.view,
             LinkTargetsParams {
                 q: "secret-body-token".to_string(),
                 limit: 10,
@@ -6351,7 +6091,7 @@ mod tests {
         );
 
         let heading_response = api_link_targets_sync(
-            workspace,
+            &read.view,
             LinkTargetsParams {
                 q: "ingredients".to_string(),
                 limit: 10,
@@ -6418,7 +6158,7 @@ mod tests {
 
     #[test]
     fn merged_graph_layers_emit_filesystem_media_and_language_nodes() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "notes/a.md", b"# A\n\n[[notes/b.md]]\n#tag\n");
         put(root.path(), "notes/b.md", b"# B\n");
         put(root.path(), "src/lib.rs", b"pub fn answer() -> u8 { 42 }\n");
@@ -6433,7 +6173,7 @@ mod tests {
         };
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
-        merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
+        merge_filesystem_layer(&read.tenant, &read.view, &params, &mut nodes, &mut edges).unwrap();
         merge_language_layer(Some(&workspace.report().unwrap()), &mut nodes, &mut edges);
 
         assert!(has_node_kind(&nodes, "directory"));
@@ -6459,7 +6199,7 @@ mod tests {
         // `build_language_graph` collapse files into top-N
         // per-directory edges, which would leave the language lens
         // showing directories instead of every file.
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "notes/intro.md", b"# Intro\n");
         put(root.path(), "notes/deep/sub.md", b"# Sub\n");
         put(root.path(), "docs/readme.md", b"# Readme\n");
@@ -6475,7 +6215,7 @@ mod tests {
         };
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
-        merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
+        merge_filesystem_layer(&read.tenant, &read.view, &params, &mut nodes, &mut edges).unwrap();
         merge_language_layer(Some(&workspace.report().unwrap()), &mut nodes, &mut edges);
 
         let markdown_id = language_node_id("Markdown");
@@ -6509,7 +6249,7 @@ mod tests {
 
     #[test]
     fn merged_graph_filesystem_layer_uses_full_tree_spine() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, read) = open_workspace();
         put(root.path(), "notes/deep/a.md", b"# A\n");
         put(root.path(), "notes/deep/raw.bin", &[1, 2, 3]);
         put(root.path(), "top.md", b"# Top\n");
@@ -6521,7 +6261,7 @@ mod tests {
         };
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
-        merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
+        merge_filesystem_layer(&read.tenant, &read.view, &params, &mut nodes, &mut edges).unwrap();
 
         assert!(nodes.values().any(
             |node| matches!(node, GraphNodeView::Directory { id, path, .. } if id.is_empty() && path.is_empty())
@@ -6551,7 +6291,7 @@ mod tests {
         // must not plot node_modules/target/venv/.git in the graph. The
         // default registry index_excluded_dirs is sane, so this holds
         // with no config. Guards against a runaway node count.
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, read) = open_workspace();
         put(root.path(), "top.md", b"# Top\n");
         put(root.path(), "notes/today.md", b"# Today\n");
         // Dependency / VCS noise at top level AND nested under a real dir.
@@ -6568,7 +6308,7 @@ mod tests {
         };
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
-        merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
+        merge_filesystem_layer(&read.tenant, &read.view, &params, &mut nodes, &mut edges).unwrap();
 
         // Real content present.
         assert!(nodes.contains_key("top.md"));
@@ -6597,7 +6337,7 @@ mod tests {
 
     #[test]
     fn merged_graph_file_scope_includes_ancestor_chain() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, read) = open_workspace();
         put(root.path(), "notes/deep/a.md", b"# A\n");
 
         let params = GraphParams {
@@ -6607,7 +6347,7 @@ mod tests {
         };
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
-        merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
+        merge_filesystem_layer(&read.tenant, &read.view, &params, &mut nodes, &mut edges).unwrap();
 
         assert!(nodes.contains_key(""));
         assert!(nodes.contains_key("directory:notes"));
@@ -6642,7 +6382,7 @@ mod tests {
             }
         }
 
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, read) = open_workspace();
         put(root.path(), "locked/hidden.md", b"# Hidden\n");
         let locked = root.path().join("locked");
         let _restore = ModeRestore(
@@ -6658,7 +6398,7 @@ mod tests {
         };
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
-        merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
+        merge_filesystem_layer(&read.tenant, &read.view, &params, &mut nodes, &mut edges).unwrap();
 
         assert!(nodes.contains_key("directory:locked"));
         assert!(!nodes.contains_key("locked/hidden.md"));
@@ -6814,14 +6554,14 @@ mod tests {
 
     #[test]
     fn indexed_file_exists_requires_regular_file() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, read) = open_workspace();
         std::fs::create_dir_all(root.path().join("notes")).unwrap();
         std::fs::write(root.path().join("notes/live.md"), "# live\n").unwrap();
         std::fs::create_dir(root.path().join("notes/dir.md")).unwrap();
 
-        assert!(indexed_file_exists(&workspace, "notes/live.md"));
-        assert!(!indexed_file_exists(&workspace, "notes/missing.md"));
-        assert!(!indexed_file_exists(&workspace, "notes/dir.md"));
+        assert!(indexed_file_exists(&read.view, "notes/live.md"));
+        assert!(!indexed_file_exists(&read.view, "notes/missing.md"));
+        assert!(!indexed_file_exists(&read.view, "notes/dir.md"));
     }
 
     #[cfg(unix)]
@@ -6829,11 +6569,11 @@ mod tests {
     fn indexed_file_exists_treats_symlink_as_missing() {
         use std::os::unix::fs::symlink;
 
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, _workspace, read) = open_workspace();
         std::fs::write(root.path().join("target.md"), "# target\n").unwrap();
         symlink("target.md", root.path().join("alias.md")).unwrap();
 
-        assert!(!indexed_file_exists(&workspace, "alias.md"));
+        assert!(!indexed_file_exists(&read.view, "alias.md"));
     }
 
     #[tokio::test]
@@ -7232,7 +6972,7 @@ mod tests {
 
     #[test]
     fn language_detail_scoped_report_computes_cocomo_for_the_language() {
-        let (_cfg, root, workspace) = open_workspace();
+        let (_cfg, root, workspace, read) = open_workspace();
         // chan-report rounds the COCOMO fields to two decimals, so the
         // fixtures need more than a couple of SLOC for the effort to
         // survive rounding.
@@ -7242,7 +6982,9 @@ mod tests {
         put(root.path(), "notes/doc.md", b"# doc\n\nprose\n");
         let report = workspace.report().unwrap();
 
-        let detail = language_detail_scoped(&workspace, &report.files, "rust", None).unwrap();
+        let detail = language_detail_scoped(&read.tenant, &read.view, &report.files, "rust", None)
+            .unwrap()
+            .expect("a report of the file set");
 
         assert_eq!(detail.language, "Rust");
         assert_eq!(detail.files, 2);
@@ -7259,9 +7001,187 @@ mod tests {
 
         // A language with no tracked files yields an empty detail, not
         // an error.
-        let empty = language_detail_scoped(&workspace, &report.files, "Cobol", None).unwrap();
+        let empty = language_detail_scoped(&read.tenant, &read.view, &report.files, "Cobol", None)
+            .unwrap()
+            .expect("a report of the file set");
         assert_eq!(empty.language, "Cobol");
         assert!(empty.directories.is_empty());
         assert_eq!(empty.cocomo.effort_person_months, 0.0);
+    }
+
+    // A graph read through a view the gate has left answers as the view's
+    // final check does, whichever of its trusted reads runs that check: the
+    // build, and the tree layer alone, whose merge of folders reads a
+    // folder's class and whose merge of a note over folders already drawn
+    // reads the note's. The same reads answer on the view before that and
+    // on a view taken after.
+    #[tokio::test]
+    async fn a_graph_read_through_a_view_that_is_not_current_answers_as_the_check() {
+        let app = graph_route_app();
+        let workspace = app.state.try_workspace().expect("graph route workspace");
+        recovery_settled(&workspace).await;
+        let params = GraphParams {
+            scope: GraphScope::Workspace,
+            path: String::new(),
+            depth: 1,
+        };
+        let folders_walk = TreeWalk::Listed {
+            files: Default::default(),
+            dirs: ["notes".to_string()].into(),
+        };
+        let note_walk = TreeWalk::Listed {
+            files: ["notes/doc.md".to_string()].into(),
+            dirs: ["notes".to_string()].into(),
+        };
+        let no_buckets = std::collections::HashMap::new();
+        // The folders as a current view draws them. A merge of the note
+        // over them classifies the note alone.
+        let mut folders = std::collections::BTreeMap::new();
+        let mut folder_edges = Vec::new();
+        merge_unified_tree_layer(
+            &view_of(&app),
+            &params,
+            &folders_walk,
+            &mut folders,
+            &mut folder_edges,
+            &no_buckets,
+        )
+        .expect("a current view");
+        assert_eq!(
+            (folders.len(), folder_edges.len()),
+            (2, 1),
+            "fixture: the root and the folder, joined by one edge"
+        );
+
+        let told = |outcome: Result<(), GraphBuildError>| match outcome {
+            Ok(()) => "read".to_string(),
+            Err(GraphBuildError::Stale(StateAccessError::Busy)) => "busy".to_string(),
+            Err(error) => format!("failed: {error}"),
+        };
+        let answers = |view: &WorkspaceReadView| {
+            let mut emit = None;
+            let build =
+                build_graph_view(&app.state.workspace, view, params.clone(), &mut emit).map(drop);
+            let layer = |walk: &TreeWalk,
+                         mut nodes: std::collections::BTreeMap<String, GraphNodeView>,
+                         mut edges: Vec<GraphEdgeView>| {
+                merge_unified_tree_layer(view, &params, walk, &mut nodes, &mut edges, &no_buckets)
+                    .map_err(GraphBuildError::Stale)
+            };
+            [
+                told(build),
+                told(layer(&folders_walk, Default::default(), Vec::new())),
+                told(layer(&note_walk, folders.clone(), folder_edges.clone())),
+            ]
+        };
+        let kept = view_of(&app);
+        let before = answers(&kept);
+        app.state.gate.test_advance_generation();
+        let stale = answers(&kept);
+        let fresh = answers(&view_of(&app));
+        let all = |answer: &str| -> [String; 3] { std::array::from_fn(|_| answer.to_string()) };
+        assert_eq!(
+            (before, stale, fresh),
+            (all("read"), all("busy"), all("read")),
+            "[the build, the tree layer's folders from nothing, a note over its drawn folders] on \
+             (the view in its generation, the same view once the gate left it, a view taken after)"
+        );
+    }
+
+    // Each loop of the build reads the classes of the nodes it draws in one
+    // batch, and each node carries the class of its own path. Among the
+    // indexed files: a note on disk beside two that have left it, with an
+    // unreferenced contact, which the batch skips, between them in path
+    // order. Among the linked files and among the linked images: a
+    // read-only one beside a writable one.
+    #[cfg(unix)]
+    #[test]
+    fn each_node_the_build_draws_carries_the_class_of_its_own_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_cfg, root, workspace, read) = open_workspace();
+        put(
+            root.path(),
+            "a.md",
+            b"# A\n\n[[LICENSE]]\n[[NOTICE]]\n![one](pic1.png)\n![two](pic2.png)\n",
+        );
+        put(
+            root.path(),
+            "b.md",
+            b"---\nchan:\n  kind: contact\n---\n# B\n",
+        );
+        put(root.path(), "c.md", b"# C\n");
+        put(root.path(), "d.md", b"# D\n");
+        for file in ["LICENSE", "NOTICE", "pic1.png", "pic2.png"] {
+            put(root.path(), file, b"x\n");
+        }
+        for note in ["a.md", "b.md", "c.md", "d.md"] {
+            workspace.index_file(note).unwrap();
+        }
+        for gone in ["c.md", "d.md"] {
+            std::fs::remove_file(root.path().join(gone)).unwrap();
+        }
+        for read_only in ["NOTICE", "pic1.png"] {
+            std::fs::set_permissions(
+                root.path().join(read_only),
+                std::fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+        }
+
+        let mut emit = None;
+        let view = build_graph_view(
+            &read.tenant,
+            &read.view,
+            GraphParams {
+                scope: GraphScope::Workspace,
+                path: String::new(),
+                depth: 6,
+            },
+            &mut emit,
+        )
+        .unwrap();
+        let class = |class: &Option<PathClass>| match class {
+            Some(class) => format!("{:?} {:?}", class.kind, class.permission),
+            None => "no class".to_string(),
+        };
+        let drawn: std::collections::BTreeMap<&str, String> = view
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                GraphNodeView::File {
+                    path,
+                    path_class,
+                    missing,
+                    ..
+                } => {
+                    let kind = if *missing { "missing file" } else { "file" };
+                    Some((path.as_str(), format!("{kind}: {}", class(path_class))))
+                }
+                GraphNodeView::Media {
+                    path, path_class, ..
+                } => Some((path.as_str(), format!("media: {}", class(path_class)))),
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            ("LICENSE", "file: RegularFile ReadWrite"),
+            ("NOTICE", "file: RegularFile ReadOnly"),
+            ("a.md", "file: RegularFile ReadWrite"),
+            ("b.md", "file: RegularFile ReadWrite"),
+            ("c.md", "missing file: no class"),
+            ("d.md", "missing file: no class"),
+            ("pic1.png", "media: RegularFile ReadOnly"),
+            ("pic2.png", "media: RegularFile ReadWrite"),
+        ];
+        assert_eq!(
+            drawn,
+            expected
+                .map(|(path, class)| (path, class.to_string()))
+                .into(),
+            "each file and image node the build holds, with its class: the indexed notes (a, c \
+             and d from the first batch, the contact b from a later layer), the linked files \
+             and the linked images"
+        );
     }
 }
