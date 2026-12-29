@@ -949,17 +949,19 @@ describe("the background a board shows once a write of its text that names the a
       .toEqual({ snapshots: [WHITE], updates: [undefined] });
   });
 
-  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again and the authority's snapshot healing the session; the write taken by a session that cannot write the file, naming the version it holds, before the stroke's ack; then green picked, whose push is on the wire as the write's own update, which names no appState, comes, and green acked: the board is handed no appState at that update, green at its ack and no appState at a peer's later stroke", async () => {
+  test("a stroke's push on the wire of a live board, then red picked, which waits behind it; the session degraded, the authority's own white picked again on it and its Cmd+S of a text that names white sent and held; the tab turned read only and writable again and the authority's snapshot healing the session; the write taken by a session that cannot write the file, naming the version it holds, before the stroke's push is acked as changing nothing; then green picked, whose push is on the wire as the write's own update, which names no appState, comes, and that push challenged by the write, sent again and acked: the board is handed no appState at that update, green at its ack and no appState at a peer's later stroke", async () => {
     const tab = installBoard();
-    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid: false, healAt: 5 });
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid: false });
     await answer();
-    sock.frame({ type: "push-ok", changed: true, version: 6 });
+    sock.frame({ type: "push-ok", changed: false, version: 6 });
     pick(canvas, GREEN);
     expect(pushedOn(sock).at(-1), "fixture: green's push is on the wire").toEqual(GREEN);
     const from = canvas.updates.length;
     sock.frame(ownUpdate);
     const atUpdate = canvas.updates.slice(from).map((u) => u.appState);
     const updated = canvas.updates.length;
+    sock.frame({ type: "retry-push", replace: "7" });
+    expect(pushedOn(sock), "fixture: green sent again").toEqual([undefined, GREEN, GREEN]);
     sock.frame({ type: "push-ok", changed: true, version: 8 });
     const atAck = canvas.updates.slice(updated).map((u) => u.appState);
     const acked = canvas.updates.length;
