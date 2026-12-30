@@ -433,17 +433,21 @@ async fn retire(
         let workspace = ws.clone();
         let cover = lease.share();
         let docs = tenant.docs.clone();
-        let held = tokio::task::spawn_blocking(move || {
+        let released = held_keys(prior).is_empty();
+        tokio::task::spawn_blocking(move || {
             let _cover = cover;
-            super::held::retire(&workspace, held, &docs, start)
+            if released {
+                workspace.move_store()?.remove_held(&held).into_result()?;
+                return Ok(None);
+            }
+            super::held::retire(&workspace, held, &docs, start).map(Some)
         })
         .await
         .map_err(|_| Busy)?
         .map_err(|e| {
             tracing::warn!(intent_id=id, %e, "cannot retire held move");
             Busy
-        })?;
-        Some(held)
+        })?
     } else if held_keys(prior).is_empty() {
         None
     } else {

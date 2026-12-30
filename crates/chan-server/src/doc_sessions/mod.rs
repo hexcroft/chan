@@ -18536,11 +18536,11 @@ async fn flush_with_held(
         self_writes.cancel(self_write);
         return Some((false, None, io));
     };
-    let continuity::WriterCheck::Ready(job, carried) = session.check_writer(workspace, job).await
-    else {
+    let continuity::WriterCheck::Ready(ready) = session.check_writer(workspace, job).await else {
         self_writes.cancel(self_write);
         return None;
     };
+    let (job, carried) = *ready;
     let cover = io.cover();
     let task = tokio::spawn(flush_task_held(
         Arc::clone(session),
@@ -18670,7 +18670,7 @@ async fn flush_task(
     io: IoGuard,
 ) -> (FlushEnd, IoGuard) {
     let (job, carried) = match session.check_writer(&workspace, job).await {
-        continuity::WriterCheck::Ready(job, carried) => (job, carried),
+        continuity::WriterCheck::Ready(ready) => *ready,
         continuity::WriterCheck::Conflict(file) if attempt == 0 => {
             let io = continuity::reconcile_observed(&session, &workspace, file, None, io).await;
             return (FlushEnd::Reconciled, io);

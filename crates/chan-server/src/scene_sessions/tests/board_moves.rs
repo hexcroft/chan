@@ -244,6 +244,50 @@ async fn an_aborted_board_move_restores_only_the_previous_relationship() {
 }
 
 #[tokio::test]
+async fn a_cold_move_rebuilds_the_drawing_before_waking_its_flusher() {
+    for replaced in [false, true] {
+        let original = body(json!([]));
+        let fx = fixture(&[(A, &original)]);
+        let _volume = move_hooks::volume(fx.workspace.root());
+        let first = dial(&fx, A, "board").await.unwrap();
+        draw(&first);
+        let (carry, image) = end(&fx, A, B).await;
+        drop((carry, first));
+        let recovery::Stored::Record(mut saved) =
+            recovery::read(&fx.workspace, RecoveryKind::Scene, A).unwrap()
+        else {
+            panic!("the drawing must be checkpointed")
+        };
+        saved.path = B.into();
+        recovery::store(&fx.workspace, &saved).unwrap();
+        if replaced {
+            fx.workspace.write_text(B, &original).unwrap();
+        } else {
+            std::fs::rename(fx.root.path().join(A), fx.root.path().join(B)).unwrap();
+        }
+        let staged = fx
+            .registry
+            .stage_cold_scene(&fx.workspace, B, &image, Relation::Same)
+            .unwrap()
+            .unwrap();
+        assert!(fx.registry.get(B).is_none());
+        assert!(staged.holds_unwritten_text());
+        fx.registry
+            .register_staged(std::slice::from_ref(&staged))
+            .unwrap();
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        let disk = fx.workspace.read_text(B).unwrap();
+        if replaced {
+            assert_eq!(disk, original);
+            assert!(staged.holds_unwritten_text());
+        } else {
+            assert!(disk.contains("mine"));
+            assert!(!staged.holds_unwritten_text());
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_carried_scene_renews_both_clients_and_proves_both_dial_legs() {
     let fx = fixture(&[(A, &body(json!([])))]);
     let _volume = move_hooks::volume(fx.workspace.root());

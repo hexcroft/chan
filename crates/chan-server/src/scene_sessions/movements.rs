@@ -640,6 +640,51 @@ impl SceneRegistry {
 }
 
 impl SceneRegistry {
+    /// Rebuild a checkpoint skipped by the opening scan. Neither a missing
+    /// landing nor another object supplies a baseline for its unsaved scene.
+    pub(in crate::path_gate) fn stage_cold_scene(
+        &self,
+        workspace: &Workspace,
+        path: &str,
+        landed: &Landed,
+        relation: Relation,
+    ) -> Result<Option<Arc<SceneSession>>, ChanError> {
+        let record = match recovery::read(workspace, RecoveryKind::Scene, path)? {
+            recovery::Stored::Record(record) => record,
+            recovery::Stored::Missing => return Ok(None),
+            recovery::Stored::Skipped => return Err(failed("drawing checkpoint missing")),
+            recovery::Stored::Unusable(error) | recovery::Stored::Unreadable(error) => {
+                return Err(error)
+            }
+        };
+        let observed = Landed::observe(workspace, path);
+        let disk = match observed.against(landed) {
+            Proof::Unobserved(_) => return Err(failed("cannot observe moved drawing")),
+            Proof::Proved | Proof::Unproved(chan_workspace::Unproved::Bytes)
+                if relation != Relation::Contradicted =>
+            {
+                let bytes = observed.bytes().ok_or_else(|| failed("missing drawing"))?;
+                let stat = observed
+                    .stat()
+                    .ok_or_else(|| failed("missing drawing stat"))?;
+                Some((
+                    std::str::from_utf8(bytes).map_err(failed)?.to_owned(),
+                    stat.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let scene = SceneSession::from_recovery(path, disk, None, record).map_err(failed)?;
+        {
+            let mut st = scene.lock_state();
+            st.flush_now = st.session_state.dirty_since().is_some();
+        }
+        scene
+            .detached_at
+            .store(now_unix_millis(), Ordering::Relaxed);
+        Ok(Some(Arc::new(scene)))
+    }
+
     /// A repair cannot lower the global block on a partial load. Keep all
     /// the sessions off-map until the generation's commit lease is held.
     pub(in crate::path_gate) async fn stage_recoveries(

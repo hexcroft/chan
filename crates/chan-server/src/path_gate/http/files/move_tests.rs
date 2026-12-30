@@ -768,3 +768,186 @@ async fn a_pending_redirect_chain_releases_only_its_reproved_prefixes() {
     assert!(gate.fences().is_empty());
     assert_eq!(probe(&state, "a.md", &epoch).await["to"], "c.md");
 }
+
+mod restart {
+    use super::*;
+    use crate::path_gate::doc_sessions::{changes::Effect, recovery};
+    use crate::path_gate::{session, top_level};
+    use crate::state::test_support::workspace_app_state;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const CASE: &str = "CHAN_TEST_MOVE_SERVER_CASE";
+    const CUT: i32 = 86;
+
+    // The child exits inside the operation. No destructor, request drop
+    // or flusher can complete a write on the way out. Both subsequent
+    // opens use a fresh process, with no live move cursor or cached image.
+    #[tokio::test]
+    async fn an_interrupted_move_recovers_the_accepted_edit_on_two_cold_opens() {
+        let cases = [
+            (Point::Planned, false, None),
+            (Point::Durable(Transition::Sealed), false, None),
+            (Point::NativeRename, false, None),
+            (Point::Published, true, None),
+            (Point::RootInstalled, true, None),
+            (Point::PartInstalled, true, None),
+            (Point::Durable(Transition::Installed), true, None),
+            (Point::SourcesRemoved, true, None),
+            (Point::Durable(Transition::Completed), true, None),
+            (Point::Published, true, Some("hello")),
+            (Point::Published, true, Some("other")),
+        ];
+        if let Ok(case) = std::env::var(CASE) {
+            let (point, landed, replacement) = cases[case.parse::<usize>().unwrap()];
+            let dir = std::env::var_os("CHAN_TEST_MOVE_SERVER_DIR").unwrap();
+            let root = Path::new(&dir).join("notes");
+            let lib =
+                chan_workspace::Library::open_at(Path::new(&dir).join("config.toml")).unwrap();
+            let ws = lib.open_workspace(&root).unwrap();
+            let _volume = move_hooks::volume(ws.root());
+            let state = Arc::new(workspace_app_state(lib, root, ws.clone()));
+            let (from, to, body) = if replacement.is_some() {
+                ("a/n.md", "b/n.md", r#"{"from":"a","to":"b"}"#)
+            } else {
+                ("a.md", "b.md", MOVE)
+            };
+            let Ok(epoch) = std::env::var("CHAN_TEST_MOVE_SERVER_EPOCH") else {
+                let (page, _frames) = confirmed_unwritten_edit(&state, from).await;
+                let epoch = page.session().epoch();
+                let tree = ws.root().to_owned();
+                let store = ws.editor_sessions().unwrap().root().to_owned();
+                let stable = AtomicBool::new(false);
+                let _cut = move_hooks::observe(move |at| {
+                    if at.scope != tree && at.scope != store {
+                        return Ok(());
+                    }
+                    if at.point == Point::Classified(MoveArm::Stable) {
+                        stable.store(true, Ordering::SeqCst);
+                    }
+                    if at.point == point {
+                        assert!(stable.load(Ordering::SeqCst));
+                        println!("\nStable {epoch}");
+                        std::process::exit(CUT);
+                    }
+                    Ok(())
+                });
+                let result = http(&state, "POST", "/api/move", body).await;
+                panic!("{point:?} was not reached: {result:?}");
+            };
+            let tenant = &state.workspace;
+            let gate = &tenant.gate;
+            let path = if landed { to } else { from };
+            assert_eq!(ws.try_exists(from).unwrap(), !landed);
+            assert_eq!(ws.try_exists(to).unwrap(), landed);
+            let original = Landed::observe(&ws, path).evidence().unwrap();
+            top_level(session::load_recoveries(tenant, &ws)).await;
+            tenant.recovery.open(tenant);
+            let pending = landed
+                && point != Point::Durable(Transition::Completed)
+                && std::env::var("CHAN_TEST_MOVE_SERVER_PASS").unwrap() == "1";
+            assert_eq!(gate.fences().covers(from), pending);
+            assert_eq!(gate.fences().covers(to), pending);
+            if pending {
+                assert_eq!(gate.moves.follow(from, &epoch), Ok(None));
+                assert_eq!(
+                    answered(
+                        &state,
+                        "POST",
+                        "/api/doc/sync",
+                        &base(from, &epoch).to_string()
+                    )
+                    .await,
+                    path_busy()
+                );
+            }
+            top_level(tenant.recovery.tick(tenant)).await;
+            assert!(gate.fences().is_empty());
+            let done = settled(&ws, usize::from(landed));
+            if let Some(bytes) = replacement {
+                if let Some(doc) = tenant.docs.get(to) {
+                    doc.test_backdate_dirty();
+                }
+                tenant.docs.flush_pass(&ws, &state.self_writes).await;
+                assert_eq!(ws.read_text(to).unwrap(), bytes);
+                assert_eq!(Landed::observe(&ws, to).evidence().unwrap(), original);
+                assert_eq!(probe(&state, to, &epoch).await["reason"], "move-unverified");
+            } else {
+                assert_eq!(probe(&state, path, &epoch).await["type"], "updates");
+                let doc = tenant.docs.get(path).unwrap();
+                assert_eq!(doc.epoch(), epoch);
+                assert_eq!(doc.http_read_view().authority_version, 1);
+                assert_eq!(doc.http_read_view().content, "helloY");
+            }
+            if landed {
+                let redirect = probe(&state, from, &epoch).await;
+                assert_eq!(redirect["done"], true);
+                assert_eq!(redirect["to"], to);
+                assert_eq!(redirect["intent_id"], done[0].intent_id());
+            }
+            let pair = |key| recovery::load(&ws, recovery::RecoveryKind::Document, key).unwrap();
+            assert!(pair(if landed { from } else { to }).record.is_none());
+            let saved = pair(path);
+            assert!(saved.aside.is_empty());
+            let authority = saved.record.unwrap().authority;
+            let latest = match saved.head {
+                Some(head) => match head.text {
+                    Effect::Changed(applied) => applied.text,
+                    Effect::Unchanged => authority.content,
+                },
+                None => authority.content,
+            };
+            assert_eq!(latest, "helloY");
+            return;
+        }
+
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test =
+            format!("{module}::an_interrupted_move_recovers_the_accepted_edit_on_two_cold_opens");
+        for (case, (point, _, replacement)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("notes");
+            std::fs::create_dir(&root).unwrap();
+            chan_workspace::Library::open_at(dir.path().join("config.toml"))
+                .unwrap()
+                .register_workspace(&root)
+                .unwrap();
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+                .env(CASE, case.to_string())
+                .env("CHAN_TEST_MOVE_SERVER_DIR", dir.path())
+                .env_remove("CHAN_TEST_MOVE_SERVER_EPOCH")
+                .kill_on_drop(true);
+            for pass in 0..=2 {
+                command.env("CHAN_TEST_MOVE_SERVER_PASS", pass.to_string());
+                let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(
+                    output.status.code(),
+                    Some(if pass == 0 { CUT } else { 0 }),
+                    "{point:?} {replacement:?} pass {pass}: {stdout}\n{stderr}"
+                );
+                if pass == 0 {
+                    let epoch = stdout
+                        .lines()
+                        .find_map(|s| s.strip_prefix("Stable "))
+                        .unwrap();
+                    command.env("CHAN_TEST_MOVE_SERVER_EPOCH", epoch);
+                    if let Some(bytes) = replacement {
+                        // Keep the old inode alive while substituting the
+                        // descendant. Even an equal-byte copy is unrelated.
+                        std::fs::rename(root.join("b/n.md"), dir.path().join("prior")).unwrap();
+                        std::fs::write(root.join("b/n.md"), bytes).unwrap();
+                    }
+                } else {
+                    assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+                }
+            }
+        }
+    }
+}

@@ -1317,6 +1317,15 @@ impl MoveIntent {
             .map(|row| (row.path.as_str(), row.epoch.as_str(), row.new_path.as_str()))
     }
 
+    /// The editor and outstanding state sealed for this source path.
+    pub fn source(&self, path: &str) -> Option<(SourceKind, SourceState)> {
+        let sources = &self.wire.sources;
+        let at = sources
+            .binary_search_by(|row| row.path.as_str().cmp(path))
+            .ok()?;
+        Some((sources[at].kind, sources[at].state))
+    }
+
     /// The document parts retained by an open record, including files that
     /// may be between their two names. Each item gives the logical path at
     /// the source and destination, the part and its original byte length.
@@ -2121,15 +2130,6 @@ impl HeldMove {
     /// The paths held, each with how far its release has come.
     pub fn paths(&self) -> &[HeldPath] {
         &self.paths
-    }
-
-    /// The editor and outstanding state sealed for this source path.
-    pub fn source(&self, path: &str) -> Option<(SourceKind, SourceState)> {
-        let sources = &self.open.wire.sources;
-        let at = sources
-            .binary_search_by(|row| row.path.as_str().cmp(path))
-            .ok()?;
-        Some((sources[at].kind, sources[at].state))
     }
 
     /// The private names the move left that are not yet accounted for.

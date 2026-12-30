@@ -1524,6 +1524,7 @@ impl ExclusiveLease {
     }
 
     /// Whether the lease holds `path`'s key.
+    #[cfg(test)]
     pub(in crate::path_gate) fn holds(&self, path: &str) -> bool {
         self.keys
             .binary_search_by(|key| key.as_str().cmp(path))

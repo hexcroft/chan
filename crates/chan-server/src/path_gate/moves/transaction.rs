@@ -70,6 +70,7 @@ impl Carries {
 struct Staged {
     docs: Vec<Arc<DocSession>>,
     scenes: Vec<Arc<SceneSession>>,
+    cold_scenes: Vec<Arc<SceneSession>>,
 }
 
 impl Staged {
@@ -91,9 +92,14 @@ impl Staged {
 
     fn insert(&self, tenant: &TenantWorkspace, carries: &Carries) -> Result<(), ChanError> {
         self.insert_docs(tenant)?;
+        if let Err(error) = tenant.scenes.register_staged(&self.cold_scenes) {
+            self.undo_docs(tenant);
+            return Err(error);
+        }
         for (index, (carry, staged)) in carries.drawings.iter().zip(&self.scenes).enumerate() {
             if let Err(error) = tenant.scenes.commit_scene(carry, staged.clone()) {
                 self.undo_docs(tenant);
+                tenant.scenes.unwind_staged(&self.cold_scenes);
                 for (previous, scene) in carries.drawings.iter().zip(&self.scenes).take(index) {
                     tenant.scenes.unwind_scene(previous, scene);
                 }
@@ -206,10 +212,23 @@ impl Landing {
                 .iter()
                 .map(|doc| (doc.path(), doc))
                 .collect();
+            let live_drawings: std::collections::HashSet<_> =
+                carries.drawings.iter().map(SceneCarry::path).collect();
             let mut evidence = HashMap::new();
             for (from, to, image) in cursor.intent().sources() {
                 let relation = *relations.get(from).ok_or_else(busy)?;
-                if let Some(carry) = docs.get(from) {
+                let image = image.ok_or_else(busy)?;
+                let (kind, state) = cursor.intent().source(from).ok_or_else(busy)?;
+                if kind == chan_workspace::SourceKind::Drawing {
+                    if state != chan_workspace::SourceState::Clean && !live_drawings.contains(from)
+                    {
+                        let scene = tenant
+                            .scenes
+                            .stage_cold_scene(ws, to, &image, relation)?
+                            .ok_or_else(busy)?;
+                        staged.cold_scenes.push(scene);
+                    }
+                } else if let Some(carry) = docs.get(from) {
                     if carry.new_path() != to {
                         return Err(busy());
                     }
@@ -219,7 +238,7 @@ impl Landing {
                 } else if let Some(doc) = tenant.docs.stage_cold_doc(ws, to, relation, claim)? {
                     staged.docs.push(doc);
                 }
-                evidence.insert(from, (to, image.ok_or_else(busy)?, relation));
+                evidence.insert(from, (to, image, relation));
             }
             if docs.keys().any(|path| !evidence.contains_key(path)) {
                 return Err(busy());

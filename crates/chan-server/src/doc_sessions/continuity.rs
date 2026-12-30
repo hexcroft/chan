@@ -153,9 +153,9 @@ pub(super) fn check_with(
         }
         _ => return Err(refusal(named)),
     }
-    if !observed
+    if observed
         .bytes()
-        .is_some_and(|bytes| std::str::from_utf8(bytes).is_ok())
+        .is_none_or(|bytes| std::str::from_utf8(bytes).is_err())
     {
         return Err(refusal(named));
     }
@@ -524,7 +524,7 @@ impl DocSession {
 }
 
 pub(super) enum WriterCheck {
-    Ready(FlushJob, Option<Carried>),
+    Ready(Box<(FlushJob, Option<Carried>)>),
     Conflict(Box<LookedFile>),
     Refused,
 }
@@ -540,7 +540,7 @@ impl DocSession {
     ) -> WriterCheck {
         let Some(carried) = self.carried() else {
             self.lock_state().continuity_held = false;
-            return WriterCheck::Ready(job, None);
+            return WriterCheck::Ready(Box::new((job, None)));
         };
         let (vouched, baseline) = {
             let st = self.lock_state();
@@ -590,7 +590,7 @@ impl DocSession {
                 return WriterCheck::Refused;
             };
             job.judged = Some(JudgedSide::File(judgment));
-            WriterCheck::Ready(job, Some(carried))
+            WriterCheck::Ready(Box::new((job, Some(carried))))
         }).await.unwrap_or(WriterCheck::Refused)
     }
 

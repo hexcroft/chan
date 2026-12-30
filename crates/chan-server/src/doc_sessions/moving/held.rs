@@ -73,7 +73,7 @@ fn authority(
     let store = ws.editor_sessions()?;
     let read = |kind| held.read_part(store, path, kind);
     let invalid = || refused(path, "the held parts do not prove one editor authority");
-    let (editor, state) = held.source(path).ok_or_else(invalid)?;
+    let (editor, state) = held.open().source(path).ok_or_else(invalid)?;
     let (kind, part, other) = match editor {
         SourceKind::Document => (RecoveryKind::Document, PartKind::Document, PartKind::Scene),
         SourceKind::Drawing => (RecoveryKind::Scene, PartKind::Scene, PartKind::Document),
@@ -299,6 +299,12 @@ mod tests {
         fs::write(&record, b"reused").unwrap();
         assert!(store.retire_parts(&retiring, "a.md").is_err());
         assert_eq!(fs::read(&record).unwrap(), b"reused");
-        assert_eq!(released, replay());
+        let retry = chan_workspace::MoveReplay::retry(ws, released.intent_id()).unwrap();
+        assert_eq!(retry.held, [released]);
+        let startup = ws.replay_moves().unwrap();
+        assert!(startup.held.is_empty());
+        assert!(startup.pending.is_empty());
+        assert!(startup.unreadable.is_empty());
+        assert_eq!(fs::read(&record).unwrap(), b"reused");
     }
 }

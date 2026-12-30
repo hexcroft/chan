@@ -452,7 +452,8 @@ impl Workspace {
 
 impl MoveReplay {
     /// Retry one recorded intent under its own endpoint fences. No other
-    /// move is read, reproved or advanced.
+    /// move is read, reproved or advanced. The caller removes a fully
+    /// released envelope after processing the release in memory.
     pub fn retry(workspace: &Workspace, intent_id: &str) -> Result<Self> {
         crate::move_replay::retry(&workspace.fs, workspace.move_store()?, intent_id)
             .map(Self::from_pass)

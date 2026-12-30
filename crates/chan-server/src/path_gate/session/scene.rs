@@ -482,6 +482,11 @@ async fn scene_ws(
                     Ok(Message::Text(text)) => match serde_json::from_str::<ClientFrame>(&text) {
                         Ok(ClientFrame::Push { elements, app_state, files }) => {
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
+                            #[cfg(test)]
+                            if let Some((read, resume)) = tests::PUSH_WAIT.take() {
+                                let _ = read.send(());
+                                let _ = resume.await;
+                            }
                             if let Err(e) = handle.push(elements, app_state, files) {
                                 ordered_error(&state, &mut socket, &handle, &mut frames, &e.to_string(), push_error_reason(&e)).await;
                                 return;
@@ -678,7 +683,9 @@ mod tests {
     use crate::path_gate::scene_sessions::SceneRegistry;
     use axum::http::StatusCode;
     use serde_json::json;
+    use std::cell::Cell;
     use tempfile::TempDir;
+    use tokio::sync::oneshot;
 
     fn enc(frame: &ServerFrame) -> String {
         serde_json::to_string(frame).expect("serialize server frame")
@@ -1579,6 +1586,12 @@ mod tests {
         server.abort();
     }
 
+    type PushWait = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    thread_local! {
+        pub(super) static PUSH_WAIT: Cell<Option<PushWait>> = const { Cell::new(None) };
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_legacy_board_hears_queued_frames_before_a_push_error() {
         for outcome in ["committed", "aborted", "moving"] {
@@ -1592,8 +1605,17 @@ mod tests {
                 .await
                 .unwrap();
             let (carry, image) = end_board(&state).await;
-            // No server task can run between enqueuing the peer frame and
-            // ending the session on this runtime.
+            // A socket write need not make the server's read ready before
+            // the queued terminal closes the transport. Hold the decoded
+            // push until its earlier answers are waiting in the outbox.
+            let (signal, read) = oneshot::channel();
+            let (resume, held) = oneshot::channel();
+            PUSH_WAIT.set(Some((signal, held)));
+            send_frame(&mut page, &json!({"type":"push", "elements":[]})).await;
+            tokio::time::timeout(std::time::Duration::from_secs(30), read)
+                .await
+                .expect("the socket reads the push")
+                .unwrap();
             peer.cursor(1., 2., None, None);
             match outcome {
                 "committed" => scenes
@@ -1602,7 +1624,7 @@ mod tests {
                 "aborted" => scenes.abort_scene(&carry).unwrap(),
                 _ => {}
             }
-            send_frame(&mut page, &json!({"type":"push", "elements":[]})).await;
+            resume.send(()).unwrap();
             assert_eq!(next_frame(&mut page).await["type"], "cursor");
             match outcome {
                 "committed" => assert_eq!(next_frame(&mut page).await, json!({"type":"removed"})),

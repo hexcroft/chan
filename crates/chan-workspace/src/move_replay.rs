@@ -420,7 +420,7 @@ pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
         });
     }
 
-    settle(fs, store, reads, &mut pass);
+    settle(fs, store, reads, &mut pass, false);
     Ok(pass)
 }
 
@@ -455,11 +455,11 @@ pub(crate) fn retry(fs: &RootedFs, store: &MoveStore, id: &str) -> Result<Replay
         record: scan.opens.into_iter().chain(scan.dones).next(),
         held: scan.held.into_iter().next(),
     };
-    settle(fs, store, vec![read], &mut pass);
+    settle(fs, store, vec![read], &mut pass, true);
     Ok(pass)
 }
 
-fn settle(fs: &RootedFs, store: &MoveStore, reads: Vec<Read>, pass: &mut ReplayPass) {
+fn settle(fs: &RootedFs, store: &MoveStore, reads: Vec<Read>, pass: &mut ReplayPass, retry: bool) {
     let mut groups = proved(store, reads);
     groups.sort_by(|one, other| {
         let ids = (&one.owned.intent_id, &other.owned.intent_id);
@@ -469,7 +469,7 @@ fn settle(fs: &RootedFs, store: &MoveStore, reads: Vec<Read>, pass: &mut ReplayP
     });
     let now = SystemTime::now();
     for mut group in groups {
-        let (found, landed) = decide(fs, store, &mut group, now);
+        let (found, landed) = decide(fs, store, &mut group, now, retry);
         let landed = group.record.filter(|_| landed).map(|(open, _)| open);
         finish(fs, group.owned, found, landed, pass);
     }
@@ -572,6 +572,7 @@ fn decide(
     store: &MoveStore,
     group: &mut Group,
     now: SystemTime,
+    retry: bool,
 ) -> (ReplayPass, bool) {
     let mut found = ReplayPass::default();
     let owned = &group.owned;
@@ -633,6 +634,9 @@ fn decide(
             }
             found.held.push(held.clone());
         }
+        // A release whose barrier failed may already be visible. The
+        // live owner needs the reproved bytes before it can drop coverage.
+        (None, Some((held, _))) if retry => found.held.push(held.clone()),
         (None, Some((held, _))) => match store.remove_held(held) {
             Outcome::Done(()) => {}
             Outcome::NotDone(_) | Outcome::Unknown(_) => found.held.push(held.clone()),

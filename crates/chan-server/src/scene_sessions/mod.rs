@@ -150,7 +150,7 @@ pub struct SceneRegistry {
     /// flushes want sub-tick latency).
     flush_wake: Notify,
     next_attach_id: AtomicU64,
-    /// Detect a new path between a move’s inventory check and its exclusive turn.
+    /// Detect a new path between a move's inventory check and its exclusive turn.
     registrations: AtomicU64,
     /// Held by a removal, a reset, an import and every close for its span,
     /// as the document registry's.
@@ -4644,6 +4644,7 @@ async fn flush_session_locked(
         }
         let self_write = self_writes.reserve_after_preflight(&session.path);
         let ws = Arc::clone(workspace);
+        #[cfg(test)]
         let path = session.path.clone();
         let writer = Arc::clone(session);
         let cover = io.cover();
