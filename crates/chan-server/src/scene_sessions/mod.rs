@@ -4868,7 +4868,7 @@ fn reconcile_conflicted_locked(st: &mut SceneState, disk_stat: &FileStat, hash: 
 /// its sessions to the flusher.
 pub fn spawn_flusher(
     registry: Arc<SceneRegistry>,
-    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
+    workspace_cell: Arc<crate::path_gate::WorkspaceCellLock>,
     self_writes: Arc<SelfWrites>,
     mut shutdown_rx: watch::Receiver<bool>,
     records_first: Option<Arc<crate::path_gate::collab_sessions::RecordsFirst>>,
@@ -4962,7 +4962,7 @@ pub fn spawn_flusher(
 /// admitted in the generation its look into the cell read ([`read_cell`]).
 pub fn spawn_reconciler(
     registry: Arc<SceneRegistry>,
-    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
+    workspace_cell: Arc<crate::path_gate::WorkspaceCellLock>,
     mut events: broadcast::Receiver<WatchEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {

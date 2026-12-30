@@ -29,9 +29,9 @@ use crate::path_gate::indexer::Indexer;
 use crate::path_gate::op::{Admit, Admitted, MetadataImport};
 #[cfg(test)]
 use crate::path_gate::Row;
-use crate::path_gate::{Busy, FenceRefused, PathGate, RootFence, TenantWorkspace};
+use crate::path_gate::{Busy, FenceRefused, PathGate, RootFence, TenantWorkspace, WorkspaceCell};
 use crate::routes::metadata::unsaved_text_refusal;
-use crate::state::{AppState, WorkspaceCell};
+use crate::state::AppState;
 use crate::terminal_sessions::CloseReason;
 
 /// What an import runs on: an archive of at least one byte and the two flags

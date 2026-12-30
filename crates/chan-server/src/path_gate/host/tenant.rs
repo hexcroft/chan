@@ -24,11 +24,11 @@ use crate::config::ServerConfig;
 use crate::embed_seed;
 use crate::extensions::{self, ExtensionRuntime};
 use crate::path_gate::control::ControlAdapter;
-use crate::path_gate::TenantWorkspace;
+use crate::path_gate::{TenantWorkspace, WorkspaceCell};
 use crate::routes::spawn_roster_broadcaster;
 use crate::self_writes::SelfWrites;
 use crate::signal::now_unix_secs;
-use crate::state::{AppState, WorkspaceCell};
+use crate::state::AppState;
 use crate::terminal_sessions::{
     self, Registry as TerminalRegistry, RegistryConfig as TerminalRegistryConfig,
     TerminalProfilePrefs, TerminalProfilesResolver,
@@ -124,7 +124,7 @@ pub(super) enum TenantKind {
     /// The slim router mounts no
     /// workspace-content route, so a workspace-only request (`/api/graph`,
     /// `/api/index/status`, ...) 404s instead of reaching the empty
-    /// `workspace_cell`. It still binds a control socket so `cs` works inside
+    /// workspace cell. It still binds a control socket so `cs` works inside
     /// its terminals: terminal, pane, survey and window commands run, and
     /// workspace commands refuse with the standalone-terminal message.
     /// `session_dir` is the durable layout store of a shared terminal, which
@@ -458,7 +458,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             // Clone the workspace handle for the watcher registration before the cell
             // takes ownership of the original below.
             let watch_workspace = workspace.clone();
-            let state_for_bridge: Arc<crate::state::WorkspaceCellLock> =
+            let state_for_bridge: Arc<crate::path_gate::WorkspaceCellLock> =
                 Arc::new(tokio::sync::RwLock::new(Some(WorkspaceCell {
                     workspace,
                     // Filled by the registration step immediately below.
@@ -505,9 +505,9 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         } else {
             // Standalone terminals start in the tenant root (the mount's cwd,
             // else the user's home directory) and expose no workspace or MCP
-            // bridge. The empty cell makes `try_workspace` report `Missing` on
-            // any path that reaches it; the control socket refuses workspace
-            // commands before that, by tenant kind.
+            // bridge. The empty cell makes the tenant's snapshot report
+            // `Missing` on any path that reaches it; the control socket
+            // refuses workspace commands before that, by tenant kind.
             (
                 chan_library::terminal_tenant_root(match &tenant {
                     TenantKind::Terminal { cwd, .. } => cwd.as_deref(),
@@ -549,26 +549,24 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         Arc::clone(&gate),
     ));
     let reopen_owed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // One registry for the tenant and, in tests, the state's field: a mark
-    // taken through either sees every hold taken through the other.
     let provisional_folders = Arc::new(path_gate::ProvisionalFolders::default());
     // The tenant's workspace, assembled once. The control socket's adapter
     // and AppState each hold a clone of this one, and so the one cell, gate,
     // pair of registries and scope; the MCP bridge starts after it, so it
     // can be handed one.
     let tenant_workspace = path_gate::TenantWorkspace::assemble(path_gate::TenantParts {
-        cell: workspace_cell.clone(),
+        cell: workspace_cell,
         root: workspace_root.clone(),
         // The host's live registry handle, shared by every tenant: a terminal
         // has no workspace of its own, but `/api/config` still joins the
         // library's workspace list and transfer cap into the global view.
         library: library.clone(),
-        gate: Arc::clone(&gate),
-        docs: Arc::clone(&doc_sessions),
-        scenes: Arc::clone(&scene_sessions),
-        provisional: Arc::clone(&provisional_folders),
-        reopen_owed: Arc::clone(&reopen_owed),
-        scope: unserve_scope.clone(),
+        gate,
+        docs: doc_sessions,
+        scenes: scene_sessions,
+        provisional: provisional_folders,
+        reopen_owed,
+        scope: unserve_scope,
     });
     let (mcp_socket_path, mcp_bridge, mcp_ready) = match mcp_socket {
         Some(socket_path) => {
@@ -746,10 +744,6 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
 
     let state = Arc::new(AppState {
         workspace: tenant_workspace.clone(),
-        #[cfg(test)]
-        unserve: unserve_scope,
-        #[cfg(test)]
-        workspace_cell: workspace_cell.clone(),
         token: token.clone(),
         prefix: prefix.clone(),
         settings_disabled: config.settings_disabled,
@@ -766,13 +760,6 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         self_writes,
         last_activity: last_activity.clone(),
         terminal_sessions,
-        doc_sessions,
-        #[cfg(test)]
-        scene_sessions,
-        #[cfg(test)]
-        provisional_folders,
-        #[cfg(test)]
-        gate,
         shutdown_rx,
         scope_registry,
         survey_bus,
@@ -791,8 +778,6 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         standalone_files,
         tenant_stop: Arc::clone(&tenant_stop),
         editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(test)]
-        reopen_owed,
         #[cfg(test)]
         test_fixture: Default::default(),
     });

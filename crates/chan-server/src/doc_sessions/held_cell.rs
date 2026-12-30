@@ -9,9 +9,9 @@ use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
 use crate::path_gate::indexer::Indexer;
-use crate::state::WorkspaceCell;
+use crate::path_gate::WorkspaceCell;
 
-pub(in crate::path_gate) type Cell = Arc<crate::state::WorkspaceCellLock>;
+pub(in crate::path_gate) type Cell = Arc<crate::path_gate::WorkspaceCellLock>;
 
 /// How long a pin waits for what must happen. Nothing the pin does after
 /// the wait is what makes it happen, so a green run ends the wait by that

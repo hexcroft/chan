@@ -49,7 +49,7 @@ use crate::path_gate::scene_sessions::{
 };
 #[cfg(test)]
 use crate::path_gate::witness::{Effect, EffectRecord};
-use crate::path_gate::{Row, TenantWorkspace};
+use crate::path_gate::{MutationPaths, Row, TenantWorkspace};
 use crate::route_authority::Branch;
 use crate::routes::files::{
     accumulate_text_body, admit_upload_job, basename, consume_transfer_body,
@@ -75,7 +75,7 @@ use crate::self_writes::{
     check_write_preconditions_based, AuthorClaims, LiveAuthority, PathLook, WritePreconditionError,
     WritePreconditions,
 };
-use crate::state::{AppState, MutationPaths};
+use crate::state::AppState;
 use crate::static_assets::content_type_for;
 
 pub(in crate::path_gate) enum ReadFileResult {
@@ -1808,7 +1808,7 @@ async fn stage_whole(
 /// re-entered lease, or none where every admission was refused busy or
 /// `ended` came first. The fences stay raised whatever the answer.
 async fn reenter_whole<E: std::future::Future<Output = ()>>(
-    fenced: &crate::state::FencedPaths,
+    fenced: &crate::path_gate::FencedPaths,
     ended: impl Fn() -> E,
 ) -> Option<crate::path_gate::Lease> {
     for _ in 0..WHOLE_SIDE_REENTRIES {
@@ -1839,7 +1839,7 @@ async fn reenter_whole<E: std::future::Future<Output = ()>>(
 /// while it proved, a proof that panicked included, is
 /// [`DocRefusal::PathBusy`], the fences lowered.
 fn rehash_whole(
-    fenced: crate::state::FencedPaths,
+    fenced: crate::path_gate::FencedPaths,
     parked: crate::bulk_transfer::ParkedBulkJob<ParkedSide>,
 ) -> RehashWhole {
     use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
@@ -3946,7 +3946,7 @@ async fn write_text_to_disk(
 #[derive(Default)]
 struct MadeFolders {
     folders: Vec<chan_workspace::OwnedFolder>,
-    provisional: Option<crate::state::ProvisionalHold>,
+    provisional: Option<crate::path_gate::ProvisionalHold>,
 }
 
 impl MadeFolders {
@@ -14892,7 +14892,7 @@ struct TurnedDelete {
     flags: DeleteFlags,
     reservation: chan_workspace::RemovalReservation,
     plan: chan_workspace::RemovalPlan,
-    fenced: crate::state::FencedPaths,
+    fenced: crate::path_gate::FencedPaths,
 }
 
 /// A folder's delete on the trash's device, from its plan's answer to its
@@ -15175,7 +15175,7 @@ fn verify_turned_delete(
     state: &AppState,
     path: &str,
     hidden: &str,
-    fenced: &crate::state::FencedPaths,
+    fenced: &crate::path_gate::FencedPaths,
 ) -> Result<(), Box<Response>> {
     if editors_closing(state) {
         return Err(Box::new(editors_frozen_response("delete")));
@@ -15345,7 +15345,7 @@ async fn settle_deleted_folder(
 async fn forget_under_claim(
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
-    fenced: crate::state::FencedPaths,
+    fenced: crate::path_gate::FencedPaths,
 ) {
     let forgotten = crate::routes::DropOnPool::new(fenced)
         .into_pool_job("forget a deleted folder", {
@@ -15397,7 +15397,7 @@ struct StagedDelete<R> {
     plan: chan_workspace::RemovalPlan,
     written: Option<std::time::SystemTime>,
     job: crate::bulk_transfer::ParkedBulkJob<ParkedStage>,
-    fenced: crate::state::FencedPaths,
+    fenced: crate::path_gate::FencedPaths,
 }
 
 /// A delete of a folder or a file on another device than the trash, through
@@ -16030,7 +16030,7 @@ fn stage_for_delete(
 /// between two but the next. A busy one holds nothing; the last one's
 /// [`Busy`](crate::path_gate::Busy) is the answer.
 async fn reenter_for_delete(
-    fenced: &crate::state::FencedPaths,
+    fenced: &crate::path_gate::FencedPaths,
 ) -> Result<crate::path_gate::Lease, crate::path_gate::Busy> {
     let mut attempts = 0;
     loop {
@@ -16339,7 +16339,7 @@ impl StagedCleanup {
 async fn clean_up_staged_delete(
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
-    fenced: &crate::state::FencedPaths,
+    fenced: &crate::path_gate::FencedPaths,
     issued: Option<chan_workspace::RemovalIssued>,
 ) -> StagedCleanup {
     let Some(mut issued) = issued else {
@@ -16765,7 +16765,7 @@ struct MoveHold {
     /// move holds no session across its gap and a session closed meanwhile
     /// lets its history pin and its state go as it would with no move.
     planned_live: std::collections::HashMap<String, std::sync::Weak<DocSession>>,
-    provisional: Option<crate::state::ProvisionalHold>,
+    provisional: Option<crate::path_gate::ProvisionalHold>,
     paths: MutationPaths,
 }
 
@@ -16821,8 +16821,8 @@ struct TurnedMove {
     /// path when the move planned, and the session at each source it marked,
     /// by path, held weak; a replan replaces it ([`replan_links`]).
     planned_live: std::collections::HashMap<String, std::sync::Weak<DocSession>>,
-    provisional: Option<crate::state::ProvisionalHold>,
-    fenced: crate::state::FencedPaths,
+    provisional: Option<crate::path_gate::ProvisionalHold>,
+    fenced: crate::path_gate::FencedPaths,
 }
 
 /// Settle each of a move's tokens, the documents' then the drawings', by
@@ -16856,7 +16856,7 @@ fn settle_tokens(
 /// fences stand throughout. The last one's [`Busy`](crate::path_gate::Busy)
 /// is the answer.
 async fn reenter_for_renames(
-    fenced: &crate::state::FencedPaths,
+    fenced: &crate::path_gate::FencedPaths,
     op: crate::path_gate::Op,
     cutoff: Option<tokio::time::Instant>,
 ) -> Result<crate::path_gate::ExclusiveLease, crate::path_gate::Busy> {
@@ -19492,7 +19492,7 @@ struct PreparedCopy {
     plan: TransferPlan,
     sources: Vec<chan_workspace::CopySource>,
     folder: crate::routes::DropOnPool<chan_workspace::CopyFolder>,
-    fenced: crate::state::FencedPaths,
+    fenced: crate::path_gate::FencedPaths,
 }
 
 /// The work under a copy's first admission, `paths`, in this order, the
@@ -19593,7 +19593,7 @@ struct StagedCopies {
     stages: std::collections::VecDeque<chan_workspace::StagedCopy>,
     #[cfg(test)]
     _probe: copy_drop_hold::Probe,
-    fenced: crate::state::FencedPaths,
+    fenced: crate::path_gate::FencedPaths,
 }
 
 /// A copy parked with its stages: its plan and its staged batch.
@@ -21727,13 +21727,15 @@ mod doc_divert_tests {
     ) -> axum::response::Response {
         let view = state
             .0
-            .doc_sessions
+            .workspace
+            .docs
             .get(&path.0)
             .map(|session| session.http_write_view())
             .or_else(|| {
                 state
                     .0
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .get(&path.0)
                     .map(|session| session.http_write_view())
             });
@@ -49467,7 +49469,7 @@ mod text_safety_tests {
             Result<Option<crate::path_gate::doc_sessions::DocWriter>, axum::response::Response>,
         >,
         /// The admission, held until the test drops it.
-        paths: crate::state::MutationPaths,
+        paths: crate::path_gate::MutationPaths,
     }
 
     /// One batch's writes as one operation of the gate, as a route's task
@@ -55832,7 +55834,7 @@ mod text_safety_tests {
             Arc::new(chan_workspace::NoProgress),
             state.events_tx.clone(),
         ));
-        *state.workspace.cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
+        *state.workspace.cell.try_write().unwrap() = Some(crate::path_gate::WorkspaceCell {
             workspace,
             watch_handle: None,
             indexer,
@@ -60341,12 +60343,14 @@ mod workspace_upload_ordering_tests {
             let asked_from = state.workspace.gate.test_attempts();
             let mut ready = false;
             let stream = futures::stream::poll_fn(move |cx| {
-                let held = keys.iter().any(|key| tenant.gate.test_users(key) > 0);
+                let held = keys
+                    .iter()
+                    .any(|key| tenant.workspace.gate.test_users(key) > 0);
                 noted.lock().unwrap().push(held);
                 if let Some(head) = head.take() {
                     return std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(head)));
                 }
-                let asked = tenant.gate.test_attempts() > asked_from;
+                let asked = tenant.workspace.gate.test_attempts() > asked_from;
                 if !asked || !ready {
                     ready = asked;
                     cx.waker().wake_by_ref();

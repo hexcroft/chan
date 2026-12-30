@@ -1565,9 +1565,7 @@ pub(crate) struct TenantWorkspace {
     scenes: Arc<scene_sessions::SceneRegistry>,
     /// The folders the tenant's streamed writes and moves must make, each
     /// held as provisional while the write or the move that holds it may
-    /// still remove it ([`ProvisionalFolders`]). It is the registry the
-    /// tenant's state holds, so a mark taken through either sees every hold
-    /// taken through the other.
+    /// still remove it ([`ProvisionalFolders`]).
     provisional: Arc<ProvisionalFolders>,
     /// Set while the tenant owes its cell a workspace, which tells an empty
     /// cell that is being filled again from one that is missing.
@@ -1586,13 +1584,13 @@ pub(crate) struct TenantWorkspace {
 pub(crate) struct MembershipUnavailable;
 
 /// The parts a tenant's workspace is assembled from
-/// ([`TenantWorkspace::assemble`]), each the one its state holds.
+/// ([`TenantWorkspace::assemble`]).
 pub(crate) struct TenantParts {
     /// The cell that carries the live workspace and its indexer.
     pub(crate) cell: Arc<WorkspaceCellLock>,
     /// The root the state serves.
     pub(crate) root: PathBuf,
-    /// The registry handle the state holds.
+    /// The registry handle the tenant's workspace is a row of.
     pub(crate) library: Library,
     /// The tenant's gate.
     pub(crate) gate: Arc<PathGate>,
@@ -1609,8 +1607,7 @@ pub(crate) struct TenantParts {
 }
 
 impl TenantWorkspace {
-    /// The tenant's workspace over the parts its state shares with it
-    /// ([`TenantParts`]).
+    /// The tenant's workspace over its parts ([`TenantParts`]).
     pub(crate) fn assemble(parts: TenantParts) -> Self {
         let TenantParts {
             cell,
@@ -1843,9 +1840,7 @@ impl TenantWorkspace {
 
     /// This tenant over `docs` in place of its own document registry, every
     /// other part shared: what a test state takes when it swaps its
-    /// registry for one its fixture built, so the routes that read the
-    /// registry through the state and those that read it through the tenant
-    /// meet that one.
+    /// registry for one its fixture built, so every route meets that one.
     pub(crate) fn test_with_docs(&self, docs: Arc<doc_sessions::DocRegistry>) -> Self {
         Self {
             docs,
@@ -1854,69 +1849,12 @@ impl TenantWorkspace {
     }
 
     /// This tenant in `scope` in place of its own, every other part shared:
-    /// what a test state takes when it gives itself a host, so the routes
-    /// that read the scope through the state and those that ask the tenant
-    /// meet that one.
+    /// what a test state takes when it gives itself a host, so every route
+    /// that asks the tenant meets that one.
     pub(crate) fn test_with_scope(&self, scope: chan_library::UnserveScope) -> Self {
         Self {
             scope,
             ..self.clone()
-        }
-    }
-
-    /// Whether each part this tenant holds is the very one `state` holds
-    /// beside it: the cell, the gate, the document and the drawing
-    /// registries, the registry of provisional folders, the owed reopen's
-    /// flag and the scope, in that order. A route that reads a part through
-    /// the state and one that reads it through the tenant then meet one
-    /// registry, and one host, which the types alone do not ensure.
-    pub(crate) fn test_shares(&self, state: &crate::state::AppState) -> [bool; 7] {
-        use chan_library::UnserveScope;
-
-        // Two scopes are one where they name the same host, hold the same
-        // standalone serve's shutdown and editors, or are both none.
-        let one_scope = match (&self.scope, &state.unserve) {
-            (UnserveScope::Host(ours), UnserveScope::Host(theirs)) => ours.ptr_eq(theirs),
-            (
-                UnserveScope::Standalone {
-                    shutdown_tx: ours,
-                    editors: our_editors,
-                    ..
-                },
-                UnserveScope::Standalone {
-                    shutdown_tx: theirs,
-                    editors: their_editors,
-                    ..
-                },
-            ) => Arc::ptr_eq(ours, theirs) && Arc::ptr_eq(our_editors, their_editors),
-            (UnserveScope::Unsupported, UnserveScope::Unsupported) => true,
-            (
-                UnserveScope::Host(_) | UnserveScope::Standalone { .. } | UnserveScope::Unsupported,
-                _,
-            ) => false,
-        };
-        [
-            Arc::ptr_eq(&self.cell, &state.workspace_cell),
-            Arc::ptr_eq(&self.gate, &state.gate),
-            Arc::ptr_eq(&self.docs, &state.doc_sessions),
-            Arc::ptr_eq(&self.scenes, &state.scene_sessions),
-            Arc::ptr_eq(&self.provisional, &state.provisional_folders),
-            Arc::ptr_eq(&self.reopen_owed, &state.reopen_owed),
-            one_scope,
-        ]
-    }
-
-    /// `state` with its cell, its registry of provisional folders and its
-    /// owed reopen's flag set to its tenant's own: the parts it holds beside
-    /// the tenant that no read of the tenant hands out. A test state takes
-    /// the others through those reads, so it holds every part of its tenant,
-    /// as a built state does ([`Self::test_shares`]).
-    pub(crate) fn test_fill_unseamed(state: crate::state::AppState) -> crate::state::AppState {
-        crate::state::AppState {
-            workspace_cell: Arc::clone(&state.workspace.cell),
-            provisional_folders: Arc::clone(&state.workspace.provisional),
-            reopen_owed: Arc::clone(&state.workspace.reopen_owed),
-            ..state
         }
     }
 }
@@ -2238,8 +2176,10 @@ mod detector {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     use super::*;
+    use crate::state::test_support::make_test_state;
 
     fn keys(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|path| (*path).to_owned()).collect()
@@ -5371,5 +5311,179 @@ mod tests {
             "(still trying a few ticks in, aborted, (no lease held, the prefix fenced) once the \
              shared lease drops, (the answer, the time, the attempts) of the next re-entry)"
         );
+    }
+
+    /// The provisional folders: a folder is settled for a mark only while no
+    /// hold names it and no hold of a folder was let go since the mark. A
+    /// hold of `t` and `t/tasks` leaves `t/tasks` unsettled and `u` settled; a
+    /// second hold of `t/tasks`, taken and let go, leaves it unsettled for a
+    /// mark taken after that, by the first hold; once the first is let go too,
+    /// it is unsettled for a mark taken before that release and settled for
+    /// one taken after; and a hold of no folder, taken and let go, moves no
+    /// mark.
+    #[test]
+    fn a_provisional_folder_is_settled_only_with_no_hold_and_no_release_since_a_mark() {
+        let folders = Arc::new(super::ProvisionalFolders::default());
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mark = folders.mark();
+        let first = folders.hold(&names(&["t", "t/tasks"]));
+        let first_held = (
+            folders.settled_since(mark, &names(&["t/tasks"])),
+            folders.settled_since(mark, &names(&["u"])),
+        );
+        let second = folders.hold(&names(&["t/tasks"]));
+        drop(second);
+        let after_second = folders.mark();
+        let second_let_go = folders.settled_since(after_second, &names(&["t/tasks"]));
+        drop(first);
+        let after_first = folders.mark();
+        let first_let_go = (
+            folders.settled_since(after_second, &names(&["t/tasks"])),
+            folders.settled_since(after_first, &names(&["t/tasks"])),
+        );
+        drop(folders.hold(&[]));
+        let none_let_go = (
+            folders.mark() == after_first,
+            folders.settled_since(after_first, &names(&["t", "t/tasks"])),
+        );
+        assert_eq!(
+            (first_held, second_let_go, first_let_go, none_let_go),
+            ((false, true), false, (false, true), (true, true)),
+            "((the first held: t/tasks settled, u settled), the second let go: t/tasks settled \
+             for a mark after it, (the first let go: t/tasks settled for a mark before it, for \
+             one after it), (a hold of no folder let go: the mark unmoved, t and t/tasks still \
+             settled))"
+        );
+    }
+
+    /// One hold of several folders names each of them: while a hold of `t`
+    /// and `t/tasks` lives, a fresh mark is not settled for `u` beside
+    /// `t/tasks`, in either order, nor for `t` alone, and is for `u` alone and
+    /// for no folder. An empty list answers by the mark alone: once the hold
+    /// is let go it is settled for the mark of then and not for a mark from
+    /// before that release.
+    #[test]
+    fn a_provisional_hold_of_several_folders_names_each_of_them() {
+        let folders = Arc::new(super::ProvisionalFolders::default());
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let held = folders.hold(&names(&["t", "t/tasks"]));
+        let mark = folders.mark();
+        let while_held = (
+            folders.settled_since(mark, &names(&["u", "t/tasks"])),
+            folders.settled_since(mark, &names(&["t/tasks", "u"])),
+            folders.settled_since(mark, &names(&["t"])),
+            folders.settled_since(mark, &names(&["u"])),
+            folders.settled_since(mark, &[]),
+        );
+        drop(held);
+        let let_go = (
+            folders.settled_since(folders.mark(), &[]),
+            folders.settled_since(mark, &[]),
+        );
+        assert_eq!(
+            (while_held, let_go),
+            ((false, false, false, true, true), (true, false)),
+            "((while the hold lives: u and t/tasks, t/tasks and u, t, u, no folder), (the hold \
+             let go: no folder for a mark of then, for the mark from before the release))"
+        );
+    }
+
+    /// A test state's cell holds no workspace and the tenant owes it no
+    /// reopen, so a snapshot of it is missing.
+    #[test]
+    fn a_snapshot_of_an_empty_cell_is_missing() {
+        let state = make_test_state(false);
+
+        assert!(matches!(
+            state.workspace.snapshot(),
+            Err(super::StateAccessError::Missing)
+        ));
+    }
+
+    /// How long the contention test's writer holds the cell if the test
+    /// never releases it. Reaching it means the access parked the runtime's
+    /// only thread on the writer, and the test fails.
+    const WRITER_WATCHDOG: Duration = Duration::from_secs(30);
+
+    /// A held writer makes a snapshot ([`TenantWorkspace::snapshot`]) answer
+    /// `Busy` without parking the runtime's only thread: the access and an
+    /// unrelated task both finish while the writer still holds the cell, and
+    /// the test releases the writer only after both have. A watchdog thread
+    /// releases it in the test's place after [`WRITER_WATCHDOG`], and the
+    /// test then fails.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_snapshot_answers_busy_while_a_writer_holds_the_cell() {
+        let state = make_test_state(false);
+        let cell = state.workspace.test_cell();
+        let (held_tx, held_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let _guard = cell.blocking_write();
+            held_tx.send(()).expect("report the held writer");
+            // The test or the watchdog sends the release; a test that
+            // panics first drops its sender, which releases it as well.
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().expect("the writer holds the workspace cell");
+
+        let rescued = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let watchdog = std::thread::spawn({
+            let rescued = rescued.clone();
+            let release_tx = release_tx.clone();
+            move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(WRITER_WATCHDOG)
+                {
+                    rescued.store(true, Ordering::SeqCst);
+                    let _ = release_tx.send(());
+                }
+            }
+        });
+
+        // The access is spawned first, so an access that blocks parks the
+        // only runtime thread before the unrelated task can run.
+        let access_state = state.clone();
+        let access = tokio::spawn(async move { access_state.workspace.snapshot().map(|_| ()) });
+        let progress = tokio::spawn(tokio::task::yield_now());
+        let access = access.await.expect("access task");
+        progress.await.expect("unrelated task");
+        let _ = done_tx.send(());
+        let _ = release_tx.send(());
+        writer.join().expect("workspace cell writer");
+        watchdog.join().expect("writer watchdog");
+
+        assert!(
+            !rescued.load(Ordering::SeqCst),
+            "the watchdog released the writer: the access waited for it instead of \
+             answering busy (access: {access:?})"
+        );
+        assert!(
+            matches!(access, Err(super::StateAccessError::Busy)),
+            "a held writer makes the access answer busy: {access:?}"
+        );
+    }
+
+    /// A write guard held on the test's thread makes the snapshot's one
+    /// `try_read` fail, so it is busy.
+    #[test]
+    fn a_snapshot_of_a_held_cell_is_busy() {
+        let state = make_test_state(false);
+        let cell = state.workspace.test_cell();
+        let _writer = cell.blocking_write();
+
+        assert!(matches!(
+            state.workspace.snapshot(),
+            Err(super::StateAccessError::Busy)
+        ));
     }
 }

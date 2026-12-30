@@ -1,40 +1,23 @@
 //! Server-wide state shared across handlers.
 //!
-//! `AppState` is the immutable boot bundle every route reaches into.
-//! `WorkspaceCell` wraps the live `Arc<Workspace>` plus its watcher and indexer
-//! so `/api/storage/reset` can swap them wholesale without restarting
-//! the process.
+//! `AppState` is the immutable boot bundle every route reaches into. It holds
+//! the tenant's workspace as one field, whose parts (the cell that
+//! `/api/storage/reset` swaps wholesale without restarting the process, the
+//! gate and the editor registries) only the path gate's own code reads.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use chan_workspace::WatchEvent;
-#[cfg(test)]
-use chan_workspace::Workspace;
 use tokio::sync::{broadcast, watch};
 
-#[cfg(test)]
-pub(crate) use crate::path_gate::ProvisionalFolders;
-pub(crate) use crate::path_gate::{
-    FencedPaths, MutationPaths, ProvisionalHold, WorkspaceCell, WorkspaceCellLock,
-};
 use crate::self_writes::SelfWrites;
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::{EditorPrefs, ServerConfig};
 
 /// Server state shared across all handlers.
 pub struct AppState {
-    /// Tenant lifecycle scope, including the weak host used to route outside opens.
-    #[cfg(test)]
-    pub unserve: chan_library::UnserveScope,
-    /// Live workspace + its watcher, behind an async RwLock so
-    /// /api/storage/reset can drop and reopen them without restarting the
-    /// process. Always `Some` outside the brief swap window inside reset
-    /// itself; handlers take a fallible nonblocking snapshot so reset
-    /// contention never parks an async worker ([`WorkspaceCellLock`]).
-    #[cfg(test)]
-    pub workspace_cell: Arc<WorkspaceCellLock>,
     pub token: Option<String>,
     /// Canonical URL prefix the SPA prepends to fetch and WebSocket
     /// URLs, injected into the shell as `<meta name="chan-prefix">`.
@@ -88,30 +71,6 @@ pub struct AppState {
     /// browser reload until explicit close, workspace close, shutdown,
     /// cap eviction, or idle prune.
     pub terminal_sessions: Arc<TerminalRegistry>,
-    /// The tenant's path gate, shared with both editor registries: every
-    /// registered path operation is admitted through it
-    /// ([`crate::path_gate`]).
-    #[cfg(test)]
-    pub gate: Arc<crate::path_gate::PathGate>,
-    /// Live co-editing document sessions. The doc WebSocket route
-    /// attaches editors here; the flusher and reconciler tasks keep
-    /// the sessions and the disk in step. Survives `/api/storage/
-    /// reset` structurally (the registry object persists) but reset
-    /// closes every session via `close_all` before the cell swap.
-    pub doc_sessions: Arc<crate::path_gate::doc_sessions::DocRegistry>,
-    /// Live Excalidraw scene sessions. The scene WebSocket route
-    /// attaches canvases here; the scene flusher and reconciler tasks
-    /// keep the sessions and the disk in step. Same reset semantics as
-    /// `doc_sessions`.
-    #[cfg(test)]
-    pub scene_sessions: Arc<crate::path_gate::scene_sessions::SceneRegistry>,
-    /// The folders streamed disk-path writes must make and those a move's
-    /// destination lacked, provisional until the write or the move has
-    /// ended, its take-back of them included ([`ProvisionalFolders`]): what
-    /// a caller asks before it acts on a folder one of them may still
-    /// remove.
-    #[cfg(test)]
-    pub(crate) provisional_folders: Arc<ProvisionalFolders>,
     /// Process-wide shutdown signal. Fires once SIGINT/SIGTERM or
     /// the idle-timeout watcher trip. Long-lived handlers (e.g.
     /// `/ws`) observe this to close their sockets promptly so axum's
@@ -217,8 +176,8 @@ pub struct AppState {
     /// The standalone filesystem surface's state bundle, present only on a
     /// shared terminal tenant that constructed a supported one. Workspace
     /// tenants and unsupported terminal tenants carry `None`; the file routes
-    /// and the `/ws` scope plumbing read it directly and never touch
-    /// `workspace_cell`. Its presence is also what the served SPA shell
+    /// and the `/ws` scope plumbing read it directly and never touch the
+    /// workspace cell. Its presence is also what the served SPA shell
     /// advertises, so a standalone terminal window knows whether it can offer
     /// the file browser and the editor.
     pub standalone_files: Option<Arc<StandaloneFilesState>>,
@@ -231,17 +190,11 @@ pub struct AppState {
     /// is in flight (`routes::HoldClaim`): one runs at a time, and a close
     /// that comes meanwhile is answered at once.
     pub(crate) editor_hold_in_flight: std::sync::atomic::AtomicBool,
-    /// Set while the tenant owes its cell a workspace: a reset or an import
-    /// let the workspace go and could not reopen it, and the tenant asks for
-    /// it again on a timer (`path_gate::lifecycle::metadata::owe_a_reopen`).
-    /// A request that finds the cell empty meanwhile is told to retry
-    /// ([`StateAccessError::Reopening`]) rather than that the workspace is
-    /// missing.
-    #[cfg(test)]
-    pub(crate) reopen_owed: Arc<std::sync::atomic::AtomicBool>,
-    /// The tenant's workspace as the path gate's own code holds it: the same
-    /// cell, gate, registries and reopen flag as the fields above, behind
-    /// fields only [`crate::path_gate`] reads.
+    /// The tenant's workspace as the path gate's own code holds it: the cell
+    /// that carries the live workspace and its indexer, the gate, both editor
+    /// registries, the provisional folders, the flag an owed reopen raises
+    /// and the tenant's scope, behind fields only [`crate::path_gate`]
+    /// reads.
     pub(crate) workspace: crate::path_gate::TenantWorkspace,
     /// A test state's own fixture resources. Last, so they outlive every
     /// other field of the state.
@@ -288,18 +241,6 @@ pub enum StateAccessError {
     Reopening,
 }
 
-impl AppState {
-    /// Snapshot the current workspace Arc without waiting for a reset
-    /// writer. The read guard lives only for the duration of the clone. The
-    /// returned Arc keeps the workspace alive even if a reset swaps
-    /// the cell out a moment later, so callers don't need to hold
-    /// the lock through their I/O.
-    #[cfg(test)]
-    pub fn try_workspace(&self) -> Result<Arc<Workspace>, StateAccessError> {
-        Ok(self.workspace.snapshot()?.0)
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     //! Minimal `AppState` builder for tests that exercise the
@@ -314,7 +255,6 @@ pub(crate) mod test_support {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::Duration;
 
@@ -458,12 +398,7 @@ pub(crate) mod test_support {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let workspace =
             crate::path_gate::TenantWorkspace::test_empty(library, workspace_root.clone());
-        // What the state holds beside its tenant is the tenant's own: the
-        // parts the tenant's reads hand out are taken through them, and the
-        // others are set from the tenant once the state is built.
-        crate::path_gate::TenantWorkspace::test_fill_unseamed(AppState {
-            unserve: workspace.test_scope().clone(),
-            workspace_cell: Arc::default(),
+        AppState {
             token: None,
             prefix: Arc::from(""),
             settings_disabled: false,
@@ -481,10 +416,6 @@ pub(crate) mod test_support {
                 control_socket: chan_library::terminal_sessions::ControlSocketEnv::None,
                 terminal,
             })),
-            doc_sessions: Arc::clone(workspace.test_docs()),
-            scene_sessions: Arc::clone(workspace.test_scenes()),
-            provisional_folders: Arc::default(),
-            gate: Arc::clone(workspace.test_gate()),
             shutdown_rx,
             scope_registry: Arc::new(crate::bus::ScopeRegistry::new()),
             survey_bus: Arc::new(crate::survey::SurveyBus::new()),
@@ -504,14 +435,13 @@ pub(crate) mod test_support {
             instance_id: "test-instance".to_string(),
             tenant_stop: Arc::default(),
             editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
-            reopen_owed: Arc::default(),
             standalone_files: None,
             test_fixture: TestFixture {
                 _registry_dir: None,
                 _shutdown_tx: Some(shutdown_tx),
             },
             workspace,
-        })
+        }
     }
 
     /// Attach an already-open workspace and indexer to the base's index channel.
@@ -530,10 +460,10 @@ pub(crate) mod test_support {
             Arc::new(chan_workspace::NoProgress),
             base.events_tx.clone(),
         ));
-        crate::path_gate::TenantWorkspace::test_fill_unseamed(AppState {
+        AppState {
             workspace: base.workspace.test_with_workspace(workspace, indexer),
             ..base
-        })
+        }
     }
 
     /// Build an `AppState` with the two policy bools set to the
@@ -665,176 +595,6 @@ pub(crate) mod test_support {
             shutdown.has_changed().is_err(),
             "the shutdown receiver sees the channel close with the last owner"
         );
-    }
-
-    /// The provisional folders: a folder is settled for a mark only while no
-    /// hold names it and no hold of a folder was let go since the mark. A
-    /// hold of `t` and `t/tasks` leaves `t/tasks` unsettled and `u` settled; a
-    /// second hold of `t/tasks`, taken and let go, leaves it unsettled for a
-    /// mark taken after that, by the first hold; once the first is let go too,
-    /// it is unsettled for a mark taken before that release and settled for
-    /// one taken after; and a hold of no folder, taken and let go, moves no
-    /// mark.
-    #[test]
-    fn a_provisional_folder_is_settled_only_with_no_hold_and_no_release_since_a_mark() {
-        let folders = Arc::new(super::ProvisionalFolders::default());
-        let names = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-        };
-        let mark = folders.mark();
-        let first = folders.hold(&names(&["t", "t/tasks"]));
-        let first_held = (
-            folders.settled_since(mark, &names(&["t/tasks"])),
-            folders.settled_since(mark, &names(&["u"])),
-        );
-        let second = folders.hold(&names(&["t/tasks"]));
-        drop(second);
-        let after_second = folders.mark();
-        let second_let_go = folders.settled_since(after_second, &names(&["t/tasks"]));
-        drop(first);
-        let after_first = folders.mark();
-        let first_let_go = (
-            folders.settled_since(after_second, &names(&["t/tasks"])),
-            folders.settled_since(after_first, &names(&["t/tasks"])),
-        );
-        drop(folders.hold(&[]));
-        let none_let_go = (
-            folders.mark() == after_first,
-            folders.settled_since(after_first, &names(&["t", "t/tasks"])),
-        );
-        assert_eq!(
-            (first_held, second_let_go, first_let_go, none_let_go),
-            ((false, true), false, (false, true), (true, true)),
-            "((the first held: t/tasks settled, u settled), the second let go: t/tasks settled \
-             for a mark after it, (the first let go: t/tasks settled for a mark before it, for \
-             one after it), (a hold of no folder let go: the mark unmoved, t and t/tasks still \
-             settled))"
-        );
-    }
-
-    /// One hold of several folders names each of them: while a hold of `t`
-    /// and `t/tasks` lives, a fresh mark is not settled for `u` beside
-    /// `t/tasks`, in either order, nor for `t` alone, and is for `u` alone and
-    /// for no folder. An empty list answers by the mark alone: once the hold
-    /// is let go it is settled for the mark of then and not for a mark from
-    /// before that release.
-    #[test]
-    fn a_provisional_hold_of_several_folders_names_each_of_them() {
-        let folders = Arc::new(super::ProvisionalFolders::default());
-        let names = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-        };
-        let held = folders.hold(&names(&["t", "t/tasks"]));
-        let mark = folders.mark();
-        let while_held = (
-            folders.settled_since(mark, &names(&["u", "t/tasks"])),
-            folders.settled_since(mark, &names(&["t/tasks", "u"])),
-            folders.settled_since(mark, &names(&["t"])),
-            folders.settled_since(mark, &names(&["u"])),
-            folders.settled_since(mark, &[]),
-        );
-        drop(held);
-        let let_go = (
-            folders.settled_since(folders.mark(), &[]),
-            folders.settled_since(mark, &[]),
-        );
-        assert_eq!(
-            (while_held, let_go),
-            ((false, false, false, true, true), (true, false)),
-            "((while the hold lives: u and t/tasks, t/tasks and u, t, u, no folder), (the hold \
-             let go: no folder for a mark of then, for the mark from before the release))"
-        );
-    }
-
-    #[test]
-    fn try_workspace_reports_missing_cell() {
-        let state = make_test_state(false);
-
-        assert!(matches!(
-            state.workspace.test_workspace(),
-            Err(super::StateAccessError::Missing)
-        ));
-    }
-
-    /// How long the contention test's writer holds the cell if the test
-    /// never releases it. Reaching it means the access parked the runtime's
-    /// only thread on the writer, and the test fails.
-    const WRITER_WATCHDOG: Duration = Duration::from_secs(30);
-
-    /// A held writer makes `try_workspace` answer `Busy` without parking the
-    /// runtime's only thread: the access and an unrelated task both finish
-    /// while the writer still holds the cell, and the test releases the
-    /// writer only after both have. A watchdog thread releases it in the
-    /// test's place after [`WRITER_WATCHDOG`], and the test then fails.
-    #[tokio::test(flavor = "current_thread")]
-    async fn try_workspace_answers_busy_while_a_writer_holds_the_cell() {
-        let state = make_test_state(false);
-        let cell = state.workspace.test_cell();
-        let (held_tx, held_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let writer = std::thread::spawn(move || {
-            let _guard = cell.blocking_write();
-            held_tx.send(()).expect("report the held writer");
-            // The test or the watchdog sends the release; a test that
-            // panics first drops its sender, which releases it as well.
-            let _ = release_rx.recv();
-        });
-        held_rx.recv().expect("the writer holds the workspace cell");
-
-        let rescued = Arc::new(AtomicBool::new(false));
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let watchdog = std::thread::spawn({
-            let rescued = rescued.clone();
-            let release_tx = release_tx.clone();
-            move || {
-                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(WRITER_WATCHDOG)
-                {
-                    rescued.store(true, Ordering::SeqCst);
-                    let _ = release_tx.send(());
-                }
-            }
-        });
-
-        // The access is spawned first, so an access that blocks parks the
-        // only runtime thread before the unrelated task can run.
-        let access_state = state.clone();
-        let access =
-            tokio::spawn(async move { access_state.workspace.test_workspace().map(|_| ()) });
-        let progress = tokio::spawn(tokio::task::yield_now());
-        let access = access.await.expect("access task");
-        progress.await.expect("unrelated task");
-        let _ = done_tx.send(());
-        let _ = release_tx.send(());
-        writer.join().expect("workspace cell writer");
-        watchdog.join().expect("writer watchdog");
-
-        assert!(
-            !rescued.load(Ordering::SeqCst),
-            "the watchdog released the writer: the access waited for it instead of \
-             answering busy (access: {access:?})"
-        );
-        assert!(
-            matches!(access, Err(super::StateAccessError::Busy)),
-            "a held writer makes the access answer busy: {access:?}"
-        );
-    }
-
-    #[test]
-    fn try_indexer_reports_busy_cell() {
-        let state = make_test_state(false);
-        let cell = state.workspace.test_cell();
-        let _writer = cell.blocking_write();
-
-        assert!(matches!(
-            state.workspace.test_snapshot().map(|(_, indexer)| indexer),
-            Err(super::StateAccessError::Busy)
-        ));
     }
 
     /// The runtime the blocking-pool pins need: one blocking thread.

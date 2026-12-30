@@ -6,7 +6,7 @@ use chan_workspace::{Library, WatchEvent};
 use tokio::sync::{broadcast, watch};
 
 use super::cell::CellHandle;
-use crate::state::WorkspaceCell;
+use crate::path_gate::WorkspaceCell;
 #[cfg(unix)]
 use crate::{route_builder, ServeConfig};
 
@@ -23,7 +23,7 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 /// thread answers whether the test let the guard go: false when the hold
 /// ran out by itself, which only an unbounded wait for the cell reaches.
 fn hold_until_let_go(
-    cell: &Arc<crate::state::WorkspaceCellLock>,
+    cell: &Arc<crate::path_gate::WorkspaceCellLock>,
 ) -> (mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
     let writer_cell = Arc::clone(cell);
     let (ready, held) = mpsc::sync_channel(0);
@@ -43,7 +43,7 @@ fn hold_until_let_go(
 /// A cell over an empty workspace with a live indexer, and that indexer.
 fn bound_cell() -> (
     [tempfile::TempDir; 2],
-    Arc<crate::state::WorkspaceCellLock>,
+    Arc<crate::path_gate::WorkspaceCellLock>,
     Arc<crate::path_gate::indexer::Indexer>,
 ) {
     let cfg = tempfile::tempdir().expect("config dir");
@@ -115,7 +115,7 @@ async fn a_timer_behind() -> Duration {
 /// The stop's side task over `cell`, its signal already fired, and the
 /// sender that keeps the signal's channel open.
 fn the_stop_over(
-    cell: &Arc<crate::state::WorkspaceCellLock>,
+    cell: &Arc<crate::path_gate::WorkspaceCellLock>,
 ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let (shutdown, signal) = watch::channel(false);
     shutdown.send(true).expect("signal the stop");

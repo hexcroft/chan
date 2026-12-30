@@ -4,7 +4,8 @@ use std::sync::{Arc, Weak};
 
 use chan_workspace::Workspace;
 
-use crate::state::{AppState, WorkspaceCell};
+use crate::path_gate::WorkspaceCell;
+use crate::state::AppState;
 
 /// Route-layer implementation of chan-library's `WorkspaceCellHandle`: drives a
 /// tenant's `WorkspaceCell` (which owns the search indexer) on the host's
@@ -18,7 +19,7 @@ use crate::state::{AppState, WorkspaceCell};
 /// It reaches the tenant's editors through `state`, weakly: the host keeps
 /// the app state alive through the tenant's keepalive, not through this.
 pub(super) struct CellHandle {
-    pub(super) cell: Arc<crate::state::WorkspaceCellLock>,
+    pub(super) cell: Arc<crate::path_gate::WorkspaceCellLock>,
     pub(super) state: Weak<AppState>,
 }
 

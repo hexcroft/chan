@@ -633,9 +633,8 @@ fn check_fault_frame(frame: &Value) -> Result<()> {
 fn app(fx: &Fixture) -> Result<Arc<AppState>> {
     let library = Library::open_at(fx._cfg.path().join("config.toml"))?;
     let mut state = workspace_app_state(library, fx.root.path().to_owned(), fx.workspace.clone());
-    // The routes read the document registry through the state and through
-    // its tenant, so both hold the fixture's.
-    state.doc_sessions = fx.registry.clone();
+    // The routes read the document registry through the tenant, so it holds
+    // the fixture's.
     state.workspace = state.workspace.test_with_docs(fx.registry.clone());
     Ok(Arc::new(state))
 }

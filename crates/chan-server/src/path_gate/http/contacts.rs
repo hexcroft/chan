@@ -52,13 +52,15 @@ use chan_workspace::{ChanError, MissingFolders, Workspace};
 use crate::error::{err, err_from, err_state, path_busy_response};
 use crate::path_gate::doc_sessions::{Destination, DocWriter};
 use crate::path_gate::op::{Admit, ImportContacts};
-use crate::path_gate::{Lease, Op, Refused, TenantWorkspace, ADMISSION_WAIT, ROOT_KEY};
+use crate::path_gate::{
+    Lease, MutationPaths, Op, Refused, TenantWorkspace, ADMISSION_WAIT, ROOT_KEY,
+};
 use crate::routes::files::{
     create_folder_keys, document_writer, editors_closing, editors_frozen_response, look_at_folders,
     make_folders, replace_held, HeldReplace, SessionWrite,
 };
 use crate::routes::{run_blocking, run_to_end};
-use crate::state::{AppState, MutationPaths};
+use crate::state::AppState;
 
 /// What the import's task and its jobs are named where one does not
 /// return, and what its frozen answer says was not applied.
@@ -1142,10 +1144,10 @@ mod tests {
     use crate::path_gate::doc_sessions::{DocAttachHandle, DocSession};
     use crate::path_gate::endpoint::PostContactsImport;
     use crate::path_gate::witness::AdmissionRecord;
-    use crate::path_gate::{top_level, Op};
+    use crate::path_gate::{top_level, Op, ProvisionalHold};
     use crate::routes::files::MutationWindowQuery;
     use crate::self_writes::SelfWriteOrigin;
-    use crate::state::{AppState, ProvisionalHold};
+    use crate::state::AppState;
 
     /// How long a test waits for a step of an import before it fails.
     const BOUND: Duration = Duration::from_secs(10);

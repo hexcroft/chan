@@ -6521,9 +6521,10 @@ mod tests {
             );
             let prefix = state.register_workspace(root.path()).await.expect("mount");
             let tenant = state_rx.await.expect("the tenant's state");
-            let workspace = tenant.try_workspace().expect("live workspace");
+            let workspace = tenant.workspace.test_workspace().expect("live workspace");
             let mut attachment = tenant
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "window-1", None)
                 .await
                 .expect("attach document");

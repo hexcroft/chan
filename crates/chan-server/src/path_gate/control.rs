@@ -649,7 +649,8 @@ async fn create_for_open(
         ));
     }
     match state
-        .doc_sessions
+        .workspace
+        .docs
         .prepare_destination(&rel, &workspace, &paths.lease)
         .await
     {

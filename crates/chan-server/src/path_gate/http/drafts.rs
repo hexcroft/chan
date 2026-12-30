@@ -44,7 +44,10 @@ use crate::path_gate::op::{Source, TypedOp};
 use crate::path_gate::witness::{Effect, EffectRecord, RetirementOutcome};
 #[cfg(test)]
 use crate::path_gate::PathGate;
-use crate::path_gate::{Busy, ExclusiveLease, Lease, Op, Refused, TenantWorkspace, ADMISSION_WAIT};
+use crate::path_gate::{
+    Busy, ExclusiveLease, FencedPaths, Lease, MutationPaths, Op, Refused, TenantWorkspace,
+    ADMISSION_WAIT,
+};
 #[cfg(test)]
 use crate::route_authority::OpId;
 use crate::routes::drafts::{
@@ -57,7 +60,7 @@ use crate::routes::drafts::{inspect_draft_sync, NEW_DRAFT_CONTENT, NEW_SLIDES_CO
 use crate::routes::files::{draft_event, editors_closing, editors_frozen_response, FileIdentity};
 use crate::routes::{run_blocking, run_to_end, DropOnPool, PoolJobFailed};
 use crate::self_writes::SelfWriteReservation;
-use crate::state::{AppState, FencedPaths, MutationPaths};
+use crate::state::AppState;
 
 /// Why the work of a draft operation on the blocking pool did not end well.
 #[derive(Debug)]

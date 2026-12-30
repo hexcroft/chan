@@ -25,9 +25,9 @@ use crate::path_gate::doc_sessions::recovery::Unsettled;
 use crate::path_gate::op::{Admit, Admitted, StorageReset};
 #[cfg(test)]
 use crate::path_gate::Row;
-use crate::path_gate::TenantWorkspace;
+use crate::path_gate::{TenantWorkspace, WorkspaceCell};
 use crate::routes::metadata::{unsaved_text_refusal, KeptDraft, UNSETTLED_WHY};
-use crate::state::{AppState, WorkspaceCell};
+use crate::state::AppState;
 
 use super::metadata::{
     close_workspace_sessions, drained, held_past_release, install_workspace_cell, let_go_of,

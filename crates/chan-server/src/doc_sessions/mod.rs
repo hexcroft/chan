@@ -144,6 +144,7 @@ use crate::path_gate::doc_sessions::recovery::{
     GoneFiles, KeptDraft, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind,
     RecoveryRecord, RecoveryState,
 };
+use crate::path_gate::WorkspaceCellLock;
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
 use crate::routes::doc::{PeerCursor, ServerFrame, WireUpdate};
 use crate::self_writes::{
@@ -151,7 +152,6 @@ use crate::self_writes::{
     SelfWrites, WritePreconditionError, WritePreconditions,
 };
 use crate::state::StateAccessError;
-use crate::state::WorkspaceCellLock;
 use changes::{changeset_cost, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, UpdateJson};
 pub(crate) use lineage::index::Claim;
 use lineage::{Checkpoint, Image};
@@ -12732,8 +12732,8 @@ impl DocAttachHandle {
     /// move, a folder's delete or a file's on another device holds the
     /// session ([`PushError::Moving`]).
     ///
-    /// The first argument is what `AppState::try_workspace` answered for
-    /// this push: a cell held by a reset or an import refuses it as
+    /// The first argument is what a snapshot of the tenant's cell answered
+    /// for this push: a cell held by a reset or an import refuses it as
     /// [`PushError::Resetting`], and no workspace as
     /// [`PushError::NotRecorded`], before any wait.
     ///
