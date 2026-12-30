@@ -216,7 +216,7 @@ impl DocRegistry {
             if names_history && session.lock_state().image.id != expected {
                 return Err(AttachError::MoveUnverified);
             }
-            session.history_pin = Some(pin);
+            session.history_pin = Mutex::new(Some(pin));
             session.histories = index;
             session
                 .detached_at

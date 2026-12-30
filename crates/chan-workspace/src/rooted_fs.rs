@@ -7487,6 +7487,12 @@ impl std::fmt::Debug for LookedFile {
 }
 
 impl LookedFile {
+    /// The number of the same open file whose bytes the look returned.
+    /// An unavailable number cannot establish continuity after a rename.
+    pub fn number(&self) -> Option<FileNumber> {
+        FileNumber::of_handle(&self.file).ok()
+    }
+
     /// The file's bytes as read, unchanged: no UTF-8 check, no line-end
     /// change. Their length is the stat's size.
     pub fn bytes(&self) -> &[u8] {

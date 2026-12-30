@@ -153,6 +153,7 @@ pub(in crate::path_gate) mod probes {
                 Change::Mark => {
                     session.lock_state().move_state = Some(MoveState::Marked {
                         owner: 7,
+                        version: 0,
                         left: SessionState::Removed,
                     });
                 }

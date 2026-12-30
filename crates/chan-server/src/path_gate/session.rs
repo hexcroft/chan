@@ -60,13 +60,20 @@ pub(in crate::path_gate) fn spawn_doc_flusher(
     shutdown: watch::Receiver<bool>,
     stop: FlusherStop,
 ) -> JoinHandle<()> {
-    doc_sessions::spawn_flusher(
+    let recovery = super::moves::recovery::run(tenant.clone(), shutdown.clone());
+    let docs = doc_sessions::spawn_flusher(
         Arc::clone(&tenant.docs),
         Arc::clone(&tenant.cell),
         self_writes,
         shutdown,
         Some(stop.0),
-    )
+    );
+    tokio::spawn(async move {
+        let (result, ()) = tokio::join!(docs, recovery);
+        if let Err(error) = result {
+            tracing::error!(%error,"document flusher stopped unexpectedly");
+        }
+    })
 }
 
 /// Spawn `tenant`'s document reconciler

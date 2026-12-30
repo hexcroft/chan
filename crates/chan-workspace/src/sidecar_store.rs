@@ -1773,6 +1773,42 @@ impl SidecarStore {
         Ok(listing)
     }
 
+    /// Every regular file below a sidecar directory that a move must
+    /// account for. A missing tree is empty. An incomplete walk, special
+    /// file or non-UTF-8 name denies permission to move a whole tree.
+    pub fn files_for_move(&self, dir: &str) -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        let mut pending = vec![dir.to_owned()];
+        while let Some(at) = pending.pop() {
+            let path = fs_ops::validate_rel(&at)?;
+            let dirs = path.iter().collect::<Vec<_>>();
+            let Reach::Whole { dir: folder, .. } = self.walk_existing(&dirs)? else {
+                if at == dir {
+                    return Ok(Vec::new());
+                }
+                return Err(moved_away(&at));
+            };
+            for name in entry_names(&folder, &at)? {
+                let child = child_rel(&at, &name);
+                let Some(leaf) = name.to_str() else {
+                    return Err(ChanError::Io(format!(
+                        "invalid name in the store directory {at}"
+                    )));
+                };
+                if file_identity::dir_at(&folder, &name)?.is_some() {
+                    pending.push(child);
+                } else if file_identity::file_at(&folder, &name)?.is_some() {
+                    if !fs_ops::is_made_temp_name(leaf) {
+                        files.push(child);
+                    }
+                } else {
+                    return Err(ChanError::Io(format!("unexpected store entry {child}")));
+                }
+            }
+        }
+        Ok(files)
+    }
+
     /// The name of every entry of the store's one directory `dir`, of any
     /// kind, in no order, a name that is not UTF-8 by its lossy spelling;
     /// `None` where no directory is there. Nothing is looked at beyond the
@@ -2330,6 +2366,19 @@ impl SidecarStore {
         }
     }
 
+    /// Materialize a cached selector only at a free name. If publication
+    /// was uncertain, require a new barrier on precisely the same bytes.
+    pub fn materialize_record(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+        match self.publish_exclusive(rel, bytes) {
+            Outcome::Done(_) => Outcome::Done(()),
+            Outcome::NotDone(error) => Outcome::NotDone(error),
+            Outcome::Unknown(_) => match self.reprove(rel, bytes) {
+                Outcome::Done(_) => Outcome::Done(()),
+                Outcome::Unknown(error) | Outcome::NotDone(error) => Outcome::Unknown(error),
+            },
+        }
+    }
+
     /// Create the record `rel` names with exactly `bytes`, only where
     /// nothing has that name, and make all of it durable. An entry found at
     /// the name, of any kind, is another writer's: it is never read,
@@ -2659,6 +2708,12 @@ impl SidecarStore {
             )),
             synced => synced,
         }
+    }
+
+    /// Whether this name reaches an entry the parent lists under a
+    /// different spelling. Such a name cannot take an independent copy.
+    pub fn aliases(&self, rel: &str) -> Result<bool> {
+        Ok(matches!(self.spelled(rel)?, Spelled::Folded { .. }))
     }
 
     /// Where the store-relative `rel` is, read from its directory's listing

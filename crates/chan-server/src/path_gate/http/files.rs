@@ -2971,7 +2971,7 @@ pub(crate) mod move_gap_hold {
 }
 
 /// Holds a move under its exclusive lease, on the route's task once its
-/// verification passed ([`verify_turned`]) and both ends of every item are
+/// verification passed (`move_batch::MoveBatch`) and both ends of every item are
 /// noted ([`note_move_ends`]), before its rename job is spawned: once per
 /// item, in request order, keyed by the item's source. The move holds there
 /// the tree exclusive and its sealed keys, its claim's fences and each
@@ -3026,7 +3026,7 @@ pub(crate) mod move_exclusive_hold {
     }
 }
 
-/// Holds a move at its settle, on the route's task in [`finish_move`] where
+/// Holds a move at its settle, on the route's task in `move_batch::MoveBatch` where
 /// its rename job returned: once per item whose rename answered true or
 /// false, in request order, keyed by the item's source, before the notes of
 /// the items not renamed are withdrawn and before any session is settled.
@@ -3097,7 +3097,7 @@ pub(super) mod move_settle_hold {
     }
 }
 
-/// Runs a test's step inside a move's rename job ([`rename_plans`]), on the
+/// Runs a test's step inside a move's rename job (`move_batch::MoveBatch`), on the
 /// blocking pool under the move's exclusive lease, once a source's rename
 /// answered true or false and before the next rename, the lease's downgrade
 /// and the record: for a fault inside the job, a step that panics there, or
@@ -3133,7 +3133,7 @@ pub(super) mod move_renamed_step {
     }
 }
 
-/// Runs a test's step inside a move's rename job ([`rename_plans`]), on the
+/// Runs a test's step inside a move's rename job (`move_batch::MoveBatch`), on the
 /// blocking pool under the move's lease turned shared, once the lease's
 /// downgrade is done and before the record: once for each plan whose rename
 /// answered true, in the order renamed, keyed by that plan's source, while
@@ -3777,10 +3777,10 @@ const DELETE_SETTLE_SLICE: std::time::Duration = std::time::Duration::from_milli
 /// to each step that waits for it. Every admission the move makes ends by
 /// it: the first one and the one after a changed plan, the one deadline of
 /// its flags, each try of its exclusive re-entry, the shared re-entry of
-/// each replan of its link rewrite ([`replan_links`]) and each note of its
+/// each replan of its link rewrite (`move_batch::MoveBatch`) and each note of its
 /// link rewrite, an admission whose deadline is not in the future answering
 /// busy before any try; a rollback keeps one admission wait of its own past
-/// it, to take its folders back ([`roll_back_move`]). The seal's job looks
+/// it, to take its folders back (`move_batch::MoveBatch`). The seal's job looks
 /// at it as it starts and with each entry of a folder source's walk, and
 /// the planning of the link rewrite, in the seal's job and in each replan,
 /// asks it before each of its graph batches and each look at a note, the
@@ -16898,7 +16898,7 @@ struct TurnedMove {
     plans: Vec<chan_workspace::RenamePlan>,
     /// As [`MoveHold`]'s: every live document session at an indexable text
     /// path when the move planned, and the session at each source it marked,
-    /// by path, held weak; a replan replaces it ([`replan_links`]).
+    /// by path, held weak; a replan replaces it (`move_batch::MoveBatch`).
     planned_live: std::collections::HashMap<String, std::sync::Weak<DocSession>>,
     provisional: Option<crate::path_gate::ProvisionalHold>,
     fenced: crate::path_gate::FencedPaths,
@@ -16930,7 +16930,7 @@ fn settle_tokens(
 /// each a fresh one whose deadline is its own admission wait or, given a
 /// `cutoff`, the earlier of the two, nothing done between two but the next.
 /// A move gives its cutoff ([`MOVE_CUTOFF`]), so once that has passed each
-/// answers busy before it tries ([`rename_sealed_move`]); a folder's delete
+/// answers busy before it tries (`move_batch::MoveBatch`); a folder's delete
 /// gives none ([`delete_folder`], [`delete_staged`]). The tokens and the
 /// fences stand throughout. The last one's [`Busy`](crate::path_gate::Busy)
 /// is the answer.
@@ -16950,583 +16950,17 @@ async fn reenter_for_renames(
     }
 }
 
-/// What a move looks at under its exclusive lease before its renames, on
-/// the route's task with no await between the re-entry's answer and it, in
-/// this order: a close of the editors under way, answered as frozen
-/// ([`editors_frozen_response`]); each token whose write marked its session,
-/// the documents' then the drawings', which must still own that mark
-/// ([`crate::path_gate::doc_sessions::Leaving::owns_mark`]); the lease, which must hold
-/// the key of both ends of every item; and the tenant's inventory at or under
-/// both ends of every item, which must be a subset of the sealed keys
-/// ([`TenantWorkspace::inventory_stands`]). A lost mark, an end not held and an
-/// inventory that does not stand answer 409 `path_changed` naming the first
-/// item's two ends and saying nothing was moved
-/// ([`crate::error::path_changed_response`]); a lost mark and an end not
-/// held are a broken invariant of the server, and are logged at error. An
-/// inventory that fails is answered as its error ([`err_from`]).
-fn verify_turned(
-    state: &AppState,
-    turned: &TurnedMove,
-    exclusive: &crate::path_gate::ExclusiveLease,
-) -> Result<(), Box<Response>> {
-    if editors_closing(state) {
-        return Err(Box::new(editors_frozen_response("move")));
-    }
-    let changed = || {
-        let (from, to) = turned
-            .plans
-            .first()
-            .map_or(("", ""), |plan| (plan.from_path(), plan.to_path()));
-        Box::new(crate::error::path_changed_response(from, to, true))
-    };
-    let lost = turned
-        .documents
-        .iter()
-        .filter(|taken| taken.marked)
-        .map(|taken| (taken.token.path(), taken.token.owns_mark()))
-        .chain(
-            turned
-                .drawings
-                .iter()
-                .filter(|taken| taken.marked)
-                .map(|taken| (taken.token.path(), taken.token.owns_mark())),
-        )
-        .find_map(|(path, owned)| (!owned).then_some(path));
-    if let Some(path) = lost {
-        tracing::error!(%path, "a move's token no longer owns the mark its write set");
-        return Err(changed());
-    }
-    let ends: Vec<String> = turned
-        .plans
-        .iter()
-        .flat_map(|plan| [plan.from_path().to_owned(), plan.to_path().to_owned()])
-        .collect();
-    // Before the inventory: an end that is no sealed key would fail it first.
-    if let Some(end) = ends.iter().find(|end| !exclusive.holds(end)) {
-        tracing::error!(%end, "a move's exclusive lease does not hold an end of its items");
-        return Err(changed());
-    }
-    match state
-        .workspace
-        .inventory_stands(&ends, turned.fenced.sealed_keys())
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(changed()),
-        Err(error) => Err(Box::new(err_from(&error))),
-    }
-}
+mod move_batch;
 
-/// What a move's rename job did ([`rename_plans`]): the answer of each
-/// plan's rename, in request order, up to and including the first one
-/// refused, the plans after it not attempted; and, where any rename answered
-/// true, the link rewrite of exactly those renames, recorded once in the
-/// order renamed: its plan and the notes it visits, planned before the
-/// renames and projected through those recorded ([`MoveRewrite`]).
-struct MoveRenames {
-    answers: Vec<chan_workspace::Result<bool>>,
-    rewrite: Option<MoveRewrite>,
-}
-
-impl MoveRenames {
-    /// The answer to the first refused rename of `plans`, the plans
-    /// `answers` answer, where one was refused. What the plan looked
-    /// at and the rename found otherwise (the source no longer the entry it
-    /// recorded, gone, or no longer a file or a folder; the folder the
-    /// destination is named in gone or another; the destination's class
-    /// changed, or the destination come to lie inside the source) is an entry
-    /// changed on disk since the move was prepared: 409 `path_changed` naming
-    /// the item's two ends ([`crate::error::path_changed_response`]), saying
-    /// nothing was moved where no rename before it answered true. Every other
-    /// error, a name taken (409 with no code) and an I/O error among them, is
-    /// answered as itself ([`err_from`]).
-    fn refusal(&self, plans: &[chan_workspace::RenamePlan]) -> Option<Response> {
-        use chan_workspace::ChanError as C;
-        let (index, plan, error) =
-            plans
-                .iter()
-                .zip(&self.answers)
-                .enumerate()
-                .find_map(|(index, (plan, answer))| {
-                    answer.as_ref().err().map(|error| (index, plan, error))
-                })?;
-        Some(match error {
-            C::WriteConflict { .. }
-            | C::NotFound(_)
-            | C::SpecialFile { .. }
-            | C::DestinationInsideSource(_) => {
-                let nothing_moved = !self.answers[..index]
-                    .iter()
-                    .any(|answer| matches!(answer, Ok(true)));
-                crate::error::path_changed_response(plan.from_path(), plan.to_path(), nothing_moved)
-            }
-            error => err_from(error),
-        })
-    }
-}
-
-/// The link rewrite of a move's recorded renames ([`rename_plans`]): `plan`,
-/// the rewrite plan the record answered, and `targets`, the notes to visit,
-/// planned before the renames and projected through exactly those recorded
-/// ([`chan_workspace::RewritePreview::project`]), sorted by path, one per
-/// path, each with the identity its planning took.
-struct MoveRewrite {
-    plan: chan_workspace::RewritePlan,
-    targets: Vec<chan_workspace::RewriteTarget>,
-}
-
-/// A move's rename job, on the blocking pool, which owns the move's
-/// exclusive lease, its plans, `reservation`, the publication of its record
-/// that its comparison reserved, `preview`, its link rewrite as planned
-/// before the renames, a handle of its workspace and `renamed`, and nothing
-/// else of the move. In this order: each plan's rename in request order
-/// ([`chan_workspace::Workspace::rename_planned`]), each answer kept, ending
-/// at the first one refused, a test build running the step a test set for a
-/// source once its rename answered true or false (`move_renamed_step`); then
-/// the lease turned shared
-/// ([`ExclusiveLease::downgrade`](crate::path_gate::ExclusiveLease::downgrade)),
-/// always, whatever the renames answered; then, under the shared lease,
-/// each plan whose rename answered true told to `renamed` in the order
-/// renamed, a test build then running the step a test set for each of their
-/// sources in that order, the publication still reserved
-/// (`move_downgraded_step`), and those renames, and only those, recorded
-/// once in that order
-/// ([`chan_workspace::Workspace::record_renames`]), whose answer is their
-/// link rewrite's plan; then the reservation dropped, once the record has
-/// returned, or with no record where no rename answered true, so the rename
-/// log's revision stays odd from the comparison to the record: no other
-/// planning stands and no rebuild clears the log between them
-/// ([`chan_workspace::RenameReservation`]); then, where renames were
-/// recorded, still under the shared lease and the move's fences, each note
-/// planning recorded in place of pinning it opened again as its pin where
-/// it is still the file planning read
-/// ([`chan_workspace::RewritePreview::reopen_after_record`]), asked whether
-/// `cutoff`, the move's ([`MOVE_CUTOFF`]), has passed before each record and
-/// each read and leaving unpinned every record left once it has, and the
-/// preview projected through exactly those renames
-/// ([`chan_workspace::RewritePreview::project`]), which reads no file, into
-/// the notes the rewrite visits; otherwise the preview is let go with its
-/// pins. Planning records a note only on the Windows folder path, so
-/// elsewhere the reopen has nothing to do. It answers the shared lease, the
-/// plans and what the renames did. It walks no tree, reads no note but a
-/// recorded one, looks at no freeze and takes no folder back.
-fn rename_plans(
-    workspace: &chan_workspace::Workspace,
-    exclusive: crate::path_gate::ExclusiveLease,
-    plans: Vec<chan_workspace::RenamePlan>,
-    reservation: chan_workspace::RenameReservation,
-    mut preview: chan_workspace::RewritePreview,
-    mut renamed: impl FnMut(&chan_workspace::RenamePlan),
-    cutoff: tokio::time::Instant,
-) -> (
-    crate::path_gate::Lease,
-    Vec<chan_workspace::RenamePlan>,
-    MoveRenames,
-) {
-    let mut answers = Vec::with_capacity(plans.len());
-    for plan in &plans {
-        let answer = workspace.rename_planned(plan);
-        // A test's step for this source runs here, inside the job.
-        #[cfg(test)]
-        if answer.is_ok() {
-            move_renamed_step::run(workspace.root(), plan.from_path());
-        }
-        let refused = answer.is_err();
-        answers.push(answer);
-        if refused {
-            break;
-        }
-    }
-    let lease = exclusive.downgrade();
-    let recorded: Vec<&chan_workspace::RenamePlan> = plans
-        .iter()
-        .zip(&answers)
-        .filter(|(_, answer)| matches!(answer, Ok(true)))
-        .map(|(plan, _)| plan)
-        .collect();
-    for plan in &recorded {
-        renamed(plan);
-    }
-    // A test's step for each source renamed runs here, inside the job, the
-    // lease shared and the publication still reserved.
-    #[cfg(test)]
-    for plan in &recorded {
-        move_downgraded_step::run(workspace.root(), plan.from_path());
-    }
-    let plan = (!recorded.is_empty()).then(|| workspace.record_renames(&recorded));
-    // The publication reserved at the comparison ends once the record has
-    // returned, or here with no record where nothing was renamed.
-    drop(reservation);
-    let rewrite = match plan {
-        Some(plan) => {
-            let passed = || tokio::time::Instant::now() >= cutoff;
-            preview.reopen_after_record(workspace, &recorded, &passed);
-            Some(MoveRewrite {
-                plan,
-                targets: preview.project(&recorded),
-            })
-        }
-        None => {
-            drop(preview);
-            None
-        }
-    };
-    (lease, plans, MoveRenames { answers, rewrite })
-}
-
-/// A move whose rename job returned ([`rename_sealed_move`]), for its settle
-/// ([`finish_move`]): the lease the job turned shared; the move in its
-/// fenced state, its plans taken out; the notes of both ends of each item,
-/// in request order; the plans and what the renames did. Declared so that a
-/// value dropped whole lets go of the lease first and of the fenced value
-/// last.
-struct MoveRenamed {
-    lease: crate::path_gate::Lease,
-    turned: TurnedMove,
-    notes: Vec<[crate::self_writes::SelfWriteReservation; 2]>,
-    plans: Vec<chan_workspace::RenamePlan>,
-    renames: MoveRenames,
-}
-
-/// A sealed move from its turn to its rename job's answer, the same on both
-/// routes, `op` the route's operation and `label` its rename job's, in this
-/// order; `cutoff`, the move's ([`MOVE_CUTOFF`]), is handed on to its
-/// exclusive re-entry, its replan, its rename job and its rollback, and caps
-/// nothing here itself. The turn ([`MoveHold::turn`]): from here to the
-/// renames the move holds its claim's fences, its tokens, `preview`, its link
-/// rewrite as its seal planned it ([`seal_move`]), and the session objects
-/// that planning captured ([`planned_sessions`]), held weak, so it keeps no
-/// session alive, alone. A test build's gap seam, once per item
-/// (`move_gap_hold`). Then, in a loop: the exclusive re-entry
-/// ([`reenter_for_renames`]), whose last busy answer, its cutoff passed among
-/// the causes, lets the preview go, is rolled back ([`roll_back_move`]) and
-/// is answered 503 `path_busy`; the verification ([`verify_turned`]), on this
-/// task with no await since the re-entry, whose refusal lets the exclusive
-/// lease and the preview go at once, is rolled back and is the answer; and
-/// the comparison, on this task with no await since the verification
-/// ([`RewritePreview::stands`](chan_workspace::RewritePreview::stands)),
-/// which, where nothing changed the rename log since the preview read it,
-/// reserves the publication of the move's record and ends the loop with the
-/// exclusive lease and that reservation. Where the log moved (a reservation,
-/// a record or a rebuild's clear since the planning, or a publication
-/// reserved as it ran), the exclusive lease goes, nothing renamed and nothing
-/// noted, the link rewrite is planned again over the same plans under a
-/// shared re-entry, the session objects captured again
-/// ([`replan_links`]), and the loop goes back to the exclusive re-entry with
-/// that planning. No replan renews the cutoff, so once it has passed the next
-/// re-entry answers busy before it tries and the loop ends. A replan that
-/// fails holds nothing of the gate by its answer: the move is rolled back
-/// here, and the answer is the replan's, 503 `path_busy` for a busy re-entry
-/// or a planning that failed and the failed task for a job that did not
-/// return. Both ends of every item noted for `window` ([`note_move_ends`]),
-/// under the exclusive lease, each next to its rename. A test build's
-/// exclusive seam, once per item (`move_exclusive_hold`), the one await made
-/// under that lease. Then the rename job ([`rename_plans`]), handed the lease
-/// through a holder ([`DropOnPool`](crate::routes::DropOnPool)), the reservation, the
-/// preview and the cutoff, `renamed` told of each plan it renamed. A job the
-/// pool never ran gives the lease back, which is let go here at once, never
-/// by its holder's own drop, and the reservation and the preview go with the
-/// job; every note is withdrawn, the move rolled back, and the answer is the
-/// failed task. A job that panicked took the lease, the reservation and the
-/// preview with its unwind: every note is withdrawn, the turned move dropped
-/// (every flag and mark taken back, the folders left where they are, the
-/// fences lowered last), and the answer is the failed task.
-#[allow(clippy::too_many_arguments)]
-async fn rename_sealed_move(
-    state: &Arc<AppState>,
-    workspace: &Arc<chan_workspace::Workspace>,
-    hold: MoveHold,
-    mut preview: chan_workspace::RewritePreview,
-    items: &[TransferItem],
-    window: Option<&str>,
-    op: crate::path_gate::Op,
-    label: &'static str,
-    renamed: impl FnMut(&chan_workspace::RenamePlan) + Send + 'static,
-    cutoff: tokio::time::Instant,
-) -> Result<MoveRenamed, Response> {
-    let mut turned = hold.turn();
-    #[cfg(test)]
-    for item in items {
-        move_gap_hold::run(workspace.root(), &item.from).await;
-    }
-    let (exclusive, reservation) = loop {
-        let exclusive = match reenter_for_renames(&turned.fenced, op, Some(cutoff)).await {
-            Ok(exclusive) => exclusive,
-            Err(crate::path_gate::Busy) => {
-                drop(preview);
-                roll_back_move(workspace, turned, op, cutoff).await;
-                return Err(crate::error::path_busy_response());
-            }
-        };
-        if let Err(refusal) = verify_turned(state, &turned, &exclusive) {
-            drop(exclusive);
-            drop(preview);
-            roll_back_move(workspace, turned, op, cutoff).await;
-            return Err(*refusal);
-        }
-        if let Some(reservation) = preview.stands() {
-            break (exclusive, reservation);
-        }
-        // The rename log moved since the planning read it: the link rewrite
-        // is planned again outside the exclusive lease.
-        drop(exclusive);
-        preview = match replan_links(state, workspace, &mut turned, preview, op, cutoff).await {
-            Ok(replanned) => replanned,
-            Err(answer) => {
-                roll_back_move(workspace, turned, op, cutoff).await;
-                return Err(answer);
-            }
-        };
-    };
-    let notes = note_move_ends(&state.self_writes, items, window);
-    #[cfg(test)]
-    for item in items {
-        move_exclusive_hold::run(workspace.root(), &item.from).await;
-    }
-    let plans = std::mem::take(&mut turned.plans);
-    let renaming = crate::routes::DropOnPool::new(exclusive).into_pool_job(label, {
-        let workspace = Arc::clone(workspace);
-        move |exclusive| {
-            rename_plans(
-                &workspace,
-                exclusive,
-                plans,
-                reservation,
-                preview,
-                renamed,
-                cutoff,
-            )
-        }
-    });
-    match renaming.await {
-        Ok((lease, plans, renames)) => Ok(MoveRenamed {
-            lease,
-            turned,
-            notes,
-            plans,
-            renames,
-        }),
-        Err(crate::routes::PoolJobFailed { failed, held }) => {
-            let never_ran = match held {
-                Some(held) => {
-                    drop(held.into_inner());
-                    true
-                }
-                None => false,
-            };
-            withdraw_unmoved_notes(&state.self_writes, notes, None);
-            if never_ran {
-                roll_back_move(workspace, turned, op, cutoff).await;
-            } else {
-                drop(turned);
-            }
-            Err(failed.into_response())
-        }
-    }
-}
-
-/// The way back of a turned move that renamed nothing: its last exclusive
-/// admission busy, its verification refused, a replan of its link rewrite
-/// whose shared re-entry was busy, whose planning failed or whose job did
-/// not return ([`replan_links`], rolled back by [`rename_sealed_move`]), or
-/// a rename job the pool never ran. Each token is settled as not moved, the
-/// documents' then the drawings'. Where the move made folders, and only there,
-/// the fenced value re-enters shared for `op`, up to [`DISK_WRITE_ADMISSIONS`]
-/// admissions, each a fresh one ending by the later of `cutoff`, the move's
-/// ([`MOVE_CUTOFF`]), and one admission wait from the rollback's start, so a
-/// move its cutoff refused still has one try to take them back and one with
-/// time left keeps up to three; and one job of the blocking pool, handed
-/// that lease through a holder ([`DropOnPool`](crate::routes::DropOnPool)), takes
-/// them back ([`take_back_folders`]). A last admission busy leaves them, and
-/// so does a take-back job that does not return, each logged at warn: one
-/// the pool never ran gives its lease back, which is let go here at once,
-/// never by its holder's own drop, and one that panicked took its lease with
-/// its unwind. Then the provisional registration goes, and the fenced value
-/// last, which lowers the fences; on an unwind or a drop of the task too,
-/// the fenced value goes last. What the move's first write flushed and what
-/// its sweep retired or evicted stand.
-async fn roll_back_move(
-    workspace: &Arc<chan_workspace::Workspace>,
-    turned: TurnedMove,
-    op: crate::path_gate::Op,
-    cutoff: tokio::time::Instant,
-) {
-    let until = cutoff.max(tokio::time::Instant::now() + crate::path_gate::ADMISSION_WAIT);
-    // `fenced` is bound first, so an unwind or a dropped task lowers the
-    // fences after everything else this takes apart is gone.
-    let TurnedMove {
-        fenced,
-        documents,
-        drawings,
-        folders,
-        plans: _,
-        planned_live: _,
-        provisional,
-    } = turned;
-    settle_tokens(documents, drawings, |_| false);
-    let deepest = folders.last().map(|owned| owned.path().to_owned());
-    if let Some(deepest) = deepest {
-        let mut reentered = None;
-        for _ in 0..DISK_WRITE_ADMISSIONS {
-            if let Ok(lease) = fenced.reenter(op, Some(until)).await {
-                reentered = Some(lease);
-                break;
-            }
-        }
-        match reentered {
-            Some(lease) => {
-                let taken_back = crate::routes::DropOnPool::new(lease)
-                    .into_pool_job("take back a move's folders", {
-                        let workspace = Arc::clone(workspace);
-                        move |lease| {
-                            // The folders stay held until their removal ends.
-                            let _lease = lease;
-                            take_back_folders(&workspace, &folders, "move");
-                        }
-                    })
-                    .await;
-                if let Err(crate::routes::PoolJobFailed { held, .. }) = taken_back {
-                    if let Some(held) = held {
-                        drop(held.into_inner());
-                    }
-                    tracing::warn!(
-                        path = %deepest,
-                        "a move that renamed nothing kept the folders it made: their take-back \
-                         did not return"
-                    );
-                }
-            }
-            None => tracing::warn!(
-                path = %deepest,
-                "a move that renamed nothing kept the folders it made: their paths stayed busy"
-            ),
-        }
-    }
-    drop(provisional);
-    drop(fenced);
-}
-
-/// Plan a turned move's link rewrite again, for its comparison before its
-/// renames ([`rename_sealed_move`]), once the rename log has moved since
-/// `stale`, its last planning, read it: a planning that met a publication
-/// reserved as it ran, or a reservation, a record or a rebuild's clear made
-/// since, may visit notes the log no longer leads to and miss notes it now
-/// leads to. The caller has let its exclusive lease go. In this order:
-/// `stale` let go, its pins with it; one shared re-entry of the move's
-/// sealed keys as the fences' owner for `op`
-/// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)), one admission
-/// whose deadline is the earlier of one admission wait and `cutoff`, the
-/// move's ([`MOVE_CUTOFF`]), so once that has passed it answers busy before
-/// it tries; then one job of the blocking pool, which holds a share of the
-/// re-entered lease until it ends and is handed the move's plans, taken out
-/// of `turned` and given back with its answer, plans the link rewrite over
-/// those plans as the seal plans it
-/// ([`chan_workspace::Workspace::preview_rewrite`]): every live document
-/// session and the session at each source `turned` marked are captured
-/// again as the job plans, held weak ([`planned_sessions`]), a note one of
-/// them is at is live, and its cancel is whether the cutoff has passed;
-/// then the re-entered lease goes. The answer is the new
-/// planning, whose captured session objects replace `turned`'s, and at its
-/// end the move holds nothing of the gate but its fences. It does not renew
-/// the cutoff.
-///
-/// A busy re-entry and a planning that failed, the cutoff's cancel among
-/// the causes and any other error logged at warn, answer 503 `path_busy`;
-/// a job that did not return answers its failed task, the plans gone with
-/// it. Neither replaces `turned`'s captured session objects. Every `Err`
-/// comes with the re-entered lease and the job's share let go, holding
-/// nothing of the gate, and leaves the rollback to the caller
-/// ([`roll_back_move`]), which consumes `turned` and re-enters the same
-/// sealed keys, which a lease still held here would hold back.
-async fn replan_links(
-    state: &AppState,
-    workspace: &Arc<chan_workspace::Workspace>,
-    turned: &mut TurnedMove,
-    stale: chan_workspace::RewritePreview,
-    op: crate::path_gate::Op,
-    cutoff: tokio::time::Instant,
-) -> Result<chan_workspace::RewritePreview, Response> {
-    // The earlier planning's pins go first: the move plans again and needs
-    // none of them, and the re-entry may wait up to one admission, through
-    // which they would keep their descriptors open.
-    drop(stale);
-    let Ok(lease) = turned.fenced.reenter(op, Some(cutoff)).await else {
-        return Err(crate::error::path_busy_response());
-    };
-    let plans = std::mem::take(&mut turned.plans);
-    // As the seal's: the sources whose sessions the move's write marked.
-    let marked: Vec<String> = turned
-        .documents
-        .iter()
-        .filter(|taken| taken.marked)
-        .map(|taken| taken.token.path().to_owned())
-        .collect();
-    let replanned = run_blocking("replan a move's links", {
-        let (workspace, sessions) = (Arc::clone(workspace), Arc::clone(&state.workspace.docs));
-        // The job holds a share of the lease, so the sealed keys stay held
-        // until its planning ends.
-        let cover = lease.share();
-        move || {
-            let _cover = cover;
-            // As the seal's planning: the live sessions and those the move
-            // marked, captured again as this planning begins.
-            let captured = planned_sessions(&sessions, &marked);
-            let live = |path: &str| captured.contains_key(path);
-            let passed = || tokio::time::Instant::now() >= cutoff;
-            let planned = workspace.preview_rewrite(&plans, &live, &passed);
-            (plans, planned.map(|preview| (preview, captured)))
-        }
-    })
-    .await;
-    drop(lease);
-    let (plans, planned) = replanned.map_err(IntoResponse::into_response)?;
-    turned.plans = plans;
-    let (preview, planned_live) = planned.map_err(|error| {
-        if !matches!(error, chan_workspace::ChanError::Cancelled) {
-            tracing::warn!(
-                %error,
-                "a move's link rewrite could not be planned again: nothing was moved"
-            );
-        }
-        crate::error::path_busy_response()
-    })?;
-    turned.planned_live = planned_live;
-    Ok(preview)
-}
-
-/// Write every live document and drawing session at a source path, or
-/// under one of them as a folder, before a move renames them, each under its
-/// path's lock; the answer holds those locks, for the caller to keep through
-/// its seal, which it turns right after ([`MoveHold::turn`]). A session that
-/// still holds text its file lacks after that (a conflict, a conflict over
-/// its file's removal, a write that failed) refuses the whole move
-/// ([`unwritten_edits_refusal`]), and so does one whose file is not yet
-/// proven to hold its text ([`unproven_text_refusal`]), so a moved file
-/// never leaves behind an edit its pages were told was taken.
-///
-/// A push takes no path lock. So before anything is written, each session
-/// is flagged, in the order of the keys, a path's document before its
-/// drawing: a document under its record slot by one deadline for the batch,
-/// the earlier of one admission wait from the start of the flags and
-/// `cutoff`, the move's ([`MOVE_CUTOFF`]), after any push that holds the slot
-/// ([`DocRegistry::prepare_for_move`](crate::path_gate::doc_sessions::DocRegistry::prepare_for_move)),
-/// and a drawing under its state lock alone, which a canvas's push holds to
-/// its end, with no wait
-/// ([`SceneRegistry::prepare_for_move`](crate::path_gate::scene_sessions::SceneRegistry::prepare_for_move)).
-/// A push read after its flag is refused `moving` and stays unsent in its
-/// page or canvas, which dials again and meets the session once the move
-/// settles it, and one committed before it is in the moved file. A slot not
-/// had by the deadline answers 503 `path_busy` with nothing written. Once
-/// every session is written, each is written again by its token, under its
-/// io lock, until it holds no text its file lacks: its flag becomes its mark
-/// in the same look at its state, its io lock held apart from its token,
-/// and the hold records that the token's write marked it. No session at a
-/// path the file left keeps an edit there. A refusal takes every flag and
-/// mark back.
+/// Flag all sources before flushing any of them. A stable source carries
+/// its record, including a conflict. A fallback source must prove all its
+/// edits reached disk before any member of the batch can move.
 async fn write_sessions_a_move_takes(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     items: &[TransferItem],
     locked: MutationPaths,
+    classes: &[chan_workspace::MoveClass],
     destination: RenameDestination,
     cutoff: tokio::time::Instant,
 ) -> Result<MoveHold, Response> {
@@ -17543,10 +16977,22 @@ async fn write_sessions_a_move_takes(
         })
         .cloned()
         .collect();
+    let stable = |path: &str| {
+        items.iter().zip(classes).find_map(|(item, class)| {
+            (class.arm() == chan_workspace::MoveArm::Stable
+                && crate::path_gate::collab_sessions::at_or_under(path, &item.from))
+            .then(|| format!("{}{}", item.to, &path[item.from.len()..]))
+        })
+    };
+    let fallback: Vec<_> = paths
+        .iter()
+        .filter(|path| stable(path).is_none())
+        .cloned()
+        .collect();
     state
         .workspace
         .docs
-        .check_cold_sources(workspace, &paths)
+        .check_cold_sources(workspace, &fallback)
         .await
         .map_err(|error| err_from(&error))?;
     let mut hold = MoveHold {
@@ -17601,7 +17047,7 @@ async fn write_sessions_a_move_takes(
     // lacks and marks no session.
     let mut unwritten = Vec::new();
     let mut unproven = Vec::new();
-    for path in &paths {
+    for path in &fallback {
         let lease = &hold.paths.lease;
         let doc_unwritten = state
             .workspace
@@ -17632,6 +17078,27 @@ async fn write_sessions_a_move_takes(
     let mut documents = hold.documents.iter_mut().peekable();
     let mut drawings = hold.drawings.iter_mut().peekable();
     for path in &paths {
+        if let Some(to) = stable(path) {
+            documents.next_if(|taken| taken.token.path() == path.as_str());
+            if let Some(taken) = drawings.next_if(|taken| taken.token.path() == path.as_str()) {
+                if !state
+                    .workspace
+                    .scenes
+                    .checkpoint_move(
+                        &taken.token,
+                        &to,
+                        workspace,
+                        &state.self_writes,
+                        &hold.paths.lease,
+                    )
+                    .await
+                    .map_err(|error| err_from(&error))?
+                {
+                    unwritten.push(path.clone());
+                }
+            }
+            continue;
+        }
         let mut held_back = false;
         if let Some(taken) = documents.next_if(|taken| taken.token.path() == path.as_str()) {
             match state
@@ -17690,7 +17157,7 @@ async fn write_sessions_a_move_takes(
 }
 
 /// The session objects a move's planning of its link rewrite captures
-/// ([`seal_move`], [`replan_links`]), each held weak by its path: every live
+/// ([`seal_move`], `move_batch::MoveBatch`), each held weak by its path: every live
 /// document session the registry holds at an indexable text path
 /// ([`DocRegistry::live_sessions`](crate::path_gate::doc_sessions::DocRegistry::live_sessions)),
 /// and the session the registry holds at each path of `marked` that is
@@ -17753,7 +17220,7 @@ fn planned_sessions(
 /// session object go into `hold`, for the move's renames and the take-back
 /// of its folders where it renames nothing, and the answer is the planned
 /// link rewrite, for the move's comparison before its renames
-/// ([`rename_sealed_move`]). A folder already there is another program's:
+/// (`move_batch::MoveBatch`). A folder already there is another program's:
 /// it confers nothing, and the move goes on into it.
 ///
 /// The job ends the move with nothing renamed at the first of these, takes
@@ -17939,7 +17406,7 @@ fn unread_entries_refusal(from: &str, unread: usize) -> Response {
 
 /// Note both ends of each of `items` for the watcher, for the request's
 /// `window`, under the move's exclusive lease right before its rename job
-/// ([`rename_sealed_move`]): a rename emits a name event at each
+/// (`move_batch::MoveBatch`): a rename emits a name event at each
 /// end on most kernels (a Removed at the source and a Created at the
 /// destination), and a note taken after the rename would race the watcher
 /// (see [`api_write_file`]). A named window receives the name events with
@@ -17999,10 +17466,10 @@ struct MovedLinks {
 /// paths, once the move has let its admission go, by `cutoff`, the move's
 /// ([`MOVE_CUTOFF`]), each note admitted in `generation`, the one the move
 /// was admitted in. The notes are `rewrite`'s targets, planned before the
-/// renames and projected through those recorded ([`MoveRewrite`]); the
+/// renames and projected through those recorded (`move_batch::MoveBatch`); the
 /// notes planning met live that no target names, from `planned_live`, the
 /// session objects planning captured, held weak by path, less those at a
-/// file a renamed item moved ([`finish_move`]); and the live documents the
+/// file a renamed item moved (`move_batch::MoveBatch`); and the live documents the
 /// registry holds as the pass begins, read once, before any target is taken
 /// ([`DocRegistry::live_sessions`](crate::path_gate::doc_sessions::DocRegistry::live_sessions)),
 /// each at an indexable text path neither names, one attached since
@@ -18082,13 +17549,17 @@ struct MovedLinks {
 async fn rewrite_moved_links(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
-    rewrite: MoveRewrite,
+    mut rewrite: chan_workspace::ComposedPlan,
     planned_live: std::collections::HashMap<String, std::sync::Weak<DocSession>>,
     generation: u64,
     cutoff: tokio::time::Instant,
 ) -> Result<MovedLinks, Response> {
     use chan_workspace::RewriteStep;
-    let MoveRewrite { plan, targets } = rewrite;
+    let targets = rewrite.targets();
+    let mut links = MovedLinks {
+        conflicts: rewrite.conflicts(),
+        ..MovedLinks::default()
+    };
     // The live documents the registry holds as the pass begins, read once
     // for the whole pass and let go before its first visit.
     let attached = state.workspace.docs.live_sessions();
@@ -18111,7 +17582,10 @@ async fn rewrite_moved_links(
             // at it is what its visit compares, and one planning met none
             // at has nothing.
             let captured = planned_live.get(target.planned_at()).cloned();
-            live.push((path, captured.map(Expected::Live)));
+            live.push((
+                path,
+                captured.map(|session| Expected::Live(session, Some(target))),
+            ));
         } else if target.pin_node().is_some() {
             // The live notes come first, and a pinned note a live document
             // is at as the pass begins is one; its visit still judges the
@@ -18140,7 +17614,7 @@ async fn rewrite_moved_links(
     // session planning did not meet.
     for (path, captured) in planned_live {
         if named.insert(path.clone()) {
-            live.push((path, Some(Expected::Live(captured))));
+            live.push((path, Some(Expected::Live(captured, None))));
         }
     }
     // Every live document at a path neither a target nor planning's live
@@ -18150,7 +17624,7 @@ async fn rewrite_moved_links(
         if chan_workspace::fs_ops::is_indexable_text(&session.path)
             && !named.contains(&session.path)
         {
-            let met = Expected::Live(Arc::downgrade(&session));
+            let met = Expected::Live(Arc::downgrade(&session), None);
             live.push((session.path.clone(), Some(met)));
         }
     }
@@ -18160,8 +17634,7 @@ async fn rewrite_moved_links(
     // in the workspace crate.
     live.sort_by(|(a, _), (b, _)| a.cmp(b));
     cold.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let rewrite = Arc::new(plan);
-    let mut links = MovedLinks::default();
+    let rewrite = Arc::new(std::sync::Mutex::new(rewrite));
     let mut notes = live.into_iter().chain(cold);
     while let Some((path, expected)) = notes.next() {
         if tokio::time::Instant::now() >= cutoff {
@@ -18278,7 +17751,10 @@ enum Expected {
     /// object, compared by address, which no other session can take while
     /// this reference lasts. Another object, a session closed and attached
     /// again since, holds a head neither planning nor the pass met.
-    Live(std::sync::Weak<DocSession>),
+    Live(
+        std::sync::Weak<DocSession>,
+        Option<chan_workspace::RewriteTarget>,
+    ),
     /// The note is not live and this target holds its identity pin: the
     /// visit's judgment of the name must answer the pin's node, which no
     /// other file can have while the pin holds the file open. Its visit first
@@ -18486,7 +17962,7 @@ enum NoteRewrite {
 async fn rewrite_note(
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
-    rewrite: Arc<chan_workspace::RewritePlan>,
+    rewrite: Arc<std::sync::Mutex<chan_workspace::ComposedPlan>>,
     path: String,
     mut expected: Expected,
     generation: u64,
@@ -18541,7 +18017,22 @@ async fn rewrite_note(
     else {
         return Ok(NoteRewrite::Busy);
     };
-    if let Expected::Live(captured) = &expected {
+    // No session lock is held while sampling the redirect log. A writer
+    // that has downgraded but not recorded yet leaves an odd revision.
+    let rewrite = {
+        let mut composed = rewrite.lock().unwrap_or_else(|e| e.into_inner());
+        let target = match &expected {
+            Expected::Live(_, target) => target.as_ref(),
+            Expected::Pinned(target) => Some(target),
+        };
+        if composed.revalidate(&workspace).is_none()
+            || target.is_some_and(|target| composed.path_of(target).as_deref() != Some(&path))
+        {
+            return Ok(NoteRewrite::Unmatched);
+        }
+        Arc::new(composed.plan().clone())
+    };
+    if let Expected::Live(captured, _) = &expected {
         let lookup = state
             .workspace
             .docs
@@ -18776,180 +18267,6 @@ fn no_regular_file_at(
     }
 }
 
-/// The end of a move once its rename job has answered (`renamed`), the same
-/// on both routes, on the route's task under the lease the job turned shared,
-/// the fences still raised, in this order: a test build's settle seam, once
-/// per item whose rename answered true or false (`move_settle_hold`); the
-/// notes of each item whose rename did not answer true withdrawn
-/// ([`withdraw_unmoved_notes`]); `gone`, every sealed key at or under the
-/// source of a plan whose rename answered true and found its destination
-/// absent, the source's name being vacated even where a later look sees a
-/// file another program made there, while a rename onto another name of the
-/// source leaves it reachable; the session objects planning captured kept
-/// only at paths no item whose rename answered true moved, since the
-/// session at a moved file's old path is the one the move removed, and the
-/// moved file is visited at its new path by its pin; each token settled
-/// with whether its path is in `gone`; each path of `gone` retired under the
-/// lease
-/// ([`DocRegistry::retire_removed`](crate::path_gate::doc_sessions::DocRegistry::retire_removed)),
-/// every path tried and the last error kept; where no rename answered true,
-/// the folders the move made taken back by one job of the blocking pool that
-/// holds a share of the lease ([`take_back_folders`]), awaited, a job that
-/// does not return leaving them, logged at warn. Then the release: the
-/// provisional registration, the lease (its keys, then the tree), and the
-/// fenced value last, whose claim lowers the fences; a task that unwinds or
-/// is dropped before then lowers the fences last too. None of this reads
-/// `cutoff`, the move's ([`MOVE_CUTOFF`]). Then, where the job recorded
-/// renames, their links are rewritten with nothing of the move held, the
-/// notes those that were planned before the renames and projected through
-/// those recorded ([`MoveRewrite`]), and every live document the registry
-/// holds once the move has let go, first those a live session held when the
-/// move planned or holds then: each note planning took as live or pinned,
-/// each note planning met live that no planned note names and whose file no
-/// renamed item moved, and each live document neither names, visited in a
-/// task of its own under an admission of its own key with its history pin,
-/// in the generation the move's lease was admitted in, read just before
-/// that lease goes, a live one compared with the session object planning
-/// met at it, taken out of the turned move, or the pass met there, and
-/// written through that object as one `$links` update where the registry
-/// still holds it, a pinned one first
-/// loaded from its stored history where one holds it with no live session, by
-/// an admission of its own let go before the note's, compared with its pin
-/// and written through the live session the registry holds at it, one so
-/// loaded among them, else on the disk where no history holds it, and every
-/// other one listed unvisited, by the cutoff, whatever the settle answered
-/// and whatever was refused after them ([`rewrite_moved_links`]). The answer
-/// is, in this order of precedence: the settle's error; the first refused
-/// rename's answer ([`MoveRenames::refusal`]), with no partial array, the
-/// items before it moved, settled, recorded and rewritten; the failed task of
-/// a note's visit or of its job of the rewrite. Otherwise it is the plans,
-/// the renames and the rewrite's lists, for the route to answer from.
-async fn finish_move(
-    state: &Arc<AppState>,
-    workspace: &Arc<chan_workspace::Workspace>,
-    renamed: MoveRenamed,
-    cutoff: tokio::time::Instant,
-) -> Result<(Vec<chan_workspace::RenamePlan>, MoveRenames, MovedLinks), Response> {
-    // `fenced` is bound first, so an unwind or a dropped task lowers the
-    // fences after everything else this takes apart is gone.
-    let MoveRenamed {
-        turned:
-            TurnedMove {
-                fenced,
-                documents,
-                drawings,
-                folders,
-                plans: _,
-                mut planned_live,
-                provisional,
-            },
-        lease,
-        notes,
-        plans,
-        mut renames,
-    } = renamed;
-    #[cfg(test)]
-    for (plan, answer) in plans.iter().zip(&renames.answers) {
-        if answer.is_ok() {
-            move_settle_hold::run(workspace.root(), plan.from_path()).await;
-        }
-    }
-    withdraw_unmoved_notes(&state.self_writes, notes, Some(&renames.answers));
-    let gone: std::collections::BTreeSet<String> = plans
-        .iter()
-        .zip(&renames.answers)
-        .filter(|(plan, answer)| {
-            matches!(answer, Ok(true)) && plan.destination_class() == RenameDestination::Absent
-        })
-        .flat_map(|(plan, _)| {
-            fenced
-                .sealed_keys()
-                .iter()
-                .filter(move |path| {
-                    crate::path_gate::collab_sessions::at_or_under(path, plan.from_path())
-                })
-                .cloned()
-        })
-        .collect();
-    // The session planning met at a file a renamed item moved is the one
-    // the move removed at its old path: the moved file is visited at its
-    // new path by its pin, never by that object. A folder item's own pair
-    // names a folder, which holds no document session.
-    let moved: std::collections::HashSet<&str> = plans
-        .iter()
-        .zip(&renames.answers)
-        .filter(|(_, answer)| matches!(answer, Ok(true)))
-        .flat_map(|(plan, _)| plan.renamed().iter().map(|(old, _)| old.as_str()))
-        .collect();
-    planned_live.retain(|path, _| !moved.contains(path.as_str()));
-    settle_tokens(documents, drawings, |path| gone.contains(path));
-    // Finish all successful entries even when one history needs repair,
-    // each under the move's lease.
-    let mut settled = Ok(());
-    for path in &gone {
-        if let Err(error) = state
-            .workspace
-            .docs
-            .retire_removed(path, workspace, &lease)
-            .await
-        {
-            settled = Err(error);
-        }
-    }
-    // Once an item is renamed, the folders the move made hold it.
-    if !folders.is_empty()
-        && !renames
-            .answers
-            .iter()
-            .any(|answer| matches!(answer, Ok(true)))
-    {
-        let taken_back = run_blocking("take back a move's folders", {
-            let (workspace, cover) = (Arc::clone(workspace), lease.share());
-            move || {
-                // The folders stay held until their removal ends.
-                let _cover = cover;
-                take_back_folders(&workspace, &folders, "move");
-            }
-        })
-        .await;
-        if taken_back.is_err() {
-            tracing::warn!(
-                "a move that renamed nothing kept the folders it made: their take-back did not \
-                 return"
-            );
-        }
-    }
-    // The rewrite's notes are admitted in the generation the move was.
-    let generation = lease.generation();
-    // The sessions are settled and their histories retired: the claim goes
-    // last, so no moment holds neither the lease nor the fences.
-    drop(provisional);
-    drop(lease);
-    drop(fenced);
-    let links = match renames.rewrite.take() {
-        Some(rewrite) => Some(
-            rewrite_moved_links(state, workspace, rewrite, planned_live, generation, cutoff).await,
-        ),
-        None => None,
-    };
-    #[cfg(test)]
-    for (plan, answer) in plans.iter().zip(&renames.answers) {
-        if matches!(answer, Ok(true)) {
-            if let Some(error) = move_settle_hold::failure(workspace.root(), plan.from_path()) {
-                return Err(error);
-            }
-        }
-    }
-    if let Err(error) = settled {
-        return Err(err_from(&error));
-    }
-    if let Some(refusal) = renames.refusal(&plans) {
-        return Err(refusal);
-    }
-    let links = links.transpose()?.unwrap_or_default();
-    Ok((plans, renames, links))
-}
-
 /// The refusal of a move over `paths`, whose live sessions hold no edit their
 /// files lack but whose files are not yet proven to hold their text on stable
 /// storage (`MoveWrite::Unproven`): nothing was moved, and the move can be
@@ -19039,8 +18356,8 @@ impl TenantWorkspace {
     /// ([`admit_move`]); the preflight; the write of every live session the
     /// move takes ([`write_sessions_a_move_takes`]); the seal
     /// ([`seal_move`]); the renames, with the tree held exclusive
-    /// ([`rename_sealed_move`]); the settle and the link rewrite
-    /// ([`finish_move`]). A path moved onto itself moves nothing.
+    /// (`move_batch::MoveBatch`); the settle and the link rewrite
+    /// (`move_batch::MoveBatch`). A path moved onto itself moves nothing.
     ///
     /// Refused with nothing moved: an admit that is not this tenant's own
     /// for this operation; a query or a body that names a draft or a
@@ -19115,69 +18432,23 @@ impl TenantWorkspace {
                 Err(refusal) => return refusal,
             };
             let items = [TransferItem { from, to }];
-            let mut hold = match write_sessions_a_move_takes(
+            let batch = move_batch::MoveBatch::new(
                 &state,
                 &workspace,
-                &items,
-                paths,
-                destination,
-                cutoff,
-            )
-            .await
-            {
-                Ok(hold) => hold,
-                Err(refusal) => return refusal,
-            };
-            let preview = match seal_move(
-                &state,
-                &mut hold,
-                &workspace,
-                &items,
-                destination,
-                missing,
-                cutoff,
-            )
-            .await
-            {
-                Ok(preview) => preview,
-                Err(refusal) => return refusal,
-            };
-            let renamed = match rename_sealed_move(
-                &state,
-                &workspace,
-                hold,
-                preview,
-                &items,
                 window.window(),
                 crate::path_gate::Op::Move,
-                "move",
-                |_: &chan_workspace::RenamePlan| {},
                 cutoff,
-            )
-            .await
-            {
-                Ok(renamed) => renamed,
-                Err(answer) => return answer,
-            };
-            let issued = matches!(renamed.renames.answers.first(), Some(Ok(true)));
-            let (plans, renames, links) =
-                match finish_move(&state, &workspace, renamed, cutoff).await {
-                    Ok(finished) => finished,
-                    Err(answer) if issued => return move_issued(answer),
-                    Err(answer) => return answer,
-                };
-            // A move onto another name of its source that needed no rename moved
-            // nothing, and answers the empty outcome.
-            let renamed = match (plans.first(), renames.answers.first()) {
-                (Some(plan), Some(Ok(true))) => plan.renamed().to_vec(),
-                _ => Vec::new(),
+            );
+            let move_batch::Answer {
+                items,
+                renamed,
+                links,
+            } = match batch.run(&items, paths, destination, missing).await {
+                Ok(answer) => answer,
+                Err(refusal) => return refusal,
             };
             Json(MoveResponse {
-                items: if matches!(renames.answers.first(), Some(Ok(true))) {
-                    vec![items[0].moved(None)]
-                } else {
-                    Vec::new()
-                },
+                items,
                 renamed,
                 rewritten: links.rewritten,
                 conflicts: links.conflicts,
@@ -19239,7 +18510,6 @@ impl TenantWorkspace {
         };
         let op = body.op;
         let body = Arc::new(body);
-        let self_writes = Arc::clone(&state.self_writes);
         let source_w = window.window().map(str::to_string);
 
         // A copy moves bytes and is admitted to the transfer lane. A move is not,
@@ -19300,66 +18570,23 @@ impl TenantWorkspace {
                     Ok(checked) => checked,
                     Err(response) => return response,
                 };
-                crate::routes::run_to_end("transfer", async move {
-                    let mut hold = match write_sessions_a_move_takes(
+                crate::routes::run_to_end("move", async move {
+                    let batch = move_batch::MoveBatch::new(
                         &state,
                         &workspace,
-                        &plan.items,
-                        paths,
-                        RenameDestination::Absent,
-                        cutoff,
-                    )
-                    .await
-                    {
-                        Ok(hold) => hold,
-                        Err(refusal) => return refusal,
-                    };
-                    let preview = match seal_move(
-                        &state,
-                        &mut hold,
-                        &workspace,
-                        &plan.items,
-                        RenameDestination::Absent,
-                        missing,
-                        cutoff,
-                    )
-                    .await
-                    {
-                        Ok(preview) => preview,
-                        Err(refusal) => return refusal,
-                    };
-                    let noted_for = source_w.clone();
-                    let renamed = match rename_sealed_move(
-                        &state,
-                        &workspace,
-                        hold,
-                        preview,
-                        &plan.items,
                         source_w.as_deref(),
                         crate::path_gate::Op::Transfer,
-                        "transfer",
-                        move |renamed: &chan_workspace::RenamePlan| {
-                            // The files a folder's rename moved are noted for
-                            // the request's window, as its two ends are.
-                            for (from, to) in renamed.renamed() {
-                                self_writes.note_from(from, noted_for.as_deref());
-                                self_writes.note_from(to, noted_for.as_deref());
-                            }
-                        },
                         cutoff,
-                    )
-                    .await
+                    );
+                    let move_batch::Answer { items, links, .. } = match batch
+                        .run(&plan.items, paths, RenameDestination::Absent, missing)
+                        .await
                     {
-                        Ok(renamed) => renamed,
-                        Err(answer) => return answer,
-                    };
-                    let (_, _, links) = match finish_move(&state, &workspace, renamed, cutoff).await
-                    {
-                        Ok(finished) => finished,
-                        Err(answer) => return answer,
+                        Ok(answer) => answer,
+                        Err(refusal) => return refusal,
                     };
                     Json(TransferResponse {
-                        items: plan.items.iter().map(|item| item.moved(None)).collect(),
+                        items,
                         moved: plan.items,
                         skipped: plan.skipped,
                         conflicts: links.conflicts,
@@ -51883,14 +51110,7 @@ mod text_safety_tests {
         let (_cfg, _root, state) = noting_app();
         let ws = state.workspace.test_workspace().unwrap();
         ws.write_text("a.md", "text").unwrap();
-        if chan_workspace::MoveClass::classify(&ws, "a.md", "b.md")
-            .unwrap()
-            .arm()
-            == chan_workspace::MoveArm::Fallback
-        {
-            eprintln!("SKIP durable rename requires a stable volume");
-            return;
-        }
+        let _volume = chan_workspace::move_hooks::volume(ws.root());
         let (status, answer) = http(
             &state,
             "POST",

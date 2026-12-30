@@ -109,7 +109,7 @@ pub(crate) fn at_or_under(path: &str, at: &str) -> bool {
 
 use crate::self_writes::LiveAuthority;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum SessionState {
     Clean,
     Dirty {
@@ -123,7 +123,7 @@ pub(crate) enum SessionState {
     Removed,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum DiskObservation {
     Content {
         hash: u64,
@@ -135,7 +135,7 @@ pub(crate) enum DiskObservation {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct DurableBaseline {
     pub(crate) content: String,
     pub(crate) content_hash: u64,
@@ -151,7 +151,7 @@ pub(crate) struct DurableBaseline {
     pub(crate) verbatim: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SessionConflict {
     pub(crate) id: String,
     pub(crate) baseline_version: u64,
@@ -187,7 +187,7 @@ impl SessionConflict {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ConflictObservation {
     pub(crate) hash: u64,
     pub(crate) mtime_ns: Option<i64>,
@@ -201,6 +201,11 @@ pub(crate) struct ConflictObservation {
 /// a draft for another [`DraftCause`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RecoveryNotice {
+    MoveStuck {
+        intent: String,
+        path: String,
+        destination: String,
+    },
     /// The path's session holds the recovered text and the file's, for the
     /// person to resolve.
     Conflict { path: String },
@@ -310,7 +315,7 @@ impl RecoveryNotice {
     /// is never ended here. Blocking.
     pub(crate) fn is_gone(&self, workspace: &chan_workspace::Workspace) -> bool {
         match self {
-            Self::Conflict { .. } => false,
+            Self::Conflict { .. } | Self::MoveStuck { .. } => false,
             Self::Draft {
                 draft, draft_id, ..
             } => match workspace.draft_id(draft) {

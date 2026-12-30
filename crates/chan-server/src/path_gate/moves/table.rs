@@ -105,6 +105,12 @@ impl MoveTable {
         self.lock().version
     }
 
+    pub(in crate::path_gate) fn publish(&self, done: &DoneMapping) {
+        let mut table = self.lock();
+        table.add(done);
+        table.version = table.version.wrapping_add(1);
+    }
+
     pub(in crate::path_gate) fn replace(&self, completed: &[DoneMapping]) {
         let mut next = Entries::default();
         for done in completed {

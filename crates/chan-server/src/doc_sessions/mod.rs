@@ -112,6 +112,8 @@ mod crash_model;
 pub(crate) mod held_cell;
 mod journal;
 mod lineage;
+mod moving;
+pub(in crate::path_gate) use moving::DocCarry;
 mod redirects;
 use crate::path_gate::moves::{path_presence, Presence};
 pub(in crate::path_gate) use lineage::valid_client;
@@ -602,7 +604,7 @@ pub struct DocRegistry {
     /// The tenant's path gate, shared with the drawing registry and the
     /// files route; the history index raises its claims in its fences.
     gate: Arc<PathGate>,
-    histories: lineage::index::Index,
+    pub(in crate::path_gate) histories: lineage::index::Index,
     started: u64,
     /// Set once the history index's inventory has run for this registry
     /// ([`Self::ensure_inventory`]); shared with the task that runs it.
@@ -630,7 +632,10 @@ pub struct DocSession {
     /// Workspace-relative POSIX path; the registry key.
     pub path: String,
     /// Held through the last job that can still publish a selector.
-    history_pin: Option<lineage::index::Pin>,
+    history_pin: Mutex<Option<lineage::index::Pin>>,
+    /// The first file look is the only one a reaped, never-persisted
+    /// epoch can vouch for. A rotation no longer names that epoch.
+    seed_number: Option<(String, chan_workspace::FileNumber)>,
     histories: lineage::index::Index,
     state: Mutex<DocState>,
     /// Mirror of `state.attaches.len()` maintained on attach/detach,
@@ -922,6 +927,7 @@ enum Holds {
 }
 
 /// The record a slot holds.
+#[derive(Clone)]
 struct Recorded {
     /// The id the record names as the one journal that may extend it; none
     /// for a record an older release wrote and for a skipped marker, which
@@ -3768,7 +3774,11 @@ enum MoveState {
     /// The move wrote the session and holds it as removed
     /// ([`DocRegistry::write_for_move`]); `left` is the state its mark
     /// replaced.
-    Marked { owner: u64, left: SessionState },
+    Marked {
+        owner: u64,
+        left: SessionState,
+        version: u64,
+    },
 }
 
 impl MoveState {
@@ -3843,6 +3853,7 @@ mod write_budget {
     /// the session from admitting a text that write would refuse. A cap
     /// never reaches a record: the pair stays current while one stands, and
     /// a batch admitted under a cap replays under the record's larger budget.
+    #[derive(Clone)]
     pub(super) struct WriteBudget {
         budget: u64,
         /// The limit of the publication of an open intent's bytes: from the
@@ -5507,7 +5518,8 @@ impl DocSession {
         disk_echo.note_adopted(content_hash(&text));
         Self {
             path: path.to_string(),
-            history_pin: None,
+            history_pin: Mutex::default(),
+            seed_number: None,
             histories: lineage::index::Index::default(),
             state: Mutex::new(DocState {
                 generation: 0,
@@ -6003,7 +6015,8 @@ impl DocSession {
         disk_echo.note_adopted(disk_hash);
         Self {
             path: path.to_string(),
-            history_pin: None,
+            history_pin: Mutex::default(),
+            seed_number: None,
             histories: lineage::index::Index::default(),
             state: Mutex::new(DocState {
                 generation: 0,
@@ -7711,7 +7724,7 @@ impl DocSession {
     /// [`Self::replace_document`] makes where it decides whether a write is
     /// merged or held against the file.
     pub(crate) fn holds_history(&self) -> bool {
-        self.history_pin.is_some() && self.histories.persisted(&self.path)
+        self.has_history_pin() && self.histories.persisted(&self.path)
     }
 
     /// Apply an HTTP replacement only while automatic persistence is
@@ -7900,7 +7913,7 @@ impl DocSession {
                     && preconditions.authority_version.is_none())
         };
         let unissued = |why: &str| self.unissued(NotRecorded::new(why, None));
-        let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
+        let persisted = self.has_history_pin() && self.histories.persisted(&self.path);
         let merged;
         let (new_text, proof, _io) = if persisted && preconditions.names_nothing() {
             #[cfg(test)]
@@ -8002,7 +8015,7 @@ impl DocSession {
 
         // Freeze this decision before issuing the step. Its own publication
         // can be the first one to put the path in the index.
-        let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
+        let persisted = self.has_history_pin() && self.histories.persisted(&self.path);
         // The file a write that names only a file token, or claims a file
         // time, is held against is looked at again, with the slot held: the
         // look before the first judgment is as old as the diff, and another
@@ -14694,6 +14707,11 @@ fn build_from_file(
         st.tail = history.tail;
     } else {
         st.image.checkpoint = Some(proof);
+        session.seed_number = seed
+            .looked
+            .as_ref()
+            .and_then(|file| file.number())
+            .map(|number| (st.image.id.clone(), number));
     }
     let owed = slot.owes(st);
     session.set_record_slot(slot);
@@ -14831,6 +14849,8 @@ pub(crate) mod job_holds {
     /// In a detached load's job ([`super::DocRegistry::http_writer`]), before
     /// it reads its deadline.
     pub(crate) static LOAD: Hold = Hold::new();
+    /// In the unadmitted read of a reaped editor's file.
+    pub(crate) static REAPED: Hold = Hold::new();
     /// In the job of a disk-path write's look at the folders above its path,
     /// before it looks.
     pub(crate) static FOLDERS: Hold = Hold::new();
@@ -16149,7 +16169,7 @@ impl DocRegistry {
                 return (guard, Err(AttachError::Busy));
             }
             let built = attach_load(&ws, &at, &notices, &index).map(|mut session| {
-                session.history_pin = Some(pin);
+                session.history_pin = Mutex::new(Some(pin));
                 session.histories = index;
                 session
                     .detached_at
@@ -16593,7 +16613,7 @@ impl DocRegistry {
                 let session =
                     load_recovery(&loading, &at, gone, &notices, &index).map(|mut session| {
                         session.histories = index;
-                        session.history_pin = Some(pin);
+                        session.history_pin = Mutex::new(Some(pin));
                         session
                     });
                 (held, session)
@@ -16940,8 +16960,14 @@ impl DocRegistry {
                 && detached_at > 0
                 && now.saturating_sub(detached_at) >= DOC_DETACH_GRACE.as_millis() as i64
             {
+                let reaped = moving::Reaped::capture(&session, &st, expected);
                 session.closed.store(true, Ordering::SeqCst);
                 sessions.remove(&session.path);
+                drop(st);
+                drop(sessions);
+                if let Some(reaped) = reaped {
+                    self.histories.cache(&session.path, reaped);
+                }
             }
         }
     }
@@ -17572,6 +17598,7 @@ impl DocRegistry {
                 st.move_state = Some(MoveState::Marked {
                     owner: leaving.owner,
                     left,
+                    version: st.image.version,
                 });
                 break Ok(MoveWrite::Marked(MoveIo { _io: io }));
             }
@@ -58536,7 +58563,7 @@ mod tests {
             let loaded = {
                 let st = session.lock_state();
                 (
-                    session.history_pin.is_some() && session.histories.persisted("a.md"),
+                    session.has_history_pin() && session.histories.persisted("a.md"),
                     st.image.version,
                     st.image.checkpoint.as_ref().and_then(|proof| proof.version),
                     matches!(st.session_state, SessionState::Clean),
@@ -61298,6 +61325,7 @@ mod tests {
                         MoveState::Marked {
                             owner,
                             left: SessionState::Clean,
+                            version: 0,
                         }
                     };
                     let set = format!("{:?}", Some(&held));

@@ -2024,10 +2024,11 @@ impl PublishedMove {
     /// move is finished in it yet.
     fn new(open: MoveIntent, leg: MoveLeg, owner: LiveOwner) -> Self {
         let relations = vec![None; open.sources().count()];
+        let root_installed = !open.declares_history();
         Self {
             open,
             leg,
-            root_installed: false,
+            root_installed,
             position: 0,
             ended: false,
             relations,
@@ -2285,6 +2286,18 @@ impl PublishedMove {
         let related =
             found.filter_map(|((path, _, _), relation)| Some((path.to_string(), (*relation)?)));
         related.collect()
+    }
+
+    /// The exact document and drawing keys the next removal pass may
+    /// touch. The cursor can advance partway even on a failed barrier.
+    pub fn remaining_sources(&self, limit: usize) -> Vec<String> {
+        let parts: Vec<_> = self.open.parts().collect();
+        source_keys(&self.open)
+            .iter()
+            .skip(self.keys_removed)
+            .take(limit)
+            .filter_map(|key| parts.get(*key.first()?).map(|part| part.path().to_owned()))
+            .collect()
     }
 
     /// Remove the files the move took from the source's names in the

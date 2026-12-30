@@ -260,6 +260,15 @@ pub(crate) enum ServerFrame {
     /// flushing and takes no push until a file is back at the path.
     #[serde(rename = "removed")]
     Removed,
+    /// A provisional handoff or a proved old-path redirect. Terminal.
+    #[serde(rename = "moved")]
+    Moved {
+        from: String,
+        to: String,
+        client: String,
+        intent_id: String,
+        done: bool,
+    },
     /// Protocol error (malformed frame, bad element payload, oversized
     /// scene, a push into a session whose file is gone or that a move of its
     /// file holds), followed by the server closing this attachment.
@@ -414,6 +423,12 @@ async fn scene_ws(
         .await
     {
         Ok(handle) => handle,
+        Err(AttachError::Moved(frame)) => {
+            let _ = socket.send(Message::text(frame)).await;
+            let close = crate::routes::editor_close_frame(&state, false, "drawing moved");
+            let _ = socket.send(Message::Close(Some(close))).await;
+            return;
+        }
         Err(e) => {
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
@@ -468,27 +483,8 @@ async fn scene_ws(
                         Ok(ClientFrame::Push { elements, app_state, files }) => {
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
                             if let Err(e) = handle.push(elements, app_state, files) {
-                                // The biased read can beat an earlier answer or a
-                                // terminal already queued under the state lock.
-                                use tokio::sync::mpsc::error::TryRecvError;
-                                loop {
-                                    match frames.try_recv() {
-                                        Ok(frame) => {
-                                            if socket.send(Message::text(frame)).await.is_err() {
-                                                return;
-                                            }
-                                        }
-                                        Err(TryRecvError::Disconnected) => {
-                                            let close = crate::routes::editor_close_frame(&state, false, "scene session closed");
-                                            let _ = socket.send(Message::Close(Some(close))).await;
-                                            return;
-                                        }
-                                        Err(TryRecvError::Empty) => {
-                                            error_close(&mut socket, &e.to_string(), push_error_reason(&e)).await;
-                                            return;
-                                        }
-                                    }
-                                }
+                                ordered_error(&state, &mut socket, &handle, &mut frames, &e.to_string(), push_error_reason(&e)).await;
+                                return;
                             }
                         }
                         Ok(ClientFrame::ReplaceSeen { replace }) => {
@@ -502,8 +498,8 @@ async fn scene_ws(
                             // A frame this route cannot parse means a
                             // desynced or drifted peer: per the contract,
                             // error loudly and close, never a silent drop.
-                            error_close(
-                                &mut socket,
+                            ordered_error(
+                                &state, &mut socket, &handle, &mut frames,
                                 &format!("invalid scene frame: {e}"),
                                 "malformed-frame",
                             )
@@ -514,8 +510,8 @@ async fn scene_ws(
                     // The contract is JSON text frames only; binary is a
                     // drifted peer, same loud path as malformed JSON.
                     Ok(Message::Binary(_)) => {
-                        error_close(
-                            &mut socket,
+                        ordered_error(
+                            &state, &mut socket, &handle, &mut frames,
                             "binary frames are not in the scene contract",
                             "malformed-frame",
                         )
@@ -533,8 +529,8 @@ async fn scene_ws(
                         // as a network blip the client reconnects and resends
                         // into.
                         if exceeds_message_limit(e) {
-                            error_close(
-                                &mut socket,
+                            ordered_error(
+                                &state, &mut socket, &handle, &mut frames,
                                 &format!(
                                     "scene message exceeds the {SCENE_WS_MESSAGE_LIMIT}-byte limit"
                                 ),
@@ -596,6 +592,30 @@ async fn scene_ws(
     }
     // Dropping `handle` detaches: cursor-gone fan; a 1->0 transition
     // stamps the detach grace and requests a prompt flush.
+}
+
+/// The biased read can beat an earlier answer or a terminal already
+/// queued by the session. Drain that finite prefix before the close.
+async fn ordered_error(
+    state: &AppState,
+    socket: &mut WebSocket,
+    handle: &crate::path_gate::scene_sessions::SceneAttachHandle,
+    frames: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    message: &str,
+    reason: &'static str,
+) {
+    let live = handle.cut_answers(frames);
+    while let Some(frame) = frames.recv().await {
+        if socket.send(Message::text(frame)).await.is_err() {
+            return;
+        }
+    }
+    if live {
+        error_close(socket, message, reason).await;
+    } else {
+        let close = crate::routes::editor_close_frame(state, false, "scene session closed");
+        let _ = socket.send(Message::Close(Some(close))).await;
+    }
 }
 
 /// Whether a read failed because the peer's message or frame passed the
@@ -1470,6 +1490,129 @@ mod tests {
             assert_hello_then_refusal(&frames, close, "attach-failed");
         }
         server.abort();
+    }
+
+    async fn end_board(
+        state: &Arc<AppState>,
+    ) -> (
+        crate::path_gate::scene_sessions::SceneCarry,
+        chan_workspace::Landed,
+    ) {
+        use crate::path_gate::{self, Op};
+        let path = "b.excalidraw";
+        let target = "c.excalidraw";
+        let gate = &state.workspace.gate;
+        let scenes = &state.workspace.scenes;
+        let workspace = state.workspace.test_workspace().unwrap();
+        let lease = path_gate::top_level(gate.admit(
+            Op::Move,
+            gate.test_generation(),
+            vec![path.into(), target.into()],
+            None,
+        ))
+        .await
+        .unwrap();
+        let leaving = scenes.prepare_for_move(path, &lease).unwrap().unwrap();
+        assert!(scenes
+            .checkpoint_move(&leaving, target, &workspace, &state.self_writes, &lease)
+            .await
+            .unwrap());
+        let image = chan_workspace::Landed::observe(&workspace, path)
+            .evidence()
+            .unwrap();
+        scenes
+            .capture_move(&leaving, target, &lease)
+            .await
+            .unwrap()
+            .unwrap();
+        let carry = scenes
+            .end_move(leaving, target, "rename", &lease)
+            .await
+            .unwrap();
+        (carry, image)
+    }
+
+    #[tokio::test]
+    async fn opted_in_boards_follow_and_legacy_boards_hear_removed() {
+        let (_cfg, root, state) = board_state();
+        let _volume = chan_workspace::move_hooks::volume(state.workspace.test_root());
+        let (address, server) = serve(state.clone()).await;
+        let (mut opted, _) = open_board(address, "&move=1&client=board").await;
+        let (mut legacy, snapshot) = open_board(address, "").await;
+        assert!(snapshot.get("client").is_none());
+        send_frame(&mut opted, &json!({"type":"push","elements":[]})).await;
+        assert_eq!(next_frame(&mut opted).await["type"], "push-ok");
+        let (carry, image) = end_board(&state).await;
+        let mut hint = json!({
+            "type":"moved", "from":"b.excalidraw", "to":"c.excalidraw",
+            "client":"board", "intent_id":"rename", "done":false,
+        });
+        assert_eq!(next_frame(&mut opted).await, hint);
+        assert_eq!(policy_close(&mut opted).await.0, 1000);
+        let scenes = &state.workspace.scenes;
+        assert!(scenes.get("c.excalidraw").is_none());
+        std::fs::rename(
+            root.path().join("b.excalidraw"),
+            root.path().join("c.excalidraw"),
+        )
+        .unwrap();
+        let staged = carry.stage(&image, chan_workspace::Relation::Same);
+        assert!(scenes.get("c.excalidraw").is_none());
+        scenes.commit_scene(&carry, staged).unwrap();
+        assert_eq!(next_frame(&mut legacy).await, json!({"type":"removed"}));
+        assert_eq!(policy_close(&mut legacy).await.0, 1000);
+        let retry = "b.excalidraw&move=1&client=board&resume=1";
+        let (frames, close) = whole_exchange(address, retry).await;
+        assert_hello_then_refusal(&frames, close, "path-busy");
+        scenes.release_boards("rename");
+        let (frames, close) = whole_exchange(address, retry).await;
+        hint["done"] = json!(true);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], HELLO);
+        assert_eq!(serde_json::from_str::<Value>(&frames[1]).unwrap(), hint);
+        assert_eq!(close.unwrap().0, 1000);
+        let mut target = dial(address, "c.excalidraw&move=1&client=board&resume=1").await;
+        assert_eq!(next_frame(&mut target).await["type"], "hello");
+        let snapshot = next_frame(&mut target).await;
+        assert_eq!(snapshot["type"], "snapshot");
+        assert_eq!(snapshot["client"], "board");
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_legacy_board_hears_queued_frames_before_a_push_error() {
+        for outcome in ["committed", "aborted", "moving"] {
+            let (_cfg, _root, state) = board_state();
+            let (address, server) = serve(state.clone()).await;
+            let (mut page, _) = open_board(address, "").await;
+            let workspace = state.workspace.test_workspace().unwrap();
+            let scenes = &state.workspace.scenes;
+            let peer = scenes
+                .attach(&workspace, "b.excalidraw", "peer")
+                .await
+                .unwrap();
+            let (carry, image) = end_board(&state).await;
+            // No server task can run between enqueuing the peer frame and
+            // ending the session on this runtime.
+            peer.cursor(1., 2., None, None);
+            match outcome {
+                "committed" => scenes
+                    .commit_scene(&carry, carry.stage(&image, chan_workspace::Relation::Same))
+                    .unwrap(),
+                "aborted" => scenes.abort_scene(&carry).unwrap(),
+                _ => {}
+            }
+            send_frame(&mut page, &json!({"type":"push", "elements":[]})).await;
+            assert_eq!(next_frame(&mut page).await["type"], "cursor");
+            match outcome {
+                "committed" => assert_eq!(next_frame(&mut page).await, json!({"type":"removed"})),
+                "aborted" => {}
+                _ => assert_eq!(next_frame(&mut page).await["reason"], "moving"),
+            }
+            let (code, _) = policy_close(&mut page).await;
+            assert_eq!(code, if outcome == "moving" { 1008 } else { 1000 });
+            server.abort();
+        }
     }
 
     #[tokio::test]

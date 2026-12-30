@@ -2,12 +2,12 @@
 //! independent of the tree lock so a refill can keep the gate closed while
 //! ordinary recovery inspects unrelated paths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chan_workspace::{MoveIntent, PartKind};
 
-use crate::path_gate::{Busy, Refused};
+use crate::path_gate::{Busy, Lease, Refused};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Coverage {
@@ -51,14 +51,18 @@ pub(in crate::path_gate) fn descendant<'a, V>(
 #[derive(Clone, Debug, Default)]
 pub(in crate::path_gate) struct Entries {
     pending: BTreeMap<String, String>,
-    held: BTreeMap<String, String>,
+    held: BTreeMap<String, BTreeSet<String>>,
     unreadable: Option<String>,
     // A history between names in moves-tmp is absent from the ordinary scan.
     pub(in crate::path_gate) charges: BTreeMap<(String, String), u64>,
 }
 
 impl Entries {
-    fn new(entries: Vec<(String, Coverage)>, unreadable: Option<String>) -> Self {
+    fn new<'a>(
+        entries: Vec<(String, Coverage)>,
+        unreadable: Option<String>,
+        intents: impl IntoIterator<Item = &'a MoveIntent>,
+    ) -> Self {
         let mut result = Self {
             unreadable,
             ..Self::default()
@@ -69,9 +73,22 @@ impl Entries {
                     result.pending.insert(prefix, group);
                 }
                 Coverage::Held(intent) => {
-                    result.held.insert(prefix, intent);
+                    result.held.entry(prefix).or_default().insert(intent);
                 }
                 Coverage::Unreadable(file) => result.unreadable = Some(file),
+            }
+        }
+        for intent in intents {
+            for (source, target, part, bytes) in intent.history_charges() {
+                if result.get(source, false).is_some() || result.get(target, false).is_some() {
+                    let charge = result
+                        .charges
+                        .entry((source.to_owned(), target.to_owned()))
+                        .or_default();
+                    if part == PartKind::Tail {
+                        *charge = (*charge).max(bytes);
+                    }
+                }
             }
         }
         result
@@ -81,16 +98,26 @@ impl Entries {
         if let Some(file) = &self.unreadable {
             return Some(Coverage::Unreadable(file.clone()));
         }
-        let lookup = |map: &BTreeMap<String, String>| {
-            ancestors(path)
-                .find_map(|p| map.get(p))
-                .or_else(|| if overlap { descendant(map, path) } else { None })
-                .cloned()
-        };
-        lookup(&self.pending)
+        lookup(&self.pending, path, overlap)
+            .cloned()
             .map(Coverage::Pending)
-            .or_else(|| lookup(&self.held).map(Coverage::Held))
+            .or_else(|| {
+                lookup(&self.held, path, overlap)
+                    .and_then(BTreeSet::first)
+                    .cloned()
+                    .map(Coverage::Held)
+            })
     }
+}
+
+fn lookup<'a, T>(map: &'a BTreeMap<String, T>, path: &str, overlap: bool) -> Option<&'a T> {
+    ancestors(path).find_map(|p| map.get(p)).or_else(|| {
+        if overlap {
+            descendant(map, path)
+        } else {
+            None
+        }
+    })
 }
 
 #[derive(Debug, Default)]
@@ -165,21 +192,7 @@ impl MoveFilter {
         unreadable: Option<String>,
         intents: impl IntoIterator<Item = &'a MoveIntent>,
     ) -> bool {
-        let mut entries = Entries::new(entries, unreadable);
-        for intent in intents {
-            for (source, target, part, bytes) in intent.history_charges() {
-                if entries.get(source, false).is_some() || entries.get(target, false).is_some() {
-                    let charge = entries
-                        .charges
-                        .entry((source.to_owned(), target.to_owned()))
-                        .or_default();
-                    if part == PartKind::Tail {
-                        *charge = (*charge).max(bytes);
-                    }
-                }
-            }
-        }
-        let entries = Arc::new(entries);
+        let entries = Arc::new(Entries::new(entries, unreadable, intents));
         let mut state = self.lock();
         if generation < state.generation {
             return false;
@@ -189,11 +202,195 @@ impl MoveFilter {
         state.entries = entries;
         true
     }
+
+    /// A pending group leaves the filter only after its entire union is
+    /// fenced. Independent held decisions at the same keys remain.
+    pub(in crate::path_gate) fn open_group(
+        &self,
+        generation: u64,
+        group: &str,
+        owns: impl Fn(&str) -> bool,
+    ) -> Result<(), Busy> {
+        let (version, entries) = self.snapshot();
+        if entries
+            .pending
+            .iter()
+            .any(|(path, id)| id == group && !owns(path))
+        {
+            return Err(Busy);
+        }
+        drop(entries);
+        let mut state = self.lock();
+        if state.generation != generation
+            || state.version != version
+            || state.entries.unreadable.is_some()
+        {
+            return Err(Busy);
+        }
+        Arc::make_mut(&mut state.entries)
+            .pending
+            .retain(|_, id| id != group);
+        state.version += 1;
+        Ok(())
+    }
+
+    pub(in crate::path_gate) fn hold(
+        &self,
+        generation: u64,
+        paths: &[(String, String)],
+    ) -> Result<(), Busy> {
+        let mut state = self.lock();
+        if state.generation != generation || state.entries.unreadable.is_some() {
+            return Err(Busy);
+        }
+        let entries = Arc::make_mut(&mut state.entries);
+        for (path, id) in paths {
+            entries
+                .held
+                .entry(path.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+        state.version += 1;
+        Ok(())
+    }
+
+    pub(in crate::path_gate) fn release_held(
+        &self,
+        generation: u64,
+        intent: &str,
+        paths: &[String],
+    ) -> Result<Arc<Entries>, Busy> {
+        let mut state = self.lock();
+        if state.generation != generation
+            || state.entries.unreadable.is_some()
+            || paths.iter().any(|p| {
+                state
+                    .entries
+                    .held
+                    .get(p)
+                    .is_none_or(|ids| !ids.contains(intent))
+            })
+        {
+            return Err(Busy);
+        }
+        let entries = Arc::make_mut(&mut state.entries);
+        for path in paths {
+            if let Some(ids) = entries.held.get_mut(path) {
+                ids.remove(intent);
+                if ids.is_empty() {
+                    entries.held.remove(path);
+                }
+            }
+        }
+        state.version += 1;
+        Ok(Arc::clone(&state.entries))
+    }
+
+    /// Keep the global block in force while the recovery owner builds a
+    /// fresh inventory and loads sessions using this staged view.
+    pub(in crate::path_gate) fn begin_repair<'a>(
+        self: &Arc<Self>,
+        generation: u64,
+        entries: Vec<(String, Coverage)>,
+        intents: impl IntoIterator<Item = &'a MoveIntent>,
+    ) -> Option<RepairPass> {
+        let version = {
+            let state = self.lock();
+            if state.generation != generation || state.entries.unreadable.is_none() {
+                return None;
+            }
+            state.version
+        };
+        let entries = Entries::new(entries, None, intents);
+        if entries.unreadable.is_some() {
+            return None;
+        }
+        Some(RepairPass {
+            filter: Arc::clone(self),
+            generation,
+            version,
+            entries: Arc::new(entries),
+        })
+    }
+}
+
+/// Authority for one attempt against one instance of an unreadable store.
+/// The version changes even if another fill names the same unreadable file.
+pub(in crate::path_gate) struct RepairPass {
+    filter: Arc<MoveFilter>,
+    pub(in crate::path_gate) generation: u64,
+    version: u64,
+    entries: Arc<Entries>,
+}
+
+impl RepairPass {
+    pub(in crate::path_gate) fn coverage(&self, path: &str) -> Option<Coverage> {
+        self.entries.get(path, false)
+    }
+
+    pub(in crate::path_gate) fn snapshot(
+        &self,
+        filter: &Arc<MoveFilter>,
+    ) -> Result<(u64, Arc<Entries>), Busy> {
+        if !Arc::ptr_eq(filter, &self.filter) || self.version != filter.version() {
+            return Err(Busy);
+        }
+        Ok((self.version, Arc::clone(&self.entries)))
+    }
+
+    /// The empty-key lease excludes a generation change through commit or
+    /// rollback, even when the repaired store contains no pending groups.
+    pub(in crate::path_gate) fn finish(mut self, lease: &Lease) -> Result<(), Busy> {
+        let gate = &lease.0.gate;
+        if !lease.0.keys.is_empty()
+            || lease.generation() != self.generation
+            || !gate.open_in(self.generation)
+            || !Arc::ptr_eq(&gate.filter, &self.filter)
+            || self
+                .entries
+                .pending
+                .keys()
+                .any(|path| !gate.fences.covers(path))
+        {
+            return Err(Busy);
+        }
+        Arc::make_mut(&mut self.entries).pending.clear();
+        let mut state = self.filter.lock();
+        if state.generation != self.generation || state.version != self.version {
+            return Err(Busy);
+        }
+        state.version += 1;
+        state.entries = self.entries;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_one_hold_preserves_the_other_at_a_shared_key() {
+        let filter = MoveFilter::default();
+        let first = Coverage::Held("first".into());
+        let second = Coverage::Held("second".into());
+        let entries = vec![
+            ("d/x".into(), first.clone()),
+            ("d/x".into(), second.clone()),
+            ("d/y".into(), first),
+        ];
+        assert!(filter.replace(4, entries, None));
+        let version = filter.version();
+        let keys = ["d/x", "d/y"].map(String::from);
+        assert!(filter.release_held(3, "first", &keys).is_err());
+        assert!(filter.release_held(4, "second", &keys).is_err());
+        assert_eq!(filter.version(), version);
+        filter.release_held(4, "first", &keys).unwrap();
+        assert_ne!(filter.version(), version);
+        assert_eq!(filter.coverage("d/y"), None);
+        assert_eq!(filter.coverage("d/x"), Some(second));
+    }
 
     #[test]
     fn pending_and_held_cover_component_prefixes_and_rowless_ancestors() {

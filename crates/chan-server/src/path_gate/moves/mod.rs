@@ -10,7 +10,9 @@ use filter::Coverage;
 
 pub(in crate::path_gate) mod boards;
 pub(in crate::path_gate) mod filter;
+pub(in crate::path_gate) mod recovery;
 mod table;
+pub(in crate::path_gate) mod transaction;
 
 pub(in crate::path_gate) use table::{Carried, MoveTable};
 

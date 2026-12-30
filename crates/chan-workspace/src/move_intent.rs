@@ -1301,6 +1301,15 @@ impl MoveIntent {
         self.wire.kind == EntryKind::Dir
     }
 
+    /// Each carried document's source, epoch and destination. The epoch
+    /// stays the same while a replay installs the document's files.
+    pub fn lineages(&self) -> impl Iterator<Item = (&str, &str, &str)> + '_ {
+        self.wire
+            .moved_lineages
+            .iter()
+            .map(|row| (row.path.as_str(), row.epoch.as_str(), row.new_path.as_str()))
+    }
+
     /// The document parts retained by an open record, including files that
     /// may be between their two names. Each item gives the logical path at
     /// the source and destination, the part and its original byte length.
@@ -1338,8 +1347,8 @@ impl MoveIntent {
     /// Whether the move declares a history of a document: a moved lineage,
     /// or a part that is a history's record or tail. A move that declares
     /// none moves no root of histories, and its record names no name
-    /// between for one ([`lineage_tmp`](Self::lineage_tmp)).
-    pub(crate) fn declares_history(&self) -> bool {
+    /// between for one.
+    pub fn declares_history(&self) -> bool {
         declares_history(&self.wire)
     }
 
@@ -1746,7 +1755,7 @@ impl MoveIntent {
     /// path, its path at the destination, and the image the record seals
     /// it as, as a vouched image is ([`Landed`]); `None` for an image the
     /// record's identity cannot name, which no decoded record holds.
-    pub(crate) fn sources(&self) -> impl Iterator<Item = (&str, &str, Option<Landed>)> + '_ {
+    pub fn sources(&self) -> impl Iterator<Item = (&str, &str, Option<Landed>)> + '_ {
         let identity = &self.wire.src_identity;
         let root = root_of(identity).ok();
         self.wire.sources.iter().map(move |source| {

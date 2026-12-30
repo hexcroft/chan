@@ -410,6 +410,9 @@ impl<C: OwnedFences> Mutation<C> {
     }
 }
 
+mod subset;
+use subset::ParentGrant;
+
 /// A mutation's admission in its fenced state ([`Mutation::into_fenced`]):
 /// its claim, its sealed keys, the generation it was admitted in and the
 /// gate it was admitted at. It holds no tree, no key and no lease: its
@@ -436,8 +439,8 @@ impl<C: OwnedFences> Mutation<C> {
 /// not hold back the root fence, and once a root fence begins a new
 /// generation beside it, its re-entry answers busy at once.
 ///
-/// Dropping it drops the claim, which lowers the fences on whatever thread
-/// drops it and takes no lock but the fences' own; it does nothing else. One
+/// Dropping it drops the claim, which releases its index rows and lowers
+/// the fences on whatever thread drops it, with no I/O. One
 /// that is never dropped keeps its claimed prefixes refused and, where it
 /// raised a fence, the root fence busy, so whatever owns one must be a value
 /// whose drop is certain.
@@ -469,7 +472,7 @@ impl<C: OwnedFences> Fenced<C> {
         op: Op,
         cutoff: Option<Instant>,
     ) -> Result<Lease, Busy> {
-        let owner = Some(self.claim.owner());
+        let owner = Admission::Owner(self.claim.owner());
         let plan = || Ok::<_, Infallible>(self.keys.clone());
         match self
             .gate
@@ -514,6 +517,16 @@ impl<C: OwnedFences> Fenced<C> {
         op: Op,
         cutoff: Option<Instant>,
     ) -> Result<ExclusiveLease, Busy> {
+        self.exclusive_keys(op, &self.keys, None, cutoff).await
+    }
+
+    async fn exclusive_keys(
+        &self,
+        op: Op,
+        keys: &[String],
+        grant: Option<&ParentGrant>,
+        cutoff: Option<Instant>,
+    ) -> Result<ExclusiveLease, Busy> {
         #[cfg(test)]
         let depth = detector::entering(op);
         let gate = &self.gate;
@@ -541,8 +554,8 @@ impl<C: OwnedFences> Fenced<C> {
                 // A key is held or waited for only under the tree shared, so
                 // with it exclusive every key is free but one a test holds;
                 // a wait here would hold back every admission of the gate.
-                let mut guards = Vec::with_capacity(self.keys.len());
-                for key in &self.keys {
+                let mut guards = Vec::with_capacity(keys.len());
+                for key in keys {
                     let Some(guard) = gate.keys.try_lock(key) else {
                         drop(guards);
                         drop(tree);
@@ -552,10 +565,17 @@ impl<C: OwnedFences> Fenced<C> {
                 }
                 // With the tree exclusive no admission is in its fence step,
                 // so this look at the fences is exact.
-                if self
-                    .keys
+                let (version, entries) = gate.filter.snapshot();
+                if let Some(grant) = grant {
+                    grant.validate(self, keys, true)?;
+                }
+                if keys.iter().any(|key| entries.get(key, false).is_some()) {
+                    return Err(Busy);
+                }
+                if keys
                     .iter()
                     .any(|key| gate.fences.covered_by_another(key, owner))
+                    || gate.filter.version() != version
                 {
                     drop(guards);
                     drop(tree);
@@ -565,7 +585,7 @@ impl<C: OwnedFences> Fenced<C> {
             })
             .await?;
         #[cfg(test)]
-        if !gate.witness.admission(op, &self.keys, self.generation) {
+        if !gate.witness.admission(op, keys, self.generation) {
             drop(guards);
             drop(tree);
             return Err(Busy);
@@ -573,7 +593,7 @@ impl<C: OwnedFences> Fenced<C> {
         Ok(ExclusiveLease {
             _guards: guards,
             _tree: tree,
-            keys: self.keys.clone(),
+            keys: keys.to_vec(),
             gate: Arc::clone(gate),
             generation: self.generation,
             #[cfg(test)]
@@ -649,6 +669,38 @@ struct Raised {
     /// The owners minted so far: the next one's id.
     minted: u64,
     version: u64,
+    #[cfg(test)]
+    probes: std::cell::Cell<usize>,
+}
+
+impl Raised {
+    // Overlapping prefixes can only belong to one owner. A successful
+    // ancestor lookup therefore answers both coverage and ownership.
+    fn owner(&self, path: &str) -> Option<FenceOwner> {
+        moves::filter::ancestors(path).find_map(|p| {
+            #[cfg(test)]
+            self.probes.set(self.probes.get() + 1);
+            self.prefixes.get(p).copied()
+        })
+    }
+
+    fn overlaps(&self, prefix: &str) -> bool {
+        prefix.is_empty()
+            || self.owner(prefix).is_some()
+            || moves::filter::descendant(&self.prefixes, prefix).is_some()
+    }
+
+    fn mint(&mut self) -> FenceOwner {
+        let owner = FenceOwner(self.minted);
+        self.minted += 1;
+        owner
+    }
+
+    fn install(&mut self, prefixes: &[String], owner: FenceOwner) {
+        self.version += 1;
+        self.prefixes
+            .extend(prefixes.iter().map(|p| (p.clone(), owner)));
+    }
 }
 
 impl Fences {
@@ -662,18 +714,14 @@ impl Fences {
 
     /// Whether a raised fence covers `path`, whoever raised it.
     pub(crate) fn covers(&self, path: &str) -> bool {
-        self.raised()
-            .prefixes
-            .keys()
-            .any(|prefix| under(path, prefix))
+        self.raised().owner(path).is_some()
     }
 
     /// Whether a raised fence of any owner but `owner` covers `path`.
     pub(in crate::path_gate) fn covered_by_another(&self, path: &str, owner: FenceOwner) -> bool {
         self.raised()
-            .prefixes
-            .iter()
-            .any(|(prefix, raised)| *raised != owner && under(path, prefix))
+            .owner(path)
+            .is_some_and(|raised| raised != owner)
     }
 
     /// Whether no fence is raised.
@@ -697,21 +745,51 @@ impl Fences {
 
     fn raise(&self, prefixes: &[String]) -> Option<FenceOwner> {
         let mut raised = self.raised();
-        if prefixes.iter().any(|prefix| {
-            raised
-                .prefixes
-                .keys()
-                .any(|fence| under(prefix, fence) || under(fence, prefix))
-        }) {
+        if prefixes.iter().any(|prefix| raised.overlaps(prefix)) {
             return None;
         }
-        let owner = FenceOwner(raised.minted);
-        raised.minted += 1;
-        raised.version += 1;
-        raised
-            .prefixes
-            .extend(prefixes.iter().map(|prefix| (prefix.clone(), owner)));
+        let owner = raised.mint();
+        raised.install(prefixes, owner);
         Some(owner)
+    }
+
+    fn extend(&self, owner: FenceOwner, prefixes: &[String]) -> Result<(), Busy> {
+        let version = self.filter.check_prefixes(prefixes).map_err(|_| Busy)?;
+        {
+            let mut raised = self.raised();
+            if prefixes.iter().any(|p| raised.overlaps(p)) {
+                return Err(Busy);
+            }
+            raised.install(prefixes, owner);
+        }
+        if self.filter.version() != version {
+            self.lower(prefixes);
+            return Err(Busy);
+        }
+        Ok(())
+    }
+
+    fn reown(&self, owner: FenceOwner, prefixes: &[String]) -> Result<FenceOwner, Busy> {
+        let mut raised = self.raised();
+        if prefixes
+            .iter()
+            .any(|p| raised.prefixes.get(p) != Some(&owner))
+        {
+            return Err(Busy);
+        }
+        let next = raised.mint();
+        raised.install(prefixes, next);
+        Ok(next)
+    }
+
+    /// A surviving member can need a narrower prefix than the one
+    /// released. The change of coverage is one step in the fence map.
+    fn retain(&self, owner: FenceOwner, old: &[String], keep: &[String]) {
+        let mut raised = self.raised();
+        for prefix in old {
+            raised.prefixes.remove(prefix);
+        }
+        raised.install(keep, owner);
     }
 
     /// Lower the fences at `prefixes`: the overlap rule gives each raised
@@ -731,6 +809,13 @@ impl Fences {
 struct Life {
     generation: u64,
     open: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Admission<'a> {
+    Ordinary,
+    Owner(FenceOwner),
+    Repair(&'a moves::filter::RepairPass),
 }
 
 /// One tenant's gate. See the module doc.
@@ -849,9 +934,11 @@ impl PathGate {
         cutoff: Option<Instant>,
     ) -> Result<Lease, Refused<Infallible>> {
         let plan = || Ok::<_, Infallible>(keys.clone());
-        self.enter(op, expected, cutoff, None, plan, |_| Ok(Some(())))
-            .await
-            .map(|(lease, ())| lease)
+        self.enter(op, expected, cutoff, Admission::Ordinary, plan, |_| {
+            Ok(Some(()))
+        })
+        .await
+        .map(|(lease, ())| lease)
     }
 
     /// Admit `op` in the generation `expected` to the keys `plan` names, and
@@ -867,7 +954,8 @@ impl PathGate {
         plan: impl FnMut() -> Result<Vec<String>, E>,
         fence: impl FnMut(&[String]) -> Result<Option<T>, E>,
     ) -> Result<(Lease, T), Refused<E>> {
-        self.enter(op, expected, cutoff, None, plan, fence).await
+        self.enter(op, expected, cutoff, Admission::Ordinary, plan, fence)
+            .await
     }
 
     /// Admit `op` in the generation `expected` to a mutation of a set of
@@ -917,7 +1005,7 @@ impl PathGate {
             Ok(Some((claimed, keys.to_vec())))
         };
         let (lease, (claim, keys)) = self
-            .enter(op, expected, cutoff, None, &inventory, fence)
+            .enter(op, expected, cutoff, Admission::Ordinary, &inventory, fence)
             .await?;
         Ok(Mutation { claim, keys, lease })
     }
@@ -1069,9 +1157,8 @@ impl PathGate {
     /// `expected` its caller hands it or not at all: a gate closed to `op`
     /// or in another generation refuses it at its start, before any attempt,
     /// and it is judged again once it holds the tree and once it holds
-    /// everything. `owner` is a fenced value's re-entry
-    /// ([`Fenced::reenter`]): that owner's fences pass. Every other
-    /// admission passes None.
+    /// everything. A fenced owner passes its own fences. Recovery can
+    /// substitute its staged coverage while the store remains blocked.
     ///
     /// A tree or a key had only at or after the deadline, however late its
     /// wait is polled, lets the keys and the tree go and answers
@@ -1084,7 +1171,7 @@ impl PathGate {
         op: Op,
         expected: u64,
         cutoff: Option<Instant>,
-        owner: Option<FenceOwner>,
+        admission: Admission<'_>,
         mut plan: impl FnMut() -> Result<Vec<String>, E>,
         mut fence: impl FnMut(&[String]) -> Result<Option<T>, E>,
     ) -> Result<(Lease, T), Refused<E>> {
@@ -1150,15 +1237,23 @@ impl PathGate {
                 drop(tree);
                 return Err(Refused::Busy);
             }
-            let (version, entries) = self.filter.snapshot();
+            let (version, entries) = match admission {
+                Admission::Repair(pass) if self.open_in(expected) => {
+                    pass.snapshot(&self.filter).map_err(|_| Refused::Busy)?
+                }
+                Admission::Repair(_) => return Err(Refused::Busy),
+                _ => self.filter.snapshot(),
+            };
             if let Some(coverage) = keys.iter().find_map(|key| entries.get(key, false)) {
                 return Err(coverage.refused());
             }
             // A fence over a key is contention, any owner's for an ordinary
             // admission and another owner's for a re-entry.
-            let fenced = match owner {
-                None => keys.iter().any(|key| self.fences.covers(key)),
-                Some(owner) => keys
+            let fenced = match admission {
+                Admission::Ordinary | Admission::Repair(_) => {
+                    keys.iter().any(|key| self.fences.covers(key))
+                }
+                Admission::Owner(owner) => keys
                     .iter()
                     .any(|key| self.fences.covered_by_another(key, owner)),
             };
@@ -1694,6 +1789,7 @@ impl MutationPaths {
 /// offers.
 #[derive(Clone)]
 pub(crate) struct TenantWorkspace {
+    recovery: Arc<moves::recovery::Owner>,
     cell: Arc<WorkspaceCellLock>,
     /// The root the tenant was built over, resolved at boot. It is the
     /// tenant's for life, a reset or an import reopening against it, so the
@@ -1765,6 +1861,7 @@ impl TenantWorkspace {
             scope,
         } = parts;
         Self {
+            recovery: Arc::default(),
             cell,
             root,
             library,
@@ -1954,6 +2051,7 @@ impl TenantWorkspace {
             scenes: Arc::new(scene_sessions::SceneRegistry::with_gate(Arc::clone(&gate))),
             gate,
             provisional: Arc::default(),
+            recovery: Arc::default(),
             reopen_owed: Arc::default(),
             scope: chan_library::UnserveScope::Unsupported,
         }
@@ -3948,6 +4046,21 @@ mod tests {
     /// lets go of.
     fn holds_no_lease(gate: &PathGate) -> bool {
         gate.test_keys_in_use() == 0 && gate.test_tree_free()
+    }
+
+    #[test]
+    fn fence_overlap_finds_descendants_past_punctuation_and_excludes_the_root() {
+        let fences = Fences::default();
+        let prefixes = keys(&["d-", "d.", "d/x/y"]);
+        let owner = fences.try_raise(&prefixes).unwrap();
+        assert!(!fences.covers("d"));
+        assert!(fences.covers("d/x/y/z"));
+        assert!(fences.try_raise(&keys(&["d"])).is_none());
+        assert!(fences.try_raise(&keys(&["d/x"])).is_none());
+        assert!(fences.try_raise(&keys(&["d/z"])).is_some());
+        assert!(fences.covered_by_another("d/z/a", owner));
+        assert!(!fences.covers(ROOT_KEY));
+        assert!(Fences::default().try_raise(&keys(&[ROOT_KEY])).is_none());
     }
 
     /// Each raise that succeeds answers an owner of its own. A fence covers

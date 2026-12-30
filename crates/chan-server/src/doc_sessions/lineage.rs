@@ -667,6 +667,33 @@ impl Key {
         empty
     }
 
+    /// A reaped version-zero image has no tail. Its reservation cannot
+    /// displace a persisted image, even at the workspace limit.
+    pub(super) fn materialize(
+        &self,
+        store: &SidecarStore,
+        index: &index::Index,
+        path: &str,
+        image: Image,
+    ) -> Result<(), ChanError> {
+        let mut reservation = index.reserve_reaped(path, 0)?;
+        if image.version != 0
+            || image.owner.is_some()
+            || !image.valid()
+            || !recovery::pair_absent(store, path)?
+            || !matches!(store.read_strict(&self.tail, 0)?, StrictRead::Absent)
+        {
+            return Err(invalid("a reaped selector cannot take this name"));
+        }
+        let last_attach = image.last_attach;
+        let epoch = image.id.clone();
+        let outcome = store.materialize_record(&self.record, &encoded(&Envelope::new(vec![image])));
+        reservation.record(&outcome, last_attach);
+        outcome.into_result()?;
+        index.select_epoch(path, Some(&epoch));
+        Ok(())
+    }
+
     /// Durably retain the old selector until the recovery record names
     /// the replacement. A clean-to-clean write has only one possible owner.
     pub(super) fn publish(
@@ -1340,10 +1367,11 @@ pub(super) mod index {
     use chan_workspace::sidecar_store::{Outcome, StrictRead, RECOVERY_RECORDS};
     use chan_workspace::{ChanError, Look, SidecarStore, Workspace, WorkspacePath};
 
+    use super::super::moving::Reaped;
     use super::super::recovery::{self, GoneFiles};
     use super::{invalid, Key, Metadata, RecoveryKind, RecoveryState, Selector, Stored};
-    use crate::path_gate::moves::filter::{Coverage, Entries};
-    use crate::path_gate::{moves, under, Busy, FenceOwner, Fences, OwnedFences};
+    use crate::path_gate::moves::filter::{Coverage, Entries, RepairPass};
+    use crate::path_gate::{moves, sorted, under, Busy, FenceOwner, Fences, OwnedFences};
 
     const KEY_LIMIT: usize = 10_000;
     const BYTE_LIMIT: u128 = 128 * 1024 * 1024;
@@ -1360,6 +1388,10 @@ pub(super) mod index {
     #[derive(Debug, Default)]
     struct State {
         rows: BTreeMap<String, Row>,
+        // Unstored version-zero images take no disk capacity. They still
+        // participate in the inventory used to lock a move's exact keys.
+        reaped: BTreeMap<String, (u64, Reaped)>,
+        reap_order: BTreeMap<u64, String>,
         version: u64,
         complete: bool,
         scanning: bool,
@@ -1389,7 +1421,12 @@ pub(super) mod index {
     impl Row {
         fn charge(&self) -> (usize, u128) {
             (
-                usize::from(self.stored || self.pending.is_some() || self.recovery.is_some()),
+                usize::from(
+                    self.stored
+                        || self.pending.is_some()
+                        || self.recovery.is_some()
+                        || self.claimed,
+                ),
                 u128::from(self.tail_bytes.max(self.pending.unwrap_or(0))),
             )
         }
@@ -1406,7 +1443,31 @@ pub(super) mod index {
         }
     }
 
+    fn covered<T>(map: &BTreeMap<String, T>, prefixes: &[String]) -> BTreeSet<String> {
+        let mut paths = BTreeSet::new();
+        for prefix in prefixes {
+            if map.contains_key(prefix) {
+                paths.insert(prefix.clone());
+            }
+            let start = format!("{prefix}/");
+            for (path, _) in map
+                .range(start.clone()..)
+                .take_while(|(path, _)| path.starts_with(&start))
+            {
+                paths.insert(path.clone());
+            }
+        }
+        paths
+    }
+
     impl State {
+        fn remove_reaped(&mut self, path: &str) -> Option<Reaped> {
+            let (age, image) = self.reaped.remove(path)?;
+            self.reap_order.remove(&age);
+            self.version += 1;
+            Some(image)
+        }
+
         fn edit(&mut self, path: &str, change: impl FnOnce(&mut Row)) {
             self.version += 1;
             let row = self.rows.entry(path.to_owned()).or_default();
@@ -1431,12 +1492,8 @@ pub(super) mod index {
                 return Err(invalid("incomplete history inventory"));
             }
             let mut paths = prefixes.to_vec();
-            paths.extend(
-                self.rows
-                    .keys()
-                    .filter(|path| prefixes.iter().any(|p| under(path, p)))
-                    .cloned(),
-            );
+            paths.extend(covered(&self.rows, prefixes));
+            paths.extend(covered(&self.reaped, prefixes));
             paths.sort();
             paths.dedup();
             Ok(paths)
@@ -1479,20 +1536,222 @@ pub(super) mod index {
     #[derive(Debug)]
     #[must_use]
     pub(crate) struct Claim {
-        fences: Arc<Fences>,
+        index: Index,
         prefixes: Vec<String>,
         owner: FenceOwner,
+        recovery: bool,
     }
 
     impl Drop for Claim {
         fn drop(&mut self) {
-            self.fences.lower(&self.prefixes);
+            self.release_except(&[], None);
         }
     }
 
     impl OwnedFences for Claim {
         fn owner(&self) -> FenceOwner {
             self.owner
+        }
+    }
+
+    impl Claim {
+        pub(in crate::path_gate) fn fences(&self) -> &Arc<Fences> {
+            &self.index.fences
+        }
+
+        fn owns(&self, path: &str) -> bool {
+            self.index.fences.raised().owner(path) == Some(self.owner)
+        }
+
+        pub(in crate::path_gate) fn extend(&mut self, private: &[String]) -> Result<(), Busy> {
+            let state = self.index.lock();
+            if state.scanning
+                || covered(&state.rows, private).iter().any(|p| {
+                    let row = &state.rows[p];
+                    row.claimed || row.recovery.is_some() || row.pending.is_some() || row.pins > 0
+                })
+            {
+                return Err(Busy);
+            }
+            self.index.fences.extend(self.owner, private)?;
+            self.prefixes.extend_from_slice(private);
+            Ok(())
+        }
+
+        pub(in crate::path_gate) fn split(&mut self, prefixes: &[String]) -> Result<Self, Busy> {
+            // An ancestor cannot stay with one owner while a narrower
+            // fence inside it is given to another.
+            let prefixes = sorted(prefixes.to_vec());
+            if self.prefixes.iter().any(|p| {
+                !prefixes.contains(p) && prefixes.iter().any(|q| under(p, q) || under(q, p))
+            }) {
+                return Err(Busy);
+            }
+            let owner = self.index.fences.reown(self.owner, &prefixes)?;
+            self.prefixes.retain(|p| !prefixes.contains(p));
+            Ok(Self {
+                index: self.index.clone(),
+                prefixes,
+                owner,
+                recovery: self.recovery,
+            })
+        }
+
+        pub(in crate::path_gate) fn owner_pin(&self, path: &str) -> Option<Pin> {
+            let mut state = self.index.lock();
+            if !self.owns(path)
+                || state.scanning
+                || state
+                    .rows
+                    .get(path)
+                    .is_some_and(|r| r.recovery.is_some() || (r.claimed && !self.recovery))
+            {
+                return None;
+            }
+            state.edit(path, |row| row.pins += 1);
+            Some(Pin {
+                index: self.index.clone(),
+                path: path.to_owned(),
+            })
+        }
+
+        /// The pair and selector have landed. A replay may have inventoried
+        /// the destination already, or a pair in both places. Charge once.
+        pub(in crate::path_gate) fn transfer_history(
+            &self,
+            source: &str,
+            target: &str,
+            epoch: &str,
+        ) -> Result<(), Busy> {
+            let mut state = self.index.lock();
+            if source == target
+                || [source, target].iter().any(|path| {
+                    !self.owns(path)
+                        || state
+                            .rows
+                            .get(*path)
+                            .is_some_and(|r| r.pending.is_some() || (r.claimed && !self.recovery))
+                })
+            {
+                return Err(Busy);
+            }
+            let mut bytes = 0;
+            let mut last_attach = 0;
+            state.edit(source, |row| {
+                bytes = std::mem::take(&mut row.tail_bytes);
+                last_attach = std::mem::take(&mut row.last_attach);
+                row.stored = false;
+                row.selected_epoch = None;
+                row.claimed = false;
+                row.debt = false;
+                row.retiring = false;
+                row.damaged = false;
+            });
+            state.edit(target, |row| {
+                row.stored = true;
+                row.selected_epoch = Some(epoch.to_owned());
+                row.tail_bytes = row.tail_bytes.max(bytes);
+                row.last_attach = row.last_attach.max(last_attach);
+                row.claimed = self.recovery;
+            });
+            Ok(())
+        }
+
+        pub(in crate::path_gate) fn open_recovery(
+            &self,
+            generation: u64,
+            group: &str,
+        ) -> Result<(), Busy> {
+            if !self.recovery {
+                return Err(Busy);
+            }
+            self.index
+                .fences
+                .filter
+                .open_group(generation, group, |path| self.owns(path))
+        }
+
+        pub(in crate::path_gate) fn keep_prefixes(
+            &mut self,
+            remaining: &[String],
+        ) -> Result<(), Busy> {
+            if remaining.iter().any(|p| !self.owns(p)) {
+                return Err(Busy);
+            }
+            self.release_except(remaining, None);
+            self.prefixes = sorted(remaining.to_vec());
+            Ok(())
+        }
+
+        /// A failed repair leaves every staged charge behind the same
+        /// global block, without leaving an owner in the fence map.
+        pub(in crate::path_gate) fn unwind(mut self, group: &str) {
+            self.release_except(&[], Some(group));
+            self.prefixes.clear();
+        }
+
+        fn release_except(&self, keep: &[String], unwind: Option<&str>) {
+            if self.prefixes.is_empty() {
+                return;
+            }
+            let mut state = self.index.lock();
+            let released = |p: &String| !keep.iter().any(|k| under(p, k));
+            for path in covered(&state.reaped, &self.prefixes)
+                .into_iter()
+                .filter(released)
+            {
+                state.remove_reaped(&path);
+            }
+            if self.recovery {
+                let (_, entries) = self.index.fences.filter.snapshot();
+                for path in covered(&state.rows, &self.prefixes)
+                    .into_iter()
+                    .filter(released)
+                {
+                    state.edit(&path, |row| {
+                        row.claimed = false;
+                        row.recovery = match unwind {
+                            Some(group) => Some(Coverage::Pending(group.to_owned())),
+                            None => entries.get(&path, false),
+                        };
+                        if !row.stored && row.recovery.is_none() {
+                            row.tail_bytes = 0;
+                        }
+                    });
+                }
+            }
+            self.index.fences.retain(self.owner, &self.prefixes, keep);
+        }
+
+        /// Hand off the charged rows first, then make the held decision
+        /// visible to admissions. The fences outlive both operations.
+        pub(in crate::path_gate) fn hold(
+            &self,
+            generation: u64,
+            paths: &[(String, String)],
+        ) -> Result<(), Busy> {
+            let mut state = self.index.lock();
+            if paths.iter().any(|(p, _)| !self.owns(p)) {
+                return Err(Busy);
+            }
+            let mut previous = BTreeMap::new();
+            for (prefix, id) in paths {
+                for path in covered(&state.rows, std::slice::from_ref(prefix)) {
+                    state.edit(&path, |row| {
+                        previous
+                            .entry(path.clone())
+                            .or_insert_with(|| row.recovery.take());
+                        row.recovery = Some(Coverage::Held(id.clone()));
+                    });
+                }
+            }
+            if let Err(error) = self.index.fences.filter.hold(generation, paths) {
+                for (path, recovery) in previous {
+                    state.edit(&path, |row| row.recovery = recovery);
+                }
+                return Err(error);
+            }
+            Ok(())
         }
     }
 
@@ -1696,6 +1955,21 @@ pub(super) mod index {
             self.inventory_filtered(workspace, &entries)
         }
 
+        pub(in crate::path_gate) fn inventory_repair(
+            &self,
+            workspace: &Workspace,
+            pass: &RepairPass,
+        ) -> Result<(), ChanError> {
+            let (version, entries) = pass
+                .snapshot(&self.fences.filter)
+                .map_err(|_| invalid("stale move recovery"))?;
+            self.inventory_filtered(workspace, &entries)?;
+            self.fences
+                .filter
+                .confirm(version, ())
+                .map_err(|_| invalid("move coverage changed"))
+        }
+
         fn inventory_filtered(
             &self,
             workspace: &Workspace,
@@ -1721,7 +1995,14 @@ pub(super) mod index {
             for ((source, target), bytes) in &entries.charges {
                 // Only a move in progress can leave its history outside
                 // both trees. Keep its charge under the logical source.
-                let key = if rows.contains_key(target) && !rows.contains_key(source) {
+                let source_covered = entries.get(source, false).is_some();
+                let target_covered = entries.get(target, false).is_some();
+                if !source_covered && !target_covered {
+                    continue;
+                }
+                let key = if !source_covered
+                    || (target_covered && rows.contains_key(target) && !rows.contains_key(source))
+                {
                     target
                 } else {
                     source
@@ -1757,6 +2038,8 @@ pub(super) mod index {
             state.keys = rows.values().map(|row| row.charge().0).sum();
             state.bytes = rows.values().map(|row| u128::from(row.tail_bytes)).sum();
             state.rows = rows;
+            state.reaped.clear();
+            state.reap_order.clear();
             state.scanning = false;
             state.complete = result.is_ok();
             state.version += 1;
@@ -1775,6 +2058,7 @@ pub(super) mod index {
             {
                 return None;
             }
+            state.remove_reaped(path);
             state.edit(path, |row| row.pins += 1);
             Some(Pin {
                 index: self.clone(),
@@ -1899,7 +2183,9 @@ pub(super) mod index {
         /// Under the pin or claim, after proving the recovery pair,
         /// selector and cache are all gone.
         pub(crate) fn forgotten(&self, path: &str) {
-            self.lock().edit(path, |row| {
+            let mut state = self.lock();
+            state.remove_reaped(path);
+            state.edit(path, |row| {
                 row.stored = false;
                 row.selected_epoch = None;
                 row.tail_bytes = 0;
@@ -1948,12 +2234,135 @@ pub(super) mod index {
                 return Ok(None);
             };
             let claim = Claim {
-                fences: Arc::clone(&self.fences),
+                index: self.clone(),
                 prefixes: prefixes.to_vec(),
                 owner,
+                recovery: false,
             };
             drop(state);
             Ok(filter.confirm(version, claim).ok())
+        }
+
+        /// Called during opening or a generation-excluded repair. The
+        /// pending group already blocks admission, even under an incomplete
+        /// inventory. Keep the index lock through the change of ownership.
+        pub(in crate::path_gate) fn claim_recovery(
+            &self,
+            prefixes: &[String],
+            group: &str,
+        ) -> Option<Claim> {
+            let mut state = self.lock();
+            let paths = covered(&state.rows, prefixes);
+            let pending = Coverage::Pending(group.to_owned());
+            if state.scanning
+                || prefixes.is_empty()
+                || paths.iter().any(|p| {
+                    let row = &state.rows[p];
+                    row.claimed || row.pending.is_some() || row.recovery.as_ref() != Some(&pending)
+                })
+            {
+                return None;
+            }
+            let owner = self.fences.raise(prefixes)?;
+            for path in paths {
+                state.edit(&path, |row| {
+                    row.claimed = true;
+                    row.recovery = None;
+                });
+            }
+            Some(Claim {
+                index: self.clone(),
+                prefixes: sorted(prefixes.to_vec()),
+                owner,
+                recovery: true,
+            })
+        }
+
+        /// Only the durable retirement of this intent's exact keys can
+        /// release its charges. A shared key can still have another owner.
+        pub(in crate::path_gate) fn release_held(
+            &self,
+            generation: u64,
+            intent: &str,
+            prefixes: &[String],
+        ) -> Result<(), Busy> {
+            let mut state = self.lock();
+            let entries = self
+                .fences
+                .filter
+                .release_held(generation, intent, prefixes)?;
+            for path in covered(&state.rows, prefixes) {
+                state.edit(&path, |row| {
+                    row.recovery = entries.get(&path, false);
+                    if row.recovery.is_none() && !row.claimed {
+                        *row = Row {
+                            pins: row.pins,
+                            ..Row::default()
+                        };
+                    }
+                });
+            }
+            Ok(())
+        }
+
+        pub(in crate::path_gate::doc_sessions) fn cache(&self, path: &str, image: Reaped) {
+            let mut state = self.lock();
+            if !state.complete
+                || self.fences.covers(path)
+                || state.rows.get(path).is_some_and(|r| {
+                    r.stored || r.claimed || r.pending.is_some() || r.recovery.is_some()
+                })
+            {
+                return;
+            }
+            state.remove_reaped(path);
+            state.version += 1;
+            let version = state.version;
+            state.reaped.insert(path.to_owned(), (version, image));
+            state.reap_order.insert(version, path.to_owned());
+            if state.reaped.len() > KEY_LIMIT {
+                let (_, oldest) = state.reap_order.pop_first().expect("overfull cache");
+                state.reaped.remove(&oldest);
+            }
+        }
+
+        pub(in crate::path_gate::doc_sessions) fn take_reaped(&self, path: &str) -> Option<Reaped> {
+            self.lock().remove_reaped(path)
+        }
+
+        /// The cache is best effort. Materializing a reaped image cannot
+        /// evict a persisted history or take the last bytes of a peer's
+        /// in-flight reservation.
+        pub(in crate::path_gate::doc_sessions) fn reserve_reaped(
+            &self,
+            path: &str,
+            tail_bytes: usize,
+        ) -> Result<Reservation, ChanError> {
+            let bytes = u64::try_from(tail_bytes).map_err(|_| invalid("cache size overflow"))?;
+            let mut state = self.lock();
+            if !state.complete
+                || state.keys >= KEY_LIMIT
+                || state.bytes + u128::from(bytes) > BYTE_LIMIT
+                || !self.fences.covers(path)
+                || state.rows.get(path).is_none_or(|r| {
+                    r.pins == 0
+                        || r.stored
+                        || r.claimed
+                        || r.recovery.is_some()
+                        || r.retiring
+                        || r.damaged
+                        || r.debt
+                        || r.pending.is_some()
+                })
+            {
+                return Err(invalid("history unavailable for materialization"));
+            }
+            state.edit(path, |row| row.pending = Some(bytes));
+            Ok(Reservation {
+                index: self.clone(),
+                path: path.to_owned(),
+                bytes,
+            })
         }
 
         /// The slot owns this path. Claim victims one at a time without
@@ -2218,6 +2627,7 @@ pub(super) mod index {
         };
         use super::*;
         use crate::path_gate::doc_sessions::changes::Section;
+        use crate::path_gate::{top_level, FenceRefused, Op, PathGate};
         use chan_workspace::sidecar_store::stages::{self, Stage};
         use chan_workspace::{AtomicWriteKind, Library};
         use tempfile::TempDir;
@@ -2514,6 +2924,442 @@ pub(super) mod index {
         fn totals(index: &Index) -> (usize, u128) {
             let state = index.lock();
             (state.keys, state.bytes)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn re_entries_take_only_their_subset() {
+            let (_config, _root, ws, _) = fixture();
+            for dir in ["d", ""] {
+                let path = |name: &str| {
+                    if dir.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{dir}/{name}")
+                    }
+                };
+                let gate = PathGate::enabled();
+                let index = Index::fenced_by(gate.fences().clone());
+                index.inventory(&ws).unwrap();
+                let prefixes = ["a", "b", "c", "e"].map(path);
+                let private = [".first", ".second"].map(path);
+                let mut batch = top_level(gate.admit_mutation(
+                    Op::Move,
+                    0,
+                    None,
+                    || index.paths(&prefixes),
+                    |keys| index.try_claim(&prefixes, keys),
+                ))
+                .await
+                .unwrap()
+                .into_fenced();
+                batch.extend(&private).unwrap();
+                assert!(private.iter().all(|p| gate.fences().covers(p)));
+                assert!(!gate.fences().covers(dir));
+                let first = batch.grant(&path("a"), &path("b"), &private[..1]).unwrap();
+                let second = batch.grant(&path("c"), &path("e"), &private[1..]).unwrap();
+                let key = |p: &str| vec![dir.to_owned(), p.to_owned()];
+                let expected = vec![dir.to_owned(), path(".first"), path("a"), path("b")];
+                assert_eq!(first.keys(), expected);
+                let exclusive =
+                    top_level(batch.reenter_exclusive_subset(Op::Move, first.keys(), &first, None))
+                        .await
+                        .unwrap();
+                assert_eq!(exclusive.keys(), expected);
+                assert_eq!(gate.test_keys_in_use(), 4);
+                drop(exclusive.downgrade());
+
+                // Both siblings still have the same owner here. A foreign
+                // fence must not be what rejects the other item's key.
+                for (own, peer, grant) in [
+                    (&private[0], &private[1], &first),
+                    (&private[1], &private[0], &second),
+                ] {
+                    let lease = top_level(batch.reenter_subset(Op::Move, key(own), grant, None))
+                        .await
+                        .unwrap();
+                    assert_eq!(lease.keys(), key(own));
+                    assert_eq!(gate.test_keys_in_use(), 2);
+                    assert!(!top_level(async { gate.test_admits_read(dir) }).await);
+                    assert!(top_level(async { gate.test_admits_read(&path("sibling")) }).await);
+                    drop(lease);
+                    assert!(top_level(async { gate.test_admits_read(dir) }).await);
+                    for invalid in [
+                        vec![dir.to_owned()],
+                        key(peer),
+                        vec![dir.to_owned(), own.clone(), peer.clone()],
+                        vec![own.clone(), String::from("outside")],
+                    ] {
+                        assert!(top_level(batch.reenter_subset(
+                            Op::Move,
+                            invalid.clone(),
+                            grant,
+                            None
+                        ))
+                        .await
+                        .is_err());
+                        assert!(top_level(batch.reenter_exclusive_subset(
+                            Op::Move,
+                            invalid,
+                            grant,
+                            None
+                        ))
+                        .await
+                        .is_err());
+                    }
+                }
+                let (pending, rebound) = batch.split(second).unwrap();
+                assert_ne!(batch.claim().owner(), pending.claim().owner());
+                let lease = top_level(pending.reenter_subset(
+                    Op::Recover,
+                    key(&private[1]),
+                    &rebound,
+                    None,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(lease.keys(), key(&private[1]));
+                drop(lease);
+                assert!(top_level(pending.reenter_subset(
+                    Op::Recover,
+                    key(&private[0]),
+                    &rebound,
+                    None
+                ))
+                .await
+                .is_err());
+                assert!(
+                    top_level(batch.reenter_subset(Op::Move, key(&private[1]), &first, None))
+                        .await
+                        .is_err()
+                );
+                assert!(top_level(batch.reenter_subset(
+                    Op::Move,
+                    key(&private[1]),
+                    &rebound,
+                    None
+                ))
+                .await
+                .is_err());
+                drop(batch);
+                assert!(gate.fences().covers(&private[1]));
+                assert!(!gate.fences().covers(&private[0]));
+                drop(pending);
+                assert!(gate.fences().is_empty());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn re_entry_fence_probes_are_independent_of_batch_and_inventory_size() {
+            let (_config, _root, ws, _) = fixture();
+            let mut counts = Vec::new();
+            for (items, files) in [(1, 1), (64, 1), (1, 10_000)] {
+                let gate = PathGate::enabled();
+                let index = Index::fenced_by(gate.fences().clone());
+                index.inventory(&ws).unwrap();
+                let prefixes: Vec<_> = (0..items)
+                    .flat_map(|i| [format!("d/a{i}"), format!("d/b{i}")])
+                    .collect();
+                let children: Vec<_> = (0..files).map(|i| format!("d/a0/{i}")).collect();
+                {
+                    let mut state = index.lock();
+                    for path in &children {
+                        state.edit(path, |r| r.stored = true);
+                    }
+                }
+                let mut batch = top_level(gate.admit_mutation(
+                    Op::Move,
+                    0,
+                    None,
+                    || index.paths(&prefixes),
+                    |keys| index.try_claim(&prefixes, keys),
+                ))
+                .await
+                .unwrap()
+                .into_fenced();
+                assert_eq!(batch.sealed_keys().len(), items * 2 + files);
+                let private = ["d/.private".to_owned()];
+                batch.extend(&private).unwrap();
+                let grant = batch.grant("d/a0", "d/b0", &private).unwrap();
+                gate.fences().raised().probes.set(0);
+                let exclusive =
+                    top_level(batch.reenter_exclusive_subset(Op::Move, grant.keys(), &grant, None))
+                        .await
+                        .unwrap();
+                assert_eq!(exclusive.keys(), ["d", "d/.private", "d/a0", "d/b0"]);
+                counts.push(gate.fences().raised().probes.get());
+                drop(exclusive);
+                if files > 32 {
+                    assert!(top_level(batch.reenter_subset(
+                        Op::Move,
+                        children[..33].to_vec(),
+                        &grant,
+                        None
+                    ))
+                    .await
+                    .is_err());
+                    let lease = top_level(batch.reenter_subset(
+                        Op::Move,
+                        children[..32].to_vec(),
+                        &grant,
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                    assert_eq!(lease.keys().len(), 32);
+                    assert!(!lease.holds("d"));
+                    drop(lease);
+                    assert!(top_level(batch.reenter_exclusive_subset(
+                        Op::Move,
+                        children[..1].to_vec(),
+                        &grant,
+                        None
+                    ))
+                    .await
+                    .is_err());
+                }
+            }
+            // Three item prefixes, then four keys, one lookup each.
+            assert_eq!(counts, [7, 7, 7]);
+        }
+
+        #[test]
+        fn owner_pins_materialize_without_eviction_and_transfer_a_charge_once() {
+            let (_config, _root, ws, index) = fixture();
+            let store = ws.editor_sessions().unwrap();
+            history(store, "victim", 1, b"existing");
+            index.inventory(&ws).unwrap();
+            let prefixes = ["from", "to"].map(String::from);
+            let mut claim = index.try_claim(&prefixes, &prefixes).unwrap().unwrap();
+            let filter = &index.fences.filter;
+            assert!(filter.replace(0, vec![("d/x".into(), Coverage::Held("debt".into()))], None));
+            assert_eq!(claim.extend(&["free".into(), "d".into()]), Err(Busy));
+            assert!(!index.fences.covers("free"));
+            assert_eq!(claim.extend(&[String::new()]), Err(Busy));
+            assert!(claim.owner_pin("sibling").is_none());
+            assert!(index.try_pin("from/doc").is_none());
+            assert!(index.reserve_reaped("from/doc", 4).is_err());
+            let pin = claim.owner_pin("from/doc").unwrap();
+            let mut reservation = index.reserve_reaped("from/doc", 4).unwrap();
+            assert_eq!(totals(&index), (2, 12));
+            assert_eq!(
+                claim.transfer_history("from/doc", "to/doc", "epoch"),
+                Err(Busy)
+            );
+            reservation.record(&Outcome::Done(()), 17);
+            reservation.cache(&Outcome::Done(()));
+            drop(reservation);
+            drop(pin);
+            assert_eq!(
+                claim.transfer_history("from/doc", "sibling", "epoch"),
+                Err(Busy)
+            );
+            for _ in 0..2 {
+                claim
+                    .transfer_history("from/doc", "to/doc", "epoch")
+                    .unwrap();
+                assert_eq!(totals(&index), (2, 12));
+                assert!(!index.persisted("from/doc"));
+                assert_eq!(index.selected_epoch("to/doc"), Ok(Some("epoch".into())));
+                assert_eq!(index.last_attach("to/doc"), 17);
+            }
+            fill(&index, KEY_LIMIT, 12);
+            let pin = claim.owner_pin("from/extra").unwrap();
+            assert!(index.reserve_reaped("from/extra", 0).is_err());
+            drop(pin);
+            assert!(!index.pinned("from/extra"));
+            assert!(index.persisted("victim"));
+            assert_eq!(totals(&index), (KEY_LIMIT, 12));
+            drop(claim);
+            assert!(index.try_pin("to/doc").is_some());
+        }
+
+        #[test]
+        fn pending_charge_survives_between_names_and_moves_to_an_inventoried_target() {
+            let (_config, _root, _ws, index) = fixture();
+            let prefixes = ["left", "right"].map(String::from);
+            let pending = Coverage::Pending("pair".into());
+            assert!(index.fences.filter.replace(
+                0,
+                prefixes
+                    .iter()
+                    .map(|p| (p.clone(), pending.clone()))
+                    .collect(),
+                None
+            ));
+            {
+                let mut state = index.lock();
+                state.complete = false;
+                state.edit("left/x", |row| {
+                    row.tail_bytes = 17;
+                    row.recovery = Some(pending.clone());
+                });
+                state.edit("right/y", |row| {
+                    row.stored = true;
+                    row.tail_bytes = 23;
+                    row.recovery = Some(pending);
+                });
+            }
+            let claim = index.claim_recovery(&prefixes, "pair").unwrap();
+            claim.open_recovery(0, "pair").unwrap();
+            assert_eq!(totals(&index), (2, 40));
+            claim.transfer_history("left/x", "right/x", "one").unwrap();
+            claim.transfer_history("left/y", "right/y", "two").unwrap();
+            assert_eq!(totals(&index), (2, 40));
+            assert!(index.lock().rows["right/x"].claimed);
+            assert!(index.try_pin("right/y").is_none());
+            drop(claim);
+            assert_eq!(totals(&index), (2, 40));
+            assert!(index.try_pin("right/x").is_some());
+            assert!(index.try_pin("right/y").is_some());
+        }
+
+        #[test]
+        fn recovery_coverage_has_no_gap_from_fill_to_held() {
+            let (_config, _root, ws, index) = fixture();
+            let store = ws.editor_sessions().unwrap();
+            for path in ["a/item", "b/other", "b/nested/item", "c/item"] {
+                history(store, path, 2, b"abc");
+            }
+            let held = Coverage::Held("old".into());
+            let group = Coverage::Pending("chain".into());
+            let prefixes = ["a", "b", "c", "private/name"].map(String::from);
+            let mut entries: Vec<_> = prefixes
+                .iter()
+                .map(|p| (p.clone(), group.clone()))
+                .collect();
+            entries.push(("b/nested".into(), held.clone()));
+            let filter = &index.fences.filter;
+            assert!(filter.replace(0, entries, None));
+            index.inventory(&ws).unwrap();
+            assert_eq!(totals(&index), (4, 12));
+            let ancestor = ["private".to_string()];
+            assert!(index.fences.try_raise(&ancestor).is_none());
+            assert!(index.claim_recovery(&prefixes, "unrelated").is_none());
+            let mut claim = index.claim_recovery(&prefixes, "chain").unwrap();
+            assert!(index.fences.covers("b/nested/item"));
+            assert_eq!(filter.coverage("b/nested/item"), Some(group));
+            assert!(index.lock().rows["b/nested/item"].claimed);
+            assert_eq!(index.lock().rows["b/nested/item"].recovery, None);
+            claim.open_recovery(0, "chain").unwrap();
+            assert_eq!(filter.coverage("b/nested/item"), Some(held.clone()));
+            assert!(index.fences.try_raise(&ancestor).is_none());
+            assert_eq!(totals(&index), (4, 12));
+            assert!(index.try_pin("a/item").is_none());
+            let keep = ["b/nested", "c", "private/name"].map(String::from);
+            claim.keep_prefixes(&keep).unwrap();
+            assert!(index.try_pin("a/item").is_some());
+            assert!(index.try_pin("b/other").is_some());
+            assert!(index.try_pin("b/nested/item").is_none());
+            assert!(index.lock().rows["b/nested/item"].claimed);
+            claim.keep_prefixes(&keep[1..]).unwrap();
+            assert!(!index.fences.covers("b/nested/item"));
+            assert_eq!(index.lock().rows["b/nested/item"].recovery, Some(held));
+            assert!(!index.lock().rows["b/nested/item"].claimed);
+            let hold = [
+                ("c/item".into(), "new".into()),
+                ("private/name".into(), "new".into()),
+            ];
+            assert_eq!(claim.hold(1, &hold), Err(Busy));
+            assert!(index.lock().rows["c/item"].recovery.is_none());
+            claim.hold(0, &hold).unwrap();
+            assert!(index.fences.covers("c/item"));
+            assert_eq!(
+                index.lock().rows["c/item"].recovery,
+                Some(Coverage::Held("new".into()))
+            );
+            assert!(index.fences.try_raise(&ancestor).is_none());
+            drop(claim);
+            assert!(index.fences.is_empty());
+            assert!(index.fences.try_raise(&ancestor).is_none());
+            assert!(!index.lock().rows["c/item"].claimed);
+            assert!(!index.lock().rows["c/item"].available());
+            assert_eq!(totals(&index), (4, 12));
+            index
+                .release_held(0, "new", &["c/item".into(), "private/name".into()])
+                .unwrap();
+            assert_eq!(totals(&index), (3, 9));
+            assert!(index.try_pin("c/item").is_some());
+            assert!(index.try_pin("b/nested/item").is_none());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_repair_refreshes_coverage_and_unwinds_before_the_generation_can_close() {
+            let (_config, _root, ws, _) = fixture();
+            let gate = PathGate::enabled();
+            let index = Index::fenced_by(gate.fences().clone());
+            let filter = &gate.filter;
+            let store = ws.editor_sessions().unwrap();
+            history(store, "a", 1, b"a");
+            history(store, "b", 2, b"bb");
+            assert!(filter.replace(0, vec![], Some("bad".into())));
+            assert!(index.inventory(&ws).is_err());
+            let pending = Coverage::Pending("group".into());
+            let pass = filter
+                .begin_repair(0, vec![("a".into(), pending.clone())], [])
+                .unwrap();
+            index.inventory_repair(&ws, &pass).unwrap();
+            assert_eq!(pass.coverage("a"), Some(pending.clone()));
+            assert!(top_level(gate.admit_repair(&pass, vec!["a".into()]))
+                .await
+                .is_err());
+            drop(
+                top_level(gate.admit_repair(&pass, vec!["b".into()]))
+                    .await
+                    .unwrap(),
+            );
+            assert!(top_level(gate.admit(Op::Read, 0, vec!["b".into()], None))
+                .await
+                .is_err());
+            let commit = top_level(gate.admit_repair(&pass, vec![])).await.unwrap();
+            let claim = index.claim_recovery(&["a".into()], "group").unwrap();
+            assert_eq!(totals(&index), (2, 3));
+            assert!(index.lock().rows["a"].claimed);
+            claim.unwind("group");
+            assert!(!index.lock().rows["a"].claimed);
+            assert_eq!(index.lock().rows["a"].recovery, Some(pending.clone()));
+            assert_eq!(totals(&index), (2, 3));
+            assert_eq!(pass.finish(&commit), Err(Busy));
+            assert!(filter.unreadable());
+            assert!(gate.fences().is_empty());
+            drop(commit);
+
+            let held = Coverage::Held("other".into());
+            let pass = filter
+                .begin_repair(
+                    0,
+                    vec![("b".into(), pending), ("a".into(), held.clone())],
+                    [],
+                )
+                .unwrap();
+            index.inventory_repair(&ws, &pass).unwrap();
+            assert_eq!(index.lock().rows["a"].recovery, Some(held.clone()));
+            let commit = top_level(gate.admit_repair(&pass, vec![])).await.unwrap();
+            let claim = index.claim_recovery(&["b".into()], "group").unwrap();
+            pass.finish(&commit).unwrap();
+            drop(commit);
+            assert_eq!(filter.coverage("a"), Some(held));
+            assert_eq!(filter.coverage("b"), None);
+            assert!(gate.fences().covers("b"));
+            drop(claim);
+            assert!(index.try_pin("b").is_some());
+            assert_eq!(totals(&index), (2, 3));
+
+            assert!(filter.replace(0, vec![], Some("bad".into())));
+            let stale = filter.begin_repair(0, vec![], []).unwrap();
+            assert!(filter.replace(0, vec![], Some("bad".into())));
+            assert!(index.inventory_repair(&ws, &stale).is_err());
+            assert!(top_level(gate.admit_repair(&stale, vec![])).await.is_err());
+            let pass = filter.begin_repair(0, vec![], []).unwrap();
+            index.inventory_repair(&ws, &pass).unwrap();
+            let lease = top_level(gate.admit_repair(&pass, vec![])).await.unwrap();
+            assert!(matches!(
+                top_level(gate.fence(Some(0), None)).await,
+                Err(FenceRefused::Busy)
+            ));
+            pass.finish(&lease).unwrap();
+            drop(lease);
+            assert!(top_level(gate.fence(Some(0), None)).await.is_ok());
+            assert!(index.try_pin("a").is_some());
         }
 
         // Fill the remaining capacity with protected rows. The real store
