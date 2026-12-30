@@ -64,6 +64,11 @@ const MOVES: &str = "moves";
 /// The directory of the editor store that holds the held envelopes.
 const MOVES_HELD: &str = "moves-held";
 
+/// The directory of the editor store where an entry of the store a move
+/// takes between two of its names waits between its two renames, under a
+/// name of that move's own ([`lineage_tmp_of`]).
+const MOVES_TMP: &str = "moves-tmp";
+
 /// The one format a record is written in and read as.
 const FORMAT: u8 = 1;
 
@@ -509,6 +514,56 @@ fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
+/// The last component of the stored path `path`.
+fn leaf_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, leaf)| leaf)
+}
+
+/// The store-relative directory of the editor's histories for the
+/// document at the workspace path `path`, or for every document under the
+/// folder at `path` where `folder`: `lineage`, then `/d/<component>` for
+/// each component of `path` but its last, then `/d/<last>` for a folder or
+/// `/f/<last>` for a file. This is the editor's own layout of its
+/// histories, the directory a move takes whole from its source's name to
+/// its destination's. A path that is not relative and spelled as it is
+/// stored is refused.
+pub(crate) fn lineage_root(path: &str, folder: bool) -> Result<String> {
+    if !is_stored(path) {
+        return Err(ChanError::Io(format!(
+            "the path {path:?} is not a relative path as it is stored"
+        )));
+    }
+    let mut root = String::from("lineage");
+    if let Some((dirs, _)) = path.rsplit_once('/') {
+        for component in dirs.split('/') {
+            root.push_str("/d/");
+            root.push_str(component);
+        }
+    }
+    root.push_str(if folder { "/d/" } else { "/f/" });
+    root.push_str(leaf_of(path));
+    Ok(root)
+}
+
+/// The store-relative name the root of the histories of the move
+/// `intent_id` goes through between its two names, where its record
+/// declares one: a name in [`MOVES_TMP`] that is the move's own, outside
+/// the directory of the root's two names and of every other root.
+fn lineage_tmp_of(intent_id: &str) -> String {
+    format!("{MOVES_TMP}/{intent_id}-root")
+}
+
+/// Whether the record `wire` declares a history of a document: a moved
+/// lineage, or a part that is a history's record or tail. A move that
+/// declares none moves no root of histories.
+fn declares_history(wire: &IntentWire) -> bool {
+    !wire.moved_lineages.is_empty()
+        || wire
+            .files
+            .iter()
+            .any(|part| matches!(part.part, PartKind::Lineage | PartKind::Tail))
+}
+
 /// The path of the private name the open record `open` seals for `role`:
 /// the name in the folder of the source, or for the probe in the folder of
 /// the destination, which are the two folders whose identity the record
@@ -835,11 +890,40 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
     if !made.into_iter().flatten().all(fs_ops::is_made_temp_name) {
         return Err("a private name is not one the atomic writer makes");
     }
-    let plain = [wire.beside.as_deref(), wire.lineage_tmp.as_deref()];
-    let plain = plain.into_iter().flatten();
+    let plain = wire.beside.as_deref().into_iter();
     let tmps = wire.aliases.iter().map(|alias| alias.tmp.as_str());
     if !plain.chain(tmps).all(is_component) {
         return Err("a name beside or between is not one path component");
+    }
+    // The root of the histories goes through a name of its move's own,
+    // which no other entry of the store holds, and only between two names
+    // of one directory: a change of the case of a name. A move that
+    // declares no history moves no root, through no name.
+    if let Some(tmp) = wire.lineage_tmp.as_deref() {
+        if !declares_history(wire) {
+            return Err(
+                "the root of its histories goes through a name on its way while its move \
+                        declares no history",
+            );
+        }
+        if tmp != lineage_tmp_of(&wire.intent_id) {
+            return Err(
+                "the root of its histories goes through a name on its way that is not \
+                        its move's own",
+            );
+        }
+        let folder = wire.kind == EntryKind::Dir;
+        let roots = (
+            lineage_root(&wire.src, folder),
+            lineage_root(&wire.dst, folder),
+        );
+        let together = matches!(roots, (Ok(from), Ok(to)) if folder_of(&from) == folder_of(&to));
+        if !together {
+            return Err(
+                "the root of its histories goes through a name on its way while its two \
+                        names are in two directories",
+            );
+        }
     }
 
     let root = root_of(identity)?;
@@ -896,7 +980,8 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
                 || wire.probe_leaf.is_some()
                 || wire.placeholder.is_some()
                 || wire.case_spare.is_some()
-                || wire.beside.is_some();
+                || wire.beside.is_some()
+                || wire.lineage_tmp.is_some();
             if private {
                 return Err("a done record names a private entry");
             }
@@ -1092,6 +1177,24 @@ impl MoveIntent {
         self.wire.case_only
     }
 
+    /// The store-relative name the root of the move's histories goes
+    /// through between its name at the source and its name at the
+    /// destination, where the record declares one: the move's own name in
+    /// the store's `moves-tmp` directory, `moves-tmp/<intent id>-root`,
+    /// outside the one directory of those two names. A done record, and
+    /// the record of a move that declares no history, declare none.
+    pub(crate) fn lineage_tmp(&self) -> Option<&str> {
+        self.wire.lineage_tmp.as_deref()
+    }
+
+    /// Whether the move declares a history of a document: a moved lineage,
+    /// or a part that is a history's record or tail. A move that declares
+    /// none moves no root of histories, and its record names no name
+    /// between for one ([`lineage_tmp`](Self::lineage_tmp)).
+    pub(crate) fn declares_history(&self) -> bool {
+        declares_history(&self.wire)
+    }
+
     /// The open record of the move `parts` describes, as a reader decodes
     /// the bytes a writer gives it, or why a reader would refuse them. It
     /// holds no witness of a placeholder and nothing landed, and its place
@@ -1161,7 +1264,9 @@ impl MoveIntent {
                 witness: None,
             }),
             beside: None,
-            lineage_tmp: manifest.lineage_tmp.clone(),
+            lineage_tmp: manifest
+                .lineage_tmp
+                .then(|| lineage_tmp_of(parts.intent_id)),
             aliases: aliases.collect(),
             moved_lineages: lineages.collect(),
             sources: sources.collect(),
@@ -1306,7 +1411,7 @@ impl MoveIntent {
         (done.state, done.completed_at) = (IntentState::Done, Some(WIDEST));
         (done.files, done.aliases) = (Vec::new(), Vec::new());
         (done.private_leaf, done.probe_leaf, done.beside) = (None, None, None);
-        (done.placeholder, done.case_spare) = (None, None);
+        (done.placeholder, done.case_spare, done.lineage_tmp) = (None, None, None);
         let done = length(encode(&done).map_err(|_| ENCODING)?);
         Ok(open.max(done).max(envelope))
     }
@@ -1937,6 +2042,15 @@ struct StoreState {
 pub(crate) struct LiveOwner {
     live: Arc<Mutex<HashSet<String>>>,
     id: String,
+}
+
+impl LiveOwner {
+    /// Whether this hold is in the set of `store`, the very value it was
+    /// taken from ([`MoveStore::own`]). It compares the two sets by
+    /// identity and touches no file.
+    pub(crate) fn is_of(&self, store: &MoveStore) -> bool {
+        Arc::ptr_eq(&self.live, &store.live)
+    }
 }
 
 impl Drop for LiveOwner {

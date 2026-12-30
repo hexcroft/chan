@@ -263,6 +263,13 @@ pub enum Point {
     /// name again, reached before that name is looked at. Its item is that
     /// folder's root-relative path, the empty string for the root.
     RestoreSourceSync,
+    /// The end of the move of the root of a move's histories in its store,
+    /// reached once that root is proved at its destination's name or at
+    /// none, and with nothing of the store looked at for a move that
+    /// declares no history
+    /// ([`PublishedMove::install_root`](crate::PublishedMove::install_root)).
+    /// Its item is the move's source path.
+    RootInstalled,
 }
 
 /// A step of a move's records in its store, as [`Point::Durable`] names it.

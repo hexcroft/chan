@@ -447,9 +447,13 @@ pub struct SidecarStore {
     /// nothing is claimed).
     ///
     /// The memory is sound for the store alone, which is its only writer: the
-    /// store removes files and never a directory, and its tree is removed
-    /// only as a whole, under the workspace lock, so a directory it anchored
-    /// keeps its entry for as long as the store lives. Another program can
+    /// store removes files, and a directory only as part of a tree of empty
+    /// directories at the name a move's entry is renamed onto, after which
+    /// it forgets every directory anchored at that name or under it; its
+    /// rename of an entry forgets every directory anchored at either name
+    /// of the rename or under it; and its tree is removed only as a whole,
+    /// under the workspace lock, so a directory it anchored keeps its entry
+    /// for as long as the store remembers it. Another program can
     /// still move one away and put another at its name: a walk counts a
     /// directory anchored only while its name holds the very directory
     /// remembered, so it syncs one made or put there in its parent whatever
@@ -462,6 +466,16 @@ pub struct SidecarStore {
     /// the page cache alone.
     copies: Mutex<Vec<Copied>>,
 }
+
+/// How deep below its top a tree of empty directories at a move's
+/// destination may go for the store to remove it
+/// ([`SidecarStore::prune_empty_tree`]).
+const PRUNE_DEPTH: usize = 128;
+
+/// How many directories, its top included, a tree of empty directories at
+/// a move's destination may hold for the store to remove it
+/// ([`SidecarStore::prune_empty_tree`]).
+const PRUNE_DIRS: usize = 4_096;
 
 /// What one component of a walk found at its name, looked at without
 /// following it.
@@ -484,6 +498,58 @@ enum Reach {
     /// A directory on the way is absent: the deepest one that opened, by its
     /// store-relative path, empty for the store's root.
     Short { dir: Arc<Dir>, rel: String },
+}
+
+/// Where an entry of the store is, as its directory's listing and a look
+/// at its name that follows no link tell it ([`SidecarStore::spelled`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spelled {
+    /// No entry has the name: the look finds nothing, or a directory on the
+    /// way is absent.
+    Absent,
+    /// The directory's listing holds the name byte for byte, and the look
+    /// at it finds the entry numbered `number`, of the kind `kind`.
+    Listed {
+        number: file_identity::FileNumber,
+        kind: file_identity::EntryKind3,
+    },
+    /// The listing does not hold the name while the look at it finds the
+    /// entry numbered `number`: the volume answers this spelling with
+    /// another spelling's entry.
+    Folded { number: file_identity::FileNumber },
+}
+
+/// What a barrier's look at one name found
+/// ([`SidecarStore::reprove_placed`]): the deepest directory on its way
+/// that opened, by its store-relative path, whether that directory is the
+/// name's own, and what the name holds there.
+struct Placed {
+    dir: Arc<Dir>,
+    dir_rel: String,
+    whole: bool,
+    spelled: Spelled,
+}
+
+/// Every name of the store's directory `folder`, at the store-relative
+/// `rel`, of any kind, in no order. The listing is whole or it is the
+/// error: an entry that cannot be read, and more entries than the
+/// one-level listing cap, never answer a short list.
+fn entry_names(folder: &Dir, rel: &str) -> Result<Vec<OsString>> {
+    let failed = |error: io::Error| {
+        ChanError::io_with_context(error, format!("listing the store directory {rel}"))
+    };
+    let mut names = Vec::new();
+    for entry in folder.entries().map_err(failed)? {
+        if names.len() >= fs_ops::LIST_DIR_LIMIT {
+            return Err(ChanError::Io(format!(
+                "listing the store directory {rel}: it holds more than {} entries",
+                fs_ops::LIST_DIR_LIMIT
+            )));
+        }
+        let entry = entry.map_err(failed)?;
+        names.push(entry.file_name());
+    }
+    Ok(names)
 }
 
 /// Look at the one name `name` in `parent` without following it, and open
@@ -1707,21 +1773,12 @@ impl SidecarStore {
         let Reach::Whole { dir: folder, rel } = self.walk_existing(&dirs)? else {
             return Ok(None);
         };
-        let failed = |error: io::Error| {
-            ChanError::io_with_context(error, format!("listing the store directory {rel}"))
-        };
-        let mut names = Vec::new();
-        for entry in folder.entries().map_err(failed)? {
-            if names.len() >= fs_ops::LIST_DIR_LIMIT {
-                return Err(ChanError::Io(format!(
-                    "listing the store directory {rel}: it holds more than {} entries",
-                    fs_ops::LIST_DIR_LIMIT
-                )));
-            }
-            let entry = entry.map_err(failed)?;
-            names.push(entry.file_name().to_string_lossy().into_owned());
-        }
-        Ok(Some(names))
+        let names = entry_names(&folder, &rel)?.into_iter();
+        Ok(Some(
+            names
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect(),
+        ))
     }
 
     /// The files under [`RECOVERY_RECORDS`] that hold a wipe of the store
@@ -2588,6 +2645,778 @@ impl SidecarStore {
         }
     }
 
+    /// Where the store-relative `rel` is, read from its directory's listing
+    /// and never from a look alone, which on a volume that folds case
+    /// answers for every spelling of a name: [`Spelled::Listed`] where the
+    /// listing holds the name byte for byte, with the entry's number and
+    /// kind from a look at the name that follows no link;
+    /// [`Spelled::Folded`] where the listing does not hold it while the
+    /// look finds an entry, another spelling's; [`Spelled::Absent`]
+    /// otherwise, a directory on the way that is absent included. Nothing
+    /// lowercases a name: two names are one entry exactly when their
+    /// numbers are equal. The walk follows no link and refuses anything but
+    /// a directory on the way. No handle of the entry is kept: off Unix the
+    /// look opens it for its metadata alone, sharing everything, and closes
+    /// it before answering.
+    pub(crate) fn spelled(&self, rel: &str) -> Result<Spelled> {
+        let path = fs_ops::validate_rel(rel)?;
+        let (dirs, leaf) = split_leaf(&path)?;
+        match self.walk_existing(&dirs)? {
+            Reach::Whole { dir, .. } => self.spelled_in(&dir, rel, leaf),
+            Reach::Short { .. } => Ok(Spelled::Absent),
+        }
+    }
+
+    /// [`spelled`](Self::spelled) for `leaf`, the name of the store-relative
+    /// `rel` in its directory `parent`, which a walk opened.
+    fn spelled_in(&self, parent: &Dir, rel: &str, leaf: &OsStr) -> Result<Spelled> {
+        let dir_rel = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let listed = entry_names(parent, dir_rel)?
+            .iter()
+            .any(|name| name == leaf);
+        let looked = self
+            .fs
+            .number_at(rel, || file_identity::FileNumber::at(parent, leaf))
+            .map_err(|error| {
+                ChanError::io_with_context(error, format!("looking at the store entry {rel}"))
+            })?;
+        Ok(match (listed, looked) {
+            (_, None) => Spelled::Absent,
+            (true, Some((number, kind))) => Spelled::Listed { number, kind },
+            (false, Some((number, _))) => Spelled::Folded { number },
+        })
+    }
+
+    /// Forget what the store remembers at each of the store-relative
+    /// `names` and under it: the directories it anchored there and the
+    /// copies it made from or to there. An entry a rename moved, or may
+    /// have moved, is anchored and copied afresh wherever it is next used.
+    fn forget_moved(&self, names: &[&str]) {
+        let moved = |key: &str| {
+            names.iter().any(|name| {
+                key.strip_prefix(name)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
+        self.anchored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|key, _| !moved(key));
+        self.copies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|copied| !moved(&copied.from) && !moved(&copied.to));
+    }
+
+    /// Rename the store's directory at `from` to `to`, a name that holds
+    /// nothing in any spelling, and make the rename durable: a directory
+    /// is never renamed onto a name that holds anything, and never between
+    /// two spellings of one name in one call.
+    ///
+    /// In this order: `from` must be listed in its directory as a directory
+    /// ([`spelled`](Self::spelled)), its number kept, and no handle of it
+    /// or of anything under it outlives that look, so a handle a caller
+    /// still holds there is that caller's to close first (off Unix the
+    /// rename is refused while one is open); the making walk makes and
+    /// anchors `to`'s directory, and `to` must hold nothing, listed or
+    /// answered for by another spelling; the directory is renamed by the
+    /// call that refuses an existing name (or on Unix without it, a look
+    /// and a plain rename under the process lock, which move a directory
+    /// and nothing else); what the store remembers at either name and
+    /// under it is forgotten, whatever the call answered; the directory
+    /// `from` was in is synced, then the one `to` is in (on Unix; off Unix
+    /// a directory sync is no call); and `to` must be listed holding the
+    /// directory kept, `from` must hold nothing, and the store's root and
+    /// both directories must still be at their names.
+    ///
+    /// `Done`: all of it. `NotDone`: nothing was renamed: `from` holds no
+    /// directory of its own (`ChanError::NotFound` where it holds nothing
+    /// or is another spelling's), `to` holds an entry in some spelling or
+    /// the call found one there (`ChanError::PathAlreadyExists`), a walk
+    /// or a look failed before the rename, or the rename failed with
+    /// `from` still listed holding the directory and `to` holding nothing.
+    /// `Unknown`: the rename failed otherwise, a sync failed, or the last
+    /// looks did not find the directory at `to` alone; the directory may
+    /// be at either name, with nothing saying where it would be after a
+    /// crash.
+    pub(crate) fn rename_tree_no_replace(&self, from: &str, to: &str) -> Outcome<()> {
+        self.rename_entry(from, to, file_identity::EntryKind3::Directory)
+    }
+
+    /// [`rename_tree_no_replace`](Self::rename_tree_no_replace) for the
+    /// regular file at `from`, renamed to `to` in its one directory by the
+    /// call that gives an entry a name that holds nothing, keeping its
+    /// inode: the native rename, or a link and an unlink. Since that call
+    /// answers success where its unlink of `from` failed, it is the last
+    /// look that decides: `from` still listed is `Unknown`. A `to` in
+    /// another directory is refused with nothing renamed.
+    fn rename_file_no_replace(&self, from: &str, to: &str) -> Outcome<()> {
+        self.rename_entry(from, to, file_identity::EntryKind3::File)
+    }
+
+    /// The one body of [`rename_tree_no_replace`](Self::rename_tree_no_replace)
+    /// and [`rename_file_no_replace`](Self::rename_file_no_replace): the
+    /// entry at `from` must be of the kind `kind`.
+    fn rename_entry(&self, from: &str, to: &str, kind: file_identity::EntryKind3) -> Outcome<()> {
+        use file_identity::EntryKind3;
+
+        let (from_path, to_path) = match (fs_ops::validate_rel(from), fs_ops::validate_rel(to)) {
+            (Ok(from_path), Ok(to_path)) => (from_path, to_path),
+            (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
+        };
+        let ((from_dirs, from_leaf), (to_dirs, to_leaf)) =
+            match (split_leaf(&from_path), split_leaf(&to_path)) {
+                (Ok(from_split), Ok(to_split)) => (from_split, to_split),
+                (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
+            };
+        if kind == EntryKind3::File && from_dirs != to_dirs {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "the store file {from} is renamed only within its directory, not to {to}"
+            )));
+        }
+        let from_parent = match self.walk_existing(&from_dirs) {
+            Ok(Reach::Whole { dir, .. }) => dir,
+            Ok(Reach::Short { .. }) => {
+                return Outcome::NotDone(ChanError::NotFound(from.to_string()))
+            }
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let number = match self.spelled_in(&from_parent, from, from_leaf) {
+            Ok(Spelled::Listed {
+                number,
+                kind: found,
+            }) if found == kind => number,
+            Ok(Spelled::Listed { .. }) => {
+                return Outcome::NotDone(ChanError::Io(format!(
+                    "the store entry {from} is not the {} it is renamed as",
+                    if kind == EntryKind3::File {
+                        "regular file"
+                    } else {
+                        "directory"
+                    }
+                )))
+            }
+            Ok(Spelled::Absent | Spelled::Folded { .. }) => {
+                return Outcome::NotDone(ChanError::NotFound(from.to_string()))
+            }
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let to_parent = match self.walk_making(&to_dirs) {
+            Ok((dir, _)) => dir,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        match self.spelled_in(&to_parent, to, to_leaf) {
+            Ok(Spelled::Absent) => {}
+            Ok(Spelled::Listed { .. } | Spelled::Folded { .. }) => {
+                return Outcome::NotDone(ChanError::PathAlreadyExists(to.to_string()))
+            }
+            Err(error) => return Outcome::NotDone(error),
+        }
+        let renamed = reach!(self.root(), from, TreeRename).and_then(|()| {
+            if kind == EntryKind3::File {
+                crate::no_replace::publish_inode(
+                    &from_parent,
+                    Path::new(from_leaf),
+                    Path::new(to_leaf),
+                )
+            } else {
+                crate::no_replace::move_dir_between(&from_parent, from_leaf, &to_parent, to_leaf)
+            }
+        });
+        self.forget_moved(&[from, to]);
+        if let Err(error) = renamed {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Outcome::NotDone(ChanError::PathAlreadyExists(to.to_string()));
+            }
+            let unmoved = matches!(
+                self.spelled_in(&from_parent, from, from_leaf),
+                Ok(Spelled::Listed { number: now, .. }) if now == number
+            ) && matches!(
+                self.spelled_in(&to_parent, to, to_leaf),
+                Ok(Spelled::Absent)
+            );
+            let error = ChanError::io_with_context(
+                error,
+                format!("renaming the store entry {from} to {to}"),
+            );
+            return if unmoved {
+                Outcome::NotDone(error)
+            } else {
+                Outcome::Unknown(error)
+            };
+        }
+        let synced = reach!(self.root(), from, TreeFromSync)
+            .map_err(ChanError::from)
+            .and_then(|()| fs_ops::sync_dir_handle(&from_parent))
+            .and_then(|()| reach!(self.root(), to, TreeToSync).map_err(ChanError::from))
+            .and_then(|()| fs_ops::sync_dir_handle(&to_parent));
+        if let Err(error) = synced {
+            return Outcome::Unknown(ChanError::Io(format!(
+                "syncing the directories of the store entry {from} renamed to {to}: {error}"
+            )));
+        }
+        if let Err(error) = reach!(self.root(), to, TreeEnd) {
+            return Outcome::Unknown(ChanError::io_with_context(
+                error,
+                format!("looking again at the store entry {from} renamed to {to}"),
+            ));
+        }
+        let landed = matches!(
+            self.spelled_in(&to_parent, to, to_leaf),
+            Ok(Spelled::Listed { number: now, .. }) if now == number
+        ) && matches!(
+            self.spelled_in(&from_parent, from, from_leaf),
+            Ok(Spelled::Absent)
+        ) && self.stands(&from_dirs, &from_parent)
+            && self.stands(&to_dirs, &to_parent);
+        if landed {
+            Outcome::Done(())
+        } else {
+            Outcome::Unknown(ChanError::Io(format!(
+                "the store entry {from} renamed to {to} is not at its new name alone, or a \
+                 directory of the two is no longer at its name"
+            )))
+        }
+    }
+
+    /// The walk to the directory of the store-relative `rel` and what its
+    /// name holds there, for a barrier's look ([`Placed`]).
+    fn placed_at(&self, rel: &str) -> Result<Placed> {
+        let path = fs_ops::validate_rel(rel)?;
+        let (dirs, leaf) = split_leaf(&path)?;
+        Ok(match self.walk_existing(&dirs)? {
+            Reach::Whole { dir, rel: dir_rel } => {
+                let spelled = self.spelled_in(&dir, rel, leaf)?;
+                Placed {
+                    dir,
+                    dir_rel,
+                    whole: true,
+                    spelled,
+                }
+            }
+            Reach::Short { dir, rel: dir_rel } => Placed {
+                dir,
+                dir_rel,
+                whole: false,
+                spelled: Spelled::Absent,
+            },
+        })
+    }
+
+    /// Make durable an entry of the store found at `at`, where a rename
+    /// would have put it, and the absence of every name of `gone`, which a
+    /// rename would have emptied, renaming and removing nothing: what a
+    /// caller does before it counts on a rename it finds made, by this
+    /// process or another, whose syncs may have failed or never run. With
+    /// `at` `None` it makes the absence of `gone` alone durable.
+    ///
+    /// In this order: `at` must be listed in its directory
+    /// ([`spelled`](Self::spelled)), its number and kind kept, and each
+    /// name of `gone` must hold nothing, or be another spelling of the
+    /// entry at `at` (by its number); what the store remembers at each
+    /// name and under it is forgotten; where the entry is a regular file
+    /// its bytes are synced through one handle that follows no link and
+    /// holds the number kept, which stays open until the call answers (on
+    /// Unix; off Unix a handle opened to read cannot flush its file, and
+    /// none is opened); the directory of each name is synced, each
+    /// directory once, the deepest that exists where one on the way is
+    /// absent (on Unix; off Unix a directory sync is no call); and each
+    /// name is looked at again, every answer as before, `at` holding the
+    /// number read through that handle where one is open, the walk ending
+    /// in the very directory it ended in before, and the store's root
+    /// still at the store's path.
+    ///
+    /// `Done`: all of it. `NotDone`: the first looks failed, found no entry
+    /// listed at `at`, or found a name of `gone` holding an entry that is
+    /// not the one at `at` (`ChanError::PathAlreadyExists`); nothing was
+    /// synced. `Unknown`: a later step failed, or the second looks differ
+    /// from the first.
+    pub(crate) fn reprove_placed(&self, at: Option<&str>, gone: &[&str]) -> Outcome<()> {
+        let names: Vec<&str> = at.into_iter().chain(gone.iter().copied()).collect();
+        let mut first = Vec::with_capacity(names.len());
+        for name in &names {
+            let looked = reach!(self.root(), name, PlacedLook)
+                .map_err(ChanError::from)
+                .and_then(|()| self.placed_at(name));
+            match looked {
+                Ok(placed) => first.push(placed),
+                Err(error) => return Outcome::NotDone(error),
+            }
+        }
+        let kept = match (at, first.first().map(|placed| placed.spelled)) {
+            (Some(_), Some(Spelled::Listed { number, kind })) => Some((number, kind)),
+            (Some(at), _) => return Outcome::NotDone(ChanError::NotFound(at.to_string())),
+            (None, _) => None,
+        };
+        let gone_looks = first.iter().skip(usize::from(at.is_some()));
+        for (name, placed) in gone.iter().zip(gone_looks) {
+            let free = match placed.spelled {
+                Spelled::Absent => true,
+                Spelled::Folded { number } => kept.is_some_and(|(held, _)| held == number),
+                Spelled::Listed { .. } => false,
+            };
+            if !free {
+                return Outcome::NotDone(ChanError::PathAlreadyExists((*name).to_string()));
+            }
+        }
+        self.forget_moved(&names);
+        let pinned = match (at, kept, first.first()) {
+            (Some(at), Some((number, file_identity::EntryKind3::File)), Some(placed)) => {
+                match self.sync_placed_file(&placed.dir, at, number) {
+                    Ok(pinned) => pinned,
+                    Err(error) => return Outcome::Unknown(error),
+                }
+            }
+            _ => None,
+        };
+        let mut synced: Vec<&str> = Vec::with_capacity(first.len());
+        for placed in &first {
+            if synced.contains(&placed.dir_rel.as_str()) {
+                continue;
+            }
+            synced.push(&placed.dir_rel);
+            let sync = reach!(self.root(), &placed.dir_rel, PlacedSync)
+                .map_err(ChanError::from)
+                .and_then(|()| fs_ops::sync_dir_handle(&placed.dir));
+            if let Err(error) = sync {
+                return Outcome::Unknown(ChanError::Io(format!(
+                    "syncing the store directory {:?}: {error}",
+                    placed.dir_rel
+                )));
+            }
+        }
+        for (index, (name, before)) in names.iter().zip(&first).enumerate() {
+            let again = reach!(self.root(), name, PlacedEnd)
+                .map_err(ChanError::from)
+                .and_then(|()| self.placed_at(name));
+            let now = match again {
+                Ok(now) => now,
+                Err(error) => return Outcome::Unknown(error),
+            };
+            // `at`, the first name, must hold the file the pinned handle
+            // synced: the number read through that handle now.
+            let synced_file = match pinned.as_ref().filter(|_| index == 0) {
+                Some(file) => matches!(
+                    (
+                        self.fs
+                            .number_at(name, || file_identity::FileNumber::of_handle(file)),
+                        now.spelled,
+                    ),
+                    (Ok(held), Spelled::Listed { number, .. }) if held == number
+                ),
+                None => true,
+            };
+            let same = synced_file
+                && now.spelled == before.spelled
+                && now.whole == before.whole
+                && now.dir_rel == before.dir_rel
+                && matches!(
+                    (file_identity::dir_node(&now.dir), file_identity::dir_node(&before.dir)),
+                    (Ok(now), Ok(before)) if now == before
+                );
+            if !same {
+                return Outcome::Unknown(ChanError::Io(format!(
+                    "the store entry at {name} changed while its place was synced"
+                )));
+            }
+        }
+        if !self.rooted() {
+            return Outcome::Unknown(ChanError::Io(
+                "the store's root is no longer at its path".to_string(),
+            ));
+        }
+        Outcome::Done(())
+    }
+
+    /// Sync the bytes of the regular file `rel` names in its directory
+    /// `parent`, through one handle that follows no link and must hold the
+    /// file numbered `number`, and answer that handle: while it is open the
+    /// file's number is given to no other file, so the same number at the
+    /// name later is the file that was synced.
+    #[cfg(unix)]
+    fn sync_placed_file(
+        &self,
+        parent: &Dir,
+        rel: &str,
+        number: file_identity::FileNumber,
+    ) -> Result<Option<cap_std::fs::File>> {
+        reach!(self.root(), rel, PlacedFileSync)?;
+        let leaf = OsStr::new(rel.rsplit_once('/').map_or(rel, |(_, leaf)| leaf));
+        let file = open_regular(parent, leaf, rel)?.ok_or_else(|| {
+            ChanError::Io(format!("the store file {rel} went away before its sync"))
+        })?;
+        let held = self
+            .fs
+            .number_at(rel, || file_identity::FileNumber::of_handle(&file))
+            .map_err(|error| ChanError::io_with_context(error, format!("numbering {rel}")))?;
+        if held != number {
+            return Err(ChanError::Io(format!(
+                "the store file {rel} was replaced before its sync"
+            )));
+        }
+        sync_through(&file)
+            .map_err(|error| ChanError::io_with_context(error, format!("syncing {rel}")))?;
+        Ok(Some(file))
+    }
+
+    /// Off Unix a handle opened to read cannot flush its file, so a barrier
+    /// opens none and syncs nothing.
+    #[cfg(not(unix))]
+    fn sync_placed_file(
+        &self,
+        parent: &Dir,
+        rel: &str,
+        number: file_identity::FileNumber,
+    ) -> Result<Option<cap_std::fs::File>> {
+        let _ = (parent, rel, number);
+        Ok(None)
+    }
+
+    /// Move the store's entry between its recorded names: from `from`,
+    /// through `tmp` where given, to `to`, resuming from wherever an
+    /// earlier call, or a process that died, left it. All three are
+    /// store-relative paths, each used as it is given. `tmp` is the name
+    /// between, of the caller's own: for the root of a move's histories,
+    /// the move's name in the store's `moves-tmp` directory, outside the
+    /// one directory of `from` and `to`, so that each of the two renames
+    /// takes the entry from one directory to another, and the first makes
+    /// `moves-tmp` where it is absent.
+    ///
+    /// The two or three names are looked at first
+    /// ([`spelled`](Self::spelled)), and the looks decide everything. A
+    /// name holds the entry where it is listed; it is free where it holds
+    /// nothing, or is another spelling of the entry a name holds. The entry
+    /// at `from`, every other name free, takes the rename to `tmp` and then
+    /// the rename to `to` (the one rename to `to` where there is no `tmp`);
+    /// at `tmp`, it is proved there with `from` free
+    /// ([`reprove_placed`](Self::reprove_placed)) and then renamed to `to`;
+    /// at `to`, it is proved there with the others free; at no name, the
+    /// absence of every name is proved. A rename is
+    /// [`rename_tree_no_replace`](Self::rename_tree_no_replace) for a
+    /// directory and the same steps for a regular file, which is renamed
+    /// only within its directory. Anything else, two names that hold an
+    /// entry, a name that is another spelling of an entry no name of these
+    /// holds, an entry that is neither a directory nor a regular file, or a
+    /// regular file at any of the names where the names are in more than
+    /// one directory, is refused with nothing moved. An entry at `from` that
+    /// `to` is another spelling of, with no `tmp`, is refused by the rename
+    /// itself, since `to` is not free of entries in every spelling.
+    ///
+    /// One more entry is not refused: where exactly one of `from` and `tmp`
+    /// holds the entry, and `to` is listed holding a directory of another
+    /// number, such as the tree of empty directories the histories of a
+    /// document once at `to` leave behind, that tree is removed when it
+    /// holds directories alone ([`prune_empty_tree`](Self::prune_empty_tree)),
+    /// after every look has passed and before anything else, and the call
+    /// goes on as for a `to` that holds nothing. Only `to` is ever removed,
+    /// never `from`, `tmp`, a name another spelling answers for, or a `to`
+    /// that holds the entry while no other name does; a tree there that
+    /// holds anything but directories is refused, with nothing removed.
+    ///
+    /// `Done`: the entry is at `to`, or no name holds anything, durably on
+    /// Unix (off Unix a directory sync is no call). `NotDone`: the entry was
+    /// not moved by this call, though empty directories at `to` may have
+    /// been removed, each removal synced: a look failed, the first removal,
+    /// rename or proof answered `NotDone`, which is the answer, or the
+    /// names were refused (`ChanError::PathAlreadyExists`).
+    /// `Unknown`: a rename, a removal or a sync this call made may not be
+    /// durable, a proof of an entry found in place failed after its first
+    /// look, or a second rename was not made after a first one this call
+    /// made; the same call again settles it.
+    pub(crate) fn relocate(&self, from: &str, tmp: Option<&str>, to: &str) -> Outcome<()> {
+        use file_identity::EntryKind3;
+
+        let names: Vec<&str> = [Some(from), tmp, Some(to)].into_iter().flatten().collect();
+        let mut looks = Vec::with_capacity(names.len());
+        for name in &names {
+            match self.spelled(name) {
+                Ok(spelled) => looks.push(spelled),
+                Err(error) => return Outcome::NotDone(error),
+            }
+        }
+        let refused = |name: &str| Outcome::NotDone(ChanError::PathAlreadyExists(name.to_string()));
+        let last = names.len() - 1;
+        // The one name that holds the entry, with its number and kind:
+        // first the one of `from` and `tmp`.
+        let mut holder = None;
+        for (at, look) in looks[..last].iter().enumerate() {
+            if let Spelled::Listed { number, kind } = *look {
+                if holder.is_some() {
+                    return refused(names[at]);
+                }
+                holder = Some((at, number, kind));
+            }
+        }
+        // A directory of its own at `to` beside the entry at another name
+        // is cleared below where it is a tree of empty directories alone;
+        // anything else listed at `to` holds the entry.
+        let clear = matches!(
+            looks[last],
+            Spelled::Listed {
+                number,
+                kind: EntryKind3::Directory,
+            } if holder.is_some_and(|(_, held, _)| held != number)
+        );
+        if let (false, Spelled::Listed { number, kind }) = (clear, looks[last]) {
+            if holder.is_some() {
+                return refused(to);
+            }
+            holder = Some((last, number, kind));
+        }
+        for (name, look) in names.iter().zip(&looks) {
+            if let Spelled::Folded { number } = *look {
+                if holder.is_none_or(|(_, held, _)| held != number) {
+                    return refused(name);
+                }
+            }
+        }
+        if let Some((at, _, kind)) = holder {
+            if !matches!(kind, EntryKind3::Directory | EntryKind3::File) {
+                return refused(names[at]);
+            }
+            // A regular file is renamed only within its directory, so where
+            // the names are in more than one directory no rename put one at
+            // any of them.
+            let directory = from.rsplit_once('/').map(|(dir, _)| dir);
+            let same_directory = names
+                .iter()
+                .all(|name| name.rsplit_once('/').map(|(dir, _)| dir) == directory);
+            if kind == EntryKind3::File && !same_directory {
+                return refused(names[at]);
+            }
+        }
+        if clear {
+            match self.prune_empty_tree(to) {
+                Outcome::Done(()) => {}
+                pruned => return pruned,
+            }
+        }
+        let Some((at, _, kind)) = holder else {
+            return self.reprove_placed(None, &names);
+        };
+        if at + 1 == names.len() {
+            return self.reprove_placed(Some(to), &names[..at]);
+        }
+        let leg = |from: &str, to: &str| {
+            if kind == EntryKind3::File {
+                self.rename_file_no_replace(from, to)
+            } else {
+                self.rename_tree_no_replace(from, to)
+            }
+        };
+        // The entry is at `from`, or with a name between, at `from` or at
+        // `tmp`: the last name was answered above.
+        match tmp {
+            None => leg(from, to),
+            Some(tmp) if at == 0 => match leg(from, tmp) {
+                // The entry left its source in this call: a second rename
+                // not made leaves it where no answer but an uncertain one
+                // says.
+                Outcome::Done(()) => match leg(tmp, to) {
+                    Outcome::NotDone(error) => Outcome::Unknown(error),
+                    second => second,
+                },
+                first => first,
+            },
+            Some(tmp) => match self.reprove_placed(Some(tmp), &[from]) {
+                Outcome::Done(()) => leg(tmp, to),
+                proved => proved,
+            },
+        }
+    }
+
+    /// Remove the tree of empty directories at the store-relative `rel`,
+    /// the name a move's entry is renamed onto, and make each removal
+    /// durable: what [`relocate`](Self::relocate) does before it renames an
+    /// entry onto a name that holds another directory, as the histories of
+    /// a document once there leave behind.
+    ///
+    /// In this order: the whole tree is walked first, reading only, one
+    /// directory at a time through a handle that follows no link, each
+    /// listed whole by a listing that hides no name: it must hold
+    /// directories alone, every name valid UTF-8, none deeper than
+    /// [`PRUNE_DEPTH`] below `rel`, and no more than [`PRUNE_DIRS`]
+    /// directories in all. Only then is each directory removed, after every
+    /// directory in it, by the directory that holds it, its own handle
+    /// closed first (off Unix a directory cannot be removed while a handle
+    /// that does not share its deletion is open on it), and the directory
+    /// it was in is synced after each removal (on Unix; off Unix a
+    /// directory sync is no call). What the store remembers at `rel` and
+    /// under it is then forgotten ([`forget_moved`](Self::forget_moved)),
+    /// whatever the removals answered, and `rel` must hold nothing.
+    ///
+    /// `Done`: every directory of the tree is removed, each removal synced,
+    /// and `rel` holds nothing. `NotDone`: only empty directories, each
+    /// removal synced, can have gone: the first walk found anything but a
+    /// directory, a name that is not valid UTF-8 or a tree past a cap, or
+    /// failed, and nothing was removed (`ChanError::PathAlreadyExists`); a
+    /// removal found its directory no longer empty, or `rel` holds an entry
+    /// again after the removals (`ChanError::PathAlreadyExists`); or the
+    /// removal walk failed before its first removal was made, removing
+    /// nothing. `Unknown`: the removal walk, a removal, a sync or the last
+    /// look failed otherwise after a removal was made.
+    fn prune_empty_tree(&self, rel: &str) -> Outcome<()> {
+        /// A directory of the tree: its handle, its name in the directory
+        /// that holds it, its store-relative path, and the names in it not
+        /// yet visited.
+        struct Visit {
+            dir: Dir,
+            leaf: OsString,
+            rel: String,
+            names: Vec<OsString>,
+        }
+        // The directory `leaf` names in `parent`, opened without following
+        // a link and listed whole; `None` where the name holds anything
+        // else, or nothing.
+        let open = |parent: &Dir, leaf: &OsStr, rel: String| -> Result<Option<Visit>> {
+            let dir = match step(parent, leaf) {
+                Ok(Step::Dir(dir, _)) => dir,
+                Ok(Step::Absent | Step::NotDir(_)) => return Ok(None),
+                Err(error) => {
+                    let context = format!("opening the store directory {rel}");
+                    return Err(ChanError::io_with_context(error, context));
+                }
+            };
+            let names = entry_names(&dir, &rel)?;
+            Ok(Some(Visit {
+                dir,
+                leaf: leaf.to_os_string(),
+                rel,
+                names,
+            }))
+        };
+        let refused = || ChanError::PathAlreadyExists(rel.to_string());
+        let path = match fs_ops::validate_rel(rel) {
+            Ok(path) => path,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let (dirs, leaf) = match split_leaf(&path) {
+            Ok(split) => split,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let (parent, parent_rel) = match self.walk_existing(&dirs) {
+            Ok(Reach::Whole { dir, rel }) => (dir, rel),
+            Ok(Reach::Short { .. }) | Err(_) => return Outcome::NotDone(refused()),
+        };
+
+        // The walk that only reads: directories alone, within the caps.
+        let only_directories = || {
+            let Ok(Some(top)) = open(&parent, leaf, rel.to_string()) else {
+                return false;
+            };
+            let mut stack = vec![top];
+            let mut seen = 1;
+            loop {
+                let depth = stack.len();
+                let Some(at) = stack.last_mut() else {
+                    return true;
+                };
+                let Some(name) = at.names.pop() else {
+                    stack.pop();
+                    continue;
+                };
+                if name.to_str().is_none() || depth > PRUNE_DEPTH || seen == PRUNE_DIRS {
+                    return false;
+                }
+                match open(&at.dir, &name, child_rel(&at.rel, &name)) {
+                    Ok(Some(visit)) => {
+                        seen += 1;
+                        stack.push(visit);
+                    }
+                    Ok(None) | Err(_) => return false,
+                }
+            }
+        };
+        if !only_directories() {
+            return Outcome::NotDone(refused());
+        }
+
+        // Each directory after every directory in it, by the directory
+        // that holds it, its own handle closed first. The caps are the first
+        // walk's: a directory made since is removed only if it is empty.
+        let removal = 'removal: {
+            let mut removed = false;
+            let failed = |removed: bool, error| {
+                if removed {
+                    Outcome::Unknown(error)
+                } else {
+                    Outcome::NotDone(error)
+                }
+            };
+            let mut stack = match open(&parent, leaf, rel.to_string()) {
+                Ok(Some(top)) => vec![top],
+                Ok(None) => break 'removal Outcome::NotDone(refused()),
+                Err(error) => break 'removal Outcome::NotDone(error),
+            };
+            loop {
+                let Some(at) = stack.last_mut() else {
+                    break 'removal Outcome::Done(());
+                };
+                if let Some(name) = at.names.pop() {
+                    match open(&at.dir, &name, child_rel(&at.rel, &name)) {
+                        Ok(Some(visit)) => stack.push(visit),
+                        // Anything else keeps the directory that holds it
+                        // from being removed.
+                        Ok(None) => {}
+                        Err(error) => break 'removal failed(removed, error),
+                    }
+                    continue;
+                }
+                let Some(Visit {
+                    dir,
+                    leaf: gone_leaf,
+                    rel: gone,
+                    ..
+                }) = stack.pop()
+                else {
+                    break 'removal Outcome::Done(());
+                };
+                drop(dir);
+                let (holder, holder_rel) =
+                    stack.last().map_or((&*parent, parent_rel.as_str()), |up| {
+                        (&up.dir, up.rel.as_str())
+                    });
+                let removing = reach!(self.root(), &gone, PruneRemove)
+                    .and_then(|()| holder.remove_dir(Path::new(&gone_leaf)));
+                match removing {
+                    Ok(()) => removed = true,
+                    // POSIX lets `rmdir` refuse a directory that holds an
+                    // entry with either `ENOTEMPTY` or `EEXIST`.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+                        ) =>
+                    {
+                        break 'removal Outcome::NotDone(refused());
+                    }
+                    Err(error) => {
+                        let context = format!("removing the empty store directory {gone}");
+                        break 'removal failed(removed, ChanError::io_with_context(error, context));
+                    }
+                }
+                let synced = reach!(self.root(), holder_rel, PruneSync)
+                    .map_err(ChanError::from)
+                    .and_then(|()| fs_ops::sync_dir_handle(holder));
+                if let Err(error) = synced {
+                    break 'removal Outcome::Unknown(ChanError::Io(format!(
+                        "syncing the store directory {holder_rel:?} after removing {gone}: {error}"
+                    )));
+                }
+            }
+        };
+        self.forget_moved(&[rel]);
+        match removal {
+            Outcome::Done(()) => {}
+            answer => return answer,
+        }
+        match self.spelled(rel) {
+            Ok(Spelled::Absent) => Outcome::Done(()),
+            Ok(Spelled::Listed { .. } | Spelled::Folded { .. }) => Outcome::NotDone(refused()),
+            Err(error) => Outcome::Unknown(error),
+        }
+    }
+
     /// Replace the record `rel` names, which must hold exactly `prior`,
     /// with exactly `next`, and make all of it durable. Nothing is unlinked:
     /// the name holds a whole record at every instant, `prior` until one
@@ -3267,6 +4096,40 @@ pub mod stages {
         /// A checked replacement's end, the record and its directories
         /// synced and its name not yet read back, named by the record.
         SwapEnd,
+        /// An entry's rename to a name that holds nothing, by the call that
+        /// refuses an existing name, named by the entry's name before it.
+        /// A failure here renames nothing.
+        TreeRename,
+        /// A rename's sync of the directory the entry left, named by the
+        /// entry's name before it.
+        TreeFromSync,
+        /// A rename's sync of the directory the entry entered, named by the
+        /// entry's new name.
+        TreeToSync,
+        /// A rename's end, both directories synced and the two names not
+        /// yet looked at again, named by the entry's new name.
+        TreeEnd,
+        /// A barrier's first look at a name, where a rename would have put
+        /// an entry or emptied it, named by that name. A failure here syncs
+        /// nothing.
+        PlacedLook,
+        /// A barrier's sync of the regular file found in place, through one
+        /// handle of it, named by the file (on Unix only).
+        PlacedFileSync,
+        /// A barrier's sync of the directory of a name it looked at, named
+        /// by that directory: the name's own, or the deepest that exists
+        /// where one on the way is absent; each directory once.
+        PlacedSync,
+        /// A barrier's second look at a name, every directory synced, named
+        /// by that name.
+        PlacedEnd,
+        /// The removal of an empty directory of the tree at a move's
+        /// destination, every directory in it removed, named by that
+        /// directory. A failure here removes nothing.
+        PruneRemove,
+        /// The sync of the directory an empty directory was removed from,
+        /// named by the directory synced.
+        PruneSync,
     }
 
     type Observer = Arc<dyn Fn(&Path, &str, Stage) -> io::Result<()> + Send + Sync>;
@@ -6000,6 +6863,241 @@ mod tests {
             held_back(&damaged),
             Some((Vec::new(), vec![open.to_string()])),
             "a file that is no record"
+        );
+    }
+
+    /// The number of the entry at `path`, looked at without following it.
+    fn number_of(path: &Path) -> Option<file_identity::FileNumber> {
+        let looked = file_identity::FileNumber::at_path(path);
+        looked.ok().flatten().map(|(number, _)| number)
+    }
+
+    /// A directory of the store renamed away and back is anchored afresh at
+    /// its name: a creation under it syncs each directory on the way again.
+    /// One under the name it was renamed to syncs its directories as well,
+    /// and one under the name it left makes and syncs new directories. A
+    /// copy into it is made afresh, not answered by the copy the store
+    /// remembers there.
+    #[test]
+    fn a_moved_store_tree_is_anchored_afresh_at_both_names() {
+        let (_dir, store) = store();
+        drop(done(store.create_exclusive("a/sub/x.journal", b"first")));
+        done(store.rename_tree_no_replace("a", "b"));
+        done(store.rename_tree_no_replace("b", "a"));
+        let (seen, watching) = watch(&store, nothing);
+        drop(done(store.create_exclusive("a/sub/y.journal", b"back")));
+        drop(watching);
+        assert_eq!(
+            seen.take(),
+            vec![
+                at("", Stage::WalkSync),
+                at("a", Stage::WalkSync),
+                at("a/sub/y.journal", Stage::Create),
+                at("a/sub/y.journal", Stage::FirstWrite),
+                at("a/sub/y.journal", Stage::FileSync),
+                at("a/sub", Stage::DirSync),
+            ],
+            "a creation under a tree renamed away and back syncs each directory on the way"
+        );
+
+        done(store.rename_tree_no_replace("a", "b"));
+        let (seen, watching) = watch(&store, nothing);
+        drop(done(store.create_exclusive("b/sub/z.journal", b"new name")));
+        drop(done(store.create_exclusive("a/sub/w.journal", b"old name")));
+        drop(watching);
+        assert_eq!(
+            seen.take(),
+            vec![
+                at("", Stage::WalkSync),
+                at("b", Stage::WalkSync),
+                at("b/sub/z.journal", Stage::Create),
+                at("b/sub/z.journal", Stage::FirstWrite),
+                at("b/sub/z.journal", Stage::FileSync),
+                at("b/sub", Stage::DirSync),
+                at("a", Stage::WalkMkdir),
+                at("", Stage::WalkSync),
+                at("a/sub", Stage::WalkMkdir),
+                at("a", Stage::WalkSync),
+                at("a/sub/w.journal", Stage::Create),
+                at("a/sub/w.journal", Stage::FirstWrite),
+                at("a/sub/w.journal", Stage::FileSync),
+                at("a/sub", Stage::DirSync),
+            ],
+            "a creation under the new name syncs its directories, one under the old name makes \
+             and syncs new ones"
+        );
+
+        // A copy the store made into a tree, which is renamed away and back.
+        let (_dir, store) = self::store();
+        write(&store, FROM, b"record");
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), TO);
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), TO);
+        done(store.rename_tree_no_replace("unusable", "moved"));
+        done(store.rename_tree_no_replace("moved", "unusable"));
+        let (seen, watching) = watch(&store, nothing);
+        let copied = copy_name(store.copy_aside(FROM, TO));
+        drop(watching);
+        assert_eq!(
+            copied,
+            numbered(2),
+            "a copy into a tree renamed away and back is made afresh"
+        );
+        assert!(
+            seen.take().contains(&at(&numbered(2), Stage::CopyCreate)),
+            "the copy is created"
+        );
+
+        // Off Unix a directory is not renamed while a handle is open on it
+        // or under it: the looks and the barrier keep none.
+        #[cfg(windows)]
+        {
+            let (_dir, store) = self::store();
+            drop(done(
+                store.create_exclusive("c/sub/x.journal", b"looked at"),
+            ));
+            assert!(
+                matches!(
+                    store.spelled("c"),
+                    Ok(Spelled::Listed {
+                        kind: file_identity::EntryKind3::Directory,
+                        ..
+                    })
+                ),
+                "the tree is listed at its name"
+            );
+            done(store.reprove_placed(Some("c"), &["d"]));
+            done(store.reprove_placed(Some("c/sub/x.journal"), &[]));
+            done(store.rename_tree_no_replace("c", "d"));
+        }
+    }
+
+    /// A directory of the store is never renamed onto a name that holds
+    /// anything: an empty directory, a directory with a file in it, a file
+    /// or a link there refuses the rename with nothing moved and no rename
+    /// issued; an empty directory made there after that look is refused by
+    /// the rename call itself; on a volume that folds case, another
+    /// spelling of the directory's own name refuses it with no rename
+    /// issued.
+    #[test]
+    fn a_store_tree_is_never_moved_onto_a_name_that_exists() {
+        // What each arm puts at the destination's name.
+        type Occupant = fn(&Path);
+        let common: [(&str, Occupant); 3] = [
+            ("an empty directory", |at| std::fs::create_dir(at).unwrap()),
+            ("a directory with a file in it", |at| {
+                std::fs::create_dir(at).unwrap();
+                std::fs::write(at.join("theirs"), b"theirs").unwrap();
+            }),
+            ("a file", |at| std::fs::write(at, b"theirs").unwrap()),
+        ];
+        #[cfg(unix)]
+        let link: [(&str, Occupant); 1] =
+            [("a link", |at| std::os::unix::fs::symlink("a", at).unwrap())];
+        #[cfg(not(unix))]
+        let link: [(&str, Occupant); 0] = [];
+        for (what, put) in common.into_iter().chain(link) {
+            let (dir, store) = store();
+            let records = dir.path().join("records");
+            drop(done(store.create_exclusive("a/x.journal", b"moved")));
+            put(&records.join("b"));
+            let before = (number_of(&records.join("a")), number_of(&records.join("b")));
+            let (seen, watching) = watch(&store, nothing);
+            let answer = store.rename_tree_no_replace("a", "b");
+            drop(watching);
+            assert!(
+                matches!(&answer, Outcome::NotDone(ChanError::PathAlreadyExists(name)) if name == "b"),
+                "a tree is not renamed onto {what}: {answer:?}"
+            );
+            assert_eq!(
+                (number_of(&records.join("a")), number_of(&records.join("b"))),
+                before,
+                "both names keep what they held ({what})"
+            );
+            assert!(
+                before.0.is_some() && before.1.is_some(),
+                "both names held an entry ({what})"
+            );
+            assert!(
+                !seen
+                    .take()
+                    .iter()
+                    .any(|(_, stage)| *stage == Stage::TreeRename),
+                "no rename is issued onto {what}"
+            );
+        }
+
+        // An empty directory made at the destination's name after the look,
+        // as the rename is issued: the rename call itself refuses it.
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        drop(done(store.create_exclusive("a/x.journal", b"moved")));
+        let source = number_of(&records.join("a"));
+        let made = Arc::new(Mutex::new(None));
+        let (target, taken) = (records.join("b"), Arc::clone(&made));
+        let (seen, watching) = watch(&store, move |rel, stage| {
+            if rel == "a" && stage == Stage::TreeRename {
+                std::fs::create_dir(&target)?;
+                *taken.lock().unwrap() = number_of(&target);
+            }
+            Ok(())
+        });
+        let answer = store.rename_tree_no_replace("a", "b");
+        drop(watching);
+        assert!(
+            matches!(&answer, Outcome::NotDone(ChanError::PathAlreadyExists(name)) if name == "b"),
+            "a tree is not renamed onto a directory made after the look: {answer:?}"
+        );
+        let made = *made.lock().unwrap();
+        assert!(
+            source.is_some() && made.is_some(),
+            "the tree and the directory made had numbers: {source:?} {made:?}"
+        );
+        assert_eq!(
+            (number_of(&records.join("a")), number_of(&records.join("b"))),
+            (source, made),
+            "the tree keeps its name and the destination's name keeps the directory made"
+        );
+        assert!(
+            seen.take().contains(&at("a", Stage::TreeRename)),
+            "the rename is issued"
+        );
+
+        let test = "a_store_tree_is_never_moved_onto_a_name_that_exists";
+        let Some(base) = crate::workspace::casefold_test_dir(test) else {
+            return;
+        };
+        let dir = tempfile::TempDir::new_in(&base).unwrap();
+        let records = dir.path().join("records");
+        let store = SidecarStore::open(records.clone(), dir.path(), 1 << 20).unwrap();
+        drop(done(store.create_exclusive("a/x.journal", b"moved")));
+        let number = number_of(&records.join("a"));
+        assert!(number.is_some(), "the tree has a number");
+        assert_eq!(
+            store.spelled("A").ok(),
+            number.map(|number| Spelled::Folded { number }),
+            "the other spelling answers for the directory"
+        );
+        let (seen, watching) = watch(&store, nothing);
+        let answer = store.rename_tree_no_replace("a", "A");
+        drop(watching);
+        assert!(
+            matches!(&answer, Outcome::NotDone(ChanError::PathAlreadyExists(name)) if name == "A"),
+            "a tree is not renamed onto another spelling of its own name: {answer:?}"
+        );
+        assert!(
+            !seen
+                .take()
+                .iter()
+                .any(|(_, stage)| *stage == Stage::TreeRename),
+            "no rename is issued onto another spelling of its own name"
+        );
+        assert_eq!(
+            store.spelled("a").ok(),
+            number.map(|number| Spelled::Listed {
+                number,
+                kind: file_identity::EntryKind3::Directory,
+            }),
+            "the tree keeps its name and its spelling"
         );
     }
 }

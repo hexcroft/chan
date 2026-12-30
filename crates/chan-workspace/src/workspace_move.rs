@@ -10,8 +10,8 @@ use crate::error::{ChanError, Result};
 use crate::file_identity::{dir_node, open_entry_at, EntryAt, FileJudgment, FileNumber, Opened};
 use crate::fs_ops::{self, map_cap_err, WriteFailure};
 use crate::move_intent::{
-    mint_id, Landed, LiveOwner, MoveIntent, MoveStore, OpenParts, PrivateRole, SourceImage,
-    Standing,
+    lineage_root, mint_id, Landed, LiveOwner, MoveIntent, MoveStore, OpenParts, PrivateRole,
+    SourceImage, Standing,
 };
 pub use crate::move_intent::{PartKind, SourceKind, SourceState};
 use crate::move_private::{
@@ -357,7 +357,12 @@ impl Workspace {
         match published {
             Ok(leg) => {
                 let SealedMove { open, _owner, .. } = sealed;
-                Ok(PublishedMove { open, leg, _owner })
+                Ok(PublishedMove {
+                    open,
+                    leg,
+                    root_installed: false,
+                    owner: _owner,
+                })
             }
             Err(LegFault::Unpublished(error)) => Err(MoveFault::Unpublished {
                 error,
@@ -816,14 +821,15 @@ struct Sealing {
 
 /// Everything a move carries beside its entry, as its caller found it: the
 /// document histories, the files the editor represents and the files of
-/// the editor store that go with them. It can also declare store entries
-/// renamed where they stand, and a name the root of the histories goes
-/// through on its way: no move carries either, and a manifest that
-/// declares one is refused. Every path is relative to the workspace root,
-/// or to the store's root for a store entry, spelled as it is stored;
-/// every `path` is the move's source or lies under it, and its `new_path`
-/// is the same path under the destination. Each list is sorted as a move
-/// record keeps it ([`MovePlan::read_sources`] says what is refused).
+/// the editor store that go with them, and whether the root of the
+/// histories goes through a name of the move's own on its way. It can
+/// also declare store entries renamed where they stand, which no move
+/// carries: a manifest that declares one is refused. Every path is
+/// relative to the workspace root, or to the store's root for a store
+/// entry, spelled as it is stored; every `path` is the move's source or
+/// lies under it, and its `new_path` is the same path under the
+/// destination. Each list is sorted as a move record keeps it
+/// ([`MovePlan::read_sources`] says what is refused).
 #[derive(Clone, Debug, Default)]
 pub struct MoveManifest {
     /// The document histories the move carries, sorted by `path`.
@@ -839,11 +845,17 @@ pub struct MoveManifest {
     /// and then by name. [`MovePlan::read_sources`] refuses a manifest
     /// that declares one.
     pub aliases: Vec<MoveAlias>,
-    /// A name declared for the root of the histories to go through
-    /// between its name at the source and its name at the destination:
-    /// one path component. [`MovePlan::read_sources`] refuses a manifest
-    /// that declares one.
-    pub lineage_tmp: Option<String>,
+    /// Whether the root of the histories goes through a name between its
+    /// name at the source and its name at the destination: the move's own
+    /// name in the editor store's `moves-tmp` directory, which its record
+    /// names as `moves-tmp/<intent id>-root` once the seal gives the move
+    /// its id. The root's two names must then be in one directory, as they
+    /// are for a change of the case of a name, and the manifest must
+    /// declare a history, in `lineages` or as a part that is a history's
+    /// record or tail: a move that declares none moves no root
+    /// ([`MovePlan::read_sources`] refuses a manifest that declares it
+    /// otherwise).
+    pub lineage_tmp: bool,
 }
 
 /// One document history a move carries.
@@ -986,10 +998,18 @@ impl MovePlan {
     /// path under the destination, a list out of its sequence or with a
     /// path twice, a history without a document as its source, a scene
     /// without a drawing as its source, an epoch or a name of the wrong
-    /// shape. It is also refused where a journal is carried without the
-    /// record of its document, and where it declares any store entry
-    /// renamed where it stands (`aliases`) or a name the root of the
-    /// histories goes through (`lineage_tmp`): no move carries either.
+    /// shape, a root of the histories declared to go through a name
+    /// between (`lineage_tmp`) whose two names, the directories of the
+    /// histories of the source and of the destination, are not in one
+    /// directory, or by a manifest that declares no history, neither in
+    /// `lineages` nor as a part that is a history's record or tail. The
+    /// name between is the move's own: the record built
+    /// here to be checked and measured names it for a placeholder id as
+    /// long as the id the seal mints, so the name counts in the measure
+    /// below as it does in the sealed record. It is also refused where a
+    /// journal is carried without the record of its document, and where
+    /// it declares any store entry renamed where it stands (`aliases`),
+    /// which no move carries.
     ///
     /// Then each represented file is observed once
     /// ([`Landed::observe`]): read whole, by its exact spelling, in the
@@ -1065,8 +1085,7 @@ impl MovePlan {
 
     /// Why `manifest` is refused by a rule a reader of a record does not
     /// ask, or `None`: a journal carried without its document's record,
-    /// any entry of the store declared as renamed where it stands, and a
-    /// name declared for the root of the histories to go through.
+    /// and any entry of the store declared as renamed where it stands.
     fn misplaced(manifest: &MoveManifest) -> Option<&'static str> {
         let of = |kind: PartKind| manifest.files.iter().filter(move |part| part.part == kind);
         let documents: std::collections::HashSet<&str> = of(PartKind::Document)
@@ -1077,12 +1096,6 @@ impl MovePlan {
         }
         if !manifest.aliases.is_empty() {
             return Some("it renames an entry of the store where it stands, which no move carries");
-        }
-        if manifest.lineage_tmp.is_some() {
-            return Some(
-                "it takes the root of its histories through a name on its way, which no move \
-                 carries",
-            );
         }
         None
     }
@@ -1440,13 +1453,19 @@ pub enum MoveLeg {
 /// ([`Workspace::publish_move`]), its open record still at its name. The
 /// value owns its move in this process as the sealed value did, for as
 /// long as it lives: dropping it leaves the move to recovery, with its
-/// entry at the destination and its record open.
+/// entry at the destination, its record open, and the root of its
+/// histories wherever [`install_root`](Self::install_root) left it.
 #[derive(Debug)]
 pub struct PublishedMove {
     /// The open record of the move, as its sealed value last wrote it.
     open: MoveIntent,
     leg: MoveLeg,
-    _owner: LiveOwner,
+    /// Whether [`install_root`](Self::install_root) answered `Done` in this
+    /// value.
+    root_installed: bool,
+    /// The value's hold on its move, in the set of the move store that
+    /// sealed it.
+    owner: LiveOwner,
 }
 
 impl PublishedMove {
@@ -1458,6 +1477,110 @@ impl PublishedMove {
     /// How the entry was taken to its destination.
     pub fn leg(&self) -> MoveLeg {
         self.leg
+    }
+
+    /// Take the root of the move's histories in the workspace's editor
+    /// store, the directory that holds the histories of the source's
+    /// documents, to the name of the destination's, through the name
+    /// between that the record declares where it declares one: the move's
+    /// own name in the store's `moves-tmp` directory,
+    /// `moves-tmp/<intent id>-root`, which no other entry of the store is
+    /// given, so each of the two renames takes the root from one directory
+    /// of the store to another.
+    ///
+    /// A move whose record declares no history, neither a moved lineage nor
+    /// a part that is a history's record or tail, moves no root: the call
+    /// looks at no name of the store and renames and removes nothing, and
+    /// whatever stands at the source's name and at the destination's is
+    /// left as it is. A history its caller did not declare stays at the
+    /// source's name.
+    ///
+    /// For a move that declares one, what the store holds at the two or
+    /// three names decides, looked at first by its directory's listing and
+    /// its number, so a name another spelling of the root answers for is
+    /// never taken for an entry of its own. The root at the source's name
+    /// is renamed, to the name between and then to the destination's, each
+    /// rename refusing a name that holds anything and followed by the syncs
+    /// of both of its directories (on Unix; off Unix a directory sync is no
+    /// call) and a look at both names; the first makes `moves-tmp` where it
+    /// is absent, and syncs the store's root that holds it (on Unix),
+    /// before it renames. Found at the name between, it is proved there
+    /// first and then renamed. Found at the destination's name, it is
+    /// proved there. Found at no name, the absence of each is made durable
+    /// on Unix. A root found where a rename would have put it is proved by
+    /// syncing its bytes where it is a file and the directory of every name
+    /// (on Unix; off Unix neither is synced), and by looking at the names
+    /// again, so a rename that an earlier call or process made, and whose
+    /// syncs failed or never ran, is `Done` only once those syncs ran in
+    /// this call. Where the root is at the source's name or the name
+    /// between and the destination's name holds another directory, a tree
+    /// of empty directories that the histories of a document once there
+    /// left, that tree is removed before the root is renamed onto the name,
+    /// each directory after every directory in it and each removal synced
+    /// in its directory (on Unix); a tree that holds anything but
+    /// directories refuses the root, with nothing removed. Nothing else is
+    /// deleted, and nothing is copied or replaced. The call takes no claim
+    /// on the move's records, since it writes none: this value is the
+    /// move's one owner in the process and the workspace lock keeps every
+    /// other process out. `workspace` must be the one whose move store
+    /// ([`Workspace::move_store`]) gave this value its move.
+    ///
+    /// `Done`: the move declares no history, or the root is at the
+    /// destination's name, or no name holds it, durably on Unix (off Unix a
+    /// directory sync is no call); every later call with that workspace
+    /// answers `Done` and does nothing. `NotDone`: the root was not moved
+    /// by this call, though empty directories at the destination's name
+    /// may have been removed, each removal synced: `workspace` is not the
+    /// one whose move store owns the move (nothing is read), the store
+    /// could not be opened or looked at, a rename or the first removal
+    /// failed with nothing renamed or removed, or what it holds fits no
+    /// move of the root (`ChanError::PathAlreadyExists`: two names hold an
+    /// entry, the destination's name holds a tree that is not empty
+    /// directories alone, one name holds what is neither a directory nor a
+    /// regular file, a regular file is at one of them while the names are
+    /// in more than one directory, or a name answers for an entry that no
+    /// name of the three holds). `Unknown`: a rename, a removal or a sync
+    /// this call made, or a rename it found in place, may not be durable;
+    /// the same call again settles it.
+    pub fn install_root(&mut self, workspace: &Workspace) -> Outcome<()> {
+        let owned = workspace.move_store.get();
+        if !owned.is_some_and(|store| self.owner.is_of(store)) {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "installing the histories of {}: the move is not owned by the move store of {}",
+                self.open.src(),
+                workspace.root().display()
+            )));
+        }
+        if self.root_installed {
+            return Outcome::Done(());
+        }
+        // A move that declares no history has no root to move: what stands
+        // at either name is not its.
+        if self.open.declares_history() {
+            let store = match workspace.editor_store() {
+                Ok(store) => store,
+                Err(error) => return Outcome::NotDone(error),
+            };
+            let folder = self.open.is_folder();
+            let roots = (
+                lineage_root(self.open.src(), folder),
+                lineage_root(self.open.dst(), folder),
+            );
+            let (from, to) = match roots {
+                (Ok(from), Ok(to)) => (from, to),
+                (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
+            };
+            match store.relocate(&from, self.open.lineage_tmp(), &to) {
+                Outcome::Done(()) => {}
+                other => return other,
+            }
+        }
+        if let Err(error) = move_point!(workspace.fs.root(), self.open.src(), RootInstalled) {
+            let context = format!("installing the histories of {}", self.open.src());
+            return Outcome::Unknown(ChanError::io_with_context(error, context));
+        }
+        self.root_installed = true;
+        Outcome::Done(())
     }
 }
 

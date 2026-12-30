@@ -3732,15 +3732,18 @@ fn reading_the_sources_writes_nothing_and_stale_evidence_is_refused() {
     );
 
     // A manifest that renames an entry of the store where it stands, or
-    // takes the root of the histories through a name: refused before
-    // anything is read.
+    // takes the root of the histories through a name between while the
+    // root's two names are in two directories or while it declares no
+    // history: refused before anything is read.
     let alias = MoveAlias {
         from: "v1/documents/notes/a.md.json".to_string(),
         to: "v1/documents/notes/b.md.json".to_string(),
         tmp: "a.md.moving".to_string(),
     };
+    let elsewhere = "papers/a.md";
     let renaming = [
         (
+            BESIDE,
             MoveManifest {
                 aliases: vec![alias],
                 ..carrying(FILE, BESIDE, None)
@@ -3748,16 +3751,27 @@ fn reading_the_sources_writes_nothing_and_stale_evidence_is_refused() {
             "where it stands",
         ),
         (
+            elsewhere,
             MoveManifest {
-                lineage_tmp: Some("a.md.moving".to_string()),
-                ..carrying(FILE, BESIDE, None)
+                lineage_tmp: true,
+                ..carrying(FILE, elsewhere, None)
             },
             "through a name on its way",
         ),
+        (
+            BESIDE,
+            MoveManifest {
+                lineage_tmp: true,
+                sources: carrying(FILE, BESIDE, None).sources,
+                ..MoveManifest::default()
+            },
+            "declares no history",
+        ),
     ];
-    for (manifest, why) in renaming {
+    for (to, manifest, why) in renaming {
         let f = fixture();
-        let plan = stable(&f, FILE, BESIDE);
+        std::fs::create_dir(f.disk().join("papers")).unwrap();
+        let plan = stable(&f, FILE, to);
         let log = move_hooks::log(&[f.root()]);
         let read = plan.read_sources(&f.workspace, manifest);
         assert!(
@@ -6500,4 +6514,1063 @@ fn a_sealed_move_unwinds_to_nothing_or_refuses() {
         (Vec::<String>::new(), Some(folder)),
         "no record is left, and the folder is at its source spelling"
     );
+}
+
+/// The root of the histories of the fixture's file in its store, the root
+/// of the histories of [`BESIDE`], the directory of the two, and the
+/// directory of the store where a root waits between its two renames.
+const ROOT: &str = "lineage/d/notes/f/a.md";
+const BESIDE_ROOT: &str = "lineage/d/notes/f/b.md";
+const ROOT_DIR: &str = "lineage/d/notes/f";
+const BETWEEN_DIR: &str = "moves-tmp";
+
+/// The fixture's file moved to `to` and published, its manifest declaring
+/// its history and whether the root of its histories goes through a name
+/// `between`.
+#[track_caller]
+fn published_to(f: &Fixture, to: &str, between: bool) -> PublishedMove {
+    let manifest = MoveManifest {
+        lineage_tmp: between,
+        ..carrying(FILE, to, None)
+    };
+    published_with(f, to, manifest)
+}
+
+/// The fixture's file moved to `to` and published, its manifest
+/// representing the file and declaring no history of it.
+#[track_caller]
+fn published_bare(f: &Fixture, to: &str) -> PublishedMove {
+    let manifest = MoveManifest {
+        sources: carrying(FILE, to, None).sources,
+        ..MoveManifest::default()
+    };
+    published_with(f, to, manifest)
+}
+
+/// The fixture's file moved to `to` with `manifest`, and published.
+#[track_caller]
+fn published_with(f: &Fixture, to: &str, manifest: MoveManifest) -> PublishedMove {
+    let plan = stable(f, FILE, to);
+    let evidence = plan
+        .read_sources(&f.workspace, manifest)
+        .unwrap_or_else(|error| panic!("reading the sources of {FILE}: {error}"));
+    let sealed = plan.seal(&f.workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("{FILE} was not sealed: {fault:?}"));
+    let published = f.workspace.publish_move(sealed);
+    published.unwrap_or_else(|fault| panic!("{FILE} was not published: {fault:?}"))
+}
+
+/// The name the root of the histories of `published` goes through where
+/// its manifest declares one: the move's own, in the store's
+/// [`BETWEEN_DIR`].
+fn root_between(published: &PublishedMove) -> String {
+    format!("{BETWEEN_DIR}/{}-root", published.intent().intent_id())
+}
+
+/// The names in the fixture's store's [`BETWEEN_DIR`], sorted, or `None`
+/// where that directory is not there.
+fn between_left(f: &Fixture) -> Option<Vec<String>> {
+    let dir = store_root(f).join(BETWEEN_DIR);
+    dir.is_dir().then(|| names_in(&dir))
+}
+
+/// Make the root of the histories of the fixture's file in its store, a
+/// directory holding a record, and answer its number.
+fn make_root(f: &Fixture) -> FileNumber {
+    let root = store_root(f).join(ROOT);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("record"), b"history").unwrap();
+    number_at_path(&root)
+}
+
+/// The number of what each of the store-relative `names` holds in the
+/// fixture's store.
+fn held_at(f: &Fixture, names: &[&str]) -> Vec<Option<FileNumber>> {
+    let store = store_root(f);
+    let held = names.iter().map(|name| number_or_none(&store.join(name)));
+    held.collect()
+}
+
+/// Every entry under the directory `top`, by its path below `top` and what
+/// it is: a directory, a file with its bytes or a link with its target,
+/// sorted; nothing is followed, and a directory that cannot be listed is
+/// named as one.
+fn tree_at(top: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![(top.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            found.push(format!("{rel}/ cannot be listed"));
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                found.push(format!("{rel}/ cannot be listed whole"));
+                continue;
+            };
+            let name = format!("{rel}/{}", entry.file_name().to_string_lossy());
+            let path = entry.path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {
+                    found.push(format!("{name}/"));
+                    pending.push((path, name));
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    found.push(format!("{name} -> {:?}", std::fs::read_link(&path).ok()));
+                }
+                Ok(_) => found.push(format!("{name} = {:?}", std::fs::read(&path).ok())),
+                Err(_) => found.push(format!("{name} is gone")),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The removals of empty directories and their syncs, as `log` holds them.
+fn prune_steps(log: &move_hooks::Log) -> Vec<(Point, String)> {
+    use crate::sidecar_store::stages::Stage;
+    let kept = |point: &Point| matches!(point, Point::Store(Stage::PruneRemove | Stage::PruneSync));
+    let entries = log.entries().into_iter();
+    entries.filter(|(point, _)| kept(point)).collect()
+}
+
+/// The barrier's stages, the root's renames and its install, as `log`
+/// holds them.
+fn root_steps(log: &move_hooks::Log) -> Vec<(Point, String)> {
+    use crate::sidecar_store::stages::Stage;
+    let kept = |point: &Point| {
+        matches!(
+            point,
+            Point::Store(
+                Stage::TreeRename | Stage::PlacedLook | Stage::PlacedSync | Stage::PlacedEnd
+            ) | Point::RootInstalled
+        )
+    };
+    let entries = log.entries().into_iter();
+    entries.filter(|(point, _)| kept(point)).collect()
+}
+
+#[test]
+fn a_lineage_root_resumes_from_its_intermediate() {
+    use crate::sidecar_store::stages::Stage;
+    let store = |stage: Stage, item: &str| (Point::Store(stage), item.to_string());
+
+    // The root goes through the move's own name in the store's
+    // `moves-tmp`, which is not there yet: the first rename makes it, and
+    // syncs the store's root, before it renames. An error at the second
+    // rename leaves the root at the name between, as a kill between the
+    // two renames does, and the same call again takes it on and leaves
+    // `moves-tmp` empty.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, true);
+    let tmp = root_between(&published);
+    let names = [ROOT, tmp.as_str(), BESIDE_ROOT];
+    let root = make_root(&f);
+    assert_eq!(between_left(&f), None, "no move has made `moves-tmp` yet");
+    let scope = store_root(&f);
+    let log = move_hooks::log(&[scope.as_path()]);
+    let failing = move_hooks::fail_at(&scope, &tmp, Point::Store(Stage::TreeRename), 1);
+    let answer = published.install_root(&f.workspace);
+    drop(failing);
+    let making = |point: &Point| {
+        matches!(
+            point,
+            Point::Store(Stage::WalkMkdir | Stage::WalkSync | Stage::TreeRename)
+        )
+    };
+    let entries = log.entries().into_iter();
+    let first: Vec<_> = entries.filter(|(point, _)| making(point)).take(3).collect();
+    drop(log);
+    assert_eq!(
+        first,
+        vec![
+            store(Stage::WalkMkdir, BETWEEN_DIR),
+            store(Stage::WalkSync, ""),
+            store(Stage::TreeRename, ROOT),
+        ],
+        "the first rename makes `moves-tmp` and syncs the store's root before it renames"
+    );
+    assert!(
+        matches!(answer, Outcome::Unknown(_)),
+        "a second rename not made after the first is uncertain: {answer:?}"
+    );
+    assert_eq!(held_at(&f, &names), [None, Some(root), None]);
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "the root at its name between is taken on: {answer:?}"
+    );
+    assert_eq!(
+        held_at(&f, &names),
+        [None, None, Some(root)],
+        "the root is at its destination's name alone"
+    );
+    assert_eq!(
+        between_left(&f),
+        Some(Vec::new()),
+        "`moves-tmp` is left empty"
+    );
+
+    // The root at the source, and at the destination's name a tree of
+    // directories with one file deep inside it, or on Unix a link in its
+    // place to an empty directory of the tree: nothing moves and nothing
+    // is removed.
+    let inside: &[&str] = if cfg!(unix) {
+        &["record", "link"]
+    } else {
+        &["record"]
+    };
+    for &inside in inside {
+        let f = fixture();
+        let mut published = published_to(&f, BESIDE, true);
+        let tmp = root_between(&published);
+        let names = [ROOT, tmp.as_str(), BESIDE_ROOT];
+        let root = make_root(&f);
+        let theirs = store_root(&f).join(BESIDE_ROOT);
+        for dir in ["a/b/c", "a/b/d/e", "x"] {
+            std::fs::create_dir_all(theirs.join(dir)).unwrap();
+        }
+        let deep = theirs.join("a/b").join(inside);
+        if inside == "link" {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("c", &deep).unwrap();
+        } else {
+            std::fs::write(&deep, b"their history").unwrap();
+        }
+        let number = number_at_path(&theirs);
+        let before = tree_at(&theirs);
+        let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+        let answer = published.install_root(&f.workspace);
+        assert!(
+            matches!(answer, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+            "a destination's name that holds a tree with a {inside} in it refuses the root: \
+             {answer:?}"
+        );
+        assert_eq!(
+            held_at(&f, &names),
+            [Some(root), None, Some(number)],
+            "nothing moved ({inside})"
+        );
+        assert_eq!(
+            tree_at(&theirs),
+            before,
+            "every directory of the tree and its {inside} are still there"
+        );
+        assert_eq!(
+            (root_steps(&log), prune_steps(&log)),
+            (Vec::new(), Vec::new()),
+            "no rename, no removal and no install ({inside})"
+        );
+        drop(log);
+    }
+
+    // A regular file at the destination's name, no other name holding
+    // anything, while the root goes through a name between: a regular file
+    // is renamed only within its directory, and the name between is in
+    // another, so no rename of the root put it there. The file is refused
+    // by its name, nothing is installed and nothing at the three names
+    // moves.
+    {
+        let f = fixture();
+        let mut published = published_to(&f, BESIDE, true);
+        let tmp = root_between(&published);
+        let names = [ROOT, tmp.as_str(), BESIDE_ROOT];
+        let store = store_root(&f);
+        std::fs::create_dir_all(store.join(ROOT_DIR)).unwrap();
+        std::fs::write(store.join(BESIDE_ROOT), b"their record").unwrap();
+        let number = number_at_path(&store.join(BESIDE_ROOT));
+        let log = move_hooks::log(&[f.root(), &store]);
+        let answer = published.install_root(&f.workspace);
+        let steps = (root_steps(&log), prune_steps(&log));
+        drop(log);
+        assert!(
+            matches!(
+                &answer,
+                Outcome::NotDone(ChanError::PathAlreadyExists(name)) if name == BESIDE_ROOT
+            ),
+            "a regular file at the destination's name is refused as the root: {answer:?}"
+        );
+        assert_eq!(
+            steps,
+            (Vec::new(), Vec::new()),
+            "no rename, no removal and no install of a regular file"
+        );
+        assert_eq!(
+            held_at(&f, &names),
+            [None, None, Some(number)],
+            "nothing at the three names moved"
+        );
+        assert_eq!(
+            std::fs::read(store.join(BESIDE_ROOT)).ok(),
+            Some(b"their record".to_vec()),
+            "the file at the destination's name holds what it held"
+        );
+    }
+
+    // A move that declares no history moves no root: a directory at the
+    // source's name and another at the destination's, one empty and one
+    // holding a file, are left as they are, and nothing of the store is
+    // reached before the install.
+    for full in [ROOT, BESIDE_ROOT] {
+        let f = fixture();
+        let mut published = published_bare(&f, BESIDE);
+        let store = store_root(&f);
+        for name in [ROOT, BESIDE_ROOT] {
+            std::fs::create_dir_all(store.join(name)).unwrap();
+        }
+        std::fs::write(store.join(full).join("record"), b"history").unwrap();
+        let names = [ROOT, BESIDE_ROOT];
+        let held = held_at(&f, &names);
+        let trees = names.map(|name| tree_at(&store.join(name)));
+        let log = move_hooks::log(&[f.root(), &store]);
+        let answer = published.install_root(&f.workspace);
+        assert!(
+            matches!(answer, Outcome::Done(())),
+            "a move that declares no history is done ({full} holds a file): {answer:?}"
+        );
+        assert_eq!(
+            log.entries(),
+            vec![(Point::RootInstalled, FILE.to_string())],
+            "nothing of the store is reached before the install ({full} holds a file)"
+        );
+        drop(log);
+        assert_eq!(
+            held_at(&f, &names),
+            held,
+            "both directories are at their names ({full} holds a file)"
+        );
+        assert_eq!(
+            names.map(|name| tree_at(&store.join(name))),
+            trees,
+            "and hold what they held ({full} holds a file)"
+        );
+    }
+
+    // The same for a change of the case of the name, with the histories of
+    // another document beside the source's name: they are where they were,
+    // byte for byte, and nothing of the store is reached.
+    #[cfg(unix)]
+    {
+        let f = fixture();
+        let fed = move_hooks::feed_case_only(f.root(), FILE);
+        let mut published = published_bare(&f, CASED);
+        drop(fed);
+        let store = store_root(&f);
+        let theirs = store.join(BESIDE_ROOT);
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("record"), b"their history").unwrap();
+        std::fs::write(theirs.join("tail"), b"their tail").unwrap();
+        let number = number_at_path(&theirs);
+        let before = tree_at(&theirs);
+        let log = move_hooks::log(&[f.root(), &store]);
+        let answer = published.install_root(&f.workspace);
+        assert!(
+            matches!(answer, Outcome::Done(())),
+            "a change of case that declares no history is done: {answer:?}"
+        );
+        assert_eq!(
+            log.entries(),
+            vec![(Point::RootInstalled, FILE.to_string())],
+            "nothing of the store is reached before the install of a change of case"
+        );
+        drop(log);
+        assert_eq!(
+            held_at(&f, &[ROOT, BESIDE_ROOT, "lineage/d/notes/f/A.md"]),
+            [None, Some(number), None],
+            "the neighbour's histories stay at their name"
+        );
+        assert_eq!(tree_at(&theirs), before, "and hold what they held");
+    }
+
+    // A root found at its destination's name, with or without a name
+    // between, after an error at the sync of the directory it entered: the
+    // call is uncertain until the barrier answers in a call of its own.
+    let arms = [
+        ("papers/a.md", false, "lineage/d/papers/f/a.md"),
+        (BESIDE, true, BESIDE_ROOT),
+    ];
+    for (to, between, at) in arms {
+        let f = fixture();
+        std::fs::create_dir(f.disk().join("papers")).unwrap();
+        let mut published = published_to(&f, to, between);
+        let tmp = root_between(&published);
+        let root = make_root(&f);
+        let parent = at.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let failing = move_hooks::fail_at(&store_root(&f), at, Point::Store(Stage::TreeToSync), 1);
+        let answer = published.install_root(&f.workspace);
+        drop(failing);
+        assert!(
+            matches!(answer, Outcome::Unknown(_)),
+            "a rename whose sync failed is uncertain ({to}): {answer:?}"
+        );
+        assert_eq!(number_or_none(&store_root(&f).join(at)), Some(root));
+        assert_eq!(number_or_none(&store_root(&f).join(ROOT)), None);
+
+        let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+        let failing =
+            move_hooks::fail_at(&store_root(&f), parent, Point::Store(Stage::PlacedSync), 1);
+        let answer = published.install_root(&f.workspace);
+        drop(failing);
+        assert!(
+            matches!(answer, Outcome::Unknown(_)),
+            "a root found in place whose barrier failed is uncertain again ({to}): {answer:?}"
+        );
+        let steps = root_steps(&log);
+        assert!(
+            !steps
+                .iter()
+                .any(|(point, _)| *point == Point::RootInstalled),
+            "nothing is installed before the barrier answers ({to}): {steps:?}"
+        );
+        drop(log);
+
+        let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+        let answer = published.install_root(&f.workspace);
+        assert!(
+            matches!(answer, Outcome::Done(())),
+            "the barrier answers ({to}): {answer:?}"
+        );
+        let mut looked = vec![at, ROOT];
+        if between {
+            looked.push(tmp.as_str());
+        }
+        let mut expected: Vec<(Point, String)> = Vec::new();
+        expected.extend(looked.iter().map(|name| store(Stage::PlacedLook, name)));
+        expected.push(store(Stage::PlacedSync, parent));
+        if parent != ROOT_DIR {
+            expected.push(store(Stage::PlacedSync, ROOT_DIR));
+        }
+        if between {
+            expected.push(store(Stage::PlacedSync, BETWEEN_DIR));
+        }
+        expected.extend(looked.iter().map(|name| store(Stage::PlacedEnd, name)));
+        expected.push((Point::RootInstalled, FILE.to_string()));
+        assert_eq!(
+            root_steps(&log),
+            expected,
+            "the barrier looks, syncs each directory and looks again before the install ({to})"
+        );
+        assert_eq!(number_or_none(&store_root(&f).join(at)), Some(root));
+    }
+
+    // A root left at the name between by an error at the first rename's
+    // sync: the second rename waits for the barrier, and the root then
+    // leaves `moves-tmp` empty.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, true);
+    let tmp = root_between(&published);
+    let names = [ROOT, tmp.as_str(), BESIDE_ROOT];
+    let root = make_root(&f);
+    let failing = move_hooks::fail_at(&store_root(&f), ROOT, Point::Store(Stage::TreeFromSync), 1);
+    let answer = published.install_root(&f.workspace);
+    drop(failing);
+    assert!(
+        matches!(answer, Outcome::Unknown(_)),
+        "a rename whose sync failed is uncertain: {answer:?}"
+    );
+    assert_eq!(held_at(&f, &names), [None, Some(root), None]);
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let failing = move_hooks::fail_at(
+        &store_root(&f),
+        ROOT_DIR,
+        Point::Store(Stage::PlacedSync),
+        1,
+    );
+    let answer = published.install_root(&f.workspace);
+    drop(failing);
+    assert!(
+        matches!(answer, Outcome::Unknown(_)),
+        "a root at its name between whose barrier failed is uncertain again: {answer:?}"
+    );
+    let steps = root_steps(&log);
+    assert!(
+        !steps.iter().any(|(point, _)| {
+            matches!(
+                point,
+                Point::Store(Stage::TreeRename) | Point::RootInstalled
+            )
+        }),
+        "the second rename is not issued before the barrier answers: {steps:?}"
+    );
+    drop(log);
+    assert_eq!(held_at(&f, &names), [None, Some(root), None]);
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "the barrier answers and the second rename is made: {answer:?}"
+    );
+    assert_eq!(held_at(&f, &names), [None, None, Some(root)]);
+    assert_eq!(
+        between_left(&f),
+        Some(Vec::new()),
+        "`moves-tmp` is left empty"
+    );
+
+    // No name holds the root: its absence is made durable, and the install
+    // is done once.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, false);
+    std::fs::create_dir_all(store_root(&f).join(ROOT_DIR)).unwrap();
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "a root at no name is done: {answer:?}"
+    );
+    assert_eq!(
+        root_steps(&log),
+        vec![
+            store(Stage::PlacedLook, ROOT),
+            store(Stage::PlacedLook, BESIDE_ROOT),
+            store(Stage::PlacedSync, ROOT_DIR),
+            store(Stage::PlacedEnd, ROOT),
+            store(Stage::PlacedEnd, BESIDE_ROOT),
+            (Point::RootInstalled, FILE.to_string()),
+        ],
+        "the directory of the two names is synced before the install"
+    );
+    drop(log);
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "an installed root is done again: {answer:?}"
+    );
+    assert_eq!(log.entries(), Vec::new(), "and nothing is reached");
+    drop(log);
+
+    // The store holds no directory of histories at all: the absence is
+    // made durable by syncing the deepest directory that exists, the
+    // store's own.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, false);
+    assert!(
+        std::fs::symlink_metadata(store_root(&f).join("lineage")).is_err(),
+        "the store holds no histories"
+    );
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "a root with no directory of histories is done: {answer:?}"
+    );
+    assert_eq!(
+        root_steps(&log),
+        vec![
+            store(Stage::PlacedLook, ROOT),
+            store(Stage::PlacedLook, BESIDE_ROOT),
+            store(Stage::PlacedSync, ""),
+            store(Stage::PlacedEnd, ROOT),
+            store(Stage::PlacedEnd, BESIDE_ROOT),
+            (Point::RootInstalled, FILE.to_string()),
+        ],
+        "the store's own directory is synced before the install"
+    );
+    drop(log);
+
+    // The first rename's call fails with nothing renamed: nothing moved,
+    // and the call is not done.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, true);
+    let tmp = root_between(&published);
+    let names = [ROOT, tmp.as_str(), BESIDE_ROOT];
+    let root = make_root(&f);
+    let failing = move_hooks::fail_at(&store_root(&f), ROOT, Point::Store(Stage::TreeRename), 1);
+    let answer = published.install_root(&f.workspace);
+    drop(failing);
+    assert!(
+        matches!(answer, Outcome::NotDone(_)),
+        "a first rename that failed with nothing renamed is not done: {answer:?}"
+    );
+    assert_eq!(
+        held_at(&f, &names),
+        [Some(root), None, None],
+        "the root is at its source"
+    );
+
+    // The first rename's call moves the root and then answers an error:
+    // the call is uncertain, and the same call again proves the root at
+    // the name between before it renames it on, leaving `moves-tmp` empty.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, true);
+    let tmp = root_between(&published);
+    let names = [ROOT, tmp.as_str(), BESIDE_ROOT];
+    let root = make_root(&f);
+    let scope = store_root(&f);
+    let parked = scope.join(&tmp);
+    let renames = AtomicUsize::new(0);
+    let moving = move_hooks::observe(move |reached| {
+        if reached.scope != scope
+            || reached.point != Point::Store(Stage::TreeRename)
+            || reached.item != ROOT
+            || renames.fetch_add(1, Ordering::SeqCst) != 0
+        {
+            return Ok(());
+        }
+        std::fs::rename(scope.join(ROOT), &parked)?;
+        Err(std::io::Error::other(
+            "a test's rename moved its entry and failed",
+        ))
+    });
+    let answer = published.install_root(&f.workspace);
+    drop(moving);
+    assert!(
+        matches!(answer, Outcome::Unknown(_)),
+        "a first rename that moved the root and failed is uncertain: {answer:?}"
+    );
+    assert_eq!(held_at(&f, &names), [None, Some(root), None]);
+    let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "the same call again is done: {answer:?}"
+    );
+    assert_eq!(
+        root_steps(&log),
+        vec![
+            store(Stage::PlacedLook, &tmp),
+            store(Stage::PlacedLook, ROOT),
+            store(Stage::PlacedSync, BETWEEN_DIR),
+            store(Stage::PlacedSync, ROOT_DIR),
+            store(Stage::PlacedEnd, &tmp),
+            store(Stage::PlacedEnd, ROOT),
+            store(Stage::TreeRename, &tmp),
+            (Point::RootInstalled, FILE.to_string()),
+        ],
+        "the root at the name between is proved there before it is renamed on"
+    );
+    drop(log);
+    assert_eq!(held_at(&f, &names), [None, None, Some(root)]);
+    assert_eq!(
+        between_left(&f),
+        Some(Vec::new()),
+        "`moves-tmp` is left empty"
+    );
+
+    // Handed a workspace whose move store does not own the move, the call
+    // refuses before it reaches anything; the owner's workspace installs.
+    let f = fixture();
+    let other = fixture();
+    let mut published = published_to(&f, BESIDE, false);
+    let names = [ROOT, BESIDE_ROOT];
+    let root = make_root(&f);
+    other.workspace.move_store().unwrap();
+    let log = move_hooks::log(&[f.root(), &store_root(&f), other.root(), &store_root(&other)]);
+    let answer = published.install_root(&other.workspace);
+    assert!(
+        matches!(answer, Outcome::NotDone(_)),
+        "another workspace's store is refused: {answer:?}"
+    );
+    assert_eq!(log.entries(), Vec::new(), "nothing is reached");
+    drop(log);
+    assert_eq!(held_at(&f, &names), [Some(root), None]);
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "the owner's workspace installs the root: {answer:?}"
+    );
+    assert_eq!(held_at(&f, &names), [None, Some(root)]);
+}
+
+/// A change of the case of a document's name whose source has no
+/// histories, its manifest declaring that the root of its histories goes
+/// through a name between, leaves the histories of another document beside
+/// the source's name where they are, byte for byte: the name between is
+/// the move's own, and no entry beside the root's two names is taken for
+/// it.
+#[cfg(unix)]
+#[test]
+fn a_lineage_root_never_takes_a_neighbours_histories() {
+    let f = fixture();
+    let fed = move_hooks::feed_case_only(f.root(), FILE);
+    let mut published = published_to(&f, CASED, true);
+    drop(fed);
+    let to = "lineage/d/notes/f/A.md";
+    let theirs = store_root(&f).join(BESIDE_ROOT);
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::write(theirs.join("record"), b"their history").unwrap();
+    std::fs::write(theirs.join("tail"), b"their tail").unwrap();
+    let number = number_at_path(&theirs);
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "a root at no name is done: {answer:?}"
+    );
+    assert_eq!(
+        held_at(&f, &[ROOT, BESIDE_ROOT, to]),
+        [None, Some(number), None],
+        "the neighbour's histories stay at their name, and the destination's name holds nothing"
+    );
+    let files: Vec<(String, Vec<u8>)> = names_in(&theirs)
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(theirs.join(&name)).unwrap_or_default();
+            (name, bytes)
+        })
+        .collect();
+    assert_eq!(
+        files,
+        vec![
+            ("record".to_string(), b"their history".to_vec()),
+            ("tail".to_string(), b"their tail".to_vec()),
+        ],
+        "the neighbour's files hold what they held"
+    );
+}
+
+#[test]
+fn a_lineage_root_clears_only_an_empty_tree_from_its_destination() {
+    use crate::sidecar_store::stages::Stage;
+
+    // The destination's name holds a tree of empty directories, as the
+    // histories of a document once there leave behind: each directory is
+    // removed after every directory in it, the directory it was in synced
+    // after each removal, and the root is then renamed onto the name, with
+    // or without a name between.
+    for between in [false, true] {
+        let f = fixture();
+        let mut published = published_to(&f, BESIDE, between);
+        let root = make_root(&f);
+        let store = store_root(&f);
+        let histories = tree_at(&store.join(ROOT));
+        let theirs = store.join(BESIDE_ROOT);
+        for dir in ["a/b/c", "a/d", "e"] {
+            std::fs::create_dir_all(theirs.join(dir)).unwrap();
+        }
+        let log = move_hooks::log(&[store.as_path()]);
+        let answer = published.install_root(&f.workspace);
+        let steps = prune_steps(&log);
+        drop(log);
+        assert!(
+            matches!(answer, Outcome::Done(())),
+            "a root renamed onto an emptied tree is done (between: {between}): {answer:?}"
+        );
+        assert_eq!(
+            held_at(&f, &[ROOT, BESIDE_ROOT]),
+            [None, Some(root)],
+            "the root is at the destination's name (between: {between})"
+        );
+        assert_eq!(
+            tree_at(&theirs),
+            histories,
+            "and holds its histories byte for byte (between: {between})"
+        );
+        let removed: Vec<&str> = steps
+            .iter()
+            .step_by(2)
+            .map(|(_, gone)| gone.as_str())
+            .collect();
+        let paired: Vec<(Point, String)> = removed
+            .iter()
+            .flat_map(|gone| {
+                let parent = gone.rsplit_once('/').map_or("", |(parent, _)| parent);
+                [
+                    (Point::Store(Stage::PruneRemove), gone.to_string()),
+                    (Point::Store(Stage::PruneSync), parent.to_string()),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            steps, paired,
+            "each removal is followed by the sync of the directory it was in (between: {between})"
+        );
+        let mut once: Vec<String> = removed.iter().map(|gone| gone.to_string()).collect();
+        once.sort();
+        let tree =
+            ["", "/a", "/a/b", "/a/b/c", "/a/d", "/e"].map(|dir| format!("{BESIDE_ROOT}{dir}"));
+        assert_eq!(
+            once, tree,
+            "every directory of the tree is removed once (between: {between})"
+        );
+        for (at, gone) in removed.iter().enumerate() {
+            let under = format!("{gone}/");
+            let later = removed[at + 1..]
+                .iter()
+                .find(|later| later.starts_with(&under));
+            assert_eq!(
+                later, None,
+                "{gone} is removed after every directory in it: {removed:?}"
+            );
+        }
+    }
+
+    // No other name holds the root while the destination's name holds a
+    // tree of empty directories: that tree is the root, found in place, and
+    // nothing is removed.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, true);
+    let store = store_root(&f);
+    let theirs = store.join(BESIDE_ROOT);
+    for dir in ["a/b", "c"] {
+        std::fs::create_dir_all(theirs.join(dir)).unwrap();
+    }
+    let number = number_at_path(&theirs);
+    let before = tree_at(&theirs);
+    let log = move_hooks::log(&[store.as_path()]);
+    let answer = published.install_root(&f.workspace);
+    let steps = prune_steps(&log);
+    drop(log);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "a tree at the destination's name alone is the root found in place: {answer:?}"
+    );
+    assert_eq!(steps, Vec::new(), "nothing is removed");
+    assert_eq!(
+        held_at(&f, &[ROOT, BESIDE_ROOT]),
+        [None, Some(number)],
+        "the tree is at the destination's name"
+    );
+    assert_eq!(
+        tree_at(&theirs),
+        before,
+        "every directory of it is still there"
+    );
+
+    // The walk goes 128 directories deep below the destination's name and
+    // no deeper: a chain of 128 is removed, and one of 129 refuses the
+    // root with nothing removed.
+    for (depth, cleared) in [(128, true), (129, false)] {
+        let f = fixture();
+        let mut published = published_to(&f, BESIDE, false);
+        let root = make_root(&f);
+        let theirs = store_root(&f).join(BESIDE_ROOT);
+        std::fs::create_dir_all(theirs.join(vec!["d"; depth].join("/"))).unwrap();
+        let number = number_at_path(&theirs);
+        let before = tree_at(&theirs);
+        let answer = published.install_root(&f.workspace);
+        if cleared {
+            assert!(
+                matches!(answer, Outcome::Done(())),
+                "a chain of {depth} empty directories is removed: {answer:?}"
+            );
+            assert_eq!(held_at(&f, &[ROOT, BESIDE_ROOT]), [None, Some(root)]);
+        } else {
+            assert!(
+                matches!(answer, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+                "a chain of {depth} empty directories refuses the root: {answer:?}"
+            );
+            assert_eq!(
+                held_at(&f, &[ROOT, BESIDE_ROOT]),
+                [Some(root), Some(number)],
+                "nothing moved past the cap"
+            );
+            assert_eq!(tree_at(&theirs), before, "nothing is removed past the cap");
+        }
+    }
+
+    // The walk that only reads takes a tree of 4,096 directories, its top
+    // counted, and no more. With 4,095 empty directories side by side in
+    // it the walk passes and the first removal is reached, made to fail so
+    // that the tree stays whole: 4,096 removals each with a sync are slow,
+    // and the smaller trees above pin a whole removal. With 4,096 the root
+    // is refused before any removal.
+    for (beside, cleared) in [(4_095, true), (4_096, false)] {
+        let f = fixture();
+        let mut published = published_to(&f, BESIDE, false);
+        let root = make_root(&f);
+        let store = store_root(&f);
+        let theirs = store.join(BESIDE_ROOT);
+        std::fs::create_dir_all(&theirs).unwrap();
+        for at in 0..beside {
+            std::fs::create_dir(theirs.join(format!("d{at}"))).unwrap();
+        }
+        let number = number_at_path(&theirs);
+        let before = tree_at(&theirs);
+        let removing = Point::Store(Stage::PruneRemove);
+        let failing = cleared.then(|| move_hooks::fail_at(&store, BESIDE_ROOT, removing, 1));
+        let log = move_hooks::log(&[store.as_path()]);
+        let answer = published.install_root(&f.workspace);
+        let steps = prune_steps(&log);
+        drop(log);
+        drop(failing);
+        let removed = steps
+            .iter()
+            .filter(|(point, _)| *point == Point::Store(Stage::PruneRemove))
+            .count();
+        let all = beside + 1;
+        if cleared {
+            assert!(
+                matches!(
+                    &answer,
+                    Outcome::NotDone(ChanError::Io(said))
+                        if said.contains("a test failed Store(PruneRemove)")
+                ),
+                "a tree of {all} empty directories passes the walk to a first removal that fails: {answer:?}"
+            );
+            assert_eq!(
+                (steps.len(), removed, held_at(&f, &[ROOT, BESIDE_ROOT])),
+                (1, 1, vec![Some(root), Some(number)]),
+                "one removal is reached and fails, and nothing moved ({all} directories)"
+            );
+            assert_eq!(
+                tree_at(&theirs),
+                before,
+                "every directory is still there after the first removal failed ({all} directories)"
+            );
+        } else {
+            assert!(
+                matches!(answer, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+                "a tree of {all} empty directories refuses the root: {answer:?}"
+            );
+            assert_eq!(
+                (removed, held_at(&f, &[ROOT, BESIDE_ROOT])),
+                (0, vec![Some(root), Some(number)]),
+                "nothing is removed and nothing moved past the cap"
+            );
+            assert_eq!(
+                tree_at(&theirs),
+                before,
+                "every directory is still there past the cap"
+            );
+        }
+    }
+
+    // A writer's temporary in an otherwise empty tree at the destination's
+    // name, which a listing of records would not show: the root is refused
+    // and nothing is removed.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, false);
+    let root = make_root(&f);
+    let store = store_root(&f);
+    let theirs = store.join(BESIDE_ROOT);
+    std::fs::create_dir_all(theirs.join("x/z")).unwrap();
+    std::fs::write(theirs.join("x/.chan-write-new-1a-0000000000000001"), b"").unwrap();
+    let number = number_at_path(&theirs);
+    let before = tree_at(&theirs);
+    let log = move_hooks::log(&[store.as_path()]);
+    let answer = published.install_root(&f.workspace);
+    let steps = prune_steps(&log);
+    drop(log);
+    assert!(
+        matches!(answer, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+        "a tree that holds a writer's temporary refuses the root: {answer:?}"
+    );
+    assert_eq!(
+        held_at(&f, &[ROOT, BESIDE_ROOT]),
+        [Some(root), Some(number)],
+        "nothing moved"
+    );
+    assert_eq!(
+        (tree_at(&theirs), steps),
+        (before, Vec::new()),
+        "nothing is removed from a tree that holds a writer's temporary"
+    );
+
+    // The root at the source, an empty directory at its name between and a
+    // tree of empty directories at the destination's name: two names hold
+    // an entry, and nothing is removed, neither at the name between nor at
+    // the destination's.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, true);
+    let tmp = root_between(&published);
+    let names = [ROOT, tmp.as_str(), BESIDE_ROOT];
+    make_root(&f);
+    let store = store_root(&f);
+    std::fs::create_dir_all(store.join(&tmp)).unwrap();
+    std::fs::create_dir_all(store.join(BESIDE_ROOT).join("a")).unwrap();
+    let held = held_at(&f, &names);
+    let trees = names.map(|name| tree_at(&store.join(name)));
+    let log = move_hooks::log(&[store.as_path()]);
+    let answer = published.install_root(&f.workspace);
+    let steps = (root_steps(&log), prune_steps(&log));
+    drop(log);
+    assert!(
+        matches!(answer, Outcome::NotDone(ChanError::PathAlreadyExists(_))),
+        "a root at its source and a directory at its name between are refused: {answer:?}"
+    );
+    assert_eq!(
+        steps,
+        (Vec::new(), Vec::new()),
+        "no rename, no removal and no install"
+    );
+    assert_eq!(held_at(&f, &names), held, "every name holds what it held");
+    assert_eq!(
+        names.map(|name| tree_at(&store.join(name))),
+        trees,
+        "and every tree is whole"
+    );
+
+    // The first removal fails, before anything is removed: the call is not
+    // done, the tree is whole and the root at its source. The same call
+    // again removes the tree and installs the root.
+    let f = fixture();
+    let mut published = published_to(&f, BESIDE, false);
+    let root = make_root(&f);
+    let store = store_root(&f);
+    let histories = tree_at(&store.join(ROOT));
+    let theirs = store.join(BESIDE_ROOT);
+    for dir in ["a/b", "c"] {
+        std::fs::create_dir_all(theirs.join(dir)).unwrap();
+    }
+    let number = number_at_path(&theirs);
+    let before = tree_at(&theirs);
+    let removing = Point::Store(Stage::PruneRemove);
+    let failing = move_hooks::fail_at(&store, BESIDE_ROOT, removing, 1);
+    let answer = published.install_root(&f.workspace);
+    drop(failing);
+    assert!(
+        matches!(answer, Outcome::NotDone(_)),
+        "a first removal that failed is not done: {answer:?}"
+    );
+    assert_eq!(
+        held_at(&f, &[ROOT, BESIDE_ROOT]),
+        [Some(root), Some(number)],
+        "the root is at its source after a first removal that failed"
+    );
+    assert_eq!(
+        tree_at(&theirs),
+        before,
+        "every directory of the tree is still there after a first removal that failed"
+    );
+    let answer = published.install_root(&f.workspace);
+    assert!(
+        matches!(answer, Outcome::Done(())),
+        "the same call again after a first removal that failed is done: {answer:?}"
+    );
+    assert_eq!(
+        (held_at(&f, &[ROOT, BESIDE_ROOT]), tree_at(&theirs)),
+        (vec![None, Some(root)], histories),
+        "the root is at the destination's name with its histories byte for byte"
+    );
+
+    // A removal is made, and then the sync of the directory it was in, or
+    // the next removal, fails: the call is uncertain with the root at its
+    // source. The same call again removes what is left of the tree and
+    // installs the root.
+    for (stage, nth) in [(Stage::PruneSync, 1), (Stage::PruneRemove, 2)] {
+        let f = fixture();
+        let mut published = published_to(&f, BESIDE, false);
+        let root = make_root(&f);
+        let store = store_root(&f);
+        let histories = tree_at(&store.join(ROOT));
+        let theirs = store.join(BESIDE_ROOT);
+        for dir in ["a/b", "c"] {
+            std::fs::create_dir_all(theirs.join(dir)).unwrap();
+        }
+        let number = number_at_path(&theirs);
+        let before = tree_at(&theirs);
+        let failing = move_hooks::fail_at(&store, BESIDE_ROOT, Point::Store(stage), nth);
+        let answer = published.install_root(&f.workspace);
+        drop(failing);
+        assert!(
+            matches!(answer, Outcome::Unknown(_)),
+            "a {stage:?} that failed after a removal is uncertain: {answer:?}"
+        );
+        assert_eq!(
+            (held_at(&f, &[ROOT, BESIDE_ROOT]), tree_at(&theirs).len()),
+            (vec![Some(root), Some(number)], before.len() - 1),
+            "one directory of the tree is removed and the root is at its source ({stage:?})"
+        );
+        let answer = published.install_root(&f.workspace);
+        assert!(
+            matches!(answer, Outcome::Done(())),
+            "the same call again after a {stage:?} that failed is done: {answer:?}"
+        );
+        assert_eq!(
+            (held_at(&f, &[ROOT, BESIDE_ROOT]), tree_at(&theirs)),
+            (vec![None, Some(root)], histories),
+            "the root is at the destination's name with its histories byte for byte ({stage:?})"
+        );
+    }
 }

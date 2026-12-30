@@ -23,7 +23,7 @@ const OPEN_EXT4: &str = r#"{"format":1,"intent_id":"101112131415161718191a1b1c1d
 const OPEN_BTRFS: &str = r#"{"format":1,"intent_id":"202122232425262728292a2b2c2d2e2f","order":"15","src":"notes","dst":"archive","kind":"dir","src_identity":{"fs":"btrfs","root_dev":"38","root_ino":"256","dev":"38","ino":"257","volume":{"fsid":["3405691582","4277009102"],"uuid":null},"subvol":"256"},"parents":{"src":{"dev":"38","id":"256"},"dst":{"dev":"38","id":"256"}},"case_only":false,"private_leaf":".chan-write-new-2b-0000000000000001","probe_leaf":".chan-write-new-2b-0000000000000002","placeholder":{"dev":"38","id":"300"},"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":{"id":"258","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03","version":"3"}}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"clean","dev":"38","id":"258","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","kind":"drawing","state":"clean","dev":"38","id":"259","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"}],"files":[{"path":"notes/a.md","new_path":"archive/a.md","part":"document","before":{"len":"38","sha256":"3a7848ccf9b880e1c0cde3ef9d476d298487b7bb4aefb139efa3e6b2b0e4c019"},"after":{"len":"40","sha256":"98ab54c65ff74a971fdec3ef6593864e8cd59c1f6e2ff6bb27e02ea74b31b7d7"},"old_token":"\"notes/a.md\""},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","part":"scene","before":{"len":"43","sha256":"b154844307a60e0e699cbc26442cf64367ffe6343502d16281894ceb5901cfa2"},"after":{"len":"45","sha256":"583e3a11dbea971e1ab85728ea3608f43ae16cbcdb90f4622c7f43d082b80307"},"old_token":"\"notes/b.excalidraw\""}],"installed":true,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"371d41cdbc5d043e69fa1cbd62f1bbe2e34ea98d4d23e152cdd6539e7b26c31c"}"#;
 
 /// A change of a folder's case on apfs: a volume named by its uuid, a spare name, a name beside, and the store's own renames.
-const OPEN_APFS: &str = r#"{"format":1,"intent_id":"303132333435363738393a3b3c3d3e3f","order":"16","src":"notes","dst":"Notes","kind":"dir","src_identity":{"fs":"apfs","root_dev":"16777234","root_ino":"2","dev":"16777234","ino":"8650131","volume":{"fsid":null,"uuid":"3f2504e0-4f89-11d3-9a0c-0305e82c3301"},"subvol":null},"parents":{"src":{"dev":"16777234","id":"2"},"dst":{"dev":"16777234","id":"2"}},"case_only":true,"private_leaf":null,"probe_leaf":null,"placeholder":null,"case_spare":{"leaf":".chan-write-new-2a-0000000000000003","witness":{"dev":"16777234","id":"8650200"}},"beside":"notes copy","lineage_tmp":"notes.moving","aliases":[{"from":"lineage/notes","to":"lineage/Notes","tmp":"notes.alias"},{"from":"v1/documents/notes","to":"v1/documents/Notes","tmp":"notes.alias"},{"from":"v1/scenes/notes","to":"v1/scenes/Notes","tmp":"notes.alias"}],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"Notes/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"Notes/a.md","kind":"document","state":"dirty","dev":"16777234","id":"8650132","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"Notes/b.excalidraw","kind":"drawing","state":"clean","dev":"16777234","id":"8650133","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"}],"files":[{"path":"notes/a.md","new_path":"Notes/a.md","part":"lineage","before":{"len":"61","sha256":"bb1420d3a3ebb7082782253989d957b73188ce5ad250c9e1234bdb780d11e12a"},"after":{"len":"61","sha256":"bb1420d3a3ebb7082782253989d957b73188ce5ad250c9e1234bdb780d11e12a"},"old_token":null},{"path":"notes/b.excalidraw","new_path":"Notes/b.excalidraw","part":"scene","before":{"len":"43","sha256":"b154844307a60e0e699cbc26442cf64367ffe6343502d16281894ceb5901cfa2"},"after":{"len":"43","sha256":"b154844307a60e0e699cbc26442cf64367ffe6343502d16281894ceb5901cfa2"},"old_token":"\"notes/b.excalidraw\""}],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"579313b18accc5e56b8f110a31aa3c107a8fb45b22ff16db0d458070e50a7ca4"}"#;
+const OPEN_APFS: &str = r#"{"format":1,"intent_id":"303132333435363738393a3b3c3d3e3f","order":"16","src":"notes","dst":"Notes","kind":"dir","src_identity":{"fs":"apfs","root_dev":"16777234","root_ino":"2","dev":"16777234","ino":"8650131","volume":{"fsid":null,"uuid":"3f2504e0-4f89-11d3-9a0c-0305e82c3301"},"subvol":null},"parents":{"src":{"dev":"16777234","id":"2"},"dst":{"dev":"16777234","id":"2"}},"case_only":true,"private_leaf":null,"probe_leaf":null,"placeholder":null,"case_spare":{"leaf":".chan-write-new-2a-0000000000000003","witness":{"dev":"16777234","id":"8650200"}},"beside":"notes copy","lineage_tmp":"moves-tmp/303132333435363738393a3b3c3d3e3f-root","aliases":[{"from":"lineage/notes","to":"lineage/Notes","tmp":"notes.alias"},{"from":"v1/documents/notes","to":"v1/documents/Notes","tmp":"notes.alias"},{"from":"v1/scenes/notes","to":"v1/scenes/Notes","tmp":"notes.alias"}],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"Notes/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"Notes/a.md","kind":"document","state":"dirty","dev":"16777234","id":"8650132","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"Notes/b.excalidraw","kind":"drawing","state":"clean","dev":"16777234","id":"8650133","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"}],"files":[{"path":"notes/a.md","new_path":"Notes/a.md","part":"lineage","before":{"len":"61","sha256":"bb1420d3a3ebb7082782253989d957b73188ce5ad250c9e1234bdb780d11e12a"},"after":{"len":"61","sha256":"bb1420d3a3ebb7082782253989d957b73188ce5ad250c9e1234bdb780d11e12a"},"old_token":null},{"path":"notes/b.excalidraw","new_path":"Notes/b.excalidraw","part":"scene","before":{"len":"43","sha256":"b154844307a60e0e699cbc26442cf64367ffe6343502d16281894ceb5901cfa2"},"after":{"len":"43","sha256":"b154844307a60e0e699cbc26442cf64367ffe6343502d16281894ceb5901cfa2"},"old_token":"\"notes/b.excalidraw\""}],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"5035ce84a70a54ce4a6f4675b8031fd5167f96e80d1a2ea2e360a606e7c8b4ae"}"#;
 
 /// The same folder on ntfs: the other shape of identity, every device null and every file id 128 bits.
 const OPEN_NTFS: &str = r#"{"format":1,"intent_id":"404142434445464748494a4b4c4d4e4f","order":"17","src":"notes","dst":"archive","kind":"dir","src_identity":{"fs":"ntfs","volume_guid":"8e1d7f2a-3b4c-4d5e-9f60-718293a4b5c6","serial":"2882400001","root_id":"00000000000000000005000000000005","id":"000000000000000000070000000a11ce"},"parents":{"src":{"dev":null,"id":"00000000000000000005000000000005"},"dst":{"dev":null,"id":"00000000000000000005000000000005"}},"case_only":false,"private_leaf":null,"probe_leaf":null,"placeholder":null,"case_spare":null,"beside":null,"lineage_tmp":null,"aliases":[],"moved_lineages":[{"path":"notes/a.md","epoch":"00112233445566778899aabbccddeeff","new_path":"archive/a.md","landed":null}],"sources":[{"path":"notes/a.md","new_path":"archive/a.md","kind":"document","state":"dirty","dev":null,"id":"000000000000000000080000000b0b01","len":"6","sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","kind":"drawing","state":"clean","dev":null,"id":"000000000000000000090000000d0d02","len":"22","sha256":"1abe42bcf65c47c24f4ec8170e3c0c9a788d94ad348969cfd3a214f3e6efc8f2"}],"files":[{"path":"notes/a.md","new_path":"archive/a.md","part":"journal","before":{"len":"9","sha256":"9c015ac18bb70481f467bb1fadb4f9e6ee93a1c093f15839bb55b425d7cea994"},"after":{"len":"9","sha256":"9c015ac18bb70481f467bb1fadb4f9e6ee93a1c093f15839bb55b425d7cea994"},"old_token":null},{"path":"notes/b.excalidraw","new_path":"archive/b.excalidraw","part":"scene","before":{"len":"43","sha256":"b154844307a60e0e699cbc26442cf64367ffe6343502d16281894ceb5901cfa2"},"after":{"len":"45","sha256":"583e3a11dbea971e1ab85728ea3608f43ae16cbcdb90f4622c7f43d082b80307"},"old_token":"\"notes/b.excalidraw\""}],"installed":false,"state":"Open","created_at":"1798400000000","completed_at":null,"sha256":"fb8e2c8a940710a8632df3bb49a8a85e1b025bcbc89fc697bdbbfed54381959f"}"#;
@@ -502,6 +502,21 @@ fn move_intents_encode_in_declared_key_sequence_with_null_uuid() {
     );
 }
 
+/// Why a record is refused whose histories' root goes through a name that
+/// is not its move's own.
+const BETWEEN_ITS_OWN: &str =
+    "the root of its histories goes through a name on its way that is not its move's own";
+
+/// Why a record is refused whose histories' root goes through a name while
+/// the root's two names are in two directories.
+const BETWEEN_TWO_DIRECTORIES: &str = "the root of its histories goes through a name on its way \
+                                       while its two names are in two directories";
+
+/// Why a record is refused whose histories' root goes through a name while
+/// its move declares no history.
+const BETWEEN_NO_HISTORY: &str = "the root of its histories goes through a name on its way \
+                                  while its move declares no history";
+
 /// A record is refused for a key it does not have, a key given twice, keys
 /// in another sequence, a value or a digest that is not the other's, and
 /// white space; a file holding such bytes at a record's name is named as
@@ -784,9 +799,66 @@ fn move_intents_refuse_unknown_duplicate_misplaced_or_rehashed_keys() {
             "a name beside or between is not one path component",
         ),
         (
+            "a store name between beside the histories' two names",
+            refused(OPEN_APFS, |wire| {
+                wire.lineage_tmp = Some("notes.moving".to_string())
+            }),
+            BETWEEN_ITS_OWN,
+        ),
+        (
+            "a store name between that is another move's",
+            refused(OPEN_APFS, |wire| {
+                wire.lineage_tmp = Some(format!("moves-tmp/{OPEN_FILE_ID}-root"))
+            }),
+            BETWEEN_ITS_OWN,
+        ),
+        (
             "a store name between that climbs",
             refused(OPEN_APFS, |wire| wire.lineage_tmp = Some("..".to_string())),
-            "a name beside or between is not one path component",
+            BETWEEN_ITS_OWN,
+        ),
+        (
+            "a store name between for histories in two directories",
+            refused(OPEN_FILE, |wire| {
+                wire.lineage_tmp = Some(format!("moves-tmp/{OPEN_FILE_ID}-root"))
+            }),
+            BETWEEN_TWO_DIRECTORIES,
+        ),
+        (
+            "a store name between that is the source's histories' own",
+            refused(OPEN_APFS, |wire| {
+                wire.lineage_tmp = Some("lineage/d/notes".to_string())
+            }),
+            BETWEEN_ITS_OWN,
+        ),
+        (
+            "a store name between that is the destination's histories' own",
+            refused(OPEN_APFS, |wire| {
+                wire.lineage_tmp = Some("lineage/d/Notes".to_string())
+            }),
+            BETWEEN_ITS_OWN,
+        ),
+        (
+            "a store name between for a move that declares no history",
+            refused(OPEN_APFS, |wire| {
+                wire.moved_lineages.clear();
+                let history =
+                    |part: &PartWire| matches!(part.part, PartKind::Lineage | PartKind::Tail);
+                wire.files.retain(|part| !history(part));
+            }),
+            BETWEEN_NO_HISTORY,
+        ),
+        (
+            "a store name between for a move whose one part of a history is made a document's",
+            refused(OPEN_APFS, |wire| {
+                wire.moved_lineages.clear();
+                let part = wire
+                    .files
+                    .iter_mut()
+                    .find(|part| part.part == PartKind::Lineage);
+                part.expect("the golden record has a history's part").part = PartKind::Document;
+            }),
+            BETWEEN_NO_HISTORY,
         ),
         (
             "an alias through no name",
@@ -870,6 +942,13 @@ fn move_intents_refuse_unknown_duplicate_misplaced_or_rehashed_keys() {
         (
             "a done record with a name beside",
             refused(DONE, |wire| wire.beside = Some("notes copy".to_string())),
+            "a done record names a private entry",
+        ),
+        (
+            "a done record with a store name between",
+            refused(DONE, |wire| {
+                wire.lineage_tmp = Some(format!("moves-tmp/{DONE_ID}-root"))
+            }),
             "a done record names a private entry",
         ),
         (
@@ -980,6 +1059,24 @@ fn move_intents_refuse_unknown_duplicate_misplaced_or_rehashed_keys() {
     ];
     for (which, refused, why) in rules {
         assert_eq!(refused, Some(why), "{which}");
+    }
+
+    // A part that is a history's record or tail declares a history on its
+    // own: with no moved lineage, the record still goes through its store
+    // name between.
+    for kind in [PartKind::Lineage, PartKind::Tail] {
+        let decoded = refused(OPEN_APFS, |wire| {
+            wire.moved_lineages.clear();
+            let part = wire
+                .files
+                .iter_mut()
+                .find(|part| part.part == PartKind::Lineage);
+            part.expect("the golden record has a history's part").part = kind;
+        });
+        assert_eq!(
+            decoded, None,
+            "a store name between for a move whose one history is a part of kind {kind:?}"
+        );
     }
 
     let beside = refused_held(HELD_DEBT, |wire| {
