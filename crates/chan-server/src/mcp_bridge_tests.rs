@@ -280,10 +280,7 @@ impl Tenant {
             self.artifacts.tasks.shutdown().await;
         }
         drop(self.artifacts.mcp_bridge.take());
-        if let Some(cell) = self.artifacts.state.workspace_cell.write().await.take() {
-            cell.indexer.cancel();
-            cell.workspace.stop_open_recovery();
-        }
+        self.artifacts.state.workspace.test_cell().clear().await;
     }
 }
 
@@ -806,7 +803,7 @@ async fn tenant_start_loads_recoveries_beside_a_held_cell_before_a_close_can_hol
             panic!("a standalone tenant's close scope");
         };
         let editors = Arc::clone(editors);
-        let held = Arc::clone(&state.workspace_cell).write_owned().await;
+        let held = state.workspace.test_cell().write_owned().await;
         let none_at_start = editors.cell().is_none();
         start_release.send(()).unwrap();
         let mut built = None;

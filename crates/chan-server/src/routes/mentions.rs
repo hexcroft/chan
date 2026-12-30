@@ -126,7 +126,7 @@ mod tests {
     async fn workspace_contention_returns_retryable_service_unavailable() {
         let state = make_test_state(false);
         let handler_state = state.clone();
-        let workspace_cell = state.workspace_cell.clone();
+        let workspace_cell = state.workspace.test_cell();
         let (writer_ready_tx, writer_ready_rx) = std::sync::mpsc::sync_channel(0);
         let (release_writer_tx, release_writer_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {

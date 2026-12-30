@@ -216,11 +216,13 @@ impl ControlAdapter {
 #[cfg(all(test, unix))]
 impl ControlAdapter {
     /// An adapter over a tenant of its own around `cell`, for a test that
-    /// holds a bare cell: an open gate, registries of its own, no host, the
-    /// root of the workspace the cell holds now (none for an empty or a
-    /// held cell), and a library that lists no workspace, opened over a
-    /// registry file that does not exist and is never written.
-    pub(crate) fn test_over_cell(cell: Arc<super::WorkspaceCellLock>) -> Self {
+    /// holds a cell of its own ([`super::TestCell`]): an open gate,
+    /// registries of its own, no host, the root of the workspace the cell
+    /// holds now (none for an empty or a held cell), and a library that
+    /// lists no workspace, opened over a registry file that does not exist
+    /// and is never written.
+    pub(crate) fn test_over_cell(cell: super::TestCell) -> Self {
+        let cell = cell.0;
         let gate = super::PathGate::enabled();
         let root = cell
             .try_read()
@@ -259,8 +261,8 @@ impl ControlAdapter {
 
     /// The cell of the adapter's tenant, for a test that builds a state
     /// over it or reads its workspace back.
-    pub(crate) fn test_cell(&self) -> Arc<super::WorkspaceCellLock> {
-        Arc::clone(&self.tenant.cell)
+    pub(crate) fn test_cell(&self) -> super::TestCell {
+        self.tenant.test_cell()
     }
 }
 

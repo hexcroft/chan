@@ -41,7 +41,7 @@ impl Rig {
         };
         let caller = create("caller");
         let target = create("target");
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let (events, frames) = broadcast::channel(64);
         ctx.events_tx = events;
         ctx.terminal_registry.set(registry.clone()).unwrap();

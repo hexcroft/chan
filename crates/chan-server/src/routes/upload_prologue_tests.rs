@@ -180,7 +180,7 @@ async fn silent_arm(kind: &str, silence: Silence, tracking: bool, cancelling: bo
     );
     assert_eq!(workspace.strong_count(), 1, "no workspace pin");
     assert!(
-        state.workspace_cell.try_write().is_ok(),
+        state.workspace.test_cell().is_free(),
         "no workspace cell lock"
     );
     if cancelling {
@@ -224,7 +224,7 @@ async fn silent_arm(kind: &str, silence: Silence, tracking: bool, cancelling: bo
         (0, 0)
     );
     assert_eq!(workspace.strong_count(), 1);
-    assert!(state.workspace_cell.try_write().is_ok());
+    assert!(state.workspace.test_cell().is_free());
     assert_eq!(entries(&root), before, "no target or temporary file");
     tokio::time::resume();
     if cancelling {
@@ -716,7 +716,7 @@ async fn a_silent_socket_gets_408_before_sending_another_byte() {
         (0, 0)
     );
     assert_eq!(workspace.strong_count(), 1);
-    assert!(state.workspace_cell.try_write().is_ok());
+    assert!(state.workspace.test_cell().is_free());
     assert_eq!(entries(root.path()), before);
     let captured = std::mem::take(&mut *events.lock().unwrap());
     assert_eq!(with_message(&captured, "socket-capture-control").len(), 1);

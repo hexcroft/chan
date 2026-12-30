@@ -1511,19 +1511,9 @@ mod tenant_builder_tests {
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
         );
         assert_ne!(terminal_app.state.token, workspace_app.state.token);
-        assert!(workspace_app
-            .state
-            .workspace_cell
-            .try_read()
-            .unwrap()
-            .is_some());
-        assert!(terminal_app
-            .state
-            .workspace_cell
-            .try_read()
-            .unwrap()
-            .is_none());
-        assert!(files_app.state.workspace_cell.try_read().unwrap().is_none());
+        assert!(!workspace_app.state.workspace.test_cell().is_empty());
+        assert!(terminal_app.state.workspace.test_cell().is_empty());
+        assert!(files_app.state.workspace.test_cell().is_empty());
         // Only the durable terminal carries its session store and the Files
         // surface, and the surface follows the platform gate the builder
         // applies.

@@ -484,14 +484,12 @@ mod tests {
         assert_eq!(resolutions(&tree), 0, "a link is no path to resolve");
     }
 
-    /// `state` served by `host`: its tenant's scope names the host, and so
-    /// does the scope the state holds beside it.
+    /// `state` served by `host`: its tenant's scope names the host.
     #[cfg(unix)]
     fn hosted(state: &mut Arc<AppState>, host: &Arc<dyn chan_library::HostControl>) {
         let scope = chan_library::UnserveScope::Host(Arc::downgrade(host));
         let state = Arc::get_mut(state).expect("the fixture's state is not shared yet");
-        state.workspace = state.workspace.test_with_scope(scope.clone());
-        state.unserve = scope;
+        state.workspace = state.workspace.test_with_scope(scope);
     }
 
     /// An open of a path outside the workspace takes the host arm and asks

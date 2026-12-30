@@ -1801,14 +1801,44 @@ impl TenantWorkspace {
 
 #[cfg(test)]
 impl TenantWorkspace {
-    /// This tenant over `cell` in place of its own, every other part shared:
-    /// what a test state takes when it swaps its cell for one it built, so
-    /// its two views of the cell stay one.
-    pub(crate) fn test_with_cell(&self, cell: Arc<WorkspaceCellLock>) -> Self {
+    /// A test state's tenant over `root`, a row of `library`: an empty cell,
+    /// a gate open at once, as a tenant's opens once its records are loaded,
+    /// registries of its own over that gate, no provisional folder, no
+    /// reopen owed and no host.
+    pub(crate) fn test_empty(library: Library, root: PathBuf) -> Self {
+        let gate = PathGate::enabled();
         Self {
-            cell,
+            cell: Arc::default(),
+            root,
+            library,
+            docs: Arc::new(doc_sessions::DocRegistry::with_gate(Arc::clone(&gate))),
+            scenes: Arc::new(scene_sessions::SceneRegistry::with_gate(Arc::clone(&gate))),
+            gate,
+            provisional: Arc::default(),
+            reopen_owed: Arc::default(),
+            scope: chan_library::UnserveScope::Unsupported,
+        }
+    }
+
+    /// This tenant over `cell` in place of its own, every other part shared:
+    /// what a test state takes to share the cell of a tenant a test built
+    /// apart, so the two tenants' views of the cell are one.
+    pub(crate) fn test_with_cell(&self, cell: TestCell) -> Self {
+        Self {
+            cell: cell.0,
             ..self.clone()
         }
+    }
+
+    /// This tenant over a cell that holds `workspace` and `indexer`, every
+    /// other part shared: what a test state over an open workspace takes,
+    /// with an indexer that listens and reports on the state's channels.
+    pub(crate) fn test_with_workspace(
+        &self,
+        workspace: Arc<Workspace>,
+        indexer: Arc<indexer::Indexer>,
+    ) -> Self {
+        self.test_with_cell(TestCell::filled(workspace, indexer))
     }
 
     /// This tenant over `docs` in place of its own document registry, every
@@ -1875,6 +1905,20 @@ impl TenantWorkspace {
             one_scope,
         ]
     }
+
+    /// `state` with its cell, its registry of provisional folders and its
+    /// owed reopen's flag set to its tenant's own: the parts it holds beside
+    /// the tenant that no read of the tenant hands out. A test state takes
+    /// the others through those reads, so it holds every part of its tenant,
+    /// as a built state does ([`Self::test_shares`]).
+    pub(crate) fn test_fill_unseamed(state: crate::state::AppState) -> crate::state::AppState {
+        crate::state::AppState {
+            workspace_cell: Arc::clone(&state.workspace.cell),
+            provisional_folders: Arc::clone(&state.workspace.provisional),
+            reopen_owed: Arc::clone(&state.workspace.reopen_owed),
+            ..state
+        }
+    }
 }
 
 /// Reads of a tenant's parts for tests outside this module tree, which
@@ -1924,6 +1968,126 @@ impl TenantWorkspace {
     pub(crate) fn test_scope(&self) -> &chan_library::UnserveScope {
         &self.scope
     }
+}
+
+#[cfg(test)]
+impl TenantWorkspace {
+    /// The tenant's cell, as a test outside this module tree holds it
+    /// ([`TestCell`]).
+    pub(crate) fn test_cell(&self) -> TestCell {
+        TestCell(Arc::clone(&self.cell))
+    }
+}
+
+/// A tenant's cell as a test outside this module tree holds it: it answers
+/// what the test asks of the cell and takes the holds a storage reset or a
+/// metadata import takes, and hands out neither the cell nor what it holds,
+/// only a workspace and guards of its own. Clones are one cell.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestCell(Arc<WorkspaceCellLock>);
+
+#[cfg(test)]
+impl TestCell {
+    /// A cell that holds `workspace` and `indexer`.
+    fn filled(workspace: Arc<Workspace>, indexer: Arc<indexer::Indexer>) -> Self {
+        Self(Arc::new(RwLock::new(Some(WorkspaceCell {
+            workspace,
+            watch_handle: None,
+            indexer,
+        }))))
+    }
+
+    /// A cell that holds no workspace.
+    #[cfg(unix)]
+    pub(crate) fn empty() -> Self {
+        Self(Arc::default())
+    }
+
+    /// A cell that holds `workspace` and an indexer that does nothing
+    /// ([`indexer::Indexer::test_inert`]).
+    #[cfg(unix)]
+    pub(crate) fn holding(workspace: Arc<Workspace>) -> Self {
+        Self::filled(workspace, Arc::new(indexer::Indexer::test_inert()))
+    }
+
+    /// The workspace the cell holds. A test reads it while nothing else
+    /// holds the cell, so a held or an empty cell fails the test.
+    #[cfg(unix)]
+    pub(crate) fn workspace(&self) -> Arc<Workspace> {
+        self.0
+            .try_read()
+            .expect("a free cell")
+            .as_ref()
+            .expect("a filled cell")
+            .workspace
+            .clone()
+    }
+
+    /// Whether a look at the cell that does not wait fails, as it does while
+    /// a writer holds the cell: what a handler answers busy to.
+    #[cfg(unix)]
+    pub(crate) fn is_held(&self) -> bool {
+        self.0.try_read().is_err()
+    }
+
+    /// Whether nothing holds the cell, neither a reader nor a writer.
+    pub(crate) fn is_free(&self) -> bool {
+        self.0.try_write().is_ok()
+    }
+
+    /// Whether the cell holds no workspace. A test asks while no writer
+    /// holds the cell, so a held cell fails the test.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.try_read().expect("a cell no writer holds").is_none()
+    }
+
+    /// The cell's write guard, waited for in async code and held, across
+    /// awaits too, until it drops, as a reset or an import holds it.
+    pub(crate) async fn write_owned(&self) -> TestCellWriteOwned {
+        TestCellWriteOwned {
+            _guard: Arc::clone(&self.0).write_owned().await,
+        }
+    }
+
+    /// The cell's write guard, waited for on the calling thread, which runs
+    /// no async code: what a test's own thread holds beside the runtime the
+    /// test runs on.
+    pub(crate) fn blocking_write(&self) -> TestCellWrite<'_> {
+        TestCellWrite {
+            _guard: self.0.blocking_write(),
+        }
+    }
+
+    /// The cell's write guard, held on a thread of its own until the
+    /// returned hold drops ([`doc_sessions::held_cell::hold`]).
+    pub(crate) fn hold(&self) -> doc_sessions::held_cell::Hold {
+        doc_sessions::held_cell::hold(&self.0)
+    }
+
+    /// Take what the cell holds and stop it, its indexer cancelled and its
+    /// workspace's open recovery stopped, so a test's tenant lets its
+    /// workspace go.
+    pub(crate) async fn clear(&self) {
+        if let Some(cell) = self.0.write().await.take() {
+            cell.indexer.cancel();
+            cell.workspace.stop_open_recovery();
+        }
+    }
+}
+
+/// A [`TestCell`]'s write guard taken on a test's own thread
+/// ([`TestCell::blocking_write`]): the cell is held until it drops.
+#[cfg(test)]
+pub(crate) struct TestCellWrite<'a> {
+    _guard: tokio::sync::RwLockWriteGuard<'a, Option<WorkspaceCell>>,
+}
+
+/// A [`TestCell`]'s write guard held across awaits
+/// ([`TestCell::write_owned`]): the cell is held until it drops.
+#[cfg(test)]
+pub(crate) struct TestCellWriteOwned {
+    _guard: OwnedRwLockWriteGuard<Option<WorkspaceCell>>,
 }
 
 /// Run `operation` as a top-level operation: an HTTP request, a socket after

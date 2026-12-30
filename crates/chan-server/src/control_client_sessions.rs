@@ -196,7 +196,7 @@ mod tests {
     }
 
     fn naming_context(tenant: ControlTenant) -> ControlSocketCtx {
-        let mut ctx = super::super::tests::test_ctx(Arc::new(RwLock::new(None)), tenant);
+        let mut ctx = super::super::tests::test_ctx(TestCell::empty(), tenant);
         ctx.events_tx = broadcast::channel(16).0;
         ctx
     }
@@ -663,8 +663,7 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_self_refuses_ambiguity_and_renames_only_the_selected_client() {
-        let ctx =
-            super::super::tests::test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let ctx = super::super::tests::test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let a = ctx
             .client_sessions
             .connect(Some("work"), "w", "events")
@@ -706,10 +705,8 @@ mod tests {
     #[tokio::test]
     async fn interactive_self_selects_the_answering_client_and_rejects_stale_answers() {
         for detached in [false, true] {
-            let mut ctx = super::super::tests::test_ctx(
-                Arc::new(RwLock::new(None)),
-                ControlTenant::TerminalOnly,
-            );
+            let mut ctx =
+                super::super::tests::test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
             let _work = ctx
                 .client_sessions
                 .connect(Some("work"), "w", "events")
@@ -770,10 +767,8 @@ mod tests {
     #[tokio::test]
     async fn identification_timeout_and_eof_retire_the_prompt() {
         for eof_ready in [false, true] {
-            let mut ctx = super::super::tests::test_ctx(
-                Arc::new(RwLock::new(None)),
-                ControlTenant::TerminalOnly,
-            );
+            let mut ctx =
+                super::super::tests::test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
             let _work = ctx
                 .client_sessions
                 .connect(Some("work"), "w", "events")

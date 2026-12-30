@@ -76,10 +76,8 @@ pub(super) mod test_support {
         let host: Arc<dyn HostControl> = Arc::new(MembershipHost(Box::new(check)));
         let scope = chan_library::UnserveScope::Host(Arc::downgrade(&host));
         let state = Arc::get_mut(state).unwrap();
-        // The route asks the tenant, so the tenant is served by the host
-        // the state names.
-        state.workspace = state.workspace.test_with_scope(scope.clone());
-        state.unserve = scope;
+        // The route asks the tenant, so the tenant is served by the host.
+        state.workspace = state.workspace.test_with_scope(scope);
         host
     }
 

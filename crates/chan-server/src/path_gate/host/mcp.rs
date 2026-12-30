@@ -105,4 +105,26 @@ impl McpServerFactory {
     {
         Self::over(workspace_for, Arc::new(HostedAdapter::new(state)))
     }
+
+    /// A resolver over the cell of the tenant `state` belongs to, as
+    /// [`Self::for_tenant`] builds one, for a test to hand
+    /// [`Self::test_hosted`]: each call runs `entered`, then waits for the
+    /// cell in async code and answers the workspace it holds then.
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_resolver(
+        state: &AppState,
+        entered: impl Fn() + Send + Sync + 'static,
+    ) -> Box<WorkspaceFor> {
+        let cell = Arc::clone(&state.workspace.cell);
+        Box::new(move || {
+            entered();
+            let cell = Arc::clone(&cell);
+            Box::pin(async move {
+                cell.read()
+                    .await
+                    .as_ref()
+                    .map(|cell| cell.workspace.clone())
+            })
+        })
+    }
 }

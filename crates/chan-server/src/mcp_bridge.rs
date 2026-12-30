@@ -762,17 +762,15 @@ mod tests {
             let doc = state.workspace.test_docs().attach(&workspace, "live.md", "window", None).await.unwrap();
             doc.session().apply_replace("writer", "flushed content").unwrap();
             drop(workspace);
-            let resolver_cell = state.workspace_cell.clone();
             let probe = Arc::new(std::sync::Mutex::new(None));
             let resolver_probe = probe.clone();
-            let factory = McpServerFactory::test_hosted(move || {
+            let resolver = McpServerFactory::test_resolver(&state, move || {
                 if let Some(entered) = resolver_probe.lock().unwrap().take() {
                     let entered: tokio::sync::oneshot::Sender<()> = entered;
                     entered.send(()).unwrap();
                 }
-                let cell = Arc::clone(&resolver_cell);
-                async move { cell.read().await.as_ref().map(|cell| cell.workspace.clone()) }
-            }, Arc::downgrade(&state));
+            });
+            let factory = McpServerFactory::test_hosted(resolver, Arc::downgrade(&state));
             let bridge = start(pick_socket_path(), ready_with(factory)).unwrap();
             let client = tokio::net::UnixStream::connect(bridge.socket_path()).await.unwrap();
             let (read, mut write) = client.into_split();
@@ -834,7 +832,7 @@ mod tests {
                     }
                 }
             };
-            assert!(state.workspace_cell.try_read().is_err());
+            assert!(state.workspace.test_cell().is_held());
             assert_eq!(weak.strong_count(), 1);
             let request = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {"name": "read_file", "arguments": {"path": "live.md"}}});
@@ -855,7 +853,7 @@ mod tests {
                     }
                 }
             };
-            let swap_holds_the_cell = state.workspace_cell.try_read().is_err();
+            let swap_holds_the_cell = state.workspace.test_cell().is_held();
             assert_eq!(
                 (
                     &busy["id"],
@@ -896,10 +894,7 @@ mod tests {
             assert_eq!(value["content"], "flushed content", "the read bypassed the flush window: {reply}");
             assert_eq!(weak.strong_count(), 0);
             drop(bridge);
-            if let Some(cell) = artifacts.state.workspace_cell.write().await.take() {
-                cell.indexer.cancel();
-                cell.workspace.stop_open_recovery();
-            };
+            artifacts.state.workspace.test_cell().clear().await;
         })
         .await
         .expect("the test body did not end within its hang guard");

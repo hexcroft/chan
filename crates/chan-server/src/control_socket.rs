@@ -6012,13 +6012,11 @@ pub(crate) fn parent_rel(rel: &str) -> String {
         .unwrap_or_default()
 }
 
-// A bare workspace cell is built only by this file's unit tests and the
-// test modules beside it, which run on unix only and name the cell's lock
-// and what it holds through `use super::*`.
+// A cell of a test's own is built only by this file's unit tests and the
+// test modules beside it, which run on unix only and name it through
+// `use super::*`.
 #[cfg(all(test, unix))]
-use crate::state::WorkspaceCell;
-#[cfg(all(test, unix))]
-use tokio::sync::RwLock;
+use crate::path_gate::TestCell;
 
 #[cfg(all(test, unix))]
 #[path = "control_socket_status_tests.rs"]
@@ -6838,7 +6836,7 @@ mod tests {
         drop(before);
         let error = start_stable(
             path.clone(),
-            test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace),
+            test_ctx(TestCell::empty(), ControlTenant::Workspace),
         )
         .expect_err("overlong path cannot bind");
         assert_eq!(error.to_string(), "path must be shorter than SUN_LEN");
@@ -6852,7 +6850,7 @@ mod tests {
         assert_eq!(next.metadata().unwrap().ino(), inode);
         let owned = start_stable(
             path.clone(),
-            test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace),
+            test_ctx(TestCell::empty(), ControlTenant::Workspace),
         )
         .expect_err("the retained inode is still the ownership lock");
         assert_eq!(owned.kind(), std::io::ErrorKind::AddrInUse);
@@ -6880,10 +6878,7 @@ mod tests {
         let dir = private_tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let path = dir.path().join("chan-control-untrusted.sock");
-        let result = start(
-            path,
-            test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace),
-        );
+        let result = start(path, test_ctx(TestCell::empty(), ControlTenant::Workspace));
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("bind accepted a world-writable directory"),
@@ -6909,7 +6904,7 @@ mod tests {
             .into_temp_path();
         let result = start(
             path.to_path_buf(),
-            test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace),
+            test_ctx(TestCell::empty(), ControlTenant::Workspace),
         );
         let error = match result {
             Err(error) => error,
@@ -8001,10 +7996,7 @@ mod tests {
 
     /// Fresh ControlSocketCtx around the given workspace cell: empty
     /// terminal-registry cell, fresh buses, fresh presence map.
-    pub(super) fn test_ctx(
-        workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
-        tenant: ControlTenant,
-    ) -> ControlSocketCtx {
+    pub(super) fn test_ctx(workspace_cell: TestCell, tenant: ControlTenant) -> ControlSocketCtx {
         let (events_tx, _) = broadcast::channel(1);
         ControlSocketCtx {
             library_id: None,
@@ -8383,7 +8375,7 @@ mod tests {
                 other => panic!("expected Ok identity, got {other:?}"),
             }
         }
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
 
         // Hosted tenant, no desktop window-ops channel => devserver.
         let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
@@ -8502,7 +8494,7 @@ mod tests {
             let mut listener = transport::bind(&socket).unwrap();
             let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let conn = listener.accept().await.unwrap();
-            let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             client.writable().await.unwrap();
             tokio::time::pause();
             let mut serving = Box::pin(serve_connection(conn, ctx));
@@ -8555,7 +8547,7 @@ mod tests {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(3), async {
             let dir = private_tempdir().unwrap();
-            let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let handle = start(dir.path().join("control.sock"), ctx).unwrap();
             assert!(matches!(
                 identify_round_trip(handle.socket_path()).await,
@@ -8576,7 +8568,7 @@ mod tests {
             let mut listener = transport::bind(&socket).unwrap();
             let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let conn = listener.accept().await.unwrap();
-            let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let _leader = ctx.session_registry.join("leader", true, None).guard;
             let _follower = ctx.session_registry.join("follower", false, None).guard;
             let mut events = ctx.events_tx.subscribe();
@@ -8616,7 +8608,7 @@ mod tests {
     async fn control_unmount_ends_a_parked_handover() {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             let dir = private_tempdir().unwrap();
-            let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let _leader = ctx.session_registry.join("leader", true, None).guard;
             let _follower = ctx.session_registry.join("follower", false, None).guard;
             let mut events = ctx.events_tx.subscribe();
@@ -9041,7 +9033,7 @@ mod tests {
             let dir = private_tempdir().unwrap();
             let fake = Arc::new(FakeHost::new(0));
             let host: Arc<dyn chan_library::HostControl> = fake.clone();
-            let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             ctx.adapter = ctx
                 .adapter
                 .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
@@ -9085,7 +9077,7 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&path).expect("stale node"));
         assert!(path.exists(), "the stale node survives its listener");
 
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let handle = start_stable(
             path.clone(),
             test_ctx(cell.clone(), ControlTenant::Workspace),
@@ -9111,7 +9103,7 @@ mod tests {
     async fn stable_bind_refuses_to_clobber_a_live_server() {
         let dir = private_tempdir().expect("socket dir");
         let path = dir.path().join(stable_socket_name("lib-test", "/blog"));
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let _live = start_stable(
             path.clone(),
             test_ctx(cell.clone(), ControlTenant::Workspace),
@@ -9167,7 +9159,7 @@ mod tests {
             holder.take();
         }));
 
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let _handle = start_stable(path.clone(), test_ctx(cell, ControlTenant::Workspace))
             .expect("takeover absorbs a holder that vanishes within the retry budget");
         assert!(matches!(
@@ -9239,8 +9231,8 @@ mod tests {
     }
 
     impl HeldCell {
-        fn hold(cell: &Arc<RwLock<Option<WorkspaceCell>>>) -> Self {
-            let cell = Arc::clone(cell);
+        fn hold(cell: &TestCell) -> Self {
+            let cell = cell.clone();
             let (ready, held) = std::sync::mpsc::sync_channel(0);
             let (release, released) = std::sync::mpsc::channel();
             let writer = std::thread::spawn(move || {
@@ -9289,7 +9281,7 @@ mod tests {
     /// cannot fire.
     async fn answer_beside_a_held_cell(request: ControlRequest) -> ControlResponse {
         let (_cfg, _root, cell) = bound_empty_cell();
-        let ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+        let ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
         let held = HeldCell::hold(&cell);
         let answer = tokio::spawn(async move { handle_request(request, &ctx).await });
         let progress = tokio::time::timeout(PROGRESS_WITHIN, unrelated_progress()).await;
@@ -9362,14 +9354,13 @@ mod tests {
     {
         let (_cfg, _root, cell) = bound_empty_cell();
         let (root, key) = {
-            let cell = cell.try_read().unwrap();
-            let workspace = &cell.as_ref().expect("a bound cell").workspace;
+            let workspace = cell.workspace();
             (
                 workspace.canonical_root().to_string_lossy().into_owned(),
                 workspace.metadata_key().to_string(),
             )
         };
-        let ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+        let ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
         let held = HeldCell::hold(&cell);
         let answer =
             tokio::spawn(async move { handle_request(ControlRequest::Identify, &ctx).await });
@@ -9436,8 +9427,7 @@ mod tests {
         // A standalone terminal tenant has no workspace BY DESIGN; the
         // refusal must say that (pinned wording) instead of the
         // transient-sounding "workspace cell unavailable".
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
 
         let response = handle_request(
             ControlRequest::WorkspaceSearch {
@@ -9472,8 +9462,7 @@ mod tests {
         // into; instead of the generic refusal, handle_request surfaces the
         // friendly `chan serve PATH` guidance (the gate runs before any
         // workspace resolution).
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
 
         let response = handle_request(
             ControlRequest::OpenPath {
@@ -9505,8 +9494,7 @@ mod tests {
         let file = dir.path().join("note.txt");
         std::fs::write(&file, b"x").unwrap();
 
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _window = ctx
             .session_registry
             .join("terminal-win-0", true, None)
@@ -9576,8 +9564,7 @@ mod tests {
         let canonical_str = dir.path().to_string_lossy().to_string();
         let stripped = canonical_str.trim_start_matches('/').to_string();
 
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _window = ctx
             .session_registry
             .join("terminal-win-0", true, None)
@@ -9658,8 +9645,7 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _window = ctx
             .session_registry
             .join("terminal-win-0", true, None)
@@ -9746,7 +9732,7 @@ mod tests {
             (ControlTenant::Workspace, workspace_cell, "workspace-win"),
             (
                 ControlTenant::TerminalOnly,
-                Arc::new(RwLock::new(None)),
+                TestCell::empty(),
                 "terminal-win",
             ),
         ] {
@@ -9776,8 +9762,7 @@ mod tests {
         // the host handle (`assemble_window_records`). A control socket with
         // no host (a standalone serve, or any host-less tenant) has no library
         // window set, so the honest answer is an empty array -- not a refusal.
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
 
         let response = handle_request(ControlRequest::WindowList, &ctx).await;
 
@@ -9796,8 +9781,7 @@ mod tests {
         // window: it's window routing, not a workspace op. A live /ws
         // subscriber stands in for the connected SPA window so
         // send_window_command succeeds.
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _window = ctx
             .session_registry
             .join("terminal-win-0", true, None)
@@ -9840,8 +9824,7 @@ mod tests {
     #[tokio::test]
     async fn open_term_new_with_path_on_a_terminal_tenant_rejects() {
         // This standalone terminal serves no filesystem for resolving PATH. Reject with the pinned message instead of silently dropping the requested cwd.
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
 
         let response = handle_request(
             ControlRequest::OpenTermNew {
@@ -9876,8 +9859,7 @@ mod tests {
 
     #[tokio::test]
     async fn queued_opener_requires_the_exact_target_window() {
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _other = ctx.session_registry.join("window-other", true, None).guard;
         let mut rx = ctx.events_tx.subscribe();
 
@@ -11491,7 +11473,7 @@ mod tests {
     }
 
     async fn run_window_rm(live: usize, force: bool) -> (ControlResponse, Arc<FakeHost>) {
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let fake = Arc::new(FakeHost::new(live));
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
@@ -11564,7 +11546,7 @@ mod tests {
         force: bool,
         answer: Result<CloseOutcome, String>,
     ) -> (ControlResponse, Arc<FakeHost>, Option<bool>) {
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let fake = Arc::new(fake);
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
@@ -11692,8 +11674,7 @@ mod tests {
 
         let (_cfg, _root, cell) = bound_empty_cell();
         {
-            let guard = cell.read().await;
-            let ws = &guard.as_ref().unwrap().workspace;
+            let ws = cell.workspace();
             ws.put_session("w-1", br#"{"tabs":[]}"#).unwrap();
         }
         let mut remote_row = window_record("w-1", crate::WindowKind::Terminal, false, false);
@@ -11704,7 +11685,7 @@ mod tests {
             ..FakeHost::new(0)
         });
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+        let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
         ctx.adapter = ctx
             .adapter
             .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
@@ -11733,16 +11714,7 @@ mod tests {
             !fake.discarded.load(std::sync::atomic::Ordering::SeqCst),
             "remote NotFound must not invoke local discard"
         );
-        let blob_still_present = {
-            let guard = cell.read().await;
-            guard
-                .as_ref()
-                .unwrap()
-                .workspace
-                .get_session("w-1")
-                .unwrap()
-                .is_some()
-        };
+        let blob_still_present = cell.workspace().get_session("w-1").unwrap().is_some();
         assert!(
             blob_still_present,
             "remote NotFound must not delete local workspace blobs"
@@ -11756,7 +11728,7 @@ mod tests {
             (false, CloseOpPolicy::InteractiveCheckTerminals),
             (true, CloseOpPolicy::ForceDrainOnly),
         ] {
-            let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
             ctx.desktop.window_ops = Some(ops_tx);
             let desktop = tokio::spawn(async move {
@@ -11807,8 +11779,7 @@ mod tests {
         {
             let (_cfg_ws, _root, cell) = bound_empty_cell();
             {
-                let guard = cell.read().await;
-                let ws = &guard.as_ref().unwrap().workspace;
+                let ws = cell.workspace();
                 for key in blob_keys {
                     ws.put_session(key, br#"{"tabs":[]}"#).unwrap();
                 }
@@ -11823,7 +11794,7 @@ mod tests {
             host.install_devserver_feed(Arc::new(RemoteFeed(vec![remote_row])));
 
             let control_host: Arc<dyn chan_library::HostControl> = host.clone();
-            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+            let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
             ctx.adapter = ctx
                 .adapter
                 .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
@@ -11885,8 +11856,7 @@ mod tests {
                     .any(|row| row.window_id == local_row.window_id),
                 "hosted local row must survive refused targets"
             );
-            let guard = cell.read().await;
-            let ws = &guard.as_ref().unwrap().workspace;
+            let ws = cell.workspace();
             for key in blob_keys {
                 assert!(
                     ws.get_session(key).unwrap().is_some(),
@@ -11902,13 +11872,12 @@ mod tests {
         {
             let (_cfg_ws, _root, cell) = bound_empty_cell();
             {
-                let guard = cell.read().await;
-                let ws = &guard.as_ref().unwrap().workspace;
+                let ws = cell.workspace();
                 for key in blob_keys {
                     ws.put_session(key, br#"{"tabs":[]}"#).unwrap();
                 }
             }
-            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+            let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
             ctx.adapter = ctx.adapter.test_with_scope(UnserveScope::Unsupported);
             ctx.desktop.window_ops = None;
 
@@ -11975,8 +11944,7 @@ mod tests {
                 }
             }
 
-            let guard = cell.read().await;
-            let ws = &guard.as_ref().unwrap().workspace;
+            let ws = cell.workspace();
             for key in blob_keys {
                 assert!(
                     ws.get_session(key).unwrap().is_some(),
@@ -12016,7 +11984,7 @@ mod tests {
         assert_eq!(host.live_terminal_count("control-terminal-ds1"), 0);
 
         let control_host: Arc<dyn chan_library::HostControl> = host.clone();
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         ctx.adapter = ctx
             .adapter
             .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
@@ -12169,7 +12137,7 @@ mod tests {
         .expect("mint /control-1");
 
         let control_host: Arc<dyn chan_library::HostControl> = host.clone();
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         ctx.adapter = ctx
             .adapter
             .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
@@ -12304,8 +12272,7 @@ mod tests {
         {
             let (_cfg, _root, cell) = bound_empty_cell();
             {
-                let guard = cell.read().await;
-                let ws = &guard.as_ref().unwrap().workspace;
+                let ws = cell.workspace();
                 ws.put_session("w-stale", br#"{"tabs":[]}"#).unwrap();
                 ws.put_session("control-terminal-ds1", br#"{"tabs":[]}"#)
                     .unwrap();
@@ -12315,7 +12282,7 @@ mod tests {
                 ..FakeHost::new(0)
             });
             let host: Arc<dyn chan_library::HostControl> = fake.clone();
-            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+            let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
             ctx.adapter = ctx
                 .adapter
                 .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
@@ -12333,16 +12300,7 @@ mod tests {
                 matches!(foreign, ControlResponse::Error { .. }),
                 "hosted foreign prefix must be refused, got {foreign:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("w-stale")
-                    .unwrap()
-                    .is_some());
-            }
+            assert!(cell.workspace().get_session("w-stale").unwrap().is_some());
 
             let control = handle_request(
                 ControlRequest::WindowClose {
@@ -12357,16 +12315,11 @@ mod tests {
                 matches!(control, ControlResponse::Error { .. }),
                 "hosted missing control-terminal must not delete workspace blobs, got {control:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("control-terminal-ds1")
-                    .unwrap()
-                    .is_some());
-            }
+            assert!(cell
+                .workspace()
+                .get_session("control-terminal-ds1")
+                .unwrap()
+                .is_some());
 
             let cleaned = handle_request(
                 ControlRequest::WindowClose {
@@ -12381,16 +12334,7 @@ mod tests {
                 matches!(&cleaned, ControlResponse::Ok { message } if message == "deleted saved layout for local::w-stale (no live window)"),
                 "hosted local::w-stale must clean stale blob, got {cleaned:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("w-stale")
-                    .unwrap()
-                    .is_none());
-            }
+            assert!(cell.workspace().get_session("w-stale").unwrap().is_none());
         }
 
         // Standalone mode (no host): strips matching library_id (default "local")
@@ -12398,13 +12342,12 @@ mod tests {
         {
             let (_cfg, _root, cell) = bound_empty_cell();
             {
-                let guard = cell.read().await;
-                let ws = &guard.as_ref().unwrap().workspace;
+                let ws = cell.workspace();
                 ws.put_session("w-stale", br#"{"tabs":[]}"#).unwrap();
                 ws.put_session("control-terminal-ds1", br#"{"tabs":[]}"#)
                     .unwrap();
             }
-            let ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+            let ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
 
             let foreign = handle_request(
                 ControlRequest::WindowClose {
@@ -12419,16 +12362,7 @@ mod tests {
                 matches!(foreign, ControlResponse::Error { .. }),
                 "standalone foreign prefix must be refused, got {foreign:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("w-stale")
-                    .unwrap()
-                    .is_some());
-            }
+            assert!(cell.workspace().get_session("w-stale").unwrap().is_some());
 
             for ctrl_id in ["control-terminal-ds1", "local::control-terminal-ds1"] {
                 let ctrl_resp = handle_request(
@@ -12445,16 +12379,11 @@ mod tests {
                     "standalone {ctrl_id} must not delete workspace blobs, got {ctrl_resp:?}"
                 );
             }
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("control-terminal-ds1")
-                    .unwrap()
-                    .is_some());
-            }
+            assert!(cell
+                .workspace()
+                .get_session("control-terminal-ds1")
+                .unwrap()
+                .is_some());
 
             let cleaned = handle_request(
                 ControlRequest::WindowClose {
@@ -12469,16 +12398,7 @@ mod tests {
                 matches!(&cleaned, ControlResponse::Ok { message } if message == "deleted saved layout for local::w-stale (no live window)"),
                 "standalone local::w-stale must clean stale blob, got {cleaned:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("w-stale")
-                    .unwrap()
-                    .is_none());
-            }
+            assert!(cell.workspace().get_session("w-stale").unwrap().is_none());
         }
     }
 
@@ -12505,7 +12425,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
             ctx.desktop.window_ops = Some(ops_tx);
             let (mut client, server) = tokio::io::duplex(4096);
@@ -12561,7 +12481,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
             ctx.desktop.window_ops = Some(ops_tx);
             let (mut client, server) = tokio::io::duplex(4096);
@@ -12618,7 +12538,7 @@ mod tests {
         ControlSocketCtx,
         tokio::sync::mpsc::Receiver<crate::desktop_window_ops::DesktopWindowOp>,
     ) {
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let (ops_tx, ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop.window_ops = Some(ops_tx);
         (ctx, ops_rx)
@@ -12663,7 +12583,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_workspace_waits_for_its_window_to_connect() {
         let (_cfg, _root, cell) = bound_empty_cell();
-        let expected_key = cell_workspace(&cell).root().to_string_lossy().into_owned();
+        let expected_key = cell.workspace().root().to_string_lossy().into_owned();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop.window_ops = Some(ops_tx);
@@ -12957,7 +12877,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn window_new_without_a_desktop_keeps_its_immediate_refusal() {
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let mut request = std::pin::pin!(handle_request(
             ControlRequest::WindowNew { focus: false },
             &ctx
@@ -12994,7 +12914,7 @@ mod tests {
     /// exits non-zero with the guard's sentence.
     #[tokio::test]
     async fn window_hide_answers_the_desktops_refusal() {
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop = crate::desktop_window_ops::DesktopBridge {
@@ -13142,7 +13062,7 @@ mod tests {
             mutations,
             drafts: None,
         };
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         ctx.standalone_files = Some(Arc::new(files));
         let _guard = ctx.session_registry.join("window-a", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
@@ -13685,10 +13605,6 @@ is_lead = false
 agent = "codex"
 "#;
 
-    fn empty_cell() -> Arc<RwLock<Option<WorkspaceCell>>> {
-        Arc::new(RwLock::new(None))
-    }
-
     /// A throwaway events sender for `handle_team` / `spawn_and_poke_team` in
     /// tests. The `TeamSpawned` push goes here; with no receiver the
     /// broadcast `send` is a harmless no-op, so the tests do not assert on it.
@@ -13698,7 +13614,7 @@ agent = "codex"
 
     #[tokio::test]
     async fn handle_team_rejects_empty_and_absolute_dir() {
-        let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
                 focus: false,
@@ -13745,7 +13661,7 @@ agent = "codex"
 
     #[tokio::test]
     async fn handle_team_new_requires_a_config() {
-        let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
                 focus: false,
@@ -13773,7 +13689,7 @@ agent = "codex"
     async fn handle_team_new_script_emits_bootstrap_without_a_workspace() {
         // `--script` is a pure generator: it returns the script even with
         // no workspace cell bound (no filesystem I/O on this path).
-        let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
                 focus: false,
@@ -13801,7 +13717,7 @@ agent = "codex"
 
     #[tokio::test]
     async fn handle_team_new_rejects_invalid_toml() {
-        let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
                 focus: false,
@@ -13828,7 +13744,7 @@ agent = "codex"
     #[tokio::test]
     async fn handle_team_new_rejects_a_config_that_fails_validation() {
         // Valid TOML, but zero members -> validation fails before any write.
-        let cell = empty_cell();
+        let cell = TestCell::empty();
         let toml_text = r#"
 team_name = "alpha"
 host_name = "Neo"
@@ -14502,7 +14418,7 @@ is_lead = false
 
     #[tokio::test(start_paused = true)]
     async fn export_client_eof_retires_the_job_and_stops_its_window() {
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let _live = ctx.session_registry.join("w-export", true, None).guard;
         let mut events = ctx.events_tx.subscribe();
         let bus = Arc::clone(&ctx.window_bus);
@@ -14532,7 +14448,7 @@ is_lead = false
 
     #[tokio::test(start_paused = true)]
     async fn old_export_client_half_close_does_not_cancel_its_job() {
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let _live = ctx.session_registry.join("w-export", true, None).guard;
         let mut events = ctx.events_tx.subscribe();
         let bus = Arc::clone(&ctx.window_bus);
@@ -14568,7 +14484,7 @@ is_lead = false
     #[tokio::test]
     async fn cancel_on_eof_releases_an_open_survey_and_its_turn() {
         let (_root, registry) = single_tab_registry();
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         Arc::get_mut(&mut ctx.terminal_registry)
             .expect("unshared registry cell")
             .set(registry)
@@ -14641,7 +14557,7 @@ is_lead = false
 
     #[tokio::test]
     async fn cancel_on_eof_clears_a_pending_handover() {
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let _leader = ctx.session_registry.join("leader", true, None).guard;
         let _follower = ctx.session_registry.join("follower", false, None).guard;
         let mut events = ctx.events_tx.subscribe();
@@ -14684,7 +14600,7 @@ is_lead = false
     #[tokio::test]
     async fn missing_cancel_on_eof_keeps_a_half_closed_survey_alive() {
         let (_root, registry) = single_tab_registry();
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         Arc::get_mut(&mut ctx.terminal_registry)
             .expect("unshared registry cell")
             .set(registry)
@@ -14778,7 +14694,7 @@ is_lead = false
     }
 
     fn identify_sync_context(state: &Arc<crate::state::AppState>) -> ControlSocketCtx {
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         ctx.events_tx = state.events_tx.clone();
         ctx.window_bus = state.window_bus.clone();
         ctx.client_sessions = state.client_sessions.clone();
@@ -16750,13 +16666,10 @@ position = { row = 0, col = 1 }
     }
 
     /// A workspace cell bound over an empty temp workspace, for the
-    /// `handle_team` tests that exercise the write (`new`) path. The indexer
-    /// is real (the cell requires one) but never used here.
-    fn bound_empty_cell() -> (
-        tempfile::TempDir,
-        tempfile::TempDir,
-        Arc<RwLock<Option<WorkspaceCell>>>,
-    ) {
+    /// `handle_team` tests that exercise the write (`new`) path. Its indexer
+    /// does nothing ([`TestCell::holding`]): no command a test runs over the
+    /// cell reads the indexer.
+    fn bound_empty_cell() -> (tempfile::TempDir, tempfile::TempDir, TestCell) {
         let cfg = private_tempdir().expect("config dir");
         let root = private_tempdir().expect("workspace root");
         let lib =
@@ -16764,56 +16677,16 @@ position = { row = 0, col = 1 }
         lib.register_workspace(root.path())
             .expect("register workspace");
         let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let (index_tx, index_rx) = broadcast::channel::<chan_workspace::WatchEvent>(1);
-        // Keep the channel open for the indexer's lifetime; the test never
-        // sends on it.
-        std::mem::forget(index_tx);
-        let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
-            workspace.clone(),
-            index_rx,
-            false,
-            chan_workspace::SearchAggression::Conservative,
-            Arc::new(chan_workspace::NoProgress),
-            tokio::sync::broadcast::channel(1).0,
-        ));
-        let cell = Arc::new(RwLock::new(Some(WorkspaceCell {
-            workspace,
-            watch_handle: None,
-            indexer,
-        })));
-        (cfg, root, cell)
-    }
-
-    /// The workspace a bound cell holds, for a test that reads back what a
-    /// command did to it. Nothing else holds the cell while a test reads it.
-    fn cell_workspace(cell: &RwLock<Option<WorkspaceCell>>) -> Arc<chan_workspace::Workspace> {
-        cell.try_read()
-            .expect("a free cell")
-            .as_ref()
-            .expect("a bound cell")
-            .workspace
-            .clone()
+        (cfg, root, TestCell::holding(workspace))
     }
 
     /// [`bound_empty_cell`] with a SHELL_TEAM_TOML team already written under
     /// `dir`, for the `handle_team` Load tests. Both shell members spawn
     /// without an agent binary on PATH.
-    fn bound_cell_with_shell_team(
-        dir: &str,
-    ) -> (
-        tempfile::TempDir,
-        tempfile::TempDir,
-        Arc<RwLock<Option<WorkspaceCell>>>,
-    ) {
+    fn bound_cell_with_shell_team(dir: &str) -> (tempfile::TempDir, tempfile::TempDir, TestCell) {
         use crate::routes::team_config::write_team_fixture;
         let (cfg, root, cell) = bound_empty_cell();
-        let workspace = cell
-            .try_read()
-            .expect("cell lock")
-            .as_ref()
-            .expect("bound cell")
-            .workspace
-            .clone();
+        let workspace = cell.workspace();
         let config: TeamConfig = toml::from_str(SHELL_TEAM_TOML).expect("valid shell team");
         write_team_fixture(&workspace, dir, &config, None).expect("write team");
         (cfg, root, cell)
@@ -16837,7 +16710,6 @@ position = { row = 0, col = 1 }
         let base = crate::state::test_support::base_app_state(library, root.path().to_path_buf());
         let state = Arc::new(AppState {
             workspace: base.workspace.test_with_cell(ctx.adapter.test_cell()),
-            workspace_cell: ctx.adapter.test_cell(),
             self_writes: Arc::new(crate::self_writes::SelfWrites::with_window(
                 std::time::Duration::from_secs(600),
             )),
@@ -16936,7 +16808,7 @@ position = { row = 0, col = 1 }
         let (cfg, root, cell) = bound_empty_cell();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let _tenant = team_tenant(&cfg, &root, &mut ctx);
-        let workspace = cell_workspace(&ctx.adapter.test_cell());
+        let workspace = ctx.adapter.test_cell().workspace();
         workspace
             .create_dir("agents/bootstrap.md")
             .expect("a directory at bootstrap.md");
@@ -16998,7 +16870,7 @@ position = { row = 0, col = 1 }
             let (cfg, root, cell) = bound_empty_cell();
             let mut ctx = test_ctx(cell, ControlTenant::Workspace);
             let _tenant = team_tenant(&cfg, &root, &mut ctx);
-            let workspace = cell_workspace(&ctx.adapter.test_cell());
+            let workspace = ctx.adapter.test_cell().workspace();
             let (tx, made) = std::sync::mpsc::channel();
             let _hook = chan_workspace::judged_publish_hooks::set(
                 &workspace.root().join("pool-control"),
@@ -17159,13 +17031,7 @@ position = { row = 0, col = 1 }
             generate_bootstrap_md, read_team_config, write_team_fixture,
         };
         let (_cfg, root, cell) = bound_empty_cell();
-        let workspace = cell
-            .try_read()
-            .expect("cell lock")
-            .as_ref()
-            .expect("bound cell")
-            .workspace
-            .clone();
+        let workspace = cell.workspace();
         let config: TeamConfig = toml::from_str(SHELL_TEAM_TOML).expect("valid shell team");
         write_team_fixture(&workspace, "saved", &config, Some("Custom brief."))
             .expect("saved team");
@@ -17724,7 +17590,7 @@ position = { row = 0, col = 1 }
 
     /// A ctx whose adapter's scope reaches `host`, as a hosted tenant's does.
     fn tunnel_ctx(host: &Arc<dyn chan_library::HostControl>) -> ControlSocketCtx {
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         ctx.adapter = ctx
             .adapter
             .test_with_scope(UnserveScope::Host(Arc::downgrade(host)));
@@ -17767,7 +17633,7 @@ position = { row = 0, col = 1 }
     #[tokio::test]
     async fn a_hostless_server_says_where_tunnels_live() {
         // A standalone `chan serve` owns no window a desktop could answer for.
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let (task, mut client) =
             spawn_tunnel(ctx, tunnel_request("127.0.0.1", chan_revtunnel::Proto::Tcp));
         let mut reader = tokio::io::BufReader::new(&mut client);
@@ -18399,7 +18265,7 @@ position = { row = 0, col = 1 }
     #[cfg(unix)]
     fn closeable_terminal(name: &str) -> (Arc<crate::state::AppState>, ControlSocketCtx, String) {
         let state = crate::state::test_support::make_test_state(false);
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         assert!(ctx
             .terminal_registry
             .set(state.terminal_sessions.clone())

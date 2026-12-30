@@ -8699,7 +8699,7 @@ mod tests {
             let (address, server) = serve_host(&host).await;
             let mut socket = dial_editor(address, &state, "/graced", kind, path).await;
             push_unwritten(&mut socket, &state, kind).await;
-            let hold = crate::path_gate::doc_sessions::held_cell::hold(&state.workspace_cell);
+            let hold = state.workspace.test_cell().hold();
             let down = {
                 let host = Arc::clone(&host);
                 tokio::spawn(async move { host.shutdown_all().await })
@@ -9277,7 +9277,7 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         seed_note_and_board(root.path());
         let (host, state) = mounted_with_state(config.path(), root.path(), "/beside").await;
-        let hold = crate::path_gate::doc_sessions::held_cell::hold(&state.workspace_cell);
+        let hold = state.workspace.test_cell().hold();
         let off = within("the turn-off", host.close_workspace("/beside", false)).await;
         let thawed = tokio::time::timeout(Duration::from_secs(10), async {
             while state.workspace.test_docs().freezes().held()

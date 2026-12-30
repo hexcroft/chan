@@ -304,8 +304,8 @@ impl AppState {
 pub(crate) mod test_support {
     //! Minimal `AppState` builder for tests that exercise the
     //! middleware / handlers but don't need a real workspace on disk.
-    //! The `workspace_cell` is intentionally left `None`: callers that
-    //! try to reach into it receive `StateAccessError::Missing`.
+    //! The tenant's cell is intentionally left empty: callers that try to
+    //! reach into it receive `StateAccessError::Missing`.
     //!
     //! The `Library` is opened against a tempfile so that
     //! `list_workspaces` returns an empty Vec and registry writes don't
@@ -456,36 +456,14 @@ pub(crate) mod test_support {
         // channel: the receiver stays on `false` while the state, which
         // owns the sender, lives.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        // A test state serves at once, as a tenant serves once its records
-        // are loaded.
-        let gate = crate::path_gate::PathGate::new();
-        gate.enable();
-        let workspace_cell: Arc<super::WorkspaceCellLock> =
-            Arc::new(tokio::sync::RwLock::new(None));
-        let doc_sessions = Arc::new(crate::path_gate::doc_sessions::DocRegistry::with_gate(
-            Arc::clone(&gate),
-        ));
-        let scene_sessions = Arc::new(crate::path_gate::scene_sessions::SceneRegistry::with_gate(
-            Arc::clone(&gate),
-        ));
-        let reopen_owed = Arc::new(AtomicBool::new(false));
-        // One registry for the state's field and the tenant, as a built
-        // tenant holds.
-        let provisional_folders = Arc::new(super::ProvisionalFolders::default());
-        AppState {
-            unserve: chan_library::UnserveScope::Unsupported,
-            workspace: crate::path_gate::TenantWorkspace::assemble(crate::path_gate::TenantParts {
-                cell: Arc::clone(&workspace_cell),
-                root: workspace_root.clone(),
-                library: library.clone(),
-                gate: Arc::clone(&gate),
-                docs: Arc::clone(&doc_sessions),
-                scenes: Arc::clone(&scene_sessions),
-                provisional: Arc::clone(&provisional_folders),
-                reopen_owed: Arc::clone(&reopen_owed),
-                scope: chan_library::UnserveScope::Unsupported,
-            }),
-            workspace_cell,
+        let workspace =
+            crate::path_gate::TenantWorkspace::test_empty(library, workspace_root.clone());
+        // What the state holds beside its tenant is the tenant's own: the
+        // parts the tenant's reads hand out are taken through them, and the
+        // others are set from the tenant once the state is built.
+        crate::path_gate::TenantWorkspace::test_fill_unseamed(AppState {
+            unserve: workspace.test_scope().clone(),
+            workspace_cell: Arc::default(),
             token: None,
             prefix: Arc::from(""),
             settings_disabled: false,
@@ -503,10 +481,10 @@ pub(crate) mod test_support {
                 control_socket: chan_library::terminal_sessions::ControlSocketEnv::None,
                 terminal,
             })),
-            doc_sessions,
-            scene_sessions,
-            provisional_folders,
-            gate,
+            doc_sessions: Arc::clone(workspace.test_docs()),
+            scene_sessions: Arc::clone(workspace.test_scenes()),
+            provisional_folders: Arc::default(),
+            gate: Arc::clone(workspace.test_gate()),
             shutdown_rx,
             scope_registry: Arc::new(crate::bus::ScopeRegistry::new()),
             survey_bus: Arc::new(crate::survey::SurveyBus::new()),
@@ -526,13 +504,14 @@ pub(crate) mod test_support {
             instance_id: "test-instance".to_string(),
             tenant_stop: Arc::default(),
             editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
-            reopen_owed,
+            reopen_owed: Arc::default(),
             standalone_files: None,
             test_fixture: TestFixture {
                 _registry_dir: None,
                 _shutdown_tx: Some(shutdown_tx),
             },
-        }
+            workspace,
+        })
     }
 
     /// Attach an already-open workspace and indexer to the base's index channel.
@@ -551,17 +530,10 @@ pub(crate) mod test_support {
             Arc::new(chan_workspace::NoProgress),
             base.events_tx.clone(),
         ));
-        let workspace_cell: Arc<super::WorkspaceCellLock> =
-            Arc::new(tokio::sync::RwLock::new(Some(super::WorkspaceCell {
-                workspace,
-                watch_handle: None,
-                indexer,
-            })));
-        AppState {
-            workspace: base.workspace.test_with_cell(Arc::clone(&workspace_cell)),
-            workspace_cell,
+        crate::path_gate::TenantWorkspace::test_fill_unseamed(AppState {
+            workspace: base.workspace.test_with_workspace(workspace, indexer),
             ..base
-        }
+        })
     }
 
     /// Build an `AppState` with the two policy bools set to the
@@ -803,7 +775,7 @@ pub(crate) mod test_support {
     #[tokio::test(flavor = "current_thread")]
     async fn try_workspace_answers_busy_while_a_writer_holds_the_cell() {
         let state = make_test_state(false);
-        let cell = state.workspace_cell.clone();
+        let cell = state.workspace.test_cell();
         let (held_tx, held_rx) = mpsc::sync_channel(0);
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
@@ -856,10 +828,8 @@ pub(crate) mod test_support {
     #[test]
     fn try_indexer_reports_busy_cell() {
         let state = make_test_state(false);
-        let _writer = state
-            .workspace_cell
-            .try_write()
-            .expect("workspace cell writer");
+        let cell = state.workspace.test_cell();
+        let _writer = cell.blocking_write();
 
         assert!(matches!(
             state.workspace.test_snapshot().map(|(_, indexer)| indexer),
