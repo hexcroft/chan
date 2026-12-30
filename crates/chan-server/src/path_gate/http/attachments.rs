@@ -393,7 +393,9 @@ impl TenantWorkspace {
                 {
                     return failed.into_response();
                 }
-                let (paths, folders) = match admit_create(&state, &workspace, &rel).await {
+                let expected = state.workspace.gate.generation_at_call();
+                let admitted = admit_create(&state, &workspace, &rel, expected).await;
+                let (paths, folders) = match admitted {
                     Ok(admitted) => admitted,
                     Err(refusal) => return refusal,
                 };

@@ -626,7 +626,9 @@ async fn create_for_open(
     use crate::path_gate::doc_sessions::Destination;
     use chan_workspace::ChanError;
 
-    let (paths, folders) = match crate::routes::admit_create(state, &workspace, &rel).await {
+    let expected = state.workspace.gate.generation_at_call();
+    let admitted = crate::routes::admit_create(state, &workspace, &rel, expected).await;
+    let (paths, folders) = match admitted {
         Ok(admitted) => admitted,
         Err(response) => return Err(OpenError::admission(response).await),
     };

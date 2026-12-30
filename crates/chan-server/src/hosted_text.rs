@@ -24,10 +24,10 @@
 //! but the call waits for its record slot and for it only until the deadline:
 //! a settlement begun runs on to its end in a task of its own. A disk-path
 //! write that published nothing takes back the folders it made under
-//! admissions of their own, bounded by their own waits and of no generation,
-//! after its answer is decided: where its call stopped waiting for its
-//! commit's job at the deadline, once that job has ended, on a task of its
-//! own.
+//! admissions of their own, bounded by their own waits and made in the call's
+//! generation, after its answer is decided: where its call stopped waiting
+//! for its commit's job at the deadline, once that job has ended, on a task
+//! of its own.
 //!
 //! A call runs as a typed operation of the tenant
 //! ([`TenantWorkspace::op_hosted_read`],

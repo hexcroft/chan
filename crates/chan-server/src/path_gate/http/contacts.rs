@@ -426,7 +426,10 @@ impl Batch {
         for (index, note) in self.notes(&range) {
             let mut doc = None;
             if self.replacing(note) {
-                match document_writer(&self.state, &self.workspace, note.path(), true).await {
+                let expected = self.state.workspace.gate.generation_at_call();
+                match document_writer(&self.state, &self.workspace, note.path(), true, expected)
+                    .await
+                {
                     Ok(writer) => doc = writer,
                     Err(refused) => outcomes.set(index, failed(note, reason_of(refused).await)),
                 }

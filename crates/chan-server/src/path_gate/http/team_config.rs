@@ -530,7 +530,8 @@ async fn write_team_batch(
         (&bootstrap_file, &mut bootstrap_doc),
     ] {
         if !file.keep {
-            *doc = match document_writer(&state, &workspace, &file.rel, true).await {
+            let expected = state.workspace.gate.generation_at_call();
+            *doc = match document_writer(&state, &workspace, &file.rel, true, expected).await {
                 Ok(loaded) => loaded,
                 Err(refused) => return Err(TeamRefusal::of_file(refused, &file.rel, None).await),
             };

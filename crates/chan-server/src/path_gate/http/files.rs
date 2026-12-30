@@ -804,8 +804,8 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<ReadFile>,
     ) -> Response {
-        let input = match admit.verify(self).and_then(Admitted::from_http) {
-            Ok(admitted) => admitted.input,
+        let (input, expected) = match admit.verify(self).and_then(Admitted::from_http) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         let GetFsPathInput {
@@ -831,11 +831,7 @@ impl TenantWorkspace {
         };
         // Copy a live view atomically. A cold lookup carries the path's lease
         // and the pin only as far as the disk read, never into the response body.
-        let held = match self
-            .docs
-            .http_read(&path, None, self.gate.generation_at_call())
-            .await
-        {
+        let held = match self.docs.http_read(&path, None, expected).await {
             Ok(crate::path_gate::doc_sessions::DocRead::Live(view, _)) => {
                 return read_via_session(&workspace, view, &path, &query, None).await;
             }
@@ -1333,8 +1329,8 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<ResolveConflict>,
     ) -> Response {
-        let body = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let (body, expected) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         // The work below outlives this call's borrow of the state.
@@ -1381,7 +1377,7 @@ impl TenantWorkspace {
         // While a close, a reset or an import holds the editors, a resolve
         // changes no session, as a push or a classic write does not: 503 with
         // `Retry-After`, and the page asks again once the workspace is open.
-        let writer = match document_writer(&state, &workspace, &path, false).await {
+        let writer = match document_writer(&state, &workspace, &path, false, expected).await {
             Ok(writer) => writer,
             Err(response) => return response,
         };
@@ -1411,6 +1407,7 @@ impl TenantWorkspace {
                         std::slice::from_ref(&session.path),
                         &[],
                         None,
+                        expected,
                     )
                     .await?;
                     if editors_closing(&state) {
@@ -1432,8 +1429,9 @@ impl TenantWorkspace {
                     }
                     let editors = state.workspace.docs.freezes();
                     // A resolution that let its admission go to try its draft's
-                    // lifecycle again is admitted again as this one was, by the
-                    // cutoff it names.
+                    // lifecycle again is admitted again as this one was, in the
+                    // generation its request was minted in, by the cutoff it
+                    // names.
                     let readmit = {
                         let (state, workspace, path) = (
                             Arc::clone(&state),
@@ -1449,7 +1447,7 @@ impl TenantWorkspace {
                                     .admit_mutation(
                                         &workspace,
                                         crate::path_gate::Op::Resolve,
-                                        state.workspace.gate.generation_at_call(),
+                                        expected,
                                         std::slice::from_ref(&path),
                                         &[],
                                         Some(cutoff),
@@ -1530,6 +1528,7 @@ impl TenantWorkspace {
                                     std::slice::from_ref(&session.path),
                                     &[],
                                     None,
+                                    expected,
                                 )
                                 .await?;
                                 let lease = admitted.lease.share();
@@ -1608,7 +1607,7 @@ impl TenantWorkspace {
                         .gate
                         .admit(
                             crate::path_gate::Op::Resolve,
-                            state.workspace.gate.generation_at_call(),
+                            expected,
                             vec![session.path.clone()],
                             None,
                         )
@@ -3854,19 +3853,19 @@ const MOVE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
 /// against the body on the commit's job, under the write's admission, for the
 /// time it may answer.
 ///
-/// Some waits before that issue point are not cut by the deadline, since a
-/// cut could leave work done that nothing would then undo, and the write can
-/// answer past its deadline by as long as they take, nothing published: the
-/// job that opens the stage, which makes the folders the path lacks
-/// ([`open_text`]); the body's feed and sync on the lane ([`feed_text`]);
-/// and the eviction of a removed session or the retirement of a gone history
-/// under the publication's admission
+/// Some waits before that issue point are not cut by the deadline, since a cut
+/// could leave work done that nothing would then undo, and the write can answer
+/// past its deadline by as long as they take, nothing published: the job that
+/// opens the stage, which makes the folders the path lacks ([`open_text`]); the
+/// body's feed and sync on the lane ([`feed_text`]); and the eviction of a
+/// removed session or the retirement of a gone history under the publication's
+/// admission
 /// ([`DocRegistry::disk_writer`](crate::path_gate::doc_sessions::DocRegistry::disk_writer)).
-/// The take-back of the folders a write that published nothing made runs
-/// after its answer is decided, under admissions of their own, bounded by
-/// their own waits and of no generation: before the write returns, or, for
-/// a call that gave the write's issue up while its commit's job ran, on a
-/// task of its own once that job has ended.
+/// The take-back of the folders a write that published nothing made runs after
+/// its answer is decided, under admissions of their own, bounded by their own
+/// waits and made in the stage's generation: before the write returns, or, for
+/// a call that gave the write's issue up while its commit's job ran, on a task
+/// of its own once that job has ended.
 ///
 /// Answers how the write ended, or how it failed, typed by the step that
 /// failed ([`DiskWriteError`]).
@@ -3892,7 +3891,11 @@ async fn write_text_to_disk(
         None => folders.await,
     }
     .map_err(DiskWriteError::Look)?;
-    let (workspace, path) = (Arc::clone(&stage.workspace), stage.path.clone());
+    let (workspace, path, expected) = (
+        Arc::clone(&stage.workspace),
+        stage.path.clone(),
+        stage.expected,
+    );
     // The folders this write makes stay provisional until it has ended:
     // their hold goes last, after the publication or the take-back.
     let mut made = MadeFolders::default();
@@ -3930,7 +3933,7 @@ async fn write_text_to_disk(
             written,
             Ok(DiskWrite::Written(..) | DiskWrite::Unchanged(_))
         );
-        made.let_go(state, &workspace, kept).await;
+        made.let_go(state, &workspace, kept, expected).await;
         #[cfg(test)]
         write_end_hold::run(workspace.root(), &path);
     }
@@ -3948,16 +3951,18 @@ struct MadeFolders {
 
 impl MadeFolders {
     /// Let the folders go once the write has ended: taken back unless its
-    /// file holds its body (`kept`), and only then their provisional hold,
-    /// so no caller builds on a folder the take-back may still remove.
+    /// file holds its body (`kept`), under admissions made in the write's
+    /// generation `expected`, and only then their provisional hold, so no
+    /// caller builds on a folder the take-back may still remove.
     async fn let_go(
         self,
         state: &AppState,
         workspace: &Arc<chan_workspace::Workspace>,
         kept: bool,
+        expected: u64,
     ) {
         if !kept {
-            take_back_written_folders(state, workspace, self.folders).await;
+            take_back_written_folders(state, workspace, self.folders, expected).await;
         }
         drop(self.provisional);
     }
@@ -4847,7 +4852,7 @@ async fn publish_text(
                             drop(held);
                         }
                         if let Some(made) = made {
-                            made.let_go(&state, &workspace, false).await;
+                            made.let_go(&state, &workspace, false, expected).await;
                         }
                         #[cfg(test)]
                         write_end_hold::run(workspace.root(), &end_path);
@@ -4898,20 +4903,22 @@ async fn remove_staged<T: Send + 'static>(staged: crate::routes::DropOnPool<T>) 
     }
 }
 
-/// Take back the folders a disk-path write that published nothing made
-/// (`made`, shallowest first): deepest first, each under a fresh admission
-/// of its own key alone ([`crate::path_gate::Op::Write`], up to
-/// [`DISK_WRITE_ADMISSIONS`] attempts, each with its own wait), by the
-/// facade's owned removal on the blocking pool ([`take_back_folder`]), and
-/// stop at the first one kept. A folder whose key is not admitted in time is
-/// kept and logged at warn. A create takes back its folders under the lease
-/// that made them ([`take_back_folders`]); a write holds no lease by then,
-/// since its body was read and its stage removed with none held, so each
-/// folder is admitted afresh.
+/// Take back the folders a disk-path write that published nothing made (`made`,
+/// shallowest first): deepest first, each under a fresh admission of its own
+/// key alone ([`crate::path_gate::Op::Write`], up to [`DISK_WRITE_ADMISSIONS`]
+/// attempts, each with its own wait), by the facade's owned removal on the
+/// blocking pool ([`take_back_folder`]), and stop at the first one kept. Each
+/// admission is made in the write's generation `expected`: a folder whose key
+/// is not admitted in time, or whose generation the gate left, is kept and
+/// logged at warn. A create takes back its folders under the lease that made
+/// them ([`take_back_folders`]); a write holds no lease by then, since its body
+/// was read and its stage removed with none held, so each folder is admitted
+/// afresh.
 async fn take_back_written_folders(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     made: Vec<chan_workspace::OwnedFolder>,
+    expected: u64,
 ) {
     for owned in made.into_iter().rev() {
         #[cfg(test)]
@@ -4923,7 +4930,7 @@ async fn take_back_written_folders(
                 .gate
                 .admit(
                     crate::path_gate::Op::Write,
-                    state.workspace.gate.generation_at_call(),
+                    expected,
                     vec![owned.path().to_owned()],
                     None,
                 )
@@ -5209,8 +5216,8 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<WriteFile>,
     ) -> Response {
-        let input = match admit.verify(self).and_then(Admitted::from_http) {
-            Ok(admitted) => admitted.input,
+        let (input, expected) = match admit.verify(self).and_then(Admitted::from_http) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         let PutWrite {
@@ -5258,15 +5265,20 @@ impl TenantWorkspace {
             if dispatches > SESSION_WRITE_DISPATCHES {
                 return session_closed_response("write");
             }
-            let writer = match document_writer(&state, &workspace, &path, true).await {
+            let writer = match document_writer(&state, &workspace, &path, true, expected).await {
                 Ok(writer) => writer,
                 Err(response) => return response,
             };
             if let Some(writer) = writer {
                 let session = &writer.session;
                 if session.diverts_http_write() {
-                    let view = match unconflicted_view(&state, &path, || session.http_write_view())
-                        .await
+                    let view = match unconflicted_view(
+                        &state,
+                        &path,
+                        || session.http_write_view(),
+                        expected,
+                    )
+                    .await
                     {
                         Ok(view) => view,
                         Err(response) => return response,
@@ -5302,6 +5314,7 @@ impl TenantWorkspace {
                                 &writer.session,
                                 preconditions,
                                 &content,
+                                expected,
                             )
                             .await;
                             (answer, content)
@@ -5333,8 +5346,13 @@ impl TenantWorkspace {
             // fall-through matches the doc divert above.
             if let Some(session) = self.scenes.get(&path) {
                 if session.diverts_http_write() {
-                    let view = match unconflicted_view(&state, &path, || session.http_write_view())
-                        .await
+                    let view = match unconflicted_view(
+                        &state,
+                        &path,
+                        || session.http_write_view(),
+                        expected,
+                    )
+                    .await
                     {
                         Ok(view) => view,
                         Err(response) => return response,
@@ -5368,6 +5386,7 @@ impl TenantWorkspace {
                                 &session,
                                 preconditions,
                                 content,
+                                expected,
                             )
                             .await
                         }
@@ -5406,7 +5425,6 @@ impl TenantWorkspace {
         let (_request, request_gone) = RequestGone::new();
         let ended = crate::routes::run_to_end("write", {
             let (state, path) = (Arc::clone(&state), path.clone());
-            let expected = self.gate.generation_at_call();
             async move {
                 write_streamed_text(
                     &state,
@@ -5449,16 +5467,18 @@ pub(crate) async fn api_write_file(
 /// and its session pinned, for as long as it keeps the answer: a claim its
 /// admission then raises over the path refuses neither, where it refuses
 /// the pin a load under that admission would take ([`replace_held`]). The
-/// refusal is that path's refusal.
+/// refusal is that path's refusal. Each admission of the lookup is made in
+/// the generation `expected`, and a gate that left it refuses the lookup,
+/// 503 `path_busy`.
 pub(crate) async fn document_writer(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
     may_stage: bool,
+    expected: u64,
 ) -> Result<Option<crate::path_gate::doc_sessions::DocWriter>, Response> {
     use crate::path_gate::doc_sessions::AttachError;
 
-    let expected = state.workspace.gate.generation_at_call();
     let load = crate::routes::run_to_end("document lookup", {
         let (docs, workspace, path) = (
             Arc::clone(&state.workspace.docs),
@@ -5493,19 +5513,21 @@ pub(crate) async fn document_writer(
     }
 }
 
-/// The view a whole-text write to a live session goes on with, from `look`,
-/// the session's view now. A session in conflict refuses every whole-text
-/// write, and that refusal is answered under the path's admission
-/// ([`crate::path_gate::Op::Write`], no cutoff), from a second look taken
-/// under the lease: the 409 a conflicted session answers where the conflict
-/// still stands, 503 `path_busy` with `Retry-After: 1` where the path is not
-/// admitted in time, and where the conflict is gone by then the lease is let
+/// The view a whole-text write to a live session goes on with, from `look`, the
+/// session's view now. A session in conflict refuses every whole-text write,
+/// and that refusal is answered under the path's admission
+/// ([`crate::path_gate::Op::Write`], no cutoff, in the generation `expected`),
+/// from a second look taken under the lease: the 409 a conflicted session
+/// answers where the conflict still stands, 503 `path_busy` with
+/// `Retry-After: 1` where the path is not admitted in time or the gate left
+/// that generation, and where the conflict is gone by then the lease is let
 /// go and the write goes on with that second look. A session not in conflict
 /// takes no admission here, and none is held while the body is read.
 async fn unconflicted_view(
     state: &AppState,
     path: &str,
     look: impl Fn() -> HttpWriteView,
+    expected: u64,
 ) -> Result<HttpWriteView, Response> {
     let view = look();
     if view.conflict_mtime_ns.is_none() {
@@ -5516,7 +5538,7 @@ async fn unconflicted_view(
         .gate
         .admit(
             crate::path_gate::Op::Write,
-            state.workspace.gate.generation_at_call(),
+            expected,
             vec![path.to_owned()],
             None,
         )
@@ -6164,26 +6186,28 @@ pub(crate) enum WriteLease {
 }
 
 /// Write an attached path through its doc session under the write's own
-/// admission to the session's path ([`crate::path_gate::Op::Write`], no
-/// cutoff): one not admitted in time answers 503 `path_busy`, the session
-/// as it was. The rest is [`write_session_under`], and its end is the
-/// answer ([`SessionWrite::into_response`]): `None` when a close took the
-/// session, or it turned removed, or it is not the live one at its path,
-/// before the write applied: nothing was applied, and the caller judges the
-/// write again by what holds the path now.
+/// admission to the session's path ([`crate::path_gate::Op::Write`], no cutoff,
+/// in the generation `expected`, which a forced flush admitted again is made in
+/// too): one not admitted in time, or whose generation the gate left, answers
+/// 503 `path_busy`, the session as it was. The rest is [`write_session_under`],
+/// and its end is the answer ([`SessionWrite::into_response`]): `None` when a
+/// close took the session, or it turned removed, or it is not the live one at
+/// its path, before the write applied: nothing was applied, and the caller
+/// judges the write again by what holds the path now.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<DocSession>,
     preconditions: WritePreconditions,
     content: &str,
+    expected: u64,
 ) -> Option<Response> {
     let Ok(held) = state
         .workspace
         .gate
         .admit(
             crate::path_gate::Op::Write,
-            state.workspace.gate.generation_at_call(),
+            expected,
             vec![session.path.clone()],
             None,
         )
@@ -6201,7 +6225,7 @@ async fn write_via_session(
         None,
         crate::path_gate::doc_sessions::HTTP_CLIENT,
         Issue::unbounded(),
-        state.workspace.gate.generation_at_call(),
+        expected,
     )
     .await
     .into_response()
@@ -6759,8 +6783,9 @@ fn write_unrecorded_response() -> Response {
 /// answers 409 with the conflicting disk token; otherwise a body that
 /// is not a usable scene is a 400 and never touches the session.
 ///
-/// The write is admitted to its path before the session takes it: one not
-/// admitted in time answers 503 `path_busy`, the session as it was. Under
+/// The write is admitted to its path, in the generation `expected`, before
+/// the session takes it: one not admitted in time, or whose generation the
+/// gate left, answers 503 `path_busy`, the session as it was. Under
 /// the lease the session must still be the live one at its path, and the
 /// forced flush runs under the same lease, never admitted again. `None` when
 /// a close took the session first, or it turned removed, as for a document
@@ -6773,13 +6798,14 @@ async fn write_via_scene_session(
     session: &Arc<SceneSession>,
     preconditions: WritePreconditions,
     content: String,
+    expected: u64,
 ) -> (Option<Response>, String) {
     let Ok(lease) = state
         .workspace
         .gate
         .admit(
             crate::path_gate::Op::Write,
-            state.workspace.gate.generation_at_call(),
+            expected,
             vec![session.path.clone()],
             None,
         )
@@ -6894,8 +6920,8 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<CreatePath>,
     ) -> Response {
-        let (window, mut body) = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let ((window, mut body), expected) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         // The work below outlives this call's borrow of the state.
@@ -6915,7 +6941,7 @@ impl TenantWorkspace {
         // spelling the admission holds.
         body.path.clone_from(&path);
         crate::routes::run_to_end("create file", async move {
-            let (paths, folders) = match admit_create(&state, &workspace, &path).await {
+            let (paths, folders) = match admit_create(&state, &workspace, &path, expected).await {
                 Ok(admitted) => admitted,
                 Err(refusal) => return refusal,
             };
@@ -6988,11 +7014,13 @@ pub(crate) async fn api_create_file(
 /// answers 503 `path_busy`. The admission after a changed plan ends at the
 /// first one's deadline, so a create waits at most one admission wait
 /// before its work starts. A look that fails is the answer, with nothing
-/// held.
+/// held. Each admission is made in the generation `expected`, and a gate
+/// that left it refuses the create, 503 `path_busy`.
 pub(crate) async fn admit_create(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
+    expected: u64,
 ) -> Result<(MutationPaths, chan_workspace::MissingFolders), Response> {
     let leaf = [path.to_owned()];
     let mut folders = look_at_folders(CREATE_LOOK, workspace, path).await?;
@@ -7011,6 +7039,7 @@ pub(crate) async fn admit_create(
             &leaf,
             &create_folder_keys(&folders),
             cutoff,
+            expected,
         )
         .await?;
         let again = look_at_folders(CREATE_LOOK, workspace, path).await?;
@@ -7048,13 +7077,15 @@ const CREATE_LOOK: &str = "look at a create's folders";
 /// that fails answers nothing by itself and is handed back beside the
 /// admission as it stands: where it is the first, the move is admitted once
 /// with no folder's key and looks at none again, so what the move's
-/// preflight answers comes first.
+/// preflight answers comes first. Each admission is made in the generation
+/// `expected`, and a gate that left it refuses the move, 503 `path_busy`.
 async fn admit_move(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     from: &str,
     to: &str,
     cutoff: tokio::time::Instant,
+    expected: u64,
 ) -> Result<
     (
         MutationPaths,
@@ -7080,6 +7111,7 @@ async fn admit_move(
             &prefixes,
             &exact,
             Some(until),
+            expected,
         )
         .await?;
         let Ok(planned) = &folders else {
@@ -7686,13 +7718,16 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<UploadFile>,
     ) -> Response {
-        let UploadFileInput {
-            headers,
-            mut multipart,
-            export_job,
-            source_w,
-        } = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let (
+            UploadFileInput {
+                headers,
+                mut multipart,
+                export_job,
+                source_w,
+            },
+            expected,
+        ) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         // The registration stays here until the upload is answered, unless a
@@ -7731,6 +7766,7 @@ impl TenantWorkspace {
                         tenant: Some(Arc::downgrade(state)),
                         gate: Arc::clone(&self.gate),
                         op: crate::path_gate::Op::Upload,
+                        expected,
                         held: None,
                     },
                     destination,
@@ -7776,14 +7812,17 @@ impl TenantWorkspace {
         admit: Admit<FsCreateUpload>,
         file: Field<'_>,
     ) -> Response {
-        let FsCreateUploadInput {
-            rel,
-            upload,
-            source_w,
-            tracking,
-            mut registration,
-        } = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let (
+            FsCreateUploadInput {
+                rel,
+                upload,
+                source_w,
+                tracking,
+                mut registration,
+            },
+            expected,
+        ) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         let workspace = match self.snapshot() {
@@ -7811,6 +7850,7 @@ impl TenantWorkspace {
                 tenant: Some(Arc::downgrade(state)),
                 gate: Arc::clone(&self.gate),
                 op: crate::path_gate::Op::Create,
+                expected,
                 held: Some(Arc::new(HeldDirectory::new(upload))),
             },
             destination,
@@ -8067,6 +8107,9 @@ struct WorkspaceUploadWriter {
     /// What the upload is admitted as, at its first admission and at each
     /// admission of its publication.
     op: crate::path_gate::Op,
+    /// The generation the upload's operation was admitted in, which its
+    /// first admission and each admission of its publication are made in.
+    expected: u64,
     /// The directory of the filesystem the upload is held to, for an upload
     /// that named one; none for an upload that named a path of the
     /// workspace.
@@ -8134,11 +8177,11 @@ type UploadReservation = crate::bulk_transfer::Staged<(), Infallible>;
 ///    fails or a client's cancel withdraws it at once.
 /// 2. Init. The upload's names are spelled with no look at the disk
 ///    ([`workspace_upload_names`]); its folder's key and its path's are
-///    admitted once, as the writer's `op`, within the admission's own wait
-///    and raced against the job's end; under that lease an upload held to
-///    a directory of the filesystem looks at it ([`HeldDirectory`]), the
-///    target is judged and the stage opened ([`open_upload`]), and every
-///    share of the lease is let go.
+///    admitted once, as the writer's `op` in the writer's generation, within
+///    the admission's own wait and raced against the job's end; under that
+///    lease an upload held to a directory of the filesystem looks at it
+///    ([`HeldDirectory`]), the target is judged and the stage opened
+///    ([`open_upload`]), and every share of the lease is let go.
 /// 3. Feed. With nothing of the gate held, the job resumes on a lane worker:
 ///    the body streams into the open stage and its temporary is synced
 ///    ahead of its publication ([`stage_upload_body`]), and the job parks
@@ -8186,6 +8229,7 @@ async fn stream_workspace_upload(
         tenant,
         gate,
         op,
+        expected,
         held,
     } = writer;
     let label = match &held {
@@ -8250,7 +8294,7 @@ async fn stream_workspace_upload(
         }
         admitted = gate.admit(
             op,
-            gate.generation_at_call(),
+            expected,
             vec![names.folder.clone(), names.lock_key.clone()],
             None,
         ) => admitted,
@@ -8303,7 +8347,7 @@ async fn stream_workspace_upload(
         source_w,
         tenant,
         op,
-        expected: gate.generation_at_call(),
+        expected,
         held: held.clone(),
     };
     let mut admission = Some(admission);
@@ -12788,6 +12832,7 @@ mod write_tests {
                         export_job: None,
                         source_w: None,
                         gate: Arc::clone(documents.gate()),
+                        expected: documents.gate().test_generation(),
                         documents,
                         drawings: Default::default(),
                         tenant: None,
@@ -14009,8 +14054,8 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DeletePath>,
     ) -> Response {
-        let (query, path) = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let ((query, path), expected) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         // The work below outlives this call's borrow of the state.
@@ -14033,7 +14078,8 @@ impl TenantWorkspace {
             Ok(path) => path,
             Err(error) => return err_from(&error),
         };
-        crate::routes::run_to_end("delete file", delete_file(state, workspace, path, query))
+        let deleted = delete_file(state, workspace, path, query, expected);
+        crate::routes::run_to_end("delete file", deleted)
             .await
             .into_response()
     }
@@ -14061,11 +14107,12 @@ pub(crate) async fn api_delete_file(
 ///    or is answered there, and keeps whether a folder was there. A delete
 ///    with `if_empty`, the close's discard of an empty file, makes no look and
 ///    reserves nothing.
-/// 2. One admission for the whole delete, with no cutoff ([`admit_mutation`],
-///    `Op::Delete`): the tree shared; the keys of the path, of the hidden
-///    name its removal reserved and of every indexed history and live
-///    document and drawing at or under either; and the claim on those
-///    prefixes, which fences both names. Busy is 503 `path_busy`.
+/// 2. One admission for the whole delete, with no cutoff, in the generation
+///    `expected` ([`admit_mutation`], `Op::Delete`): the tree shared; the
+///    keys of the path, of the hidden name its removal reserved and of every
+///    indexed history and live document and drawing at or under either; and
+///    the claim on those prefixes, which fences both names. Busy, a gate
+///    that left that generation included, is 503 `path_busy`.
 /// 3. Under that lease, over the keys at or under the path and never the
 ///    hidden name's ([`prepare_for_delete`]): the editors' freeze, the cold
 ///    sources and, with `if_empty`, the write of an emptied document.
@@ -14119,6 +14166,7 @@ async fn delete_file(
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     query: DeleteFileQuery,
+    expected: u64,
 ) -> Response {
     let if_empty = query_flag(&query.if_empty);
     let kind = if if_empty {
@@ -14135,14 +14183,23 @@ async fn delete_file(
                     query.window(),
                     false,
                     reservation,
+                    expected,
                 )
                 .await;
             }
             Ok(DeleteKind::Folder(reservation))
                 if reservation.mode() == chan_workspace::RemovalMode::CrossDevice =>
             {
-                return delete_staged(&state, &workspace, &path, query.window(), true, reservation)
-                    .await;
+                return delete_staged(
+                    &state,
+                    &workspace,
+                    &path,
+                    query.window(),
+                    true,
+                    reservation,
+                    expected,
+                )
+                .await;
             }
             Ok(kind) => kind,
             Err(refusal) => return refusal,
@@ -14155,6 +14212,7 @@ async fn delete_file(
         &kind.prefixes(&path),
         &[],
         None,
+        expected,
     )
     .await
     {
@@ -14187,8 +14245,16 @@ async fn delete_file(
                 // Nothing is flagged or noted yet: with the admission let go,
                 // nothing of the gate is held.
                 drop(paths);
-                return delete_staged(&state, &workspace, &path, query.window(), true, reservation)
-                    .await;
+                return delete_staged(
+                    &state,
+                    &workspace,
+                    &path,
+                    query.window(),
+                    true,
+                    reservation,
+                    expected,
+                )
+                .await;
             }
             return delete_folder(
                 &state,
@@ -14267,6 +14333,7 @@ async fn delete_file(
                 query.window(),
                 false,
                 reservation,
+                expected,
             )
             .await
         }
@@ -15396,6 +15463,7 @@ async fn delete_staged(
     window: Option<&str>,
     folder: bool,
     reservation: chan_workspace::RemovalReservation,
+    expected: u64,
 ) -> Response {
     use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
 
@@ -15417,11 +15485,20 @@ async fn delete_staged(
             return delete_cancelled();
         }
     };
-    let (keys, turned) =
-        match turn_staged_delete(state, workspace, path, folder, reservation, job).await {
-            Ok(turned) => turned,
-            Err(refusal) => return refusal,
-        };
+    let (keys, turned) = match turn_staged_delete(
+        state,
+        workspace,
+        path,
+        folder,
+        reservation,
+        job,
+        expected,
+    )
+    .await
+    {
+        Ok(turned) => turned,
+        Err(refusal) => return refusal,
+    };
     #[cfg(test)]
     delete_gap_hold::run(workspace.root(), path).await;
     let turned = match stage_turned_delete(workspace, path, turned).await {
@@ -15606,6 +15683,7 @@ async fn turn_staged_delete(
     folder: bool,
     reservation: chan_workspace::RemovalReservation,
     job: crate::bulk_transfer::ParkedBulkJob<ParkedStage>,
+    expected: u64,
 ) -> Result<
     (
         Vec<String>,
@@ -15622,6 +15700,7 @@ async fn turn_staged_delete(
         &prefixes,
         &[],
         None,
+        expected,
     )
     .await;
     let paths = match admitted {
@@ -16474,10 +16553,11 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
 }
 
 /// Admit `op` to a mutation of `prefixes`, with `exact` held beside them by
-/// their keys alone, by `cutoff` if it comes first, through the tenant's
-/// one entry ([`TenantWorkspace::admit_mutation`]), answering its refusal: 503
-/// `path_busy` where the gate did not admit it in time, the workspace's
-/// error where its inventory failed.
+/// their keys alone, by `cutoff` if it comes first, in the generation
+/// `expected`, through the tenant's one entry
+/// ([`TenantWorkspace::admit_mutation`]), answering its refusal: 503
+/// `path_busy` where the gate did not admit it in time or has left that
+/// generation, the workspace's error where its inventory failed.
 async fn admit_mutation(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -16485,17 +16565,11 @@ async fn admit_mutation(
     prefixes: &[String],
     exact: &[String],
     cutoff: Option<tokio::time::Instant>,
+    expected: u64,
 ) -> Result<MutationPaths, Response> {
     state
         .workspace
-        .admit_mutation(
-            workspace,
-            op,
-            state.workspace.gate.generation_at_call(),
-            prefixes,
-            exact,
-            cutoff,
-        )
+        .admit_mutation(workspace, op, expected, prefixes, exact, cutoff)
         .await
         .map_err(|refused| match refused {
             crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
@@ -18869,8 +18943,8 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<MovePaths>,
     ) -> Response {
-        let (window, body) = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let ((window, body), expected) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         // The request's receipt, from which the move's cutoff counts.
@@ -18900,7 +18974,8 @@ impl TenantWorkspace {
         let cutoff =
             move_cutoff_length::get(workspace.root()).map_or(cutoff, |length| received + length);
         crate::routes::run_to_end("move", async move {
-            let (paths, folders) = match admit_move(&state, &workspace, &from, &to, cutoff).await {
+            let admitted = admit_move(&state, &workspace, &from, &to, cutoff, expected).await;
+            let (paths, folders) = match admitted {
                 Ok(admitted) => admitted,
                 Err(refusal) => return refusal,
             };
@@ -19031,8 +19106,8 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<TransferPaths>,
     ) -> Response {
-        let (window, headers, body) = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let ((window, headers, body), expected) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         // The request's receipt, from which a move's cutoff counts; a copy reads
@@ -19068,7 +19143,7 @@ impl TenantWorkspace {
         };
         match op {
             TransferOp::Copy => {
-                copy_workspace_batch(state, workspace, body, source_w, tracking).await
+                copy_workspace_batch(state, workspace, body, source_w, tracking, expected).await
             }
             TransferOp::Move => {
                 let initial = match TransferPlan::resolve_async(&workspace, &body).await {
@@ -19098,13 +19173,18 @@ impl TenantWorkspace {
                 #[cfg(test)]
                 let cutoff = move_cutoff_length::get(workspace.root())
                     .map_or(cutoff, |length| received + length);
-                let (plan, paths, missing) =
-                    match TransferPlan::checked(&state, &workspace, &body, &initial, Some(cutoff))
-                        .await
-                    {
-                        Ok(checked) => checked,
-                        Err(response) => return response,
-                    };
+                let checked = TransferPlan::checked(
+                    &state,
+                    &workspace,
+                    &body,
+                    &initial,
+                    Some(cutoff),
+                    expected,
+                );
+                let (plan, paths, missing) = match checked.await {
+                    Ok(checked) => checked,
+                    Err(response) => return response,
+                };
                 crate::routes::run_to_end("transfer", async move {
                     let mut hold = match write_sessions_a_move_takes(
                         &state,
@@ -19264,6 +19344,7 @@ async fn copy_workspace_batch(
     body: Arc<TransferBody>,
     source_w: Option<String>,
     tracking: Option<crate::routes::transfer::TransferTracking>,
+    expected: u64,
 ) -> Response {
     use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
 
@@ -19294,7 +19375,14 @@ async fn copy_workspace_batch(
         _ => return copy_cancelled(),
     };
     let checked = tokio::select! {
-        checked = TransferPlan::checked(&state, &workspace, &body, parked.staged(), None) => checked,
+        checked = TransferPlan::checked(
+            &state,
+            &workspace,
+            &body,
+            parked.staged(),
+            None,
+            expected,
+        ) => checked,
         _ = parked.cancelled() => return copy_cancelled(),
     };
     let (plan, paths, _) = match checked {
@@ -19765,6 +19853,8 @@ impl TransferPlan {
     /// folder changed again by then answers 503 `path_busy`, with nothing
     /// changed. Each admission has a wait of its own, ending by `cutoff`
     /// where one is given: a move's ([`MOVE_CUTOFF`]); a copy gives none.
+    /// Each admission is made in the generation `expected`, and a gate that
+    /// left it refuses the batch, 503 `path_busy`, with nothing changed.
     /// Beside the plan and the admission the answer holds the folders a
     /// move's last look found missing, for it to make; none for a copy.
     async fn checked(
@@ -19773,6 +19863,7 @@ impl TransferPlan {
         body: &Arc<TransferBody>,
         initial: &Self,
         cutoff: Option<tokio::time::Instant>,
+        expected: u64,
     ) -> Result<(Self, MutationPaths, Vec<String>), Response> {
         let moving = body.op == TransferOp::Move;
         let mut folders = match initial.items.first().filter(|_| moving) {
@@ -19813,6 +19904,7 @@ impl TransferPlan {
                 &prefixes,
                 &exact,
                 cutoff,
+                expected,
             )
             .await?;
             let checked = Self::resolve_async(workspace, body).await?;
@@ -49001,7 +49093,9 @@ mod text_safety_tests {
             let workspace = state.try_workspace().unwrap();
             let mut lookups = Vec::new();
             for path in looked_up {
-                lookups.push(super::document_writer(state, &workspace, path, true).await);
+                let expected = state.gate.test_generation();
+                let looked = super::document_writer(state, &workspace, path, true, expected);
+                lookups.push(looked.await);
             }
             let prefixes: Vec<String> = prefixes.iter().map(|path| path.to_string()).collect();
             let before = state.gate.test_attempts();
@@ -66859,9 +66953,15 @@ mod workspace_copy_tests {
                 let BulkOutcome::Done(Staged::Parked(parked)) = job.outcome().await else {
                     panic!("fixture: the copy was not planned");
                 };
-                let checked =
-                    super::TransferPlan::checked(&state, &workspace, &body, parked.staged(), None)
-                        .await;
+                let checked = super::TransferPlan::checked(
+                    &state,
+                    &workspace,
+                    &body,
+                    parked.staged(),
+                    None,
+                    state.gate.test_generation(),
+                )
+                .await;
                 let Ok((plan, paths, _)) = checked else {
                     panic!("fixture: the copy was not admitted");
                 };
@@ -68029,6 +68129,33 @@ mod typed_op_tests {
             }
         }
 
+        /// A write of a file of the workspace whose row was minted in one
+        /// generation and resolved once the gate began another, the gate
+        /// open: the resolver reads no view, so the request takes the
+        /// Workspace arm, and its first admission, the disk path's opening
+        /// of its stage for a file no session or history holds, is made in
+        /// the generation the request was minted in and refused. The write
+        /// answers 503 `path_busy` with `Retry-After: 1`, the file is as it
+        /// was, and no write is admitted.
+        #[tokio::test]
+        async fn a_write_arm_minted_before_a_new_generation_writes_nothing() {
+            let (_cfg, root, state) = divert_app();
+            std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
+            let row = minted_row::<PutFsPath>(&state, "/api/fs/note.md").await;
+            state.gate.test_advance_generation();
+            let input = write_input("note.md", WriteFileQuery::default(), "changed\n");
+            let admit = match row.resolve(input).await {
+                PutFsPathArms::Workspace(admit) => admit,
+                _ => panic!("a write that names no root takes the Workspace arm"),
+            };
+            let response = top_level(state.workspace.op_write_file(&state, admit)).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            assert_eq!(body_json(response).await["code"], "path_busy");
+            assert_eq!(read(&root, "note.md").as_deref(), Some("hello\n"));
+            assert_eq!(admissions(&state), [], "no write is admitted");
+        }
+
         /// Two tenants in one generation: a file write's admit one minted,
         /// handed to the other's operation, is refused as an invariant
         /// broken, with nothing admitted and the file as it was. The
@@ -68164,6 +68291,26 @@ mod typed_op_tests {
         let response = top_level(ours.workspace.op_delete_path(&ours, own)).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(read(&root, "note.md"), None);
+    }
+
+    /// A delete minted in one generation and run once the gate began
+    /// another, the gate open: its admission is made in the generation the
+    /// request was minted in, which the gate left, so it is refused before
+    /// it holds anything. The delete answers 503 `path_busy` with
+    /// `Retry-After: 1`, the file stays with its bytes, and no delete is
+    /// admitted.
+    #[tokio::test]
+    async fn a_delete_minted_before_a_new_generation_answers_path_busy_and_deletes_nothing() {
+        let (_cfg, root, state) = divert_app();
+        std::fs::write(root.path().join("note.md"), "stays\n").unwrap();
+        let admit = minted_admit::<DeleteFsPath>(&state, "/api/fs/note.md", delete_input()).await;
+        state.gate.test_advance_generation();
+        let response = top_level(state.workspace.op_delete_path(&state, admit)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(body_json(response).await["code"], "path_busy");
+        assert_eq!(read(&root, "note.md").as_deref(), Some("stays\n"));
+        assert_eq!(admissions(&state), [], "no delete is admitted");
     }
 
     /// A create of a file in a folder that is missing makes both and admits
