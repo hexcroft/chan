@@ -1416,6 +1416,7 @@ pub async fn api_standalone_promote_draft(
         walk.CLASS_WALKED,
         """\
 use std::path::{Path, PathBuf};
+use crate::path_gate::FilesystemUpload;
 
 pub struct Response;
 pub struct BulkCancel;
@@ -1427,12 +1428,6 @@ pub struct Receiver;
 pub struct UploadDestination {
     dir: String,
     filename: String,
-}
-
-pub(crate) struct FilesystemUpload {
-    pub(crate) requested_dir: PathBuf,
-    pub(crate) resolved_dir: PathBuf,
-    pub(crate) leaf: String,
 }
 
 struct TransferRegistry {
@@ -1493,13 +1488,15 @@ fn stream_terminal_upload(
 
 pub(crate) async fn stream_resolved_upload(
     bulk: &BulkTransferTenant,
+    events: Option<String>,
+    tracking: Option<TransferTracking>,
     upload: FilesystemUpload,
     limit: u64,
     field: Field,
 ) -> Response {
-    let _ = (bulk, field);
+    let _ = (bulk, events, tracking, field);
     let run = move |cancel: &BulkCancel, rx: Receiver| {
-        write_filesystem_upload(&upload.requested_dir, &upload.leaf, Some(upload.resolved_dir.as_path()), rx, limit, cancel)
+        write_filesystem_upload(upload.requested_dir(), upload.leaf(), Some(upload.resolved_dir()), rx, limit, cancel)
     };
     let _ = run;
     Response
@@ -2023,7 +2020,8 @@ SERVER_FILES = (
     FixtureFile(
         GATE_MOD_RS,
         walk.CLASS_TRUSTED,
-        "mod host;\npub(crate) mod read;\n\npub(crate) use host::GateTicket;\npub(crate) use read::ReadView;\n",
+        "mod host;\npub(crate) mod read;\n\npub(crate) use host::GateTicket;\npub(crate) use read::ReadView;\n"
+        "pub(crate) struct FilesystemUpload;\n",
     ),
     FixtureFile(
         HOST_RS,
@@ -3778,8 +3776,8 @@ class InventoryTests(FixtureCase):
         for klass in walk.DEFAULT_POLICY.inventory.values():
             counts[klass] = counts.get(klass, 0) + 1
         self.assertEqual(counts, {
-            "content": 58, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
-            "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 11, "reads": 85,
+            "content": 59, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
+            "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 10, "reads": 85,
         })
         self.assertEqual(len(walk.DEFAULT_POLICY.inventory), 234)
 
@@ -3803,6 +3801,7 @@ WRITTEN_INVENTORY = {
         "rename_planned", "stage_copy", "publish_staged_copy", "discard_removal", "remove_planned", "stage_removal",
         "discard_staged", "remove_staged", "recopy_drifted", "remove_verified", "release_leftovers",
         "stage_promotion", "publish_promotion", "settle_promotion", "discard_promotion", "apply_contact",
+        "rewrite_candidate",
     ),
     "sidecar": (
         "create_draft", "keep_recovered_draft", "create_draft_dir", "discard_draft", "discard_broken_draft",
@@ -3840,7 +3839,7 @@ WRITTEN_INVENTORY = {
     ),
     "plans": (
         "missing_folders", "plan_rename", "plan_removal", "verify_removal", "rewrite_candidates",
-        "rewrite_candidate", "plan_promotion", "plan_contacts_import", "verify_promotion_source", "classify_side",
+        "plan_promotion", "plan_contacts_import", "verify_promotion_source", "classify_side",
         "preview_rewrite",
     ),
     "reads": (
@@ -3890,8 +3889,8 @@ class WrittenInventoryTests(unittest.TestCase):
         self.assertEqual(
             {klass: len(names) for klass, names in WRITTEN_INVENTORY.items()},
             {
-                "content": 58, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
-                "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 11, "reads": 85,
+                "content": 59, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
+                "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 10, "reads": 85,
             },
         )
         self.assertEqual(len(written_inventory()), 234)
@@ -5353,6 +5352,7 @@ WRAPPER_ARGUMENTS = {
     ("routes/transfer.rs", "write_filesystem_upload"): '{call}({dest}, "n", None, rx, 1, &cancel)',
     ("routes/transfer.rs", "terminal_upload_stream_sync"): '{call}({dest}, "n", rx, 1, &cancel)',
     ("routes/transfer.rs", "stream_terminal_upload"): "{call}(&bulk, None, None, {dest}, name, 1, field)",
+    ("routes/transfer.rs", "stream_resolved_upload"): "{call}(&bulk, None, None, {dest}, 1, field)",
 }
 # How a fn outside every chain reaches each wrapper.
 WRAPPER_CALLEES = {
@@ -5390,6 +5390,7 @@ WRAPPER_CALLEES = {
     ("routes/transfer.rs", "write_filesystem_upload"): "crate::routes::transfer::write_filesystem_upload",
     ("routes/transfer.rs", "terminal_upload_stream_sync"): "crate::routes::transfer::terminal_upload_stream_sync",
     ("routes/transfer.rs", "stream_terminal_upload"): "crate::routes::transfer::stream_terminal_upload",
+    ("routes/transfer.rs", "stream_resolved_upload"): "crate::routes::transfer::stream_resolved_upload",
 }
 
 
@@ -5437,6 +5438,7 @@ UNDERIVED_BY_CALL = {
     ("handoff.rs", "start_listener"): "start_listener",
     ("routes/transfer.rs", "terminal_upload_stream_sync"): "terminal_upload_stream_sync",
     ("routes/transfer.rs", "stream_terminal_upload"): "stream_terminal_upload",
+    ("routes/transfer.rs", "stream_resolved_upload"): "stream_resolved_upload",
 }
 # Removing one of these output exceptions leaves its fn, a listed wrapper,
 # with no other pinned write reaching its parameter.
@@ -5567,6 +5569,7 @@ class PinHelperTests(unittest.TestCase):
         for text, expected in {
             "&Path": True, "&std::path::Path": True, "&'a Path": True, "PathBuf": True, "&PathBuf": True,
             "&mut PathBuf": True, "std::path::PathBuf": True, "&WorkspacePaths": True, "impl AsRef<Path>": True,
+            "FilesystemUpload": True, "&FilesystemUpload": True,
             "P": True, "&R": True, "Path": False, "WorkspacePaths": False, "Option<&Path>": False, "&str": False,
             "impl AsRef<str>": False, "Q": False, "&[u8]": False,
         }.items():
@@ -5644,7 +5647,7 @@ class PinGreenControlTests(PinCase):
         policy = walk.DEFAULT_POLICY
         self.assertEqual(
             (len(policy.collision_sites), len(policy.output_exceptions), len(policy.wrappers), len(policy.wrapper_calls)),
-            (59, 38, 33, 43),
+            (59, 38, 34, 43),
         )
         # Every listed wrapper has a way in for the seeds below.
         self.assertEqual({wrapper_key(entry) for entry in policy.wrappers}, set(WRAPPER_ARGUMENTS))
@@ -5824,6 +5827,15 @@ class OutputExceptionTests(PinCase):
 
 
 class WrapperTests(PinCase):
+    def test_only_the_upload_resolver_calls_stream_resolved_upload(self) -> None:
+        body = (
+            "use crate::routes::transfer::stream_resolved_upload as stream;\n"
+            "fn another_route() {\n"
+            "    let _ = stream(&bulk, None, None, upload, limit, field); // expect\n"
+            "}\n"
+        )
+        self.assertMarked([Edit(FILES_RS, body, at_end=True)], "wrapper-call")
+
     def test_each_wrapper_called_from_an_unlisted_fn(self) -> None:
         for wrapper in walk.DEFAULT_POLICY.wrappers:
             key = wrapper_key(wrapper)
@@ -5854,6 +5866,7 @@ class WrapperTests(PinCase):
                 ("devserver_gateway.rs", "write_preshared_key_file"),
                 ("mcp_bridge.rs", "start"),
                 ("handoff.rs", "start_listener"),
+                ("routes/transfer.rs", "stream_resolved_upload"),
             },
         )
 

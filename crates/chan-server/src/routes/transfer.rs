@@ -40,7 +40,8 @@ use crate::bulk_transfer::{
 use crate::error::{err, err_from};
 use crate::extract::{Multipart, Path as AxumPath, Query};
 use crate::path_gate::{
-    endpoint, Row, TerminalFsRead, TerminalFsUpload, TerminalReadArms, TerminalUploadArms,
+    endpoint, FilesystemUpload, Row, TerminalFsRead, TerminalFsUpload, TerminalReadArms,
+    TerminalUploadArms,
 };
 use crate::routes::files::{
     consume_transfer_body, content_disposition_archive, content_disposition_attachment,
@@ -1040,23 +1041,6 @@ pub async fn api_terminal_upload_file(
     }
 }
 
-/// A filesystem upload's destination as a workspace tenant's upload row
-/// resolved it when it classified the upload: what a writer needs to write
-/// where the directory first resolved while it answers in the request's
-/// spelling.
-#[derive(Debug)]
-pub(crate) struct FilesystemUpload {
-    /// The directory as the request spelled it. The answer and every refusal
-    /// name it, and the writer resolves it again to see a change.
-    pub(crate) requested_dir: PathBuf,
-    /// Where `requested_dir` resolved at the first look. The external
-    /// writer's temporary and publication go here, so a link retargeted
-    /// since moves neither.
-    pub(crate) resolved_dir: PathBuf,
-    /// The uploaded name's leaf, validated.
-    pub(crate) leaf: String,
-}
-
 /// Stream one upload into an absolute directory of this uid's filesystem
 /// through the external no-clobber writer, under the library's transfer
 /// ceiling: the terminal tenant's `cs upload` lane. The tenant has no
@@ -1138,11 +1122,7 @@ pub(crate) async fn stream_resolved_upload(
     limit: u64,
     field: Field<'_>,
 ) -> Response {
-    let requested = upload
-        .requested_dir
-        .join(&upload.leaf)
-        .display()
-        .to_string();
+    let requested = upload.requested_path();
     stream_upload_tracked(
         bulk,
         events,
@@ -1151,9 +1131,9 @@ pub(crate) async fn stream_resolved_upload(
         requested.clone(),
         move |cancel, rx| {
             write_filesystem_upload(
-                &upload.requested_dir,
-                &upload.leaf,
-                Some(upload.resolved_dir.as_path()),
+                upload.requested_dir(),
+                upload.leaf(),
+                Some(upload.resolved_dir()),
                 rx,
                 limit,
                 cancel,

@@ -287,10 +287,9 @@ impl TenantWorkspace {
     /// the read's ([`Admit::verify`]), minted by the hosted adapter
     /// ([`Admitted::from_mcp`]), and binding a hosted read. Any other is
     /// refused as an invariant broken ([`IDENTITY`]), with nothing admitted
-    /// or read. A gate closed to a read is busy next, so the call asks for
-    /// no inventory, look or admission; one that closes after this look
-    /// refuses the call's first admission. Then the read runs in the
-    /// generation the admit was minted in ([`Call::read`]).
+    /// or read. A closed gate or a change of generation answers busy before
+    /// any inventory, look or admission. The read's first admission checks
+    /// that generation again ([`Call::read`]).
     async fn op_hosted_read(
         &self,
         state: &Arc<AppState>,
@@ -304,7 +303,7 @@ impl TenantWorkspace {
             ReadFileInput::Hosted(read) => read,
             ReadFileInput::Http(_) => return Err(admit_refused(OpRefused::Identity)),
         };
-        if !self.gate.admits(Op::Read) {
+        if !self.gate.open_in(admitted.expected) {
             return Err(HostedTextError::Busy);
         }
         #[cfg(test)]
@@ -319,10 +318,9 @@ impl TenantWorkspace {
     /// Replace the text of a hosted write's path, on the admit its call was
     /// dispatched with. The admit is checked as a read's is
     /// ([`Self::op_hosted_read`]), for the write and a hosted write's input,
-    /// and any other is refused with nothing admitted or written. A gate
-    /// closed to a write is busy next, so the call asks for no inventory,
-    /// look, lane slot or admission. Then the write runs in the generation
-    /// the admit was minted in ([`Call::write`]).
+    /// and any other is refused with nothing admitted or written. A closed
+    /// gate or a change of generation answers busy before any inventory,
+    /// look, lane slot or admission ([`Call::write`]).
     async fn op_hosted_write(
         &self,
         state: &Arc<AppState>,
@@ -342,7 +340,7 @@ impl TenantWorkspace {
             WriteFileInput::Hosted(write) => write,
             WriteFileInput::Http(_) => return Err(admit_refused(OpRefused::Identity)),
         };
-        if !self.gate.admits(Op::Write) {
+        if !self.gate.open_in(admitted.expected) {
             return Err(HostedTextError::Busy);
         }
         #[cfg(test)]
@@ -658,6 +656,9 @@ impl Call {
         claims: Option<&AuthorClaims>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Option<HostedWritten>, HostedTextError> {
+        if !self.state.workspace.gate.open_in(self.generation) {
+            return Err(HostedTextError::Busy);
+        }
         if let Some(stale) = stale_without_lineage(claims) {
             return Err(stale);
         }
@@ -780,6 +781,9 @@ impl Call {
         claims: &mut Option<AuthorClaims>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Option<HostedWritten>, HostedTextError> {
+        if !self.state.workspace.gate.open_in(self.generation) {
+            return Err(HostedTextError::Busy);
+        }
         if let Some(stale) = stale_without_lineage(claims.as_ref()) {
             return Err(stale);
         }
@@ -5108,9 +5112,8 @@ mod tests {
     }
 
     /// A read and a write whose gate generation advanced after their
-    /// snapshot of the cell, the workspace still alive, are each busy at
-    /// their first admission: the read reads nothing and the write writes
-    /// nothing.
+    /// snapshot of the cell, the workspace still alive, are each busy.
+    /// The read reads nothing and the write writes nothing.
     async fn calls_of_an_advanced_generation_are_busy() -> Arm {
         let fx = fixture();
         fx.put("g.md", "one\n");
@@ -7323,6 +7326,56 @@ mod tests {
             );
         }
 
+        /// Neither surface has document lineage. A generation change takes
+        /// precedence over judging the base, even after the entry check.
+        async fn check_base_after_generation_change(fx: &Fixture, path: &str, content: &str) {
+            let (state, admit) = fx
+                .adapter
+                .dispatch::<WriteFile>(McpTool::WriteFile, path, |frame| {
+                    WriteFileInput::Hosted(HostedWrite {
+                        frame,
+                        content: content.to_owned(),
+                        base: Some(unlinked(path)),
+                        mtime_ns: None,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    })
+                })
+                .expect("the adapter dispatched the write");
+            let gate = Arc::clone(&state.workspace.gate);
+            gate.test_advance_generation();
+            let at_entry = top_level(state.workspace.op_hosted_write(&state, admit)).await;
+            let task = holds::answered(fx.root.path(), path);
+
+            holds::SNAPSHOT.set(fx.root.path(), path, move || gate.test_advance_generation());
+            let after_entry = fx.write(path, content, Some(unlinked(path)), None).await;
+            assert_eq!(
+                (answer(&at_entry), answer(&after_entry)),
+                (busy(), busy()),
+                "{path} before entry and after the snapshot"
+            );
+            assert_eq!(task, None, "a call stale at entry starts no write task");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_write_with_a_base_is_busy_after_a_generation_change_on_disk() {
+            let fx = fixture();
+            fx.put(NOTE, "kept\n");
+            check_base_after_generation_change(&fx, NOTE, "new\n").await;
+            assert_eq!(fx.text(NOTE), "kept\n");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_write_with_a_base_is_busy_after_a_generation_change_on_a_live_drawing() {
+            let fx = fixture();
+            let path = "g.excalidraw";
+            fx.put(path, &drawing(&["x"]));
+            let (scene, mut frames) = canvas(&fx, path).await;
+            let before = scene_kept(&fx, scene.session(), path);
+            check_base_after_generation_change(&fx, path, &drawing(&["x", "y"])).await;
+            assert_eq!(scene_kept(&fx, scene.session(), path), before);
+            assert!(heard(&mut frames).is_empty());
+        }
+
         /// A hosted admit runs in the generation of its call's snapshot,
         /// which it carries: where the gate began a new generation since
         /// the call was dispatched, the gate open and the workspace alive,
@@ -7346,12 +7399,11 @@ mod tests {
 
         /// A hosted read and a hosted write whose calls were dispatched
         /// before the gate began a new generation, the gate open and the
-        /// workspace alive, are each refused inside their first admission,
-        /// which is made in the generation of the call's snapshot: both are
+        /// workspace alive, are each refused before admission. Both are
         /// busy, nothing is read cold, the file is as it was, and the gate
         /// granted no admission of the note at all.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_hosted_call_of_an_advanced_generation_is_refused_inside_its_admission() {
+        async fn a_hosted_call_of_an_advanced_generation_is_refused_before_admission() {
             let fx = fixture();
             fx.put(NOTE, "kept\n");
             let tenant = &fx.state.workspace;

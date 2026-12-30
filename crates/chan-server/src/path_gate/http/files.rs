@@ -69,7 +69,6 @@ use crate::routes::files::{
     api_list_files, list_dir_entries, list_files_sync, project_kind, resolve_range, ListFilesQuery,
     MoveBody, MutationWindowQuery, RangeOutcome, TreeEntryView,
 };
-use crate::routes::transfer::FilesystemUpload;
 use crate::routes::{run_blocking, BlockingTaskFailed};
 use crate::self_writes::{
     check_write_preconditions_based, AuthorClaims, LiveAuthority, PathLook, WritePreconditionError,
@@ -7906,6 +7905,35 @@ impl TenantWorkspace {
     }
 }
 
+/// Only the upload resolver binds the request spelling and validated leaf
+/// to the directory it classified. The external writer borrows all three
+/// so it can check the resolution again before publication.
+#[derive(Debug)]
+pub(crate) struct FilesystemUpload {
+    requested_dir: std::path::PathBuf,
+    resolved_dir: std::path::PathBuf,
+    leaf: String,
+}
+
+impl FilesystemUpload {
+    pub(crate) fn requested_dir(&self) -> &std::path::Path {
+        &self.requested_dir
+    }
+
+    pub(crate) fn resolved_dir(&self) -> &std::path::Path {
+        &self.resolved_dir
+    }
+
+    pub(crate) fn leaf(&self) -> &str {
+        &self.leaf
+    }
+
+    /// Responses use the path as the request spelled it.
+    pub(crate) fn requested_path(&self) -> String {
+        self.requested_dir.join(&self.leaf).display().to_string()
+    }
+}
+
 /// Where a workspace tenant's filesystem upload lands, by the directory it
 /// names as the filesystem resolves it.
 #[derive(Debug, Eq, PartialEq)]
@@ -7980,11 +8008,7 @@ fn in_registered_root(library: &chan_workspace::Library, resolved_dir: &std::pat
 /// request is refused again for as long as the directory is in a registered
 /// workspace.
 fn upload_in_other_workspace(upload: &FilesystemUpload) -> Response {
-    let requested = upload
-        .requested_dir
-        .join(&upload.leaf)
-        .display()
-        .to_string();
+    let requested = upload.requested_path();
     err_code(
         StatusCode::CONFLICT,
         format!("{requested} is in another workspace; nothing was written"),
@@ -8016,11 +8040,7 @@ struct HeldDirectory {
 
 impl HeldDirectory {
     fn new(upload: FilesystemUpload) -> Self {
-        let asked = upload
-            .requested_dir
-            .join(&upload.leaf)
-            .display()
-            .to_string();
+        let asked = upload.requested_path();
         Self { upload, asked }
     }
 

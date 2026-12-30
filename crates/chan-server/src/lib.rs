@@ -902,11 +902,10 @@ async fn serve_tenant(
     let last_activity = artifacts.last_activity.clone();
 
     // Single shutdown channel fed by both the idle-timeout watcher
-    // (when --timeout is set) and SIGINT/SIGTERM. axum's
-    // with_graceful_shutdown awaits a `changed()` on it, then stops
-    // accepting new connections and drains in-flight ones. The
-    // channel itself is created inside build_tenant_app so AppState (for
-    // ws_pump and other long-lived handlers) shares the same signal.
+    // (when --timeout is set) and SIGINT/SIGTERM. Waiting with
+    // `wait_for(|stop| *stop)` also catches a stop sent before the
+    // graceful shutdown future subscribes. build_tenant_app creates the
+    // channel so AppState, ws_pump and other long-lived handlers share it.
     let signal_tx = artifacts.shutdown_tx.clone();
 
     if let Some(timeout) = config.idle_timeout {

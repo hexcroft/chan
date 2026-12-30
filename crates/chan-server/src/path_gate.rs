@@ -239,9 +239,9 @@ pub(crate) use control::{
 pub(crate) use doc_sessions::recovery::{held_paths, Unsettled};
 pub(crate) use http::attachments::PostAttachmentsArms;
 pub(crate) use http::files::{
-    ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput, PostFsUploadArms,
-    PostFsUploadInput, PutFsPathArms, PutFsPathInput, ReadFileQuery, UploadRootQuery,
-    WriteFileQuery,
+    ConflictResolutionBody, DeleteFileQuery, FilesystemUpload, GetFsPathArms, GetFsPathInput,
+    PostFsUploadArms, PostFsUploadInput, PutFsPathArms, PutFsPathInput, ReadFileQuery,
+    UploadRootQuery, WriteFileQuery,
 };
 pub(crate) use http::open::OpenArms;
 pub(crate) use http::sessions::{ByTenant, SessionEnd};
@@ -760,14 +760,6 @@ impl PathGate {
     fn admitted(&self, op: Op) -> Option<u64> {
         let life = self.life();
         (op.lifecycle() || life.open).then_some(life.generation)
-    }
-
-    /// Whether the gate admits `op` now, as far as its life goes: false while
-    /// it is closed to `op`. It takes nothing and waits for nothing, so a
-    /// caller can refuse before any other work; an admission after it judges
-    /// the life again, and is refused where the gate closed meanwhile.
-    pub(in crate::path_gate) fn admits(&self, op: Op) -> bool {
-        self.admitted(op).is_some()
     }
 
     /// The gate's life as it is now: its generation, and whether it is open

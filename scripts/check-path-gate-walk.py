@@ -188,8 +188,9 @@ The walk reads every Rust file of the server crate without compiling it:
 - Path-taking wrappers: a pinned write (a matched exception or a matched
   wrapper call) whose destination names a path parameter of its fn, other
   than `self` (declared `&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`,
-  `impl AsRef<Path>` or a generic bounded by `AsRef<Path>`), directly or
-  through those bindings followed transitively, makes the fn a wrapper.
+  `FilesystemUpload`, `&FilesystemUpload`, `impl AsRef<Path>` or a generic
+  bounded by `AsRef<Path>`), directly or through those bindings followed
+  transitively, makes the fn a wrapper.
   Parameter types and bounds are read where the fn is declared, so an
   import or type alias of a path type counts as one. A call of a wrapper is
   a path call whose callee resolves to it, however it is spelled (a
@@ -4992,9 +4993,8 @@ _RECEIVER_KEYWORDS = frozenset({"self", "Self", "super", "crate", "await"})
 # Expressions that end at their block, so a `match` branch holding one needs
 # no comma before the next branch.
 _BLOCK_EXPRESSIONS = frozenset({"if", "match", "loop", "while", "for", "unsafe", "async"})
-# Declared parameter types that carry a path: `&Path`, `PathBuf`, `&PathBuf`
-# and `&WorkspacePaths` (a path list), by their last segment.
-_PATH_TYPES = {"Path": True, "PathBuf": False, "WorkspacePaths": True}
+# Path-bearing parameter types by last segment. True requires a reference.
+_PATH_TYPES = {"Path": True, "PathBuf": False, "WorkspacePaths": True, "FilesystemUpload": False}
 
 
 def joined_text(trees: list) -> str:
@@ -6236,8 +6236,8 @@ def path_generics(generics: list, where: list, scope: Optional[TypeScope] = None
 
 
 def is_path_type(ty: list, generic_paths: frozenset, scope: Optional[TypeScope] = None) -> bool:
-    """`&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`, `impl AsRef<Path>`
-    or a generic bounded by `AsRef<Path>`, by reference or by value. With
+    """A type in `_PATH_TYPES`, `impl AsRef<Path>` or a generic bounded
+    by `AsRef<Path>`, by reference or by value as the type allows. With
     `scope`, a type's names are also read as what they resolve to there,
     and a type alias of anything else as its aliased type where the alias
     is written."""
@@ -6837,7 +6837,7 @@ INVENTORY_CONTENT = (
     "rename_planned", "stage_copy", "publish_staged_copy", "discard_removal", "remove_planned",
     "stage_removal", "discard_staged", "remove_staged", "recopy_drifted", "remove_verified",
     "release_leftovers", "stage_promotion", "publish_promotion", "settle_promotion",
-    "discard_promotion", "apply_contact",
+    "discard_promotion", "apply_contact", "rewrite_candidate",
     # A write preflight: it creates missing parent folders and an atomic temporary.
     "ensure_writable",
 )
@@ -6888,7 +6888,7 @@ INVENTORY_MAINTENANCE = (
 # Trusted-only reads that plan a write or check one.
 INVENTORY_PLANS = (
     "missing_folders", "plan_rename", "plan_removal", "verify_removal", "rewrite_candidates",
-    "rewrite_candidate", "plan_promotion", "plan_contacts_import", "verify_promotion_source",
+    "plan_promotion", "plan_contacts_import", "verify_promotion_source",
     # A look at one side of a choice; the handles it keeps open are the
     # ones a recovered original's stage copies the side through.
     "classify_side",
@@ -7391,6 +7391,8 @@ WRAPPERS = (
     _wrapper("routes/transfer.rs", "write_filesystem_upload", "requested_dir"),
     _wrapper("routes/transfer.rs", "terminal_upload_stream_sync", "abs_dir"),
     _wrapper("routes/transfer.rs", "stream_terminal_upload", "abs_dir"),
+    # Only the trusted upload resolver calls this, on its Outside arm.
+    _wrapper("routes/transfer.rs", "stream_resolved_upload", "upload"),
 )
 
 # Walked calls of the wrappers, each with its destination. A free fn is
@@ -7460,7 +7462,7 @@ WRAPPER_CALLS = (
     _wrapper_call("routes/transfer.rs", "filesystem_upload_response", "stream_terminal_upload",
                   "abs_from_terminal_path(&destination.dir)"),
     _wrapper_call("routes/transfer.rs", "stream_resolved_upload", "write_filesystem_upload",
-                  "&upload.requested_dir"),
+                  "upload.requested_dir()"),
 )
 
 

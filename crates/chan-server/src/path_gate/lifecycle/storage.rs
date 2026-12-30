@@ -5855,7 +5855,6 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         let generation = state.workspace.gate.test_generation();
-        let receivers = state.index_events_tx.receiver_count();
         // A live session, which the close pass is refused over. No reference
         // to the workspace is kept: one would hold the reset's drain.
         let mut live = {
@@ -5904,7 +5903,7 @@ mod tests {
             (
                 err_from_reset(&error).status(),
                 take_test_watch_registration_failure(&state.workspace.root),
-                state.index_events_tx.receiver_count() <= receivers,
+                within_the_guard(|| state.index_events_tx.receiver_count() == 0).await,
                 cell_is_empty(&state).await,
                 state.workspace.gate.test_open(),
                 owed(&state),
@@ -5917,7 +5916,7 @@ mod tests {
                 false,
                 true
             ),
-            "(the status, the injected watcher failure unconsumed, no receiver gained, the cell \
+            "(the status, the injected watcher failure unconsumed, no receiver left, the cell \
              empty, the gate open, a workspace owed)"
         );
     }
